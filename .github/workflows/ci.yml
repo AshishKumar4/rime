@@ -253,6 +253,18 @@ jobs:
             cargo test --manifest-path rust/Cargo.toml --workspace --release --locked
           fi
 
+      - name: Run JAX on the PJRT plugin for the host
+        if: matrix.name == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release --locked
+          uv venv -p 3.12 "$RUNNER_TEMP/jax"
+          uv pip install --python "$RUNNER_TEMP/jax/bin/python" jax==0.12.2 jaxlib==0.12.2
+          target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
+            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
+
       - name: Packaging and standalone export tests
         shell: bash
         run: |
@@ -378,11 +390,12 @@ jobs:
           restore-keys: |
             rime-miri-
 
-      - name: Run Miri on rime-ffi, rime-xla, and rime-fs
+      - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
         run: |
           set -euo pipefail
           sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-ffi -p rime-xla --locked
           MIRIFLAGS="-Zmiri-disable-isolation" sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-fs --locked
+          sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-pjrt --lib --locked -- abi::
 
   kani:
     name: Kani harnesses (${{ matrix.crate }})

@@ -1,0 +1,20 @@
+[package]
+name = "rime-pjrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PJRT plugin: StableHLO programs planned by Rime, for JAX and other PJRT frontends"
+
+[lib]
+name = "rime_pjrt"
+doctest = false
+
+[dependencies]
+rime-algebra = { path = "../rime-algebra" }
+rime-canon = { path = "../rime-canon" }
+rime-graph = { path = "../rime-graph" }
+rime-xla = { path = "../rime-xla" }
+
+[lints]
+workspace = true

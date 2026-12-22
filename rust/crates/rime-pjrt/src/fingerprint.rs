@@ -1,0 +1,281 @@
+//! A name for what a program computes: the same for two programs that differ only in what their values, functions
+//! and source lines are called.
+
+use std::collections::HashMap;
+
+use rime_canon::framing::DigestWriter;
+
+use crate::compile::Target;
+use crate::options::Options;
+use crate::program::{Composite, Literal, Op, Program, Setting, Shape, Value};
+
+/// Writes a program down with its bodies and values numbered in the order `main` comes to them. Constants are
+/// numbered by what they are, wherever and however often they are defined, and values that are others by another name
+/// have the number of those.
+struct Writer<'p> {
+    program: &'p Program,
+    out: DigestWriter,
+    constants: HashMap<Value, &'p Literal>,
+    literals: HashMap<(&'p Literal, &'p Shape), u64>,
+    same: HashMap<Value, Value>,
+    values: HashMap<Value, u64>,
+    /// Bodies in that order, with how many are written.
+    bodies: Vec<usize>,
+}
+
+pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target) -> [u8; 32] {
+    let mut out = DigestWriter::new(b"rime.pjrt.program.v1");
+    out.write_str(env!("CARGO_PKG_VERSION"));
+    out.write_u32(options.replicas);
+    out.write_u32(options.partitions);
+    out.write_u64(options.devices.len() as u64);
+    options.devices.iter().for_each(|device| out.write_i64(*device));
+    out.write_bool(target.device.is_some());
+    if let Some(device) = &target.device {
+        out.write_u16(device.sm_major);
+        out.write_u16(device.sm_minor);
+        out.write_str(&format!("{:?}", device.arch_suffix));
+        out.write_u32(device.sm_count);
+        out.write_u32(device.clock_mhz);
+        out.write_u32(device.smem_per_block_optin);
+        out.write_u64(device.l2_bytes);
+        out.write_u16(device.driver_ptx_major);
+        out.write_u16(device.driver_ptx_minor);
+    }
+    let main = program.main();
+    out.write_u64(main.params.len() as u64);
+    for param in &main.params {
+        out.write_u64(param.alias.map_or(0, |result| result as u64 + 1));
+    }
+    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+    let mut writer = Writer {
+        program,
+        out,
+        constants: nodes.filter_map(|node| Some((*node.results.first()?, constant(&node.op)?))).collect(),
+        literals: HashMap::new(),
+        same: HashMap::new(),
+        values: HashMap::new(),
+        bodies: vec![main.body],
+    };
+    let mut next = 0;
+    while let Some(body) = writer.bodies.get(next).copied() {
+        writer.body(body);
+        next += 1;
+    }
+    writer.out.finalize().0
+}
+
+const fn constant(op: &Op) -> Option<&Literal> {
+    if let Op::Constant(literal) = op { Some(literal) } else { None }
+}
+
+impl Writer<'_> {
+    fn numbers(&mut self, numbers: impl ExactSizeIterator<Item = u64>) {
+        self.out.write_u64(numbers.len() as u64);
+        numbers.for_each(|number| self.out.write_u64(number));
+    }
+
+    fn shape(&mut self, shape: &Shape) {
+        self.out.write_u32(shape.element.code() as u32);
+        self.numbers(shape.dims.iter().copied());
+    }
+
+    fn values(&mut self, values: &[Value]) {
+        self.out.write_u64(values.len() as u64);
+        for value in values {
+            let value = self.same.get(value).unwrap_or(value);
+            let literal = self.constants.get(value).copied();
+            self.out.write_bool(literal.is_some());
+            if let Some(literal) = literal {
+                let shape = &self.program.values[*value];
+                let new = self.literals.len() as u64;
+                let number = *self.literals.entry((literal, shape)).or_insert(new);
+                self.out.write_u64(number);
+                if number == new {
+                    self.shape(shape);
+                    self.out.write_bool(literal.splat);
+                    self.out.write_bytes(&literal.bytes);
+                }
+                continue;
+            }
+            let new = self.values.len() as u64;
+            let number = *self.values.entry(*value).or_insert(new);
+            self.out.write_u64(number);
+            if number == new {
+                self.shape(&self.program.values[*value]);
+            }
+        }
+    }
+
+    /// The number of `body`, to be written after those before it.
+    fn inner(&mut self, body: usize) {
+        let at = self.bodies.iter().position(|known| *known == body);
+        let at = at.unwrap_or_else(|| {
+            self.bodies.push(body);
+            self.bodies.len() - 1
+        });
+        self.out.write_u64(at as u64);
+    }
+
+    fn body(&mut self, body: usize) {
+        let body = &self.program.bodies[body];
+        self.values(&body.args);
+        let nodes = || body.nodes.iter().filter(|node| !matches!(node.op, Op::Constant(_) | Op::Same));
+        self.out.write_u64(nodes().count() as u64);
+        for node in body.nodes.iter().filter(|node| matches!(node.op, Op::Same)) {
+            for (result, operand) in node.results.iter().zip(&node.operands) {
+                self.same.insert(*result, self.same.get(operand).copied().unwrap_or(*operand));
+            }
+        }
+        for node in nodes() {
+            self.values(&node.operands);
+            self.op(&node.op);
+            self.values(&node.results);
+        }
+        self.values(&body.results);
+    }
+
+    fn op(&mut self, op: &Op) {
+        let dims = |dims: &[usize]| -> Vec<u64> { dims.iter().map(|dim| *dim as u64).collect() };
+        let program = self.program;
+        match op {
+            Op::Constant(_) => self.out.write_str("constant"),
+            Op::Iota { dim } => {
+                self.out.write_str("iota");
+                self.out.write_u64(*dim as u64);
+            }
+            Op::Unary(op) => self.out.write_str(&format!("unary {op:?}")),
+            Op::Binary(op) => self.out.write_str(&format!("binary {op:?}")),
+            Op::Compare(op) => self.out.write_str(&format!("compare {op:?}")),
+            Op::Select => self.out.write_str("select"),
+            Op::Clamp => self.out.write_str("clamp"),
+            Op::Fma => self.out.write_str("fma"),
+            Op::Convert => self.out.write_str("convert"),
+            Op::Bitcast => self.out.write_str("bitcast"),
+            Op::Reshape => self.out.write_str("reshape"),
+            Op::DynamicSlice => self.out.write_str("dynamic slice"),
+            Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),
+            Op::Same => self.out.write_str("same"),
+            Op::Broadcast { dims: to } => {
+                self.out.write_str("broadcast");
+                self.numbers(dims(to).into_iter());
+            }
+            Op::Transpose { dims: from } => {
+                self.out.write_str("transpose");
+                self.numbers(dims(from).into_iter());
+            }
+            Op::Reverse { dims: over } => {
+                self.out.write_str("reverse");
+                self.numbers(dims(over).into_iter());
+            }
+            Op::Slice { start, stride } => {
+                self.out.write_str("slice");
+                self.numbers(start.iter().copied());
+                self.numbers(stride.iter().copied());
+            }
+            Op::Concatenate { dim } => {
+                self.out.write_str("concatenate");
+                self.out.write_u64(*dim as u64);
+            }
+            Op::Pad { low, interior } => {
+                self.out.write_str("pad");
+                self.numbers(low.iter().map(|low| *low as u64));
+                self.numbers(interior.iter().copied());
+            }
+            Op::Dot(dot) => {
+                self.out.write_str("dot");
+                for pairs in [&dot.batch, &dot.contract] {
+                    let flat: Vec<u64> = pairs.iter().flat_map(|(a, b)| [*a as u64, *b as u64]).collect();
+                    self.numbers(flat.into_iter());
+                }
+            }
+            Op::Reduce { dims: over, body } => {
+                self.out.write_str("reduce");
+                self.numbers(dims(over).into_iter());
+                self.inner(*body);
+            }
+            Op::While { condition, body } => {
+                self.out.write_str("while");
+                self.inner(*condition);
+                self.inner(*body);
+            }
+            Op::Case { bodies } => {
+                self.out.write_str("case");
+                self.out.write_u64(bodies.len() as u64);
+                bodies.iter().for_each(|body| self.inner(*body));
+            }
+            Op::Call { function } => {
+                self.out.write_str("call");
+                self.inner(program.functions[*function].body);
+            }
+            Op::Composite(Composite { name, version, attrs, function }) => {
+                self.out.write_str("composite");
+                self.out.write_str(name);
+                self.out.write_u32(*version);
+                self.out.write_u64(attrs.len() as u64);
+                for (name, setting) in attrs {
+                    self.out.write_str(name);
+                    self.setting(setting);
+                }
+                self.inner(program.functions[*function].body);
+            }
+            Op::Unknown(name) => {
+                self.out.write_str("unknown");
+                self.out.write_str(name);
+            }
+        }
+    }
+
+    fn setting(&mut self, setting: &Setting) {
+        match setting {
+            Setting::Bool(val) => {
+                self.out.write_u8(0);
+                self.out.write_bool(*val);
+            }
+            Setting::Integer(val) => {
+                self.out.write_u8(1);
+                self.out.write_i64(*val);
+            }
+            Setting::Float(val) => {
+                self.out.write_u8(2);
+                self.out.write_u64(val.to_bits());
+            }
+            Setting::Text(val) => {
+                self.out.write_u8(3);
+                self.out.write_str(val);
+            }
+            Setting::Integers(vals) => {
+                self.out.write_u8(4);
+                self.numbers(vals.iter().map(|val| *val as u64));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+
+    fn of(code: &[u8]) -> [u8; 32] {
+        fingerprint(&Program::read(code).expect("a program"), &Options::default(), &Target::default())
+    }
+
+    #[test]
+    fn names_and_forms_do_not_matter_and_everything_else_does() {
+        let mut seen = std::collections::BTreeSet::new();
+        // What is not supported has no meaning to be the same.
+        for name in fixtures::NAMES.iter().filter(|name| **name != "manual") {
+            let text = of(&fixtures::read(&format!("{name}.generic.mlir")));
+            let bytecode = of(&fixtures::read(&format!("{name}.1.27.3.mixed.mlirbc")));
+            assert_eq!(text, bytecode, "{name}");
+            assert!(seen.insert(text), "{name}");
+        }
+        let text = String::from_utf8(fixtures::read("mlp.generic.mlir")).expect("text");
+        let renamed = text.replace("%arg0", "%weights").replace("jit_mlp", "other");
+        assert_ne!(renamed, text);
+        assert_eq!(of(renamed.as_bytes()), of(text.as_bytes()));
+        assert_ne!(of(text.replace("stablehlo.tanh", "stablehlo.sine").as_bytes()), of(text.as_bytes()));
+        assert_ne!(of(text.replace("8xf32", "9xf32").replace("8x2x", "9x2x").as_bytes()), of(text.as_bytes()));
+    }
+}
