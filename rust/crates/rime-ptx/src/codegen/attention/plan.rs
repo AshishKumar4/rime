@@ -1146,7 +1146,12 @@ pub fn validate_prefill_tiles(
         if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || local_q != 64 {
+        if uses_cta_group_2 {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        // A warpgroup holds 64 rows of queries, and a Hopper forward has one or two of them share its keys and values.
+        let two_warpgroups = is_hopper && !is_bwd && local_q == 128;
+        if local_q != 64 && !two_warpgroups {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
@@ -1313,7 +1318,12 @@ pub fn derive_prefill_resources(
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
     let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_d, pv_k)?;
     let tmem_columns = derive_prefill_tmem(cfg.family, cfg.is_bwd, cfg.block_kv, cfg.head_dim, 512)?;
-    let threads_per_block = if is_hopper && !cfg.is_bwd { 256 } else { 128 };
+    // A Hopper forward has a warpgroup that loads beside one for every 64 rows of queries.
+    let threads_per_block = if is_hopper && !cfg.is_bwd {
+        if local_q == 128 { 384 } else { 256 }
+    } else {
+        128
+    };
     Ok(PrefillResources {
         smem_bytes,
         tmem_columns,

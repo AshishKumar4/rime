@@ -1930,7 +1930,8 @@ fn build_blackwell_tcgen05_attn_kernel(
 
 /// Hopper (`sm_90a`): warp-specialized `setmaxnreg` + TMA Q/K/V ring + `wgmma.mma_async` QK
 /// (SS K-major) -> full-tile 2-row online softmax -> register-resident RS-mode `PV` WGMMA
-/// (MN-major `V` with `imm-trans-b = 1`, zero SMEM `P` staging).
+/// (MN-major `V` with `imm-trans-b = 1`, zero SMEM `P` staging). Every 64 rows of queries have a warpgroup, and all of
+/// them share the keys and values the first warpgroup loads: while one computes its softmax, another multiplies.
 fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block: u32) -> PtxKernel {
     let raw_q_bytes = spec
         .dtype
@@ -1971,6 +1972,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .map(|i| format!("%f_o{i}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let consumers = spec.block_q / 64;
+    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
 
     let mut body: Vec<String> = Vec::new();
     if spec.uses_pdl {
@@ -2014,10 +2017,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {full_off}], 1;"
         ));
         body.push(format!(
-            "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {empty_off}], 128;"
+            "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {empty_off}], {};",
+            128 * consumers
         ));
     }
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets((threads_per_block / 128).max(2), 1);
+    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumers, 1);
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "bar.sync 0;".into(),
@@ -2143,6 +2147,15 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "and.b32 %r_col_lane, %r_lane, 3;".into(),
         "mad.lo.u32 %r_local_q, %r_cons_warp, 16, %r_group;".into(),
         "add.u32 %r_q_tok, %r_q_row_base, %r_local_q;".into(),
+    ]);
+    if consumers > 1 {
+        body.extend([
+            "sub.u32 %r_local_q, %r_wg, 1;".into(),
+            "mad.lo.u32 %r_q_tok, %r_local_q, 64, %r_q_tok;".into(),
+            format!("mad.lo.u32 %r_q_addr, %r_local_q, {}, %r_q_addr;", 64 * d_atom_bytes),
+        ]);
+    }
+    body.extend([
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
@@ -2160,7 +2173,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "@!%p_arr bra L_H_WAIT;".into(),
         "wgmma.fence.sync.aligned;".into(),
     ]);
-    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
     let wk_bytes = spec.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let v_wk_bytes = wk * d_atom_bytes;
     for step in 0..qk_steps {
@@ -2211,7 +2223,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
     body.push("L_H_DONE:".into());
     if spec.uses_pdl {
-        body.push("bar.sync 1, 128;".into());
+        body.push(format!("bar.sync 1, {};", 128 * consumers));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());

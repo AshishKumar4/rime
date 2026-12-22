@@ -138,6 +138,7 @@ fn attention_does_not_depend_on_its_tiles() {
         .map(|(rows, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values));
     let tiles: &[[u32; 3]] = match target {
         TargetSm::Sm100a | TargetSm::Sm103a => &[[128, 128, 1], [256, 128, 2], [128, 256, 1], [256, 256, 2]],
+        TargetSm::Sm90a => &[[64, 128, 1], [128, 128, 1], [128, 64, 1]],
         _ => &[[64, 128, 1]],
     };
     let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
