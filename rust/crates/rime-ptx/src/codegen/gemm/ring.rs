@@ -264,12 +264,12 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body.push(format!("L_K_DONE_{tag}:"));
 }
 
-/// Emits coalesced 16-byte `st.global.v4` stores (or `red.global.add.v4.f32` reductions on
-/// `sm_90+` when `dense_split_k && vec_red`) for a contiguous block of `n_cols` post-epilogue
-/// FP32 values in `regs` (`F32`, `Bf16`, `F16`) when the row is in bounds and the target address
-/// is 16-byte aligned with all columns in bounds; falls back cleanly to scalar
-/// `emit_epilogue_store_f32` / `red.global.add.f32` for partial edge columns, unaligned rows, or
-/// `F8E4M3`.
+/// Emits coalesced 16-byte `st.global.v4` stores (or 8-byte `st.global.v2.b32` for 8-col `F8E4M3`,
+/// or `red.global.add.v4.f32` reductions on `sm_90+` when `dense_split_k && vec_red`) for a
+/// contiguous block of `n_cols` post-epilogue FP32 values in `regs` (`F32`, `Bf16`, `F16`,
+/// `F8E4M3`) when the row is in bounds and the target address is aligned with columns in bounds;
+/// falls back cleanly to scalar `emit_epilogue_store_f32` / `red.global.add.f32` for partial edge
+/// columns or unaligned rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_coalesced_row_stores(
     body: &mut Vec<String>,
@@ -284,31 +284,38 @@ pub(crate) fn emit_coalesced_row_stores(
     tag: &str,
 ) {
     let n = regs.len() as u32;
-    let can_vec4 = if dense_split_k {
-        vec_red && matches!(out_dtype, GemmOutputDType::F32) && n.is_multiple_of(4)
+    let vec_bytes: u32 = if dense_split_k {
+        if vec_red && matches!(out_dtype, GemmOutputDType::F32) && n.is_multiple_of(4) {
+            16
+        } else {
+            0
+        }
     } else {
         match out_dtype {
-            GemmOutputDType::F32 => n.is_multiple_of(4),
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 => n.is_multiple_of(8),
-            _ => false,
+            GemmOutputDType::F32 if n.is_multiple_of(4) => 16,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(8) => 16,
+            GemmOutputDType::F8E4M3 if n.is_multiple_of(16) => 16,
+            GemmOutputDType::F8E4M3 if n.is_multiple_of(8) => 8,
+            _ => 0,
         }
     };
-    if can_vec4 {
+    if vec_bytes > 0 {
         let elem_bytes: u32 = match out_dtype {
             GemmOutputDType::F32 => 4,
             GemmOutputDType::Bf16 | GemmOutputDType::F16 => 2,
+            GemmOutputDType::F8E4M3 => 1,
             _ => unreachable!(),
         };
-        let elems_per_v4: u32 = 16 / elem_bytes;
-        let n_v4 = n / elems_per_v4;
-        let emit_v4_group = |body: &mut Vec<String>, v: u32| {
-            let byte_off = v * 16;
+        let elems_per_vec: u32 = vec_bytes / elem_bytes;
+        let n_vec = n / elems_per_vec;
+        let emit_vec_group = |body: &mut Vec<String>, v: u32| {
+            let byte_off = v * vec_bytes;
             let dst = if byte_off == 0 {
                 "[%rd_ep_ptr]".to_string()
             } else {
                 format!("[%rd_ep_ptr + {byte_off}]")
             };
-            let b = (v * elems_per_v4) as usize;
+            let b = (v * elems_per_vec) as usize;
             if dense_split_k {
                 body.push(format!(
                     "red.global.add.v4.f32 {dst}, {{{},{},{},{}}};",
@@ -343,6 +350,29 @@ pub(crate) fn emit_coalesced_row_stores(
                     }
                     body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
                 }
+                GemmOutputDType::F8E4M3 => {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
+                        body.push(format!(
+                            "cvt.rn.satfinite.e4m3x2.f32 %h0, {}, {};",
+                            regs[b + 4 * p + 1],
+                            regs[b + 4 * p]
+                        ));
+                        body.push(format!(
+                            "cvt.rn.satfinite.e4m3x2.f32 %h1, {}, {};",
+                            regs[b + 4 * p + 3],
+                            regs[b + 4 * p + 2]
+                        ));
+                        body.push(format!("mov.b32 %r_pk{p}, {{%h0, %h1}};"));
+                    }
+                    if n_words == 4 {
+                        body.push(format!(
+                            "st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"
+                        ));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
+                }
                 _ => unreachable!(),
             }
         };
@@ -370,36 +400,36 @@ pub(crate) fn emit_coalesced_row_stores(
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         if elem_bytes == 4 {
             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        } else {
+        } else if elem_bytes == 2 {
             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
         }
         body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
         body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
-        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+        body.push(format!("and.b32 %r_tmp, %r_tmp, {};", vec_bytes - 1));
         body.push("setp.eq.u32 %p_store, %r_tmp, 0;".into());
         body.push(format!("@!%p_store bra L_V4U_{tag};"));
 
         body.push(format!("add.u32 %r_tmp, {col_base_reg}, {n};"));
         body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
         body.push(format!("@!%p_col_ok bra L_V4P_{tag};"));
-        for v in 0..n_v4 {
-            emit_v4_group(body, v);
+        for v in 0..n_vec {
+            emit_vec_group(body, v);
         }
         body.push(format!("bra L_V4D_{tag};"));
 
-        // 16B-aligned boundary tile (`col_base + n > ldo`): vectorize every full 16B group
-        // before falling back to scalar only for the final `< 16B` tail.
+        // Aligned boundary tile (`col_base + n > ldo`): vectorize every full group
+        // before falling back to scalar only for the final tail.
         body.push(format!("L_V4P_{tag}:"));
-        for v in 0..n_v4 {
-            let end_col = (v + 1) * elems_per_v4;
+        for v in 0..n_vec {
+            let end_col = (v + 1) * elems_per_vec;
             body.push(format!("add.u32 %r_tmp, {col_base_reg}, {end_col};"));
             body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
             body.push(format!("@!%p_col_ok bra L_V4PT_{tag}_{v};"));
-            emit_v4_group(body, v);
+            emit_vec_group(body, v);
             body.push(format!("bra L_V4PN_{tag}_{v};"));
             body.push(format!("L_V4PT_{tag}_{v}:"));
-            let b = (v * elems_per_v4) as usize;
-            for k in 0..(elems_per_v4 as usize) {
+            let b = (v * elems_per_vec) as usize;
+            for k in 0..(elems_per_vec as usize) {
                 emit_scalar_elem(body, b + k, &format!("L_V4PE_{tag}_{v}_{k}"));
             }
             body.push(format!("bra L_V4D_{tag};"));

@@ -884,7 +884,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
         req.m.val > 0 ∧ req.n.val > 0 ∧ req.k.val > 0 ∧ req.groups.val > 0 ∧
         ((req.kind = .Dense ∨ req.kind = .LinearCe ∨ req.kind = .LinearCeMerge) → req.groups.val = 1) ∧
         ((req.dtype = .NvFp4 ∨ req.dtype = .MxFp4) →
-          (if req.kind = .GroupedTgmm then req.m.val else req.k.val) % 2 = 0) ⦄ := by
+          (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 2 = 0) ⦄ := by
   unfold codegen.gemm.plan.check_gemm_dims_groups
   by_cases hm : req.m = 0#u32
   · simp only [hm, ↓reduceIte, WP.spec_ok]
@@ -1082,14 +1082,14 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
           dsimp only at hgkk hb1_tg
           have hrk :
               (if b1 = true then ok req.m else ok req.k) ⦃ rk =>
-                rk.val = if req.kind = .GroupedTgmm then req.m.val else req.k.val ⦄ := by
+                rk.val = match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val ⦄ := by
             cases b1
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               have hntg : req.kind ≠ .GroupedTgmm := fun h => absurd (hb1_tg.mpr h) (by decide)
-              simp only [hntg, ↓reduceIte]
+              cases hkk : req.kind <;> simp [hkk] at hntg ⊢
             · simp only [↓reduceIte, WP.spec_ok]
               have htg1 : req.kind = .GroupedTgmm := hb1_tg.mp rfl
-              simp only [htg1, ↓reduceIte]
+              simp only [htg1]
           apply WP.spec_bind hrk
           intro red_k hrk_eq
           step as ⟨bk2, hbk2⟩
@@ -1726,11 +1726,11 @@ private theorem check_gemm_scale_mode_spec
       | .Ok _ =>
         (req.scale_mode = .StepScales1x128 → req.k.val % 128 = 0) ∧
         (req.scale_mode = .BlockScaledMxFp8 →
-          (if req.kind = .GroupedTgmm then req.m.val else req.k.val) % 32 = 0) ∧
+          (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 32 = 0) ∧
         (req.scale_mode = .BlockScaledNvFp4 →
           (req.kind = .SplitKGemv → req.k.val % 16 = 0) ∧
           (req.kind ≠ .SplitKGemv →
-            (if req.kind = .GroupedTgmm then req.m.val else req.k.val) % 64 = 0)) ∧
+            (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 64 = 0)) ∧
         (req.scale_mode = .WeightOnlyMxFp8 →
           (req.kind = .SplitKGemv ∨ req.kind = .GroupedGmm) ∧ req.k.val % 32 = 0) ∧
         (req.kind = .SplitKGemvMerge → req.scale_mode = .None) ⦄ := by
@@ -1789,14 +1789,14 @@ private theorem check_gemm_scale_mode_spec
               cases hg : gkk <;> simp [← hgkk, hg]
             apply WP.spec_bind htg4; intro b4 hb4_tg
             have hrk : (if b4 = true then ok req.m else ok req.k) ⦃ rk =>
-                rk.val = if req.kind = .GroupedTgmm then req.m.val else req.k.val ⦄ := by
+                rk.val = match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val ⦄ := by
               cases b4
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 have hntg : req.kind ≠ .GroupedTgmm := fun h => absurd (hb4_tg.mpr h) (by decide)
-                simp only [hntg, ↓reduceIte]
+                cases hkk : req.kind <;> simp [hkk] at hntg ⊢
               · simp only [↓reduceIte, WP.spec_ok]
                 have htg1 : req.kind = .GroupedTgmm := hb4_tg.mp rfl
-                simp only [htg1, ↓reduceIte]
+                simp only [htg1]
             apply WP.spec_bind hrk; intro red_k hrk_eq
             step as ⟨b5, hb5⟩; cases b5
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -1819,14 +1819,14 @@ private theorem check_gemm_scale_mode_spec
               cases hg : gkk <;> simp [← hgkk, hg]
             apply WP.spec_bind htg4; intro b4 hb4_tg
             have hrk : (if b4 = true then ok req.m else ok req.k) ⦃ rk =>
-                rk.val = if req.kind = .GroupedTgmm then req.m.val else req.k.val ⦄ := by
+                rk.val = match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val ⦄ := by
               cases b4
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 have hntg : req.kind ≠ .GroupedTgmm := fun h => absurd (hb4_tg.mpr h) (by decide)
-                simp only [hntg, ↓reduceIte]
+                cases hkk : req.kind <;> simp [hkk] at hntg ⊢
               · simp only [↓reduceIte, WP.spec_ok]
                 have htg1 : req.kind = .GroupedTgmm := hb4_tg.mp rfl
-                simp only [htg1, ↓reduceIte]
+                simp only [htg1]
             apply WP.spec_bind hrk; intro red_k hrk_eq
             step as ⟨b5, hb5⟩; cases b5
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -2044,15 +2044,15 @@ theorem validate_gemm_epilogue_and_scales_sound
         (req.accumulate = true → req.output_dtype ≠ .MxFp8 ∧ req.output_dtype ≠ .NvFp4) ∧
         (req.scale_mode = .StepScales1x128 → req.k.val % 128 = 0) ∧
         (req.scale_mode = .BlockScaledMxFp8 →
-          (if req.kind = .GroupedTgmm then req.m.val else req.k.val) % 32 = 0) ∧
+          (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 32 = 0) ∧
         (req.scale_mode = .BlockScaledNvFp4 →
           (req.kind = .SplitKGemv → req.k.val % 16 = 0) ∧
           (req.kind ≠ .SplitKGemv →
-            (if req.kind = .GroupedTgmm then req.m.val else req.k.val) % 64 = 0)) ∧
+            (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 64 = 0)) ∧
         (req.scale_mode = .WeightOnlyMxFp8 →
           (req.kind = .SplitKGemv ∨ req.kind = .GroupedGmm) ∧ req.k.val % 32 = 0) ∧
         ((req.dtype = .NvFp4 ∨ req.dtype = .MxFp4) →
-          (if req.kind = .GroupedTgmm then req.m.val else req.k.val) % 2 = 0) ∧
+          (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 2 = 0) ∧
         ((req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) →
           req.scale_mode ≠ .StepScales1x128 ∧ req.persistent = true ∧ req.uses_clc = false ∧
           (req.kind = .GroupedTgmm → req.epilogue = .Plain)) ∧
@@ -2622,10 +2622,10 @@ private theorem derive_gemm_tile_k_spec
         · simp only [Bool.false_eq_true, ↓reduceIte]
           cases is_fp8
           · simp only [Bool.false_eq_true, ↓reduceIte]
-            apply hwrap4
             cases gkk with
             | GroupedGmm =>
               simp only [bind_ok, ↓reduceIte]
+              apply hwrap4
               cases family with
               | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
@@ -2647,10 +2647,10 @@ private theorem derive_gemm_tile_k_spec
                   by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
             | GroupedTgmm =>
               simp only [bind_ok, ↓reduceIte]
+              apply hwrap4
               cases family with
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
-                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                exact show ok _ ⦃ _ => True ⦄ by simp only [WP.spec_ok]
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               | HopperWgmmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair
@@ -2671,7 +2671,7 @@ private theorem derive_gemm_tile_k_spec
                   by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
             | Dense | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
               simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-              apply hwrap; apply hpair
+              apply hwrap4; apply hwrap; apply hpair
               by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte]
             apply hquad
@@ -2681,12 +2681,12 @@ private theorem derive_gemm_tile_k_spec
               cases gsm <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
             · simp only [h128, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]
-          apply hwrap4
           cases family with
           | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
             simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           | BlackwellTcgen05Tmem =>
             simp only [bind_ok, ↓reduceIte]
+            apply hwrap4
             cases gkk with
             | Dense | GroupedGmm | GroupedTgmm =>
               simp only [bind_ok, ↓reduceIte]
@@ -2696,7 +2696,7 @@ private theorem derive_gemm_tile_k_spec
                 apply hwrap
                 by_cases h256 : red_k ≥ 256#u32
                 · simp only [h256, ↓reduceIte, WP.spec_ok]
-                · simp only [h256, ↓reduceIte]
+                · simp only [h256, bind_ok, ↓reduceIte]
                   apply hpair; by_cases h128 : red_k ≥ 128#u32 <;> simp only [h128, ↓reduceIte, WP.spec_ok]
               | Bf16 | F16 | Tf32 | F8E4M3 | F8E5M2 | MxFp4 =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
@@ -4752,7 +4752,7 @@ private theorem uses_blackwell_warp_spec_spec
     codegen.gemm.plan.uses_blackwell_warp_spec req exec_family uses_tma ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.uses_blackwell_warp_spec
   cases exec_family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · cases req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · cases req.kind <;> simp [WP.spec_ok]
   · cases uses_tma <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     cases req.kind <;> simp only [WP.spec_ok]
 
@@ -4761,9 +4761,9 @@ private theorem block_scale_sf_slots_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (tile_k : Std.U32) :
     codegen.gemm.plan.block_scale_sf_slots req tile_k ⦃ s => s.val ≤ 128 ⦄ := by
   unfold codegen.gemm.plan.block_scale_sf_slots
-  cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  cases req.scale_mode <;> simp [WP.spec_ok]
   all_goals try decide
-  cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  cases req.dtype <;> simp [WP.spec_ok]
   all_goals try decide
   step as ⟨slots, _⟩
   by_cases h0 : slots = 0#u32
@@ -4794,6 +4794,7 @@ private theorem block_scale_smem_bytes_per_stage_spec
       intro sfb_chunks hsfb_le
       have h1 : 1 + sfb_chunks.val ≤ U32.max := by rw [U32.max_eq]; omega
       step as ⟨i, hi⟩
+      have hprod : slots.val * i.val ≤ 128 * 3 := Nat.mul_le_mul hsl_le (by omega)
       have h2 : slots.val * i.val ≤ U32.max := by rw [U32.max_eq]; omega
       step as ⟨i1, hi1⟩
       have h3 : i1.val * 512 ≤ U32.max := by rw [U32.max_eq]; omega
@@ -4837,6 +4838,7 @@ private theorem block_scale_tmem_cols_spec
     step as ⟨i, hi⟩
     have h2 : 4 + i.val ≤ U32.max := by rw [U32.max_eq]; omega
     step as ⟨i1, hi1⟩
+    have hprod : eff_slots.val * i1.val ≤ 128 * 12 := Nat.mul_le_mul heff_le (by omega)
     have h3 : eff_slots.val * i1.val ≤ U32.max := by rw [U32.max_eq]; omega
     step as ⟨_, _⟩
 
@@ -5182,7 +5184,7 @@ private theorem plan_gemm_post_swizzle_spec
         apply WP.spec_bind heff_st
         rintro ⟨exec_family1, eff_requested_stages⟩ hef1_eq
         dsimp only at hef1_eq
-        subst hef1_eq
+        subst exec_family1
         step as ⟨r_sb, hr_sb⟩
         cases r_sb with
         | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
@@ -5385,23 +5387,36 @@ private theorem plan_gemm_post_swizzle_spec
                   cases gkk <;> simp only [WP.spec_ok]
                 apply WP.spec_bind hb7
                 intro b7 _
-                cases b7
-                · simp only [Bool.false_eq_true, ↓reduceIte]
-                  have hrt_nz : raw_turns ≠ 0#u32 := by intro hz; rw [hz] at hrt12; exact absurd hrt12 (by decide)
-                  step as ⟨i2, hi2⟩
-                  have hi2_le : i2.val ≤ raw_cols.val := by rw [hi2]; exact Nat.div_le_self _ _
-                  have hi2_ge32 : i2.val ≥ 32 := by
-                    rcases hrt12 with h1 | h2
-                    · rw [hi2, h1, Nat.div_one]; exact hrc_ge32
-                    · have h64 := hrt2_ge64 h2; rw [hi2, h2]; omega
-                  simp only [bind_ok, WP.spec_ok]
-                  exact ⟨rfl, Or.inl rfl, by omega, by omega, hi2_ge32⟩
-                · simp only [↓reduceIte, bind_ok, WP.spec_ok]
-                  exact ⟨rfl, hrt12, hrc_hw, hrc512, hrc_ge32⟩
+                have hpair_pick :
+                    (if b7 = true then ok (raw_turns, raw_cols)
+                     else do let i2 ← raw_cols / raw_turns; ok (1#u32, i2)) ⦃ q =>
+                      (q.1.val = 1 ∨ q.1.val = 2) ∧
+                      q.2.val ≤ facts.max_tmem_columns.val ∧
+                      q.2.val ≤ 512 ∧
+                      q.2.val ≥ 32 ⦄ := by
+                  cases b7
+                  · simp only [Bool.false_eq_true, ↓reduceIte]
+                    have hrt_nz : raw_turns ≠ 0#u32 := by
+                      intro hz; rw [hz] at hrt12; exact absurd hrt12 (by decide)
+                    step as ⟨i2, hi2⟩
+                    simp only [WP.spec_ok]
+                    have hi2_le : i2.val ≤ raw_cols.val := by rw [hi2]; exact Nat.div_le_self _ _
+                    have hi2_ge32 : i2.val ≥ 32 := by
+                      rcases hrt12 with h1 | h2
+                      · rw [hi2, h1, Nat.div_one]; exact hrc_ge32
+                      · have h64 := hrt2_ge64 h2; rw [hi2, h2]; omega
+                    exact ⟨by decide, by omega, by omega, hi2_ge32⟩
+                  · simp only [↓reduceIte, WP.spec_ok]
+                    exact ⟨hrt12, hrc_hw, hrc512, hrc_ge32⟩
+                apply WP.spec_bind hpair_pick
+                rintro ⟨i, i1⟩ ⟨h1, h2, h3, h4⟩
+                dsimp only at h1 h2 h3 h4 ⊢
+                simp only [WP.spec_ok]
+                exact ⟨by simp, h1, h2, h3, h4⟩
               · simp only [↓reduceIte, WP.spec_ok]
-                exact ⟨rfl, hrt12, hrc_hw, hrc512, hrc_ge32⟩
+                exact ⟨by simp, hrt12, hrc_hw, hrc512, hrc_ge32⟩
             · simp only [↓reduceIte, WP.spec_ok]
-              exact ⟨rfl, hrt12, hrc_hw, hrc512, hrc_ge32⟩
+              exact ⟨by simp, hrt12, hrc_hw, hrc512, hrc_ge32⟩
           apply WP.spec_bind htmem_pick
           rintro ⟨gkk1, tmem_turns, tmem_columns⟩ ⟨hgkk1_eq, htt12, htc_hw, htc512, htc_ge32⟩
           dsimp only at hgkk1_eq htt12 htc_hw htc512 htc_ge32 ⊢
@@ -5817,7 +5832,7 @@ private theorem plan_gemm_after_bq_spec
     apply WP.spec_bind hsw_spec
     intro swizzle hsw_notma
     cases uses_tma
-    · simp only [Bool.false_eq_true, ↓reduceIte]
+    · rw [if_neg Bool.false_ne_true]
       exact plan_gemm_post_swizzle_spec req facts false gkk gsm nif exec_family is_tgmm
         has_step_scales needs_tmem_scales effective_persistent pingpong
         tile_m tile_n tk cta_group cluster_ctas warpgroups swizzle
@@ -5825,12 +5840,12 @@ private theorem plan_gemm_after_bq_spec
         hnif hep_grp htm_ge htn_ge htk_pos hcl1 hcl2 hwg12 hgr_cg hnd_cg hhop_facts
         hef_or (fun h => by cases h) (fun hlce _ => hlce_notma_mma rfl hlce rfl)
         hdc_fp4_exec hdc_tg_exec (fun _ _ _ => rfl) hsw_notma (fun h => by cases h)
-    · simp only [↓reduceIte]
+    · rw [if_pos rfl]
       step as ⟨b4, hb4⟩
       cases b4
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases req.uses_clc <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]
+      · rw [if_pos rfl]
         have hsw_tma_ok :
             true = true →
             (facts.family = .HopperWgmmaTma ∨ facts.family = .BlackwellTcgen05Tmem) →
@@ -6201,20 +6216,20 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                   let smem_bytes ← i3 + 1024#u32
                   if facts.multiprocessors = 0#u32 then
                     ok (core.result.Result.Ok
-                      { family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                        cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                        threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                        tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                        pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                        splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 })
+                      ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
+                         cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                         threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                         tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                         pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                         splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
                   else
                     ok (core.result.Result.Ok
-                      { family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                        cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                        threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                        tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                        pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                        splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors })
+                      ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
+                         cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                         threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                         tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                         pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                         splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
             else if facts.max_smem_bytes ≤ 1024#u32 then
               ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
             else do
@@ -6228,26 +6243,32 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                 let smem_bytes ← i4 + 1024#u32
                 if facts.multiprocessors = 0#u32 then
                   ok (core.result.Result.Ok
-                    { family := facts.family, tile_m, tile_n, tile_k, stages,
-                      cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                      threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                      tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                      pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                      splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 })
+                    ({ family := facts.family, tile_m, tile_n, tile_k, stages,
+                       cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                       threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                       tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                       pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                       splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
                 else
                   ok (core.result.Result.Ok
-                    { family := facts.family, tile_m, tile_n, tile_k, stages,
-                      cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                      threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                      tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                      pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                      splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors })) ⦃ r =>
+                    ({ family := facts.family, tile_m, tile_n, tile_k, stages,
+                       cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                       threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                       tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                       pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                       splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))) ⦃ r =>
           match r with | .Err _ => True | .Ok p => GemmPlanOk p req facts ⦄ := by
       intro tile_k htn_v htk_v
       by_cases hgt : 128#u32 > facts.max_threads_per_block
       · simp only [hgt, ↓reduceIte, WP.spec_ok]
       · simp only [hgt, ↓reduceIte]
         have htpbhw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
+        have htm_tk_lo : 1 ≤ tile_m.val * tile_k.val := by
+          rcases htk_v with h | h <;> rw [htm_eq, h] <;> decide
+        have htm_tk_hi : tile_m.val * tile_k.val ≤ 16 * 64 := by
+          rcases htk_v with h | h <;> rw [htm_eq, h] <;> decide
+        have htn_tk_hi : tile_n.val * tile_k.val ≤ 64 * 64 := by
+          rcases htn_v with h1 | h1 <;> rcases htk_v with h2 | h2 <;> rw [h1, h2] <;> decide
         have h1 : tile_m.val * tile_k.val ≤ U32.max := by rw [U32.max_eq]; omega
         step as ⟨i, hi⟩
         have h2 : i.val * 2 ≤ U32.max := by rw [U32.max_eq]; omega
@@ -6255,6 +6276,9 @@ private theorem plan_weight_only_mxfp8_gmm_spec
         have h3 : tile_n.val * tile_k.val ≤ U32.max := by rw [U32.max_eq]; omega
         step as ⟨w_codes_bytes, hwc⟩
         step as ⟨i1, hi1⟩
+        have hi1_le : i1.val ≤ 2 := by
+          rw [hi1]; rcases htk_v with h | h <;> rw [h] <;> decide
+        have htn_i1_hi : tile_n.val * i1.val ≤ 64 * 2 := Nat.mul_le_mul (by omega) hi1_le
         have h4 : tile_n.val * i1.val ≤ U32.max := by rw [U32.max_eq]; omega
         step as ⟨w_scales_bytes, hws⟩
         have h5 : a_bytes.val + w_codes_bytes.val ≤ U32.max := by rw [U32.max_eq]; omega
@@ -6286,18 +6310,18 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                 splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := act } req facts := by
             intro st sm act hst1 hst6 hsm_eq hsm_le hact1
             unfold GemmPlanOk; dsimp only
-            exact ⟨rfl, by omega, fun h => absurd hwo h.2.2, fun _ => ⟨htm_eq, htn_v, htk_v⟩,
+            exact ⟨rfl, by omega, (fun h => absurd hwo h.2.2), (fun _ => ⟨htm_eq, htn_v, htk_v⟩),
               by omega, by omega, hst1, hst6,
-              fun _ => ⟨hv_pos, hv_mod, by omega, fun _ => hsm_eq, fun h => by rw [hgm] at h; cases h.1, hsm_le⟩,
-              fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h,
-              by decide, by decide, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl,
+              (fun _ => ⟨hv_pos, hv_mod, by omega, (fun _ => hsm_eq), (fun h => by rw [hgm] at h; cases h.1), hsm_le⟩),
+              (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h),
+              by decide, by decide, (fun _ => rfl), (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
               by decide, by decide, htpbhw, by decide,
-              fun h => by rw [hgm] at h; cases h, fun _ => ⟨by decide, by decide⟩,
+              (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by decide, by decide⟩),
               Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide,
-              by decide, by decide, fun _ => by decide, hact1, hpdl, hclc,
-              fun _ => ⟨rfl, rfl⟩, fun h _ _ => by rw [hgm] at h; cases h, fun _ => rfl,
-              fun _ h _ => by rw [hgm] at h; cases h, fun _ h => by rw [hgm] at h; cases h,
-              fun _ _ h => by cases h, fun _ => rfl, fun h => by cases h⟩
+              by decide, by decide, (fun _ => by decide), hact1, hpdl, hclc,
+              (fun _ => ⟨rfl, rfl⟩), (fun h _ _ => by rw [hgm] at h; cases h), (fun _ => rfl),
+              (fun _ h _ => by rw [hgm] at h; cases h), (fun _ h => by rw [hgm] at h; cases h),
+              (fun _ _ h => by cases h), (fun _ => rfl), (fun h => by cases h)⟩
           by_cases hrp : req.requested_stages > 0#u32
           · simp only [hrp, ↓reduceIte]
             by_cases hrmax : req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
@@ -6308,6 +6332,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                 have hle : req.requested_stages.val ≤ codegen.gemm.plan.GEMM_MAX_STAGES.val := by scalar_tac
                 have h6 : codegen.gemm.plan.GEMM_MAX_STAGES.val = 6 := by simp [codegen.gemm.plan.GEMM_MAX_STAGES]
                 omega
+              have hprod_req : v.val * req.requested_stages.val ≤ 7168 * 6 := Nat.mul_le_mul hv_le hr6
               have hm_fit : v.val * req.requested_stages.val ≤ U32.max := by rw [U32.max_eq]; omega
               step as ⟨i3, hi3⟩
               have ha_fit : i3.val + 1024 ≤ U32.max := by rw [U32.max_eq]; omega
@@ -6395,20 +6420,20 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                         let smem_bytes ← i3 + 1024#u32
                         if facts.multiprocessors = 0#u32 then
                           ok (core.result.Result.Ok
-                            { family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                              cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                              threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                              tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                              pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                              splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 })
+                            ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
+                               cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                               threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                               tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                               pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                               splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
                         else
                           ok (core.result.Result.Ok
-                            { family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                              cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                              threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                              tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                              pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                              splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors })
+                            ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
+                               cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                               threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                               tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                               pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                               splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
                   else if facts.max_smem_bytes ≤ 1024#u32 then
                     ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                   else do
@@ -6422,20 +6447,20 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                       let smem_bytes ← i4 + 1024#u32
                       if facts.multiprocessors = 0#u32 then
                         ok (core.result.Result.Ok
-                          { family := facts.family, tile_m, tile_n, tile_k, stages,
-                            cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                            threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                            tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                            pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                            splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 })
+                          ({ family := facts.family, tile_m, tile_n, tile_k, stages,
+                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
                       else
                         ok (core.result.Result.Ok
-                          { family := facts.family, tile_m, tile_n, tile_k, stages,
-                            cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                            threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                            tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                            pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                            splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors })
+                          ({ family := facts.family, tile_m, tile_n, tile_k, stages,
+                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
           else
             if 128#u32 > facts.max_threads_per_block then
               ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -6463,20 +6488,20 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                       let smem_bytes ← i3 + 1024#u32
                       if facts.multiprocessors = 0#u32 then
                         ok (core.result.Result.Ok
-                          { family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                            cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                            threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                            tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                            pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                            splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 })
+                          ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
+                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
                       else
                         ok (core.result.Result.Ok
-                          { family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                            cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                            threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                            tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                            pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                            splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors })
+                          ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
+                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
                 else if facts.max_smem_bytes ≤ 1024#u32 then
                   ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                 else do
@@ -6490,20 +6515,20 @@ private theorem plan_weight_only_mxfp8_gmm_spec
                     let smem_bytes ← i4 + 1024#u32
                     if facts.multiprocessors = 0#u32 then
                       ok (core.result.Result.Ok
-                        { family := facts.family, tile_m, tile_n, tile_k, stages,
-                          cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                          threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                          tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                          pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                          splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 })
+                        ({ family := facts.family, tile_m, tile_n, tile_k, stages,
+                           cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                           threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                           tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                           pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                           splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
                     else
                       ok (core.result.Result.Ok
-                        { family := facts.family, tile_m, tile_n, tile_k, stages,
-                          cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                          threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                          tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                          pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                          splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors })) ⦃ r =>
+                        ({ family := facts.family, tile_m, tile_n, tile_k, stages,
+                           cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                           threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
+                           tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+                           pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                           splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))) ⦃ r =>
           match r with | .Err _ => True | .Ok p => GemmPlanOk p req facts ⦄ := by
       intro htn_v
       have htk_s :
@@ -6633,7 +6658,7 @@ theorem derive_gemm_plan_sound
           cases is_tgmm
           · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
             have hntg : req.kind ≠ .GroupedTgmm := fun h => absurd (his_tgmm_iff.mpr h) (by decide)
-            exact ⟨hgsm, ⟨fun h => by cases h, fun ⟨htg, _⟩ => absurd htg hntg⟩⟩
+            exact ⟨hgsm, ⟨(fun h => by cases h), (fun ⟨htg, _⟩ => absurd htg hntg)⟩⟩
           · simp only [↓reduceIte]
             have htg : req.kind = .GroupedTgmm := his_tgmm_iff.mp rfl
             cases hgs : gsm <;> simp [← hgsm, hgs, htg]
