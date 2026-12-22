@@ -1751,7 +1751,7 @@ mod tests {
         };
         assert_eq!(kernel("bar.sync 0;"), Ok(()));
         let race = kernel("").expect_err("nothing orders the read before the write of the tile after");
-        assert!(race.contains("a read"), "{race}");
+        assert!(race.contains("has not observed a write"), "{race}");
     }
 
     /// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
