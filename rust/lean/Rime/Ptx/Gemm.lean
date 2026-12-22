@@ -4929,7 +4929,7 @@ private theorem plan_gemm_post_swizzle_spec
                   | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok true
                   | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
                   | .LinearCe => ok false | .LinearCeMerge => ok false
-                let (i, i1) ← if b7 = true then ok val2 else if raw_cols = 32#u32 then ok (1#u32, 32#u32) else do let i2 ← raw_cols / raw_turns; ok (1#u32, i2)
+                let (i, i1) ← if b7 = true then ok val2 else do let i2 ← if raw_cols = 32#u32 then ok 32#u32 else raw_cols / raw_turns; ok (1#u32, i2)
                 ok (gkk, i, i1)
             let extra_stage_bytes ← codegen.gemm.plan.block_scale_smem_bytes_per_stage
               { req with kind := gkk1, scale_mode := gsm } exec_family uses_tma tile_n tk
@@ -5378,8 +5378,7 @@ private theorem plan_gemm_post_swizzle_spec
                    | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
                    | .LinearCe => ok false | .LinearCeMerge => ok false
                  let (i, i1) ← if b7 = true then ok (raw_turns, raw_cols)
-                   else if raw_cols = 32#u32 then ok (1#u32, 32#u32)
-                   else do let i2 ← raw_cols / raw_turns; ok (1#u32, i2)
+                   else do let i2 ← if raw_cols = 32#u32 then ok 32#u32 else raw_cols / raw_turns; ok (1#u32, i2)
                  ok (gkk, i, i1)) ⦃ p =>
                 p.1 = gkk ∧
                 (p.2.1.val = 1 ∨ p.2.1.val = 2) ∧
@@ -5400,34 +5399,39 @@ private theorem plan_gemm_post_swizzle_spec
                 intro b7 _
                 have hpair_pick :
                     (if b7 = true then ok (raw_turns, raw_cols)
-                     else if raw_cols = 32#u32 then ok (1#u32, 32#u32)
-                     else do let i2 ← raw_cols / raw_turns; ok (1#u32, i2)) ⦃ q =>
+                     else do let i2 ← if raw_cols = 32#u32 then ok 32#u32 else raw_cols / raw_turns; ok (1#u32, i2)) ⦃ q =>
                       (q.1.val = 1 ∨ q.1.val = 2) ∧
                       q.2.val ≤ facts.max_tmem_columns.val ∧
                       q.2.val ≤ 512 ∧
                       q.2.val ≥ 32 ⦄ := by
                   cases b7
                   · simp only [Bool.false_eq_true, ↓reduceIte]
-                    by_cases h32 : raw_cols = 32#u32
-                    · simp only [h32, ↓reduceIte, WP.spec_ok]
-                      have h32v : raw_cols.val = 32 := by rw [h32]; rfl
-                      have h1v : (1#u32).val = 1 := rfl
-                      have h32l : (32#u32).val = 32 := rfl
-                      exact ⟨Or.inl h1v, by omega, by omega, by omega⟩
-                    · simp only [h32, ↓reduceIte]
-                      have hrt_nz : raw_turns ≠ 0#u32 := by
-                        intro hz; rw [hz] at hrt12; exact absurd hrt12 (by decide)
-                      have hrc_ge64 : raw_cols.val ≥ 64 := by
-                        have hne : raw_cols.val ≠ 32 := by intro heq; apply h32; scalar_tac
-                        rcases hrc_valid with h | h | h | h | h <;> omega
-                      step as ⟨i2, hi2⟩
-                      have hi2_le : i2.val ≤ raw_cols.val := by rw [hi2]; exact Nat.div_le_self _ _
-                      have hi2_ge32 : i2.val ≥ 32 := by
-                        rcases hrt12 with h1 | h2
-                        · rw [hi2, h1, Nat.div_one]; omega
-                        · rw [hi2, h2]; omega
-                      have h1v : (1#u32).val = 1 := rfl
-                      exact ⟨Or.inl h1v, by omega, by omega, hi2_ge32⟩
+                    have hi2_spec :
+                        (if raw_cols = 32#u32 then ok 32#u32 else raw_cols / raw_turns) ⦃ i2 =>
+                          i2.val ≤ raw_cols.val ∧ i2.val ≥ 32 ⦄ := by
+                      by_cases h32 : raw_cols = 32#u32
+                      · simp only [h32, ↓reduceIte, WP.spec_ok]
+                        have h32v : raw_cols.val = 32 := by rw [h32]; rfl
+                        have h32l : (32#u32).val = 32 := rfl
+                        exact ⟨by omega, by omega⟩
+                      · simp only [h32, ↓reduceIte]
+                        have hrt_nz : raw_turns ≠ 0#u32 := by
+                          intro hz; rw [hz] at hrt12; exact absurd hrt12 (by decide)
+                        have hrc_ge64 : raw_cols.val ≥ 64 := by
+                          have hne : raw_cols.val ≠ 32 := by intro heq; apply h32; scalar_tac
+                          rcases hrc_valid with h | h | h | h | h <;> omega
+                        step as ⟨i2, hi2⟩
+                        have hi2_le : i2.val ≤ raw_cols.val := by rw [hi2]; exact Nat.div_le_self _ _
+                        have hi2_ge32 : i2.val ≥ 32 := by
+                          rcases hrt12 with h1 | h2
+                          · rw [hi2, h1, Nat.div_one]; omega
+                          · rw [hi2, h2]; omega
+                        exact ⟨hi2_le, hi2_ge32⟩
+                    apply WP.spec_bind hi2_spec
+                    intro i2 ⟨hi2_le, hi2_ge32⟩
+                    simp only [WP.spec_ok]
+                    have h1v : (1#u32).val = 1 := rfl
+                    exact ⟨Or.inl h1v, by omega, by omega, hi2_ge32⟩
                   · simp only [↓reduceIte, WP.spec_ok]
                     exact ⟨hrt12, hrc_hw, hrc512, hrc_ge32⟩
                 apply WP.spec_bind hpair_pick
@@ -5537,7 +5541,7 @@ private theorem plan_gemm_after_bq_spec
                       | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok true
                       | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
                       | .LinearCe => ok false | .LinearCeMerge => ok false
-                    let (i, i1) ← if b7 = true then ok val2 else if raw_cols = 32#u32 then ok (1#u32, 32#u32) else do let i2 ← raw_cols / raw_turns; ok (1#u32, i2)
+                    let (i, i1) ← if b7 = true then ok val2 else do let i2 ← if raw_cols = 32#u32 then ok 32#u32 else raw_cols / raw_turns; ok (1#u32, i2)
                     ok (gkk, i, i1)
                 let extra_stage_bytes ← codegen.gemm.plan.block_scale_smem_bytes_per_stage
                   { req with kind := gkk1, scale_mode := gsm } exec_family uses_tma tile_n tk
@@ -5706,7 +5710,7 @@ private theorem plan_gemm_after_bq_spec
                     | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok true
                     | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
                     | .LinearCe => ok false | .LinearCeMerge => ok false
-                  let (i, i1) ← if b6 = true then ok val2 else if raw_cols = 32#u32 then ok (1#u32, 32#u32) else do let i2 ← raw_cols / raw_turns; ok (1#u32, i2)
+                  let (i, i1) ← if b6 = true then ok val2 else do let i2 ← if raw_cols = 32#u32 then ok 32#u32 else raw_cols / raw_turns; ok (1#u32, i2)
                   ok (gkk, i, i1)
               let extra_stage_bytes ← codegen.gemm.plan.block_scale_smem_bytes_per_stage
                 { req with kind := gkk1, scale_mode := gsm } exec_family uses_tma tile_n tk
