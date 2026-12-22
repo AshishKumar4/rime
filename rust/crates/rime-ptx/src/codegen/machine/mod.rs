@@ -1012,6 +1012,10 @@ struct Barrier {
     cluster_visible: Option<Event>,
     /// The `mbarrier.arrive.expect_tx` of the current phase.
     expected_by: Option<usize>,
+    /// `(warp component, time)` of every `cp.async.mbarrier.arrive` that this phase is to wait for although its count
+    /// has none for it, and how many arrivals they add.
+    added: Vec<(u32, u32)>,
+    n_added: u32,
 }
 
 struct Tmem {
@@ -2258,7 +2262,17 @@ impl<'a> Machine<'a> {
                 ));
             }
         }
+        // Added any later, an arrival would be one of the next phase.
+        if barrier.added.iter().any(|(warp, time)| at(&barrier.reached, *warp) < *time) {
+            return Err(format!(
+                "the mbarrier at shared byte {} can complete phase {} before a cp.async.mbarrier.arrive adds to it",
+                barrier.at,
+                barrier.phases + 1
+            ));
+        }
         barrier.waiters.clear();
+        barrier.added.clear();
+        barrier.n_added = 0;
         barrier.phases += 1;
         barrier.expected_by = None;
         barrier.left = barrier.count;
@@ -2285,6 +2299,24 @@ impl<'a> Machine<'a> {
         let mut over = warp.known(1 << lane);
         raise(&mut over, self.warp_comp(c, w), warp.now);
         over
+    }
+
+    /// Has the barrier's current phase wait for one more arrival, which copies of this warp make when they are done and
+    /// which `shows` is of. By itself that leaves the phase as far from its end as it was.
+    fn add_arrival(&mut self, (c, w): (usize, usize), index: usize, shows: &Clock) -> Step<()> {
+        let by = (self.warp_comp(c, w), self.ctas[c].warps[w].now);
+        let barrier = &mut self.barriers[index];
+        barrier.n_added += 1;
+        // All of them may be pending at once.
+        if u64::from(barrier.left) + u64::from(barrier.n_added) > MBARRIER_MOST {
+            let at = barrier.at;
+            return Err(format!("the mbarrier at shared byte {at} counts at most {MBARRIER_MOST} arrivals at once"));
+        }
+        if barrier.added.last() != Some(&by) {
+            barrier.added.push(by);
+        }
+        barrier.arriving.acquire(shows);
+        Ok(())
     }
 
     /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished, and nothing else.
@@ -3058,6 +3090,8 @@ impl<'a> Machine<'a> {
                         waiters: Vec::new(),
                         cluster_visible: None,
                         expected_by: None,
+                        added: Vec::new(),
+                        n_added: 0,
                     });
                     self.ctas[c].barriers.insert(at, index);
                     for word in at as usize / 4..at as usize / 4 + 2 {
@@ -3222,10 +3256,14 @@ impl<'a> Machine<'a> {
                 warp.observe(mask, |clock| raise(&mut clock.sync, comp, finished));
                 Ok(Next::Advance)
             }
-            PtxInst::CpAsyncMbarArrive { addr } => {
+            PtxInst::CpAsyncMbarArrive { addr, noinc } => {
                 self.close_copies((c, w), pc, mask);
-                let comp = self.copy_comp(c, w);
-                let finished = self.ctas[c].warps[w].groups;
+                // PTX ISA 8.9.1.1: the arrival "is ordered with respect to the memory operations performed by all prior
+                // cp.async operations initiated by the same thread, but not to those of any other instruction issued by
+                // the thread."
+                let (comp, copied) = (self.copy_comp(c, w), self.ctas[c].warps[w].groups);
+                let mut shows = Clock::default();
+                raise(&mut shows.sync, comp, copied);
                 for lane in lanes(mask) {
                     let at = self.shared_addr((c, w, lane), addr)?;
                     let by = self.agent(c, w, lane, Proxy::Async);
@@ -3233,12 +3271,16 @@ impl<'a> Machine<'a> {
                     if let Some(ticket) = self.ctas[c].warps[w].copies_open[lane].take() {
                         let event = self.phase_event(index);
                         let ticket = &mut self.tickets[ticket as usize];
-                        add_lane(&mut ticket.copied, lane, (comp, finished));
+                        add_lane(&mut ticket.copied, lane, (comp, copied));
                         add_lane(&mut ticket.done, lane, event);
                     }
-                    let mut clock = self.release(c, w, 1 << lane);
-                    raise(&mut clock.sync, comp, finished);
-                    self.arrive(index, 1, 0, &clock)?;
+                    if *noinc {
+                        let mut after = self.over_by_now((c, w, lane));
+                        raise(&mut after, comp, copied);
+                        self.arrive(index, (1, 0), &shows, &after)?;
+                    } else {
+                        self.add_arrival((c, w), index, &shows)?;
+                    }
                 }
                 Ok(Next::Advance)
             }

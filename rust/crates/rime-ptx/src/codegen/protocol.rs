@@ -1586,6 +1586,62 @@ mod tests {
         assert!(kernel("").is_err());
     }
 
+    /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
+    /// include. Otherwise it adds the arrival it makes, so others have to arrive after that, and it says nothing of what
+    /// its thread stored by itself.
+    #[test]
+    fn copies_arrive_as_often_as_the_barrier_counts_them() {
+        const COPY: &str = "cp.async.cg.shared.global [%r2], [%rd2], 16;";
+        const NOINC: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+        const ADDED: &str = "@!%p1 cp.async.mbarrier.arrive.shared::cta.b64 [%r1];";
+        const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        // The first 32 threads fill 16 bytes each, and all read what another of them filled.
+        let kernel = |count: u32, fill: &str, arrive: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd1, [in];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 4096;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 bar.sync 0;
+                 mul.lo.u32 %r2, %r0, 16;
+                 mul.wide.u32 %rd2, %r0, 16;
+                 add.u64 %rd2, %rd1, %rd2;
+                 @!%p1 {fill}
+                 {arrive}
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 add.u32 %r3, %r2, 16;
+                 and.b32 %r3, %r3, 511;
+                 ld.shared.f32 %f1, [%r3];
+                 mul.wide.u32 %rd3, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd3;
+                 st.global.f32 [%rd3], %f0;
+                 ret;"
+            ))
+        };
+        let both = |first: &str| format!("{first} {ARRIVE}");
+        assert_eq!(kernel(32, COPY, NOINC), Ok(()));
+        assert_eq!(kernel(160, COPY, &both(NOINC)), Ok(()));
+        assert_eq!(kernel(128, COPY, &both(ADDED)), Ok(()));
+
+        let stuck = kernel(32, COPY, ADDED).expect_err("no arrival is left over for the count");
+        assert!(stuck.contains("lacks 32 of 32 arrivals"), "{stuck}");
+        assert!(kernel(160, COPY, &both(ADDED)).is_err_and(|why| why.contains("lacks 32 of 160 arrivals")));
+        assert!(kernel(128, COPY, &both(NOINC)).is_err_and(|why| why.contains("more than its 128 arrivals")));
+        // The 96 threads that copy nothing may arrive before the others have added theirs.
+        let early = kernel(96, COPY, &format!("{ADDED} @%p1 {ARRIVE}")).expect_err("the phase may end first");
+        assert!(early.contains("before a cp.async.mbarrier.arrive adds to it"), "{early}");
+        // What is stored rather than copied.
+        const STORE: &str = "st.shared.f32 [%r2], %f0;";
+        let race = kernel(32, STORE, NOINC).expect_err("nothing orders the stores before the loads");
+        assert!(race.contains("a write"), "{race}");
+        assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
+    }
+
     /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
     #[test]
     fn a_commit_publishes_no_store() {

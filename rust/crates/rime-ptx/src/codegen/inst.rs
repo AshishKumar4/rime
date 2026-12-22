@@ -565,8 +565,10 @@ pub enum PtxInst<R = Reg> {
     CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
     CpAsyncWait { pending: u32 },
-    /// `cp.async.mbarrier.arrive.shared::cta.b64`: track prior `cp.async` ops onto `addr`.
-    CpAsyncMbarArrive { addr: Addr<R> },
+    /// `cp.async.mbarrier.arrive`: an arrival at `addr` once the `cp.async` copies the lane issued so far are done. The
+    /// arrivals the barrier waits for go up by one for it, unless it is `noinc`: only then does it bring the phase
+    /// closer to its end, and the barrier's count has to include it.
+    CpAsyncMbarArrive { addr: Addr<R>, noinc: bool },
     // --- Hopper -------------------------------------------------------------------------------
     WgmmaFence,
     WgmmaMma {
@@ -767,7 +769,9 @@ impl<R> PtxInst<R> {
             },
             Self::CpAsyncCommit => PtxInst::CpAsyncCommit,
             Self::CpAsyncWait { pending } => PtxInst::CpAsyncWait { pending: *pending },
-            Self::CpAsyncMbarArrive { addr } => PtxInst::CpAsyncMbarArrive { addr: addr.map(f) },
+            Self::CpAsyncMbarArrive { addr, noinc } => {
+                PtxInst::CpAsyncMbarArrive { addr: addr.map(f), noinc: *noinc }
+            }
             Self::WgmmaFence => PtxInst::WgmmaFence,
             Self::WgmmaMma { n, k, a_elem, b_elem, acc, a, b, flags } => {
                 let a = match a {
@@ -871,7 +875,7 @@ impl<R> PtxInst<R> {
                 scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
             }
             Self::MbarInit { addr, arrivals } => vec![&mut addr.base, arrivals],
-            Self::CpAsyncMbarArrive { addr } => vec![&mut addr.base],
+            Self::CpAsyncMbarArrive { addr, .. } => vec![&mut addr.base],
             Self::MbarArrive { addr, expect_tx, .. } => once(&mut addr.base).chain(expect_tx).collect(),
             Self::MbarTryWait { addr, parity, .. } => vec![&mut addr.base, parity],
             Self::MapaCluster { addr, cta, .. } => vec![addr, cta],
@@ -1047,7 +1051,8 @@ impl<R> PtxInst<R> {
             Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
-            Self::CpAsyncMbarArrive { .. } => "cp.async.mbarrier.arrive.shared::cta.b64".into(),
+            Self::CpAsyncMbarArrive { noinc: true, .. } => "cp.async.mbarrier.arrive.noinc.shared::cta.b64".into(),
+            Self::CpAsyncMbarArrive { noinc: false, .. } => "cp.async.mbarrier.arrive.shared::cta.b64".into(),
             Self::WgmmaFence => "wgmma.fence.sync.aligned".into(),
             Self::WgmmaMma { n, k, a_elem, b_elem, .. } => format!(
                 "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{}.{}",
@@ -1171,7 +1176,7 @@ impl<R: Display> Display for PtxInst<R> {
                 write!(f, " {dst}, {src}, 16, {bytes}")
             }
             Self::CpAsyncWait { pending } | Self::WgmmaWait { pending } => write!(f, " {pending}"),
-            Self::CpAsyncMbarArrive { addr } => write!(f, " {addr}"),
+            Self::CpAsyncMbarArrive { addr, .. } => write!(f, " {addr}"),
             Self::WgmmaMma { acc, a, b, flags, .. } => {
                 match a {
                     WgmmaA::Desc(desc) => write!(f, " {}, {desc}, {b}", Tuple(acc))?,
@@ -1676,7 +1681,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         (_, "cp.async.commit_group") => Some(PtxInst::CpAsyncCommit),
         (_, "cp.async.wait_group") => Some(PtxInst::CpAsyncWait { pending: args.count()? }),
         (_, "cp.async.mbarrier.arrive.shared::cta.b64") => {
-            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()? })
+            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()?, noinc: false })
+        }
+        (_, "cp.async.mbarrier.arrive.noinc.shared::cta.b64") => {
+            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()?, noinc: true })
         }
         (_, "cp.async.cg.shared.global") => {
             let (dst, src) = (args.addr()?, args.addr()?);

@@ -1410,6 +1410,8 @@ fn exec_scalar(
             mb.pending_arrivals -= 1;
             mb.maybe_complete(smem);
         }
+        // The copies before it are done here. Without `.noinc` it adds the arrival it then makes.
+        _ if op.starts_with("cp.async.mbarrier.arrive.") && !op.contains(".noinc.") => {}
         _ if op.starts_with("cp.async.mbarrier.arrive.") => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let mb = astate
