@@ -1150,66 +1150,77 @@ private theorem validate_prefill_tiles_spec
     step as ⟨bfp4⟩
     cases bfp4
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      have hvalid_q :
-          (if local_q = 128#u32 then ok true
-           else if local_q = 64#u32 then ok (¬ uses_cta_group_2)
-           else ok false) ⦃ b => b = true → local_q.val = 64 ∨ local_q.val = 128 ⦄ := by
-        by_cases h128 : local_q = 128#u32
-        · simp only [h128, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inr rfl
-        · simp only [h128, ↓reduceIte]
-          by_cases h64 : local_q = 64#u32
-          · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
-          · simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
-      apply WP.spec_bind hvalid_q
-      intro valid_q hvq
-      cases valid_q
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]
-        have hq_ok := hvq rfl
-        cases is_bwd
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          by_cases hkv16 : block_kv < 16#u32
-          · simp only [hkv16, ↓reduceIte, WP.spec_ok]
-          · simp only [hkv16, ↓reduceIte]
-            step as ⟨b1, hb1⟩
-            cases b1
-            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-            · simp only [↓reduceIte]
-              have hkv_mod : block_kv.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
-              by_cases hkv256 : block_kv > 256#u32
-              · simp only [hkv256, ↓reduceIte, WP.spec_ok]
-              · simp only [hkv256, ↓reduceIte]
-                apply WP.spec_mono hbw_d
-                intro r hr; cases r with
-                | Err _ => trivial
-                | Ok _ =>
-                  exact ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, hr.2.1, hr.2.2,
-                    fun _ => ⟨hq_ok, (fun h => by cases h)⟩, fun h => absurd rfl h⟩
+      have htf32 :
+          (match dtype with
+           | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
+           | .F8E4M3 => ok false | .F8E5M2 => ok false
+           | .NvFp4 => ok false | .MxFp4 => ok false) ⦃ _ => True ⦄ := by
+        cases dtype <;> simp only [WP.spec_ok]
+      apply WP.spec_bind htf32
+      intro btf32 _
+      cases btf32
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        have hvalid_q :
+            (if local_q = 128#u32 then ok true
+             else if local_q = 64#u32 then ok (¬ uses_cta_group_2)
+             else ok false) ⦃ b => b = true → local_q.val = 64 ∨ local_q.val = 128 ⦄ := by
+          by_cases h128 : local_q = 128#u32
+          · simp only [h128, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inr rfl
+          · simp only [h128, ↓reduceIte]
+            by_cases h64 : local_q = 64#u32
+            · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
+            · simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
+        apply WP.spec_bind hvalid_q
+        intro valid_q hvq
+        cases valid_q
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]
-          cases hkv64 : (block_kv != 64#u32)
+          have hq_ok := hvq rfl
+          cases is_bwd
           · simp only [Bool.false_eq_true, ↓reduceIte]
-            have hkv_eq : block_kv.val = 64 := by
-              have hne : ¬ (block_kv != 64#u32) = true := by simp [hkv64]
-              simpa [bne_iff_ne] using hne
-            apply WP.spec_mono hbw_d
-            intro r hr; cases r with
-            | Err _ => trivial
-            | Ok _ =>
-              exact ⟨by omega, by omega, by omega, hr.1, hr.2.1, hr.2.2,
-                fun _ => ⟨hq_ok, fun _ => Or.inl hkv_eq⟩, fun h => absurd rfl h⟩
+            by_cases hkv16 : block_kv < 16#u32
+            · simp only [hkv16, ↓reduceIte, WP.spec_ok]
+            · simp only [hkv16, ↓reduceIte]
+              step as ⟨b1, hb1⟩
+              cases b1
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              · simp only [↓reduceIte]
+                have hkv_mod : block_kv.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+                by_cases hkv256 : block_kv > 256#u32
+                · simp only [hkv256, ↓reduceIte, WP.spec_ok]
+                · simp only [hkv256, ↓reduceIte]
+                  apply WP.spec_mono hbw_d
+                  intro r hr; cases r with
+                  | Err _ => trivial
+                  | Ok _ =>
+                    exact ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, hr.2.1, hr.2.2,
+                      fun _ => ⟨hq_ok, (fun h => by cases h)⟩, fun h => absurd rfl h⟩
           · simp only [↓reduceIte]
-            cases hkv128 : (block_kv != 128#u32)
+            cases hkv64 : (block_kv != 64#u32)
             · simp only [Bool.false_eq_true, ↓reduceIte]
-              have hkv_eq : block_kv.val = 128 := by
-                have hne : ¬ (block_kv != 128#u32) = true := by simp [hkv128]
+              have hkv_eq : block_kv.val = 64 := by
+                have hne : ¬ (block_kv != 64#u32) = true := by simp [hkv64]
                 simpa [bne_iff_ne] using hne
               apply WP.spec_mono hbw_d
               intro r hr; cases r with
               | Err _ => trivial
               | Ok _ =>
                 exact ⟨by omega, by omega, by omega, hr.1, hr.2.1, hr.2.2,
-                  fun _ => ⟨hq_ok, fun _ => Or.inr hkv_eq⟩, fun h => absurd rfl h⟩
-            · simp only [↓reduceIte, WP.spec_ok]
+                  fun _ => ⟨hq_ok, fun _ => Or.inl hkv_eq⟩, fun h => absurd rfl h⟩
+            · simp only [↓reduceIte]
+              cases hkv128 : (block_kv != 128#u32)
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+                have hkv_eq : block_kv.val = 128 := by
+                  have hne : ¬ (block_kv != 128#u32) = true := by simp [hkv128]
+                  simpa [bne_iff_ne] using hne
+                apply WP.spec_mono hbw_d
+                intro r hr; cases r with
+                | Err _ => trivial
+                | Ok _ =>
+                  exact ⟨by omega, by omega, by omega, hr.1, hr.2.1, hr.2.2,
+                    fun _ => ⟨hq_ok, fun _ => Or.inr hkv_eq⟩, fun h => absurd rfl h⟩
+              · simp only [↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte, WP.spec_ok]
   | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]

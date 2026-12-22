@@ -3862,6 +3862,40 @@ mod tests {
         assert_eq!(derive_blackwell_tmem_turns(192, true, 512), Ok((2, 512)));
         assert_eq!(derive_blackwell_tmem_turns(248, true, 512), Ok((1, 512)));
         assert_eq!(derive_blackwell_tmem_turns(256, true, 512), Ok((1, 512)));
+
+        // Attention and the transposed stages of a chunked recurrence have no transposed TF32 on Blackwell, whose tensor
+        // cores read it only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1).
+        assert_eq!(
+            crate::codegen::attention::plan::validate_prefill_tiles(
+                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                false,
+                MmaDType::Tf32,
+                128,
+                64,
+                64,
+                false,
+            ),
+            Err(crate::codegen::attention::plan::AttentionPlanError::UnsupportedDTypeOnTarget)
+        );
+        for (stage, ok) in [
+            (crate::codegen::recurrence::RecurrenceStage::IntraChunkSolve, true),
+            (crate::codegen::recurrence::RecurrenceStage::InterChunkState, false),
+            (crate::codegen::recurrence::RecurrenceStage::ChunkOutput, false),
+        ] {
+            let res = crate::codegen::recurrence::plan::validate_chunked_recurrence_tiles(
+                crate::codegen::recurrence::plan::ChunkedRecurrenceConfig {
+                    family: NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                    stage,
+                    dtype: MmaDType::Tf32,
+                    decay: crate::codegen::recurrence::DecayKind::PerHead,
+                    chunk_size: 64,
+                    key_dim: 64,
+                    value_block: 64,
+                    stages: 2,
+                },
+            );
+            assert_eq!(res.is_ok(), ok, "Blackwell TF32 recurrence stage {stage:?}");
+        }
         let decode_e2m1 = |nib: u8| -> f64 {
             const MAG: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
             let v = MAG[(nib & 0x7) as usize];

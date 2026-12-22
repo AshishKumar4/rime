@@ -927,31 +927,65 @@ theorem validate_chunked_recurrence_tiles_spec
                             else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                       else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
                     else do
-                      let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
-                      if tile_m != 64#u32 then
-                        if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                      let b2 ← match cfg.dtype with
+                        | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
+                        | .F8E4M3 => ok false | .F8E5M2 => ok false
+                        | .NvFp4 => ok false | .MxFp4 => ok false
+                      if b2 = true then do
+                        let b3 ← match rs with | .IntraChunkSolve => ok true | .InterChunkState => ok false | .ChunkOutput => ok false
+                        if b3 = true then do
+                          let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
+                          if tile_m != 64#u32 then
+                            if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else do
+                              let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
+                              if b4 = true then
+                                if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                                else do
+                                  let b5 ← core.num.U32.is_multiple_of tile_k tc_k
+                                  if b5 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                                  else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else do
+                            let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
+                            if b4 = true then
+                              if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                              else do
+                                let b5 ← core.num.U32.is_multiple_of tile_k tc_k
+                                if b5 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                                else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+                      else do
+                        let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
+                        if tile_m != 64#u32 then
+                          if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else do
+                            let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
+                            if b3 = true then
+                              if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                              else do
+                                let b4 ← core.num.U32.is_multiple_of tile_k tc_k
+                                if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                                else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                         else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                         else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                         else do
-                          let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b2 = true then
+                          let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
+                          if b3 = true then
                             if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                             else do
-                              let b3 ← core.num.U32.is_multiple_of tile_k tc_k
-                              if b3 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                              let b4 ← core.num.U32.is_multiple_of tile_k tc_k
+                              if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
                               else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                           else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else do
-                        let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b2 = true then
-                          if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b3 ← core.num.U32.is_multiple_of tile_k tc_k
-                            if b3 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                   | .BlackwellConsumerMmaTma =>
                     let (md, b2) ←
                       match cfg.dtype with
@@ -1123,18 +1157,34 @@ theorem validate_chunked_recurrence_tiles_spec
                 dsimp only
                 cases b
                 · rw [ite_eq_right Bool.false_ne_true]
-                  apply WP.spec_mono (h_bw_core tile_m tile_n tile_k)
-                  intro r hr; cases r with
-                  | Err _ => trivial
-                  | Ok t =>
-                    obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                    refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                    unfold ChunkedFamilyTilesOk
-                    rw [← htm_eq, ← htn_eq, ← htk_eq]
-                    exact ⟨hc_pos, hdk_pos, hvb_pos, hno_fp4_pkd, htn1, htn8, htk_pos,
-                      (fun _ => ⟨(fun hfp4 => by rw [← hb] at hfp4; cases hfp4), htm, htn_max, htk_mod⟩),
-                      (fun h => by cases h),
-                      (fun h _ => absurd rfl h)⟩
+                  have hdt_tf32 :
+                      (match cfg.dtype with
+                       | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
+                       | .F8E4M3 => ok false | .F8E5M2 => ok false
+                       | .NvFp4 => ok false | .MxFp4 => ok false) ⦃ _ => True ⦄ := by
+                    cases cfg.dtype <;> simp only [WP.spec_ok]
+                  apply WP.spec_bind hdt_tf32
+                  intro b2 _
+                  cases b2
+                  · rw [ite_eq_right Bool.false_ne_true]
+                  · rw [ite_eq_left rfl]
+                    cases rs
+                    · rw [bind_ok, ite_eq_left rfl]
+                    · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                    · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                  all_goals
+                    apply WP.spec_mono (h_bw_core tile_m tile_n tile_k)
+                    intro r hr; cases r with
+                    | Err _ => trivial
+                    | Ok t =>
+                      obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
+                      refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
+                      unfold ChunkedFamilyTilesOk
+                      rw [← htm_eq, ← htn_eq, ← htk_eq]
+                      exact ⟨hc_pos, hdk_pos, hvb_pos, hno_fp4_pkd, htn1, htn8, htk_pos,
+                        (fun _ => ⟨(fun hfp4 => by rw [← hb] at hfp4; cases hfp4), htm, htn_max, htk_mod⟩),
+                        (fun h => by cases h),
+                        (fun h _ => absurd rfl h)⟩
                 · rw [ite_eq_left rfl]
                   cases hrs_c : rs
                   · rw [bind_ok, ite_eq_left rfl]

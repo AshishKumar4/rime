@@ -1606,6 +1606,7 @@ mod tests {
                  setp.eq.u32 %p0, %r0, 0;
                  setp.ge.u32 %p1, %r0, 32;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+8], {count};
                  bar.sync 0;
                  mul.lo.u32 %r2, %r0, 16;
                  mul.wide.u32 %rd2, %r0, 16;
@@ -1626,6 +1627,17 @@ mod tests {
         assert_eq!(kernel(32, COPY, NOINC), Ok(()));
         assert_eq!(kernel(160, COPY, &both(NOINC)), Ok(()));
         assert_eq!(kernel(128, COPY, &both(ADDED)), Ok(()));
+        // An arrival comes after all copies of its thread, whatever committed them or arrived for them before.
+        const COMMIT: &str = "@!%p1 cp.async.commit_group;";
+        const ELSEWHERE: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1+8];";
+        assert_eq!(kernel(32, COPY, &format!("{COMMIT} {NOINC}")), Ok(()));
+        assert_eq!(kernel(32, COPY, &format!("{ELSEWHERE} {NOINC}")), Ok(()));
+        // The group still takes in what was copied before an arrival.
+        let waited = format!("{NOINC} {COMMIT} @!%p1 cp.async.wait_group 0; @!%p1 ld.shared.f32 %f1, [%r2];");
+        assert_eq!(kernel(32, COPY, &waited), Ok(()));
+        let others = "setp.gt.u32 %p3, %r0, 30; @!%p3 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+        let race = kernel(31, COPY, others).expect_err("no arrival is for what thread 31 copies");
+        assert!(race.contains("a write"), "{race}");
 
         let stuck = kernel(32, COPY, ADDED).expect_err("no arrival is left over for the count");
         assert!(stuck.contains("lacks 32 of 32 arrivals"), "{stuck}");

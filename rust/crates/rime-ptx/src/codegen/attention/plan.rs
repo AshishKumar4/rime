@@ -1097,7 +1097,7 @@ pub fn validate_prefill_tiles(
     let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     if is_blackwell_dc {
-        if dtype.is_block_scaled_fp4() {
+        if dtype.is_block_scaled_fp4() || matches!(dtype, MmaDType::Tf32) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
         let valid_q = local_q == 128 || (local_q == 64 && !uses_cta_group_2);
