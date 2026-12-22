@@ -827,6 +827,19 @@ impl Builder {
         let dims = batch.iter().map(|(i, _)| a.dims[*i]);
         let dims = dims.chain(a_free.iter().map(|i| a.dims[*i])).chain(b_free.iter().map(|j| b.dims[*j]));
         let fits = paired && alike && distinct && dims.eq(to.dims.iter().copied());
+        // What it says of the types to compute in, of scales or of sparsity would change its results. VHLO has a type
+        // that is none where nothing is said.
+        let says = |name: &str| {
+            self.attr(op, name).is_some_and(|attr| match &self.module.attrs[attr] {
+                Attr::Type(ty) => !matches!(self.module.types[*ty], Type::Other(_)),
+                _ => true,
+            })
+        };
+        let more = ["algorithm", "accumulation_type", "lhs_precision_type", "rhs_precision_type", "block_scaling_config",
+            "sparsity_config"];
+        if let Some(name) = more.iter().find(|name| says(name)) {
+            return Ok(fits.then(|| Op::Unknown(format!("stablehlo.dot_general with its own {name}"))));
+        }
         // Its operands may differ in type from each other, which only kernels made for that compute.
         if a.element != b.element || a.element != to.element {
             return Ok(fits.then(|| Op::Unknown("stablehlo.dot_general of two types".into())));

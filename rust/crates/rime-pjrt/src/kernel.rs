@@ -86,19 +86,27 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     }
 }
 
+/// What Rime has for an operation.
+pub(crate) enum Found {
+    Kernel(Box<Kernel>),
+    /// No kernel, and why, where the operation is one Rime has kernels for.
+    Nothing(Option<String>),
+}
+
 impl Kernel {
     /// The kernel for `node` on `target`, where Rime has one.
     pub(crate) fn for_node(
         program: &Program,
         node: &Node,
         target: &DeviceTarget,
-    ) -> Result<Option<Self>, Error> {
+    ) -> Result<Found, Error> {
         let Some((name, version, attrs)) = wanted(program, node) else {
-            return Ok(None);
+            return Ok(Found::Nothing(None));
         };
         let shapes = |values: &[usize]| tensors(values.iter().map(|value| &program.values[*value]));
+        let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let (Some(operands), Some(results)) = (shapes(&node.operands), shapes(&node.results)) else {
-            return Ok(None);
+            return because("of types no kernel takes");
         };
         let request = RegionPlanRequest {
             composite_name: name.clone(),
@@ -111,13 +119,13 @@ impl Kernel {
         };
         let plan = match plan_region(&request).map_err(|why| Error::invalid(why.to_string()))? {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(_) => return Ok(None),
+            PlanOutcome::Declined(why) => return because(&why),
         };
         let as_they_are = |layouts: &[Vec<u32>], tensors: &[TensorDesc]| {
             layouts.iter().zip(tensors).all(|(layout, tensor)| *layout == tensor.minor_to_major)
         };
         if !as_they_are(&plan.operand_layouts, &operands) || !as_they_are(&plan.result_layouts, &results) {
-            return Ok(None);
+            return because("not stored by rows");
         }
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
@@ -132,6 +140,9 @@ impl Kernel {
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        Ok(compiled.emitted.map(|code| Self { name, code, updates }))
+        Ok(match compiled.emitted {
+            Some(code) => Found::Kernel(Box::new(Self { name, code, updates })),
+            None => Found::Nothing(Some(format!("{name}, whose kernel has no ABI"))),
+        })
     }
 }

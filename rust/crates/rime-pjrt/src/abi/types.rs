@@ -8,7 +8,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-/// The arguments of a function. Each starts with the size its caller knows it by.
+/// The arguments of a function, or a struct they point to. Each starts with the size its caller knows it by.
 pub(crate) trait Args {
     /// Bytes up to the end of the last field, which is what a caller built from the same header gives.
     const SIZE: usize;
@@ -215,6 +215,10 @@ pub(crate) struct PJRT_NamedValue {
     pub(crate) type_: PJRT_NamedValue_Type,
     pub(crate) value: PJRT_NamedValue_Value,
     pub(crate) value_size: usize,
+}
+
+impl Args for PJRT_NamedValue {
+    const SIZE: usize = std::mem::offset_of!(Self, value_size) + size_of::<usize>();
 }
 
 #[repr(C)]
@@ -544,6 +548,10 @@ pub(crate) struct PJRT_Program {
     pub(crate) format_size: usize,
 }
 
+impl Args for PJRT_Program {
+    const SIZE: usize = std::mem::offset_of!(Self, format_size) + size_of::<usize>();
+}
+
 #[repr(C)]
 pub(crate) struct PJRT_Client_Compile_Args {
     pub(crate) struct_size: usize,
@@ -608,6 +616,10 @@ pub(crate) struct PJRT_Buffer_MemoryLayout {
     pub(crate) extension_start: *mut PJRT_Extension_Base,
     pub(crate) value: PJRT_Buffer_MemoryLayout_Value,
     pub(crate) type_: PJRT_Buffer_MemoryLayout_Type,
+}
+
+impl Args for PJRT_Buffer_MemoryLayout {
+    const SIZE: usize = std::mem::offset_of!(Self, type_) + size_of::<PJRT_Buffer_MemoryLayout_Type>();
 }
 
 #[repr(C)]

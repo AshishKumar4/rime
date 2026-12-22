@@ -34,7 +34,8 @@ pub(crate) fn literal(literal: &Literal, shape: &Shape) -> Result<Vec<u8>, Error
     Ok(bytes)
 }
 
-/// Computes one operation of `program`, with all that is in its bodies. `ins` has its operands, then its captures.
+/// Computes one operation of `program`, with all that is in its bodies. `ins` has its operands, then what its bodies
+/// know as its captures.
 pub(crate) fn node(program: &Program, node: &Node, mut ins: Vec<Bytes>) -> Result<Vec<Bytes>, Error> {
     let captured = ins.split_off(node.operands.len());
     let around: HashMap<Value, Bytes> = node.captures.iter().copied().zip(captured).collect();
@@ -442,10 +443,7 @@ fn unary(op: Unary, of: Element, val: Number) -> Number {
         (Unary::Not, val) => Number::Int(if of == Element::Pred { (val.int() == 0).into() } else { !val.int() }),
         (Unary::Popcnt | Unary::LeadingZeros, val) => {
             // As many bits as the type has: a negative number is held with more.
-            let mut bytes = [0; 8];
-            let bits = Number::Int(-1).convert(Element::S64, of);
-            bits.write(of, &mut bytes);
-            let ones = u64::from_le_bytes(bytes);
+            let ones = u64::MAX >> (64 - of.width());
             let held = val.int() as u64 & ones;
             Number::Int(match op {
                 Unary::Popcnt => held.count_ones(),
@@ -517,7 +515,7 @@ fn binary(op: Binary, of: Element, a: Number, b: Number) -> Number {
 
 /// Arithmetic that wraps; what divides by zero is all ones, and leaves all there was.
 fn integers(op: Binary, unsigned: bool, of: Element, a: i64, b: i64) -> i64 {
-    let bits = 8 * of.bytes() as u64;
+    let bits = u64::from(of.width());
     let shift = (b as u64) < bits;
     match op {
         Binary::Add => a.wrapping_add(b),
@@ -582,5 +580,48 @@ fn compare(op: Compare, of: Element, a: Number, b: Number) -> bool {
         Compare::Gt => order == Some(Greater),
         Compare::Le => matches!(order, Some(Less | Equal)),
         Compare::Lt => order == Some(Less),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Types of fewer bits than a byte wrap, shift and count as if they were bytes with the rest cut off.
+    #[test]
+    fn small_integers_have_only_their_own_bits() {
+        for (of, bits, signed) in
+            [(Element::S2, 2, true), (Element::U2, 2, false), (Element::S4, 4, true), (Element::U4, 4, false)]
+        {
+            let mask = (1i64 << bits) - 1;
+            // The same bits as a number with a sign, and as this type has them.
+            let sign = |val: i64| (val & mask) - if val >> (bits - 1) & 1 == 1 { mask + 1 } else { 0 };
+            let own = |val: i64| if signed { sign(val) } else { val & mask };
+            let stored = |val: Number| {
+                let mut byte = [0];
+                val.write(of, &mut byte);
+                Number::read(of, &byte).int()
+            };
+            for a in 0..=mask {
+                let one = |op| stored(unary(op, of, Number::Int(own(a))));
+                assert_eq!(one(Unary::Popcnt), own(a.count_ones().into()), "{of} {a}");
+                assert_eq!(one(Unary::LeadingZeros), own(i64::from(a.leading_zeros()) - 64 + bits), "{of} {a}");
+                assert_eq!(one(Unary::Not), own(!a), "{of} {a}");
+                assert_eq!(one(Unary::Negate), own(-a), "{of} {a}");
+                for b in 0..=mask {
+                    let two = |op| stored(binary(op, of, Number::Int(own(a)), Number::Int(own(b))));
+                    // A shift by a negative number is one by all bits.
+                    let by = if own(b) < 0 { bits } else { b.min(bits) };
+                    assert_eq!(two(Binary::ShiftRightLogical), own(a >> by), "{of} {a} {b}");
+                    assert_eq!(two(Binary::ShiftRightArithmetic), own(sign(a) >> by), "{of} {a} {b}");
+                    assert_eq!(two(Binary::ShiftLeft), own(a << by), "{of} {a} {b}");
+                    assert_eq!(two(Binary::Multiply), own(a * b), "{of} {a} {b}");
+                    assert_eq!(two(Binary::Subtract), own(a - b), "{of} {a} {b}");
+                    if b != 0 {
+                        assert_eq!(two(Binary::Divide), own(own(a) / own(b)), "{of} {a} {b}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -88,7 +88,8 @@ impl<'t> Names<'t> {
 /// A list attribute not yet closed.
 enum Pending {
     Array(Vec<AttrId>),
-    Dict(Vec<(String, AttrId)>, String),
+    /// Its items, the name of the next, and what closes it.
+    Dict(Vec<(String, AttrId)>, String, &'static str),
 }
 
 const fn is_name(c: char) -> bool {
@@ -355,6 +356,10 @@ impl<'t, 'm> Parser<'t, 'm> {
             self.at += len + 1;
         }
         self.advance()?;
+        // No tensor is made of tensors.
+        if self.token == Token::Word("tensor") {
+            return self.error("an element type");
+        }
         let element = self.plain_type()?;
         let encoded = self.take(",")?;
         if encoded {
@@ -382,16 +387,15 @@ impl<'t, 'm> Parser<'t, 'm> {
                     continue;
                 }
                 self.attr_id(Attr::Array(Vec::new()))
-            } else if self.take("{")? {
-                match self.first_key()? {
-                    Some(key) => {
-                        pending.push(Pending::Dict(Vec::new(), key));
-                        if self.take("=")? {
-                            continue;
-                        }
-                        self.attr_id(Attr::Unit)
+            } else if let Some(close) = self.open_dict()? {
+                if self.take(close)? {
+                    self.attr_id(Attr::Dict(Vec::new()))
+                } else {
+                    pending.push(Pending::Dict(Vec::new(), self.key()?, close));
+                    if self.take("=")? {
+                        continue;
                     }
-                    None => self.attr_id(Attr::Dict(Vec::new())),
+                    self.attr_id(Attr::Unit)
                 }
             } else {
                 self.lone()?
@@ -411,12 +415,13 @@ impl<'t, 'm> Parser<'t, 'm> {
                         }
                         self.expect("]")?;
                     }
-                    Pending::Dict(items, key) => {
+                    Pending::Dict(items, key, close) => {
+                        let close = *close;
                         items.push((std::mem::take(key), done));
                         if more {
                             self.advance()?;
                             let next = self.key()?;
-                            if let Some(Pending::Dict(_, key)) = pending.last_mut() {
+                            if let Some(Pending::Dict(_, key, _)) = pending.last_mut() {
                                 *key = next;
                             }
                             if self.take("=")? {
@@ -425,20 +430,34 @@ impl<'t, 'm> Parser<'t, 'm> {
                             done = self.attr_id(Attr::Unit);
                             continue;
                         }
-                        self.expect("}")?;
+                        self.expect(close)?;
                     }
                 }
                 done = match pending.pop() {
                     Some(Pending::Array(items)) => self.attr_id(Attr::Array(items)),
-                    Some(Pending::Dict(items, _)) => self.attr_id(Attr::Dict(items)),
+                    Some(Pending::Dict(items, ..)) => self.attr_id(Attr::Dict(items)),
                     None => return Ok(done),
                 };
             }
         }
     }
 
-    fn first_key(&mut self) -> Result<Option<String>, Malformed> {
-        if self.take("}")? { Ok(None) } else { self.key().map(Some) }
+    /// Passes what a dictionary starts with, if one does here: a brace, or `#stablehlo.dot<`, whose fields are read as
+    /// one. What closes it.
+    fn open_dict(&mut self) -> Result<Option<&'static str>, Malformed> {
+        if self.take("{")? {
+            return Ok(Some("}"));
+        }
+        match self.token {
+            // The one struct that is written in a way of its own is that of convolutions.
+            Token::Alias(name)
+                if name.starts_with("#stablehlo.") && name != "#stablehlo.conv" && !self.aliases.contains_key(name) =>
+            {
+                self.advance()?;
+                self.expect("<").map(|()| Some(">"))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn key(&mut self) -> Result<String, Malformed> {
@@ -656,17 +675,8 @@ impl<'t, 'm> Parser<'t, 'm> {
             self.skip_brackets()?;
             return Ok(Attr::Other(format!("stablehlo.{kind}")));
         }
-        if !name.starts_with("stablehlo.") {
-            self.skip_brackets()?;
-            return Ok(Attr::Other(name.into()));
-        }
-        // `#stablehlo.dot<lhs_contracting_dimensions = [1], ...>`.
-        let fields = self.list(">", |parser| {
-            let key = parser.key()?;
-            parser.expect("=")?;
-            Ok((key, parser.attr()?))
-        })?;
-        Ok(Attr::Dict(fields))
+        self.skip_brackets()?;
+        Ok(Attr::Other(name.into()))
     }
 
     // --- sharding -------------------------------------------------------------------------------
@@ -1097,7 +1107,8 @@ mod tests {
     #[test]
     fn nothing_nested_takes_stack() {
         let deep = 1_000_000;
-        for (open, close) in [("[", "]"), ("{a = ", "}")] {
+        assert!(attr(&"tensor<".repeat(deep)).is_err());
+        for (open, close) in [("[", "]"), ("{a = ", "}"), ("#stablehlo.dot<a = ", ">"), ("[{a = #stablehlo.dot<a = ", ">}]")] {
             let text = format!("{}1{}", open.repeat(deep), close.repeat(deep));
             assert!(attr(&text).is_ok());
             assert!(attr(&open.repeat(deep)).is_err());

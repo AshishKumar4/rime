@@ -305,6 +305,7 @@ static int check_layouts(const PJRT_Api* api, PJRT_Client* client, PJRT_Executab
     text.layout = outputs.layouts[0];
     CHECK(succeeded(api, layouts->PJRT_Layouts_MemoryLayout_Serialize(&text)));
     CHECK(text.serialized_bytes_size == 3 && memcmp(text.serialized_bytes, "{0}", 3) == 0);
+    text.serialized_layout_deleter(text.serialized_layout);
   }
   return 0;
 }

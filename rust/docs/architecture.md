@@ -101,7 +101,7 @@ cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release
 PJRT_NAMES_AND_LIBRARY_PATHS=rime_host:<target>/release/librime_pjrt_host.so JAX_PLATFORMS=rime_host python train.py
 ```
 
-A program is read from MLIR bytecode, with StableHLO as VHLO of any version from 0.9.0 to 1.27.3 or as itself, or from MLIR text in the generic form (`mlir-opt --mlir-print-op-generic`). The short forms of dialects are refused. Every operation is typed and its attributes and shapes checked before anything else, so what runs it can rely on them. What the plugin does not support is refused when a program is compiled, all of it by name. That includes programs for more than one replica or partition, and extents that are not fixed.
+A program is read from MLIR bytecode, with StableHLO as VHLO of any version from 0.9.0 to 1.27.3 or as itself, or from MLIR text in the generic form (`mlir-opt --mlir-print-op-generic`). The short forms of dialects are refused. Every operation is typed and its attributes and shapes checked before anything else, so what runs it can rely on them. What the plugin does not support is refused when a program is compiled, all of it by name. That includes programs for more than one replica or partition, extents that are not fixed, and products that name the types to compute in.
 
 `rime-graph` then finds which operations need their order and packs what only they see, and its checker accepts the plan before anything runs by it. A device that runs Rime's kernels keeps the composites `rime-xla` plans, and products of two BF16 matrices, as kernels, and refuses what is left.
 
@@ -109,4 +109,4 @@ A program is read from MLIR bytecode, with StableHLO as VHLO of any version from
 - Buffers never share memory with the host, so a frontend always copies.
 - On the host, floats are computed in 64 bits and rounded once. Everything is where the plan puts it, in memory that held other values, and operations run last to first as far as their waits allow, so a wrong plan gives wrong results there too.
 
-The API is version 0.120, from openxla/xla at `2c6e89b2`. A caller whose arguments are shorter than that version's is refused; one with longer ones is not.
+The API is version 0.120, from openxla/xla at `2c6e89b2`. A caller whose arguments, or the structs they point to, are shorter than that version's is refused, but for the options of a run, which may end early. One with longer ones is not refused.

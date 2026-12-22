@@ -14,7 +14,7 @@ use rime_xla::wire::DeviceTarget;
 use crate::Error;
 use crate::eval::literal;
 use crate::fingerprint::fingerprint;
-use crate::kernel::Kernel;
+use crate::kernel::{Found, Kernel};
 use crate::options::Options;
 use crate::program::{Composite, Node, Op, Program, Shape, Value};
 
@@ -44,6 +44,14 @@ pub struct Compiled {
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
+}
+
+impl Compiled {
+    /// The shapes of its results. One that takes over an argument's memory has as many bytes, and may be of another
+    /// shape and type.
+    pub fn results(&self) -> impl ExactSizeIterator<Item = &Shape> {
+        self.program.body_of(self.program.main).results.iter().map(|value| &self.program.values[*value])
+    }
 }
 
 /// Memory that steps work on.
@@ -108,8 +116,22 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
 /// `main` without its calls.
 struct Flat {
     program: Program,
-    nodes: Vec<(Node, Option<Box<Kernel>>)>,
+    nodes: Vec<Placed>,
     results: Vec<Value>,
+}
+
+/// An operation of `main`.
+struct Placed {
+    node: Node,
+    /// The values that its bodies know as `node.captures`, which are those of the function they were written in.
+    captured: Vec<Value>,
+    kernel: Option<Box<Kernel>>,
+}
+
+impl Placed {
+    fn reads(&self) -> impl Iterator<Item = &Value> {
+        self.node.operands.iter().chain(&self.captured)
+    }
 }
 
 /// Writes out the calls of `main`, and the composites that no kernel computes, until none is left.
@@ -127,7 +149,7 @@ fn flatten(mut program: Program, target: &Target) -> Result<Flat, Error> {
     let mut nodes = Vec::new();
     // Values that are others by another name: what a call returns.
     let mut same: HashMap<Value, Value> = HashMap::new();
-    let mut refused = BTreeSet::new();
+    let (mut refused, mut without) = (BTreeSet::new(), BTreeSet::new());
     while let Some(around) = open.last_mut() {
         let Some(mut node) = around.nodes.next() else {
             for (inside, outside) in std::mem::take(&mut around.results) {
@@ -141,10 +163,12 @@ fn flatten(mut program: Program, target: &Target) -> Result<Flat, Error> {
         let Some(around) = open.last_mut() else {
             break;
         };
-        for value in node.operands.iter_mut().chain(&mut node.captures) {
-            *value = around.names.get(value).copied().unwrap_or(*value);
-            *value = same.get(value).copied().unwrap_or(*value);
-        }
+        let outside = |value: &Value| {
+            let named = around.names.get(value).copied().unwrap_or(*value);
+            same.get(&named).copied().unwrap_or(named)
+        };
+        let captured = node.captures.iter().map(outside).collect();
+        node.operands = node.operands.iter().map(outside).collect();
         // Each time a function is written out its values are new ones.
         for value in node.results.iter_mut().filter(|_| inside) {
             program.values.push(program.values[*value].clone());
@@ -152,11 +176,15 @@ fn flatten(mut program: Program, target: &Target) -> Result<Flat, Error> {
             around.names.insert(*value, new);
             *value = new;
         }
-        if let Some(device) = &target.device
-            && let Some(kernel) = Kernel::for_node(&program, &node, device)?
-        {
-            nodes.push((node, Some(Box::new(kernel))));
-            continue;
+        if let Some(device) = &target.device {
+            match Kernel::for_node(&program, &node, device)? {
+                Found::Kernel(kernel) => {
+                    nodes.push(Placed { node, captured, kernel: Some(kernel) });
+                    continue;
+                }
+                // Its definition may do without, and is what is refused where it does not.
+                Found::Nothing(why) => without.extend(why),
+            }
         }
         match node.op {
             Op::Call { function } | Op::Composite(Composite { function, .. }) => {
@@ -170,12 +198,12 @@ fn flatten(mut program: Program, target: &Target) -> Result<Flat, Error> {
                 if target.device.is_some() && !matches!(node.op, Op::Constant(_) | Op::Reshape | Op::Bitcast) {
                     refused.insert(name_of(&program, &node));
                 }
-                nodes.push((node, None));
+                nodes.push(Placed { node, captured, kernel: None });
             }
         }
     }
     if !refused.is_empty() {
-        let refused: Vec<String> = refused.into_iter().collect();
+        let refused: Vec<String> = without.into_iter().chain(refused).collect();
         return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
     }
     for value in &mut results {
@@ -210,10 +238,10 @@ fn place(flat: Flat, fingerprint: String) -> Result<Compiled, Error> {
     // What no result needs is not computed.
     let mut needed: BTreeSet<Value> = results.iter().copied().collect();
     let mut used = Vec::with_capacity(nodes.len());
-    for (node, _) in nodes.iter().rev() {
-        let use_it = node.results.iter().any(|value| needed.contains(value));
+    for placed in nodes.iter().rev() {
+        let use_it = placed.node.results.iter().any(|value| needed.contains(value));
         if use_it {
-            needed.extend(node.operands.iter().chain(&node.captures));
+            needed.extend(placed.reads());
         }
         used.push(use_it);
     }
@@ -236,8 +264,8 @@ fn place(flat: Flat, fingerprint: String) -> Result<Compiled, Error> {
     let inputs: Vec<usize> = params.iter().map(|param| of[param]).collect();
     let computed: BTreeSet<Value> = nodes
         .iter()
-        .filter(|(node, _)| !matches!(node.op, Op::Constant(_)))
-        .flat_map(|(node, _)| node.results.iter().copied())
+        .filter(|placed| !matches!(placed.node.op, Op::Constant(_)))
+        .flat_map(|placed| placed.node.results.iter().copied())
         .collect();
     // A result is computed where the caller wants it, unless it is also something else.
     let mut copies = Vec::new();
@@ -267,13 +295,14 @@ fn place(flat: Flat, fingerprint: String) -> Result<Compiled, Error> {
     let mut ops = Vec::with_capacity(nodes.len() + copies.len());
     let read = |tensor| Access { tensor, kind: AccessKind::Read };
     let write = |tensor| Access { tensor, kind: AccessKind::Write { reads: false, all: true } };
-    for (node, kernel) in nodes {
+    for placed in nodes {
+        let mut reads: Vec<usize> = placed.reads().map(|value| of[value]).collect();
+        let Placed { node, kernel, .. } = placed;
         if let Op::Constant(literal) = node.op {
             let shape = &program.values[node.results[0]];
             of.insert(node.results[0], add(shape, Some(literal), Memory::Elsewhere));
             continue;
         }
-        let mut reads: Vec<usize> = node.operands.iter().chain(&node.captures).map(|value| of[value]).collect();
         let mut writes = Vec::with_capacity(node.results.len());
         for value in &node.results {
             let tensor = *of.entry(*value).or_insert_with(|| {
@@ -318,8 +347,7 @@ fn place(flat: Flat, fingerprint: String) -> Result<Compiled, Error> {
 
 /// Whether nothing reads `param` once the operation that computes `result` starts, so that the result can go where
 /// the argument is.
-fn only_read_before(nodes: &[(Node, Option<Box<Kernel>>)], param: Value, result: Value) -> bool {
-    let reads = |(node, _): &(Node, _)| node.operands.contains(&param) || node.captures.contains(&param);
-    let writer = nodes.iter().position(|(node, _)| node.results.contains(&result));
-    writer.is_some_and(|writer| !nodes[writer..].iter().any(reads))
+fn only_read_before(nodes: &[Placed], param: Value, result: Value) -> bool {
+    let writer = nodes.iter().position(|placed| placed.node.results.contains(&result));
+    writer.is_some_and(|writer| !nodes[writer..].iter().any(|placed| placed.reads().any(|value| *value == param)))
 }

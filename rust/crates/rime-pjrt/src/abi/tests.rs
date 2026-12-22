@@ -161,6 +161,47 @@ fn devices_and_memories_are_there_until_the_client_is_not() {
     assert_eq!(let_go, [1, 1]);
 }
 
+/// The program that adds one to three numbers, and that program on the first device.
+fn add_one(client: *mut PJRT_Client) -> (*mut PJRT_Executable, *mut PJRT_LoadedExecutable) {
+    let code = include_str!("../../tests/fixtures/add_one.generic.mlir");
+    let program = PJRT_Program {
+        struct_size: size_of::<PJRT_Program>(),
+        extension_start: null_mut(),
+        code: code.as_ptr().cast_mut().cast(),
+        code_size: code.len(),
+        format: c"mlir".as_ptr(),
+        format_size: 4,
+    };
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const program })).executable;
+    let own = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args { loaded_executable: loaded }));
+    (own.executable, loaded)
+}
+
+/// The one result of `loaded` for `argument`, whose place nothing was in before.
+fn run(
+    loaded: *mut PJRT_LoadedExecutable,
+    options: *mut PJRT_ExecuteOptions,
+    argument: *mut PJRT_Buffer,
+) -> *mut PJRT_Buffer {
+    let arguments = [argument];
+    let mut results = [std::mem::MaybeUninit::<*mut PJRT_Buffer>::uninit()];
+    let mut done = [std::mem::MaybeUninit::<*mut PJRT_Event>::uninit()];
+    let (given, wanted) = (arguments.as_ptr(), results.as_mut_ptr().cast());
+    get!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: loaded,
+        options,
+        argument_lists: &raw const given,
+        num_devices: 1,
+        num_args: 1,
+        output_lists: &raw const wanted,
+        device_complete_events: done.as_mut_ptr().cast(),
+    }));
+    // SAFETY: the call succeeded, so it wrote both.
+    let (result, done) = unsafe { (results[0].assume_init(), done[0].assume_init()) };
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: done }));
+    result
+}
+
 #[test]
 fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     let client = open();
@@ -234,27 +275,14 @@ fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     };
 
     let argument = buffer(client, &[1.0, 2.5, -1.0], &[3], &[]);
-    let arguments = [argument];
-    let mut results = [null_mut::<PJRT_Buffer>()];
-    let mut done = [null_mut::<PJRT_Event>()];
     // SAFETY: options are numbers and pointers, all of which may be zero.
     let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
     options.struct_size = size_of::<PJRT_ExecuteOptions>();
-    let (given, wanted) = (arguments.as_ptr(), results.as_mut_ptr());
-    get!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
-        executable: loaded,
-        options: &raw mut options,
-        argument_lists: &raw const given,
-        num_devices: 1,
-        num_args: 1,
-        output_lists: &raw const wanted,
-        device_complete_events: done.as_mut_ptr(),
-    }));
-    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: done[0] }));
+    let result = run(loaded, &raw mut options, argument);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: argument }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
-    assert_eq!(values(results[0]), [2.0, 3.5, 0.0]);
-    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: results[0] }));
+    assert_eq!(values(result), [2.0, 3.5, 0.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: result }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
 
@@ -353,4 +381,150 @@ fn what_a_caller_leaves_out_is_not_read() {
     // SAFETY: the size says that nothing comes after it.
     let found = outcome(unsafe { API.0.Client_Devices.expect("a function")((&raw mut size).cast()) });
     assert_eq!(invalid(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+}
+
+/// Structs of an older caller end where it knows no more fields, in memory that ends there too.
+#[test]
+fn an_older_caller_gives_less() {
+    let client = open();
+    let refused = |outcome: Result<(), (c_int, String)>| {
+        assert_eq!(outcome.err().map(|(code, _)| code), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    };
+    let mut short = [size_of::<[usize; 2]>(), 0];
+    let program = short.as_mut_ptr().cast::<PJRT_Program>();
+    refused(ask!(Client_Compile(PJRT_Client_Compile_Args { client, program })).1);
+    let (executable, loaded) = add_one(client);
+    refused(ask!(Executable_OptimizedProgram(PJRT_Executable_OptimizedProgram_Args { executable, program })).1);
+    assert_eq!(short, [16, 0]);
+    let argument = buffer(client, &[1.0, 2.5, -1.0], &[3], &[]);
+    let host_layout = short.as_mut_ptr().cast::<PJRT_Buffer_MemoryLayout>();
+    refused(ask!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args { src: argument, host_layout })).1);
+
+    // Options that end with `launch_id` say nothing of arguments to keep.
+    const END: usize = offset_of!(PJRT_ExecuteOptions, non_donatable_input_indices);
+    let mut options = [0usize; END / size_of::<usize>()];
+    options[0] = END;
+    let result = run(loaded, options.as_mut_ptr().cast(), argument);
+    assert_eq!(values(result), [2.0, 3.5, 0.0]);
+    for buffer in [argument, result] {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+/// A buffer that is gone is ready with an error, whatever it was before, and stays on its device and in its client.
+#[test]
+fn buffers_say_where_they_are_and_when_they_are_gone() {
+    let (client, other) = (open(), open());
+    let code = |outcome: Result<(), (c_int, String)>| outcome.err().map(|(code, _)| code);
+    let device = |client, nth: usize| list(get!(Client_Devices(PJRT_Client_Devices_Args { client })).devices, 2)[nth];
+    let memory = |client, nth: usize| {
+        list(get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client })).addressable_memories, 2)[nth]
+    };
+    let first = buffer(client, &[1.0, 2.0], &[2], &[]);
+    for dst_device in [device(client, 0), device(other, 1)] {
+        let (_, found) = ask!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: first, dst_device }));
+        assert_eq!(code(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    }
+    for dst_memory in [memory(client, 0), memory(other, 1)] {
+        let (_, found) = ask!(Buffer_CopyToMemory(PJRT_Buffer_CopyToMemory_Args { buffer: first, dst_memory }));
+        assert_eq!(code(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    }
+    let dst_device = device(client, 1);
+    let second = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: first, dst_device })).dst_buffer;
+    assert_eq!(values(second), [1.0, 2.0]);
+
+    let before = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: first })).event;
+    get!(Buffer_Delete(PJRT_Buffer_Delete_Args { buffer: first }));
+    let after = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: first })).event;
+    get!(Event_Await(PJRT_Event_Await_Args { event: before }));
+    let (_, found) = ask!(Event_Await(PJRT_Event_Await_Args { event: after }));
+    assert_eq!(code(found), Some(PJRT_Error_Code_FAILED_PRECONDITION));
+    for event in [before, after] {
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event }));
+    }
+    for buffer in [first, second] {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    for client in [client, other] {
+        get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+    }
+}
+
+/// A caller writes only what it gives, and leaves the rest as its memory was.
+#[test]
+fn what_a_function_gives_is_not_read_before() {
+    use std::mem::MaybeUninit;
+    let event = get!(Event_Create(PJRT_Event_Create_Args {})).event;
+    let mut args = MaybeUninit::<PJRT_Event_IsReady_Args>::uninit();
+    let args = args.as_mut_ptr();
+    // SAFETY: these are all the inputs there are, and `is_ready` is written before it is read.
+    unsafe {
+        (&raw mut (*args).struct_size).write(size_of::<PJRT_Event_IsReady_Args>());
+        (&raw mut (*args).extension_start).write(null_mut());
+        (&raw mut (*args).event).write(event);
+        assert_eq!(outcome(API.0.Event_IsReady.expect("a function")(args)), Ok(()));
+        assert!(!(*args).is_ready);
+    }
+
+    /// Destroys the event that calls it.
+    unsafe extern "C" fn end(error: *mut PJRT_Error, event: *mut c_void) {
+        assert_eq!(outcome(error).map_err(|(code, _)| code), Err(PJRT_Error_Code_CANCELLED));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: event.cast() }));
+    }
+    get!(Event_OnReady(PJRT_Event_OnReady_Args { event, callback: Some(end), user_arg: event.cast() }));
+    get!(Event_Set(PJRT_Event_Set_Args {
+        event,
+        error_code: PJRT_Error_Code_CANCELLED,
+        error_message: c"no".as_ptr(),
+        error_message_size: 2,
+    }));
+}
+
+/// Elements may go backwards from the first, which then is inside the caller's memory.
+#[test]
+fn elements_are_written_backwards() {
+    let client = open();
+    let made = buffer(client, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], &[]);
+    let strides = [12i64, -4];
+    let mut layout = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            strides: PJRT_Buffer_MemoryLayout_Strides {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
+                extension_start: null_mut(),
+                byte_strides: strides.as_ptr(),
+                num_byte_strides: 2,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Strides,
+    };
+    let host_layout = &raw mut layout;
+    let asked = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args { src: made, host_layout }));
+    assert_eq!((asked.dst_size, asked.event.is_null()), (24, true));
+    let mut back = [0f32; 6];
+    let read = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+        src: made,
+        host_layout,
+        dst: back.as_mut_ptr().wrapping_add(2).cast(),
+        dst_size: 24,
+    }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: read.event }));
+    assert_eq!(back, [3.0, 2.0, 1.0, 6.0, 5.0, 4.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: made }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn every_code_comes_back() {
+    for code in PJRT_Error_Code_CANCELLED..=PJRT_Error_Code_UNAUTHENTICATED {
+        let event = get!(Event_Create(PJRT_Event_Create_Args {})).event;
+        get!(Event_Set(PJRT_Event_Set_Args { event, error_code: code, error_message: c"a".as_ptr(), error_message_size: 1 }));
+        let (_, found) = ask!(Event_Error(PJRT_Event_Error_Args { event }));
+        assert_eq!(found, Err((code, "a".into())));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event }));
+    }
 }

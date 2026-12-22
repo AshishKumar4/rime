@@ -128,7 +128,7 @@ impl Element {
     }
 
     /// Bits that an integer's value takes.
-    const fn width(self) -> u32 {
+    pub(crate) const fn width(self) -> u32 {
         match self {
             Pred => 1,
             S2 | U2 => 2,
@@ -326,10 +326,8 @@ impl Number {
     /// fraction, and into the nearest there is where it is too large for one.
     pub(crate) fn convert(self, from: Element, to: Element) -> Self {
         match (from.class(), to.class()) {
-            (_, Class::Complex) => {
-                let (re, im) = self.complex();
-                Self::Complex(re, im)
-            }
+            (Class::Complex, Class::Complex) => self,
+            (_, Class::Complex) => Self::Complex(self.convert(from, to.part()).float(), 0.0),
             (Class::Float | Class::Complex, Class::Float) => Self::Float(self.float()),
             (_, Class::Float) => {
                 let val = self.int();
@@ -467,6 +465,12 @@ mod tests {
         assert_eq!(convert(Number::Float(-1.0), F32, U32), Number::Int(0));
         assert_eq!(convert(Number::Int(-1), U64, F32), Number::Float(18_446_744_073_709_551_616.0));
         assert_eq!(convert(Number::Int(257), S32, U8), Number::Int(1));
+        // Just above halfway between two floats of 32 bits, which one of 64 bits does not hold.
+        let mut bytes = [0; 8];
+        Number::Int((1 << 60) + (1 << 36) + 1).convert(U64, C64).write(C64, &mut bytes);
+        let above = f32::from_bits(((1u64 << 60) as f32).to_bits() + 1);
+        assert_eq!(Number::read(C64, &bytes), Number::Complex(above.into(), 0.0));
+        assert_eq!(Number::Int(-1).convert(U64, C128), Number::Complex(18_446_744_073_709_551_616.0, 0.0));
         assert_eq!(convert(Number::Int(7), S32, S4), Number::Int(7));
         assert_eq!(convert(Number::Int(8), S32, S4), Number::Int(-8));
         assert_eq!(convert(Number::Float(0.5), F32, Pred), Number::Int(1));
