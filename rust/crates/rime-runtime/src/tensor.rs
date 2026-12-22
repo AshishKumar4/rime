@@ -1,12 +1,9 @@
-use std::sync::Arc;
-
-use cuda_core::bytemuck::{AnyBitPattern, NoUninit};
-use cuda_core::{
-    DeviceBuffer, DeviceCopy, RawDeviceBuffer, Stream, memcpy_htod_async, memset_d8_async,
-};
+use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
+use cuda_core::completion::retain_until_complete;
+use cuda_core::{DeviceBuffer, DeviceCopy, RawDeviceBuffer, memcpy_htod_async, memset_d8_async};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
-use crate::RuntimeError;
+use crate::{RuntimeError, Stream};
 
 /// Device memory with the element type and shape a kernel's ABI is checked against.
 ///
@@ -25,8 +22,10 @@ impl Tensor {
     /// [`RawDeviceBuffer::foreign`] holds its owner.
     ///
     /// # Safety
-    /// cuda-core's leases order only the work that takes them. Whatever else touches this memory,
-    /// such as the runtime it came from, must be ordered with every stream that uses the tensor.
+    /// - Whatever else uses this memory, such as the runtime it came from, must be ordered with
+    ///   every stream that uses the tensor. cuda-core's leases order only the work that takes them.
+    /// - Any bytes may be written to it. So no other live view of it may have a type that some
+    ///   bytes are not a value of, such as `bool`.
     pub unsafe fn from_storage(
         dtype: BufferDType,
         dims: &[u64],
@@ -64,25 +63,25 @@ impl Tensor {
         self.storage.cu_deviceptr() as usize
     }
 
-    /// Copies `data`, exactly the tensor's size, over its elements, in order on `stream`. A graph
-    /// that reads the tensor sees the new elements at its next launch on `stream`.
-    pub fn write<T: NoUninit>(&self, stream: &Arc<Stream>, data: &[T]) -> Result<(), RuntimeError> {
+    /// Puts a write of `data`, exactly the tensor's size, on `stream` without waiting for it.
+    pub fn write<T: NoUninit>(&self, stream: &mut Stream, data: &[T]) -> Result<(), RuntimeError> {
         check_host_type::<T>(self.contract.dtype)?;
         check_bytes(self.contract, self.storage.len_bytes(), size_of_val(data))?;
+        let stream = stream.raw();
         let lease = self.storage.acquire(stream, true, false)?;
+        // The device may read the source long after this returns, or after an error here, so it
+        // reads a copy that is kept until it is done.
+        let source: Vec<u8> = cast_slice(data).to_vec();
         let address = self.storage.cu_deviceptr();
-        // SAFETY: the storage holds exactly `data`, and `synchronize` keeps the borrow of `data`
-        // until the device has read it.
-        let copied = unsafe { memcpy_htod_async(address, data.as_ptr(), data.len(), stream) };
-        let finished = stream.synchronize();
-        if finished.is_err() {
-            // Nothing shows the device has stopped writing, so nothing may use the memory again.
-            std::mem::forget(lease);
-        }
-        Ok(copied.and(finished)?)
+        // SAFETY: the storage is as long as `source`, and both are kept until the copy completes.
+        let copied = unsafe { memcpy_htod_async(address, source.as_ptr(), source.len(), stream) };
+        let source_kept = retain_until_complete(source, stream);
+        lease.retain_until_complete(stream)?;
+        Ok(source_kept.and(copied)?)
     }
 
-    pub(crate) fn zero(&self, stream: &Arc<Stream>) -> Result<(), RuntimeError> {
+    pub(crate) fn zero(&self, stream: &mut Stream) -> Result<(), RuntimeError> {
+        let stream = stream.raw();
         let lease = self.storage.acquire(stream, true, false)?;
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
         // SAFETY: the storage is `bytes` long, and the lease holds it until the write completes.
@@ -94,14 +93,14 @@ impl Tensor {
     /// A copy of the elements, once `stream` has finished everything put on it so far.
     pub fn to_host<T: DeviceCopy + AnyBitPattern>(
         &self,
-        stream: &Stream,
+        stream: &mut Stream,
     ) -> Result<Vec<T>, RuntimeError> {
         check_host_type::<T>(self.contract.dtype)?;
         let elements = self.storage.len_bytes() / size_of::<T>();
         // SAFETY: the storage holds `elements` of `T`, and any bytes a kernel left are a valid `T`.
         let typed =
             unsafe { DeviceBuffer::<T>::from_storage_copy(self.storage.clone(), elements)? };
-        Ok(typed.to_host_vec(stream)?)
+        Ok(typed.to_host_vec(stream.raw())?)
     }
 }
 
@@ -143,7 +142,7 @@ pub(crate) fn contract(
     let mut contract = BufferContract {
         dtype,
         rank: dims.len() as u8,
-        dims: [1; 4],
+        dims: [0; 4],
     };
     if dims.is_empty() || dims.contains(&0) {
         return Err(shape());

@@ -9,21 +9,27 @@ pools, access tracking and graph replay; this crate adds the kernels and the che
 
 | `unsafe` in the public API | The caller promises |
 | --- | --- |
-| `Kernel::load`, `Kernel::load_ptx` | In every launch the image's ABI accepts, its code touches only the buffers that launch describes. |
-| `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live, and stay live while `owner` does. |
-| `Tensor::from_storage` | Whatever else uses the memory is ordered with the streams that use the tensor. |
+| `Kernel::load`, `Kernel::load_ptx` | The image is whole, and in every launch its ABI accepts, its code stays within the buffers the launch describes, writes only results, and has no data races. |
+| `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live while `owner` is. A borrowed stream is one stream on every thread, is not recording a graph, and is left alone while a call here uses it. |
+| `Tensor::from_storage` | Other users of the memory are ordered with the streams that use the tensor, and accept any bytes written to it. |
 
-Launching is safe. cuda-async asks for four things of a raw launch, and `Kernel::launch` gives each one:
+Launching is safe. cuda-async asks for four things of a raw launch, and each has one owner here:
 
 | A raw launch needs | Where it comes from |
 | --- | --- |
 | Parameters that match the kernel's signature | `FormalKernelAbi::eval_launch`, from the buffers' types and shapes |
 | A legal grid, block, cluster and shared memory size | The same evaluation, and the ABI's own constants |
-| Buffers that outlive the work | The launch holds them; cuda-async keeps them until the work, or the graph, is done |
-| No forbidden overlap or race | `validate_runtime_buffer_aliases` on the real addresses; cuda-core's leases between streams |
+| Buffers that outlive the work | The submission takes every buffer before its first write, and keeps them until the work is done |
+| No forbidden overlap or race | `validate_runtime_buffer_aliases` on the real addresses; cuda-core's leases between streams; `&mut Stream` within one |
 
-Two streams that use one buffer are not ordered for you. If the other stream's work is unfinished, the
-launch fails with `CUDA_ERROR_NOT_READY` instead of racing it.
+Two choices keep cuda-async's own sharp edges out of reach:
+
+- **A `Stream` never gives out its CUDA handle, and every submission borrows it mutably.** cuda-async lets
+  threads share a stream, so two launches that each zero a result and then add into it could interleave.
+- **A graph is recorded on a stream made for it alone.** CUDA records whatever reaches a recording stream,
+  so work from elsewhere on a shared one would join the graph without the graph keeping its buffers.
+
+So a `Launch` is not a cuda-async operation, and cannot be awaited as one.
 
 ## Building and testing
 

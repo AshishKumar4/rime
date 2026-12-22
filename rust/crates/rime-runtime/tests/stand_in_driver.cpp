@@ -2,8 +2,8 @@
 // struct that differs from CUDA's does not build.
 //
 // Memory is host memory. Work runs, in order, when it is put on a stream, and is written to a journal
-// the tests read. A held stream reports its work as unfinished. A kernel launch computes nothing: it
-// is journalled with the exact bytes of its parameters.
+// the tests read. A held stream leaves its work undone until the stream is finished or waited for. A
+// kernel launch computes nothing: it is journalled with the exact bytes of its parameters.
 #include <cuda.h>
 
 #include <algorithm>
@@ -15,6 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -24,7 +25,7 @@ using Op = std::function<void()>;
 struct Stream {
     uint64_t submitted = 0, completed = 0;
     bool held = false, capturing = false;
-    std::vector<Op> captured;
+    std::vector<Op> captured, waiting;
 };
 struct Event {
     Stream* stream = nullptr;
@@ -78,15 +79,20 @@ void note(const T&... parts) {
 Stream* of(CUstream handle) { return reinterpret_cast<Stream*>(handle); }
 uint64_t id(const void* handle) { return reinterpret_cast<uint64_t>(handle); }
 
+void finish(Stream* stream) {
+    for (const Op& op : std::exchange(stream->waiting, {})) op();
+    stream->completed = stream->submitted;
+}
+
 CUresult submit(CUstream handle, Op op) {
     Stream* stream = of(handle);
     if (stream->capturing) {
         stream->captured.push_back(std::move(op));
         return CUDA_SUCCESS;
     }
-    op();
     ++stream->submitted;
-    if (!stream->held) stream->completed = stream->submitted;
+    stream->waiting.push_back(std::move(op));
+    if (!stream->held) finish(stream);
     return CUDA_SUCCESS;
 }
 
@@ -111,7 +117,6 @@ void release(CUdeviceptr address) {
     if (!block.live) note("double-free ", address);
     block.live = false;
     std::memset(reinterpret_cast<void*>(address), 0xDD, block.bytes);
-    note("free ", address);
 }
 
 // The entry points of PTX text, with the size and alignment of each parameter.
@@ -197,7 +202,7 @@ void stand_in_hold(CUstream stream) {
 void stand_in_finish(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = false;
-    of(stream)->completed = of(stream)->submitted;
+    finish(of(stream));
 }
 // A context and a stream some other runtime made.
 CUcontext stand_in_host_context() { return reinterpret_cast<CUcontext>(&host_context); }
@@ -257,7 +262,7 @@ CUresult CUDAAPI cuStreamDestroy(CUstream stream) {
 CUresult CUDAAPI cuStreamSynchronize(CUstream stream) {
     Guard guard(lock);
     if (of(stream)->capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
-    of(stream)->completed = of(stream)->submitted;
+    finish(of(stream));
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuStreamQuery(CUstream stream) {
@@ -289,7 +294,7 @@ CUresult CUDAAPI cuEventQuery(CUevent handle) {
 CUresult CUDAAPI cuEventSynchronize(CUevent handle) {
     Guard guard(lock);
     auto* event = reinterpret_cast<Event*>(handle);
-    if (event->stream) event->stream->completed = std::max(event->stream->completed, event->position);
+    if (event->stream) finish(event->stream);
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuEventDestroy(CUevent event) {
@@ -310,13 +315,14 @@ CUresult CUDAAPI cuMemPoolDestroy(CUmemoryPool pool) {
 CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool, CUstream stream) {
     Guard guard(lock);
+    // CUDA would give the graph this memory. The runtime must never let that happen.
     if (of(stream)->capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
-    ++of(stream)->submitted;
-    if (!of(stream)->held) of(stream)->completed = of(stream)->submitted;
-    return allocate(out, bytes);
+    CUresult allocated = allocate(out, bytes);
+    return allocated == CUDA_SUCCESS ? submit(stream, [] {}) : allocated;
 }
 CUresult CUDAAPI cuMemFreeAsync(CUdeviceptr address, CUstream stream) {
     Guard guard(lock);
+    note("free ", address);
     return submit(stream, [=] { release(address); });
 }
 CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr address, unsigned char value, size_t bytes, CUstream stream) {

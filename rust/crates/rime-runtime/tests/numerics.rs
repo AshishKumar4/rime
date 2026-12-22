@@ -3,17 +3,12 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::{CLUSTERED, SPLIT_K, gemm, image, load, rmsnorm};
-use cuda_async::cuda_graph::CudaGraph;
-use cuda_async::device_operation::DeviceOp;
-use cuda_core::Stream;
 use rime_facts::TargetSm;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Gpu, Kernel, Scalar};
+use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Stream};
 
-fn device() -> (Gpu, Arc<Stream>, TargetSm) {
+fn device() -> (Gpu, Stream, TargetSm) {
     let gpu = Gpu::open(0).unwrap();
     let stream = gpu.stream().unwrap();
     let target = match gpu.context().compute_capability().unwrap() {
@@ -29,7 +24,7 @@ fn device() -> (Gpu, Arc<Stream>, TargetSm) {
 
 #[test]
 fn a_row_norm_computes_each_row() {
-    let (gpu, stream, target) = device();
+    let (gpu, mut stream, target) = device();
     const ROWS: usize = 3;
     const COLS: usize = 500;
     const EPS: f32 = 1e-3;
@@ -41,16 +36,18 @@ fn a_row_norm_computes_each_row() {
         .collect();
     let shape = [ROWS as u64, COLS as u64];
     let x = gpu
-        .from_host(&stream, BufferDType::F32, &shape, &values)
+        .from_host(&mut stream, BufferDType::F32, &shape, &values)
         .unwrap();
-    let y = gpu.zeros(&stream, BufferDType::F32, &shape).unwrap();
-    let mean_square = gpu.zeros(&stream, BufferDType::F32, &shape[..1]).unwrap();
+    let y = gpu.zeros(&mut stream, BufferDType::F32, &shape).unwrap();
+    let mean_square = gpu
+        .zeros(&mut stream, BufferDType::F32, &shape[..1])
+        .unwrap();
     let launch = norm.launch(&[&x], &[&y, &mean_square], &[Scalar::F32(EPS)]);
-    launch.unwrap().sync_on(&stream).unwrap();
+    stream.run(launch.unwrap()).unwrap();
 
     let (y, mean_square) = (
-        y.to_host::<f32>(&stream).unwrap(),
-        mean_square.to_host::<f32>(&stream).unwrap(),
+        y.to_host::<f32>(&mut stream).unwrap(),
+        mean_square.to_host::<f32>(&mut stream).unwrap(),
     );
     for (row, x) in values.chunks(COLS).enumerate() {
         let sum: f64 = x.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
@@ -73,7 +70,7 @@ fn a_row_norm_computes_each_row() {
 /// from a graph after its input changes.
 #[test]
 fn a_matrix_product_is_exact_launched_and_replayed() {
-    let (gpu, stream, target) = device();
+    let (gpu, mut stream, target) = device();
     for shape @ [m, n, k] in [SPLIT_K, CLUSTERED] {
         let k_len = k as usize;
         // Integers from -3 to 3, a different matrix for each seed.
@@ -95,31 +92,29 @@ fn a_matrix_product_is_exact_launched_and_replayed() {
         };
 
         let (first, second, right) = (matrix(m, 1), matrix(m, 4), matrix(n, 2));
-        let upload = |rows, values: &[i32]| {
-            gpu.from_host(&stream, BufferDType::Bf16, &[rows, k], &bf16(values))
+        let mut upload = |rows, values: &[i32]| {
+            gpu.from_host(&mut stream, BufferDType::Bf16, &[rows, k], &bf16(values))
                 .unwrap()
         };
         let (a, b) = (upload(m, &first), upload(n, &right));
-        let y = gpu.zeros(&stream, BufferDType::F32, &[m, n]).unwrap();
+        let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
         let kernel = load(&gpu, &gemm(target, shape));
 
-        kernel
-            .launch(&[&a, &b], &[&y], &[])
-            .unwrap()
-            .sync_on(&stream)
+        stream
+            .run(kernel.launch(&[&a, &b], &[&y], &[]).unwrap())
             .unwrap();
         assert!(
-            y.to_host::<f32>(&stream).unwrap() == product(&first, &right),
+            y.to_host::<f32>(&mut stream).unwrap() == product(&first, &right),
             "{shape:?}"
         );
 
         let launch = kernel.launch(&[&a, &b], &[&y], &[]).unwrap();
-        let graph = CudaGraph::scope(&stream, |scope| scope.record(launch)).unwrap();
+        let mut graph = gpu.record(vec![launch]).unwrap();
         for left in [&second, &first] {
-            a.write(&stream, &bf16(left)).unwrap();
-            graph.launch().sync_on(&stream).unwrap();
+            a.write(&mut stream, &bf16(left)).unwrap();
+            stream.replay(&mut graph).unwrap();
             assert!(
-                y.to_host::<f32>(&stream).unwrap() == product(left, &right),
+                y.to_host::<f32>(&mut stream).unwrap() == product(left, &right),
                 "{shape:?}"
             );
         }

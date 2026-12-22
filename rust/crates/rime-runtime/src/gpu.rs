@@ -4,13 +4,12 @@ use std::sync::Arc;
 use cuda_async::device_context::with_device;
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
-    Context, DriverError, ForeignOwner, MemPool, RawDeviceBuffer, Stream, malloc_from_pool_async,
-    sys,
+    Context, DriverError, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async, sys,
 };
 use rime_ptx::codegen::tma::BufferDType;
 
-use crate::RuntimeError;
-use crate::tensor::{Tensor, contract};
+use crate::tensor::contract;
+use crate::{Graph, Launch, RuntimeError, Stream, Tensor};
 
 /// A CUDA device: its context, and the memory pool [`Tensor`]s are allocated from.
 #[derive(Clone, Debug)]
@@ -57,30 +56,38 @@ impl Gpu {
         &self.pool
     }
 
-    pub fn stream(&self) -> Result<Arc<Stream>, RuntimeError> {
-        Ok(self.context.new_stream()?)
+    pub fn stream(&self) -> Result<Stream, RuntimeError> {
+        Ok(Stream::new(self.context.new_stream()?))
     }
 
     /// Another runtime's stream, used in place: work put on it here runs in order with that
     /// runtime's own. `owner` is kept until nothing here needs it.
     ///
     /// # Safety
-    /// `stream` must be a live stream of this device's context, and must stay live while `owner`
-    /// does.
+    /// `stream` must be a stream of this device's context, live while `owner` is, and the same
+    /// stream on every thread, so not `CU_STREAM_PER_THREAD`. While a call here uses it, nothing
+    /// else may put work on it, and it must not be recording a graph.
     pub unsafe fn borrow_stream(
         &self,
         stream: *mut c_void,
         owner: Arc<dyn ForeignOwner>,
-    ) -> Arc<Stream> {
-        // SAFETY: the caller's promise is this function's own.
-        unsafe { Stream::borrow_with_owner(stream, &self.context, owner) }
+    ) -> Stream {
+        // SAFETY: the caller's promise covers this function's.
+        let raw = unsafe { cuda_core::Stream::borrow_with_owner(stream, &self.context, owner) };
+        Stream::new(raw)
+    }
+
+    /// Records `launches`, in order, into a graph that [`Stream::replay`] runs as one submission.
+    /// None of them runs now.
+    pub fn record(&self, launches: Vec<Launch>) -> Result<Graph, RuntimeError> {
+        Graph::record(&self.context, launches)
     }
 
     /// A tensor of zeros, ready for work on `stream`. Another stream can use it once `stream` has
-    /// reached this point; before that its launch fails with `CUDA_ERROR_NOT_READY`.
+    /// reached this point.
     pub fn zeros(
         &self,
-        stream: &Arc<Stream>,
+        stream: &mut Stream,
         dtype: BufferDType,
         dims: &[u64],
     ) -> Result<Tensor, RuntimeError> {
@@ -92,7 +99,7 @@ impl Gpu {
     /// A tensor holding a copy of `data`, which must be exactly its size.
     pub fn from_host<T: NoUninit>(
         &self,
-        stream: &Arc<Stream>,
+        stream: &mut Stream,
         dtype: BufferDType,
         dims: &[u64],
         data: &[T],
@@ -106,11 +113,12 @@ impl Gpu {
     /// that write's lease keeps other streams off it until then.
     fn allocate(
         &self,
-        stream: &Arc<Stream>,
+        stream: &mut Stream,
         dtype: BufferDType,
         dims: &[u64],
     ) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
+        let stream = stream.raw();
         if stream.context() != &self.context {
             return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
         }

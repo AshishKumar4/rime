@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use cuda_async::device_context::with_default_device_policy;
-use cuda_async::device_future::DeviceFuture;
-use cuda_async::device_operation::{DeviceOp, ExecutionContext, GraphNode};
+use cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cuda_async::error::DeviceError;
 use cuda_async::launch::{AsyncKernelLaunch, AsyncKernelLaunchBuilder};
-use cuda_core::{Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async};
+use cuda_core::{
+    Context, DriverError, Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async, sys,
+};
 use rime_facts::TargetSm;
 use rime_ffi::bundle::ImageEntry;
 use rime_ffi::tma_encode::encode_tma_tiled;
@@ -50,9 +50,14 @@ impl Kernel {
     /// Loads a kernel from a bundle, after checking its digests and that it can run on `gpu`.
     ///
     /// # Safety
-    /// In every launch the ABI in its record accepts, the image's code must take those parameters
-    /// and touch no memory beyond the buffers they describe. The digests show the image is intact,
-    /// not that its author kept that promise.
+    /// The image must be a whole cubin, as `ptxas` wrote it. In every launch the ABI in its record
+    /// accepts, whatever its buffers hold, its code must:
+    /// - take the parameters the ABI lists;
+    /// - read and write nothing outside the buffers they describe;
+    /// - write no argument, but for one the ABI lets a result share;
+    /// - be free of data races.
+    ///
+    /// The digests show the image is the one its author made, not that these are true of it.
     pub unsafe fn load(gpu: &Gpu, image: &ImageEntry) -> Result<Self, RuntimeError> {
         image.verify()?;
         let record = &image.record;
@@ -66,7 +71,7 @@ impl Kernel {
     /// Loads a kernel from the PTX `rime-ptx` emitted, which the driver compiles for `gpu`.
     ///
     /// # Safety
-    /// As for [`load`](Self::load): the PTX must honour the ABI beside it.
+    /// As for [`load`](Self::load), of the PTX and the ABI beside it.
     pub unsafe fn load_ptx(gpu: &Gpu, kernel: &GeneratedKernel) -> Result<Self, RuntimeError> {
         let abi = &kernel.formal_abi;
         verify_ptx_header_matches_abi(&kernel.ptx_text, &kernel.symbol, abi)
@@ -100,8 +105,8 @@ impl Kernel {
     /// One launch reading `args` and writing `rets`, both in the ABI's order. `scalars` are the
     /// parameters the ABI leaves open, in order; it derives the others from the shapes.
     ///
-    /// Nothing runs yet. The launch is a [`DeviceOp`]: run it with `sync_on(&stream)`, await it,
-    /// or record it into a [`CudaGraph`](cuda_async::cuda_graph::CudaGraph).
+    /// Nothing runs yet: [`Stream::run`](crate::Stream::run) runs the launch, and
+    /// [`Gpu::record`] records it into a graph.
     pub fn launch(
         &self,
         args: &[&Tensor],
@@ -130,12 +135,6 @@ impl Kernel {
         .map_err(RuntimeError::Aliasing)?;
 
         let mut builder = AsyncKernelLaunchBuilder::new(self.function.clone());
-        for tensor in args {
-            builder.retain_buffer(tensor.storage().clone(), false);
-        }
-        for tensor in rets {
-            builder.retain_buffer(tensor.storage().clone(), true);
-        }
         for binding in certified.bindings() {
             match *binding {
                 KernelParamBinding::DeviceArg(index) => {
@@ -168,11 +167,17 @@ impl Kernel {
         };
         // SAFETY: whoever loaded the kernel promised its code honours `abi`. `eval_launch` derived
         // the grid and every parameter from that ABI and these buffers; block, cluster and shared
-        // memory are the ABI's own; the builder holds every buffer the parameters point into; and
-        // none of them overlap in a way the ABI forbids.
+        // memory are the ABI's own; none of the buffers overlap in a way the ABI forbids; and
+        // `enqueue`, the only way to run this, first has the submission keep them all.
         let kernel = unsafe { builder.finalize_unchecked(config) };
+        let held = |tensors: &[&Tensor], written: bool| -> Vec<(RawDeviceBuffer, bool)> {
+            let storage = |tensor: &&Tensor| (tensor.storage().clone(), written);
+            tensors.iter().map(storage).collect()
+        };
         let zeroed = self.abi.zeroed_ret_indices.iter();
         Ok(Launch {
+            context: self.function.context().clone(),
+            buffers: [held(args, false), held(rets, true)].concat(),
             zeroed: zeroed
                 .map(|&index| rets[index as usize].storage().clone())
                 .collect(),
@@ -199,39 +204,31 @@ impl Kernel {
 #[must_use = "a launch does nothing until it is run or recorded"]
 #[derive(Debug)]
 pub struct Launch {
+    context: Arc<Context>,
+    /// Every buffer, and whether the kernel writes it.
+    buffers: Vec<(RawDeviceBuffer, bool)>,
     /// Results the kernel adds into, so they must start at zero.
     zeroed: Vec<RawDeviceBuffer>,
     kernel: AsyncKernelLaunch<'static>,
 }
 
-impl DeviceOp for Launch {
-    type Output = ();
-
-    unsafe fn execute(self, context: &ExecutionContext) -> Result<(), DeviceError> {
+impl Launch {
+    /// Puts the launch on the stream of `context`, or records it if that stream is recording.
+    pub(crate) fn enqueue(self, context: &ExecutionContext) -> Result<(), DeviceError> {
         let stream = context.get_cuda_stream();
+        // Whatever can refuse the launch comes before its first write.
+        if &self.context != stream.context() {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
+        }
+        for (storage, written) in self.buffers {
+            context.retain_buffer(storage, written)?;
+        }
         for storage in self.zeroed {
-            let (address, bytes) = (storage.cu_deviceptr(), storage.len_bytes());
-            context.retain_buffer(storage, true)?;
-            // SAFETY: `context` now holds the storage, whose size this is, until `stream` is done.
-            unsafe { memset_d8_async(address, 0, bytes, stream) }?;
+            // SAFETY: this is the storage's size, and `context` keeps it until `stream` is done.
+            unsafe { memset_d8_async(storage.cu_deviceptr(), 0, storage.len_bytes(), stream) }?;
         }
-        // SAFETY: the caller's promise about `context` is this function's own.
+        // SAFETY: `context` keeps every buffer the parameters point into until `stream` is done.
         unsafe { self.kernel.execute(context) }
-    }
-}
-
-/// A launch allocates nothing: a replay writes the same zeros and runs the same kernel.
-impl GraphNode for Launch {}
-
-impl IntoFuture for Launch {
-    type Output = Result<(), DeviceError>;
-    type IntoFuture = DeviceFuture<(), Self>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        match with_default_device_policy(|policy| self.schedule(policy)) {
-            Ok(Ok(future)) => future,
-            Ok(Err(error)) | Err(error) => DeviceFuture::failed(error),
-        }
     }
 }
 
