@@ -6,7 +6,7 @@
 //! mechanically from `NvidiaTargetFacts` (`rime-facts`) and proved unbounded in Lean 4
 //! (`Rime/Ptx/Gemm.lean`).
 
-use crate::codegen::abi::CUDA_MAX_GRID_Z;
+use crate::codegen::abi::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
@@ -1674,11 +1674,8 @@ fn gemv_takes_tile(req: GemmPlanRequest, block_k: u32) -> bool {
     if block_k > 256 {
         return false;
     }
-    let run = if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8) {
-        32
-    } else {
-        16
-    };
+    let mx = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8);
+    let run = if mx { 32 } else { 16 };
     (req.requested_tile_n == 0 || req.requested_tile_n == 16)
         && block_k >= 16
         && block_k.is_multiple_of(run)
@@ -1728,8 +1725,10 @@ fn plan_splitk_gemv(
     } else {
         split_parts(tiles, k_steps, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(4))
     };
+    let launches = can_launch(n_tiles as u64, req.m, splits);
     // A merge has parts to bring together.
-    let runs = if splits == 1 { !req.kind.is_gemv_merge() } else { numbers_splits(tiles, splits) };
+    let merges = splits > 1 || !req.kind.is_gemv_merge();
+    let runs = launches && merges;
     if !runs {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -1790,7 +1789,12 @@ fn linear_ce_summary_scratch_bytes(
 /// waits for a load as well.
 pub const PARTS_MERGED_AT_ONCE: u32 = 8;
 
-/// Whether a launch can number `splits` parts of each of `tiles` tiles: along one of its axes, and all of them in 32 bits.
+/// Whether CUDA launches `x` by `y` by `z` blocks.
+const fn can_launch(x: u64, y: u32, z: u32) -> bool {
+    x <= CUDA_MAX_GRID_X as u64 && y <= CUDA_MAX_GRID_Y && z <= CUDA_MAX_GRID_Z
+}
+
+/// Whether a kernel can number `splits` parts of each of `tiles` tiles: along one axis of a launch, and all in 32 bits.
 fn numbers_splits(tiles: u64, splits: u32) -> bool {
     splits <= CUDA_MAX_GRID_Z && tiles.saturating_mul(splits as u64) <= u32::MAX as u64
 }
@@ -2092,6 +2096,16 @@ fn gemm_grid(
         k_tiles,
         output_steps(req.dtype, tile_m, tile_n, tile_k),
     )?;
+    // Blocks take a tile each, or as many as are at work share all tiles.
+    let of_tiles = !req.kind.is_grouped() && (req.uses_clc || !persistent);
+    let launches = if of_tiles {
+        can_launch(tiles_n as u64 * cluster_ctas as u64, tiles_m, splits)
+    } else {
+        can_launch(active_ctas as u64, 1, 1)
+    };
+    if !launches {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let band = if is_tgmm || req.kind.is_linear_ce() {
         1
     } else {

@@ -2284,7 +2284,7 @@ mod tests {
             false,
         );
         assert!(gemv1.use_pdl);
-        assert_eq!(gemv1.grid_dims, [4, 16, 1]);
+        assert_eq!(gemv1.grid_dims, [16, 4, 1]);
         assert_eq!(
             Stage4GemmPlan::decode(&gemv1_plan.backend_config)
                 .unwrap()
@@ -2306,7 +2306,7 @@ mod tests {
             vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
             false,
         );
-        assert_eq!(gemv4.grid_dims, [8, 16, 4]);
+        assert_eq!(gemv4.grid_dims, [16, 8, 4]);
         let (merge_plan, gemv_merge) = plan_and_compile(
             COMPOSITE_SPLITK_GEMV_MERGE,
             b300,

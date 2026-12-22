@@ -5015,6 +5015,20 @@ mod tests {
             requested_splits: 0,
         };
 
+        // What a plan admits can be launched: tiles of columns go along the axis with the most room, rows along another.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let plan = |req: GemmPlanRequest| derive_gemm_plan(req, facts);
+        let sized = |m: u32, n: u32| GemmPlanRequest { m, n, requested_splits: 2, ..base };
+        assert!(plan(sized(1, 1 << 20)).is_ok());
+        assert!(plan(sized(65_535, 64)).is_ok());
+        assert!(plan(sized(65_536, 64)).is_err());
+        // A split may not end within a block of 32 elements that share a scale.
+        for scale_mode in [GemmScaleMode::BlockScaledMxFp8, GemmScaleMode::WeightOnlyMxFp8] {
+            let blocks = |tile_k| GemmPlanRequest { scale_mode, requested_tile_k: tile_k, ..sized(3, 32) };
+            assert!(plan(blocks(32)).is_ok(), "{scale_mode:?}");
+            assert!(plan(blocks(16)).is_err(), "{scale_mode:?}");
+        }
+
         // 1. K in parts, then merged: more parts than steps, 11 parts of 19 steps, and the same with gated halves.
         let (m, out_n) = (3usize, 20usize);
         for (epilogue, k, splits, tile_k) in [
@@ -5045,7 +5059,7 @@ mod tests {
             assert_eq!(k_sp.smem_bytes, 0);
             let sp_res = run_ptx_grid_3d(
                 &k_sp.ptx_text,
-                [m as u32, out_n.div_ceil(16) as u32, splits as u32],
+                [out_n.div_ceil(16) as u32, m as u32, splits as u32],
                 k_sp.threads_per_block,
                 0,
                 &[
@@ -5133,7 +5147,7 @@ mod tests {
         .unwrap();
         let rt_res = run_ptx_grid_3d(
             &k_rt.ptx_text,
-            [m_out as u32, (out_n as u32).div_ceil(16), 1],
+            [(out_n as u32).div_ceil(16), m_out as u32, 1],
             k_rt.threads_per_block,
             0,
             &[
@@ -5203,7 +5217,7 @@ mod tests {
             for (x_at, w_at) in [(0, 0), (2, 0), (0, 2)] {
                 let res_192 = run_ptx_grid_3d(
                     &k_192_sp1.ptx_text,
-                    [m192 as u32, 1, 1],
+                    [1, m192 as u32, 1],
                     k_192_sp1.threads_per_block,
                     0,
                     &[
@@ -5336,7 +5350,7 @@ mod tests {
             // 5a. `splits = 1` routed bias with dropped routes `-1` and `G`.
             let sp1_res = run_ptx_grid_3d(
                 &k_r_bias_sp1.ptx_text,
-                [mob as u32, 1, 1],
+                [1, mob as u32, 1],
                 k_r_bias_sp1.threads_per_block,
                 0,
                 &[
@@ -5382,7 +5396,7 @@ mod tests {
             .unwrap();
             let sp2_res = run_ptx_grid_3d(
                 &k_r_sp2.ptx_text,
-                [mob as u32, 1, 2],
+                [1, mob as u32, 2],
                 k_r_sp2.threads_per_block,
                 0,
                 &[
