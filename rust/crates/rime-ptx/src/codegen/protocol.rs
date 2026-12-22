@@ -704,9 +704,8 @@ impl Audit<'_> {
             // where no CTA has had a second tile.
             let waits_more = more.phases > few.phases || more.meetings > few.meetings;
             if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < SHORT_RUNS[1]) {
-                let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
-                    .is_some_and(is_integer);
-                let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
+                let one_by_one = self.free[i].stated_tile().is_some() || self.steers(self.free[i].at);
+                let scale = if one_by_one { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             if more.phases < REPEATED_PHASES && (more.phases != few.phases || more.trip > few.trip) {
@@ -751,6 +750,17 @@ impl Audit<'_> {
         }
         let text = |pc| self.program.text(pc);
         Ok(self.coverage.pipelines.defects(self.abi.smem_bytes, self.facts.max_smem_bytes, text))
+    }
+
+    /// Whether a kernel goes through `at` an element at a time: through an integer operand, or through groups, which one
+    /// of offsets tells apart.
+    fn steers(&self, at: DimRef) -> bool {
+        let integers = |spec: &FormalBufferSpec| dtype_of(self.abi, spec).is_some_and(is_integer);
+        let offsets = |rule: &DimConstraint| {
+            matches!(rule, DimConstraint::AddArgDim { arg, dim, .. } if arg_dim(*arg, *dim) == at)
+        };
+        integers(spec_of(self.abi, at))
+            || self.abi.arg_specs.iter().any(|spec| integers(spec) && spec.dims[..rank_of(spec)].iter().any(offsets))
     }
 
     /// Launches with `tiles` tiles along the free dimension `i` and one along the others; how far they got.
