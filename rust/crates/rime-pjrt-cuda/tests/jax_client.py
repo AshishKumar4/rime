@@ -1,11 +1,11 @@
-"""Runs JAX programs on a GPU through the plugin, and compares with the same computed by NumPy.
+"""Runs JAX programs on a GPU through the plugin, and compares with the same computed by NumPy, or by JAX on the CPU.
 
     PJRT_NAMES_AND_LIBRARY_PATHS=rime_cuda:target/release/librime_pjrt_cuda.so python jax_client.py
 """
 
 import os
 
-os.environ["JAX_PLATFORMS"] = "rime_cuda"
+os.environ["JAX_PLATFORMS"] = "rime_cuda,cpu"
 
 import jax
 import jax.numpy as jnp
@@ -98,12 +98,171 @@ for _ in range(3):
 near(state, y)
 np.testing.assert_array_equal(np.asarray(kept), x)
 
-# What Rime has no kernel for is said by name, and leaves the device usable.
+
+
+# --- everything else is loops over elements, compared with JAX on the CPU -------------------------------------------
+
+CPU = jax.devices("cpu")[0]
+
+
+def same(function, *args, by=1e-5):
+    """Runs `function` on the GPU and on the CPU, and returns what the GPU computed."""
+    found = jax.jit(function)(*args)
+    with jax.default_device(CPU):
+        wanted = jax.jit(function)(*args)
+    for one, other in zip(jax.tree.leaves(found), jax.tree.leaves(wanted), strict=True):
+        assert (one.dtype, one.shape) == (other.dtype, other.shape)
+        assert next(iter(one.devices())).platform != "cpu"
+        one, other = np.asarray(one), np.asarray(other)
+        if other.dtype == bool or np.issubdtype(other.dtype, np.integer):
+            np.testing.assert_array_equal(one, other)
+        else:
+            scale = by if other.dtype != BF16 and other.dtype != np.float16 else 0.01
+            np.testing.assert_allclose(one.astype(np.float64), other.astype(np.float64), rtol=scale, atol=scale)
+    return found
+
+
+def normal(seed, *shape, dtype=np.float32):
+    return np.random.default_rng(seed).standard_normal(shape).astype(dtype)
+
+
+def elementwise(x, y):
+    small = jnp.tanh(x)
+    return [
+        jnp.exp(x), jnp.log(jnp.abs(x)), jnp.sin(x), jnp.cos(x), jnp.tan(small), jnp.sqrt(jnp.abs(x)), lax.rsqrt(y * y + 1),
+        jnp.cbrt(x), jnp.expm1(x), jnp.log1p(jnp.abs(x)), jax.nn.sigmoid(x), jnp.floor(x), jnp.ceil(x), jnp.round(x),
+        jnp.sign(x), jnp.arctan2(x, y), jnp.abs(x) ** y, x / y, jnp.maximum(x, y), jnp.minimum(x, y), jnp.isfinite(x / 0),
+        jnp.where(x > y, x, y * 2), jnp.clip(x, -0.5, y), jax.nn.gelu(x), jax.nn.silu(y), x.astype(jnp.int32), x > y,
+    ]
+
+
+for dtype in np.float32, np.float16, BF16:
+    same(elementwise, normal(1, 9, 37, dtype=dtype), normal(2, 9, 37, dtype=dtype))
+
+
+def integers_too(x, y):
+    shift = (y & 7).astype(x.dtype)
+    nonzero = jnp.where(y == 0, 1, y)
+    results = [x + y, x - y, x * y, x // nonzero, x % nonzero, x & y, x | y, x ^ y, ~x, x << shift, x >> shift, x == y, x < y]
+    return [*results, jnp.maximum(x, y), lax.population_count(x), lax.clz(x), x.astype(jnp.float32), -x]
+
+
+for dtype in np.int32, np.uint32, np.int16, np.uint16, np.int8, np.uint8:
+    info = np.iinfo(dtype)
+    given = np.random.default_rng(3).integers(info.min, info.max, (2, 5, 33), dtype=dtype, endpoint=True)
+    same(integers_too, *given)
+
+
+def moved(x, start):
+    padded = jnp.pad(x, ((1, 2), (0, 3), (2, 0)), constant_values=7)
+    spread = lax.pad(x, jnp.float32(-1), ((1, -1, 2), (0, 0, 0), (-2, 1, 1)))
+    joined = jnp.concatenate([x, x[:, ::-1], x[:, 1:3] * 2], axis=1)
+    part = lax.dynamic_slice(x, (start, 0, start + 100), (2, 3, 4))
+    updated = lax.dynamic_update_slice(x, part + 1, (start, start, 0))
+    return [padded, spread, joined, part, updated, x.transpose(2, 0, 1), x.reshape(-1, 6)[::2, 1:], x[1, :, None] + x[:, 0]]
+
+
+same(moved, normal(4, 4, 5, 12), 1)
+
+
+def folded(x, y):
+    results = [x.sum(), x.sum(0), x.mean((1, 2)), x.max(1), x.min(), x.argmax(2), x.argmin(0), (x > 0).any(1), (x < 9).all()]
+    products = [jnp.einsum("bij,bkj->bik", x, y), jnp.einsum("bij,bij->", x, y), jnp.tensordot(x, y, 3), x[0] @ y[1].T]
+    return [*results, *products, jnp.prod(x[0, :2], 1), x.std(2), jax.nn.softmax(x), jax.nn.logsumexp(x, axis=1)]
+
+
+same(folded, normal(5, 3, 7, 40), normal(6, 3, 7, 40), by=3e-5)
+same(lambda x: [x.sum(), x.max(), (x * x).mean(1)], normal(7, 3, 5000), by=3e-5)
+
+
+# Loops whose turns are known, are not, or are none; loops in loops; branches.
+def looped(x, n):
+    known = lax.fori_loop(0, 5, lambda i, c: c * 0.5 + i, x)
+    unknown, turns = lax.while_loop(lambda c: jnp.abs(c[0]).max() > 0.1, lambda c: (c[0] * 0.7, c[1] + 1), (x, 0))
+    none = lax.while_loop(lambda c: c[1] > 100, lambda c: (c[0] * 2, c[1]), (x, n))[0]
+    swapped = lax.fori_loop(0, n, lambda i, c: (c[1], c[0] + c[1], c[2] + c[0].sum()), (x, x + 1, 0.0))
+    nested = lax.scan(lambda c, row: (c + lax.fori_loop(0, n, lambda j, d: d * 0.9 + j, row), c.max()), x[0], x)
+    chosen = [lax.cond(x[0, 0] > limit, lambda y: y * 2, lambda y: y[::-1], x) for limit in (-100, 100)]
+    switched = [lax.switch(n + i, [lambda y: y + 1, lambda y: y.max() - y, lambda y: y], x) for i in (-9, -2, 9)]
+    return known, unknown, turns, none, swapped, nested, chosen, switched
+
+
+same(looped, normal(8, 6, 11), 3)
+
+
+# A model of several layers, scanned over, and steps of training it in a loop.
+LAYERS, WIDTH, LENGTH, WORDS = 3, 16, 10, 24
+
+
+def block(x, layer):
+    def norm(x):
+        return x * lax.rsqrt(jnp.mean(x**2, -1, keepdims=True) + 1e-6)
+
+    query, key, value = (norm(x) @ layer[name] for name in ("query", "key", "value"))
+    scores = query @ key.mT / WIDTH**0.5
+    scores = jnp.where(jnp.tril(jnp.ones((LENGTH, LENGTH), bool)), scores, -1e9)
+    x = x + jax.nn.softmax(scores) @ value
+    return x + jax.nn.gelu(norm(x) @ layer["up"] + layer["bias"]) @ layer["down"]
+
+
+def loss(params, tokens):
+    words = jax.nn.one_hot(tokens, WORDS)
+    x = words[:, :-1] @ params["embed"]
+    x, _ = lax.scan(lambda x, layer: (block(x, layer), None), x, params["layers"])
+    logits = jax.nn.log_softmax(x @ params["embed"].T)
+    return -jnp.mean(jnp.sum(logits * words[:, 1:], -1))
+
+
+def train(params, batches):
+    def step(state, tokens):
+        params, first, second, count = state
+        value, grads = jax.value_and_grad(loss)(params, tokens)
+        count = count + 1
+        first = jax.tree.map(lambda m, g: 0.9 * m + 0.1 * g, first, grads)
+        second = jax.tree.map(lambda v, g: 0.99 * v + 0.01 * g * g, second, grads)
+
+        def update(p, m, v):
+            return p - 0.01 * (m / (1 - 0.9**count)) / (jnp.sqrt(v / (1 - 0.99**count)) + 1e-8)
+
+        return (jax.tree.map(update, params, first, second), first, second, count), value
+
+    zeros = jax.tree.map(jnp.zeros_like, params)
+    (params, *_), losses = lax.scan(step, (params, zeros, zeros, 0.0), batches)
+    return params, losses
+
+
+sizes = {"query": (WIDTH, WIDTH), "key": (WIDTH, WIDTH), "value": (WIDTH, WIDTH), "up": (WIDTH, 32), "down": (32, WIDTH)}
+layers = {name: normal(seed, LAYERS, *size) * 0.2 for seed, (name, size) in enumerate(sizes.items(), 20)}
+layers["bias"] = np.zeros((LAYERS, 32), np.float32)
+params = {"embed": normal(30, WORDS, WIDTH) * 0.2, "layers": layers}
+tokens = np.random.default_rng(31).integers(0, WORDS, (4, 2, LENGTH + 1))
+_, losses = same(train, params, tokens, by=2e-3)
+assert losses[-1] < losses[0]
+
+
+# Layers that use Rime's own kernels, in a loop.
+def deep(x, down, up):
+    def turn(x, layer):
+        y, square = rmsnorm(x)
+        return (y @ layer[0]) @ layer[1], square
+
+    return lax.scan(turn, x, (down, up))
+
+
+same(deep, normal(40, M, K, dtype=BF16), normal(41, 2, K, N, dtype=BF16) / 32, normal(42, 2, N, K, dtype=BF16) / 12)
+
+# What nothing computes is said by name, and leaves the device usable.
 try:
-    jax.jit(jnp.sin)(kept)
+    jax.jit(jnp.sort)(kept)
 except jax.errors.JaxRuntimeError as error:
-    assert "UNIMPLEMENTED" in str(error) and "sine of (128x1024xbf16)" in str(error), error
+    assert "UNIMPLEMENTED" in str(error) and "stablehlo.sort" in str(error), error
 else:
-    raise AssertionError("a sine was compiled")
+    raise AssertionError("a sort was compiled")
 near(rows(kept, right), x.astype(np.float64) @ right.T.astype(np.float64), 0.5)
+
+# Numbers of 64 bits.
+jax.config.update("jax_enable_x64", True)
+wide = np.random.default_rng(50).integers(-(2**62), 2**62, (2, 41))
+same(integers_too, *wide)
+same(lambda x, y: [x + y, x * y, x / y, jnp.sqrt(jnp.abs(x)), x.sum(), x.astype(jnp.float32), jnp.floor(x)], *normal(51, 2, 41, dtype=np.float64))
 print("JAX", jax.__version__, "ran on", jax.devices()[0].device_kind, "with", jax.devices()[0].client.platform_version)

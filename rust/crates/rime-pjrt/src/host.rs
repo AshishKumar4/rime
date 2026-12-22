@@ -141,8 +141,8 @@ impl Loaded for HostProgram {
             let results: Vec<Bytes> = match &step.action {
                 Action::Define(node) => eval::node(program, node, ins)?,
                 Action::Copy => ins,
-                Action::Launch(kernel) => {
-                    return Err(Error::internal(format!("the host was given a kernel, {}", kernel.name)));
+                Action::Launch(_) | Action::Zero | Action::Loop { .. } => {
+                    return Err(Error::internal("the host was given a program for a device"));
                 }
             };
             for (tensor, bytes) in step.writes.iter().zip(results) {

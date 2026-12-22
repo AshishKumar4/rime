@@ -1,22 +1,27 @@
 //! Turns a program into operations in an order that need not be kept, with a place for everything they compute.
 //!
-//! What a caller runs is `main` with its calls written out ([`flatten`]). On a device that runs Rime's kernels,
-//! composites Rime knows and plain matrix products stay whole and become kernels; the rest is their definition.
-//! [`rime_graph`] then finds which operations need their order and packs what only they see, and its checker
-//! accepts the plan before anything runs by it.
+//! What a caller runs is `main` with its calls written out ([`frames`]). On a device that runs Rime's kernels,
+//! composites Rime knows and plain matrix products become kernels of their own, and all else loops that are as few as
+//! there need to be ([`fuse`](crate::fuse)). A value that updates another is computed where that is, if nothing needs
+//! the other any more. [`rime_graph`] then finds which operations need their order and packs what only they see, and
+//! its checker accepts the plan before anything runs by it.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
+use rime_xla::loops::{Buffer, Loops};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
 use crate::eval::literal;
 use crate::fingerprint::fingerprint;
-use crate::kernel::{Found, Kernel};
+use crate::frames::{Doing, Frame, Turns, Work, frames};
+use crate::fuse::Fuser;
+use crate::kernel::Kernel;
 use crate::options::Options;
-use crate::program::{Composite, Node, Op, Program, Shape, Value};
+use crate::program::{Literal, Node, Op, Program, Shape, Value};
 
 /// What programs are compiled for.
 #[derive(Clone, Debug, Default)]
@@ -59,7 +64,7 @@ impl Compiled {
 pub struct Tensor {
     pub shape: Shape,
     /// What it holds before any step, unless that is up to the caller.
-    pub constant: Option<crate::program::Literal>,
+    pub constant: Option<Literal>,
 }
 
 impl Tensor {
@@ -70,20 +75,33 @@ impl Tensor {
 }
 
 /// One operation, or one kernel, and the tensors it works on.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Step {
     pub action: Action,
     pub reads: Vec<usize>,
     pub writes: Vec<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Action {
     /// Computed by its definition.
     Define(Node),
-    Launch(Box<Kernel>),
+    Launch(Arc<Kernel>),
     /// The one tensor it reads becomes the one it writes.
     Copy,
+    /// The one tensor it writes becomes all zeros.
+    Zero,
+    /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
+    /// nothing from one turn to the next.
+    Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
+}
+
+/// How long a loop goes on.
+#[derive(Clone, Copy, Debug)]
+pub enum Until {
+    Count(u32),
+    /// Until the one `U32` of this tensor is zero, which is looked at before each turn.
+    Zero(usize),
 }
 
 /// Compiles `program` for `target`.
@@ -102,8 +120,20 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
     }
     let fingerprint = to_hex(&fingerprint(&program, options, target));
-    let flat = flatten(program, target)?;
-    let mut compiled = place(flat, fingerprint)?;
+    let (mut program, mut without) = (program, BTreeSet::new());
+    let mut main = frames(&mut program, target.device.as_ref(), &mut without)?;
+    let mut same = HashMap::new();
+    if let Some(device) = &target.device {
+        let refused = BTreeSet::new();
+        let mut fuser = Fuser { program: &mut program, processors: device.sm_count, same, refused };
+        main = fuser.frame(main);
+        if !fuser.refused.is_empty() {
+            let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
+            return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
+        }
+        same = fuser.same;
+    }
+    let mut compiled = place(program, main, same, target.device.as_ref(), fingerprint)?;
     compiled.plan = rime_graph::plan(&compiled.graph).map_err(|why| match why {
         rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
         _ => Error::internal(format!("the program has no plan: {why}")),
@@ -113,241 +143,380 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     Ok(compiled)
 }
 
-/// `main` without its calls.
-struct Flat {
-    program: Program,
-    nodes: Vec<Placed>,
-    results: Vec<Value>,
-}
-
-/// An operation of `main`.
-struct Placed {
-    node: Node,
-    /// The values that its bodies know as `node.captures`, which are those of the function they were written in.
-    captured: Vec<Value>,
-    kernel: Option<Box<Kernel>>,
-}
-
-impl Placed {
-    fn reads(&self) -> impl Iterator<Item = &Value> {
-        self.node.operands.iter().chain(&self.captured)
-    }
-}
-
-/// Writes out the calls of `main`, and the composites that no kernel computes, until none is left.
-fn flatten(mut program: Program, target: &Target) -> Result<Flat, Error> {
-    /// Operations of one function still to be written out, with what its values are called outside.
-    struct Open {
-        nodes: std::vec::IntoIter<Node>,
-        names: HashMap<Value, Value>,
-        /// The function's results, and the values they become.
-        results: Vec<(Value, Value)>,
-    }
-    let main = program.body_of(program.main).clone();
-    let mut results = main.results;
-    let mut open = vec![Open { nodes: main.nodes.into_iter(), names: HashMap::new(), results: Vec::new() }];
-    let mut nodes = Vec::new();
-    // Values that are others by another name: what a call returns.
-    let mut same: HashMap<Value, Value> = HashMap::new();
-    let (mut refused, mut without) = (BTreeSet::new(), BTreeSet::new());
-    while let Some(around) = open.last_mut() {
-        let Some(mut node) = around.nodes.next() else {
-            for (inside, outside) in std::mem::take(&mut around.results) {
-                let named = around.names.get(&inside).copied().unwrap_or(inside);
-                same.insert(outside, same.get(&named).copied().unwrap_or(named));
-            }
-            open.pop();
-            continue;
-        };
-        let inside = open.len() > 1;
-        let Some(around) = open.last_mut() else {
-            break;
-        };
-        let outside = |value: &Value| {
-            let named = around.names.get(value).copied().unwrap_or(*value);
-            same.get(&named).copied().unwrap_or(named)
-        };
-        let captured = node.captures.iter().map(outside).collect();
-        node.operands = node.operands.iter().map(outside).collect();
-        // Each time a function is written out its values are new ones.
-        for value in node.results.iter_mut().filter(|_| inside) {
-            program.values.push(program.values[*value].clone());
-            let new = program.values.len() - 1;
-            around.names.insert(*value, new);
-            *value = new;
-        }
-        if let Some(device) = &target.device {
-            match Kernel::for_node(&program, &node, device)? {
-                Found::Kernel(kernel) => {
-                    nodes.push(Placed { node, captured, kernel: Some(kernel) });
-                    continue;
-                }
-                // Its definition may do without, and is what is refused where it does not.
-                Found::Nothing(why) => without.extend(why),
-            }
-        }
-        match node.op {
-            Op::Call { function } | Op::Composite(Composite { function, .. }) => {
-                let body = program.body_of(function).clone();
-                let names = body.args.iter().copied().zip(node.operands).collect();
-                let results = body.results.into_iter().zip(node.results).collect();
-                open.push(Open { nodes: body.nodes.into_iter(), names, results });
-            }
-            Op::Same => same.extend(node.results.into_iter().zip(node.operands)),
-            _ => {
-                if target.device.is_some() && !matches!(node.op, Op::Constant(_) | Op::Reshape | Op::Bitcast) {
-                    refused.insert(name_of(&program, &node));
-                }
-                nodes.push(Placed { node, captured, kernel: None });
-            }
-        }
-    }
-    if !refused.is_empty() {
-        let refused: Vec<String> = without.into_iter().chain(refused).collect();
-        return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
-    }
-    for value in &mut results {
-        *value = same.get(value).copied().unwrap_or(*value);
-    }
-    Ok(Flat { program, nodes, results })
-}
-
-/// An operation and its shapes, for whoever has to do without it.
-fn name_of(program: &Program, node: &Node) -> String {
-    let shapes = |values: &[Value]| -> String {
-        let shown = values.iter().map(|value| {
-            let Shape { element, dims } = &program.values[*value];
-            let dims: String = dims.iter().map(|size| format!("{size}x")).collect();
-            format!("{dims}{element}")
-        });
-        shown.collect::<Vec<_>>().join(", ")
-    };
-    let op = format!("{:?}", node.op);
-    let op = op.split([' ', '{', '(']).next().unwrap_or_default().to_lowercase();
-    let op = match &node.op {
-        Op::Unary(op) => format!("{op:?}").to_lowercase(),
-        Op::Binary(op) => format!("{op:?}").to_lowercase(),
-        _ => op,
-    };
-    format!("{op} of ({}) into ({})", shapes(&node.operands), shapes(&node.results))
-}
-
 /// Gives every value that is used a tensor, and says what each step does with them.
-fn place(flat: Flat, fingerprint: String) -> Result<Compiled, Error> {
-    let Flat { program, mut nodes, results } = flat;
-    // What no result needs is not computed.
-    let mut needed: BTreeSet<Value> = results.iter().copied().collect();
-    let mut used = Vec::with_capacity(nodes.len());
-    for placed in nodes.iter().rev() {
-        let use_it = placed.node.results.iter().any(|value| needed.contains(value));
-        if use_it {
-            needed.extend(placed.reads());
-        }
-        used.push(use_it);
-    }
-    used.reverse();
-    let mut used = used.into_iter();
-    nodes.retain(|_| used.next().unwrap_or(false));
+struct Placer<'p> {
+    program: &'p Program,
+    device: Option<&'p DeviceTarget>,
+    /// Values that have the bytes of others.
+    same: HashMap<Value, Value>,
+    tensors: Vec<Tensor>,
+    memory: Vec<Memory>,
+    of: HashMap<Value, usize>,
+    /// Kernels by what they compute.
+    kernels: HashMap<Loops, Arc<Kernel>>,
+    /// Tensors that loops have for the time of a turn.
+    inside: BTreeSet<usize>,
+}
 
-    let params = program.body_of(program.main).args.clone();
-    let mut tensors: Vec<Tensor> = Vec::new();
-    let mut memory = Vec::new();
-    let mut of: HashMap<Value, usize> = HashMap::new();
-    let mut add = |shape: &Shape, constant, place| {
-        tensors.push(Tensor { shape: shape.clone(), constant });
-        memory.push(place);
-        tensors.len() - 1
-    };
-    for param in &params {
-        of.insert(*param, add(&program.values[*param], None, Memory::Elsewhere));
+/// Where a frame's result goes.
+#[derive(Clone, Copy)]
+struct Goal {
+    tensor: usize,
+    /// The value that is there until something else is.
+    old: Option<Value>,
+}
+
+impl Placer<'_> {
+    fn add(&mut self, shape: &Shape, constant: Option<Literal>, memory: Memory) -> usize {
+        self.tensors.push(Tensor { shape: shape.clone(), constant });
+        self.memory.push(memory);
+        self.tensors.len() - 1
     }
-    let inputs: Vec<usize> = params.iter().map(|param| of[param]).collect();
-    let computed: BTreeSet<Value> = nodes
-        .iter()
-        .filter(|placed| !matches!(placed.node.op, Op::Constant(_)))
-        .flat_map(|placed| placed.node.results.iter().copied())
-        .collect();
-    // A result is computed where the caller wants it, unless it is also something else.
-    let mut copies = Vec::new();
-    let mut outputs = Vec::with_capacity(results.len());
-    let mut aliases = vec![None; params.len()];
-    for (nth, value) in results.iter().enumerate() {
+
+    fn workspace(&mut self, shape: &Shape) -> usize {
+        let bytes = shape.bytes() as u64;
+        self.add(shape, None, Memory::Workspace { bytes, least: bytes })
+    }
+
+    /// The value whose bytes `value` has.
+    fn is(&self, mut value: Value) -> Value {
+        while let Some(same) = self.same.get(&value) {
+            value = *same;
+        }
+        value
+    }
+
+    /// The tensor that `value` is in. One of no bytes is computed by nothing.
+    fn tensor(&mut self, value: Value) -> usize {
+        let value = self.is(value);
+        self.of.get(&value).copied().unwrap_or_else(|| {
+            let shape = self.program.values[value].clone();
+            let tensor = self.workspace(&shape);
+            self.of.insert(value, tensor);
+            tensor
+        })
+    }
+
+    fn all(&mut self, values: &[Value]) -> Vec<usize> {
+        values.iter().map(|value| self.tensor(*value)).collect()
+    }
+
+    /// Whether the caller gives `tensor`, each time another. No loop can use one.
+    fn is_given(&self, tensor: usize) -> bool {
+        matches!(self.memory[tensor], Memory::Elsewhere) && self.tensors[tensor].constant.is_none()
+    }
+
+    /// Has `value` computed in `tensor`, where `old` is until then, if that is right: `frame` computes it, and by then
+    /// is done with `old`. What it is an update of is then computed there too, as far as that is.
+    fn settle(&mut self, frame: &mut Frame, value: Value, Goal { tensor, old }: Goal) -> bool {
+        let mut next = Some(value);
+        while let Some(value) = next.take() {
+            let made = frame.work.iter().position(|work| work.writes.contains(&value));
+            let Some(nth) = made.filter(|_| !self.of.contains_key(&value)) else {
+                break;
+            };
+            if self.is_given(tensor) && matches!(frame.work[nth].doing, Doing::Loop { .. } | Doing::Choose { .. }) {
+                break;
+            }
+            if let Some(old) = old
+                && !(self.is_over(frame, old, nth) && self.updates(&mut frame.work[nth], value, old))
+            {
+                break;
+            }
+            self.of.insert(value, tensor);
+            let work = &frame.work[nth];
+            let from = work.updates().into_iter().find(|(to, _)| work.writes[*to] == value);
+            next = from.map(|(_, from)| self.is(work.reads[from]));
+            next = next.filter(|from| self.is_over(frame, *from, nth) && self.reads(work, *from).len() == 1);
+        }
+        self.of.get(&value) == Some(&tensor)
+    }
+
+    /// Whether nothing in `frame` needs `value` after its work number `nth`.
+    fn is_over(&self, frame: &Frame, value: Value, nth: usize) -> bool {
+        let kept = frame.results.iter().any(|result| self.is(*result) == value);
+        !kept && frame.work[nth + 1..].iter().all(|work| self.reads(work, value).is_empty())
+    }
+
+    /// The places at which `work` reads `value`.
+    fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
+        (0..work.reads.len()).filter(|nth| self.is(work.reads[*nth]) == value).collect()
+    }
+
+    /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
+    fn updates(&self, work: &mut Work, value: Value, old: Value) -> bool {
+        let reads = self.reads(work, old);
+        let to = work.writes.iter().position(|write| *write == value).unwrap_or_default();
+        match reads[..] {
+            [] => true,
+            [from] if work.updates().contains(&(to, from)) => true,
+            [from] => match &mut work.doing {
+                Doing::Loops(loops) if loops.in_place.is_empty() && fits(loops, to, from) => {
+                    loops.in_place.push((to, from));
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The steps that `frame` is, with a result in each of `goals`. What it starts from has tensors.
+    fn frame(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
+        self.open(&frame);
+        for (nth, goal) in goals.iter().enumerate() {
+            let value = self.is(frame.results[nth]);
+            self.settle(&mut frame, value, *goal);
+        }
+        self.steps(frame, goals)
+    }
+
+    /// Gives the constants of `frame` tensors, and has nothing else of it computed anywhere yet.
+    fn open(&mut self, frame: &Frame) {
+        // One that is written out more than once has new tensors each time.
+        for value in frame.work.iter().flat_map(|work| &work.writes) {
+            self.of.remove(value);
+        }
+        for (value, literal) in frame.constants() {
+            let shape = self.program.values[value].clone();
+            let tensor = self.add(&shape, Some(literal.clone()), Memory::Elsewhere);
+            self.of.insert(value, tensor);
+        }
+    }
+
+    /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
+    fn steps(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
+        let results: Vec<Value> = frame.results.iter().map(|value| self.is(*value)).collect();
+        for nth in (0..frame.work.len()).rev() {
+            for value in frame.work[nth].writes.clone() {
+                if !self.of.contains_key(&value) {
+                    let shape = self.program.values[value].clone();
+                    let tensor = self.workspace(&shape);
+                    self.settle(&mut frame, value, Goal { tensor, old: None });
+                }
+            }
+        }
+        let mut steps = Vec::with_capacity(frame.work.len());
+        for work in frame.work {
+            self.work(work, &mut steps)?;
+        }
+        // Those that are what the frame started from may be gone once others are in place.
+        let mut late = Vec::new();
+        for (value, goal) in results.iter().zip(goals) {
+            let from = self.tensor(*value);
+            if from == goal.tensor || goal.old == Some(*value) {
+                continue;
+            }
+            if goals.iter().any(|other| other.old == Some(*value)) {
+                let shape = self.program.values[*value].clone();
+                let between = self.workspace(&shape);
+                steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
+                late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
+            } else {
+                late.push(Step { action: Action::Copy, reads: vec![from], writes: vec![goal.tensor] });
+            }
+        }
+        steps.append(&mut late);
+        Ok(steps)
+    }
+
+    fn work(&mut self, work: Work, steps: &mut Vec<Step>) -> Result<(), Error> {
+        let updates = work.updates();
+        let Work { reads, writes, doing } = work;
+        if matches!(&doing, Doing::Node(Node { op: Op::Constant(_), .. })) {
+            return Ok(());
+        }
+        let mut from = self.all(&reads);
+        let to = self.all(&writes);
+        // Where a result is wanted that updates something else, that is there first.
+        for (write, read) in updates {
+            if from[read] != to[write] {
+                steps.push(Step { action: Action::Copy, reads: vec![from[read]], writes: vec![to[write]] });
+                from[read] = to[write];
+            }
+        }
+        let action = match doing {
+            Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
+            Doing::Node(node) => Action::Define(node),
+            Doing::Kernel(kernel) => Action::Launch(kernel),
+            Doing::Loops(loops) => Action::Launch(self.kernel(*loops)?),
+            Doing::Loop { turns, body } => {
+                self.bring(&reads[to.len()..], steps);
+                return self.turns(turns, body, &to, steps);
+            }
+            Doing::Choose { flags, frames } => {
+                self.bring(&reads[flags.len()..], steps);
+                steps.extend(to.iter().map(|tensor| Step { action: Action::Zero, reads: Vec::new(), writes: vec![*tensor] }));
+                for (flag, frame) in flags.iter().zip(frames) {
+                    let flag = self.tensor(*flag);
+                    let goals: Vec<Goal> = to.iter().chain([&flag]).map(|tensor| Goal { tensor: *tensor, old: None }).collect();
+                    let first = self.tensors.len();
+                    let turn = self.frame(frame, &goals)?;
+                    steps.push(self.turn(first, Until::Zero(flag), turn));
+                }
+                return Ok(());
+            }
+        };
+        steps.push(Step { action, reads: from, writes: to });
+        Ok(())
+    }
+
+    /// Copies those of `values` that the caller gives to where a loop can use them.
+    fn bring(&mut self, values: &[Value], steps: &mut Vec<Step>) {
+        for value in values {
+            let from = self.tensor(*value);
+            if self.is_given(from) {
+                let (value, shape) = (self.is(*value), self.tensors[from].shape.clone());
+                let to = self.workspace(&shape);
+                steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![to] });
+                self.of.insert(value, to);
+            }
+        }
+    }
+
+    fn start(&mut self, args: &[Value], state: &[usize]) {
+        self.of.extend(args.iter().copied().zip(state.iter().copied()));
+    }
+
+    /// A loop of `body`, whose state is in `state`.
+    fn turns(&mut self, turns: Turns, body: Frame, state: &[usize], steps: &mut Vec<Step>) -> Result<(), Error> {
+        let (until, condition) = match turns {
+            Turns::Count(count) => (Until::Count(count), None),
+            Turns::While(condition) => {
+                let flag = self.workspace(&self.program.values[condition.results[0]].clone());
+                self.start(&condition.args, state);
+                steps.extend(self.frame(condition.clone(), &[Goal { tensor: flag, old: None }])?);
+                (Until::Zero(flag), Some((condition, flag)))
+            }
+        };
+        let first = self.tensors.len();
+        self.start(&body.args, state);
+        let goals = body.args.iter().zip(state).map(|(arg, tensor)| Goal { tensor: *tensor, old: Some(*arg) });
+        let goals: Vec<Goal> = goals.collect();
+        let mut turn = self.frame(body, &goals)?;
+        if let Some((condition, flag)) = condition {
+            self.start(&condition.args, state);
+            turn.extend(self.frame(condition, &[Goal { tensor: flag, old: None }])?);
+        }
+        steps.push(self.turn(first, until, turn));
+        Ok(())
+    }
+
+    /// The step that takes the steps of `turn` again and again. Tensors from number `first` on are for one turn.
+    fn turn(&mut self, first: usize, until: Until, turn: Vec<Step>) -> Step {
+        let new = first..self.tensors.len();
+        let own = new.filter(|nth| matches!(self.memory[*nth], Memory::Workspace { .. }) && !self.inside.contains(nth));
+        let own: Vec<usize> = own.collect();
+        self.inside.extend(&own);
+        let all = |of: fn(&Step) -> &Vec<usize>| -> Vec<usize> {
+            let all: BTreeSet<usize> = turn.iter().flat_map(of).copied().collect();
+            all.into_iter().filter(|tensor| !self.inside.contains(tensor)).collect()
+        };
+        let (mut reads, writes) = (all(|step| &step.reads), all(|step| &step.writes));
+        if let Until::Zero(flag) = until
+            && !reads.contains(&flag)
+        {
+            reads.push(flag);
+        }
+        Step { action: Action::Loop { until, own, steps: turn }, reads, writes }
+    }
+
+    /// The kernel for `loops`, made once.
+    fn kernel(&mut self, loops: Loops) -> Result<Arc<Kernel>, Error> {
+        if let Some(kernel) = self.kernels.get(&loops) {
+            return Ok(Arc::clone(kernel));
+        }
+        let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
+        let kernel = Arc::new(Kernel::for_loops(&loops, device)?);
+        self.kernels.insert(loops, Arc::clone(&kernel));
+        Ok(kernel)
+    }
+
+    /// What `step` does with each tensor, for the graph.
+    fn accesses(&self, step: &Step) -> Vec<Access> {
+        // A loop may take no turns, or leave some of what it writes as it was.
+        let (own, whole) = match &step.action {
+            Action::Loop { own, .. } => (&own[..], false),
+            _ => (&[][..], true),
+        };
+        let only_read = step.reads.iter().filter(|tensor| !step.writes.contains(tensor));
+        let mut found: Vec<Access> = Vec::new();
+        for tensor in only_read {
+            if !found.iter().any(|access| access.tensor == *tensor) {
+                found.push(Access { tensor: *tensor, kind: AccessKind::Read });
+            }
+        }
+        found.extend(step.writes.iter().map(|tensor| Access {
+            tensor: *tensor,
+            kind: AccessKind::Write { reads: !whole || step.reads.contains(tensor), all: whole },
+        }));
+        found.extend(own.iter().map(|tensor| Access {
+            tensor: *tensor,
+            kind: AccessKind::Write { reads: false, all: true },
+        }));
+        found.retain(|access| self.tensors[access.tensor].shape.bytes() > 0);
+        found
+    }
+}
+
+/// Whether output `to` of `loops` can be the memory of input `from`.
+fn fits(loops: &Loops, to: usize, from: usize) -> bool {
+    let size = |buffer: &Buffer| (buffer.ty.bytes(), buffer.count);
+    size(&loops.outputs[to]) == size(&loops.inputs[from]) && loops.can_update(to, from)
+}
+
+/// Gives `main` its arguments and results, and all that it computes a place.
+fn place(
+    program: Program,
+    mut main: Frame,
+    same: HashMap<Value, Value>,
+    device: Option<&DeviceTarget>,
+    fingerprint: String,
+) -> Result<Compiled, Error> {
+    let mut placer = Placer {
+        program: &program,
+        device,
+        same,
+        tensors: Vec::new(),
+        memory: Vec::new(),
+        of: HashMap::new(),
+        kernels: HashMap::new(),
+        inside: BTreeSet::new(),
+    };
+    for param in &main.args {
+        let tensor = placer.add(&program.values[*param], None, Memory::Elsewhere);
+        placer.of.insert(*param, tensor);
+    }
+    let inputs: Vec<usize> = main.args.iter().map(|param| placer.of[param]).collect();
+    let mut aliases = vec![None; inputs.len()];
+    placer.open(&main);
+    let mut goals = Vec::with_capacity(main.results.len());
+    for nth in 0..main.results.len() {
+        // A result takes an argument's memory over where the caller allows it and that is right.
+        let value = placer.is(main.results[nth]);
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
-        let own = computed.contains(value) && !of.contains_key(value);
-        let alias = alias.filter(|param| {
-            own && !results.contains(&params[*param]) && only_read_before(&nodes, params[*param], *value)
+        let taken = alias.filter(|param| {
+            let goal = Goal { tensor: inputs[*param], old: Some(main.args[*param]) };
+            placer.settle(&mut main, value, goal)
         });
-        let tensor = match alias {
+        goals.push(match taken {
             Some(param) => {
                 aliases[param] = Some(nth);
-                inputs[param]
+                Goal { tensor: inputs[param], old: None }
             }
-            None => add(&program.values[*value], None, Memory::Elsewhere),
-        };
-        if own {
-            of.insert(*value, tensor);
-        } else {
-            copies.push((*value, tensor));
-        }
-        outputs.push(tensor);
+            None => {
+                let tensor = placer.add(&program.values[main.results[nth]], None, Memory::Elsewhere);
+                placer.settle(&mut main, value, Goal { tensor, old: None });
+                Goal { tensor, old: None }
+            }
+        });
     }
-    let mut steps = Vec::with_capacity(nodes.len() + copies.len());
-    let mut ops = Vec::with_capacity(nodes.len() + copies.len());
-    let read = |tensor| Access { tensor, kind: AccessKind::Read };
-    let write = |tensor| Access { tensor, kind: AccessKind::Write { reads: false, all: true } };
-    for placed in nodes {
-        let mut reads: Vec<usize> = placed.reads().map(|value| of[value]).collect();
-        let Placed { node, kernel, .. } = placed;
-        if let Op::Constant(literal) = node.op {
-            let shape = &program.values[node.results[0]];
-            of.insert(node.results[0], add(shape, Some(literal), Memory::Elsewhere));
-            continue;
-        }
-        let mut writes = Vec::with_capacity(node.results.len());
-        for value in &node.results {
-            let tensor = *of.entry(*value).or_insert_with(|| {
-                let shape = &program.values[*value];
-                let bytes = shape.bytes() as u64;
-                add(shape, None, Memory::Workspace { bytes, least: bytes })
-            });
-            writes.push(tensor);
-        }
-        let updates = kernel.as_ref().map_or(&[][..], |kernel| &kernel.updates);
-        for (result, operand) in updates {
-            // A kernel that adds into an operand is given a copy of it, where its result is wanted.
-            let (from, to) = (reads[*operand], writes[*result]);
-            steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![to] });
-            ops.push(vec![read(from), write(to)]);
-            reads[*operand] = to;
-        }
-        let only_read = reads.iter().copied().filter(|tensor| !writes.contains(tensor));
-        let mut accesses: Vec<Access> = only_read.map(read).collect();
-        accesses.extend(writes.iter().map(|tensor| Access {
-            tensor: *tensor,
-            kind: AccessKind::Write { reads: reads.contains(tensor), all: true },
-        }));
-        ops.push(accesses);
-        let action = match (kernel, &node.op) {
-            (Some(kernel), _) => Action::Launch(kernel),
-            (None, Op::Reshape | Op::Bitcast) => Action::Copy,
-            (None, _) => Action::Define(node),
-        };
-        steps.push(Step { action, reads, writes });
-    }
-    for (value, tensor) in copies {
-        let from = of[&value];
-        ops.push(vec![read(from), write(tensor)]);
-        steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![tensor] });
-    }
+    let outputs = goals.iter().map(|goal| goal.tensor).collect();
+    let steps = placer.steps(main, &goals)?;
+    let ops = steps.iter().map(|step| placer.accesses(step)).collect();
+    let Placer { tensors, memory, .. } = placer;
     let graph = rime_graph::Program { tensors: memory, ops };
     let bound = rime_graph::Bound { tensors: Vec::new(), bytes: 0 };
     let plan = Plan { waits: Vec::new(), offsets: Vec::new(), bytes: 0, bound };
     Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, aliases, fingerprint })
-}
-
-/// Whether nothing reads `param` once the operation that computes `result` starts, so that the result can go where
-/// the argument is.
-fn only_read_before(nodes: &[Placed], param: Value, result: Value) -> bool {
-    let writer = nodes.iter().position(|placed| placed.node.results.contains(&result));
-    writer.is_some_and(|writer| !nodes[writer..].iter().any(|placed| placed.reads().any(|value| *value == param)))
 }

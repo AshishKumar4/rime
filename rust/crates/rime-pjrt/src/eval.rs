@@ -251,7 +251,7 @@ fn strides(shape: &Shape) -> Vec<usize> {
 }
 
 /// Calls `visit` with every index of a tensor of extents `dims`, in row-major order.
-fn indices(dims: &[u64], mut visit: impl FnMut(&[u64])) {
+pub(crate) fn indices(dims: &[u64], mut visit: impl FnMut(&[u64])) {
     if dims.contains(&0) {
         return;
     }
@@ -429,7 +429,7 @@ fn reduce(
     failed.map_or(Ok(held), Err)
 }
 
-fn unary(op: Unary, of: Element, val: Number) -> Number {
+pub(crate) fn unary(op: Unary, of: Element, val: Number) -> Number {
     let float = |f: fn(f64) -> f64| Number::Float(f(val.float()));
     match (op, val) {
         (Unary::Abs, Number::Complex(re, im)) => Number::Float(re.hypot(im)),
@@ -473,7 +473,7 @@ fn unary(op: Unary, of: Element, val: Number) -> Number {
     }
 }
 
-fn binary(op: Binary, of: Element, a: Number, b: Number) -> Number {
+pub(crate) fn binary(op: Binary, of: Element, a: Number, b: Number) -> Number {
     match (a, b) {
         (Number::Int(a), Number::Int(b)) => Number::Int(match of.class() {
             Class::Pred => match op {
@@ -565,7 +565,7 @@ fn integers(op: Binary, unsigned: bool, of: Element, a: i64, b: i64) -> i64 {
     }
 }
 
-fn compare(op: Compare, of: Element, a: Number, b: Number) -> bool {
+pub(crate) fn compare(op: Compare, of: Element, a: Number, b: Number) -> bool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     let order = match (a, b) {
         (Number::Int(a), Number::Int(b)) if of.class() == Class::Unsigned => Some((a as u64).cmp(&(b as u64))),

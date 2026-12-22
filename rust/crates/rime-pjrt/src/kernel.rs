@@ -1,20 +1,24 @@
 //! Kernels for the operations Rime has them for.
 
+use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
+use rime_xla::loops::{Loops, compile_loops};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 use rime_xla::wire::{AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
 
 use crate::Error;
 use crate::number::Element;
-use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape};
+use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
 
-/// A kernel that computes one operation, with all a launch of it needs.
+/// A kernel that computes one operation, or many in one loop, with all a launch of it needs.
 #[derive(Debug)]
 pub struct Kernel {
-    /// The composite it computes.
+    /// The composite it computes, or what loops are called.
     pub name: String,
     pub code: EmittedKernel,
+    /// What it computes, where that is loops.
+    pub loops: Option<Loops>,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
 }
@@ -51,11 +55,35 @@ fn tensors<'s>(shapes: impl Iterator<Item = &'s Shape>) -> Option<Vec<TensorDesc
     shapes.map(tensor).collect()
 }
 
-/// A composite by its name, version and attributes.
-type Wanted = (String, u32, Vec<(String, AttrValue)>);
+/// A composite by its name, version and attributes, with the shapes of its operands and results.
+struct Wanted {
+    name: String,
+    version: u32,
+    attrs: Vec<(String, AttrValue)>,
+    operands: Vec<Shape>,
+    results: Vec<Shape>,
+}
+
+/// The matrices that a product of `Bf16` tensors is one of, as the operands and the result, and whether the second has
+/// its columns as rows. Neighbouring dimensions that go the same way are one.
+fn matrices(dot: &Dot, a: &Shape, b: &Shape) -> Option<([Shape; 3], bool)> {
+    let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
+    let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
+    let order = |parts: [&[usize]; 2]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
+    let columns_first = order([&columns, &by]);
+    let fits = dot.batch.is_empty() && order([&rows, &over]) && (columns_first || order([&by, &columns]));
+    let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
+    let (m, n, k) = (size(a, &rows), size(b, &columns), size(a, &over));
+    let bf16 = |dims: [u64; 2]| Shape { element: Element::Bf16, dims: dims.into() };
+    let all = [bf16([m, k]), bf16(if columns_first { [n, k] } else { [k, n] }), bf16([m, n])];
+    let plain = [a, b].iter().all(|shape| shape.element == Element::Bf16 && shape.count() > 0);
+    (fits && plain).then_some((all, columns_first))
+}
 
 /// The composite that `node` is, or that computes the same.
 fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
+    let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
+    let (operands, results) = (|| shapes(&node.operands), || shapes(&node.results));
     match &node.op {
         Op::Composite(Composite { name, version, attrs, .. }) => {
             let attr = |(name, setting): &(String, Setting)| {
@@ -68,19 +96,22 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
                 };
                 (name.clone(), value)
             };
-            Some((name.clone(), *version, attrs.iter().map(attr).collect()))
+            let attrs = attrs.iter().map(attr).collect();
+            Some(Wanted { name: name.clone(), version: *version, attrs, operands: operands(), results: results() })
         }
-        Op::Dot(Dot { batch, contract }) => {
-            let mut matrices = node.operands.iter().map(|value| &program.values[*value]);
-            // The rows of the first by the columns of the second, or by its rows.
-            let layout = match contract[..] {
-                [(1, 0)] => "kn",
-                [(1, 1)] => "nk",
-                _ => return None,
+        Op::Dot(dot) => {
+            let [a, b] = &operands()[..] else {
+                return None;
             };
-            let plain = batch.is_empty() && matrices.all(|shape| shape.element == Element::Bf16 && shape.dims.len() == 2);
-            let attrs = vec![("b_layout".to_owned(), AttrValue::Str(layout.into()))];
-            plain.then(|| (COMPOSITE_STAGE4_GEMM.into(), 1, attrs))
+            let ([a, b, to], columns_first) = matrices(dot, a, b)?;
+            let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
+            Some(Wanted {
+                name: COMPOSITE_STAGE4_GEMM.into(),
+                version: 1,
+                attrs: vec![("b_layout".to_owned(), layout)],
+                operands: vec![a, b],
+                results: vec![to],
+            })
         }
         _ => None,
     }
@@ -94,18 +125,26 @@ pub(crate) enum Found {
 }
 
 impl Kernel {
+    /// The kernel for `loops` on `target`.
+    pub(crate) fn for_loops(loops: &Loops, target: &DeviceTarget) -> Result<Self, Error> {
+        let code = compile_loops(loops, target).map_err(|why| match why {
+            XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
+            _ => Error::internal(format!("{loops:?}: {why}")),
+        })?;
+        Ok(Self { name: "loops".into(), code, updates: loops.in_place.clone(), loops: Some(loops.clone()) })
+    }
+
     /// The kernel for `node` on `target`, where Rime has one.
     pub(crate) fn for_node(
         program: &Program,
         node: &Node,
         target: &DeviceTarget,
     ) -> Result<Found, Error> {
-        let Some((name, version, attrs)) = wanted(program, node) else {
+        let Some(Wanted { name, version, attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
-        let shapes = |values: &[usize]| tensors(values.iter().map(|value| &program.values[*value]));
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
-        let (Some(operands), Some(results)) = (shapes(&node.operands), shapes(&node.results)) else {
+        let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
             return because("of types no kernel takes");
         };
         let request = RegionPlanRequest {
@@ -141,7 +180,7 @@ impl Kernel {
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         Ok(match compiled.emitted {
-            Some(code) => Found::Kernel(Box::new(Self { name, code, updates })),
+            Some(code) => Found::Kernel(Box::new(Self { name, code, updates, loops: None })),
             None => Found::Nothing(Some(format!("{name}, whose kernel has no ABI"))),
         })
     }

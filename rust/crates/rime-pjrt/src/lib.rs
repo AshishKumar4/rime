@@ -5,8 +5,8 @@
 //!
 //! 1. [`read`] turns MLIR bytecode or text into a tree of operations.
 //! 2. [`program`] gives each operation its meaning and checks its shapes.
-//! 3. [`compile`] writes out calls, finds kernels for what Rime has them for, and has [`rime_graph`] order the
-//!    operations and place what they compute.
+//! 3. [`compile`] writes out calls, finds kernels for what Rime has them for, makes loops of the rest, and has
+//!    [`rime_graph`] order the operations and place what they compute.
 //! 4. A [`Backend`] runs the plan: [`host`] here, by the definition of each operation ([`eval`]).
 //!
 //! [`client`] is a PJRT client in safe Rust. [`abi`] is the only unsafe part: it turns the C API's arguments into
@@ -22,6 +22,8 @@ mod eval;
 mod fingerprint;
 #[cfg(test)]
 mod fixtures;
+mod frames;
+mod fuse;
 pub mod host;
 pub mod kernel;
 mod number;

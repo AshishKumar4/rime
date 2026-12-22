@@ -12,7 +12,7 @@ use crate::program::Shape;
 use crate::read::{Attr, AttrId, Module};
 
 /// The meshes a program names.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Meshes(BTreeMap<String, DeviceMesh>);
 
 /// How a tensor is split over a mesh.

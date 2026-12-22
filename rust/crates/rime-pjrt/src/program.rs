@@ -36,7 +36,7 @@ impl Shape {
 /// The number of a value, in [`Program::values`].
 pub type Value = usize;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     pub name: String,
     /// The shape of each value.
@@ -49,7 +49,7 @@ pub struct Program {
     pub meshes: Meshes,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
     pub body: usize,
@@ -227,6 +227,13 @@ impl Program {
         Builder::new(module(code)?).build()
     }
 
+    /// Itself, once calls and bodies are known to fit, and what each operation's bodies use from around it.
+    pub(crate) fn checked(mut self) -> Result<Self, Error> {
+        let order = check_calls(&self)?;
+        find_captures(&mut self, &order)?;
+        Ok(self)
+    }
+
     pub fn main(&self) -> &Function {
         &self.functions[self.main]
     }
@@ -313,7 +320,7 @@ impl Builder {
             Some(Attr::Integer { value, .. }) if *value >= 1 => Ok(*value as u32),
             Some(_) => invalid(format!("{name} is no count")),
         };
-        let mut program = Program {
+        let program = Program {
             name: self.attr(root, "sym_name").map_or(Ok("main".into()), |_| self.text(root, "sym_name"))?,
             replicas: count("mhlo.num_replicas")?,
             partitions: count("mhlo.num_partitions")?,
@@ -323,9 +330,7 @@ impl Builder {
             bodies: self.bodies,
             meshes,
         };
-        let order = check_calls(&program)?;
-        find_captures(&mut program, &order)?;
-        Ok(program)
+        program.checked()
     }
 
     // --- the module --------------------------------------------------------------------------

@@ -137,6 +137,19 @@ impl Element {
         }
     }
 
+    pub(crate) const fn is_integer(self) -> bool {
+        matches!(self.class(), Class::Signed | Class::Unsigned)
+    }
+
+    /// The largest integer of its type.
+    pub(crate) const fn most(self) -> Option<i128> {
+        match self.class() {
+            Class::Signed => Some((1 << (self.width() - 1)) - 1),
+            Class::Unsigned => Some((1 << self.width()) - 1),
+            _ => None,
+        }
+    }
+
     /// The type of a complex number's two parts.
     pub(crate) const fn part(self) -> Self {
         match self {
@@ -305,6 +318,14 @@ impl Number {
         match self {
             Self::Int(val) => val,
             Self::Float(val) | Self::Complex(val, _) => val as i64,
+        }
+    }
+
+    /// The integer it is as an `element`, however large.
+    pub(crate) const fn integer(self, element: Element) -> i128 {
+        match element.class() {
+            Class::Unsigned => self.int() as u64 as i128,
+            _ => self.int() as i128,
         }
     }
 

@@ -11,7 +11,7 @@ use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rime_pjrt::client::{Event, Loaded, Memory};
-use rime_pjrt::compile::{Action, Compiled, Target};
+use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Until};
 use rime_pjrt::kernel::Kernel;
 use rime_pjrt::{Backend, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
@@ -254,39 +254,37 @@ impl CudaProgram {
                 given.push(which);
             }
         }
+        let mut inside = Vec::new();
+        for_each(&compiled.steps, &mut |step| {
+            if let Action::Loop { own, .. } = &step.action {
+                inside.extend(own.iter().copied());
+            }
+        });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
             if let Some(content) = compiled.tensors[tensor].content()? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
-            } else if value.is_none() {
+            } else if value.is_none() && !inside.contains(&tensor) {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
         }
         // By their ABIs, which hold a digest of the code. Kernels that do different things may have one symbol.
-        let mut loaded: HashMap<_, LoadedKernel> = HashMap::new();
-        let mut code_bytes = 0;
-        for operation in &compiled.steps {
-            let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
-            let (reads, writes) = (of(&operation.reads), of(&operation.writes));
-            match &operation.action {
-                Action::Copy => {
-                    for (from, to) in reads.iter().zip(&writes) {
-                        step.copy(*from, *to).map_err(failed)?;
-                    }
-                }
-                Action::Launch(kernel) => {
-                    let abi = &kernel.code.kernel.formal_abi;
-                    if !loaded.contains_key(abi) {
-                        code_bytes += kernel.code.kernel.ptx_text.len();
-                        loaded.insert(abi, load_kernel(&device.gpu, kernel)?);
-                    }
-                    launch(&mut step, &loaded[abi], kernel, &reads, &writes).map_err(failed)?;
-                }
-                Action::Define(_) => {
-                    return Err(Error::internal("the program has an operation without a kernel"));
-                }
+        let mut loaded = HashMap::new();
+        let (mut code_bytes, mut kernels) = (0, Vec::new());
+        for_each(&compiled.steps, &mut |step| {
+            if let Action::Launch(kernel) = &step.action {
+                kernels.push(kernel);
+            }
+        });
+        for kernel in kernels {
+            let abi = &kernel.code.kernel.formal_abi;
+            if !loaded.contains_key(abi) {
+                code_bytes += kernel.code.kernel.ptx_text.len();
+                loaded.insert(abi, load_kernel(&device.gpu, kernel)?);
             }
         }
+        let kernel = |kernel: &Kernel| &loaded[&kernel.code.kernel.formal_abi];
+        add(&mut step, &compiled.steps, &mut values, &kernel, &bytes).map_err(failed)?;
         let graph = if compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0)) {
             Some(Mutex::new(device.gpu.compile(&mut stream, step).map_err(failed)?))
         } else {
@@ -296,6 +294,62 @@ impl CudaProgram {
         stream.synchronize().map_err(failed)?;
         Ok(Self { device, graph, given, code_bytes })
     }
+}
+
+/// Calls `visit` with each of `steps`, and those of the loops in them.
+fn for_each<'s>(steps: &'s [Operation], visit: &mut impl FnMut(&'s Operation)) {
+    for step in steps {
+        visit(step);
+        if let Action::Loop { steps, .. } = &step.action {
+            for_each(steps, visit);
+        }
+    }
+}
+
+/// Adds `operations` to `step`, on `values`, which has one for each tensor that has bytes but for those that loops have
+/// of their own.
+fn add<'l>(
+    step: &mut Step,
+    operations: &[Operation],
+    values: &mut [Option<Value>],
+    loaded: &dyn Fn(&Kernel) -> &'l LoadedKernel,
+    bytes: &dyn Fn(usize) -> u64,
+) -> Result<(), RuntimeError> {
+    for operation in operations {
+        let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
+        let (reads, writes) = (of(&operation.reads), of(&operation.writes));
+        match &operation.action {
+            Action::Copy => {
+                for (from, to) in reads.iter().zip(&writes) {
+                    step.copy(*from, *to)?;
+                }
+            }
+            Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
+            Action::Launch(kernel) => {
+                launch(step, loaded(kernel), kernel, &reads, &writes)?;
+            }
+            Action::Loop { until, own, steps } => {
+                let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
+                let turn = |step: &mut Step| {
+                    for tensor in own.iter().filter(|tensor| bytes(**tensor) > 0) {
+                        values[*tensor] = Some(step.workspace(BufferDType::U8, &[bytes(*tensor)])?);
+                    }
+                    add(step, steps, values, loaded, bytes)
+                };
+                match (until, flag) {
+                    (Until::Count(count), _) => step.repeat(*count, turn)?,
+                    (Until::Zero(_), Some(flag)) => {
+                        let flag = step.view(flag, BufferDType::U32, &[1])?;
+                        step.repeat_while(flag, turn)?;
+                    }
+                    (Until::Zero(_), None) => {}
+                }
+            }
+            // A program for a device has none that is computed so.
+            Action::Define(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn load_kernel(gpu: &Gpu, kernel: &Kernel) -> Result<LoadedKernel, Error> {

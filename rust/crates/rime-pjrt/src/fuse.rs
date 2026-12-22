@@ -1,0 +1,1060 @@
+//! Turns operations that Rime has no kernel for into loops over elements, as few as there need to be.
+//!
+//! An operation is computed where its result is used, inside the loop of whoever uses it, if that computes no element
+//! more often than a loop of its own would. Then nothing in between is ever in memory. A loop starts from what has to
+//! be: a result, what a kernel or another loop reads, and what more than one loop would compute.
+//!
+//! This goes from the last operation to the first. Each loop asks for elements of values by their index, and an
+//! operation that joins it asks for the elements of its operands that those come from. By the time an operation is
+//! looked at, everything that uses it has asked.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rime_xla::loops::{self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Store, Ty, has_binary, has_unary};
+
+use crate::frames::{Doing, Frame, Turns, Work};
+use crate::number::Element;
+use crate::program::{Binary, Compare, Dot, Literal, Node, Op, Program, Shape, Unary, Value};
+
+/// Turns of a fold that cost about as much as launching one more kernel.
+const FOLD: u64 = 1024;
+
+/// Threads that a processor of a GPU holds at once.
+const THREADS: u64 = 2048;
+
+pub(crate) struct Fuser<'p> {
+    pub(crate) program: &'p mut Program,
+    /// Processors of the GPU.
+    pub(crate) processors: u32,
+    /// Values that have the same bytes as others, and are not computed.
+    pub(crate) same: HashMap<Value, Value>,
+    /// Operations that no loop computes.
+    pub(crate) refused: BTreeSet<String>,
+}
+
+/// An element of a value, by its index.
+type At = (Value, Vec<Index>);
+
+/// The element of each input of a fold, by the counters of the loop it is in and its own.
+type Place<'a> = dyn Fn(&[Index], &[Index]) -> Vec<Vec<Index>> + 'a;
+
+/// Loops that become one kernel.
+struct Group {
+    parts: Vec<Open>,
+    results: Vec<Value>,
+    /// What its result is an update of.
+    updates: Option<Value>,
+    /// The values its parts ask for, but for those they compute.
+    asks: BTreeSet<Value>,
+}
+
+/// A loop that others may still join.
+#[derive(Default)]
+struct Open {
+    dims: Vec<u64>,
+    /// The extents of its fold, with what it starts from and what each is after one more.
+    fold: Option<(Vec<u64>, Vec<At>, Vec<At>)>,
+    /// How it computes elements. What is not here, it loads.
+    known: HashMap<At, Made>,
+    /// The starts its indices name.
+    starts: Vec<(Start, u64)>,
+    /// The number of the result, where in it, and the element that goes there.
+    stores: Vec<(usize, Index, At)>,
+}
+
+/// How an element is computed.
+enum Made {
+    /// It is another.
+    Same(At),
+    /// By an operation on others.
+    Op(Op, Vec<At>),
+    Count(Index),
+    /// What fold number this holds.
+    Held(usize),
+    /// The first where all of these are inside, else the second.
+    Inside(Vec<Inside>, At, At),
+}
+
+/// A step of a padded dimension, which is inside where `at - low` is a multiple of `by` below `size` of them.
+#[derive(Clone)]
+struct Inside {
+    at: Index,
+    low: i64,
+    by: u64,
+    size: u64,
+}
+
+/// Where a slice starts, before it is moved to be inside.
+enum Start {
+    Value(Value),
+    Padded(Inside),
+}
+
+/// A fold's body, all of it on scalars.
+#[derive(Clone)]
+struct Folding {
+    held: Vec<Value>,
+    /// One more element of each input.
+    each: Vec<Value>,
+    nodes: Vec<Node>,
+    next: Vec<Value>,
+    /// What is stored in the end.
+    out: Vec<Value>,
+}
+
+const fn ty(element: Element) -> Option<Ty> {
+    Some(match element {
+        Element::Pred => Ty::Pred,
+        Element::S8 => Ty::S8,
+        Element::S16 => Ty::S16,
+        Element::S32 => Ty::S32,
+        Element::S64 => Ty::S64,
+        Element::U8 => Ty::U8,
+        Element::U16 => Ty::U16,
+        Element::U32 => Ty::U32,
+        Element::U64 => Ty::U64,
+        Element::F16 => Ty::F16,
+        Element::Bf16 => Ty::Bf16,
+        Element::F32 => Ty::F32,
+        Element::F64 => Ty::F64,
+        _ => return None,
+    })
+}
+
+/// What elements that are only moved are held as: a type of their size.
+const fn stored(element: Element) -> Option<Ty> {
+    match (ty(element), element.bytes()) {
+        (Some(ty), _) => Some(ty),
+        (None, 1) => Some(Ty::U8),
+        (None, 8) => Some(Ty::U64),
+        _ => None,
+    }
+}
+
+const fn unary(op: Unary) -> Option<loops::Unary> {
+    Some(match op {
+        Unary::Abs => loops::Unary::Abs,
+        Unary::Cbrt => loops::Unary::Cbrt,
+        Unary::Ceil => loops::Unary::Ceil,
+        Unary::Cosine => loops::Unary::Cosine,
+        Unary::Exp => loops::Unary::Exp,
+        Unary::ExpMinusOne => loops::Unary::ExpMinusOne,
+        Unary::Floor => loops::Unary::Floor,
+        Unary::IsFinite => loops::Unary::IsFinite,
+        Unary::LeadingZeros => loops::Unary::LeadingZeros,
+        Unary::Log => loops::Unary::Log,
+        Unary::LogPlusOne => loops::Unary::LogPlusOne,
+        Unary::Logistic => loops::Unary::Logistic,
+        Unary::Negate => loops::Unary::Negate,
+        Unary::Not => loops::Unary::Not,
+        Unary::Popcnt => loops::Unary::Popcnt,
+        Unary::RoundAwayFromZero => loops::Unary::RoundAwayFromZero,
+        Unary::RoundEven => loops::Unary::RoundEven,
+        Unary::Rsqrt => loops::Unary::Rsqrt,
+        Unary::Sign => loops::Unary::Sign,
+        Unary::Sine => loops::Unary::Sine,
+        Unary::Sqrt => loops::Unary::Sqrt,
+        Unary::Tan => loops::Unary::Tan,
+        Unary::Tanh => loops::Unary::Tanh,
+        Unary::Imag | Unary::Real => return None,
+    })
+}
+
+const fn binary(op: Binary) -> Option<loops::Binary> {
+    Some(match op {
+        Binary::Add => loops::Binary::Add,
+        Binary::And => loops::Binary::And,
+        Binary::Atan2 => loops::Binary::Atan2,
+        Binary::Divide => loops::Binary::Divide,
+        Binary::Maximum => loops::Binary::Maximum,
+        Binary::Minimum => loops::Binary::Minimum,
+        Binary::Multiply => loops::Binary::Multiply,
+        Binary::Or => loops::Binary::Or,
+        Binary::Power => loops::Binary::Power,
+        Binary::Remainder => loops::Binary::Remainder,
+        Binary::ShiftLeft => loops::Binary::ShiftLeft,
+        Binary::ShiftRightArithmetic => loops::Binary::ShiftRightArithmetic,
+        Binary::ShiftRightLogical => loops::Binary::ShiftRightLogical,
+        Binary::Subtract => loops::Binary::Subtract,
+        Binary::Xor => loops::Binary::Xor,
+        Binary::Complex => return None,
+    })
+}
+
+const fn compare(op: Compare) -> loops::Compare {
+    match op {
+        Compare::Eq => loops::Compare::Eq,
+        Compare::Ne => loops::Compare::Ne,
+        Compare::Ge => loops::Compare::Ge,
+        Compare::Gt => loops::Compare::Gt,
+        Compare::Le => loops::Compare::Le,
+        Compare::Lt => loops::Compare::Lt,
+    }
+}
+
+/// Whether `op` takes an element from elsewhere, or none, and so costs nothing to compute twice.
+const fn is_free(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Constant(_)
+            | Op::Iota { .. }
+            | Op::Broadcast { .. }
+            | Op::Reshape
+            | Op::Transpose { .. }
+            | Op::Slice { .. }
+            | Op::Reverse { .. }
+            | Op::DynamicSlice
+            | Op::Convert
+            | Op::Bitcast
+    )
+}
+
+/// Whether `op` is only ever where a loop starts.
+const fn is_root(op: &Op) -> bool {
+    matches!(op, Op::Reduce { .. } | Op::Dot(_) | Op::Concatenate { .. } | Op::DynamicUpdateSlice)
+}
+
+/// Each dimension's own counter.
+fn counters(rank: usize) -> Vec<Index> {
+    (0..rank).map(Index::dim).collect()
+}
+
+impl Open {
+    fn over(dims: &[u64]) -> Self {
+        Self { dims: dims.to_vec(), ..Self::default() }
+    }
+
+    fn extents(&self) -> Vec<u64> {
+        let fold = self.fold.iter().flat_map(|(dims, _, _)| dims);
+        self.dims.iter().chain(fold).copied().collect()
+    }
+
+    fn steps(&self) -> u64 {
+        self.extents().iter().product()
+    }
+
+    /// Where a slice of `size` starts in a dimension of `whole`.
+    fn start(&mut self, of: Start, most: u64) -> Index {
+        self.starts.push((of, most));
+        Index::start(self.starts.len() - 1, most)
+    }
+
+    /// Computes the element of a result of `node` at `at`, of operands of the shapes `of`, and says which elements of
+    /// those it takes.
+    fn compute(&mut self, node: &Node, at: Vec<Index>, of: &[Shape], to: &Shape) -> Vec<At> {
+        let extents = self.extents();
+        let operand = |nth: usize, at: Vec<Index>| (node.operands[nth], at);
+        let moved = |at: Vec<Index>| {
+            let from = operand(0, at);
+            (Made::Same(from.clone()), vec![from])
+        };
+        let (made, asks) = match &node.op {
+            Op::Iota { dim } => (Made::Count(at[*dim].clone()), Vec::new()),
+            Op::Broadcast { dims } => {
+                let from = dims.iter().zip(&of[0].dims);
+                moved(from.map(|(dim, size)| if *size == 1 { Index::default() } else { at[*dim].clone() }).collect())
+            }
+            Op::Reshape => moved(Index::ravel(&at, &to.dims).unravel(&of[0].dims, &extents)),
+            Op::Transpose { dims } => {
+                let mut from = at.clone();
+                dims.iter().zip(&at).for_each(|(dim, at)| from[*dim].clone_from(at));
+                moved(from)
+            }
+            Op::Slice { start, stride } => {
+                let from = at.iter().zip(start).zip(stride);
+                moved(from.map(|((at, start), by)| at.clone().times(*by as i64).plus(&Index::constant(*start as i64))).collect())
+            }
+            Op::Reverse { dims } => {
+                let from = at.iter().enumerate().map(|(dim, at)| {
+                    let last = Index::constant(to.dims[dim] as i64 - 1);
+                    if dims.contains(&dim) { last.plus(&at.clone().times(-1)) } else { at.clone() }
+                });
+                moved(from.collect())
+            }
+            Op::DynamicSlice => {
+                let mut asks = Vec::new();
+                let mut from = Vec::with_capacity(at.len());
+                for (dim, at) in at.iter().enumerate() {
+                    let (start, most) = (node.operands[dim + 1], of[0].dims[dim] - to.dims[dim]);
+                    from.push(self.start(Start::Value(start), most).plus(at));
+                    if most > 0 {
+                        asks.push((start, Vec::new()));
+                    }
+                }
+                let from = operand(0, from);
+                asks.push(from.clone());
+                (Made::Same(from), asks)
+            }
+            Op::Pad { .. } if of[0].count() == 0 => {
+                let with = operand(1, Vec::new());
+                (Made::Same(with.clone()), vec![with])
+            }
+            Op::Pad { low, interior } => {
+                let mut inside = Vec::new();
+                let mut from = Vec::with_capacity(at.len());
+                for (dim, at) in at.iter().enumerate() {
+                    let (low, by, size) = (low[dim], interior[dim] + 1, of[0].dims[dim]);
+                    // Where nothing is added, every step is inside.
+                    if by == 1 && low <= 0 && to.dims[dim] as i64 - low <= size as i64 {
+                        from.push(at.clone().plus(&Index::constant(-low)));
+                        continue;
+                    }
+                    let here = Inside { at: at.clone(), low, by, size };
+                    from.push(self.start(Start::Padded(here.clone()), size - 1));
+                    inside.push(here);
+                }
+                let (from, with) = (operand(0, from), operand(1, Vec::new()));
+                (Made::Inside(inside, from.clone(), with.clone()), vec![from, with])
+            }
+            // One element of each operand, or the only one it has.
+            op => {
+                let own = |(nth, of): (usize, &Shape)| operand(nth, if of.dims.is_empty() { Vec::new() } else { at.clone() });
+                let from: Vec<At> = of.iter().enumerate().map(own).collect();
+                (Made::Op(op.clone(), from.clone()), from)
+            }
+        };
+        self.known.insert((node.results[0], at), made);
+        asks
+    }
+}
+
+impl Fuser<'_> {
+    fn shape(&self, value: Value) -> &Shape {
+        &self.program.values[value]
+    }
+
+    fn value(&mut self, element: Element, dims: Vec<u64>) -> Value {
+        self.program.values.push(Shape { element, dims });
+        self.program.values.len() - 1
+    }
+
+    /// Whether a loop can compute `node`.
+    fn fits(&self, node: &Node) -> bool {
+        let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(self.shape(*value).element));
+        let moves = matches!(node.op, Op::Select | Op::Pad { .. } | Op::Concatenate { .. } | Op::DynamicUpdateSlice)
+            || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
+        let known = if moves { stored } else { ty };
+        let mut values = node.operands.iter().chain(&node.results);
+        values.all(|value| known(self.shape(*value).element).is_some())
+            && match &node.op {
+                Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
+                Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
+                Op::Reduce { body, .. } => self.program.bodies[*body].nodes.iter().all(|node| self.fits(node)),
+                Op::While { .. } | Op::Case { .. } | Op::Unknown(_) => false,
+                _ => true,
+            }
+    }
+
+    /// Makes loops of what is left of `frame`'s operations, and of the frames in it.
+    pub(crate) fn frame(&mut self, frame: Frame) -> Frame {
+        let Frame { args, work, results } = frame;
+        let work = work.into_iter().map(|mut work| {
+            work.doing = match work.doing {
+                Doing::Loop { turns, body } => {
+                    let turns = match turns {
+                        Turns::While(condition) => Turns::While(self.frame(condition)),
+                        count @ Turns::Count(_) => count,
+                    };
+                    Doing::Loop { turns, body: self.frame(body) }
+                }
+                Doing::Choose { flags, frames } => {
+                    Doing::Choose { flags, frames: frames.into_iter().map(|frame| self.frame(frame)).collect() }
+                }
+                doing => doing,
+            };
+            work
+        });
+        let work: Vec<Work> = work.collect();
+        let mut pass = Pass {
+            needed: results.iter().copied().collect(),
+            asked: HashMap::new(),
+            groups: Vec::new(),
+            fuser: self,
+        };
+        // In reverse: work as it is, or a group.
+        let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
+        for work in work.into_iter().rev() {
+            match work.doing {
+                Doing::Node(ref node) if !pass.is_tensor(node) => {
+                    let first = pass.groups.len();
+                    pass.node(node);
+                    found.extend((first..pass.groups.len()).map(Err));
+                }
+                _ => {
+                    pass.needed.extend(&work.reads);
+                    found.push(Ok(work));
+                }
+            }
+        }
+        let mut groups: Vec<Option<Group>> = pass.groups.into_iter().map(Some).collect();
+        let mut work = Vec::with_capacity(found.len());
+        for found in found.into_iter().rev() {
+            match found {
+                Ok(own) => work.push(own),
+                Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
+            }
+        }
+        Frame { args, work, results }
+    }
+
+    /// The work that `group` is; none where its result has the bytes of something else.
+    fn finish(&mut self, group: Group) -> Option<Work> {
+        let mut writer = Writer { program: self.program, inputs: group.updates.into_iter().collect() };
+        let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
+        let mut reads = writer.inputs;
+        let buffers = |values: &[Value]| -> Vec<Buffer> {
+            let of = |value: &Value| {
+                let shape = &self.program.values[*value];
+                stored(shape.element).map(|ty| Buffer { ty, count: shape.count() as u64 })
+            };
+            values.iter().filter_map(of).collect()
+        };
+        let in_place = if group.updates.is_some() { vec![(0, 0)] } else { Vec::new() };
+        let mut loops = Loops { inputs: buffers(&reads), outputs: buffers(&group.results), parts, in_place };
+        if let Some(into) = group.updates.filter(|_| !loops.can_update(0, 0)) {
+            // The update is made of elements it may be stored over, and so of the value as it is before.
+            let nodes = loops.parts.iter_mut().flat_map(|part| &mut part.nodes);
+            for node in nodes {
+                if let loops::Node::Load { input: input @ 0, .. } = node {
+                    *input = reads.len();
+                }
+            }
+            loops.inputs.push(loops.inputs[0]);
+            reads.push(into);
+        }
+        if copies(&loops) {
+            self.same.insert(group.results[0], reads[0]);
+            return None;
+        }
+        Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)) })
+    }
+}
+
+/// Whether `loops` only stores every element of its input where it was, whatever type either says they have.
+fn copies(loops: &Loops) -> bool {
+    let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else {
+        return false;
+    };
+    let [Store { at, of, .. }] = &part.stores[..] else {
+        return false;
+    };
+    let from = match &part.nodes[*of] {
+        loops::Node::Bitcast(_, of) => &part.nodes[*of],
+        node => node,
+    };
+    let there = matches!(from, loops::Node::Load { at: from, .. } if from == at);
+    there && loops.in_place.is_empty() && (input.ty.bytes(), input.count) == (output.ty.bytes(), output.count)
+}
+
+/// One frame's operations, from the last to the first.
+struct Pass<'f, 'p> {
+    fuser: &'f mut Fuser<'p>,
+    /// Values that have to be in memory.
+    needed: HashSet<Value>,
+    /// The elements of each value that loops ask for, each with the group and part that does.
+    asked: HashMap<Value, Vec<(usize, usize, Vec<Index>)>>,
+    groups: Vec<Group>,
+}
+
+impl Pass<'_, '_> {
+    fn shape(&self, value: Value) -> &Shape {
+        self.fuser.shape(value)
+    }
+
+    fn shapes(&self, values: &[Value]) -> Vec<Shape> {
+        values.iter().map(|value| self.shape(*value).clone()).collect()
+    }
+
+    fn ask(&mut self, (group, part): (usize, usize), (value, at): At) {
+        self.groups[group].asks.insert(value);
+        let asked = self.asked.entry(value).or_default();
+        let new = (group, part, at);
+        if !asked.contains(&new) {
+            asked.push(new);
+        }
+    }
+
+    /// Whether `node` is a constant that is there before anything runs.
+    fn is_tensor(&self, node: &Node) -> bool {
+        let known = |literal: &Literal| literal.splat && stored(self.shape(node.results[0]).element).is_some();
+        matches!(&node.op, Op::Constant(literal) if !known(literal))
+    }
+
+    fn node(&mut self, node: &Node) {
+        if !self.fuser.fits(node) {
+            self.fuser.refused.insert(crate::frames::name_of(self.fuser.program, node));
+            return;
+        }
+        let results = self.shapes(&node.results);
+        if results.iter().all(|shape| shape.count() == 0) {
+            return;
+        }
+        let needed = node.results.iter().any(|value| self.needed.contains(value));
+        if !needed && !node.results.iter().any(|value| self.asked.contains_key(value)) {
+            return;
+        }
+        let asked = match node.results[..] {
+            [result] if !is_root(&node.op) => self.asked.remove(&result).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let joins = !asked.is_empty() && self.can_join(node, &asked, &results[0], needed);
+        if joins {
+            for (group, part, at) in asked {
+                self.groups[group].asks.remove(&node.results[0]);
+                self.compute((group, part), node, at);
+            }
+        }
+        if needed || !joins {
+            self.root(node, &results);
+        }
+    }
+
+    /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
+    fn can_join(&self, node: &Node, asked: &[(usize, usize, Vec<Index>)], of: &Shape, needed: bool) -> bool {
+        // What is in memory anyway is read from there, but for what is not made of anything.
+        if needed && !node.operands.is_empty() {
+            return false;
+        }
+        let few = asked.iter().all(|(group, _, _)| {
+            let asks = &self.groups[*group].asks;
+            asks.len() - 1 + node.operands.iter().filter(|value| !asks.contains(value)).count() <= MOST_BUFFERS
+        });
+        if is_free(&node.op) {
+            return few;
+        }
+        // Each in a part of its own, so that a part only ever grows by the operations there are.
+        let parts: BTreeMap<usize, usize> = asked.iter().map(|(group, part, _)| (*part, *group)).collect();
+        let (first, _, _) = asked[0];
+        let alone = parts.len() == asked.len() && asked.iter().all(|(group, _, _)| *group == first);
+        let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
+        few && alone && steps.sum::<u64>() <= of.count() as u64
+    }
+
+    fn compute(&mut self, of: (usize, usize), node: &Node, at: Vec<Index>) {
+        let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]).clone());
+        let asks = self.groups[of.0].parts[of.1].compute(node, at, &operands, &result);
+        asks.into_iter().for_each(|ask| self.ask(of, ask));
+    }
+
+    /// A group of `parts` for `results`, which are all it has.
+    fn group(&mut self, parts: Vec<Open>, results: &[Value]) -> usize {
+        self.groups.push(Group { parts, results: results.to_vec(), updates: None, asks: BTreeSet::new() });
+        self.groups.len() - 1
+    }
+
+    /// Starts a loop from `node`.
+    fn root(&mut self, node: &Node, results: &[Shape]) {
+        match &node.op {
+            Op::Reduce { dims, body } => {
+                let body = self.fuser.program.bodies[*body].clone();
+                let (held, each) = body.args.split_at(results.len());
+                let folding = Folding {
+                    held: held.to_vec(),
+                    each: each.to_vec(),
+                    nodes: body.nodes,
+                    next: body.results,
+                    out: held.to_vec(),
+                };
+                let (inputs, inits) = node.operands.split_at(results.len());
+                let input = self.shape(inputs[0]).dims.clone();
+                let kept: Vec<usize> = (0..input.len()).filter(|dim| !dims.contains(dim)).collect();
+                let mut over = dims.clone();
+                over.sort_unstable();
+                let size = |dims: &[usize]| -> Vec<u64> { dims.iter().map(|dim| input[*dim]).collect() };
+                let place = |at: &[Index], turn: &[Index]| -> Vec<Vec<Index>> {
+                    let mut own = vec![Index::default(); input.len()];
+                    kept.iter().zip(at).chain(over.iter().zip(turn)).for_each(|(dim, at)| own[*dim].clone_from(at));
+                    vec![own; inputs.len()]
+                };
+                self.fold(&folding, (inputs, inits), (&size(&kept), &size(&over)), &place, &node.results);
+            }
+            Op::Dot(dot) => self.dot(dot, node, &results[0]),
+            Op::Concatenate { dim } => self.concatenate(*dim, node, &results[0]),
+            Op::DynamicUpdateSlice if self.shape(node.operands[1]).count() > 0 => self.update(node),
+            op => {
+                let own = counters(results[0].dims.len());
+                let mut part = Open::over(&results[0].dims);
+                let at = Index::ravel(&own, &results[0].dims);
+                part.stores.push((0, at, (node.results[0], own.clone())));
+                let group = self.group(vec![part], &node.results);
+                if matches!(op, Op::DynamicUpdateSlice) {
+                    // An update of nothing.
+                    let from = (node.operands[0], own.clone());
+                    self.groups[group].parts[0].known.insert((node.results[0], own), Made::Same(from.clone()));
+                    self.ask((group, 0), from);
+                } else {
+                    self.compute((group, 0), node, own);
+                }
+            }
+        }
+    }
+
+    /// The parts of `node`'s result, each from one operand, or from one of several nodes that join as many as fit.
+    fn concatenate(&mut self, dim: usize, node: &Node, result: &Shape) {
+        let operands: Vec<Value> = node.operands.iter().copied().filter(|value| self.shape(*value).count() > 0).collect();
+        if operands.len() > MOST_BUFFERS {
+            let joined: Vec<Node> = operands.chunks(MOST_BUFFERS).map(|some| {
+                let size = some.iter().map(|value| self.shape(*value).dims[dim]).sum();
+                let mut dims = result.dims.clone();
+                dims[dim] = size;
+                let results = vec![self.fuser.value(result.element, dims)];
+                Node { op: node.op.clone(), operands: some.to_vec(), results, captures: Vec::new() }
+            }).collect();
+            let all = joined.iter().map(|node| node.results[0]).collect();
+            self.concatenate(dim, &Node { operands: all, ..node.clone() }, result);
+            for node in joined.iter().rev() {
+                let shape = self.shape(node.results[0]).clone();
+                self.concatenate(dim, node, &shape);
+            }
+            return;
+        }
+        let mut first = 0;
+        let mut parts = Vec::with_capacity(operands.len());
+        for value in &operands {
+            let dims = &self.shape(*value).dims;
+            let own = counters(dims.len());
+            let mut to = own.clone();
+            to[dim] = Index::constant(first).plus(&to[dim]);
+            first += dims[dim] as i64;
+            let mut part = Open::over(dims);
+            part.stores.push((0, Index::ravel(&to, &result.dims), (*value, own)));
+            parts.push(part);
+        }
+        let group = self.group(parts, &node.results);
+        for (part, value) in operands.into_iter().enumerate() {
+            let own = counters(result.dims.len());
+            self.ask((group, part), (value, own));
+        }
+    }
+
+    /// The update of `node`, stored where it goes in what the result is an update of.
+    fn update(&mut self, node: &Node) {
+        let [into, from, starts @ ..] = &node.operands[..] else {
+            return;
+        };
+        let (whole, dims) = (self.shape(*into).dims.clone(), self.shape(*from).dims.clone());
+        let own = counters(dims.len());
+        let mut part = Open::over(&dims);
+        let mut asks = vec![(*from, own.clone())];
+        let mut to = Vec::with_capacity(own.len());
+        for (dim, start) in starts.iter().enumerate() {
+            let most = whole[dim] - dims[dim];
+            to.push(part.start(Start::Value(*start), most).plus(&own[dim]));
+            if most > 0 {
+                asks.push((*start, Vec::new()));
+            }
+        }
+        part.stores.push((0, Index::ravel(&to, &whole), (*from, own)));
+        let group = self.group(vec![part], &node.results);
+        self.groups[group].updates = Some(*into);
+        self.groups[group].asks.insert(*into);
+        self.needed.insert(*into);
+        asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
+    }
+
+    fn dot(&mut self, dot: &Dot, node: &Node, result: &Shape) {
+        let (a, b) = (self.shape(node.operands[0]).clone(), self.shape(node.operands[1]).clone());
+        let of = result.element;
+        // Sums of floats of 16 bits are taken in 32, and rounded at the end.
+        let sum = if matches!(of, Element::F16 | Element::Bf16) { Element::F32 } else { of };
+        let mut scalar = |element: Element| self.fuser.value(element, Vec::new());
+        let node_of = |op: Op, operands: &[Value], result: Value| Node {
+            op,
+            operands: operands.to_vec(),
+            results: vec![result],
+            captures: Vec::new(),
+        };
+        let (zero, held, one, two, next, out) =
+            (scalar(sum), scalar(sum), scalar(of), scalar(of), scalar(sum), scalar(of));
+        let (x, y, product) = (scalar(sum), scalar(sum), scalar(sum));
+        let mut nodes = vec![node_of(Op::Convert, &[one], x), node_of(Op::Convert, &[two], y)];
+        if ty(sum).is_some_and(Ty::is_float) {
+            nodes.push(node_of(Op::Fma, &[x, y, held], next));
+        } else {
+            nodes.push(node_of(Op::Binary(Binary::Multiply), &[x, y], product));
+            nodes.push(node_of(Op::Binary(Binary::Add), &[held, product], next));
+        }
+        nodes.push(node_of(Op::Convert, &[held], out));
+        // What it starts from is a value like any other.
+        let nothing = node_of(Op::Constant(Literal { bytes: vec![0; sum.bytes()], splat: true }), &[], zero);
+        let folding = Folding { held: vec![held], each: vec![one, two], nodes, next: vec![next], out: vec![out] };
+        let (a_free, b_free) = dot.free(a.dims.len(), b.dims.len());
+        let over: Vec<u64> = dot.contract.iter().map(|(dim, _)| a.dims[*dim]).collect();
+        let place = |at: &[Index], turn: &[Index]| -> Vec<Vec<Index>> {
+            let (batch, rest) = at.split_at(dot.batch.len());
+            let (rows, columns) = rest.split_at(a_free.len());
+            let mut own = [vec![Index::default(); a.dims.len()], vec![Index::default(); b.dims.len()]];
+            for ((i, j), at) in dot.batch.iter().zip(batch).chain(dot.contract.iter().zip(turn)) {
+                own[0][*i].clone_from(at);
+                own[1][*j].clone_from(at);
+            }
+            a_free.iter().zip(rows).for_each(|(dim, at)| own[0][*dim].clone_from(at));
+            b_free.iter().zip(columns).for_each(|(dim, at)| own[1][*dim].clone_from(at));
+            own.into()
+        };
+        self.fold(&folding, (&node.operands, &[zero]), (&result.dims, &over), &place, &node.results);
+        self.node(&nothing);
+    }
+
+    /// Folds the elements of `inputs` over dimensions of extents `over`, for each of `dims`. `place` says where the
+    /// element of each input is, by the counters of both. Where there are few to fold for and many to fold, pieces of
+    /// them are folded first, each by a thread of its own.
+    fn fold(
+        &mut self,
+        folding: &Folding,
+        (inputs, inits): (&[Value], &[Value]),
+        (dims, over): (&[u64], &[u64]),
+        place: &Place<'_>,
+        results: &[Value],
+    ) {
+        let count: u64 = over.iter().product();
+        let own = counters(dims.len());
+        if count == 0 {
+            let mut part = Open::over(dims);
+            let mut asks = Vec::new();
+            for (nth, (init, held)) in inits.iter().zip(&folding.held).enumerate() {
+                part.known.insert((*held, Vec::new()), Made::Same((*init, Vec::new())));
+                part.stores.push((nth, Index::ravel(&own, dims), (folding.out[nth], Vec::new())));
+                asks.push((*init, Vec::new()));
+            }
+            self.scalars(&mut part, &folding.nodes);
+            let group = self.group(vec![part], results);
+            asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
+            return;
+        }
+        // Enough pieces for every thread there is, as long as that saves more than it costs.
+        let threads = u64::from(self.fuser.processors) * THREADS;
+        let alone = count.saturating_mul(dims.iter().product()).div_ceil(threads);
+        let piece = alone.max(FOLD).next_multiple_of(16);
+        if count <= piece {
+            let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
+            let to = Index::ravel(&own, dims);
+            let part = self.folded(folding, inits, (dims, over), &folding.out, &to);
+            let group = self.group(vec![part], results);
+            self.ask_all((group, 0), (inputs, inits), folding, place(&own, &turn));
+            return;
+        }
+        let (whole, rest) = (count / piece, count % piece);
+        let pieces = whole + u64::from(rest > 0);
+        let between: Vec<Value> = folding
+            .held
+            .iter()
+            .map(|held| {
+                let element = self.shape(*held).element;
+                self.fuser.value(element, [dims, &[pieces]].concat())
+            })
+            .collect();
+        // What the pieces come to is folded as they were, which the fold's own body does for a reduction.
+        let last = self.combine(folding);
+        let rank = dims.len();
+        let there = |at: &[Index], turn: &[Index]| vec![[at, turn].concat(); between.len()];
+        self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
+
+        let to = [dims, &[pieces]].concat();
+        let mut parts = Vec::new();
+        let mut asks = Vec::new();
+        let all = [dims, &[whole]].concat();
+        let at = Index::ravel(&counters(rank + 1), &to);
+        parts.push(self.folded(folding, inits, (&all, &[piece]), &folding.held, &at));
+        let turn = Index::dim(rank).times(piece as i64).plus(&Index::dim(rank + 1));
+        let extents = [&all[..], &[piece]].concat();
+        asks.push(place(&own, &turn.unravel(over, &extents)));
+        if rest > 0 {
+            let at = [&own[..], &[Index::constant(whole as i64)]].concat();
+            parts.push(self.folded(folding, inits, (dims, &[rest]), &folding.held, &Index::ravel(&at, &to)));
+            let turn = Index::constant((whole * piece) as i64).plus(&Index::dim(rank));
+            asks.push(place(&own, &turn.unravel(over, &[dims, &[rest]].concat())));
+        }
+        let group = self.group(parts, &between);
+        for (part, places) in asks.into_iter().enumerate() {
+            self.ask_all((group, part), (inputs, inits), folding, places);
+        }
+    }
+
+    /// A fold like `folding`, of what pieces of it came to: two of what it holds become one as its body would make
+    /// them, or as their sum where its body takes more than one element.
+    fn combine(&mut self, folding: &Folding) -> Folding {
+        if folding.each.len() == folding.held.len() {
+            return folding.clone();
+        }
+        let elements: Vec<Element> = folding.held.iter().map(|held| self.shape(*held).element).collect();
+        let each: Vec<Value> = elements.into_iter().map(|element| self.fuser.value(element, Vec::new())).collect();
+        let mut nodes = folding.nodes.clone();
+        for ((held, one), next) in folding.held.iter().zip(&each).zip(&folding.next) {
+            nodes.retain(|node| node.results[0] != *next);
+            let (op, operands) = (Op::Binary(Binary::Add), vec![*held, *one]);
+            nodes.push(Node { op, operands, results: vec![*next], captures: Vec::new() });
+        }
+        Folding { each, nodes, ..folding.clone() }
+    }
+
+    /// A part that folds over `over` for each of `dims`, and stores `out` at `to` in each result.
+    fn folded(
+        &self,
+        folding: &Folding,
+        inits: &[Value],
+        (dims, over): (&[u64], &[u64]),
+        out: &[Value],
+        to: &Index,
+    ) -> Open {
+        let scalars = |values: &[Value]| -> Vec<At> { values.iter().map(|value| (*value, Vec::new())).collect() };
+        let mut part = Open::over(dims);
+        part.fold = Some((over.to_vec(), scalars(inits), scalars(&folding.next)));
+        for (nth, held) in folding.held.iter().enumerate() {
+            part.known.insert((*held, Vec::new()), Made::Held(nth));
+        }
+        self.scalars(&mut part, &folding.nodes);
+        part.stores = scalars(out).into_iter().enumerate().map(|(nth, out)| (nth, to.clone(), out)).collect();
+        part
+    }
+
+    /// Has `part` compute `nodes`, all of them on scalars.
+    fn scalars(&self, part: &mut Open, nodes: &[Node]) {
+        for node in nodes {
+            let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]));
+            part.compute(node, Vec::new(), &operands, result);
+        }
+    }
+
+    /// Asks for one element of each of `inputs`, for a fold's body, and for what it starts from.
+    fn ask_all(
+        &mut self,
+        of: (usize, usize),
+        (inputs, inits): (&[Value], &[Value]),
+        folding: &Folding,
+        places: Vec<Vec<Index>>,
+    ) {
+        for ((input, each), at) in inputs.iter().zip(&folding.each).zip(places) {
+            let known = &mut self.groups[of.0].parts[of.1].known;
+            known.insert((*each, Vec::new()), Made::Same((*input, at.clone())));
+            self.ask(of, (*input, at));
+        }
+        inits.iter().for_each(|init| self.ask(of, (*init, Vec::new())));
+    }
+}
+
+/// Writes down the loops of one kernel.
+struct Writer<'p> {
+    program: &'p Program,
+    inputs: Vec<Value>,
+}
+
+/// The nodes of one part.
+#[derive(Default)]
+struct Nodes {
+    nodes: Vec<loops::Node>,
+    known: HashMap<loops::Node, usize>,
+    /// The node of each element.
+    of: HashMap<At, usize>,
+    /// The node of each of the part's starts.
+    starts: HashMap<usize, usize>,
+}
+
+impl Nodes {
+    fn add(&mut self, node: loops::Node) -> usize {
+        let nodes = &mut self.nodes;
+        *self.known.entry(node).or_insert_with_key(|node| {
+            nodes.push(node.clone());
+            nodes.len() - 1
+        })
+    }
+
+    fn number(&mut self, val: i64) -> usize {
+        self.add(loops::Node::Const(Ty::S64, val as u64))
+    }
+
+    fn binary(&mut self, op: loops::Binary, a: usize, b: usize) -> usize {
+        self.add(loops::Node::Binary(op, a, b))
+    }
+
+    /// `index` with the nodes of its starts, which are there if those of the values it is by are.
+    fn place(&mut self, known: &Known, index: &Index) -> Index {
+        for start in named(known, index) {
+            if self.starts.contains_key(&start) {
+                continue;
+            }
+            let (of, most) = &known.1[start];
+            let of = match of {
+                Start::Value(value) => self.of[&(*value, Vec::new())],
+                Start::Padded(inside) => {
+                    let from = self.above_low(known, inside);
+                    let by = self.number(inside.by as i64);
+                    if inside.by == 1 { from } else { self.binary(loops::Binary::Divide, from, by) }
+                }
+            };
+            let node = self.add(loops::Node::Start { of, most: *most });
+            self.starts.insert(start, node);
+        }
+        index.with_starts(&|start| self.starts[&start])
+    }
+
+    /// Where a step is in a padded dimension, as an integer from its low end on.
+    fn above_low(&mut self, known: &Known, Inside { at, low, .. }: &Inside) -> usize {
+        let at = self.place(known, at);
+        let (at, low) = (self.add(loops::Node::Count(at)), self.number(*low));
+        self.binary(loops::Binary::Subtract, at, low)
+    }
+
+    fn is_inside(&mut self, known: &Known, inside: &Inside) -> usize {
+        let from = self.above_low(known, inside);
+        let (zero, by) = (self.number(0), self.number(inside.by as i64));
+        // The last of them is followed by nothing.
+        let end = self.number(((inside.size - 1) * inside.by + 1) as i64);
+        let (above, below) = (
+            self.add(loops::Node::Compare(loops::Compare::Ge, from, zero)),
+            self.add(loops::Node::Compare(loops::Compare::Lt, from, end)),
+        );
+        let both = self.binary(loops::Binary::And, above, below);
+        if inside.by == 1 {
+            return both;
+        }
+        let rest = self.binary(loops::Binary::Remainder, from, by);
+        let whole = self.add(loops::Node::Compare(loops::Compare::Eq, rest, zero));
+        self.binary(loops::Binary::And, both, whole)
+    }
+}
+
+/// How a part computes elements, and the starts that its indices name.
+type Known = (HashMap<At, Made>, Vec<(Start, u64)>);
+
+impl Writer<'_> {
+    fn part(&mut self, part: Open) -> Part {
+        let Open { dims, fold, known, starts, stores } = part;
+        let known: Known = (known, starts);
+        let mut nodes = Nodes::default();
+        let fold = fold.map(|(dims, inits, next)| {
+            let inits: Vec<usize> = inits.iter().map(|init| self.element(&mut nodes, &known, init)).collect();
+            for (at, made) in &known.0 {
+                if let Made::Held(nth) = made {
+                    let held = nodes.add(loops::Node::Held(*nth));
+                    nodes.of.insert(at.clone(), held);
+                }
+            }
+            let next = next.iter().map(|next| self.element(&mut nodes, &known, next)).collect();
+            Fold { dims, inits, next }
+        });
+        let stores = stores.into_iter().map(|(output, at, of)| {
+            for value in values(&known, &at) {
+                self.element(&mut nodes, &known, &value);
+            }
+            let of = self.element(&mut nodes, &known, &of);
+            Store { output, at: nodes.place(&known, &at), of }
+        });
+        let stores = stores.collect();
+        Part { dims, nodes: nodes.nodes, fold, stores }
+    }
+
+    /// The node of element `wanted`, after those of all it is computed from.
+    fn element(&mut self, nodes: &mut Nodes, known: &Known, wanted: &At) -> usize {
+        let mut open = vec![(wanted.clone(), false)];
+        while let Some((at, ready)) = open.pop() {
+            if nodes.of.contains_key(&at) {
+                continue;
+            }
+            let made = known.0.get(&at);
+            if ready {
+                let node = self.make(nodes, known, &at, made);
+                nodes.of.insert(at, node);
+                continue;
+            }
+            let from = match made {
+                None => at.1.iter().flat_map(|at| values(known, at)).collect(),
+                Some(Made::Same(from)) => vec![from.clone()],
+                Some(Made::Op(_, from)) => from.clone(),
+                Some(Made::Count(at)) => values(known, at),
+                Some(Made::Held(_)) => Vec::new(),
+                Some(Made::Inside(inside, from, with)) => {
+                    let steps = inside.iter().flat_map(|inside| values(known, &inside.at));
+                    steps.chain([from.clone(), with.clone()]).collect()
+                }
+            };
+            open.push((at, true));
+            open.extend(from.into_iter().map(|from| (from, false)));
+        }
+        nodes.of[wanted]
+    }
+
+    fn make(&mut self, nodes: &mut Nodes, known: &Known, at: &At, made: Option<&Made>) -> usize {
+        let shape = &self.program.values[at.0];
+        // Every type here has one: an operation of another is refused before.
+        let ty = stored(shape.element).unwrap_or(Ty::U8);
+        match made {
+            None => {
+                let input = self.inputs.iter().position(|value| *value == at.0).unwrap_or_else(|| {
+                    self.inputs.push(at.0);
+                    self.inputs.len() - 1
+                });
+                let at = nodes.place(known, &Index::ravel(&at.1, &shape.dims));
+                nodes.add(loops::Node::Load { input, at })
+            }
+            Some(Made::Same(from)) => nodes.of[from],
+            Some(Made::Held(nth)) => nodes.add(loops::Node::Held(*nth)),
+            Some(Made::Count(at)) => {
+                let at = nodes.place(known, at);
+                let count = nodes.add(loops::Node::Count(at));
+                if ty == Ty::S64 { count } else { nodes.add(loops::Node::Convert(ty, count)) }
+            }
+            Some(Made::Inside(inside, from, with)) => {
+                let (from, with) = (nodes.of[from], nodes.of[with]);
+                let all = inside.iter().map(|inside| nodes.is_inside(known, inside)).collect::<Vec<_>>();
+                let all = all.into_iter().reduce(|a, b| nodes.binary(loops::Binary::And, a, b));
+                all.map_or(from, |all| nodes.add(loops::Node::Select(all, from, with)))
+            }
+            Some(Made::Op(op, from)) => {
+                let of = |nth: usize| nodes.of[&from[nth]];
+                let own = |nth: usize| self.program.values[from[nth].0].element;
+                let node = match op {
+                    Op::Constant(literal) => {
+                        let bytes = literal.bytes.iter().rev();
+                        loops::Node::Const(ty, bytes.fold(0, |bits, byte| bits << 8 | u64::from(*byte)))
+                    }
+                    Op::Unary(op) => match unary(*op) {
+                        Some(op) => loops::Node::Unary(op, of(0)),
+                        None => return of(0),
+                    },
+                    Op::Binary(op) => match binary(*op) {
+                        Some(op) => loops::Node::Binary(op, of(0), of(1)),
+                        None => return of(0),
+                    },
+                    Op::Compare(op) => loops::Node::Compare(compare(*op), of(0), of(1)),
+                    Op::Select => loops::Node::Select(of(0), of(1), of(2)),
+                    Op::Fma => loops::Node::Fma(of(0), of(1), of(2)),
+                    Op::Clamp => {
+                        let (low, val, high) = (of(0), of(1), of(2));
+                        let above = nodes.binary(loops::Binary::Maximum, val, low);
+                        loops::Node::Binary(loops::Binary::Minimum, above, high)
+                    }
+                    _ if stored(own(0)) == Some(ty) => return of(0),
+                    Op::Bitcast => loops::Node::Bitcast(ty, of(0)),
+                    _ => loops::Node::Convert(ty, of(0)),
+                };
+                nodes.add(node)
+            }
+        }
+    }
+}
+
+/// The numbers of the starts that `index` names, and of those that they name in turn, each before those that name it.
+fn named(known: &Known, index: &Index) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut left = index.starts();
+    while let Some(start) = left.pop() {
+        if let (true, Start::Padded(inside)) = (found.insert(start), &known.1[start].0) {
+            left.extend(inside.at.starts());
+        }
+    }
+    found
+}
+
+/// The values that `index` is by.
+fn values(known: &Known, index: &Index) -> Vec<At> {
+    let starts = named(known, index).into_iter();
+    let value = |start: usize| match &known.1[start].0 {
+        Start::Value(value) => Some((*value, Vec::new())),
+        Start::Padded(_) => None,
+    };
+    starts.filter_map(value).collect()
+}
+
+#[cfg(test)]
+mod tests;

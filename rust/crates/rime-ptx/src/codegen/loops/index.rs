@@ -100,6 +100,17 @@ impl Index {
         }
     }
 
+    /// What it is where the counters are at `at`, and each start is as `start` says.
+    pub fn value(&self, at: &[u64], start: &impl Fn(usize) -> i64) -> i64 {
+        let atom = |atom: &Atom| match atom {
+            Atom::Dim(dim) => at[*dim] as i64,
+            Atom::Start(node, _) => start(*node),
+            Atom::Div(of, n) => of.value(at, start).div_euclid(*n as i64),
+            Atom::Mod(of, n) => of.value(at, start).rem_euclid(*n as i64),
+        };
+        self.terms.iter().map(|(of, by)| atom(of) * by).sum::<i64>() + self.constant
+    }
+
     /// The least and the most it can be in a loop of `extents`.
     pub(super) fn bounds(&self, extents: &[u64]) -> (i128, i128) {
         let mut bounds = (i128::from(self.constant), i128::from(self.constant));
@@ -273,15 +284,9 @@ fn common(a: u64, b: u64) -> u64 {
 mod tests {
     use super::*;
 
-    /// The value of `index` where the counters are at `at`.
+    /// The value of `index`, which has no starts, where the counters are at `at`.
     fn value(index: &Index, at: &[u64]) -> i64 {
-        let atom = |atom: &Atom| match atom {
-            Atom::Dim(dim) => at[*dim] as i64,
-            Atom::Start(..) => unreachable!("these have none"),
-            Atom::Div(of, n) => value(of, at).div_euclid(*n as i64),
-            Atom::Mod(of, n) => value(of, at).rem_euclid(*n as i64),
-        };
-        index.terms.iter().map(|(of, by)| atom(of) * by).sum::<i64>() + index.constant
+        index.value(at, &|_| unreachable!("these have none"))
     }
 
     fn everywhere(extents: &[u64], mut check: impl FnMut(&[u64])) {
