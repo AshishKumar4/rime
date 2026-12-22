@@ -24,7 +24,8 @@ license = "Apache-2.0"
 authors = ["Ashish Kumar Singh <ashishkmr472@gmail.com>"]
 
 [workspace.dependencies]
-blake3 = "1.8"
+# Its NEON code is in C and calls back a function that every library it is linked into would export (`librime_xla.so`).
+blake3 = { version = "1.8", features = ["no_neon"] }
 pyo3 = { version = "0.24", features = ["abi3-py312"] }
 thiserror = "2.0"
 
