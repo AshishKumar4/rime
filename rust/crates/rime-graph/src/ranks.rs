@@ -113,7 +113,7 @@ impl std::fmt::Display for Disagreement {
     }
 }
 
-/// Whether all ranks get to the end of their schedules, the `i`th of which is rank `i`'s.
+/// Whether the ranks' schedules fit together, the `i`th being rank `i`'s: whether none would wait forever for another.
 ///
 /// A collective happens once every rank of its group has come to it: to the same one, of the same elements,
 /// in the same loop. A loop starts once every rank in it has come to one of as many turns, and each turn ends

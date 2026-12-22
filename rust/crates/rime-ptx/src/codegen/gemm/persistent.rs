@@ -594,6 +594,8 @@ fn build_stage4_hopper_wgmma(
         plan.tile_k,
         "%r_K",
         spec.b_kn.then_some("%r_N"),
+        stages,
+        tx_bytes > 0,
         a_bytes + b_bytes + scale_bytes,
     );
     if !a_uses_tma {
@@ -741,7 +743,7 @@ fn build_stage4_hopper_wgmma(
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     // Goes through every step of this CTA's tiles, and at each waits until its stage is free, or until its rows have
     // come. `p` keeps the labels apart.
-    let walk = |body: &mut Vec<String>, p: &str, rows_came: bool, load: &dyn Fn(&mut Vec<String>)| {
+    let walk = |body: &mut Vec<String>, p: &str, rows_come: bool, load: &dyn Fn(&mut Vec<String>)| {
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_epar, 0;".into());
         body.push("mov.u32 %r_total_k, 0;".into());
@@ -783,23 +785,31 @@ fn build_stage4_hopper_wgmma(
         body.push(format!("@%p_kdone bra L_{p}_NEXT_TILE;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_fbar, %r_fb_sel, %r_boff;".into());
-        if rows_came {
-            body.push("add.u32 %r_ebar, %r_raw_bars, %r_boff;".into());
+        if rows_come {
+            staging.emit_await(body, "%r_epar", "%r_empty_bars", "cta");
         } else {
-            body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
+            let free_bar = if staging.waits_for_slots() {
+                staging.emit_slot_bar(body);
+                "%r_sg_bar"
+            } else {
+                body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
+                "%r_ebar"
+            };
             body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {stages};"));
             body.push(format!("@%p_pre bra L_{p}_FREE;"));
+            body.push(format!("L_{p}_SPIN:"));
+            body.push(format!(
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [{free_bar}], %r_epar;"
+            ));
+            body.push(format!("@!%p_wait bra L_{p}_SPIN;"));
+            body.push(format!("L_{p}_FREE:"));
         }
-        body.push(format!("L_{p}_SPIN:"));
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;".into());
-        body.push(format!("@!%p_wait bra L_{p}_SPIN;"));
-        body.push(format!("L_{p}_FREE:"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         load(body);
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        if rows_came {
+        if rows_come {
             body.push("@%p_wrap xor.b32 %r_epar, %r_epar, 1;".into());
         } else {
             body.push(format!("setp.ge.u32 %p_not_pre, %r_total_k, {stages};"));
@@ -851,16 +861,13 @@ fn build_stage4_hopper_wgmma(
             }
         }
         if !staging.is_empty() {
-            body.push("add.u32 %r_ebar, %r_raw_bars, %r_boff;".into());
-            staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid", "%r_ebar");
+            staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid");
         }
     });
     if !staging.is_empty() {
         body.push("L_PROD_SETTLE:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         walk(&mut body, "SETTLE", true, &|body| {
-            // The tensor cores have read this stage; what follows writes it.
-            body.push("fence.proxy.async.shared::cta;".into());
             staging.emit_settle(body, "%r_sbase", "%r_tid");
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
         });

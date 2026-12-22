@@ -160,8 +160,15 @@ impl StepRing<'_> {
 }
 
 /// Emits the loop of the threads that put a step's rows in their place, once they have come, from
-/// `%r_sg_tid` 0 on. A stage's barrier is the one at `loaded`, and the loop leaves through `exit`.
-fn emit_settler(body: &mut Vec<String>, ring: StepRing<'_>, staging: &Staging<'_>, loaded: &str, exit: &str) {
+/// `%r_sg_tid` 0 on. The barriers at `loaded` say that a stage is there, those at `freed` that the products have read
+/// it, and the loop leaves through `exit`.
+fn emit_settler(
+    body: &mut Vec<String>,
+    ring: StepRing<'_>,
+    staging: &Staging<'_>,
+    (loaded, freed): (&str, &str),
+    exit: &str,
+) {
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_sg_par, 0;".into());
     body.push("mov.u32 %r_kidx, 0;".into());
@@ -170,10 +177,7 @@ fn emit_settler(body: &mut Vec<String>, ring: StepRing<'_>, staging: &Staging<'_
     body.push(format!("@%p_kdone bra {exit};"));
     ring.emit_stage_address(body);
     body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
-    emit_spin(body, "L_SPIN_FETCHED", "%r_sg_bar", "%r_sg_par");
-    // The tensor cores have read this stage; what follows writes it.
-    body.push("fence.proxy.async.shared::cta;".into());
+    staging.emit_await(body, "%r_sg_par", freed, "cta");
     staging.emit_settle(body, "%r_sbase", "%r_sg_tid");
     body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
     body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
@@ -185,10 +189,15 @@ fn emit_settler(body: &mut Vec<String>, ring: StepRing<'_>, staging: &Staging<'_
     body.push("bra L_SETTLER_STEP;".into());
 }
 
-/// Starts fetching step `step`'s rows to the current stage, in the lanes of warp 0.
-fn emit_fetch(body: &mut Vec<String>, staging: &Staging<'_>, step: &str) {
-    body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
-    staging.emit_fetch(body, step, ("0", "0"), "%r_sbase", "%r_tid", "%r_sg_bar");
+/// The barrier that says a loader may write the stage `%r_boff / 8` again: that at `freed`, or where rows are fetched
+/// that of their raw slot.
+fn emit_free_bar<'a>(body: &mut Vec<String>, staging: &Staging<'_>, freed: &'a str) -> &'a str {
+    if staging.waits_for_slots() {
+        staging.emit_slot_bar(body);
+        "%r_sg_bar"
+    } else {
+        freed
+    }
 }
 
 /// Emits a `tcgen05` step loop with the loads on thread 0 and the products on thread 32. `product` issues
@@ -226,7 +235,7 @@ pub(crate) fn emit_split_ring(
         body.push("setp.lt.u32 %p_ring_skip, %r_tid, 64;".into());
         body.push("@%p_ring_skip bra L_RING_JOIN;".into());
         body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-        emit_settler(body, ring, staging, bars.loaded, "L_RING_JOIN");
+        emit_settler(body, ring, staging, (bars.loaded, bars.freed), "L_RING_JOIN");
     }
 
     body.push("L_LOADER:".into());
@@ -238,12 +247,13 @@ pub(crate) fn emit_split_ring(
     emit_stage(body);
     body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
     body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
-    emit_spin(body, "L_SPIN_FREE", "%r_mma_bar", "%r_par");
+    let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
+    emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par");
     body.push("L_STAGE_FREE:".into());
     if staging.is_empty() {
         load(body, "%r_kidx", "");
     } else {
-        emit_fetch(body, staging, "%r_kidx");
+        staging.emit_fetch(body, "%r_kidx", ("0", "0"), "%r_sbase", "%r_tid");
     }
     ring.emit_next_step(body);
     body.push("bra L_LOAD_LOOP;".into());
@@ -305,7 +315,7 @@ pub(crate) fn emit_producer(
         body.push("setp.lt.u32 %p_wrap, %r_tid, 64;".into());
         body.push("@%p_wrap bra L_PROD_EXIT;".into());
         body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-        emit_settler(body, ring, staging, "%r_full_bars", "L_PROD_EXIT");
+        emit_settler(body, ring, staging, ("%r_full_bars", "%r_empty_bars"), "L_PROD_EXIT");
         body.push("L_PROD:".into());
     }
     body.push("mov.u32 %r_stage, 0;".into());
@@ -319,13 +329,14 @@ pub(crate) fn emit_producer(
     body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
     body.push(format!("setp.lt.u32 %p_pre, %r_kidx, {};", ring.stages));
     body.push("@%p_pre bra L_STAGE_FREE;".into());
-    emit_spin(body, "L_SPIN_EMPTY", "%r_ebar", "%r_epar");
+    let free_bar = emit_free_bar(body, staging, "%r_ebar");
+    emit_spin(body, "L_SPIN_EMPTY", free_bar, "%r_epar");
     body.push("L_STAGE_FREE:".into());
     ring.emit_stage_address(body);
     if staging.is_empty() {
         load(body, "%r_kidx", "");
     } else {
-        emit_fetch(body, staging, "%r_kidx");
+        staging.emit_fetch(body, "%r_kidx", ("0", "0"), "%r_sbase", "%r_tid");
     }
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));

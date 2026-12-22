@@ -1666,15 +1666,15 @@ const fn ceil_quotient(x: u128, d: u128) -> u128 {
     x / d + !x.is_multiple_of(d) as u128
 }
 
-/// Whether the wide price `a` is below `b`.
-const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
+/// Whether the price `a` ([`spans_price`]) is below `b`.
+pub const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
 }
 
 /// The time `count` splits of `programs` take, counted in blocks: their waves, times each split's blocks and the
 /// `each` it costs besides, `⌈programs · count / wave_size⌉ · (⌈blocks / count⌉ + each)`. It is exact
 /// (`wide_product`) while `blocks + each` fits a `u64`.
-fn spans_price(
+pub fn spans_price(
     blocks: u64,
     each: u64,
     programs: u64,

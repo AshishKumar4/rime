@@ -9,7 +9,8 @@
 //! 2. [`StagedRows::emit_settle`] or [`StagedRows::emit_transpose`], in two warps that would be idle, once the raw
 //!    slot is there: moves each row to its place.
 //!
-//! No thread waits for global memory, and as many raw slots as there are stages are on their way.
+//! No thread waits for global memory, and as many raw slots as there are stages are on their way. A slot is free again
+//! once its rows have moved on, which is before the tensor cores have read them.
 //! What multiplies the stage does not see a difference, so it is the same code for either way of loading.
 
 use crate::codegen::gemm::epilogue::TileRowSource;
@@ -21,7 +22,7 @@ use crate::codegen::tma::tma_atom_bytes;
 pub(crate) const FETCH_LANES: u32 = 32;
 /// Threads that move rows to their place.
 pub(crate) const SETTLE_THREADS: u32 = 64;
-/// Arrivals that complete the barrier of a raw slot: one for each lane's copies, and one for its notes, which
+/// Arrivals that say a raw slot's rows have come: one for each lane's copies, and one for its notes, which
 /// `cp.async.mbarrier.arrive` does not order (PTX ISA 8.9.1.1).
 const FETCH_ARRIVALS: u32 = 2 * FETCH_LANES;
 
@@ -358,15 +359,27 @@ pub(crate) struct Staging<'a> {
     /// Registers with K, and with N where B may lie N-minor.
     k: &'a str,
     n: Option<&'a str>,
+    stages: u32,
+    /// Whether TMA loads the other operand. It may only once the products have read the stage, and the rows of a step
+    /// are fetched right after that. If all operands are fetched, that only takes a raw slot whose rows have moved on.
+    beside_tma: bool,
     /// Where in a stage the next raw slot goes.
     raw: u32,
     operands: Vec<(StagedRows<'a>, Settle)>,
 }
 
 impl<'a> Staging<'a> {
-    /// Nothing staged yet; raw slots go from byte `raw` of a stage on.
-    pub(crate) fn new(dtype: MmaDType, tile_k: u32, k: &'a str, n: Option<&'a str>, raw: u32) -> Self {
-        Self { dtype, tile_k, k, n, raw, operands: Vec::new() }
+    /// Nothing staged yet, in a ring of `stages` whose raw slots go from byte `raw` of each on.
+    pub(crate) fn new(
+        dtype: MmaDType,
+        tile_k: u32,
+        k: &'a str,
+        n: Option<&'a str>,
+        stages: u32,
+        beside_tma: bool,
+        raw: u32,
+    ) -> Self {
+        Self { dtype, tile_k, k, n, stages, beside_tma, raw, operands: Vec::new() }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -384,7 +397,7 @@ impl<'a> Staging<'a> {
     ) -> Self {
         const BASES: [(&str, &str); 4] =
             [("%rd_sg_base0", "S0"), ("%rd_sg_base1", "S1"), ("%rd_sg_base2", "S2"), ("%rd_sg_base3", "S3")];
-        let mut staging = Self::new(dtype, plan.tile_k, "%r_K", None, raw);
+        let mut staging = Self::new(dtype, plan.tile_k, "%r_K", None, plan.stages, false, raw);
         if !plan.uses_tma {
             for (&(base_row, row_lim, rows, at), (base, tag)) in operands.iter().zip(BASES) {
                 let source = TileRowSource::Direct { base_row, row_lim };
@@ -432,7 +445,7 @@ impl<'a> Staging<'a> {
         }
     }
 
-    /// Initializes the barrier of raw slot `stage`.
+    /// Initializes the barriers of raw slot `stage`: that its rows have come, and that they have moved on.
     pub(crate) fn emit_bar_init(&self, body: &mut Vec<String>, stage: u32) {
         if !self.is_empty() {
             body.push(format!(
@@ -440,6 +453,23 @@ impl<'a> Staging<'a> {
                 8 * stage
             ));
         }
+        if self.waits_for_slots() {
+            body.push(format!(
+                "mbarrier.init.shared::cta.b64 [%r_raw_bars + {}], {SETTLE_THREADS};",
+                8 * (self.stages + stage)
+            ));
+        }
+    }
+
+    /// Whether the fetching warp waits for a raw slot to be free, and not for the products to have read the stage.
+    pub(crate) fn waits_for_slots(&self) -> bool {
+        !self.is_empty() && !self.beside_tma
+    }
+
+    /// Puts the barrier that says that the rows of the stage `%r_boff / 8` have moved on in `%r_sg_bar`.
+    pub(crate) fn emit_slot_bar(&self, body: &mut Vec<String>) {
+        body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
+        body.push(format!("add.u32 %r_sg_bar, %r_sg_bar, {};", 8 * self.stages));
     }
 
     /// The kernel's registers, and those of staging if anything is staged.
@@ -524,8 +554,8 @@ impl<'a> Staging<'a> {
         self.dtype.checked_tile_bytes(2).unwrap_or(2) / 2
     }
 
-    /// In the fetching warp: starts copying what step `step` needs to the stage at `stage`, with `bar` the barrier of
-    /// its raw slots. `b_col` is the tile's first column of an N-minor B, and `half` how far on its other half is.
+    /// In the fetching warp: starts copying what step `step` needs to the stage at `stage`, whose number times 8 is in
+    /// `%r_boff`. `b_col` is the tile's first column of an N-minor B, and `half` how far on its other half is.
     pub(crate) fn emit_fetch(
         &self,
         body: &mut Vec<String>,
@@ -533,7 +563,6 @@ impl<'a> Staging<'a> {
         (b_col, half): (&str, &str),
         stage: &str,
         lane: &str,
-        bar: &str,
     ) {
         let row_bytes = self.dtype.checked_tile_bytes(self.tile_k).unwrap_or(0);
         body.push(format!("mul.lo.u32 %r_sg_kfirst, {step}, {row_bytes};"));
@@ -545,12 +574,37 @@ impl<'a> Staging<'a> {
         for (rows, _) in &self.operands {
             rows.emit_fetch(body, stage, lane);
         }
-        body.push(format!("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [{bar}];"));
-        body.push(format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [{bar}];"));
+        body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
+        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_sg_bar];".into());
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
     }
 
-    /// In [`SETTLE_THREADS`], once the raw slots of the stage at `stage` are there: moves the rows to their place and
-    /// shows them to the tensor cores. The caller then arrives at the stage's barrier, each thread.
+    /// In [`SETTLE_THREADS`]: waits until the rows for a stage have come and the products have read it. The stage's number
+    /// times 8 is in `%r_boff`, `parity` is that of the ring's laps from 0 on, and `read` has the address of the first
+    /// barrier that says a stage has been read, by all of `scope`.
+    pub(crate) fn emit_await(&self, body: &mut Vec<String>, parity: &str, read: &str, scope: &str) {
+        let spin = |body: &mut Vec<String>, label: &str, parity: &str, scope: &str| {
+            body.push(format!("{label}:"));
+            body.push(format!(
+                "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_sg_ok, [%r_sg_bar], {parity};"
+            ));
+            body.push(format!("@!%p_sg_ok bra {label};"));
+        };
+        body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
+        spin(body, "L_ROWS_COME", parity, "cta");
+        // Rows beside those TMA loads come only once the stage has been read.
+        if self.waits_for_slots() {
+            body.push(format!("add.u32 %r_sg_bar, {read}, %r_boff;"));
+            body.push(format!("xor.b32 %r_sg_tmp, {parity}, 1;"));
+            spin(body, "L_STAGE_READ", "%r_sg_tmp", scope);
+        }
+        // The tensor cores have read this stage; what follows writes it.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+
+    /// In [`SETTLE_THREADS`], once the rows for the stage at `stage` have come and the products have read the stage: moves
+    /// the rows to their place, shows them to the tensor cores, and gives the raw slot back. The stage's number times 8 is
+    /// in `%r_boff`. The caller then arrives at the stage's barrier, each thread.
     pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str) {
         for (rows, settle) in &self.operands {
             match *settle {
@@ -561,6 +615,10 @@ impl<'a> Staging<'a> {
             }
         }
         body.push("fence.proxy.async.shared::cta;".into());
+        if self.waits_for_slots() {
+            self.emit_slot_bar(body);
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
+        }
     }
 }
 
@@ -602,6 +660,7 @@ mod tests {
         body.push("mov.u32 %r_first, 32;".into());
         body.push("mov.u32 %r_col, 8;".into());
         body.push("mov.u32 %r_tid, %tid.x;".into());
+        body.push("mov.u32 %r_boff, 0;".into());
         body.push("mov.u64 %rd_smem, smem_pool;".into());
         body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
         staging.emit_setup(&mut body);
@@ -615,7 +674,7 @@ mod tests {
         body.push("@%p_on bra L_MOVE;".into());
         body.push(format!("setp.ge.u32 %p_on, %r_tid, {FETCH_LANES};"));
         body.push("@%p_on bra L_DONE;".into());
-        staging.emit_fetch(&mut body, "%r_step", ("%r_col", "%r_half"), "%r_smem", "%r_tid", "%r_raw_bars");
+        staging.emit_fetch(&mut body, "%r_step", ("%r_col", "%r_half"), "%r_smem", "%r_tid");
         body.push("bra L_DONE;".into());
         body.push("L_MOVE:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_on, [%r_raw_bars], 0;".into());
@@ -644,7 +703,7 @@ mod tests {
             PtxRegDecl::named(
                 PtxType::U32,
                 &[
-                    "%r_M", "%r_N", "%r_K", "%r_step", "%r_half", "%r_first", "%r_col", "%r_tid", "%r_smem",
+                    "%r_M", "%r_N", "%r_K", "%r_boff", "%r_step", "%r_half", "%r_first", "%r_col", "%r_tid", "%r_smem",
                     "%r_at", "%r_from", "%r_byte",
                 ],
             ),
@@ -730,7 +789,7 @@ mod tests {
                 for (rows, step) in [(64, 0), (64, K / tile_k), (128, 0), (48, 0)] {
                     let at = 1024;
                     let size = at + rows * row_bytes;
-                    let mut staging = Staging::new(dtype, tile_k, "%r_K", None, size);
+                    let mut staging = Staging::new(dtype, tile_k, "%r_K", None, 1, false, size);
                     staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A");
                     let got = stage(&staging, step, 0, size, &bytes, &gathered);
                     let atom_bytes = stage_atom_bytes(dtype, swizzle, tile_k);
@@ -772,7 +831,7 @@ mod tests {
                 let (width, half) = (columns / halves, N / 2);
                 let at = 1024;
                 let size = at + columns * tile_k * elem;
-                let mut staging = Staging::new(dtype, tile_k, "%r_K", Some("%r_N"), size);
+                let mut staging = Staging::new(dtype, tile_k, "%r_K", Some("%r_N"), 1, false, size);
                 staging.add_n_minor("%rd_op", columns, gated, at, n_minor, k_minor);
                 let got = stage(&staging, step, half, size, &bytes, &[0]);
                 for column in 0..columns {

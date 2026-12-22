@@ -729,7 +729,7 @@ fn build_blackwell_tcgen05_kernel(
             }
         }
     };
-    let staging = staging::Staging::new(spec.dtype, spec.tile_k, "%r_kt", None, 0);
+    let staging = staging::Staging::new(spec.dtype, spec.tile_k, "%r_kt", None, spec.stages, false, 0);
     emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
     body.push("L_K_DONE:".into());
@@ -2120,10 +2120,10 @@ mod tests {
         use crate::codegen::tma::{BufferDType as Bt, KernelParamBinding as Kpb};
 
         let base = base_stage4_req();
-        // Exact ungathered TGMM repro: BF16 N=K=128, G=2 across both M_tok=64 (splits=1) and
-        // M_tok=128 (splits=2) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
+        // Exact ungathered TGMM repro: BF16 N=K=128, G=2 across both M_tok=64 (whole) and
+        // M_tok=1024 (split) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
-        for (m_tok, expected_splits) in [(64u32, 1u32), (128u32, 2u32)] {
+        for (m_tok, splits) in [(64u32, false), (1024u32, true)] {
             let tgmm_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 gather_mode: GemmGatherMode::None,
@@ -2136,7 +2136,7 @@ mod tests {
                 ..base
             };
             let plan_t = derive_gemm_plan(tgmm_req, facts).unwrap();
-            assert_eq!(plan_t.splits, expected_splits);
+            assert_eq!(plan_t.splits > 1, splits);
             let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
             req: tgmm_req,
             b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
@@ -2158,7 +2158,7 @@ mod tests {
                 buf1(Bt::S32, 3),
             ];
             let valid_t_rets = vec![buf3(Bt::F32, 2, 128, 128)];
-            if expected_splits > 1 {
+            if splits {
                 assert_eq!(tgmm.formal_abi.zeroed_ret_indices, vec![0]);
             } else {
                 assert!(tgmm.formal_abi.zeroed_ret_indices.is_empty());

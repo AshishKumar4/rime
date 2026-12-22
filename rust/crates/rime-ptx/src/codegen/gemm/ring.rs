@@ -26,6 +26,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
     epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
 };
@@ -872,7 +873,7 @@ fn build_ws_tcgen05_kernel(
     let a_uses_tma = plan.uses_tma && !has_gather;
     let b_uses_tma = plan.b_uses_tma;
     let has_tma_producer = a_uses_tma || b_uses_tma;
-    // Gathered rows that start 16 bytes apart are copied right to their place. Other rows TMA cannot load are staged.
+    // Gathered rows that start 16 bytes apart are copied right to their place, if TMA loads B. Others are staged.
     let a_copied = has_gather && plan.uses_tma;
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
@@ -915,8 +916,15 @@ fn build_ws_tcgen05_kernel(
 
     let scale_bytes = block_scale_smem_bytes_per_stage(req, plan.family, plan.uses_tma, plan.tile_n, plan.tile_k)
         + if has_step_scales { 4 * (local_m + local_n) } else { 0 };
-    let mut staging =
-        Staging::new(req.dtype, plan.tile_k, "%r_K", cfg.b_kn.then_some("%r_N"), a_bytes + b_bytes + scale_bytes);
+    let mut staging = Staging::new(
+        req.dtype,
+        plan.tile_k,
+        "%r_K",
+        cfg.b_kn.then_some("%r_N"),
+        stages,
+        has_tma_producer,
+        a_bytes + b_bytes + scale_bytes,
+    );
     if !a_uses_tma && !a_copied {
         let row_lim = if is_gmm { "%r_gend" } else { "%r_M" };
         let rows = if has_gather {
@@ -1587,11 +1595,17 @@ fn build_ws_tcgen05_kernel(
         body.push("@%p_kdone bra L_TMA_NEXT;".into());
 
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
+        let (free_bar, scope) = if staging.waits_for_slots() {
+            staging.emit_slot_bar(&mut body);
+            ("%r_sg_bar", "cta")
+        } else {
+            body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
+            ("%r_bar", sync_scope)
+        };
         body.push("xor.b32 %r_epar, %r_par, 1;".into());
         body.push("L_TMA_SPIN_E:".into());
         body.push(format!(
-            "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
+            "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_wait, [{free_bar}], %r_epar;"
         ));
         body.push("@!%p_wait bra L_TMA_SPIN_E;".into());
 
@@ -1653,8 +1667,7 @@ fn build_ws_tcgen05_kernel(
             if has_tma_producer {
                 body.push("L_TMA_ISSUED:".into());
             }
-            body.push("add.u32 %r_bar, %r_raw_bars, %r_boff;".into());
-            staging.emit_fetch(&mut body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_lane", "%r_bar");
+            staging.emit_fetch(&mut body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_lane");
         }
 
         body.push("add.u32 %r_gstep, %r_gstep, 1;".into());
@@ -1691,24 +1704,21 @@ fn build_ws_tcgen05_kernel(
         if staging.is_empty() {
             body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
             body.push("xor.b32 %r_epar, %r_par, 1;".into());
+            body.push("L_AUX_SPIN_E:".into());
+            body.push(format!(
+                "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
+            ));
+            body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
+            // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic/cp.async refill.
+            body.push("fence.proxy.async.shared::cta;".into());
         } else {
-            // The rows came after the stage was free.
-            body.push("add.u32 %r_bar, %r_raw_bars, %r_boff;".into());
-            body.push("mov.u32 %r_epar, %r_par;".into());
+            staging.emit_await(&mut body, "%r_par", "%r_empty_bars", sync_scope);
         }
-        body.push("L_AUX_SPIN_E:".into());
-        let aux_scope = if staging.is_empty() { sync_scope } else { "cta" };
-        body.push(format!(
-            "mbarrier.try_wait.parity.acquire.{aux_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-        ));
-        body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
-        // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic/cp.async refill.
-        body.push("fence.proxy.async.shared::cta;".into());
 
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_rowmajor_tile_to_smem(
+            emit_stage_rowmajor_tile_to_smem_aligned(
                 &mut body,
                 req.dtype,
                 local_m,

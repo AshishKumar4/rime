@@ -1,1 +1,2 @@
 --start-from=rime_graph::check::check
+--start-from=rime_graph::ranks::agree

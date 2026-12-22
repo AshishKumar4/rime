@@ -33,6 +33,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
@@ -571,7 +572,7 @@ fn build_gmm_hopper(
     let is_gated = req.epilogue.is_gated_packed();
     let a_uses_tma = plan.uses_tma && !has_gather;
     let b_uses_tma = plan.b_uses_tma;
-    // Gathered rows that start 16 bytes apart are copied right to their place. Other rows TMA cannot load are staged.
+    // Gathered rows that start 16 bytes apart are copied right to their place, if TMA loads B. Others are staged.
     let a_copied = has_gather && plan.uses_tma;
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
@@ -586,7 +587,7 @@ fn build_gmm_hopper(
     let empty_bars = full_bars + stages * 8;
     let raw_bars = empty_bars + stages * 8;
     let mut staging =
-        Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some("%r_N"), a_bytes + b_bytes);
+        Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some("%r_N"), stages, tx_bytes > 0, a_bytes + b_bytes);
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -762,7 +763,7 @@ fn build_gmm_hopper(
     }
     // Goes through every step of this CTA's tiles, and at each waits until its stage is free, or until its rows have
     // come. `p` keeps the labels apart.
-    let walk = |body: &mut Vec<String>, p: &str, rows_came: bool, load: &dyn Fn(&mut Vec<String>)| {
+    let walk = |body: &mut Vec<String>, p: &str, rows_come: bool, load: &dyn Fn(&mut Vec<String>)| {
         body.push("mov.u32 %r_g, 0;".into());
         body.push("mov.u32 %r_gtile_base, 0;".into());
         body.push("mov.u32 %r_my_tile, %r_cx;".into());
@@ -812,23 +813,31 @@ fn build_gmm_hopper(
         body.push(format!("@%p_kdone bra L_{p}T_NEXT;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-        if rows_came {
-            body.push("add.u32 %r_ebar, %r_raw_bars, %r_boff;".into());
+        if rows_come {
+            staging.emit_await(body, "%r_epar", "%r_empty_bars", "cta");
         } else {
-            body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
+            let free_bar = if staging.waits_for_slots() {
+                staging.emit_slot_bar(body);
+                "%r_sg_bar"
+            } else {
+                body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
+                "%r_ebar"
+            };
             body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {stages};"));
             body.push(format!("@%p_pre bra L_{p}_FREE;"));
+            body.push(format!("L_{p}_SPIN:"));
+            body.push(format!(
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [{free_bar}], %r_epar;"
+            ));
+            body.push(format!("@!%p_wait bra L_{p}_SPIN;"));
+            body.push(format!("L_{p}_FREE:"));
         }
-        body.push(format!("L_{p}_SPIN:"));
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;".into());
-        body.push(format!("@!%p_wait bra L_{p}_SPIN;"));
-        body.push(format!("L_{p}_FREE:"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         load(body);
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        if rows_came {
+        if rows_come {
             body.push("@%p_wrap xor.b32 %r_epar, %r_epar, 1;".into());
         } else {
             body.push(format!("setp.ge.u32 %p_not_pre, %r_total_k, {stages};"));
@@ -883,8 +892,7 @@ fn build_gmm_hopper(
             }
         }
         if !staging.is_empty() {
-            body.push("add.u32 %r_ebar, %r_raw_bars, %r_boff;".into());
-            staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid", "%r_ebar");
+            staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid");
         }
     });
     if has_aux {
@@ -892,11 +900,11 @@ fn build_gmm_hopper(
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
         walk(&mut body, "A", !staging.is_empty(), &|body| {
-            // The tensor cores have read this stage; what follows writes it.
-            body.push("fence.proxy.async.shared::cta;".into());
             if a_copied {
+                // The tensor cores have read this stage; what follows writes it.
+                body.push("fence.proxy.async.shared::cta;".into());
                 body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-                emit_stage_rowmajor_tile_to_smem(
+                emit_stage_rowmajor_tile_to_smem_aligned(
                     body,
                     req.dtype,
                     tile_m,

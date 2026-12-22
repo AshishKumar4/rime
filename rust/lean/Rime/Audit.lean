@@ -19,6 +19,7 @@ import Rime.Canon.Reaches
 import Rime.Canon.Same
 import Rime.Canon.Keys
 import Rime.Graph.Check
+import Rime.Graph.Agree
 import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
@@ -62,7 +63,8 @@ What is assumed, not proved:
   whose own arithmetic (`tensor_rate`'s scaling by a quotient) is outside the zero-divisor check;
 - that the allocator returns the memory a valid layout asks for (Aeneas's `Vec` never fails below
   `usize::MAX` elements; Rust's also panics past `isize::MAX` bytes, which the chain lists' guarantees
-  rule out by `ChainsFit` at the target's `size_of::<Chain>()` and the plan checker's by `Rime.Graph.Fits`,
+  rule out by `ChainsFit` at the target's `size_of::<Chain>()`, the plan checker's by `Rime.Graph.Fits` and the
+  rank checker's by `Rime.Graph.Ranks.RanksFit`,
   every other `Vec` the pricing makes holding at most a slice already in memory or a handful);
 - that a `Rate`, `Divisor` or `PricedTarget` holds its invariant (`RateOk`, `DivisorOk`, `PricedOk`):
   their fields are private to Rust, so every value is made by a constructor, each of which has its
@@ -869,6 +871,9 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan,
     proof := `Rime.Ptx.derive_gemm_plan_sound
     domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada for Dense, native Blackwell/Hopper GroupedGmm/GroupedTgmm, SplitKGemv/Merge and LinearCe/Merge" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan_for_b,
+    proof := `Rime.Ptx.derive_gemm_plan_for_b_sound
+    domain := "the same for a B that lies K-minor or N-minor: every tiled product on Hopper and Blackwell runs on their tensor cores, whether or not TMA can load its rows" },
   { entry := `rime_ptx.codegen.attention.plan.derive_attention_gqa_ratio,
     proof := `Rime.Ptx.derive_attention_gqa_ratio_spec
     domain := "every num_q_heads and num_kv_heads: panic-free exact positive GQA divisibility" },
@@ -1029,6 +1034,15 @@ def guarantees : List Guarantee := [
     proof := `Rime.Graph.accepted_bound
     domain := "the same, of two accepted plans of one program: neither's bound is above the other's \
       workspace, so a plan as small as its bound is the smallest" },
+  -- The collectives of a step's ranks: what `agree` accepts never gets stuck:
+  { entry := `rime_graph.ranks.agree,
+    proof := `Rime.Graph.Ranks.accepted_never_stuck
+    domain := "the schedules of any number of ranks, where what agree counts fits a usize and each list it \
+      makes is at most isize::MAX bytes (Rime.Graph.Ranks.RanksFit): no panic, and where it says Ok, every \
+      state the ranks can come to, in whatever order they go and whatever words the collectives leave, has \
+      all ranks done or lets one go on. In the model (Rime.Graph.Ranks.Step) a collective happens once all \
+      of its group are at it, an all-reduce leaves one word on all its ranks, and a rank waits for nothing \
+      else. That loops end, that all it refuses would get stuck, and what NCCL and CUDA do are not claimed" },
   -- Stage 5 in-process XLA:GPU library (`rime-xla`):
   { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
     proof := `Rime.Xla.arch_suffix_from_u8_opt_spec
