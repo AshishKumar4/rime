@@ -1,7 +1,7 @@
 #!/bin/sh
 # Kani, the model checker the rust/ crates' proof harnesses run under, at the release pinned here, kept for every
 # checkout on this machine, then run on the arguments `cargo kani` takes:
-#   sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts --locked
+#   sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts
 # cargo-kani is built once into tools/rust_toolchain.sh's cargo home with the toolchain rust-toolchain.toml pins, and
 # Kani's own bundle (its compiler, CBMC and the nightly it builds harnesses with) is set up once under
 # ${DEW_KANI_HOME:-~/.cache/dew/kani}, both under that home's lock. Kani picks its nightly itself, so no toolchain a

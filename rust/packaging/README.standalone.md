@@ -184,7 +184,7 @@ sh tools/aeneas_lean.sh
 sh tools/verus.sh
 
 # Run bounded Kani verification harnesses
-sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts --locked
+sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts
 
 # Run Miri checks on FFI and filesystem boundaries
 sh tools/miri.sh

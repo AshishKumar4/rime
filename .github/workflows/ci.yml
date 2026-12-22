@@ -413,7 +413,7 @@ jobs:
             rime-kani-
 
       - name: Run every harness of ${{ matrix.crate }}
-        run: sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} --locked -j --output-format=terse
+        run: sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} -j --output-format=terse
 
   lean:
     name: Aeneas Lean 4 proofs & audit
