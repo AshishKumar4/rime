@@ -1284,9 +1284,13 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     emit_kv_loop_bounds(&mut body, spec);
     // Warps past the one that multiplies only fill its warpgroup, whose registers `setmaxnreg` hands to the softmax: an
-    // SM sub-partition holds a quarter of the register file, and the warps of the block spread over all four.
+    // SM sub-partition holds a quarter of the register file, and the warps of the block spread over all four. That
+    // warpgroup then leaves on its own (`ptxas` drops a raise whose path meets a lowered one), and the softmax
+    // warpgroups meet without it: what it leaves behind are products the softmax waits for.
     let idle_warps = threads_per_block / 32 - load_warp - 2;
     let registers = (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1));
+    let role_exit = if registers.is_some() { "L_ROLE_EXIT" } else { "L_REJOIN" };
+    let meet = if registers.is_some() { format!("bar.sync 1, {};", 128 * consumers) } else { "bar.sync 0;".into() };
     body.extend([
         format!("setp.lt.u32 %p_role, %r_warp, {load_warp};"),
         "@%p_role bra L_SOFTMAX;".into(),
@@ -1299,7 +1303,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "@%p_role bra L_LOAD;".into(),
     ]);
     if idle_warps > 0 {
-        body.extend([format!("setp.gt.u32 %p_role, %r_warp, {};", load_warp + 1), "@%p_role bra L_REJOIN;".into()]);
+        body.extend([format!("setp.gt.u32 %p_role, %r_warp, {};", load_warp + 1), format!("@%p_role bra {role_exit};")]);
     }
 
     // ============================================================================================
@@ -1355,7 +1359,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     };
     body.extend([
         "setp.eq.u32 %p_issue, %r_lane, 0;".into(),
-        "@!%p_issue bra L_REJOIN;".into(),
+        format!("@!%p_issue bra {role_exit};"),
     ]);
     if pair {
         body.push("@!%p_leader bra L_RELAY;".into());
@@ -1392,7 +1396,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "mov.u32 %r_stage, 0;".into(),
         "L_MMA_LOOP:".into(),
         "setp.ge.u32 %p_kv_end, %r_kv, %r_kv_end;".into(),
-        "@%p_kv_end bra L_REJOIN;".into(),
+        format!("@%p_kv_end bra {role_exit};"),
         format!("mad.lo.u32 %r_v_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
         format!("add.u32 %r_v_addr, %r_v_addr, {};", kv_base + k_tile_bytes),
         "setp.lt.u32 %p_more, %r_qk_kv, %r_kv_end;".into(),
@@ -1491,7 +1495,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.u32 %r_phase, 0;".into(),
             "L_RELAY_LOOP:".into(),
             "setp.ge.u32 %p_kv_end, %r_kv, %r_kv_end;".into(),
-            "@%p_kv_end bra L_REJOIN;".into(),
+            format!("@%p_kv_end bra {role_exit};"),
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {kv_full_off};"),
         ]);
@@ -1507,7 +1511,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     // ============================================================================================
     body.extend([
         "L_LOAD:".into(),
-        "@!%p_w0 bra L_REJOIN;".into(),
+        format!("@!%p_w0 bra {role_exit};"),
         format!("add.u32 %r_q_addr, %r_smem32, {q_off};"),
         format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
     ]);
@@ -1528,7 +1532,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "mov.u32 %r_loads, 0;".into(),
         "L_LOAD_LOOP:".into(),
         "setp.ge.u32 %p_kv_end, %r_load_kv, %r_kv_end;".into(),
-        "@%p_kv_end bra L_REJOIN;".into(),
+        format!("@%p_kv_end bra {role_exit};"),
     ]);
     if spec.most_tiles() > spec.stages {
         // A stage is filled again once the products of the tile `stages` before have read it.
@@ -1581,6 +1585,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     emit_ring_advance(&mut body, spec.stages, "LOAD");
     body.push("bra L_LOAD_LOOP;".into());
+    if registers.is_some() {
+        body.extend(["L_ROLE_EXIT:".into(), "ret;".into()]);
+    }
 
     // ============================================================================================
     // Softmax warpgroups: each thread holds one row of its warpgroup's queries (Layout D/A; Layout F for 64 rows).
@@ -1842,7 +1849,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     body.push("bra L_REJOIN;".into());
 
     // ============================================================================================
-    // Every role meets here: warp 0 frees tensor memory, then the softmax threads store their last columns.
+    // The roles that stayed meet here: warp 0 frees tensor memory, then the softmax threads store their last columns.
     // ============================================================================================
     body.extend(["L_REJOIN:".into(), "tcgen05.fence::before_thread_sync;".into()]);
     if pair {
@@ -1851,7 +1858,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "barrier.cluster.wait.acquire.aligned;".into(),
         ]);
     } else {
-        body.push("bar.sync 0;".into());
+        body.push(meet.clone());
     }
     body.extend([
         "@!%p_alloc bra L_TMEM_FREED;".into(),
@@ -1861,7 +1868,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     store_o(&mut body, o_chunks - 1);
     if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
+        body.push(meet);
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
