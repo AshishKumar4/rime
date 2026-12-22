@@ -2414,8 +2414,10 @@ mod tests {
         );
         assert_eq!(fr_res.buffers[2], vec![0u8, 1u8]);
         let got_idx: Vec<i32> = fr_res.buffers[3]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect();
         let got_val = read_f32s(&fr_res.buffers[4]);
         assert_eq!(got_idx, vec![1, -1]);

@@ -2482,7 +2482,7 @@ mod tests {
         let _lock = registry::TEST_CACHE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (prev_root, prev_sub) = registry::persistent_cache_location();
+        let prev_loc = registry::persistent_cache_location();
         registry::set_persistent_cache_location(None, None);
         let digest = registry::install_entry(entry).unwrap();
         let desc = LaunchDescriptor {
@@ -2600,7 +2600,10 @@ mod tests {
         };
         LAST_ERRC.store(0, Ordering::SeqCst);
         let err = unsafe { rime_cuda_handler(&mut frame) };
-        registry::set_persistent_cache_location(prev_root, prev_sub);
+        match prev_loc {
+            Some((r, s)) => registry::set_persistent_cache_location(Some(r), s),
+            None => registry::set_persistent_cache_location(None, None),
+        }
         assert!(!err.is_null(), "INSTANTIATE must reject non-empty zeroed_ret_indices");
         assert_eq!(LAST_ERRC.load(Ordering::SeqCst), XLA_FFI_ERR_UNIMPLEMENTED);
     }

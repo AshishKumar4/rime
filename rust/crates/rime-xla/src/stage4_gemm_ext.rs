@@ -10,7 +10,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
-    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmGateActivation, GemmHardwareFacts,
+    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmGateActivation,
     GemmHookKernelSpec, GemmHookOp, GemmOutputDType, SyrkSpec, emit_batched_gemm_ptx_with_facts,
     emit_chained_gemm_ptx_with_facts, emit_gemm_hook_epilogue_ptx,
     emit_gemm_hook_epilogue_vjp_ptx, emit_syrk_ptx_with_facts,
