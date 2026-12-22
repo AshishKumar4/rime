@@ -2,7 +2,7 @@ name: Runtime
 
 on:
   push:
-    branches: ["main", "work/rime-runtime"]
+    branches: ["main"]
     paths: &paths
       - "rust/**"
       - "rust-toolchain.toml"
