@@ -135,7 +135,19 @@ pub fn parse_hook_ops(raw: &str) -> Result<Vec<GemmHookOp>, String> {
     Ok(ops)
 }
 
+fn validate_hook_ops(ops: &[GemmHookOp]) -> Result<(), String> {
+    for op in ops {
+        if let GemmHookOp::ScaleConst { scale_bits } = *op
+            && !f32::from_bits(scale_bits).is_finite()
+        {
+            return Err("non-finite GemmHookOp::ScaleConst".into());
+        }
+    }
+    Ok(())
+}
+
 fn encode_hook_ops(out: &mut Vec<u8>, ops: &[GemmHookOp]) -> Result<(), XlaError> {
+    validate_hook_ops(ops).map_err(XlaError::Wire)?;
     let count = u16::try_from(ops.len()).map_err(|_| {
         XlaError::Wire(format!(
             "GemmHookOp count {} exceeds u16 wire limit",
@@ -625,8 +637,8 @@ impl Stage4GemmExtPlan {
 
     fn validate(&self) -> Result<(), String> {
         match &self.kind {
-            Stage4GemmExtKind::HookEpilogue { .. }
-            | Stage4GemmExtKind::HookEpilogueVjp { .. } => Ok(()),
+            Stage4GemmExtKind::HookEpilogue { ops, .. }
+            | Stage4GemmExtKind::HookEpilogueVjp { ops, .. } => validate_hook_ops(ops),
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
@@ -1178,5 +1190,23 @@ mod tests {
         let pos = raw.len() - 5;
         raw[pos..pos + 4].copy_from_slice(&64u32.to_le_bytes());
         assert!(Stage4GemmExtPlan::decode(&raw).is_err());
+
+        // Non-finite ScaleConst is rejected symmetrically by validate()/encode() and decode().
+        let bad_hook = Stage4GemmExtPlan {
+            target_sm: TargetSm::Sm103a,
+            max_smem_bytes: 227 * 1024,
+            sm_count: 148,
+            uses_pdl: false,
+            kind: Stage4GemmExtKind::HookEpilogue {
+                ops: vec![GemmHookOp::ScaleConst {
+                    scale_bits: f32::INFINITY.to_bits(),
+                }],
+                out_dtype: ReductionIoDType::Bf16,
+                cotangent_dtype: ReductionIoDType::Bf16,
+                num_sides: 0,
+                accurate: false,
+            },
+        };
+        assert!(bad_hook.encode().is_err());
     }
 }

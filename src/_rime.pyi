@@ -2435,6 +2435,7 @@ def codegen_plan_gemm_launch(
     requested_tile_k: int = 0,
     requested_stages: int = 0,
     b_layout: str = "nk",
+    allow_split_k: bool = False,
 ) -> dict[str, object]: ...
 def codegen_emit_stage4_gemm_ptx(
     target_sm: str,
@@ -2461,6 +2462,7 @@ def codegen_emit_stage4_gemm_ptx(
     has_b_tensor_scale: bool = False,
     has_b_column_scales: bool = False,
     has_out_tensor_scale_buf: bool = False,
+    allow_split_k: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_gmm_ptx(
     target_sm: str,

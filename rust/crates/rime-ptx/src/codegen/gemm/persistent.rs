@@ -14,7 +14,7 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
+    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_and_split,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
@@ -3527,11 +3527,28 @@ pub fn emit_stage4_gemm_ptx(spec: Stage4GemmSpec) -> Result<GeneratedKernel, Gem
     emit_stage4_gemm_ptx_with_facts(spec, facts)
 }
 
+/// Emits a Stage 4 dense GEMM kernel forced onto the direct-overwrite (`splits = 1`) schedule so
+/// raw FFI / non-pre-zeroing backends never require pre-zeroed reduction outputs.
+pub fn emit_stage4_gemm_ptx_overwrite(
+    spec: Stage4GemmSpec,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_stage4_gemm_ptx_inner(spec, facts, false)
+}
+
 /// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`GemmHardwareFacts`]
 /// (e.g., tighter device `max_smem_bytes` or exact `multiprocessors` reported by XLA).
 pub fn emit_stage4_gemm_ptx_with_facts(
     spec: Stage4GemmSpec,
     facts: GemmHardwareFacts,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    emit_stage4_gemm_ptx_inner(spec, facts, true)
+}
+
+fn emit_stage4_gemm_ptx_inner(
+    spec: Stage4GemmSpec,
+    facts: GemmHardwareFacts,
+    allow_dense_split_k: bool,
 ) -> Result<GeneratedKernel, GemmPlanError> {
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -3541,7 +3558,8 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
+    let (plan, b_kn_swz) =
+        derive_gemm_plan_for_layout_and_split(spec.req, facts, spec.b_kn, allow_dense_split_k)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let uses_tma = if spec.b_kn {
         b_kn_swz.is_some()

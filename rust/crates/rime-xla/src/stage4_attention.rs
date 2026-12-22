@@ -1195,9 +1195,9 @@ mod tests {
 
         // Raw-byte wire mutation: corrupting `requested_splits` (`1 -> 2`) on `DecodeDirect`
         // must be rejected by `Stage4AttentionPlan::decode`.
-        // Layout: magic(4)+abi(4)+sm(2)+kind(1)+io(1)+8*u32(32)+hm(1)+mask(1)+win(4)+5*bool(5)+bk(4)=59.
+        // Layout: magic(4)+abi(4)+sm(2)+kind(1)+io(1)+8*u32(32)+mask(1)+win(4)+5*bool(5)+bk(4)=58.
         let mut raw = tc_plan.backend_config.clone();
-        raw[59..63].copy_from_slice(&2u32.to_le_bytes());
+        raw[58..62].copy_from_slice(&2u32.to_le_bytes());
         assert!(Stage4AttentionPlan::decode(&raw).is_err());
 
         // 3. QSA `requested_block_kv` round-trips through RXA4 (32 -> TC grid `[1, 2, 8]`,
@@ -1294,10 +1294,10 @@ mod tests {
             },
         ] {
             assert!(bad_merge.encode().is_err());
-            // Also verify raw-byte decode rejection on over-cap splits (`offset 59`).
+            // Also verify raw-byte decode rejection on over-cap splits (`offset 58`).
             if bad_merge.requested_splits > ATTENTION_MAX_KV_SPLITS {
                 let mut raw_m = merge_plan.backend_config.clone();
-                raw_m[59..63].copy_from_slice(&(ATTENTION_MAX_KV_SPLITS + 1).to_le_bytes());
+                raw_m[58..62].copy_from_slice(&(ATTENTION_MAX_KV_SPLITS + 1).to_le_bytes());
                 assert!(Stage4AttentionPlan::decode(&raw_m).is_err());
                 bad_merge.kind = Stage4AttentionKind::DecodeSplitKv;
                 bad_merge.scale_log2e_bits = (0.125_f32 * std::f32::consts::LOG2_E).to_bits();

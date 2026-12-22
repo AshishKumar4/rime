@@ -975,9 +975,18 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
 
-    # Dense Split-K F32 advertises `zeroed_ret_indices == [0]` on the generated kernel artifact.
-    sk_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 1024, output_dtype="f32")
-    assert sk_k["zeroed_ret_indices"] == [0]
+    # Raw FFI default (`allow_split_k=False`) selects overwrite schedule (`splits == 1`,
+    # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]`.
+    ow_plan = rime.codegen_plan_gemm_launch("sm_103a", 128, 128, 1024, output_dtype="f32")
+    ow_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 1024, output_dtype="f32")
+    assert ow_plan["splits"] == 1 and ow_k["zeroed_ret_indices"] == []
+    sk_plan = rime.codegen_plan_gemm_launch(
+        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+    )
+    sk_k = rime.codegen_emit_stage4_gemm_ptx(
+        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+    )
+    assert sk_plan["splits"] > 1 and sk_k["zeroed_ret_indices"] == [0]
 
     # Layout-aware `b_layout="kn"` planner matches emitter (unaligned N=17 drops TMA & Split-K,
     # rejects `uses_clc=True`).
@@ -999,17 +1008,21 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
             "sm_103a", 128, 64, 80, dtype="nvfp4", output_dtype="f32", b_layout="kn"
         )
 
-    # Python binding parity: `gather_dot` defaults `out_dtype="f32"`, `gather_sum` accepts
-    # `out_dtype="f32"`, and `splitk_gemv` exposes `scale_mode="mxfp8"` / `"nvfp4"`.
+    # Python binding parity: `gather_dot` defaults `out_dtype="f32"` and rejects non-f32 `out_dtype`,
+    # `gather_sum` accepts `out_dtype="f32"`, and `splitk_gemv` exposes `scale_mode="mxfp8"` / `"nvfp4"`.
     gdot_k = rime.codegen_emit_gather_row_ptx(
         "sm_103a", io_dtype="bf16", kind="gather_dot", has_weights=False
     )
+    with pytest.raises(ValueError):
+        rime.codegen_emit_gather_row_ptx(
+            "sm_103a", io_dtype="bf16", kind="gather_dot", has_weights=False, out_dtype="bf16"
+        )
     gsum_k = rime.codegen_emit_gather_row_ptx(
         "sm_103a", io_dtype="bf16", kind="gather_sum", out_dtype="f32"
     )
     gemv_mx = rime.codegen_emit_splitk_gemv_ptx("sm_103a", 1, 256, 256, scale_mode="mxfp8")
     gemv_nv = rime.codegen_emit_splitk_gemv_ptx("sm_103a", 1, 256, 256, scale_mode="nvfp4")
-    for gen in (sk_k, kn17_k, gdot_k, gsum_k, gemv_mx, gemv_nv):
+    for gen in (ow_k, sk_k, kn17_k, gdot_k, gsum_k, gemv_mx, gemv_nv):
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
             == gen["ptx_blake3"]

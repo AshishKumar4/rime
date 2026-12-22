@@ -25,10 +25,10 @@ use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
     GemmHardwareFacts, GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
+    derive_gemm_plan_for_layout_and_split, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
     emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
-    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
@@ -1500,6 +1500,7 @@ fn build_gemm_plan_request(
     requested_tile_k=0,
     requested_stages=0,
     b_layout="nk",
+    allow_split_k=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -1526,6 +1527,7 @@ fn codegen_plan_gemm_launch<'py>(
     requested_tile_k: u32,
     requested_stages: u32,
     b_layout: &str,
+    allow_split_k: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1563,7 +1565,7 @@ fn codegen_plan_gemm_launch<'py>(
     if b_kn && !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
         return Err(val_err("b_layout='kn' is only supported for dense and grouped_gmm"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn)
+    let (plan, _) = derive_gemm_plan_for_layout_and_split(req, facts, b_kn, allow_split_k)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
@@ -1620,6 +1622,7 @@ fn codegen_plan_gemm_launch<'py>(
     has_b_tensor_scale=false,
     has_b_column_scales=false,
     has_out_tensor_scale_buf=false,
+    allow_split_k=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_stage4_gemm_ptx<'py>(
@@ -1647,6 +1650,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     has_b_tensor_scale: bool,
     has_b_column_scales: bool,
     has_out_tensor_scale_buf: bool,
+    allow_split_k: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1675,7 +1679,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         requested_tile_k,
         requested_stages,
     )?;
-    let generated = emit_stage4_gemm_ptx(Stage4GemmSpec {
+    let spec = Stage4GemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn,
@@ -1685,6 +1689,11 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
             has_b_column_scales,
             has_out_tensor_scale_buf,
         },
+    };
+    let generated = (if allow_split_k {
+        emit_stage4_gemm_ptx(spec)
+    } else {
+        emit_stage4_gemm_ptx_overwrite(spec)
     })
     .map_err(|err| val_err(format!("stage4 gemm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)

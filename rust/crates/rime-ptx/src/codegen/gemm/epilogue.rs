@@ -321,6 +321,34 @@ pub fn derive_gemm_plan_for_layout(
     Ok((fallback_plan, None))
 }
 
+/// Derives a layout-aware GEMM plan honoring caller split-K capability: when `allow_dense_split_k`
+/// is `false` (raw FFI / overwrite-only backends that cannot pre-zero reduction outputs), dense
+/// `Split-K` is collapsed to `splits = 1` with matching `active_ctas` before emission so the
+/// kernel directly overwrites its output buffer (`zeroed_ret_indices = []`).
+pub fn derive_gemm_plan_for_layout_and_split(
+    req: GemmPlanRequest,
+    facts: super::plan::GemmHardwareFacts,
+    b_kn: bool,
+    allow_dense_split_k: bool,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    let (mut plan, b_kn_swz) = derive_gemm_plan_for_layout(req, facts, b_kn)?;
+    if !allow_dense_split_k && matches!(req.kind, GemmKernelKind::Dense) && plan.splits > 1 {
+        plan.splits = 1;
+        let cluster = plan.cluster_ctas.max(1);
+        let tiles_m = req.m.div_ceil(plan.tile_m);
+        let tiles_n = req.n.div_ceil(plan.tile_n);
+        let base_sms = facts.multiprocessors.max(1);
+        plan.active_ctas = if plan.persistent {
+            let aligned = (base_sms / cluster) * cluster;
+            if aligned == 0 { cluster } else { aligned }
+        } else {
+            let total = (tiles_m as u64) * (tiles_n as u64) * (cluster as u64);
+            u32::try_from(total).unwrap_or(u32::MAX)
+        };
+    }
+    Ok((plan, b_kn_swz))
+}
+
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /
 /// `W[G, K, N]` into SMEM `[b_base_reg ..]` as contiguous N-swizzle atoms (gate atoms followed by
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).

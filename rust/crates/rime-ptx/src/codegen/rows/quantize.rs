@@ -1144,6 +1144,9 @@ pub fn emit_gather_row_ptx_with_facts(
     spec: GatherRowSpec,
     facts: RowHardwareFacts,
 ) -> Result<GeneratedKernel, RowSpecError> {
+    if matches!(spec.kind, GatherRowKind::GatherDot) && spec.out_dtype != ReductionIoDType::F32 {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
     let plan = validate_gather_row_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();

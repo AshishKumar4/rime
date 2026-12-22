@@ -28,7 +28,9 @@ pub use specialized::{
     emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx, emit_chained_gemm_ptx_with_facts,
     emit_syrk_ptx, emit_syrk_ptx_with_facts,
 };
-pub use epilogue::{GemmEpilogueScales, derive_gemm_plan_for_layout};
+pub use epilogue::{
+    GemmEpilogueScales, derive_gemm_plan_for_layout, derive_gemm_plan_for_layout_and_split,
+};
 pub use grouped::{
     GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_with_facts,
@@ -43,7 +45,10 @@ pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx, emit_linear_ce_merge_ptx_with_facts,
 };
-pub use persistent::{Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_with_facts};
+pub use persistent::{
+    Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
+    emit_stage4_gemm_ptx_with_facts,
+};
 pub use plan::{
     GEMM_MAX_BAND, GEMM_MAX_SPLITS, GEMM_MAX_STAGES, GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode,
     GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
