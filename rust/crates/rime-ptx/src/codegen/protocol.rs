@@ -701,8 +701,9 @@ impl Audit<'_> {
             let phases = self.run_long(i, SHORT_RUNS[0])?;
             let steps = self.coverage.longest_trip;
             let reached = self.run_long(i, SHORT_RUNS[1])?;
-            // An extent that gives a tile no more steps, by its copies or its barriers, gives the launch more tiles.
-            if ctas > 1 && self.coverage.longest_trip <= steps && reached <= phases {
+            // An extent that gives a tile no more steps gives the launch more tiles. Copies show steps, and so do barriers
+            // where no CTA has had a second tile.
+            if ctas > 1 && self.coverage.longest_trip <= steps && (reached <= phases || ctas < SHORT_RUNS[1]) {
                 let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
                     .is_some_and(is_integer);
                 let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
@@ -1699,6 +1700,58 @@ mod tests {
         assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
         assert_eq!(starts("setp.le.u32 %p1, %r1, 512;"), needs(16));
         assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
+    }
+
+    /// CTAs that take every 8th tile are run until one has had three, the first that uses a buffer again.
+    #[test]
+    fn a_third_tile_races_with_the_reader_of_the_first() {
+        let mut abi = row_of_floats(8);
+        abi.param_roles.push(FormalParamRole::ScalarU32);
+        abi.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+        abi.arg_specs[0].dims[0] = DimConstraint::AnyPos;
+        abi.ret_specs[0].dims[0] = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+        // Lane 0 fills the tile's buffer, one of two, and lane 32 reads what the tile before left in the other.
+        let kernel = |read: &str| {
+            let body = format!(
+                "ld.param.u64 %rd1, [out];
+                 ld.param.u32 %r1, [n];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r2, %ctaid.x;
+                 mov.u32 %r7, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.lt.u32 %p5, %r0, 8;
+                 L_TILE: mul.lo.u32 %r4, %r2, 8;
+                 setp.ge.u32 %p2, %r4, %r1;
+                 @%p2 bra L_END;
+                 and.b32 %r5, %r7, 1;
+                 shl.b32 %r5, %r5, 2;
+                 @%p0 st.shared.u32 [%r5], %r7;
+                 bar.sync 0;
+                 bar.sync 0;
+                 xor.b32 %r6, %r5, 4;
+                 setp.gt.u32 %p3, %r7, 0;
+                 and.pred %p3, %p3, %p1;
+                 @%p3 ld.shared.u32 %r8, [%r6];
+                 {read}
+                 add.u32 %r9, %r4, %r0;
+                 setp.lt.u32 %p4, %r9, %r1;
+                 and.pred %p4, %p4, %p5;
+                 mul.wide.u32 %rd2, %r9, 4;
+                 add.u64 %rd2, %rd1, %rd2;
+                 @%p4 st.global.f32 [%rd2], %f0;
+                 add.u32 %r2, %r2, 8;
+                 add.u32 %r7, %r7, 1;
+                 bra L_TILE;
+                 L_END: ret;"
+            );
+            let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
+            audit_of(&params, &abi, body).map(|_| ())
+        };
+        assert_eq!(kernel("bar.sync 0;"), Ok(()));
+        let race = kernel("").expect_err("nothing orders the read before the write of the tile after");
+        assert!(race.contains("a read"), "{race}");
     }
 
     /// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
