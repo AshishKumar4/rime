@@ -995,6 +995,9 @@ fn build_gmm_hopper(
     body.push("L_SPIN_FULL:".into());
     body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_fpar;".into());
     body.push("@!%p_wait bra L_SPIN_FULL;".into());
+    if !a_uses_tma {
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     body.push("wgmma.fence.sync.aligned;".into());
     for ks in 0..k_subtiles {

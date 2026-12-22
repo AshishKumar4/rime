@@ -2339,6 +2339,7 @@ private theorem plan_step_or_bwd_spec
                           | .ChunkOutput => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkOutput, false)
                           | .RecurrentStep => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStep, false)
                           | .RecurrentStepPool => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool, false)
+                          | .RecurrentStepStaged => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged, false)
                           | .RecurrentBackward => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward, true)
                           | .ChunkBwdDqDh => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh, false)
                           | .ChunkBwdWyKey => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdWyKey, false)
@@ -2347,7 +2348,7 @@ private theorem plan_step_or_bwd_spec
                         let is_pool ←
                           match rkk with
                           | .ChunkIntra => ok false | .ChunkState => ok false | .ChunkOutput => ok false
-                          | .RecurrentStep => ok false | .RecurrentStepPool => ok true | .RecurrentBackward => ok false
+                          | .RecurrentStep => ok false | .RecurrentStepPool => ok true | .RecurrentStepStaged => ok false | .RecurrentBackward => ok false
                           | .ChunkBwdDqDh => ok false | .ChunkBwdWyKey => ok false
                           | .DepthwiseConv1dFwd => ok false | .DepthwiseConv1dBwd => ok false
                         if is_bwd = true then
@@ -2426,6 +2427,7 @@ private theorem plan_step_or_bwd_spec
                          | .ChunkOutput => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkOutput, false)
                          | .RecurrentStep => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStep, false)
                          | .RecurrentStepPool => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool, false)
+                         | .RecurrentStepStaged => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged, false)
                          | .RecurrentBackward => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward, true)
                          | .ChunkBwdDqDh => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh, false)
                          | .ChunkBwdWyKey => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdWyKey, false)
@@ -2439,7 +2441,7 @@ private theorem plan_step_or_bwd_spec
                     have hpl_s :
                         (match rkk with
                          | .ChunkIntra => ok false | .ChunkState => ok false | .ChunkOutput => ok false
-                         | .RecurrentStep => ok false | .RecurrentStepPool => ok true | .RecurrentBackward => ok false
+                         | .RecurrentStep => ok false | .RecurrentStepPool => ok true | .RecurrentStepStaged => ok false | .RecurrentBackward => ok false
                          | .ChunkBwdDqDh => ok false | .ChunkBwdWyKey => ok false
                          | .DepthwiseConv1dFwd => ok false | .DepthwiseConv1dBwd => ok false) ⦃ b =>
                           b = true ↔ rkk = .RecurrentStepPool ⦄ := by
@@ -3440,11 +3442,802 @@ private theorem plan_chunk_bwd_spec
               · simp only [↓reduceIte, WP.spec_ok]
             · simp only [↓reduceIte, WP.spec_ok]
 
+/-- Exact disjointness and alignment invariant of `StagedStepSmemLayout`. -/
+def StagedStepSmemLayoutOk (l : codegen.recurrence.plan.StagedStepSmemLayout)
+    (decay : codegen.recurrence.DecayKind) (key_dim value_dim conv_width state_elem_bytes : Nat) : Prop :=
+  l.q_off.val = 128 ∧
+  l.k_off.val = l.q_off.val + key_dim * 4 ∧
+  l.g_off.val = l.k_off.val + key_dim * 4 ∧
+  l.v_off.val = l.g_off.val + (if decay = .PerKeyDim then key_dim * 4 else 0) ∧
+  l.out_off.val = l.v_off.val + value_dim * 4 ∧
+  l.out_off.val + value_dim * 4 ≤ l.held_v_off.val ∧ l.held_v_off.val % 16 = 0 ∧
+  l.held_v_off.val ≤ l.held_q_off.val ∧ l.held_q_off.val ≤ l.held_k_off.val ∧
+  l.held_k_off.val ≤ l.state_off.val ∧ l.state_off.val % 16 = 0 ∧
+  l.state_off.val + key_dim * value_dim * state_elem_bytes ≤ l.total_bytes.val ∧
+  l.total_bytes.val % 1024 = 0 ∧
+  conv_width ≠ 1
+
+set_option maxHeartbeats 800000 in
+/-- `derive_staged_step_smem_layout` never panics and certifies exact disjoint vector/history/state
+offsets, 16-byte vector/state alignment, and 1024-byte total SMEM alignment for `RecurrentStepStaged`. -/
+@[step]
+theorem derive_staged_step_smem_layout_spec
+    (decay : codegen.recurrence.DecayKind)
+    (key_dim value_dim conv_width state_elem_bytes hist_elem_bytes : Std.U32) :
+    codegen.recurrence.plan.derive_staged_step_smem_layout decay key_dim value_dim conv_width
+      state_elem_bytes hist_elem_bytes ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val ⦄ := by
+  unfold codegen.recurrence.plan.derive_staged_step_smem_layout
+  have hbody : conv_width.val ≠ 1 →
+      (do
+        let o ← lift (U32.checked_mul key_dim 4#u32)
+        match o with
+        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+        | some v =>
+          let o1 ← lift (U32.checked_mul value_dim 4#u32)
+          match o1 with
+          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+          | some v1 =>
+            let o2 ← lift (U32.checked_add 128#u32 v)
+            match o2 with
+            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+            | some v2 =>
+              let o3 ← lift (U32.checked_add v2 v)
+              match o3 with
+              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+              | some v3 =>
+                let b ← match decay with | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
+                let g_bytes ← if b = true then ok v else ok 0#u32
+                let o4 ← lift (U32.checked_add v3 g_bytes)
+                match o4 with
+                | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                | some v4 =>
+                  let o5 ← lift (U32.checked_add v4 v1)
+                  match o5 with
+                  | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v5 =>
+                    let o6 ← lift (U32.checked_add v5 v1)
+                    match o6 with
+                    | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v6 =>
+                      let o7 ← codegen.ir.checked_align_up v6 16#u32
+                      match o7 with
+                      | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v7 =>
+                        let hist_len ← if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32
+                        let o8 ← lift (U32.checked_mul hist_len value_dim)
+                        match o8 with
+                        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v8 =>
+                          let o9 ← lift (U32.checked_mul v8 hist_elem_bytes)
+                          match o9 with
+                          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some b1 =>
+                            let o10 ← lift (U32.checked_mul hist_len key_dim)
+                            match o10 with
+                            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v9 =>
+                              let o11 ← lift (U32.checked_mul v9 hist_elem_bytes)
+                              match o11 with
+                              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some b2 =>
+                                let o12 ← lift (U32.checked_add v7 b1)
+                                match o12 with
+                                | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some v10 =>
+                                  let o13 ← lift (U32.checked_add v10 b2)
+                                  match o13 with
+                                  | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some v11 =>
+                                    let o14 ← lift (U32.checked_add v11 b2)
+                                    match o14 with
+                                    | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some v12 =>
+                                      let o15 ← codegen.ir.checked_align_up v12 16#u32
+                                      match o15 with
+                                      | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some v13 =>
+                                        let o16 ← lift (U32.checked_mul key_dim value_dim)
+                                        match o16 with
+                                        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some v14 =>
+                                          let o17 ← lift (U32.checked_mul v14 state_elem_bytes)
+                                          match o17 with
+                                          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some b3 =>
+                                            let o18 ← lift (U32.checked_add v13 b3)
+                                            match o18 with
+                                            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v15 =>
+                                              let o19 ← codegen.ir.checked_align_up v15 1024#u32
+                                              match o19 with
+                                              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some v16 =>
+                                                ok (core.result.Result.Ok
+                                                  { q_off := 128#u32, k_off := v2, g_off := v3, v_off := v4,
+                                                    out_off := v5, held_v_off := v7, held_q_off := v10,
+                                                    held_k_off := v11, state_off := v13, total_bytes := v16 })) ⦃ r =>
+        match r with
+        | .Err _ => True
+        | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val ⦄ := by
+    intro hcw1
+    rw [show lift (U32.checked_mul key_dim 4#u32) = ok (U32.checked_mul key_dim 4#u32) from rfl, bind_ok]
+    cases hm0 : U32.checked_mul key_dim 4#u32 with
+    | none => simp only [WP.spec_ok]
+    | some v =>
+      dsimp only
+      have hv : v.val = key_dim.val * 4 := by simpa using rec_u32_checked_mul_some hm0
+      rw [show lift (U32.checked_mul value_dim 4#u32) = ok (U32.checked_mul value_dim 4#u32) from rfl, bind_ok]
+      cases hm1 : U32.checked_mul value_dim 4#u32 with
+      | none => simp only [WP.spec_ok]
+      | some v1 =>
+        dsimp only
+        have hv1 : v1.val = value_dim.val * 4 := by simpa using rec_u32_checked_mul_some hm1
+        rw [show lift (U32.checked_add 128#u32 v) = ok (U32.checked_add 128#u32 v) from rfl, bind_ok]
+        cases ha2 : U32.checked_add 128#u32 v with
+        | none => simp only [WP.spec_ok]
+        | some v2 =>
+          dsimp only
+          have hv2 : v2.val = 128 + v.val := by simpa using rec_u32_checked_add_some ha2
+          rw [show lift (U32.checked_add v2 v) = ok (U32.checked_add v2 v) from rfl, bind_ok]
+          cases ha3 : U32.checked_add v2 v with
+          | none => simp only [WP.spec_ok]
+          | some v3 =>
+            dsimp only
+            have hv3 : v3.val = v2.val + v.val := rec_u32_checked_add_some ha3
+            have hgb :
+                (do
+                  let b ← match decay with | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
+                  if b = true then ok v else ok 0#u32) ⦃ gb =>
+                  gb.val = if decay = .PerKeyDim then key_dim.val * 4 else 0 ⦄ := by
+              cases decay <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              · rfl
+              · rfl
+              · exact hv
+            apply WP.spec_bind hgb
+            intro g_bytes hgb_eq
+            rw [show lift (U32.checked_add v3 g_bytes) = ok (U32.checked_add v3 g_bytes) from rfl, bind_ok]
+            cases ha4 : U32.checked_add v3 g_bytes with
+            | none => simp only [WP.spec_ok]
+            | some v4 =>
+              dsimp only
+              have hv4 : v4.val = v3.val + g_bytes.val := rec_u32_checked_add_some ha4
+              rw [show lift (U32.checked_add v4 v1) = ok (U32.checked_add v4 v1) from rfl, bind_ok]
+              cases ha5 : U32.checked_add v4 v1 with
+              | none => simp only [WP.spec_ok]
+              | some v5 =>
+                dsimp only
+                have hv5 : v5.val = v4.val + v1.val := rec_u32_checked_add_some ha5
+                rw [show lift (U32.checked_add v5 v1) = ok (U32.checked_add v5 v1) from rfl, bind_ok]
+                cases ha6 : U32.checked_add v5 v1 with
+                | none => simp only [WP.spec_ok]
+                | some v6 =>
+                  dsimp only
+                  have hv6 : v6.val = v5.val + v1.val := rec_u32_checked_add_some ha6
+                  apply WP.spec_bind (checked_align_up_spec v6 16#u32)
+                  intro o7 ho7
+                  cases o7 with
+                  | none => simp only [WP.spec_ok]
+                  | some v7 =>
+                    have hv7_ge : v6.val ≤ v7.val := ho7.2.2.1
+                    have hv7_mod : v7.val % 16 = 0 := ho7.2.2.2.2
+                    have hhl : (if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32) ⦃ _ => True ⦄ := by
+                      by_cases h2 : conv_width ≥ 2#u32
+                      · simp only [h2, ↓reduceIte]; step as ⟨_, _⟩
+                      · simp only [h2, ↓reduceIte, WP.spec_ok]
+                    apply WP.spec_bind hhl
+                    intro hist_len _
+                    rw [show lift (U32.checked_mul hist_len value_dim) = ok (U32.checked_mul hist_len value_dim) from rfl, bind_ok]
+                    cases hm8 : U32.checked_mul hist_len value_dim with
+                    | none => simp only [WP.spec_ok]
+                    | some v8 =>
+                      dsimp only
+                      rw [show lift (U32.checked_mul v8 hist_elem_bytes) = ok (U32.checked_mul v8 hist_elem_bytes) from rfl, bind_ok]
+                      cases hm9 : U32.checked_mul v8 hist_elem_bytes with
+                      | none => simp only [WP.spec_ok]
+                      | some b1 =>
+                        dsimp only
+                        rw [show lift (U32.checked_mul hist_len key_dim) = ok (U32.checked_mul hist_len key_dim) from rfl, bind_ok]
+                        cases hm10 : U32.checked_mul hist_len key_dim with
+                        | none => simp only [WP.spec_ok]
+                        | some v9 =>
+                          dsimp only
+                          rw [show lift (U32.checked_mul v9 hist_elem_bytes) = ok (U32.checked_mul v9 hist_elem_bytes) from rfl, bind_ok]
+                          cases hm11 : U32.checked_mul v9 hist_elem_bytes with
+                          | none => simp only [WP.spec_ok]
+                          | some b2 =>
+                            dsimp only
+                            rw [show lift (U32.checked_add v7 b1) = ok (U32.checked_add v7 b1) from rfl, bind_ok]
+                            cases ha12 : U32.checked_add v7 b1 with
+                            | none => simp only [WP.spec_ok]
+                            | some v10 =>
+                              dsimp only
+                              have hv10 : v10.val = v7.val + b1.val := rec_u32_checked_add_some ha12
+                              rw [show lift (U32.checked_add v10 b2) = ok (U32.checked_add v10 b2) from rfl, bind_ok]
+                              cases ha13 : U32.checked_add v10 b2 with
+                              | none => simp only [WP.spec_ok]
+                              | some v11 =>
+                                dsimp only
+                                have hv11 : v11.val = v10.val + b2.val := rec_u32_checked_add_some ha13
+                                rw [show lift (U32.checked_add v11 b2) = ok (U32.checked_add v11 b2) from rfl, bind_ok]
+                                cases ha14 : U32.checked_add v11 b2 with
+                                | none => simp only [WP.spec_ok]
+                                | some v12 =>
+                                  dsimp only
+                                  have hv12 : v12.val = v11.val + b2.val := rec_u32_checked_add_some ha14
+                                  apply WP.spec_bind (checked_align_up_spec v12 16#u32)
+                                  intro o15 ho15
+                                  cases o15 with
+                                  | none => simp only [WP.spec_ok]
+                                  | some v13 =>
+                                    have hv13_ge : v12.val ≤ v13.val := ho15.2.2.1
+                                    have hv13_mod : v13.val % 16 = 0 := ho15.2.2.2.2
+                                    rw [show lift (U32.checked_mul key_dim value_dim) = ok (U32.checked_mul key_dim value_dim) from rfl, bind_ok]
+                                    cases hm16 : U32.checked_mul key_dim value_dim with
+                                    | none => simp only [WP.spec_ok]
+                                    | some v14 =>
+                                      dsimp only
+                                      have hv14 : v14.val = key_dim.val * value_dim.val := rec_u32_checked_mul_some hm16
+                                      rw [show lift (U32.checked_mul v14 state_elem_bytes) = ok (U32.checked_mul v14 state_elem_bytes) from rfl, bind_ok]
+                                      cases hm17 : U32.checked_mul v14 state_elem_bytes with
+                                      | none => simp only [WP.spec_ok]
+                                      | some b3 =>
+                                        dsimp only
+                                        have hb3 : b3.val = v14.val * state_elem_bytes.val := rec_u32_checked_mul_some hm17
+                                        rw [show lift (U32.checked_add v13 b3) = ok (U32.checked_add v13 b3) from rfl, bind_ok]
+                                        cases ha18 : U32.checked_add v13 b3 with
+                                        | none => simp only [WP.spec_ok]
+                                        | some v15 =>
+                                          dsimp only
+                                          have hv15 : v15.val = v13.val + b3.val := rec_u32_checked_add_some ha18
+                                          apply WP.spec_bind (checked_align_up_spec v15 1024#u32)
+                                          intro o19 ho19
+                                          cases o19 with
+                                          | none => simp only [WP.spec_ok]
+                                          | some v16 =>
+                                            have hv16_ge : v15.val ≤ v16.val := ho19.2.2.1
+                                            have hv16_mod : v16.val % 1024 = 0 := ho19.2.2.2.2
+                                            simp only [WP.spec_ok, StagedStepSmemLayoutOk]
+                                            exact ⟨rfl, by omega, by omega, by omega, by omega,
+                                              by omega, hv7_mod, by omega, by omega, by omega, hv13_mod,
+                                              by rw [hv14] at hb3; omega, hv16_mod, hcw1⟩
+  by_cases hdk0 : key_dim = 0#u32
+  · simp only [hdk0, ↓reduceIte, WP.spec_ok]
+  · simp only [hdk0, ↓reduceIte]
+    by_cases hdv0 : value_dim = 0#u32
+    · simp only [hdv0, ↓reduceIte, WP.spec_ok]
+    · simp only [hdv0, ↓reduceIte]
+      have hconv :
+          (if conv_width = 1#u32 then
+             ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+           else if conv_width ≥ 2#u32 then
+             if hist_elem_bytes != 2#u32 then
+               if hist_elem_bytes != 4#u32 then
+                 ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+               else (do
+                 let o ← lift (U32.checked_mul key_dim 4#u32)
+                 match o with
+                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                 | some v =>
+                   let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                   match o1 with
+                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                   | some v1 =>
+                     let o2 ← lift (U32.checked_add 128#u32 v)
+                     match o2 with
+                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                     | some v2 =>
+                       let o3 ← lift (U32.checked_add v2 v)
+                       match o3 with
+                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                       | some v3 =>
+                         let b ← match decay with | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
+                         let g_bytes ← if b = true then ok v else ok 0#u32
+                         let o4 ← lift (U32.checked_add v3 g_bytes)
+                         match o4 with
+                         | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                         | some v4 =>
+                           let o5 ← lift (U32.checked_add v4 v1)
+                           match o5 with
+                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                           | some v5 =>
+                             let o6 ← lift (U32.checked_add v5 v1)
+                             match o6 with
+                             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                             | some v6 =>
+                               let o7 ← codegen.ir.checked_align_up v6 16#u32
+                               match o7 with
+                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                               | some v7 =>
+                                 let hist_len ← if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32
+                                 let o8 ← lift (U32.checked_mul hist_len value_dim)
+                                 match o8 with
+                                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                 | some v8 =>
+                                   let o9 ← lift (U32.checked_mul v8 hist_elem_bytes)
+                                   match o9 with
+                                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                   | some b1 =>
+                                     let o10 ← lift (U32.checked_mul hist_len key_dim)
+                                     match o10 with
+                                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                     | some v9 =>
+                                       let o11 ← lift (U32.checked_mul v9 hist_elem_bytes)
+                                       match o11 with
+                                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                       | some b2 =>
+                                         let o12 ← lift (U32.checked_add v7 b1)
+                                         match o12 with
+                                         | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                         | some v10 =>
+                                           let o13 ← lift (U32.checked_add v10 b2)
+                                           match o13 with
+                                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                           | some v11 =>
+                                             let o14 ← lift (U32.checked_add v11 b2)
+                                             match o14 with
+                                             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                             | some v12 =>
+                                               let o15 ← codegen.ir.checked_align_up v12 16#u32
+                                               match o15 with
+                                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                               | some v13 =>
+                                                 let o16 ← lift (U32.checked_mul key_dim value_dim)
+                                                 match o16 with
+                                                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                 | some v14 =>
+                                                   let o17 ← lift (U32.checked_mul v14 state_elem_bytes)
+                                                   match o17 with
+                                                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                   | some b3 =>
+                                                     let o18 ← lift (U32.checked_add v13 b3)
+                                                     match o18 with
+                                                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                     | some v15 =>
+                                                       let o19 ← codegen.ir.checked_align_up v15 1024#u32
+                                                       match o19 with
+                                                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                       | some v16 =>
+                                                         ok (core.result.Result.Ok
+                                                           { q_off := 128#u32, k_off := v2, g_off := v3, v_off := v4,
+                                                             out_off := v5, held_v_off := v7, held_q_off := v10,
+                                                             held_k_off := v11, state_off := v13, total_bytes := v16 }))
+             else (do
+               let o ← lift (U32.checked_mul key_dim 4#u32)
+               match o with
+               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+               | some v =>
+                 let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                 match o1 with
+                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                 | some v1 =>
+                   let o2 ← lift (U32.checked_add 128#u32 v)
+                   match o2 with
+                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                   | some v2 =>
+                     let o3 ← lift (U32.checked_add v2 v)
+                     match o3 with
+                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                     | some v3 =>
+                       let b ← match decay with | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
+                       let g_bytes ← if b = true then ok v else ok 0#u32
+                       let o4 ← lift (U32.checked_add v3 g_bytes)
+                       match o4 with
+                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                       | some v4 =>
+                         let o5 ← lift (U32.checked_add v4 v1)
+                         match o5 with
+                         | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                         | some v5 =>
+                           let o6 ← lift (U32.checked_add v5 v1)
+                           match o6 with
+                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                           | some v6 =>
+                             let o7 ← codegen.ir.checked_align_up v6 16#u32
+                             match o7 with
+                             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                             | some v7 =>
+                               let hist_len ← if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32
+                               let o8 ← lift (U32.checked_mul hist_len value_dim)
+                               match o8 with
+                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                               | some v8 =>
+                                 let o9 ← lift (U32.checked_mul v8 hist_elem_bytes)
+                                 match o9 with
+                                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                 | some b1 =>
+                                   let o10 ← lift (U32.checked_mul hist_len key_dim)
+                                   match o10 with
+                                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                   | some v9 =>
+                                     let o11 ← lift (U32.checked_mul v9 hist_elem_bytes)
+                                     match o11 with
+                                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                     | some b2 =>
+                                       let o12 ← lift (U32.checked_add v7 b1)
+                                       match o12 with
+                                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                       | some v10 =>
+                                         let o13 ← lift (U32.checked_add v10 b2)
+                                         match o13 with
+                                         | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                         | some v11 =>
+                                           let o14 ← lift (U32.checked_add v11 b2)
+                                           match o14 with
+                                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                           | some v12 =>
+                                             let o15 ← codegen.ir.checked_align_up v12 16#u32
+                                             match o15 with
+                                             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                             | some v13 =>
+                                               let o16 ← lift (U32.checked_mul key_dim value_dim)
+                                               match o16 with
+                                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                               | some v14 =>
+                                                 let o17 ← lift (U32.checked_mul v14 state_elem_bytes)
+                                                 match o17 with
+                                                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                 | some b3 =>
+                                                   let o18 ← lift (U32.checked_add v13 b3)
+                                                   match o18 with
+                                                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                   | some v15 =>
+                                                     let o19 ← codegen.ir.checked_align_up v15 1024#u32
+                                                     match o19 with
+                                                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                     | some v16 =>
+                                                       ok (core.result.Result.Ok
+                                                         { q_off := 128#u32, k_off := v2, g_off := v3, v_off := v4,
+                                                           out_off := v5, held_v_off := v7, held_q_off := v10,
+                                                           held_k_off := v11, state_off := v13, total_bytes := v16 }))
+           else (do
+             let o ← lift (U32.checked_mul key_dim 4#u32)
+             match o with
+             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+             | some v =>
+               let o1 ← lift (U32.checked_mul value_dim 4#u32)
+               match o1 with
+               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+               | some v1 =>
+                 let o2 ← lift (U32.checked_add 128#u32 v)
+                 match o2 with
+                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                 | some v2 =>
+                   let o3 ← lift (U32.checked_add v2 v)
+                   match o3 with
+                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                   | some v3 =>
+                     let b ← match decay with | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
+                     let g_bytes ← if b = true then ok v else ok 0#u32
+                     let o4 ← lift (U32.checked_add v3 g_bytes)
+                     match o4 with
+                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                     | some v4 =>
+                       let o5 ← lift (U32.checked_add v4 v1)
+                       match o5 with
+                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                       | some v5 =>
+                         let o6 ← lift (U32.checked_add v5 v1)
+                         match o6 with
+                         | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                         | some v6 =>
+                           let o7 ← codegen.ir.checked_align_up v6 16#u32
+                           match o7 with
+                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                           | some v7 =>
+                             let hist_len ← if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32
+                             let o8 ← lift (U32.checked_mul hist_len value_dim)
+                             match o8 with
+                             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                             | some v8 =>
+                               let o9 ← lift (U32.checked_mul v8 hist_elem_bytes)
+                               match o9 with
+                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                               | some b1 =>
+                                 let o10 ← lift (U32.checked_mul hist_len key_dim)
+                                 match o10 with
+                                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                 | some v9 =>
+                                   let o11 ← lift (U32.checked_mul v9 hist_elem_bytes)
+                                   match o11 with
+                                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                   | some b2 =>
+                                     let o12 ← lift (U32.checked_add v7 b1)
+                                     match o12 with
+                                     | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                     | some v10 =>
+                                       let o13 ← lift (U32.checked_add v10 b2)
+                                       match o13 with
+                                       | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                       | some v11 =>
+                                         let o14 ← lift (U32.checked_add v11 b2)
+                                         match o14 with
+                                         | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                         | some v12 =>
+                                           let o15 ← codegen.ir.checked_align_up v12 16#u32
+                                           match o15 with
+                                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                           | some v13 =>
+                                             let o16 ← lift (U32.checked_mul key_dim value_dim)
+                                             match o16 with
+                                             | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                             | some v14 =>
+                                               let o17 ← lift (U32.checked_mul v14 state_elem_bytes)
+                                               match o17 with
+                                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                               | some b3 =>
+                                                 let o18 ← lift (U32.checked_add v13 b3)
+                                                 match o18 with
+                                                 | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                 | some v15 =>
+                                                   let o19 ← codegen.ir.checked_align_up v15 1024#u32
+                                                   match o19 with
+                                                   | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                   | some v16 =>
+                                                     ok (core.result.Result.Ok
+                                                       { q_off := 128#u32, k_off := v2, g_off := v3, v_off := v4,
+                                                         out_off := v5, held_v_off := v7, held_q_off := v10,
+                                                         held_k_off := v11, state_off := v13, total_bytes := v16 }))) ⦃ r =>
+            match r with
+            | .Err _ => True
+            | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val ⦄ := by
+        by_cases hcw1 : conv_width = 1#u32
+        · simp only [hcw1, ↓reduceIte, WP.spec_ok]
+        · simp only [hcw1, ↓reduceIte]
+          have hne1 : conv_width.val ≠ 1 := by intro h; exact hcw1 (by scalar_tac)
+          by_cases hcw2 : conv_width ≥ 2#u32
+          · simp only [hcw2, ↓reduceIte]
+            cases hh2 : (hist_elem_bytes != 2#u32)
+            · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbody hne1
+            · simp only [↓reduceIte]
+              cases hh4 : (hist_elem_bytes != 4#u32)
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbody hne1
+              · simp only [↓reduceIte, WP.spec_ok]
+          · simp only [hcw2, ↓reduceIte]; exact hbody hne1
+      cases hs2 : (state_elem_bytes != 2#u32)
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact hconv
+      · simp only [↓reduceIte]
+        cases hs4 : (state_elem_bytes != 4#u32)
+        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hconv
+        · simp only [↓reduceIte, WP.spec_ok]
+
+set_option maxHeartbeats 400000 in
+/-- `derive_staged_step_plan` never panics and certifies SMEM budget, disjoint layout, PDL,
+grid bounds, and threads `= 128 ≤ max_threads_per_block` for single-launch `RecurrentStepStaged`. -/
+@[step]
+theorem derive_staged_step_plan_spec
+    (req : codegen.recurrence.plan.RecurrencePlanRequest)
+    (state_elem_bytes hist_elem_bytes : Std.U32)
+    (facts : codegen.legalize.NvidiaTargetFacts) :
+    codegen.recurrence.plan.derive_staged_step_plan req state_elem_bytes hist_elem_bytes facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok res =>
+        let (p, l) := res
+        p.family = facts.family ∧
+        p.chunk_size.val = 1 ∧ p.key_dim = req.key_dim ∧ p.value_block = req.value_dim ∧
+        p.key_dim.val > 0 ∧ p.value_block.val > 0 ∧
+        p.conv_width = req.conv_width ∧ req.conv_width.val ≠ 1 ∧
+        p.stages.val = 1 ∧ p.threads_per_block.val = 128 ∧
+        p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
+        p.smem_bytes = l.total_bytes ∧ p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
+        p.tmem_columns.val = 0 ∧
+        req.batch.val * req.num_heads.val ≤ 2147483647 ∧
+        (req.uses_pdl = true → facts.supports_pdl = true) ∧
+        StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val ⦄ := by
+  unfold codegen.recurrence.plan.derive_staged_step_plan
+  by_cases hb : req.batch = 0#u32
+  · simp only [hb, ↓reduceIte, WP.spec_ok]
+  · simp only [hb, ↓reduceIte]
+    by_cases hs : req.seq_len = 0#u32
+    · simp only [hs, ↓reduceIte, WP.spec_ok]
+    · simp only [hs, ↓reduceIte]
+      by_cases hnh : req.num_heads = 0#u32
+      · simp only [hnh, ↓reduceIte, WP.spec_ok]
+      · simp only [hnh, ↓reduceIte]
+        by_cases hdk : req.key_dim = 0#u32
+        · simp only [hdk, ↓reduceIte, WP.spec_ok]
+        · simp only [hdk, ↓reduceIte]
+          by_cases hdv : req.value_dim = 0#u32
+          · simp only [hdv, ↓reduceIte, WP.spec_ok]
+          · simp only [hdv, ↓reduceIte]
+            have hdk_pos : req.key_dim.val > 0 := by scalar_tac
+            have hdv_pos : req.value_dim.val > 0 := by scalar_tac
+            have hdt :
+                (match req.dtype with
+                 | .Bf16 => ok true | .F16 => ok true | .Tf32 => ok true
+                 | .F8E4M3 => ok false | .F8E5M2 => ok false | .NvFp4 => ok false | .MxFp4 => ok false) ⦃ _ => True ⦄ := by
+              cases req.dtype <;> simp only [WP.spec_ok]
+            apply WP.spec_bind hdt; intro bdt _
+            cases bdt
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            · simp only [↓reduceIte]
+              have htail : (req.uses_pdl = true → facts.supports_pdl = true) → req.conv_width.val ≠ 1 →
+                  (do
+                    let i ← lift (UScalar.cast .U64 req.batch)
+                    let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                    let bh ← i * i1
+                    let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                    if bh > i2 then
+                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                    else if 128#u32 > facts.max_threads_per_block then
+                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                    else do
+                      let r ← codegen.recurrence.plan.derive_staged_step_smem_layout
+                        req.decay req.key_dim req.value_dim req.conv_width state_elem_bytes hist_elem_bytes
+                      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                      match cf with
+                      | .Continue val =>
+                        if val.total_bytes > facts.max_smem_bytes then
+                          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        else
+                          ok (core.result.Result.Ok
+                            ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                               value_block := req.value_dim, conv_width := req.conv_width, stages := 1#u32,
+                               threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
+                               swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None,
+                               k_outer_box := 1#u32, v_outer_box := 1#u32 }, val))
+                      | .Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          (codegen.recurrence.plan.RecurrenceLaunchPlan × codegen.recurrence.plan.StagedStepSmemLayout)
+                          (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual) ⦃ r =>
+                    match r with
+                    | .Err _ => True
+                    | .Ok res =>
+                      let (p, l) := res
+                      p.family = facts.family ∧
+                      p.chunk_size.val = 1 ∧ p.key_dim = req.key_dim ∧ p.value_block = req.value_dim ∧
+                      p.key_dim.val > 0 ∧ p.value_block.val > 0 ∧
+                      p.conv_width = req.conv_width ∧ req.conv_width.val ≠ 1 ∧
+                      p.stages.val = 1 ∧ p.threads_per_block.val = 128 ∧
+                      p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
+                      p.smem_bytes = l.total_bytes ∧ p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
+                      p.tmem_columns.val = 0 ∧
+                      req.batch.val * req.num_heads.val ≤ 2147483647 ∧
+                      (req.uses_pdl = true → facts.supports_pdl = true) ∧
+                      StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val ⦄ := by
+                intro hpdl hcw_ne1
+                simp only [lift, bind_ok]
+                have hbmul : (UScalar.cast .U64 req.batch).val * (UScalar.cast .U64 req.num_heads).val ≤ U64.max := by
+                  have h1 : (UScalar.cast .U64 req.batch).val ≤ U32.max := by scalar_tac
+                  have h2 : (UScalar.cast .U64 req.num_heads).val ≤ U32.max := by scalar_tac
+                  rw [U32.max_eq, U64.max_eq] at *
+                  have := Nat.mul_le_mul h1 h2; omega
+                step as ⟨bh, hbh⟩
+                by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X
+                · simp only [hgt, ↓reduceIte, WP.spec_ok]
+                · simp only [hgt, ↓reduceIte]
+                  have hbh_le : req.batch.val * req.num_heads.val ≤ 2147483647 := by
+                    have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by
+                      simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                    have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
+                    have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
+                    have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val = 2147483647 := by scalar_tac
+                    have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val := by scalar_tac
+                    omega
+                  by_cases htp : 128#u32 > facts.max_threads_per_block
+                  · simp only [htp, ↓reduceIte, WP.spec_ok]
+                  · simp only [htp, ↓reduceIte]
+                    have htp_hw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
+                    step as ⟨r, hr⟩
+                    cases r with
+                    | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+                    | Ok val =>
+                      simp only [rec_try_branch_ok, bind_ok]
+                      by_cases hsm : val.total_bytes > facts.max_smem_bytes
+                      · simp only [hsm, ↓reduceIte, WP.spec_ok]
+                      · simp only [hsm, ↓reduceIte, WP.spec_ok]
+                        have hsm_le : val.total_bytes.val ≤ facts.max_smem_bytes.val := by scalar_tac
+                        exact ⟨rfl, rfl, rfl, rfl, hdk_pos, hdv_pos, rfl, hcw_ne1, rfl, rfl, htp_hw,
+                          rfl, hsm_le, rfl, hbh_le, hpdl, hr⟩
+              have hcw_chk : (req.uses_pdl = true → facts.supports_pdl = true) →
+                  (if req.conv_width = 1#u32 then
+                     ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                   else if req.conv_width = 0#u32 then
+                     if req.has_silu = true then
+                       ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                     else if req.has_bias = true then
+                       ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                     else (do
+                       let i ← lift (UScalar.cast .U64 req.batch)
+                       let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                       let bh ← i * i1
+                       let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                       if bh > i2 then
+                         ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                       else if 128#u32 > facts.max_threads_per_block then
+                         ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                       else do
+                         let r ← codegen.recurrence.plan.derive_staged_step_smem_layout
+                           req.decay req.key_dim req.value_dim req.conv_width state_elem_bytes hist_elem_bytes
+                         let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                         match cf with
+                         | .Continue val =>
+                           if val.total_bytes > facts.max_smem_bytes then
+                             ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                           else
+                             ok (core.result.Result.Ok
+                               ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                                  value_block := req.value_dim, conv_width := req.conv_width, stages := 1#u32,
+                                  threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
+                                  swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None,
+                                  k_outer_box := 1#u32, v_outer_box := 1#u32 }, val))
+                         | .Break residual =>
+                           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                             (codegen.recurrence.plan.RecurrenceLaunchPlan × codegen.recurrence.plan.StagedStepSmemLayout)
+                             (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual)
+                   else (do
+                     let i ← lift (UScalar.cast .U64 req.batch)
+                     let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                     let bh ← i * i1
+                     let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                     if bh > i2 then
+                       ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                     else if 128#u32 > facts.max_threads_per_block then
+                       ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                     else do
+                       let r ← codegen.recurrence.plan.derive_staged_step_smem_layout
+                         req.decay req.key_dim req.value_dim req.conv_width state_elem_bytes hist_elem_bytes
+                       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                       match cf with
+                       | .Continue val =>
+                         if val.total_bytes > facts.max_smem_bytes then
+                           ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                         else
+                           ok (core.result.Result.Ok
+                             ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                                value_block := req.value_dim, conv_width := req.conv_width, stages := 1#u32,
+                                threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
+                                swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None,
+                                k_outer_box := 1#u32, v_outer_box := 1#u32 }, val))
+                       | .Break residual =>
+                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                           (codegen.recurrence.plan.RecurrenceLaunchPlan × codegen.recurrence.plan.StagedStepSmemLayout)
+                           (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual)) ⦃ r =>
+                    match r with
+                    | .Err _ => True
+                    | .Ok res =>
+                      let (p, l) := res
+                      p.family = facts.family ∧
+                      p.chunk_size.val = 1 ∧ p.key_dim = req.key_dim ∧ p.value_block = req.value_dim ∧
+                      p.key_dim.val > 0 ∧ p.value_block.val > 0 ∧
+                      p.conv_width = req.conv_width ∧ req.conv_width.val ≠ 1 ∧
+                      p.stages.val = 1 ∧ p.threads_per_block.val = 128 ∧
+                      p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
+                      p.smem_bytes = l.total_bytes ∧ p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
+                      p.tmem_columns.val = 0 ∧
+                      req.batch.val * req.num_heads.val ≤ 2147483647 ∧
+                      (req.uses_pdl = true → facts.supports_pdl = true) ∧
+                      StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val ⦄ := by
+                intro hpdl
+                by_cases hcw1 : req.conv_width = 1#u32
+                · simp only [hcw1, ↓reduceIte, WP.spec_ok]
+                · simp only [hcw1, ↓reduceIte]
+                  have hne1 : req.conv_width.val ≠ 1 := by intro h; exact hcw1 (by scalar_tac)
+                  by_cases hcw0 : req.conv_width = 0#u32
+                  · simp only [hcw0, ↓reduceIte]
+                    cases req.has_silu
+                    · simp only [Bool.false_eq_true, ↓reduceIte]
+                      cases req.has_bias
+                      · simp only [Bool.false_eq_true, ↓reduceIte]; exact htail hpdl hne1
+                      · simp only [↓reduceIte, WP.spec_ok]
+                    · simp only [↓reduceIte, WP.spec_ok]
+                  · simp only [hcw0, ↓reduceIte]; exact htail hpdl hne1
+              cases hpdl_b : req.uses_pdl
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+                exact hcw_chk (fun h => by cases h)
+              · simp only [↓reduceIte]
+                cases hsup_b : facts.supports_pdl
+                · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                · simp only [↓reduceIte]; exact hcw_chk (fun _ => trivial)
+
 /-- `derive_recurrence_plan` never panics and certifies every chunk, value-block, divisibility,
 per-operand TMA swizzle, conv1d width, CUDA grid, exact layout-size SMEM lower/upper,
 dtype-aware per-family tile legality, Blackwell TMEM sufficiency, chunked backward `vq` held-sum
-bounds, forked state-pool decode legality, option scope, thread, stage, and PDL invariant in
-`RecurrencePlanOk`. -/
+bounds, forked state-pool decode legality, staged verify SMEM layout, option scope, thread, stage,
+and PDL invariant in `RecurrencePlanOk`. -/
 theorem derive_recurrence_plan_sound
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -3470,6 +4263,17 @@ theorem derive_recurrence_plan_sound
              | .ChunkOutput => codegen.recurrence.plan.plan_chunked req facts .ChunkOutput
              | .RecurrentStep => codegen.recurrence.plan.plan_step_or_bwd req facts
              | .RecurrentStepPool => codegen.recurrence.plan.plan_step_or_bwd req facts
+             | .RecurrentStepStaged => do
+               let r ← codegen.recurrence.plan.derive_staged_step_plan req 4#u32 2#u32 facts
+               let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+               match cf with
+               | .Continue val =>
+                 let (plan, _) := val
+                 ok (core.result.Result.Ok plan)
+               | .Break residual =>
+                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                   codegen.recurrence.plan.RecurrenceLaunchPlan
+                   (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
              | .RecurrentBackward => codegen.recurrence.plan.plan_step_or_bwd req facts
              | .ChunkBwdDqDh => codegen.recurrence.plan.plan_chunk_bwd req facts false
              | .ChunkBwdWyKey => codegen.recurrence.plan.plan_chunk_bwd req facts true
@@ -3483,6 +4287,21 @@ theorem derive_recurrence_plan_sound
           · exact plan_chunked_spec req facts .ChunkOutput (Or.inr (Or.inr ⟨rfl, hk⟩)) hpdl
           · exact plan_step_or_bwd_spec req facts (Or.inl hk) hpdl
           · exact plan_step_or_bwd_spec req facts (Or.inr (Or.inl hk)) hpdl
+          · step as ⟨rs, hrs⟩
+            cases rs with
+            | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+            | Ok val =>
+              simp only [rec_try_branch_ok, bind_ok, WP.spec_ok]
+              rcases val with ⟨p, l⟩
+              obtain ⟨hfam, hcs, _, _, hdkp, hdvp, _, _, hst1, htp128, htphw, _, hsm_le, htm0, _, _, _⟩ := hrs
+              unfold RecurrencePlanOk
+              exact ⟨hfam, by omega, hdkp, hdvp, by omega, by omega, by omega, by omega, htphw,
+                hsm_le, by omega, by omega, hpdl,
+                (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
           · exact plan_step_or_bwd_spec req facts (Or.inr (Or.inr hk)) hpdl
           · exact plan_chunk_bwd_spec req facts false (Or.inl ⟨rfl, hk⟩) hpdl
           · exact plan_chunk_bwd_spec req facts true (Or.inr ⟨rfl, hk⟩) hpdl

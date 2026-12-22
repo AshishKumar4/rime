@@ -830,6 +830,9 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.gemm.plan.next_tmem_pow2,
     proof := `Rime.Ptx.next_tmem_pow2_spec
     domain := "every cols: u32: panic-free exact Blackwell TMEM allocation column rounding in {32,64,128,256,512}" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales,
+    proof := `Rime.Ptx.derive_blackwell_tmem_turns_with_scales_spec
+    domain := "every tile_n, scale_cols and max_tmem_cols: panic-free double-buffered TMEM turns in {1,2} fitting max_tmem_cols and 512 with tile_n + scale_cols <= cols / turns" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_blackwell_tmem_turns,
     proof := `Rime.Ptx.derive_blackwell_tmem_turns_spec
     domain := "every tile_n, is_block_scaled_fp4 and max_tmem_cols: panic-free double-buffered TMEM turns in {1,2} fitting max_tmem_cols and 512" },
@@ -842,6 +845,9 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemv_splits,
     proof := `Rime.Ptx.derive_gemv_splits_spec
     domain := "every m, out_n, k, block_k, block_n, multiprocessors and paired: panic-free split-K count in {1,2,4,8,16} forced to 1 on zero inputs" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_stage_budget_with_extra,
+    proof := `Rime.Ptx.derive_gemm_stage_budget_with_extra_spec
+    domain := "every dtype, tile, cta_group, scale flag, extra_stage_bytes, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_stage_budget,
     proof := `Rime.Ptx.derive_gemm_stage_budget_spec
     domain := "every dtype, tile, cta_group, scale flag, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
@@ -890,6 +896,12 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.recurrence.plan.derive_chunk_bwd_smem_layout,
     proof := `Rime.Ptx.derive_chunk_bwd_smem_layout_spec
     domain := "every is_wy_key, decay, delta_rule, chunk_size, key_dim and value_block: panic-free exact 1024B-aligned SMEM layout and exact prefix-sum disjoint offsets for chunked GDN/KDA/SSD backward" },
+  { entry := `rime_ptx.codegen.recurrence.plan.derive_staged_step_smem_layout,
+    proof := `Rime.Ptx.derive_staged_step_smem_layout_spec
+    domain := "every decay, key_dim, value_dim, conv_width, state_elem_bytes and hist_elem_bytes: panic-free exact disjoint vector/history/state offsets, 16B alignment and 1024B total SMEM alignment for RecurrentStepStaged" },
+  { entry := `rime_ptx.codegen.recurrence.plan.derive_staged_step_plan,
+    proof := `Rime.Ptx.derive_staged_step_plan_spec
+    domain := "every RecurrencePlanRequest, state/history element widths and NvidiaTargetFacts: panic-free single-launch RecurrentStepStaged plan certifying SMEM budget, disjoint layout, PDL, grid bounds and threads = 128" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan,
     proof := `Rime.Ptx.derive_recurrence_plan_sound
     domain := "every RecurrencePlanRequest and NvidiaTargetFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (T%C=0, Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },

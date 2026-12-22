@@ -1898,7 +1898,7 @@ pub const fn block_scale_sf_slots(req: GemmPlanRequest, tile_k: u32) -> u32 {
         && matches!(req.dtype, MmaDType::NvFp4)
     {
         let slots = tile_k / 64;
-        if slots == 0 { 1 } else { slots }
+        if slots == 0 { 1 } else if slots > 128 { 128 } else { slots }
     } else if matches!(
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
