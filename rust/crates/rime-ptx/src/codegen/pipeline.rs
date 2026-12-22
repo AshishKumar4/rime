@@ -207,10 +207,13 @@ impl Pipelines {
 
     /// `rule` broken by the statement at `at`, because of the one at `because`.
     pub(crate) fn note_break(&mut self, rule: OverlapRule, at: usize, because: usize) {
-        self.broken.entry(rule).or_insert((self.cluster, at, because));
+        let first = self.broken.entry(rule).or_insert((self.cluster, at, because));
+        if self.cluster < first.0 {
+            *first = (self.cluster, at, because);
+        }
     }
 
-    /// Notes what follows as done by the cluster in place `cluster` of the audit, no earlier than the last one.
+    /// Notes what follows as done by the cluster in place `cluster` of the audit.
     pub(crate) fn start(&mut self, cluster: usize) {
         self.cluster = cluster;
     }
@@ -219,7 +222,6 @@ impl Pipelines {
     /// Returns what the sets of [`Self::stores`] that `other` numbered are here.
     pub(crate) fn add(&mut self, other: Self) -> Vec<u32> {
         other.rings.into_iter().for_each(|ring| self.merge(ring));
-        self.rings.sort_by(|a, b| a.closed_by.cmp(&b.closed_by));
         self.stage_bytes = self.stage_bytes.max(other.stage_bytes);
         self.note_tensor_memory(other.tmem.0, other.tmem.1);
         for (used, other) in self.used_words.iter_mut().zip(other.used_words) {
@@ -337,7 +339,10 @@ impl Pipelines {
             };
             found.insert(*rule, what);
         }
-        for ring in &self.rings {
+        // The first to break a rule is reported, whichever cluster ran first.
+        let mut rings: Vec<&Ring> = self.rings.iter().collect();
+        rings.sort_by(|a, b| a.closed_by.cmp(&b.closed_by));
+        for ring in rings {
             let at = ring.closed_by.iter().map(|pc| format!("`{}`", text(*pc))).collect::<Vec<_>>();
             let at = at.join(", ");
             // One stage is no defect where shared memory has no room for a second.
@@ -583,7 +588,7 @@ impl Pairs {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LaunchStores {
     /// Pairs of each run that filled 16 bytes, aligned or not, and the statement that started it.
-    filling: BTreeMap<u32, usize>,
+    filling: BTreeSet<(u32, usize)>,
     /// Per statement that started a run: where it first did, whether it did anywhere else, and whether always
     /// on 16 bytes.
     starts: BTreeMap<usize, (u64, bool, bool)>,
@@ -592,10 +597,7 @@ pub(crate) struct LaunchStores {
 impl LaunchStores {
     /// Adds what other clusters of the launch showed, whose sets `sets` gives the numbers of here.
     pub(crate) fn add(&mut self, other: Self, sets: &[u32]) {
-        for (set, first) in other.filling {
-            let known = self.filling.entry(sets[set as usize]).or_insert(first);
-            *known = first.min(*known);
-        }
+        self.filling.extend(other.filling.into_iter().map(|(set, first)| (sets[set as usize], first)));
         for (pc, (at, elsewhere, all_aligned)) in other.starts {
             let known = self.starts.entry(pc).or_insert((at, elsewhere, all_aligned));
             known.1 |= elsewhere || known.0 != at;
@@ -614,7 +616,7 @@ pub(crate) struct StoreRuns {
     apart: BTreeSet<Pair>,
     /// Pairs of each run that filled 16 bytes in a launch whose runs from that statement all start aligned,
     /// and the statement.
-    filled: BTreeMap<BTreeSet<Pair>, usize>,
+    filled: BTreeSet<(BTreeSet<Pair>, usize)>,
 }
 
 impl StoreRuns {
@@ -649,8 +651,7 @@ impl StoreRuns {
             }
             for (_, run) in then.iter_mut().filter(|(lanes, _)| lanes & mask != 0) {
                 if !run.filled && run.bytes >= VECTOR_BYTES {
-                    let known = launch.filling.entry(std::mem::take(&mut run.pairs)).or_insert(run.first);
-                    *known = run.first.min(*known);
+                    launch.filling.insert((std::mem::take(&mut run.pairs), run.first));
                     run.filled = true;
                 }
             }
@@ -671,10 +672,7 @@ impl StoreRuns {
     /// Adds what `other` saw; what its sets are here, by their numbers there.
     fn add(&mut self, other: Self) -> Vec<u32> {
         self.apart.extend(other.apart);
-        for (pairs, first) in other.filled {
-            let known = self.filled.entry(pairs).or_insert(first);
-            *known = first.min(*known);
-        }
+        self.filled.extend(other.filled);
         other.pairs.sets.into_iter().map(|set| self.pairs.number(set)).collect()
     }
 
@@ -682,8 +680,7 @@ impl StoreRuns {
     pub(crate) fn end_launch(&mut self, launch: LaunchStores) {
         for (pairs, first) in launch.filling {
             if matches!(launch.starts.get(&first), Some((_, true, true))) {
-                let known = self.filled.entry(self.pairs.sets[pairs as usize].clone()).or_insert(first);
-                *known = first.min(*known);
+                self.filled.insert((self.pairs.sets[pairs as usize].clone(), first));
             }
         }
     }
@@ -807,6 +804,34 @@ mod tests {
         runs.vector().is_some()
     }
 
+    /// Three clusters that each break the same rules in places of their own, in every order and on one to three
+    /// threads.
+    #[test]
+    fn what_is_reported_does_not_depend_on_who_ran_when() {
+        let report = |threads: &[&[usize]]| {
+            let mut all = Pipelines::new(64);
+            for clusters in threads {
+                let mut seen = all.apart();
+                for &cluster in *clusters {
+                    seen.start(cluster);
+                    seen.note_break(OverlapRule::NeededWaits, 50 - cluster, 40);
+                    seen.note_break(OverlapRule::NeededWaits, 60, 40);
+                    let closed_by = BTreeSet::from([[20, 30, 10][cluster]]);
+                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new() });
+                }
+                all.add(seen);
+            }
+            format!("{:?}", all.defects(64, 64, |pc| pc.to_string()))
+        };
+        let first = report(&[&[0, 1, 2]]);
+        assert!(first.contains("`50` waits for `40`") && first.contains("once: `10`"), "{first}");
+        let others: [&[&[usize]]; 6] =
+            [&[&[2, 1, 0]], &[&[1, 0, 2]], &[&[2, 1], &[0]], &[&[0], &[2, 1]], &[&[1], &[2], &[0]], &[&[2], &[0, 1]]];
+        for threads in others {
+            assert_eq!(report(threads), first, "{threads:?}");
+        }
+    }
+
     /// `count` stores of `bytes` each by as many statements, side by side from `start`.
     fn row(start: u64, count: usize, bytes: u32) -> Vec<Store> {
         (0..count).map(|i| (i, start + i as u64 * u64::from(bytes), bytes, 0)).collect()
@@ -837,6 +862,19 @@ mod tests {
         let among_others = [channel(0, 5), channel(4, 5)];
         assert!(coalesces(&[&[&alone[0], &alone[1]]]));
         assert!(!coalesces(&[&[&alone[0], &alone[1]], &[&among_others[0], &among_others[1]]]));
+    }
+
+    /// Runs of the same statements may start at either. That those from one are not aligned says nothing of the other.
+    #[test]
+    fn a_run_is_judged_by_the_statement_it_starts_at() {
+        let alternating = |first: usize, start: u64| -> Vec<Store> {
+            (0..4).map(|i| (1 + (first - 1 + i) % 2, start + 4 * i as u64, 4, 0)).collect()
+        };
+        let (skewed, low, high) = (alternating(1, 4), alternating(2, 32), alternating(2, 64));
+        assert!(coalesces(&[&[&skewed, &low, &high]]));
+        assert!(coalesces(&[&[&low, &skewed, &high]]));
+        assert!(coalesces(&[&[&low, &high, &skewed]]));
+        assert!(!coalesces(&[&[&skewed, &low]]));
     }
 
     #[test]

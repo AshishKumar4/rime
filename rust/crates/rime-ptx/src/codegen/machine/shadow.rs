@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::values::{LANES, Val};
+use super::values::{ALL_LANES, LANES, Val};
 
 /// Which path an access takes to shared memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +263,15 @@ impl Touch {
         if self.bytes & bytes == 0 { 0 } else { self.words & words }
     }
 
+    /// The lanes whose accesses to any of `words` these are.
+    pub(super) fn lanes(&self, words: u64) -> u32 {
+        let of = |lane: u8| if lane == MANY_LANES { ALL_LANES } else { 1 << lane };
+        match &self.who {
+            Who::One(lane) => of(*lane),
+            Who::Each(lanes) => bits(words).fold(0, |all, word| all | of(lanes[word])),
+        }
+    }
+
     /// The accesses that touched any of `words`, each with the words it did.
     fn accesses(&self, words: u64) -> impl Iterator<Item = (u64, Access)> + '_ {
         let (all, each) = match self.who {
@@ -283,19 +292,20 @@ impl Touch {
         if old.comp != event.comp || old.proxy != event.proxy {
             return;
         }
+        // Only what comes later stands for something, and only an operation that ends later shows that another ended.
+        let in_order = if event.comp == TICKET {
+            event.queue.is_some() && event.queue == old.queue && old.time <= event.time
+        } else {
+            old.time <= event.time && old.epoch <= event.epoch
+        };
         let mut replaced = 0;
-        if old.comp != TICKET || old.time == event.time {
+        if in_order && event.comp != TICKET || old.time == event.time && event.comp == TICKET {
             replaced = self.who.agree(&new.who, on);
             if self.bytes == new.bytes && old.epoch == event.epoch {
                 new.who.set(new.words, on & !replaced, |_| MANY_LANES);
                 replaced = on;
             }
         }
-        let in_order = if event.comp == TICKET {
-            event.queue.is_some() && event.queue == old.queue && old.time <= event.time
-        } else {
-            old.time <= event.time && old.epoch <= event.epoch
-        };
         if old.pc == event.pc && in_order && replaced != on {
             let covers = |word: &usize| event.comp == TICKET || new.who.of(*word) == MANY_LANES;
             replaced |= bits(on & !replaced).filter(covers).fold(0, |all, word| all | 1 << word);
@@ -334,6 +344,7 @@ pub(super) struct Page {
     pub(super) barrier: u64,
     /// How the last writes of some words may overlap each other.
     overlap: Vec<(Overlap, u64)>,
+    /// Of each kind, in the order they were first made.
     touches: [Vec<Touch>; 2],
     /// How many touches of each kind were left when it was last looked which stand for others.
     pruned: [usize; 2],
@@ -464,21 +475,29 @@ impl Page {
         self.version += 1;
         let over = part.words & !self.together(part.words, overlap);
         for touches in &mut self.touches {
-            if touches.iter().all(|touch| touch.on(over, part.bytes) == 0) {
+            let hit = |touch: &&Touch| touch.on(over, part.bytes) != 0;
+            if !touches.iter().filter(hit).any(|touch| touch.bytes & !part.bytes != 0) {
+                touches.iter_mut().filter(|touch| hit(&&**touch)).for_each(|touch| touch.remove(over));
+                touches.retain(|touch| touch.words != 0);
                 continue;
             }
-            let mut rest = Vec::new();
-            for touch in touches.iter_mut().filter(|touch| touch.on(over, part.bytes) != 0) {
-                let left = touch.bytes & !part.bytes;
-                if left != 0 {
-                    let mut kept = Touch { bytes: left, ..touch.clone() };
-                    kept.remove(!over);
-                    rest.push(kept);
+            // What is left of each stays where it is among the others.
+            let mut left = Vec::with_capacity(touches.len() + 1);
+            for mut touch in touches.drain(..) {
+                if touch.on(over, part.bytes) != 0 {
+                    let bytes = touch.bytes & !part.bytes;
+                    if bytes != 0 {
+                        let mut kept = Touch { bytes, ..touch.clone() };
+                        kept.remove(!over);
+                        left.push(kept);
+                    }
+                    touch.remove(over);
                 }
-                touch.remove(over);
+                if touch.words != 0 {
+                    left.push(touch);
+                }
             }
-            touches.retain(|touch| touch.words != 0);
-            touches.append(&mut rest);
+            *touches = left;
         }
         self.note(Kind::Write, part, class, events);
         for (byte, words) in self.written.iter_mut().enumerate() {
@@ -679,6 +698,22 @@ mod tests {
         assert_eq!(note(&mut shadow, 3, 3), [(2, MANY_LANES), (3, 3)]);
     }
 
+    /// What a store leaves of a wide read is still older than a narrow one made since.
+    #[test]
+    fn a_split_read_does_not_stand_for_a_later_one() {
+        let (mut events, mut shadow) = (Events::default(), Shadow::new(64));
+        let half = |bytes| Part::new(0, 1, bytes, 0);
+        let mut at = |time| events.add(read(0, time, time)).class;
+        let (wide, narrow, store) = (at(1), at(2), at(2));
+        shadow.note_read(&half(WHOLE), wide, &events);
+        shadow.note_read(&half(0b0011), narrow, &events);
+        shadow.pages[0].note_write(&half(0b1100), store, None, &events);
+        shadow.pages[0].pruned = [0; 2];
+        shadow.note_read(&Part::new(0, 2, WHOLE, 0), narrow, &events);
+        let left = readers(&shadow, 0, &events);
+        assert!(left.iter().any(|event| event.time == 2), "{left:?}");
+    }
+
     /// Against a list of every access for every byte: whatever mix of sizes, lanes and statements touches a page, a
     /// write is all that is left of what it covers, and no read is lost that nothing later stands for.
     #[test]
@@ -692,12 +727,14 @@ mod tests {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize % n
         };
-        for time in 1..4000u32 {
+        for time in 1..16_000u32 {
             let size = [1, 2, 4, 4, 16][random(5)];
-            let (first, step) = (random(16) * 16, [size, size, 16][random(3)].max(size));
+            // Every other thousand works on a few words, where accesses of all sizes meet.
+            let (spread, most) = if time / 1000 % 2 == 0 { (16, 12) } else { (2, 3) };
+            let (first, step) = (random(spread) * 16, [size, size, 16][random(3)].max(size));
             let access = events.add(Event { pc: random(3) as u32, ..read(random(2) as u32, time, time / 3) });
             let mut footprint = Footprint::default();
-            let lanes = 1 + random(12);
+            let lanes = 1 + random(most);
             let places: Vec<(u8, Range<usize>)> =
                 (0..lanes).map(|lane| (lane as u8, first + lane * step..first + lane * step + size)).collect();
             for (lane, place) in &places {

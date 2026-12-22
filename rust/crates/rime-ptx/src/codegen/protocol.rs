@@ -1392,9 +1392,14 @@ mod tests {
 
     /// One 64x8 WGMMA over a tile the block fills itself, `fill` storing the 16 bytes at `%r3`.
     fn wgmma_over(fill: &str, publish: &str) -> Result<(), String> {
+        handwritten(1, wgmma_body(fill, publish, "mov.u64 %rd5, %rd2;"))
+    }
+
+    /// The body of that block, which takes its second operand from the descriptor `second` puts in `%rd5`.
+    fn wgmma_body(fill: &str, publish: &str, second: &str) -> String {
         let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
         let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
-        let body = format!(
+        format!(
             "ld.param.u64 %rd0, [out];
              ld.param.u64 %rd1, [in];
              mov.u32 %r0, %tid.x;
@@ -1408,15 +1413,24 @@ mod tests {
              {publish}
              mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
              mov.u64 %rd2, {desc};
+             {second}
              wgmma.fence.sync.aligned;
-             wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd2, 1, 1, 1, 0, 0;
+             wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd5, 1, 1, 1, 0, 0;
              wgmma.commit_group.sync.aligned;
              wgmma.wait_group.sync.aligned 0;
-             mul.wide.u32 %rd3, %r0, 4;
+             mov.u32 %r4, %ctaid.x;
+             mul.lo.u32 %r4, %r4, 128;
+             add.u32 %r4, %r4, %r0;
+             mul.wide.u32 %rd3, %r4, 4;
              add.u64 %rd3, %rd0, %rd3;
              st.global.f32 [%rd3], %f0;
              ret;"
-        );
+        )
+    }
+
+    /// A row of `ctas` blocks of 128 threads that run `body`, which has each thread write its float of those at
+    /// `[out]`, maybe from as many at `[in]`.
+    fn handwritten(ctas: u32, body: String) -> Result<(), String> {
         let pointer = |name: &str| PtxParam {
             name: name.into(),
             kind: PtxParamKind::Scalar(PtxType::U64),
@@ -1433,7 +1447,7 @@ mod tests {
             dtype_mask: dtype_bit(BufferDType::F32),
             rank: Some(1),
             dims: [
-                DimConstraint::Fixed(128),
+                DimConstraint::Fixed(128 * ctas),
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
@@ -1450,12 +1464,126 @@ mod tests {
             zeroed_ret_indices: Vec::new(),
             required_block: [128, 1, 1],
             required_cluster: [1, 1, 1],
-            grid_rules: [GridDimRule::Fixed(1); 3],
+            grid_rules: [GridDimRule::Fixed(ctas), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
             smem_bytes: 8192,
             subbyte_fp4: false,
             ptx_blake3: [0; 32],
         };
         audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a)).map(|_| ())
+    }
+
+    /// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
+    #[test]
+    fn a_store_races_with_the_last_read_of_its_bytes() {
+        let kernel = |before_store: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 @%p0 st.shared.f32 [%r1], %f0;
+                 @%p0 st.shared.f32 [%r1+4], %f0;
+                 @%p0 ld.shared.f32 %f1, [%r1];
+                 bar.sync 0;
+                 @%p0 ld.shared.u16 %h0, [%r1];
+                 @%p0 st.shared.u16 [%r1+2], %h0;
+                 @%p0 ld.shared.f32 %f2, [%r1+4];
+                 {before_store}
+                 mov.u16 %h1, 0;
+                 @%p1 st.shared.u16 [%r1], %h1;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("bar.sync 0;"), Ok(()));
+        let race = kernel("").expect_err("the read is not ordered with the store");
+        assert!(race.contains("a read"), "{race}");
+    }
+
+    /// Clusters that differ in where they store are not taken for the same because lanes that do not store yet wait
+    /// for the one that does, at an instruction that gives them all one address.
+    #[test]
+    fn a_waiting_lane_keeps_what_tells_its_cluster_apart() {
+        let kernel = |first: u32| {
+            handwritten(2, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, %ctaid.x;
+                 mov.u32 %r2, 0;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.ne.u32 %p2, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 bar.sync 0;
+                 mul.lo.u32 %r3, %r1, 16;
+                 add.u32 %r3, %r3, {first};
+                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r2];
+                 @%p2 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r2], 0;
+                 @!%p3 bra L_POLL;
+                 st.shared.u32 [%r3], %r2;
+                 L_JOIN: shfl.sync.idx.b32 %r3, %r2, 0, 31, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 mul.lo.u32 %r4, %r1, 128;
+                 add.u32 %r4, %r4, %r0;
+                 mul.wide.u32 %rd1, %r4, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel(8), Ok(()));
+        // Of 8192 bytes, the last 8 for the first cluster, and what follows them for the second.
+        let outside = kernel(8184).expect_err("the second cluster stores outside of shared memory");
+        assert!(outside.contains("8200..8204"), "{outside}");
+    }
+
+    /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
+    /// of these adds to its descriptor.
+    #[test]
+    fn every_warp_of_a_group_is_compared_between_clusters() {
+        let kernel = |step: &str| {
+            let second = format!(
+                "mov.u32 %r5, %ctaid.x;
+                 {step}
+                 mul.lo.u32 %r6, %r6, %r5;
+                 cvt.u64.u32 %rd6, %r6;
+                 add.u64 %rd5, %rd2, %rd6;
+                 bar.sync 0;"
+            );
+            let fill = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+            handwritten(2, wgmma_body(fill, "fence.proxy.async.shared::cta; bar.sync 0;", &second))
+        };
+        assert_eq!(kernel("mov.u32 %r6, 4;"), Ok(()));
+        assert!(kernel("shr.u32 %r6, %r0, 5;").is_err());
+    }
+
+    /// A sum into a result that nothing zeroed starts from what the cluster wrote there, all of it.
+    #[test]
+    fn a_reduction_starts_from_a_whole_float() {
+        let kernel = |before: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.f32 %f0, 0f3f800000;
+                 mov.f32 %f1, 0f00000000;
+                 mov.u16 %h0, 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 {before}
+                 red.global.add.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("st.global.f32 [%rd1], %f1;"), Ok(()));
+        assert_eq!(kernel("st.global.u16 [%rd1], %h0; st.global.u16 [%rd1+2], %h0;"), Ok(()));
+        for before in ["", "st.global.u16 [%rd1], %h0;", "st.global.u16 [%rd1+2], %h0;"] {
+            assert!(kernel(before).is_err_and(|why| why.contains("nothing zeroed")), "{before}");
+        }
     }
 
     #[test]
