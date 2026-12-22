@@ -744,6 +744,42 @@ pub(super) fn emit_score_mask_pred(body: &mut Vec<String>, spec: &AttentionCodeg
     }
 }
 
+/// Branches the warp to `masked` unless each of its rows, the thread's own from `first_q` to `last_q`, sees every key of
+/// the tile at `%r_kv` inside both sequences, so that the tiles no mask cuts skip it.
+pub(super) fn emit_tile_cut_check(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (first_q, last_q): (&str, &str),
+    masked: &str,
+) {
+    body.extend([
+        format!("add.u32 %r_kv_tok, %r_kv, {};", spec.block_kv),
+        "setp.gt.u32 %p_mask, %r_kv_tok, %r_seq_kv;".into(),
+        format!("setp.ge.u32 %p_m2, {last_q}, %r_seq_q;"),
+        "or.pred %p_mask, %p_mask, %p_m2;".into(),
+    ]);
+    if let AttentionMask::Causal | AttentionMask::SlidingWindow { .. } = spec.mask {
+        body.extend([
+            format!("add.u32 %r_kv_tok, %r_kv, {};", spec.block_kv - 1),
+            format!("setp.gt.u32 %p_m2, %r_kv_tok, {first_q};"),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+        ]);
+    }
+    if let AttentionMask::SlidingWindow { window_size } = spec.mask {
+        // The tile's first key is the oldest; past the causal check above, `last_q - kv` does not wrap.
+        body.extend([
+            format!("sub.u32 %r_win_hi, {last_q}, %r_kv;"),
+            format!("setp.ge.u32 %p_m2, %r_win_hi, {window_size};"),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+        ]);
+    }
+    body.extend([
+        "vote.sync.ballot.b32 %r_ballot, %p_mask, 0xffffffff;".into(),
+        "setp.ne.u32 %p_mask, %r_ballot, 0;".into(),
+        format!("@%p_mask bra {masked};"),
+    ]);
+}
+
 /// Emits KV loop start & end token bounds `%r_kv` / `%r_kv_end` (early-skipping fully masked tiles).
 fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     body.push("mov.u32 %r_kv, 0;".into());
@@ -795,33 +831,45 @@ fn emit_two_row_online_softmax_and_pack_p(
         "mov.f32 %f_row_max0, 0fFF800000;".into(),
         "mov.f32 %f_row_max1, 0fFF800000;".into(),
     ]);
-    for g in 0..s_groups {
-        let base_col = g * 8;
-        let r0 = g * 4;
-        for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
-            let col_off = base_col + col_delta;
-            body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
-            if col_off > 0 {
-                body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
-            }
-            for (q_reg, s_idx, max_reg) in [
-                ("%r_q_tok", top_r, "%f_row_max0"),
-                ("%r_q_tok1", bot_r, "%f_row_max1"),
-            ] {
-                body.push(format!("mul.f32 %f_s{s_idx}, %f_s{s_idx}, %f_scale;"));
-                if spec.softcap {
-                    body.push(format!("div.approx.f32 %f_tmp, %f_s{s_idx}, %f_cap;"));
-                    body.push("tanh.approx.f32 %f_tmp, %f_tmp;".into());
-                    body.push(format!("mul.f32 %f_s{s_idx}, %f_tmp, %f_cap;"));
+    // A warp whose rows all see every key of the tile skips the mask.
+    let label = |what: &str| format!("L_SM2_{what}_{}", body.len());
+    let (masked, scored) = (label("MASKED"), label("SCORED"));
+    emit_tile_cut_check(body, spec, ("%r_q_tok", "%r_q_tok1"), &masked);
+    let score = |body: &mut Vec<String>, cut: bool| {
+        for g in 0..s_groups {
+            let base_col = g * 8;
+            let r0 = g * 4;
+            for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
+                let col_off = base_col + col_delta;
+                if cut {
+                    body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
+                    if col_off > 0 {
+                        body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
+                    }
                 }
-                emit_score_mask_pred(body, spec, q_reg, "%r_kv_tok");
-                body.push(format!(
-                    "selp.f32 %f_s{s_idx}, %f_s{s_idx}, 0fFF800000, %p_mask;"
-                ));
-                body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
+                for (q_reg, s_idx, max_reg) in [
+                    ("%r_q_tok", top_r, "%f_row_max0"),
+                    ("%r_q_tok1", bot_r, "%f_row_max1"),
+                ] {
+                    body.push(format!("mul.f32 %f_s{s_idx}, %f_s{s_idx}, %f_scale;"));
+                    if spec.softcap {
+                        body.push(format!("div.approx.f32 %f_tmp, %f_s{s_idx}, %f_cap;"));
+                        body.push("tanh.approx.f32 %f_tmp, %f_tmp;".into());
+                        body.push(format!("mul.f32 %f_s{s_idx}, %f_tmp, %f_cap;"));
+                    }
+                    if cut {
+                        emit_score_mask_pred(body, spec, q_reg, "%r_kv_tok");
+                        body.push(format!("selp.f32 %f_s{s_idx}, %f_s{s_idx}, 0fFF800000, %p_mask;"));
+                    }
+                    body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
+                }
             }
         }
-    }
+    };
+    score(body, false);
+    body.extend([format!("bra {scored};"), format!("{masked}:")]);
+    score(body, true);
+    body.push(format!("{scored}:"));
     for (row_max, m_reg, m_new, alpha_reg, all_masked_p) in [
         ("%f_row_max0", "%f_m0", "%f_m0_new", "%f_alpha0", "%p_all_masked0"),
         ("%f_row_max1", "%f_m1", "%f_m1_new", "%f_alpha1", "%p_all_masked1"),
@@ -1589,38 +1637,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
         }
         body.push("tcgen05.wait::ld.sync.aligned;".into());
-        // A warp whose rows all see every key of the tile, inside both sequences, skips the mask.
-        let last = spec.block_kv - 1;
-        body.extend([
-            format!("add.u32 %r_kv_tok, %r_kv, {};", spec.block_kv),
-            "setp.gt.u32 %p_mask, %r_kv_tok, %r_seq_kv;".into(),
-            "setp.ge.u32 %p_m2, %r_q_tok, %r_seq_q;".into(),
-            "or.pred %p_mask, %p_mask, %p_m2;".into(),
-        ]);
-        match spec.mask {
-            AttentionMask::Full => {}
-            AttentionMask::Causal => body.extend([
-                format!("add.u32 %r_kv_tok, %r_kv, {last};"),
-                "setp.gt.u32 %p_m2, %r_kv_tok, %r_q_tok;".into(),
-                "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            ]),
-            AttentionMask::SlidingWindow { window_size } => body.extend([
-                format!("add.u32 %r_kv_tok, %r_kv, {last};"),
-                "setp.gt.u32 %p_m2, %r_kv_tok, %r_q_tok;".into(),
-                "or.pred %p_mask, %p_mask, %p_m2;".into(),
-                // The tile's first key `kv` is in the window of query `q` while `q - kv < window`.
-                "sub.u32 %r_win_hi, %r_q_tok, %r_kv;".into(),
-                format!("setp.ge.u32 %p_m2, %r_win_hi, {window_size};"),
-                "or.pred %p_mask, %p_mask, %p_m2;".into(),
-                "setp.lt.u32 %p_m2, %r_q_tok, %r_kv;".into(),
-                "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            ]),
-        }
-        body.extend([
-            "vote.sync.ballot.b32 %r_ballot, %p_mask, 0xffffffff;".into(),
-            "setp.ne.u32 %p_mask, %r_ballot, 0;".into(),
-            "@%p_mask bra L_SM_MASKED;".into(),
-        ]);
+        emit_tile_cut_check(&mut body, spec, ("%r_q_tok", "%r_q_tok"), "L_SM_MASKED");
         for col in 0..spec.block_kv {
             score(&mut body, &format!("%f_s{col}"), col, false);
         }
@@ -2412,7 +2429,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                     "%f_lse",
                 ],
             ),
-            PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
+            PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%r_ballot"]),
         ],
         body: body.into(),
     }
@@ -2945,7 +2962,7 @@ fn build_mma_sync_attn_kernel(
                     "%f_lse",
                 ],
             ),
-            PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
+            PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%r_ballot"]),
         ]),
         body: body.into(),
     }
