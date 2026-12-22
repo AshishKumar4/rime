@@ -1843,7 +1843,7 @@ mod tests {
     /// Whoever waits for one lane learns of no wait of the other lanes.
     #[test]
     fn a_lane_tells_nothing_of_what_others_wait_for() {
-        let kernel = |between: &str| {
+        let kernel = |before: &str, between: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -1856,12 +1856,15 @@ mod tests {
                  setp.gt.u32 %p3, %r0, 31;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+16], 1;
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+16];
                  bar.sync 0;
                  @%p3 bra L_OTHER;
+                 {before}
                  L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
                  @!%p2 bra L_POLL;
-                 {between}
+                 L_POLLED: {between}
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r2];
                  bra L_JOIN;
                  L_OTHER: @!%p1 bra L_JOIN;
@@ -1876,8 +1879,14 @@ mod tests {
                  ret;"
             ))
         };
-        assert_eq!(kernel("bar.warp.sync %r3;"), Ok(()));
-        let missed = kernel("").expect_err("31 lanes may poll after thread 32 ended the next phase");
+        assert_eq!(kernel("", "bar.warp.sync %r3;"), Ok(()));
+        // The others wait for something else, so what thread 0 tells of itself is all there is to know.
+        let elsewhere = "@%p0 bra L_POLL;
+                         L_ELSE: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1+16], 0;
+                         @!%p2 bra L_ELSE;
+                         bra L_POLLED;";
+        assert_eq!(kernel(elsewhere, ""), Ok(()));
+        let missed = kernel("", "").expect_err("31 lanes may poll after thread 32 ended the next phase");
         assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
     }
 
@@ -1952,6 +1961,11 @@ mod tests {
             ))
         };
         assert_eq!(kernel("bar.warp.sync %r2;"), Ok(()));
+        let told = "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];
+                    @!%p0 bra L_JOIN;
+                    L_TOLD: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1+8], 0;
+                    @!%p2 bra L_TOLD;";
+        assert_eq!(kernel(told), Ok(()));
         // That the others arrive somewhere is of no help while thread 0 does not wait for it.
         for between in ["", "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];"] {
             let missed = kernel(between).expect_err("the other 31 may poll after the next phase ended");
