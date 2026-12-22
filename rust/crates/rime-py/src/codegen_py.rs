@@ -3612,7 +3612,11 @@ fn codegen_plan_xla_composite<'py>(
         ) => {
             return Err(val_err(err.to_string()));
         }
-        Err(err @ (rime_xla::XlaError::Verification(_) | rime_xla::XlaError::Ptx(_))) => {
+        Err(
+            err @ (rime_xla::XlaError::Verification(_)
+            | rime_xla::XlaError::Ptx(_)
+            | rime_xla::XlaError::UnsupportedLoops(_)),
+        ) => {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(err.to_string()));
         }
     }
