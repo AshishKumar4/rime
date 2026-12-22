@@ -388,7 +388,7 @@ jobs:
     name: Kani harnesses (${{ matrix.crate }})
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'kani' }}
     runs-on: ubuntu-latest
-    # Every harness of a crate, four at a time, each at its limit below.
+    # Every harness of a crate, two at a time, each at its limit below.
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -418,10 +418,12 @@ jobs:
             rime-kani-
 
       - name: Run every harness of ${{ matrix.crate }}
-        # A harness that has not finished in 20 minutes fails by name; the job still reports the rest.
-        run: >-
-          sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} ${{ matrix.features }}
-          -j --output-format=terse -Z unstable-options --harness-timeout 20m
+        # A harness past ten minutes, or its half of the runner's memory, fails by name and the rest are
+        # reported: unbounded, one that grows takes the runner and its log with it.
+        run: |
+          ulimit -v 7340032
+          sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} ${{ matrix.features }} \
+            -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
 
   lean:
     name: Aeneas Lean 4 proofs & audit

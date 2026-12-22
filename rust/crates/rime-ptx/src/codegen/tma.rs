@@ -1833,9 +1833,26 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    /// Equal at an index the solver chooses, so at every one, with no loop over them to unwind.
+    fn assert_same<T: Copy + PartialEq, const N: usize>(a: [T; N], b: [T; N]) {
+        let at: usize = kani::any();
+        kani::assume(at < N);
+        assert!(a[at] == b[at]);
+    }
+
+    fn assert_same_spec(a: TmaTiledSpec, b: TmaTiledSpec) {
+        assert_eq!(a.rank, b.rank);
+        assert!(a.data_type == b.data_type && a.interleave == b.interleave);
+        assert!(a.swizzle == b.swizzle && a.l2_promotion == b.l2_promotion);
+        assert!(a.oob_fill == b.oob_fill);
+        assert_same(a.global_dim, b.global_dim);
+        assert_same(a.global_stride_bytes, b.global_stride_bytes);
+        assert_same(a.box_dim, b.box_dim);
+        assert_same(a.element_stride, b.element_stride);
+    }
+
     #[kani::proof]
-    // A wire frame, compared byte by byte, and the end of the loop.
-    #[kani::unwind(137)]
+    #[kani::unwind(9)]
     fn verify_tma_spec_validation_and_2d_derivation_no_panic() {
         let target = match kani::any::<u8>() % 8 {
             0 => TargetSm::Sm80,
@@ -1866,7 +1883,7 @@ mod kani_proofs {
                 requested_inner as u64
             );
             let wire = plan.spec.encode_wire();
-            assert_eq!(TmaTiledSpec::decode_wire(&wire), Ok(plan.spec));
+            assert_same_spec(TmaTiledSpec::decode_wire(&wire).unwrap(), plan.spec);
             let addr: u64 = kani::any();
             let _ = validate_tma_tiled_spec(&plan.spec, target, Some(addr));
         } else if target == TargetSm::Sm90a
@@ -1882,8 +1899,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    // A wire frame, compared byte by byte, and the end of the loop.
-    #[kani::unwind(137)]
+    #[kani::unwind(9)]
     fn verify_tma_3d_derivation_exact_no_panic() {
         let target = match kani::any::<u8>() % 8 {
             0 => TargetSm::Sm80,
@@ -1915,7 +1931,7 @@ mod kani_proofs {
                 tile_dim as u64
             );
             let wire = plan.spec.encode_wire();
-            assert_eq!(TmaTiledSpec::decode_wire(&wire), Ok(plan.spec));
+            assert_same_spec(TmaTiledSpec::decode_wire(&wire).unwrap(), plan.spec);
         } else if target == TargetSm::Sm100a
             && dtype == TmaDataType::BFloat16
             && bh == 8
@@ -1929,14 +1945,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    // A wire frame, compared byte by byte, and the end of the loop.
-    #[kani::unwind(137)]
+    #[kani::unwind(9)]
     fn verify_tma_spec_wire_decode_arbitrary_bytes_bijective_no_panic() {
         let raw: [u8; TMA_SPEC_WIRE_BYTES] = kani::any();
         if let Ok(spec) = TmaTiledSpec::decode_wire(&raw) {
             assert!(spec.rank >= 1 && spec.rank as usize <= TMA_MAX_RANK);
             // Canonical bijectivity: re-encoding any accepted wire frame reproduces exact bytes.
-            assert_eq!(spec.encode_wire(), raw);
+            assert_same(spec.encode_wire(), raw);
         }
     }
 
