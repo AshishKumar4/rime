@@ -54,6 +54,9 @@ const CLC_RESPONSE_BYTES: u32 = 16;
 /// extents are a few tiles, and only there so that a kernel that never exits is reported.
 const RUNAWAY_STEPS: u64 = 1 << 24;
 
+/// The most arrivals and the most bytes an mbarrier counts (PTX ISA, table 43).
+const MBARRIER_MOST: u64 = (1 << 20) - 1;
+
 /// Buffers live at `(index + 1) << BUFFER_SHIFT`, so an address names its buffer.
 const BUFFER_SHIFT: u32 = 40;
 /// Parameter symbols live at `PARAM_BASE | index << PARAM_SHIFT`.
@@ -986,8 +989,10 @@ struct Barrier {
     /// Transaction bytes announced but not yet delivered.
     tx: i64,
     phases: u32,
-    /// Joined clocks of this phase's arrivals.
+    /// What waiting on this phase will prove: the joined clocks that its arrivals publish.
     arriving: Clock,
+    /// What was over by the time of this phase's arrivals, whether or not they prove it.
+    reached: Knowledge,
     /// What waiting on the completed phases proves.
     published: Clock,
     /// `(warp component, time)` of every wait that saw the current phase.
@@ -2196,7 +2201,13 @@ impl<'a> Machine<'a> {
     }
 
     /// `arrivals` arrivals and `tx` more expected bytes, by a participant that observed `clock`.
-    fn arrive(&mut self, index: usize, arrivals: u32, tx: i64, clock: &Clock) -> Step<()> {
+    fn arrive(
+        &mut self,
+        index: usize,
+        (arrivals, tx): (u32, i64),
+        shows: &Clock,
+        after: &Knowledge,
+    ) -> Step<()> {
         let comp = self.barrier_comp(index);
         let barrier = &mut self.barriers[index];
         barrier.left = barrier.left.checked_sub(arrivals).ok_or_else(|| {
@@ -2206,12 +2217,19 @@ impl<'a> Machine<'a> {
             )
         })?;
         barrier.tx += tx;
-        barrier.arriving.acquire(clock);
+        if barrier.tx.unsigned_abs() > MBARRIER_MOST {
+            return Err(format!(
+                "the mbarrier at shared byte {} is to count {} bytes, and counts at most {MBARRIER_MOST}",
+                barrier.at, barrier.tx
+            ));
+        }
+        barrier.arriving.acquire(shows);
+        join(&mut barrier.reached, after);
         if barrier.left != 0 || barrier.tx != 0 {
             return Ok(());
         }
         for &(warp, time) in &barrier.waiters {
-            if at(&barrier.arriving.sync, warp) < time {
+            if at(&barrier.reached, warp) < time {
                 return Err(format!(
                     "the mbarrier at shared byte {} can complete phase {} before a waiter of phase {} polls it",
                     barrier.at,
@@ -2224,6 +2242,7 @@ impl<'a> Machine<'a> {
         barrier.phases += 1;
         barrier.expected_by = None;
         barrier.left = barrier.count;
+        barrier.reached.clear();
         let arriving = std::mem::take(&mut barrier.arriving);
         barrier.published.acquire(&arriving);
         raise(&mut barrier.published.sync, comp, barrier.phases);
@@ -2232,12 +2251,24 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished.
+    /// What is over once an asynchronous operation issued by this lane now arrives at a barrier: the operation starts
+    /// after everything before it in its thread. The barrier proves of that only what the operation says it does.
+    fn over_by_now(&self, (c, w, lane): (usize, usize, usize)) -> Knowledge {
+        let warp = &self.ctas[c].warps[w];
+        let mut over = warp.known(1 << lane);
+        raise(&mut over, self.warp_comp(c, w), warp.now);
+        over
+    }
+
+    /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished, and nothing else.
+    /// PTX ISA 8.9.1.1 of the complete-tx operation: it "is ordered only with respect to the memory operations performed
+    /// by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect
+    /// to prior instructions from the issuing thread."
     fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
         let index = self.visible_barrier(c, by, at)?;
         let access = self.phase_access(index);
-        let clock = self.ctas[by.cta].warps[by.warp].observed(1 << by.lane);
-        self.arrive(index, 0, -i64::from(bytes), &clock)?;
+        let after = self.over_by_now((by.cta, by.warp, by.lane as usize));
+        self.arrive(index, (0, -i64::from(bytes)), &Clock::default(), &after)?;
         Ok(access)
     }
 
@@ -2973,6 +3004,9 @@ impl<'a> Machine<'a> {
                     if count == 0 {
                         return Err("an mbarrier with no participants never completes".into());
                     }
+                    if count > MBARRIER_MOST {
+                        return Err(format!("an mbarrier counts at most {MBARRIER_MOST} arrivals, not {count}"));
+                    }
                     let by = self.agent(c, w, lane, Proxy::Generic);
                     let access = self.access(c, w).by_lane(lane);
                     self.shared_write(c, by, (at, 8), access, None, Val::unknown(pc))?;
@@ -2984,6 +3018,7 @@ impl<'a> Machine<'a> {
                         tx: 0,
                         phases: 0,
                         arriving: Clock::default(),
+                        reached: Knowledge::new(),
                         published: Clock::default(),
                         waiters: Vec::new(),
                         cluster_visible: None,
@@ -3013,7 +3048,7 @@ impl<'a> Machine<'a> {
                         self.note_expected(cta, index, pc);
                     }
                     let clock = self.release(c, w, 1 << lane);
-                    self.arrive(index, 1, tx as i64, &clock)?;
+                    self.arrive(index, (1, tx as i64), &clock, &clock.sync)?;
                 }
                 Ok(Next::Advance)
             }
@@ -4130,7 +4165,9 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// `tcgen05.commit`: each named barrier's current phase now proves all the lane's products so far done.
+    /// `tcgen05.commit`: each named barrier's current phase now proves all the lane's products so far done. They came
+    /// after what the lane had observed, so that is proved too, but not what its own thread did besides: the arrival is
+    /// that of the products, not of the thread.
     fn commit_products(
         &mut self,
         place: (usize, usize, usize),
@@ -4150,7 +4187,9 @@ impl<'a> Machine<'a> {
             ));
         }
         let by = self.agent(c, w, lane, Proxy::Async);
-        let mut clock = self.release(c, w, 1 << lane);
+        let mut shows = self.ctas[c].warps[w].observed(1 << lane);
+        shows.tmem.clear();
+        let after = self.release(c, w, 1 << lane).sync;
         let comp = self.product_comp(c, w);
         let warp = &mut self.ctas[c].warps[w];
         if let Some(products) = warp.products.take() {
@@ -4163,10 +4202,10 @@ impl<'a> Machine<'a> {
                 pipelines.note_break(OverlapRule::NeededWaits, products.pc, because);
             }
         }
-        raise(&mut clock.sync, comp, self.ctas[c].warps[w].commits);
+        raise(&mut shows.sync, comp, self.ctas[c].warps[w].commits);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
-            self.arrive(index, 1, 0, &clock)?;
+            self.arrive(index, (1, 0), &shows, &after)?;
         }
         Ok(())
     }
