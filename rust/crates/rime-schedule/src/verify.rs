@@ -1813,6 +1813,58 @@ mod tests {
     }
 
     #[test]
+    fn two_cta_tensor_memory_verifies_exactly_where_it_is_legal() {
+        let check = |columns: u32, cluster: u32, released: bool, flags: u32| {
+            let [accurate, lift, flush] = [1, 2, 4].map(|bit| flags & bit != 0);
+            let mut schedule = base_gemm_schedule();
+            schedule.grid = [cluster, 8, 1];
+            schedule.cluster = [cluster, 1, 1];
+            if accurate {
+                schedule.precision = PrecisionMode::Accurate;
+            }
+            for op in &mut schedule.ops {
+                if let ScheduleOp::TmemAlloc { columns: held, .. }
+                | ScheduleOp::TmemDealloc { columns: held, .. } = op
+                {
+                    *held = columns;
+                }
+            }
+            if !released {
+                schedule.ops.retain(|op| !matches!(op, ScheduleOp::ClusterPeerRelease { .. }));
+            }
+            let elementwise = ScheduleOp::Elementwise {
+                inputs: vec![0],
+                output: 2,
+                role: 1,
+                accurate_subnormal_lift: lift,
+                fast_flush_approx: flush,
+            };
+            schedule.ops.insert(3, elementwise);
+            let legal = released
+                && columns.is_power_of_two()
+                && (32..=512).contains(&columns)
+                && if accurate { !flush } else { !lift };
+            let report = verify_schedule(&schedule, b200_caps());
+            let case = format!("{columns} columns, {cluster} CTAs, released {released}, flags {flags}");
+            match report {
+                Ok(report) => {
+                    assert!(legal && (2..=8).contains(&cluster) && cluster % 2 == 0, "{case}");
+                    assert_eq!(report.peak_tmem_columns, columns, "{case}");
+                }
+                Err(fault) => assert!(!legal || cluster != 2, "{case}: {fault:?}"),
+            }
+        };
+        for flags in 0..8 {
+            for released in [false, true] {
+                (0..=1025).for_each(|columns| check(columns, 2, released, flags));
+                (1..=16).for_each(|cluster| check(64, cluster, released, flags));
+            }
+        }
+        (10..32).for_each(|shift| check(1 << shift, 2, true, 0));
+        check(u32::MAX, 2, true, 0);
+    }
+
+    #[test]
     fn verifier_catches_all_six_hazard_classes() {
         // 1. Missing 2-CTA peer release before TMEM dealloc
         let mut s1 = base_gemm_schedule();
@@ -1857,6 +1909,9 @@ mod tests {
             verify_schedule(&s3b, b200_caps()),
             Err(VerifyFailure::InvalidViewLayout(99))
         );
+        // 3c. The store fenced, the same schedule stands.
+        s3.ops.insert(4, ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        assert!(verify_schedule(&s3, b200_caps()).is_ok());
 
         // 4. Missing remat/gradient barrier on backward schedule
         let mut s4 = base_gemm_schedule();

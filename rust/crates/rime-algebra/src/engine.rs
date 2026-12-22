@@ -96,3 +96,18 @@ pub struct SaturationReport {
     pub nodes: usize,
     pub limited: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saturation_bounds_nodes_by_equations_and_iterations_by_depth() {
+        assert!(Saturation::new(0, 5).is_err() && Saturation::new(3, 0).is_err());
+        let saturation = Saturation::new(3, 5).unwrap();
+        assert_eq!(saturation.checked_limits(2, 7).unwrap(), (6, 35));
+        assert_eq!(saturation.checked_limits(0, 0).unwrap(), (3, 5));
+        assert!(Saturation::new(usize::MAX, 1).unwrap().checked_limits(2, 1).is_err());
+        assert!(Saturation::new(1, usize::MAX).unwrap().checked_limits(1, 2).is_err());
+    }
+}
