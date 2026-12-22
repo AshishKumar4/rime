@@ -984,7 +984,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     assert "tcgen05.mma" in gmm_mx["ptx_text"]
     tgmm_nv = rime.codegen_emit_grouped_tgmm_ptx(
         "sm_100a", 2048, 256, 256, 4, dtype="nvfp4", scale_mode="nvfp4",
-        output_dtype="f32", input_tiled_scales=True, allow_split_k=True,
+        output_dtype="f32", input_tiled_scales=True, allow_split_k=True, requested_splits=2,
     )
     assert "tcgen05.mma" in tgmm_nv["ptx_text"]
     assert tgmm_nv["zeroed_ret_indices"] == [0]
