@@ -521,24 +521,13 @@ impl<'a> Program<'a> {
             may[*reg as usize] =
                 matches!(constant, Constant::Special(SpecialReg::Ctaid(_) | SpecialReg::Nctaid(_)));
         }
+        self.spread(&mut may, |op, from| match &op.inst {
+            PtxInst::Scalar { .. } => from,
+            PtxInst::Load { space: Space::Param, .. } => true,
+            PtxInst::Load { space: Space::Global, ty, .. } => !is_tensor(*ty),
+            _ => false,
+        });
         let any = |may: &[bool], regs: &[u32]| regs.iter().any(|reg| may[*reg as usize]);
-        loop {
-            let mut grew = false;
-            for op in &self.ops {
-                let spreads = match &op.inst {
-                    PtxInst::Scalar { .. } => any(&may, &op.srcs),
-                    PtxInst::Load { space: Space::Param, .. } => true,
-                    PtxInst::Load { space: Space::Global, ty, .. } => !is_tensor(*ty),
-                    _ => false,
-                };
-                for reg in op.defs.iter().filter(|_| spreads) {
-                    grew |= !std::mem::replace(&mut may[*reg as usize], true);
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
         for op in &mut self.ops {
             let global = matches!(
                 op.inst,
@@ -549,6 +538,41 @@ impl<'a> Program<'a> {
             );
             op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
         }
+    }
+
+    /// Adds to `may` the registers written by instructions that `spreads` holds of, told whether `may` has an operand.
+    fn spread(&self, may: &mut [bool], spreads: impl Fn(&Op, bool) -> bool) {
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for op in &self.ops {
+                if spreads(op, op.srcs.iter().any(|reg| may[*reg as usize])) {
+                    for reg in &op.defs {
+                        grew |= !std::mem::replace(&mut may[*reg as usize], true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the kernel does anything else with the address in parameter `name` than read and write global memory
+    /// some way from it.
+    pub(crate) fn looks_at(&self, name: &str) -> bool {
+        let named = |constant: &Constant| matches!(constant, Constant::Symbol(known) if known == name);
+        let Some((symbol, _)) = self.constants.iter().find(|(_, constant)| named(constant)) else {
+            return false;
+        };
+        let goes_on = |op: &Op| {
+            let further = [ScalarOp::AddU64, ScalarOp::SubU64, ScalarOp::MovU64, ScalarOp::CvtaGlobalU64];
+            matches!(op.inst, PtxInst::Scalar { op, .. } if further.contains(&op))
+        };
+        let mut from = vec![false; self.n_regs];
+        self.spread(&mut from, |op, has| match &op.inst {
+            PtxInst::Load { space: Space::Param, addr, .. } => reg_of(&addr.base) == *symbol,
+            _ => has && goes_on(op),
+        });
+        let any = |regs: &[u32]| regs.iter().any(|reg| from[*reg as usize]);
+        self.ops.iter().any(|op| !goes_on(op) && (any(&op.srcs) || any(&op.decides)))
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of
@@ -760,17 +784,25 @@ pub(crate) struct Coverage {
     pub(crate) longest_trip: usize,
     /// How all launches overlapped their asynchronous work.
     pub(crate) pipelines: Pipelines,
-    /// For each buffer and each statement that moves some of it: how many bytes a lane moves at once, and the number of
-    /// the first launch where it does. A statement whose address is unknown may move some of any buffer.
-    pub(crate) moves: BTreeMap<(usize, usize), (u32, usize)>,
+    /// For each buffer, each statement that moves some of it. One whose address is unknown may move some of any buffer.
+    pub(crate) moves: BTreeMap<(usize, usize), Moves>,
     /// For each buffer that started past a multiple of 16 bytes: the most that a lane then moved at once elsewhere than at
     /// a multiple of so many bytes.
     pub(crate) needs: BTreeMap<usize, u32>,
-    /// Per program index, the buffer it last moved some of.
-    moved: Vec<Option<usize>>,
+    /// Per program index, the buffer it last moved some of, and in which launch.
+    moved: Vec<Option<(usize, usize)>>,
     /// The launches being run, and how many there were before.
     launches: Vec<LaunchCoverage>,
     before: usize,
+}
+
+/// How a statement moves some of a buffer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Moves {
+    /// How many bytes a lane moves at once.
+    pub(crate) bytes: u32,
+    /// The first and the last launch where it does.
+    pub(crate) launches: [usize; 2],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -834,10 +866,7 @@ impl Coverage {
     /// Adds what `other` saw, which [`Self::apart`] made.
     pub(crate) fn add(&mut self, other: Self) {
         self.executed.iter_mut().zip(other.executed).for_each(|(ran, other)| *ran |= other);
-        for (what, (bytes, launch)) in other.moves {
-            let first = self.moves.entry(what).or_insert((bytes, launch));
-            first.1 = first.1.min(launch);
-        }
+        other.moves.into_iter().for_each(|((buffer, pc), moves)| self.add_moves(buffer, pc, moves));
         other.needs.into_iter().for_each(|(buffer, bytes)| self.note_need(buffer, bytes));
         let sets = self.pipelines.add(other.pipelines);
         for (launch, other) in self.launches.iter_mut().zip(other.launches) {
@@ -874,11 +903,9 @@ impl Coverage {
         *most = bytes.max(*most);
     }
 
-    /// In launch `index`, statement `pc` moves `bytes` of `buffer` at once.
-    fn note_move(&mut self, index: usize, pc: usize, buffer: usize, bytes: u32) {
-        if self.moved[pc].replace(buffer) != Some(buffer) {
-            self.moves.entry((buffer, pc)).or_insert((bytes, self.before + index));
-        }
+    fn add_moves(&mut self, buffer: usize, pc: usize, more: Moves) {
+        let Moves { launches: [first, last], .. } = self.moves.entry((buffer, pc)).or_insert(more);
+        (*first, *last) = ((*first).min(more.launches[0]), (*last).max(more.launches[1]));
     }
 
     /// The lanes of `mask` store at `at` in launch `index`: `store`, if a vector could have held more of it.
@@ -4153,13 +4180,16 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Notes that lanes move `bytes` of `buffer` at once, at multiples of them if `aligned`.
-    fn note_move(&mut self, buffer: usize, bytes: u32, aligned: bool) {
-        if !aligned {
-            self.coverage.note_need(buffer, bytes);
-        } else if self.launch.buffers[buffer].first == 0 {
-            self.coverage.note_move(self.index, self.pc as usize, buffer, bytes);
+    /// Notes that lanes move `bytes` of `buffer` at once, and those of all that follow with them.
+    fn note_move(&mut self, buffer: usize, bytes: u32) {
+        let pc = self.pc as usize;
+        if self.coverage.moved[pc].replace((buffer, self.index)) == Some((buffer, self.index)) {
+            return;
         }
+        let with = self.followers.runs().map(|run| run.index);
+        let [first, last] = with.fold([self.index; 2], |[first, last], i| [first.min(i), last.max(i)]);
+        let launches = [first, last].map(|index| self.coverage.before + index);
+        self.coverage.add_moves(buffer, pc, Moves { bytes, launches });
     }
 
     /// Checks that a lane that moves `bytes` at once does so at a multiple of them, or in a buffer that does not start at
@@ -4168,17 +4198,21 @@ impl<'a> Machine<'a> {
         let launch = self.launch;
         let fits = |buffer: &Buffer| buffer.first.is_multiple_of(bytes.into());
         if !at.is_known() {
-            launch.buffers.iter().enumerate().for_each(|(i, buffer)| self.note_move(i, bytes, fits(buffer)));
+            for (i, buffer) in launch.buffers.iter().enumerate() {
+                self.note_move(i, bytes);
+                if !fits(buffer) || !self.followers.runs().all(|run| fits(&run.launch.buffers[i])) {
+                    self.coverage.note_need(i, bytes);
+                }
+            }
             return Ok(());
         }
         let aligned = at.bits.is_multiple_of(bytes.into());
         let index = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
-        let buffer = launch.buffers.get(index);
-        if !aligned && buffer.is_none_or(fits) {
-            return Err(format!("moves {bytes} bytes at the unaligned address {:#x}", at.bits));
-        }
-        if buffer.is_some() {
-            self.note_move(index, bytes, aligned);
+        match launch.buffers.get(index) {
+            Some(_) if aligned => self.note_move(index, bytes),
+            Some(buffer) if !fits(buffer) => self.coverage.note_need(index, bytes),
+            None if aligned => {}
+            _ => return Err(format!("moves {bytes} bytes at the unaligned address {:#x}", at.bits)),
         }
         Ok(())
     }
@@ -4246,7 +4280,7 @@ impl<'a> Machine<'a> {
         let mut at = [None; LANES];
         let mut words = true;
         if let Some(reach) = self.reach((c, w), mask, addr, (total, total)) {
-            self.note_move(reach.buffer, total, true);
+            self.note_move(reach.buffer, total);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             words = self.launch.buffers[reach.buffer].words.is_some();
@@ -4301,7 +4335,7 @@ impl<'a> Machine<'a> {
             written && writable && !(adds && self.unzeroed[reach.buffer].is_some())
         });
         if let Some(reach) = reach {
-            self.note_move(reach.buffer, total, true);
+            self.note_move(reach.buffer, total);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             self.mark(reach.buffer, mask, &reach.at, total);
@@ -4454,7 +4488,7 @@ impl<'a> Machine<'a> {
         let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
         let reach = size.and_then(|size| self.reach((c, w), mask, src, size));
         if let (Some(reach), Some(size)) = (&reach, size) {
-            self.note_move(reach.buffer, 16, true);
+            self.note_move(reach.buffer, 16);
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
         } else {
             self.part_ways((c, w), mask, src);
@@ -4465,8 +4499,10 @@ impl<'a> Machine<'a> {
             if reach.is_none() {
                 let from = self.global_addr(place, src);
                 let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
-                if bytes.is_known() && bytes.bits > 0 {
+                if !bytes.is_known() || bytes.bits > 0 {
                     self.check_global_aligned(from, 16)?;
+                }
+                if bytes.is_known() && bytes.bits > 0 {
                     self.global_place(from, bytes.bits as u32)?;
                 }
             }

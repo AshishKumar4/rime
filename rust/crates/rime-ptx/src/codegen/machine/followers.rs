@@ -58,8 +58,8 @@ impl Run<'_> {
             })
             && ours.buffers.len() == theirs.buffers.len()
             && buffers.all(|(a, b)| {
-                (a.first, a.writable, a.initialized, a.words.is_some(), a.word_bytes)
-                    == (b.first, b.writable, b.initialized, b.words.is_some(), b.word_bytes)
+                (a.writable, a.initialized, a.words.is_some(), a.word_bytes)
+                    == (b.writable, b.initialized, b.words.is_some(), b.word_bytes)
             })
     }
 }
@@ -137,6 +137,11 @@ impl<'a> Followers<'a> {
 
     fn differences(&self, slot: usize) -> &[u64] {
         &self.by[slot * self.new.len()..][..self.new.len()]
+    }
+
+    /// The runs that follow.
+    pub(super) fn runs(&self) -> impl Iterator<Item = &Run<'a>> {
+        each(self.on).map(|run| &self.runs[run])
     }
 
     /// Whether nobody needs the run any more.
@@ -466,7 +471,7 @@ impl<'a> Followers<'a> {
 
     /// The followers that did all the leader did, with the launches they are of.
     pub(super) fn finished(&self) -> impl Iterator<Item = usize> {
-        each(self.on).map(|run| self.runs[run].index)
+        self.runs().map(|run| run.index)
     }
 }
 

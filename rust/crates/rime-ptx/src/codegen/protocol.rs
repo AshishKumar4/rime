@@ -9,13 +9,14 @@
 //! offsets, document ids, routes), so they are swept over ordinary and hostile contents.
 //!
 //! A kernel that moves several elements at once needs buffers that start at a multiple of so many bytes, unless it looks
-//! at their addresses first. The audit finds out which: it runs the kernel again with buffers that start elsewhere.
+//! at their addresses first. Where it does, the audit finds out by running it again with buffers that start elsewhere.
 //!
 //! The audit passes only if every synchronizing instruction ran in some launch, and every launch
 //! with ordinary operands wrote each byte of its results. What it does not show: that the results
 //! are right (the families' execution tests do that), or anything about extents whose control flow
-//! no audited launch reaches. Nor does it see that a kernel does something else where two buffers start at one odd place
-//! together: it moves each alone, and then all of them.
+//! no audited launch reaches. Nor does it try every start with every launch: it moves the buffers whose addresses the
+//! kernel looks at, each alone and then all together, in the first and the last launch where a statement moves several
+//! elements.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -864,31 +865,43 @@ impl Audit<'_> {
                 _ => {}
             }
         }
-        // The launches where the kernel first moves more than an element of a buffer at once, and the most it moves.
+        // The buffers whose addresses the kernel does something with, but read and write there.
+        let mut looks = vec![false; starts.len()];
+        for (param, role) in self.kernel.params.iter().zip(&self.abi.param_roles) {
+            let buffer = match *role {
+                FormalParamRole::DeviceArg(arg) => usize::from(arg),
+                FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
+                _ => continue,
+            };
+            looks[buffer] |= self.program.looks_at(&param.name);
+        }
+        // The others need what the kernel moves at once. For these, the launches where it first and last moves more than
+        // an element.
         let mut wide = vec![BTreeSet::new(); starts.len()];
-        let mut most = elements.clone();
-        for (&(buffer, _), &(bytes, launch)) in &self.coverage.moves {
-            if bytes > elements[buffer] {
-                wide[buffer].insert(launch);
-                most[buffer] = most[buffer].max(bytes);
+        for (&(buffer, _), moves) in &self.coverage.moves {
+            if !looks[buffer] {
+                starts[buffer] = starts[buffer].max(moves.bytes);
+            } else if moves.bytes > elements[buffer] {
+                wide[buffer].extend(moves.launches);
             }
         }
-        // Each buffer alone starts at half of that, at a quarter, and so on.
-        for part in [2, 4, 8, 16] {
-            let mut moved = Vec::new();
-            for buffer in (0..starts.len()).filter(|i| most[*i] / part >= starts[*i]) {
+        // Each alone starts past a multiple of 16 bytes, everywhere it may.
+        let mut moved = Vec::new();
+        for buffer in 0..starts.len() {
+            for first in [8, 4, 2, 1].into_iter().filter(|first| *first >= starts[buffer]) {
                 let mut firsts = vec![0; starts.len()];
-                firsts[buffer] = most[buffer] / part;
+                firsts[buffer] = first;
                 moved.extend(wide[buffer].iter().map(|launch| self.moved(*launch, &firsts)));
             }
-            self.raise(&mut starts, &moved)?;
         }
-        // Then all that may start anywhere do so together.
+        self.raise(&mut starts, &looks, &moved)?;
+        // Then all together.
         let launches: BTreeSet<usize> = wide.into_iter().flatten().collect();
-        while starts.iter().zip(&most).any(|(start, most)| start < most) {
+        let anywhere = |starts: &[u32]| (0..starts.len()).filter(|i| looks[*i] && starts[*i] < 16).count();
+        while anywhere(&starts) > 1 {
             let firsts: Vec<u32> = starts.iter().map(|start| start % 16).collect();
             let moved: Vec<Planned> = launches.iter().map(|launch| self.moved(*launch, &firsts)).collect();
-            if !self.raise(&mut starts, &moved)? {
+            if !self.raise(&mut starts, &looks, &moved)? {
                 break;
             }
         }
@@ -909,12 +922,15 @@ impl Audit<'_> {
         plan
     }
 
-    /// Runs `moved`, and raises `starts` to what the kernel then needs. Whether that is more.
-    fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
+    /// Runs `moved`, and raises `starts` to what the kernel then needs, whose addresses it `looks` at or not. Whether that
+    /// is more.
+    fn raise(&self, starts: &mut [u32], looks: &[bool], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage)?;
+        let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
+        let needs = moves.filter(|(buffer, _)| !looks[*buffer]).chain(coverage.needs);
         let mut raised = false;
-        for (buffer, need) in coverage.needs {
+        for (buffer, need) in needs {
             raised |= need > starts[buffer];
             starts[buffer] = starts[buffer].max(need);
         }
@@ -1537,18 +1553,23 @@ mod tests {
     }
 
     fn audited(ctas: u32, body: String) -> Result<Audited, String> {
-        let pointer = |name: &str| PtxParam {
-            name: name.into(),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        };
+        audit_of(&[("in", PtxType::U64), ("out", PtxType::U64)], &row_of_floats(ctas), body)
+    }
+
+    fn audit_of(params: &[(&str, PtxType)], abi: &FormalKernelAbi, body: String) -> Result<Audited, String> {
+        let param = |(name, ty): &(&str, PtxType)| PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(*ty) };
         let kernel = PtxKernel {
             name: "handwritten".into(),
-            params: vec![pointer("in"), pointer("out")],
+            params: params.iter().map(param).collect(),
             directives: KernelDirectives::default(),
             extern_shared_sym: None,
             reg_decls: Vec::new(),
             body: vec![body].into(),
         };
+        audit_protocol(&kernel, abi, facts(TargetSm::Sm90a))
+    }
+
+    fn row_of_floats(ctas: u32) -> FormalKernelAbi {
         let floats = FormalBufferSpec {
             dtype_mask: dtype_bit(BufferDType::F32),
             rank: Some(1),
@@ -1561,7 +1582,7 @@ mod tests {
             ],
             same_dtype_as_arg: None,
         };
-        let abi = FormalKernelAbi {
+        FormalKernelAbi {
             param_roles: vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
             scalar_rules: vec![ScalarParamRule::Any; 2],
             tma_expectations: Vec::new(),
@@ -1576,8 +1597,7 @@ mod tests {
             subbyte_fp4: false,
             starts: Default::default(),
             ptx_blake3: [0; 32],
-        };
-        audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a))
+        }
     }
 
     /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first and
@@ -1622,6 +1642,63 @@ mod tests {
         // Where it only looks at one, an odd place of that one hides what the other needs.
         assert_eq!(starts(&reads, 15), (4, 16));
         assert_eq!(starts(&writes, 15), (16, 4));
+    }
+
+    /// A kernel may look at an address and still not heed it, for small operands or for large ones.
+    #[test]
+    fn a_kernel_that_heeds_addresses_only_at_some_sizes_needs_them_aligned() {
+        let mut abi = row_of_floats(1);
+        abi.param_roles.push(FormalParamRole::ScalarU32);
+        abi.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+        abi.arg_specs[0].dims[0] = DimConstraint::AnyPos;
+        abi.ret_specs[0].dims[0] = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+        abi.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 512, mul: 1 };
+        // Each thread copies 4 floats, read at once if the operand starts at a multiple of 16 bytes or `anyway`.
+        let starts = |anyway: &str| {
+            let each: String = (0..4)
+                .map(|i| {
+                    format!(
+                        "add.u32 %r4, %r2, {i};
+                         setp.lt.u32 %p3, %r4, %r1;
+                         and.pred %p4, %p3, %p5;
+                         @%p4 ld.global.f32 %f{i}, [%rd6];
+                         @%p3 st.global.f32 [%rd7], %f{i};
+                         add.u64 %rd6, %rd6, 4;
+                         add.u64 %rd7, %rd7, 4;"
+                    )
+                })
+                .collect();
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 ld.param.u32 %r1, [n];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r2, %ctaid.x;
+                 mad.lo.u32 %r2, %r2, 128, %r0;
+                 mul.lo.u32 %r2, %r2, 4;
+                 cvt.u32.u64 %r3, %rd0;
+                 and.b32 %r3, %r3, 15;
+                 setp.eq.u32 %p0, %r3, 0;
+                 {anyway}
+                 or.pred %p0, %p0, %p1;
+                 add.u32 %r4, %r2, 4;
+                 setp.le.u32 %p2, %r4, %r1;
+                 and.pred %p0, %p0, %p2;
+                 not.pred %p5, %p0;
+                 mul.wide.u32 %rd2, %r2, 4;
+                 add.u64 %rd6, %rd0, %rd2;
+                 add.u64 %rd7, %rd1, %rd2;
+                 @%p0 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd6];
+                 {each}
+                 ret;"
+            );
+            let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
+            audit_of(&params, &abi, body).expect("a kernel without defects").starts
+        };
+        let needs = |arg: u8| BufferStarts { args: vec![arg], rets: vec![4] };
+        assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
+        assert_eq!(starts("setp.le.u32 %p1, %r1, 512;"), needs(16));
+        assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
     }
 
     /// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
