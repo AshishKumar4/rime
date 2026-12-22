@@ -154,15 +154,18 @@ fn a_whole_step_in_one_graph_computes_what_its_launches_do() {
     let normalize = load(&gpu, &rmsnorm(target, ReductionIoDType::Bf16, k as u32));
     let multiply = load(&gpu, &gemm(target, SPLIT_K));
     let finish = load(&gpu, &epilogue(target, n as u32));
-    // BF16 values from 1 to 4, a different matrix for each seed.
-    let mut matrix = |rows: u64, seed: u64| {
-        let values: Vec<u16> = (0..rows * k)
-            .map(|i| 0x3f80 + ((i * 40503 + seed * 977) >> 4) as u16 % 256)
-            .collect();
+    // A row of X has one magnitude and either sign, which its norm turns into ones. Times BF16 values
+    // from 1 to 4 they add up exactly, in whatever order the blocks of a split K add their parts.
+    let bits = |i: u64, seed: u64| ((i * 40503 + seed * 977) >> 4) as u16;
+    let mut matrix = |rows: u64, value: &dyn Fn(u64) -> u16| {
+        let values: Vec<u16> = (0..rows * k).map(value).collect();
         gpu.from_host(&mut stream, BufferDType::Bf16, &[rows, k], &values)
             .unwrap()
     };
-    let inputs = [(matrix(m, 1), matrix(n, 2)), (matrix(m, 3), matrix(n, 4))];
+    let inputs = [1, 3].map(|seed| {
+        let x = matrix(m, &|i| 0x4000 | ((bits(i, seed) % 2) << 15));
+        (x, matrix(n, &|i| 0x3f80 + bits(i, seed + 1) % 256))
+    });
     let eps = [Scalar::F32(1e-6)];
 
     let mut expected = Vec::new();
