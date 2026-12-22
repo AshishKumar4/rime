@@ -351,7 +351,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Fitted, Option<GbdtEnsemble>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bounds::{ResidualCalibrator, ResidualObservation};
+    use crate::bounds::{FitConfig, ResidualCalibrator, ResidualObservation};
     use crate::gbdt::{GbdtConfig, RESIDUAL_FEATURE_COUNT, RIME_PRICED_FEATURE_IDX};
 
     /// Two SKUs and families, one cell deep enough to learn splits in.
@@ -374,24 +374,37 @@ mod tests {
                 }
             })
             .collect();
-        let config = GbdtConfig {
+        let gbdt = GbdtConfig {
             num_members: 2,
             max_trees: trees,
             min_samples_leaf: 2,
             ..GbdtConfig::default()
         };
-        ResidualCalibrator::fit_with_gbdt(&observations, 1.0, 3.0, 3.0, 5.0, 4.0, &config).unwrap()
+        let config = FitConfig {
+            gbdt,
+            ..FitConfig::default()
+        };
+        ResidualCalibrator::fit(&observations, &config).unwrap()
     }
 
     #[test]
     fn a_calibrator_reads_back_from_its_bytes() {
         let calibrator = fitted(40);
-        assert!(calibrator.has_learned_gbdt() && calibrator.pair_cells.len() == 4);
+        assert!(calibrator.has_learned_gbdt() && calibrator.pair_cells().len() == 4);
         for calibrator in [calibrator, ResidualCalibrator::pure_physics()] {
             let bytes = calibrator.to_bytes();
             let read = ResidualCalibrator::from_bytes(&bytes).unwrap();
             assert_eq!(read, calibrator);
             assert_eq!(read.to_bytes(), bytes);
+            // Where no cell was fitted, what is predicted rests on what is derived from those that were.
+            for sku in [None, Some("b200"), Some("unseen")] {
+                for family in [None, Some("gemm"), Some("unseen")] {
+                    assert_eq!(
+                        read.predict(1e-4, sku, family).unwrap(),
+                        calibrator.predict(1e-4, sku, family).unwrap()
+                    );
+                }
+            }
         }
     }
 

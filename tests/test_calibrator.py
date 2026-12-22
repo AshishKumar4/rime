@@ -29,6 +29,10 @@ def test_a_calibrator_is_its_bytes():
     read = rime.ResidualCalibrator.from_bytes(fitted.to_bytes())
     assert read == fitted and read.digest() == fitted.digest()
     assert rime.ResidualCalibrator.from_dict(fitted.to_dict()).digest() == fitted.digest()
+    # Where no cell was fitted, a prediction rests on what the cells that were are summed up as.
+    for sku in (None, "b200", "unseen"):
+        for family in (None, "gemm", "unseen"):
+            assert read.predict(1.0, sku, family) == fitted.predict(1.0, sku, family)
     other = rime.ResidualCalibrator.fit(_observations(), gbdt_seed=1, **_OPTIONS)
     assert other.digest() != fitted.digest()
     with pytest.raises(ValueError, match="not the bytes"):
@@ -50,6 +54,13 @@ def test_cross_validation_scores_what_each_fold_did_not_see():
     assert report.pairwise_accuracy > 0.9
     assert report.mape < unfitted.mape / 2
     assert rime.facts_held_out_report(observations, estimates).mape == report.mape
+
+
+def test_cross_validation_reads_each_row_once():
+    listed = rime.ResidualCalibrator.cross_validate(_observations(), folds=2, gbdt_members=1, gbdt_max_trees=5)
+    rows = (iter(row) for row in _observations())
+    streamed = rime.ResidualCalibrator.cross_validate(rows, folds=2, gbdt_members=1, gbdt_max_trees=5)
+    assert streamed[1] == listed[1]
 
 
 def test_a_fold_refuses_what_fit_does():

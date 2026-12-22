@@ -1,6 +1,6 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 CANON_VERSION: int
@@ -702,7 +702,8 @@ class ResidualCalibrator:
     def pure_physics() -> ResidualCalibrator: ...
     @staticmethod
     def fit(
-        observations: Sequence[_ResidualObservation],
+        observations: Iterable[_ResidualObservation],
+        *,
         prior_weight: float = 1.0,
         family_shrinkage: float = 3.0,
         sku_shrinkage: float = 3.0,
@@ -738,9 +739,9 @@ class ResidualCalibrator:
     ) -> ResidualEstimate: ...
     @staticmethod
     def cross_validate(
-        observations: Sequence[_ResidualObservation],
+        observations: Iterable[_ResidualObservation],
         folds: int | None = None,
-        **fit_options: float,
+        **options: float,
     ) -> tuple[HeldOutReport, list[ResidualEstimate]]: ...
     def to_bytes(self) -> bytes: ...
     @staticmethod

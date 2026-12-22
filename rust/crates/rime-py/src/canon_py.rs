@@ -186,8 +186,11 @@ impl<'py> PlainGraph<'py> {
             // Python tells no NaN from another.
             let bits = if v.is_nan() { f64::NAN } else { v }.to_bits();
             (alloc(NodeKind::FloatBits, &bits.to_le_bytes())?, false)
-        } else if let Ok(v) = value.downcast_exact::<PyString>() {
-            (alloc(NodeKind::Str, v.to_str()?.as_bytes())?, false)
+        } else if value.is_exact_instance_of::<PyString>() {
+            // UTF-8, and a lone surrogate (a file name that is not UTF-8 has them) as the three bytes no
+            // UTF-8 text holds, so every `str` has its own.
+            let text = value.call_method1("encode", ("utf-8", "surrogatepass"))?;
+            (alloc(NodeKind::Str, text.downcast::<PyBytes>()?.as_bytes())?, false)
         } else if let Ok(v) = value.downcast_exact::<PyBytes>() {
             (alloc(NodeKind::Bytes, v.as_bytes())?, false)
         } else if value.is_exact_instance_of::<PyList>() {

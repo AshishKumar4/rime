@@ -6,10 +6,12 @@ import Rime.Canon.Heap
 /-!
 # A calibrator's bytes
 
-`calibrator_bytes::encode` writes a fitted calibrator and its ensemble, every field in order: a
-number as its eight little-endian bytes, a list after its length. `decode` reads them back: what it
-returns on an encoding is what was encoded, bit for bit. A NaN is the one datum whose bits Rust does
-not fix, and a calibrator that passed its validation holds none.
+`calibrator_bytes::encode` writes a calibrator's fitted state (`Fitted`) and its ensemble, every field
+in order: a number as its eight little-endian bytes, a list after its length. `decode` reads them
+back: what it returns on an encoding is what was encoded, bit for bit. A NaN is the one datum whose
+bits Rust does not fix, and a calibrator that passed its validation holds none. What a
+`ResidualCalibrator` derives from the two (its backoff variances, the cells its ensemble prices) is
+not written: its one validated constructor derives it again.
 -/
 
 open Aeneas Aeneas.Std Result ControlFlow rime_facts
@@ -891,8 +893,8 @@ theorem decode_spec (bytes : Slice Std.U8) (f : calibrator_bytes.Fitted)
     omega
   rw [if_pos' hend, WP.spec_ok]
 
-/-- **A calibrator reads back from its bytes**: `encode` returns, never panicking, bytes `decode`
-returns the same calibrator from. -/
+/-- **A fitted state and ensemble read back from their bytes**: `encode` returns, never panicking, bytes
+`decode` returns the same two from. -/
 theorem calibrator_bytes_round_trip (f : calibrator_bytes.Fitted) (e : Option gbdt.GbdtEnsemble)
     (hf : NumberFitted f) (he : ∀ x, e = some x → NumberEnsemble x)
     (h : (calibratorEnc f e).length ≤ Usize.max) :
@@ -902,7 +904,7 @@ theorem calibrator_bytes_round_trip (f : calibrator_bytes.Fitted) (e : Option gb
   intro out ho
   exact decode_spec _ f e hf he (by rw [deref_val]; exact ho)
 
-/-- Two calibrators with one encoding are one calibrator, so its bytes are an identity. -/
+/-- Two fitted states and ensembles with one encoding are one, so the bytes are an identity. -/
 theorem calibratorEnc_injective {f f' : calibrator_bytes.Fitted} {e e' : Option gbdt.GbdtEnsemble}
     (hf : NumberFitted f) (he : ∀ x, e = some x → NumberEnsemble x)
     (hf' : NumberFitted f') (he' : ∀ x, e' = some x → NumberEnsemble x)

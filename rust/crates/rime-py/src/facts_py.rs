@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyMapping, PyTuple};
 
 use rime_facts::bounds::{
-    select_candidates, BoundsError, CandidateSelection, ResidualCalibrator, ResidualCell,
+    select_candidates, CandidateSelection, FitConfig, ResidualCalibrator, ResidualCell,
     ResidualEstimate, ResidualObservation, SkuBounds, WorkloadDemands,
 };
 use rime_facts::catalog::{
@@ -1874,21 +1874,6 @@ impl PyCandidateSelection {
     }
 }
 
-/// A refusal of either side of a cross-validation: Rime's own, or a fold's fit's.
-struct HeldOutError(PyErr);
-
-impl From<BoundsError> for HeldOutError {
-    fn from(error: BoundsError) -> Self {
-        Self(val_err(error))
-    }
-}
-
-impl From<PyErr> for HeldOutError {
-    fn from(error: PyErr) -> Self {
-        Self(error)
-    }
-}
-
 /// How a runtime model does on observations it was not fitted to.
 #[pyclass(name = "HeldOutReport", module = "_rime", frozen)]
 #[derive(Clone)]
@@ -2096,6 +2081,35 @@ fn parse_residual_observations(
     Ok(parsed)
 }
 
+/// `fit`'s keyword options, each not given its default.
+fn fit_config(options: Option<&Bound<'_, PyDict>>) -> PyResult<FitConfig> {
+    let mut config = FitConfig::default();
+    for (name, value) in options.into_iter().flatten() {
+        let name: String = name.extract()?;
+        match name.as_str() {
+            "prior_weight" => config.prior_weight = value.extract()?,
+            "family_shrinkage" => config.family_shrinkage = value.extract()?,
+            "sku_shrinkage" => config.sku_shrinkage = value.extract()?,
+            "cell_shrinkage" => config.cell_shrinkage = value.extract()?,
+            "var_prior_weight" => config.var_prior_weight = value.extract()?,
+            "min_gbdt_cell_rows" => config.gbdt.min_cell_rows = value.extract()?,
+            "gbdt_members" => config.gbdt.num_members = value.extract()?,
+            "gbdt_max_trees" => config.gbdt.max_trees = value.extract()?,
+            "gbdt_learning_rate" => config.gbdt.learning_rate = value.extract()?,
+            "gbdt_max_leaf_nodes" => config.gbdt.max_leaf_nodes = value.extract()?,
+            "gbdt_max_depth" => config.gbdt.max_depth = value.extract()?,
+            "gbdt_min_samples_leaf" => config.gbdt.min_samples_leaf = value.extract()?,
+            "gbdt_l2" => config.gbdt.l2_regularization = value.extract()?,
+            "gbdt_max_bins" => config.gbdt.max_bins = value.extract()?,
+            "gbdt_seed" => config.gbdt.seed = value.extract()?,
+            "gbdt_ranking_weight" => config.gbdt.ranking_weight = value.extract()?,
+            "gbdt_ranking_sigma" => config.gbdt.ranking_sigma = value.extract()?,
+            _ => return Err(PyTypeError::new_err(format!("unexpected fit option {name:?}"))),
+        }
+    }
+    Ok(config)
+}
+
 #[pymethods]
 impl PyResidualCalibrator {
     #[new]
@@ -2167,81 +2181,23 @@ impl PyResidualCalibrator {
         }
     }
 
+    /// Fits a calibrator to `observations`; `options` are `FitConfig`'s, by name.
     #[staticmethod]
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (
-        observations,
-        prior_weight=1.0,
-        family_shrinkage=3.0,
-        sku_shrinkage=3.0,
-        cell_shrinkage=5.0,
-        var_prior_weight=4.0,
-        min_gbdt_cell_rows=8,
-        gbdt_members=16,
-        gbdt_max_trees=160,
-        gbdt_learning_rate=0.05,
-        gbdt_max_leaf_nodes=15,
-        gbdt_max_depth=6,
-        gbdt_min_samples_leaf=8,
-        gbdt_l2=1.0,
-        gbdt_max_bins=64,
-        gbdt_seed=0,
-        gbdt_ranking_weight=1.0,
-        gbdt_ranking_sigma=4.0
-    ))]
+    #[pyo3(signature = (observations, **options))]
     fn fit(
         observations: &Bound<'_, PyAny>,
-        prior_weight: f64,
-        family_shrinkage: f64,
-        sku_shrinkage: f64,
-        cell_shrinkage: f64,
-        var_prior_weight: f64,
-        min_gbdt_cell_rows: u64,
-        gbdt_members: usize,
-        gbdt_max_trees: usize,
-        gbdt_learning_rate: f64,
-        gbdt_max_leaf_nodes: usize,
-        gbdt_max_depth: usize,
-        gbdt_min_samples_leaf: usize,
-        gbdt_l2: f64,
-        gbdt_max_bins: usize,
-        gbdt_seed: u64,
-        gbdt_ranking_weight: f64,
-        gbdt_ranking_sigma: f64,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let parsed = parse_residual_observations(observations)?;
-        let cfg = GbdtConfig {
-            num_members: gbdt_members,
-            max_trees: gbdt_max_trees,
-            learning_rate: gbdt_learning_rate,
-            max_leaf_nodes: gbdt_max_leaf_nodes,
-            max_depth: gbdt_max_depth,
-            min_samples_leaf: gbdt_min_samples_leaf,
-            l2_regularization: gbdt_l2,
-            max_bins: gbdt_max_bins,
-            min_cell_rows: min_gbdt_cell_rows,
-            seed: gbdt_seed,
-            ranking_weight: gbdt_ranking_weight,
-            ranking_sigma: gbdt_ranking_sigma,
-        };
-        let inner = ResidualCalibrator::fit_with_gbdt(
-            &parsed,
-            prior_weight,
-            family_shrinkage,
-            sku_shrinkage,
-            cell_shrinkage,
-            var_prior_weight,
-            &cfg,
-        )
-        .map_err(val_err)?;
+        let inner = ResidualCalibrator::fit(&parsed, &fit_config(options)?).map_err(val_err)?;
         Ok(Self { inner })
     }
 
-    #[getter] fn global_bias(&self) -> f64 { self.inner.global_bias }
-    #[getter] fn global_var(&self) -> f64 { self.inner.global_var }
-    #[getter] fn global_count(&self) -> u64 { self.inner.global_count }
-    #[getter] fn min_log_residual(&self) -> f64 { self.inner.min_log_residual }
-    #[getter] fn max_log_residual(&self) -> f64 { self.inner.max_log_residual }
+    #[getter] fn global_bias(&self) -> f64 { self.inner.global_bias() }
+    #[getter] fn global_var(&self) -> f64 { self.inner.global_var() }
+    #[getter] fn global_count(&self) -> u64 { self.inner.global_count() }
+    #[getter] fn min_log_residual(&self) -> f64 { self.inner.min_log_residual() }
+    #[getter] fn max_log_residual(&self) -> f64 { self.inner.max_log_residual() }
     #[getter] fn has_gbdt(&self) -> bool { self.inner.gbdt().is_some() }
     #[getter] fn has_learned_splits(&self) -> bool { self.inner.has_learned_gbdt() }
     #[getter] fn feature_dim(&self) -> Option<usize> { self.inner.gbdt().map(|g| g.feature_dim) }
@@ -2253,7 +2209,7 @@ impl PyResidualCalibrator {
     #[getter]
     fn sku_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
         self.inner
-            .sku_cells
+            .sku_cells()
             .iter()
             .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
             .collect()
@@ -2261,7 +2217,7 @@ impl PyResidualCalibrator {
     #[getter]
     fn family_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
         self.inner
-            .family_cells
+            .family_cells()
             .iter()
             .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
             .collect()
@@ -2269,7 +2225,7 @@ impl PyResidualCalibrator {
     #[getter]
     fn pair_cells(&self) -> BTreeMap<(String, String), (f64, f64, u64)> {
         self.inner
-            .pair_cells
+            .pair_cells()
             .iter()
             .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
             .collect()
@@ -2360,26 +2316,19 @@ impl PyResidualCalibrator {
     }
 
     /// Estimates every observation from a calibrator fitted without its group, over `folds` folds (a
-    /// group each where not given), every option of `fit` taken, and scores the estimates.
+    /// group each where not given), `options` those of `fit`, and scores the estimates.
     #[staticmethod]
-    #[pyo3(signature = (observations, folds=None, **fit_options))]
+    #[pyo3(signature = (observations, folds=None, **options))]
     fn cross_validate(
-        py: Python<'_>,
         observations: &Bound<'_, PyAny>,
         folds: Option<usize>,
-        fit_options: Option<&Bound<'_, PyDict>>,
+        options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<(PyHeldOutReport, Vec<PyResidualEstimate>)> {
-        let rows: Vec<Bound<'_, PyAny>> = observations.try_iter()?.collect::<PyResult<_>>()?;
-        let parsed = parse_residual_observations(PyList::new(py, &rows)?.as_any())?;
-        let cls = py.get_type::<Self>();
-        let (report, estimates) = held_out::cross_validate(&parsed, folds, |kept| {
-            let training = PyList::new(py, kept.iter().map(|&row| &rows[row]))?;
-            let fitted = cls.call_method("fit", (training,), fit_options)?;
-            Ok::<_, HeldOutError>(fitted.downcast::<Self>().map_err(PyErr::from)?.get().inner.clone())
-        })
-        .map_err(|HeldOutError(error)| error)?;
+        let parsed = parse_residual_observations(observations)?;
+        let (inner, estimates) =
+            held_out::cross_validate(&parsed, folds, &fit_config(options)?).map_err(val_err)?;
         Ok((
-            PyHeldOutReport { inner: report },
+            PyHeldOutReport { inner },
             estimates
                 .into_iter()
                 .map(|inner| PyResidualEstimate { inner })
@@ -2390,26 +2339,26 @@ impl PyResidualCalibrator {
     /// Exports the full Layer 1 + Layer 2 fitted state as a JSON-serializable Python dict.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        d.set_item("global_bias", self.inner.global_bias)?;
-        d.set_item("global_var", self.inner.global_var)?;
-        d.set_item("global_count", self.inner.global_count)?;
-        d.set_item("min_log_residual", self.inner.min_log_residual)?;
-        d.set_item("max_log_residual", self.inner.max_log_residual)?;
+        d.set_item("global_bias", self.inner.global_bias())?;
+        d.set_item("global_var", self.inner.global_var())?;
+        d.set_item("global_count", self.inner.global_count())?;
+        d.set_item("min_log_residual", self.inner.min_log_residual())?;
+        d.set_item("max_log_residual", self.inner.max_log_residual())?;
         let skus: BTreeMap<String, (f64, f64, u64)> = self
             .inner
-            .sku_cells
+            .sku_cells()
             .iter()
             .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
             .collect();
         let fams: BTreeMap<String, (f64, f64, u64)> = self
             .inner
-            .family_cells
+            .family_cells()
             .iter()
             .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
             .collect();
         let pairs: Vec<(String, String, f64, f64, u64)> = self
             .inner
-            .pair_cells
+            .pair_cells()
             .iter()
             .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
             .collect();
@@ -2527,19 +2476,19 @@ impl PyResidualCalibrator {
         let cls = py.get_type::<PyResidualCalibrator>();
         let skus: Vec<(String, f64, f64, u64)> = self
             .inner
-            .sku_cells
+            .sku_cells()
             .iter()
             .map(|(k, c)| (k.clone(), c.bias, c.variance, c.count))
             .collect();
         let fams: Vec<(String, f64, f64, u64)> = self
             .inner
-            .family_cells
+            .family_cells()
             .iter()
             .map(|(k, c)| (k.clone(), c.bias, c.variance, c.count))
             .collect();
         let pairs: Vec<(String, String, f64, f64, u64)> = self
             .inner
-            .pair_cells
+            .pair_cells()
             .iter()
             .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
             .collect();
@@ -2554,11 +2503,11 @@ impl PyResidualCalibrator {
             None => py.None(),
         };
         let args = (
-            self.inner.global_bias,
-            self.inner.global_var,
-            self.inner.global_count,
-            self.inner.min_log_residual,
-            self.inner.max_log_residual,
+            self.inner.global_bias(),
+            self.inner.global_var(),
+            self.inner.global_count(),
+            self.inner.min_log_residual(),
+            self.inner.max_log_residual(),
             skus,
             fams,
             pairs,

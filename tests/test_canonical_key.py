@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import enum
 import itertools
+import os
 import subprocess
 import sys
 
@@ -38,6 +39,12 @@ def test_equal_values_key_alike_however_they_are_shared():
     shared = [1, "x"]
     assert _key([shared, shared]) == _key([[1, "x"], [1, "x"]])
     assert _key(float("nan")) == _key(-float("nan"))
+
+
+def test_a_str_that_is_not_utf_8_has_its_own_key():
+    names = [os.fsdecode(b"log-\xff"), os.fsdecode(b"log-\xfe"), "log-\xff", "log-\ufffd", "\ud83d\ude00", "\U0001f600"]
+    assert len({_key(name) for name in names}) == len(names)
+    assert _key({names[0]: 1}) == _key({os.fsdecode(b"log-\xff"): 1})
 
 
 def test_cycles_key_by_their_shape():

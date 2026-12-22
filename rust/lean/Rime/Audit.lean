@@ -364,8 +364,8 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.calibrator_bytes.encode,
     proof := `Rime.Facts.Bytes.calibrator_bytes_round_trip
     runs := [`rime_facts.calibrator_bytes.decode]
-    domain := "every calibrator whose floats are no NaN, whose ensemble reads at most 65535 features \
-      and whose bytes fit a usize: no panic, and decode returns that calibrator, bit for bit"
+    domain := "every fitted state and ensemble holding no NaN, the ensemble of at most 65535 features, whose \
+      bytes fit a usize: no panic, and decode returns both, bit for bit"
     trusts := [`core.f64.F64.to_bits] ++ optionTry },
   -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
   { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec

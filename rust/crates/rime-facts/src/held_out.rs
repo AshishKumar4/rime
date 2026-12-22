@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::bounds::{BoundsError, ResidualCalibrator, ResidualEstimate, ResidualObservation};
+use crate::bounds::{BoundsError, FitConfig, ResidualCalibrator, ResidualEstimate, ResidualObservation};
 
 /// One cell's absolute error.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,10 +63,9 @@ pub fn held_out_report(
     let mut errors = 0.0f64;
     let mut squares = 0.0f64;
     for (idx, (obs, estimate)) in observations.iter().zip(estimates).enumerate() {
-        if !obs.observed_seconds.is_finite() || obs.observed_seconds <= 0.0 {
-            return Err(invalid(format!(
-                "observation {idx} must have a strictly positive finite time"
-            )));
+        obs.validate(idx)?;
+        if !estimate.log_mu.is_finite() {
+            return Err(invalid(format!("estimate {idx} must have a finite log_mu")));
         }
         let error = (estimate.log_mu.exp() - obs.observed_seconds).abs() / obs.observed_seconds;
         let log_error = estimate.log_mu - obs.observed_seconds.ln();
@@ -154,7 +153,8 @@ fn folds_of(
     let mut group_of: BTreeMap<&str, usize> = BTreeMap::new();
     let mut groups = 0usize;
     let mut held_in: Vec<usize> = Vec::with_capacity(observations.len());
-    for obs in observations {
+    for (idx, obs) in observations.iter().enumerate() {
+        obs.validate(idx)?;
         let next = groups;
         let group = match &obs.group_id {
             Some(id) => *group_of.entry(id).or_insert(next),
@@ -177,28 +177,32 @@ fn folds_of(
     Ok((held_in, folds))
 }
 
-/// Estimates every observation from a calibrator fitted to the other folds' (`fit`, given their
-/// indices), and scores them.
-pub fn cross_validate<E: From<BoundsError>>(
+/// Estimates every observation from a calibrator fitted by `config` to the other folds', and scores
+/// the estimates.
+pub fn cross_validate(
     observations: &[ResidualObservation],
     folds: Option<usize>,
-    mut fit: impl FnMut(&[usize]) -> Result<ResidualCalibrator, E>,
-) -> Result<(HeldOutReport, Vec<ResidualEstimate>), E> {
+    config: &FitConfig,
+) -> Result<(HeldOutReport, Vec<ResidualEstimate>), BoundsError> {
     let (held_in, folds) = folds_of(observations, folds)?;
     let mut estimates: Vec<Option<ResidualEstimate>> = vec![None; observations.len()];
     for fold in 0..folds {
-        let (held, kept): (Vec<usize>, Vec<usize>) =
-            (0..observations.len()).partition(|&row| held_in[row] == fold);
-        let calibrator = fit(&kept)?;
-        for row in held {
-            let obs = &observations[row];
-            estimates[row] = Some(calibrator.predict_with_features(
-                obs.physics_seconds,
-                Some(&obs.sku),
-                Some(&obs.family),
-                obs.features.as_deref(),
-                obs.base_is_rime,
-            )?);
+        let kept: Vec<&ResidualObservation> = observations
+            .iter()
+            .zip(&held_in)
+            .filter_map(|(obs, &held)| (held != fold).then_some(obs))
+            .collect();
+        let calibrator = ResidualCalibrator::fit_rows(&kept, config)?;
+        for ((obs, &held), estimate) in observations.iter().zip(&held_in).zip(&mut estimates) {
+            if held == fold {
+                *estimate = Some(calibrator.predict_with_features(
+                    obs.physics_seconds,
+                    Some(&obs.sku),
+                    Some(&obs.family),
+                    obs.features.as_deref(),
+                    obs.base_is_rime,
+                )?);
+            }
         }
     }
     let estimates: Vec<ResidualEstimate> = estimates.into_iter().flatten().collect();
@@ -252,35 +256,46 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_never_fits_a_group_it_holds_out() {
+    fn a_report_refuses_what_it_cannot_score() {
+        let observations = [2.0, 1.0].map(|seconds| observation("h100", Some("a"), seconds));
+        let mut estimates = [2.0, 1.0].map(estimate);
+        assert!(held_out_report(&observations, &estimates).is_ok());
+        estimates[0].log_mu = f64::NAN;
+        assert!(held_out_report(&observations, &estimates).is_err());
+        let unnamed = [2.0, 1.0].map(|seconds| observation("h100", Some(""), seconds));
+        assert!(held_out_report(&unnamed, &[2.0, 1.0].map(estimate)).is_err());
+    }
+
+    #[test]
+    fn each_row_is_estimated_without_its_group() {
         let observations: Vec<_> = (0..12)
             .map(|row| {
                 let sku = if row % 2 == 0 { "h100" } else { "b200" };
                 observation(sku, Some(["a", "b", "c"][row % 3]), 1.0 + row as f64)
             })
             .collect();
-        for (folds, fits) in [(None, 3), (Some(2), 2)] {
-            let mut fitted = Vec::new();
-            let (report, estimates) = cross_validate(&observations, folds, |kept| {
-                fitted.push(kept.to_vec());
-                Ok::<_, BoundsError>(ResidualCalibrator::pure_physics())
-            })
-            .unwrap();
-            assert_eq!((fitted.len(), estimates.len(), report.rows), (fits, 12, 12));
-            for kept in &fitted {
-                for group in ["a", "b", "c"] {
-                    let rows = kept
-                        .iter()
-                        .filter(|&&row| observations[row].group_id.as_deref() == Some(group));
-                    assert!([0, 4].contains(&rows.count()), "group {group} split by a fold");
-                }
-            }
-            for row in 0..12 {
-                assert!(fitted.iter().any(|kept| !kept.contains(&row)));
+        let config = FitConfig::default();
+        for folds in [None, Some(2)] {
+            let (held_in, dealt) = folds_of(&observations, folds).unwrap();
+            assert_eq!(dealt, folds.unwrap_or(3));
+            let (report, estimates) = cross_validate(&observations, folds, &config).unwrap();
+            assert_eq!((report.rows, estimates.len()), (12, 12));
+            for (row, obs) in observations.iter().enumerate() {
+                // A fold holds whole groups, on both SKUs.
+                assert_eq!(held_in[row], held_in[row % 3]);
+                let kept: Vec<_> = observations
+                    .iter()
+                    .zip(&held_in)
+                    .filter(|&(_, &fold)| fold != held_in[row])
+                    .map(|(other, _)| other.clone())
+                    .collect();
+                assert!(!kept.is_empty() && kept.iter().all(|other| other.group_id != obs.group_id));
+                let fitted = ResidualCalibrator::fit(&kept, &config).unwrap();
+                let alone = fitted.predict(1.0, Some(&obs.sku), Some(&obs.family)).unwrap();
+                assert_eq!(estimates[row], alone);
             }
         }
-        let fit = |_: &[usize]| Ok::<_, BoundsError>(ResidualCalibrator::pure_physics());
-        assert!(cross_validate(&observations, Some(4), fit).is_err());
-        assert!(cross_validate(&observations[..1], None, fit).is_err());
+        assert!(cross_validate(&observations, Some(4), &config).is_err());
+        assert!(cross_validate(&observations[..1], None, &config).is_err());
     }
 }
