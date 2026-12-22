@@ -210,7 +210,7 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     let scores = walked * block_q * block_kv * heads;
     // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
     let cut = match req.mask {
-        AttentionMask::Full => f64::from(u32::from(req.seq_kv % plan.block_kv != 0)) * tiles.len() as f64,
+        AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
         _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
     .min(walked);

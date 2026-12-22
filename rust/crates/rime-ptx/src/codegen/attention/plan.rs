@@ -1080,16 +1080,11 @@ pub const fn blackwell_prefill_lookahead(
         Some(v) => v,
         None => return 1,
     };
-    match each.checked_mul(consumers) {
-        Some(need) => {
-            if need <= max_tmem_columns {
-                2
-            } else {
-                1
-            }
-        }
-        None => 1,
-    }
+    let need = match each.checked_mul(consumers) {
+        Some(v) => v,
+        None => return 1,
+    };
+    if need <= max_tmem_columns { 2 } else { 1 }
 }
 
 fn derive_prefill_tmem(

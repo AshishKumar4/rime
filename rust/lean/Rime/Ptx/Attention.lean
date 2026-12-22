@@ -70,8 +70,8 @@ def prefillPvK (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
   | _ => block_kv
 
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill (covering aligned Q, KV stages
-with exact aligned PV K extent for V, optional Blackwell P with exact aligned PV K extent, and
-trailer for forward; and control header + 2×KV + `stages` × 2×Q + 2×P for backward). -/
+with exact aligned PV K extent for V, and trailer for forward, whose `P` stays in registers or tensor
+memory; and control header + 2×KV + `stages` × 2×Q + 2×P for backward). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q local_kv local_d block_kv stages : Nat) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
@@ -84,9 +84,6 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     stages * alignUp1024 (tileBytesNat dtype (local_kv * local_d) +
                           tileBytesNat dtype (pv_k * local_d)) +
     alignedTileBytesNat dtype (local_q * local_d) +
-    (match family with
-     | .BlackwellTcgen05Tmem => alignedTileBytesNat dtype (local_q * pv_k)
-     | _ => 0) +
     alignUp1024 (stages * 16 + 128)
 
 /-- Exact layout-size SMEM bytes required by Tensor-Core GQA-packed FlashDecoding
@@ -121,7 +118,7 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
   16 ≤ block_kv ∧ block_kv ≤ 256 ∧ block_kv % 16 = 0 ∧
   16 ≤ head_dim ∧ head_dim ≤ 256 ∧ head_dim % 16 = 0 ∧
   (family = .BlackwellTcgen05Tmem →
-    (block_q = 64 ∨ block_q = 128) ∧
+    (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false)) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
   (family ≠ .BlackwellTcgen05Tmem →
     (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false)) ∧
@@ -973,10 +970,42 @@ private theorem prefill_pv_k_spec
     · simp [WP.spec_ok]
 
 @[step]
+private theorem blackwell_prefill_consumers_spec (local_q : Std.U32) :
+    codegen.attention.plan.blackwell_prefill_consumers local_q ⦃ c => 1 ≤ c.val ∧ c.val ≤ 2 ⦄ := by
+  unfold codegen.attention.plan.blackwell_prefill_consumers
+  by_cases h : local_q > 128#u32
+  · simp only [h, ↓reduceIte, WP.spec_ok]; try decide
+  · simp only [h, ↓reduceIte, WP.spec_ok]; try decide
+
+@[step]
+private theorem blackwell_prefill_lookahead_spec (consumers block_kv head_dim stages max_tmem_columns : Std.U32) :
+    codegen.attention.plan.blackwell_prefill_lookahead consumers block_kv head_dim stages max_tmem_columns ⦃ l =>
+      1 ≤ l.val ∧ l.val ≤ 2 ⦄ := by
+  unfold codegen.attention.plan.blackwell_prefill_lookahead
+  by_cases hs : stages < 2#u32
+  · simp only [hs, ↓reduceIte, WP.spec_ok]; try decide
+  · simp only [hs, ↓reduceIte, lift, bind_ok]
+    cases hm : U32.checked_mul block_kv 2#u32 with
+    | none => simp only [WP.spec_ok]; try decide
+    | some v =>
+      dsimp only
+      cases ha : U32.checked_add v head_dim with
+      | none => simp only [WP.spec_ok]; try decide
+      | some v1 =>
+        dsimp only
+        cases hm1 : U32.checked_mul v1 consumers with
+        | none => simp only [WP.spec_ok]; try decide
+        | some need =>
+          dsimp only
+          by_cases hn : need ≤ max_tmem_columns
+          · simp only [hn, ↓reduceIte, WP.spec_ok]; try decide
+          · simp only [hn, ↓reduceIte, WP.spec_ok]; try decide
+
+@[step]
 private theorem derive_prefill_tmem_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-    (block_kv head_dim max_tmem_columns : Std.U32) :
-    codegen.attention.plan.derive_prefill_tmem family is_bwd block_kv head_dim max_tmem_columns ⦃ r =>
+    (local_q block_kv head_dim stages max_tmem_columns : Std.U32) :
+    codegen.attention.plan.derive_prefill_tmem family is_bwd local_q block_kv head_dim stages max_tmem_columns ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok c =>
@@ -1037,17 +1066,39 @@ private theorem derive_prefill_tmem_spec
   | BlackwellTcgen05Tmem =>
     simp only [bind_ok, ↓reduceIte]
     cases is_bwd
-    · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok]
-      cases ha : U32.checked_add block_kv head_dim with
+    · -- Each softmax warpgroup (at least one) holds the scores of at least one tile and its output.
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      step as ⟨consumers, hcons⟩
+      step as ⟨lookahead, hlook⟩
+      obtain ⟨hc1, _⟩ := hcons
+      obtain ⟨hl1, _⟩ := hlook
+      simp only [lift, bind_ok]
+      cases hm : U32.checked_mul block_kv lookahead with
       | none => simp only [WP.spec_ok]
       | some v =>
-        have hv := attn_u32_checked_add_some ha
+        have hv := attn_u32_checked_mul_some hm
         dsimp only
-        apply WP.spec_mono (hround v)
-        intro r hr; cases r with
-        | Err _ => trivial
-        | Ok c =>
-          exact ⟨hr.1, hr.2.2.1, fun _ => ⟨hr.2.1, (fun h => by cases h), fun _ => by omega⟩⟩
+        cases ha : U32.checked_add v head_dim with
+        | none => simp only [WP.spec_ok]
+        | some v1 =>
+          have hv1 := attn_u32_checked_add_some ha
+          dsimp only
+          cases hm1 : U32.checked_mul v1 consumers with
+          | none => simp only [WP.spec_ok]
+          | some v2 =>
+            have hv2 := attn_u32_checked_mul_some hm1
+            have hscores : block_kv.val ≤ block_kv.val * lookahead.val :=
+              Nat.le_mul_of_pos_right _ (by omega)
+            have heach : v1.val ≤ v1.val * consumers.val := Nat.le_mul_of_pos_right _ (by omega)
+            have hneed : block_kv.val + head_dim.val ≤ v2.val := by
+              rw [hv2]
+              exact Nat.le_trans (by rw [hv1, hv]; exact Nat.add_le_add_right hscores _) heach
+            dsimp only
+            apply WP.spec_mono (hround v2)
+            intro r hr; cases r with
+            | Err _ => trivial
+            | Ok c =>
+              exact ⟨hr.1, hr.2.2.1, fun _ => ⟨hr.2.1, (fun h => by cases h), fun _ => by omega⟩⟩
     · simp only [↓reduceIte]
       have htail :
           (if block_kv ≥ head_dim then ok block_kv else ok head_dim) ⦃ t =>
@@ -1090,8 +1141,34 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd : Bool) (rows : Std.U32) 
   · simp only [h64, ↓reduceIte]
     by_cases h128 : rows = 128#u32
     · simp only [h128, ↓reduceIte]
-      cases is_hopper <;> cases is_bwd <;> simp
+      cases is_hopper
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
+      · simp only [↓reduceIte, WP.spec_ok]
+        cases is_bwd
+        · intro _; exact Or.inr ⟨rfl, rfl, rfl⟩
+        · intro h; exact absurd h (by decide)
     · simp only [h128, ↓reduceIte, WP.spec_ok]; intro h; cases h
+
+@[step]
+private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group_2 : Bool) :
+    codegen.attention.plan.blackwell_rows_hold rows is_bwd uses_cta_group_2 ⦃ r =>
+      r = true → rows.val = 64 ∨ rows.val = 128 ∨ (rows.val = 256 ∧ is_bwd = false) ⦄ := by
+  unfold codegen.attention.plan.blackwell_rows_hold
+  by_cases h128 : rows = 128#u32
+  · simp only [h128, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inr (Or.inl rfl)
+  · simp only [h128, ↓reduceIte]
+    cases uses_cta_group_2
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases h64 : rows = 64#u32
+      · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
+      · simp only [h64, ↓reduceIte]
+        by_cases h256 : rows = 256#u32
+        · simp only [h256, ↓reduceIte, WP.spec_ok]
+          cases is_bwd
+          · intro _; exact Or.inr (Or.inr ⟨rfl, rfl⟩)
+          · intro h; exact absurd h (by decide)
+        · simp only [h256, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
 
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -1174,17 +1251,7 @@ private theorem validate_prefill_tiles_spec
       intro btf32 _
       cases btf32
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        have hvalid_q :
-            (if local_q = 128#u32 then ok true
-             else if local_q = 64#u32 then ok (¬ uses_cta_group_2)
-             else ok false) ⦃ b => b = true → local_q.val = 64 ∨ local_q.val = 128 ⦄ := by
-          by_cases h128 : local_q = 128#u32
-          · simp only [h128, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inr rfl
-          · simp only [h128, ↓reduceIte]
-            by_cases h64 : local_q = 64#u32
-            · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
-            · simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
-        apply WP.spec_bind hvalid_q
+        apply WP.spec_bind (blackwell_rows_hold_spec local_q is_bwd uses_cta_group_2)
         intro valid_q hvq
         cases valid_q
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -1309,14 +1376,6 @@ private theorem compute_prefill_smem_for_cfg_spec
         prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
           local_q.val local_kv.val cfg.head_dim.val cfg.block_kv.val cfg.stages.val ≤ smem.val ⦄ := by
   unfold codegen.attention.plan.compute_prefill_smem_for_cfg
-  have hbw :
-      (match cfg.family with
-       | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-       | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false) ⦃ b =>
-        b = true ↔ cfg.family = .BlackwellTcgen05Tmem ⦄ := by
-    cases cfg.family <;> simp [WP.spec_ok]
-  apply WP.spec_bind hbw
-  intro is_blackwell_dc hbw_iff
   simp only [lift, bind_ok]
   cases hm_q : U32.checked_mul local_q cfg.head_dim with
   | none => simp only [WP.spec_ok]
@@ -1373,120 +1432,51 @@ private theorem compute_prefill_smem_for_cfg_spec
                         v6.val = alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
                                               tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.head_dim.val)) := by
                       rw [hv6_eq, hv5, ho2, ho4]
-                    have htail : ∀ (p_stage : U32),
-                        (match cfg.family with
-                         | .BlackwellTcgen05Tmem => alignedTileBytesNat cfg.dtype (local_q.val * prefillPvK cfg.family false cfg.dtype cfg.block_kv.val)
-                         | _ => 0) ≤ p_stage.val →
-                        (match U32.checked_mul v6 cfg.stages with
-                         | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                         | some v8 =>
-                           match U32.checked_add v8 val with
-                           | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                           | some v9 =>
-                             match U32.checked_add v9 p_stage with
-                             | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                             | some v10 =>
-                               match U32.checked_mul cfg.stages 16#u32 with
-                               | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                               | some v11 =>
-                                 match U32.checked_add v11 128#u32 with
-                                 | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                 | some v12 => do
-                                   let o13 ← codegen.ir.checked_align_up v12 1024#u32
-                                   match o13 with
-                                   | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                   | some v13 =>
-                                     match U32.checked_add v10 v13 with
-                                     | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                     | some v14 => ok (core.result.Result.Ok v14)) ⦃ r =>
-                          match r with
-                          | .Err _ => True
-                          | .Ok smem =>
-                            prefillSmemBytesMin cfg.family false cfg.dtype
-                              local_q.val local_kv.val cfg.head_dim.val cfg.block_kv.val cfg.stages.val ≤ smem.val ⦄ := by
-                      intro p_stage hp_le
-                      cases hm8 : U32.checked_mul v6 cfg.stages with
+                    cases hm8 : U32.checked_mul v6 cfg.stages with
+                    | none => simp only [WP.spec_ok]
+                    | some v8 =>
+                      have hv8 := attn_u32_checked_mul_some hm8
+                      dsimp only
+                      cases ha9 : U32.checked_add v8 val with
                       | none => simp only [WP.spec_ok]
-                      | some v8 =>
-                        have hv8 := attn_u32_checked_mul_some hm8
+                      | some v9 =>
+                        have hv9 := attn_u32_checked_add_some ha9
                         dsimp only
-                        cases ha9 : U32.checked_add v8 val with
+                        cases hm11 : U32.checked_mul cfg.stages 16#u32 with
                         | none => simp only [WP.spec_ok]
-                        | some v9 =>
-                          have hv9 := attn_u32_checked_add_some ha9
+                        | some v11 =>
+                          have hv11 := attn_u32_checked_mul_some hm11
+                          have h16 : (16#u32 : U32).val = 16 := by decide
+                          rw [h16] at hv11
                           dsimp only
-                          cases ha10 : U32.checked_add v9 p_stage with
+                          cases ha12 : U32.checked_add v11 128#u32 with
                           | none => simp only [WP.spec_ok]
-                          | some v10 =>
-                            have hv10 := attn_u32_checked_add_some ha10
+                          | some v12 =>
+                            have hv12 := attn_u32_checked_add_some ha12
+                            have h128 : (128#u32 : U32).val = 128 := by decide
+                            rw [h128] at hv12
                             dsimp only
-                            cases hm11 : U32.checked_mul cfg.stages 16#u32 with
+                            apply WP.spec_bind (checked_align_up_spec v12 1024#u32)
+                            intro o13 ho13
+                            cases o13 with
                             | none => simp only [WP.spec_ok]
-                            | some v11 =>
-                              have hv11 := attn_u32_checked_mul_some hm11
-                              have h16 : (16#u32 : U32).val = 16 := by decide
-                              rw [h16] at hv11
+                            | some v13 =>
+                              obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
+                              rw [h1024] at h13b h13c
+                              have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
+                                rw [← hv11, ← hv12]
+                                exact alignUp1024_eq_of_bounds h13a h13b h13c
                               dsimp only
-                              cases ha12 : U32.checked_add v11 128#u32 with
+                              cases ha14 : U32.checked_add v9 v13 with
                               | none => simp only [WP.spec_ok]
-                              | some v12 =>
-                                have hv12 := attn_u32_checked_add_some ha12
-                                have h128 : (128#u32 : U32).val = 128 := by decide
-                                rw [h128] at hv12
+                              | some v14 =>
+                                have hv14 := attn_u32_checked_add_some ha14
+                                simp only [WP.spec_ok]
+                                unfold prefillSmemBytesMin
                                 dsimp only
-                                apply WP.spec_bind (checked_align_up_spec v12 1024#u32)
-                                intro o13 ho13
-                                cases o13 with
-                                | none => simp only [WP.spec_ok]
-                                | some v13 =>
-                                  obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
-                                  rw [h1024] at h13b h13c
-                                  have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
-                                    rw [← hv11, ← hv12]
-                                    exact alignUp1024_eq_of_bounds h13a h13b h13c
-                                  dsimp only
-                                  cases ha14 : U32.checked_add v10 v13 with
-                                  | none => simp only [WP.spec_ok]
-                                  | some v14 =>
-                                    have hv14 := attn_u32_checked_add_some ha14
-                                    simp only [WP.spec_ok]
-                                    unfold prefillSmemBytesMin
-                                    dsimp only
-                                    simp only [Bool.false_eq_true, ↓reduceIte]
-                                    rw [hv8, Nat.mul_comm v6.val cfg.stages.val, hkv_eq] at hv9
-                                    omega
-                    cases is_blackwell_dc
-                    · simp only [Bool.false_eq_true, ↓reduceIte]
-                      have hnbw : (match cfg.family with
-                                   | .BlackwellTcgen05Tmem => alignedTileBytesNat cfg.dtype (local_q.val * prefillPvK cfg.family false cfg.dtype cfg.block_kv.val)
-                                   | _ => 0) = 0 := by
-                        cases hfc : cfg.family with
-                        | BlackwellTcgen05Tmem => have := hbw_iff.mpr hfc; cases this
-                        | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma => rfl
-                      exact htail 0#u32 (by rw [hnbw]; exact Nat.zero_le _)
-                    · simp only [↓reduceIte]
-                      cases hm_p : U32.checked_mul local_q pv_k with
-                      | none => simp only [WP.spec_ok]
-                      | some v7 =>
-                        have hv7 := attn_u32_checked_mul_some hm_p
-                        dsimp only
-                        step as ⟨r1, hr1⟩
-                        cases r1 with
-                        | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-                        | Ok val1 =>
-                          simp only [attn_try_branch_ok, bind_ok]
-                          rw [hv7, hpvk_f] at hr1
-                          have hp_le :
-                              (match cfg.family with
-                               | .BlackwellTcgen05Tmem => alignedTileBytesNat cfg.dtype (local_q.val * prefillPvK cfg.family false cfg.dtype cfg.block_kv.val)
-                               | _ => 0) ≤ val1.val := by
-                            cases hfc : cfg.family with
-                            | BlackwellTcgen05Tmem =>
-                              rw [hfc] at hr1
-                              exact Nat.le_of_eq hr1.symm
-                            | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
-                              exact Nat.zero_le _
-                          exact htail val1 hp_le
+                                simp only [Bool.false_eq_true, ↓reduceIte]
+                                rw [hv8, Nat.mul_comm v6.val cfg.stages.val, hkv_eq] at hv9
+                                omega
       · simp only [↓reduceIte]
         have hpvk_eq : pv_k.val = cfg.block_kv.val := by
           rw [hisbwd] at hpvk
@@ -1640,14 +1630,24 @@ private theorem derive_prefill_resources_spec
             | Ok tmem =>
               simp only [attn_try_branch_ok, bind_ok]
               rw [hnif] at hr2
-              cases is_hopper
-              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              -- Every family's thread count lies in `128..=384`.
+              split
+              · simp only [WP.spec_ok]
                 exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
-              · simp only [↓reduceIte]
-                split
-                · simp only [WP.spec_ok]
-                  exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
-                · split
+              · cases is_hopper
+                · simp only [Bool.false_eq_true, ↓reduceIte]
+                  cases is_blackwell_dc
+                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                    exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
+                  · simp only [↓reduceIte]
+                    step as ⟨consumers, _⟩
+                    split
+                    · simp only [WP.spec_ok]
+                      exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
+                    · simp only [WP.spec_ok]
+                      exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
+                · simp only [↓reduceIte]
+                  split
                   · simp only [WP.spec_ok]
                     exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
                   · simp only [WP.spec_ok]
@@ -1741,6 +1741,30 @@ private theorem pick_prefill_kv_spec
       | Ok res => simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]; exact hr
 
 @[step]
+private theorem pick_prefill_rows_spec
+    (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (rows stages : Std.U32) :
+    codegen.attention.plan.pick_prefill_rows req facts rows stages ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t => PrefillCandOk facts false req.dtype t.1 t.2.1 req.head_dim stages t.2.2 ⦄ := by
+  unfold codegen.attention.plan.pick_prefill_rows
+  step as ⟨r, hr⟩
+  cases r with
+  | Ok p =>
+    rcases p with ⟨bkv, res⟩
+    change ok (core.result.Result.Ok (rows, bkv, res)) ⦃ _ ⦄
+    rw [WP.spec_ok]; exact hr
+  | Err _ =>
+    step as ⟨r1, hr1⟩
+    cases r1 with
+    | Ok p =>
+      rcases p with ⟨bkv, res⟩
+      change ok (core.result.Result.Ok (64#u32, bkv, res)) ⦃ _ ⦄
+      rw [WP.spec_ok]; exact hr1
+    | Err _ => simp only [WP.spec_ok]
+
+@[step]
 private theorem pick_prefill_for_stages_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (stages : Std.U32) :
@@ -1760,9 +1784,10 @@ private theorem pick_prefill_for_stages_spec
       change ok (core.result.Result.Ok (req.requested_block_q, bkv, res)) ⦃ _ ⦄
       rw [WP.spec_ok]; exact hr
   · simp only [hreq, ↓reduceIte]
-    have h64 : ∀ (nif : codegen.legalize.NvidiaIsaFamily), nif = facts.family →
+    -- The tile of 64 rows, the one every family has.
+    have h64 : ∀ (bwd : Bool),
         (do
-          let r ← codegen.attention.plan.pick_prefill_kv req { facts with family := nif } is_bwd 64#u32 stages
+          let r ← codegen.attention.plan.pick_prefill_kv req facts bwd 64#u32 stages
           let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1774,11 +1799,8 @@ private theorem pick_prefill_for_stages_spec
               (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
           match r with
           | .Err _ => True
-          | .Ok t => PrefillCandOk facts is_bwd req.dtype t.1 t.2.1 req.head_dim stages t.2.2 ⦄ := by
-      intro nif hnif
-      have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
-        cases facts; cases hnif; rfl
-      rw [hfeq]
+          | .Ok t => PrefillCandOk facts bwd req.dtype t.1 t.2.1 req.head_dim stages t.2.2 ⦄ := by
+      intro bwd
       step as ⟨r, hr⟩
       cases r with
       | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -1787,48 +1809,27 @@ private theorem pick_prefill_for_stages_spec
         simp only [attn_try_branch_ok, bind_ok]
         change ok (core.result.Result.Ok (64#u32, bkv, res)) ⦃ _ ⦄
         rw [WP.spec_ok]; exact hr
-    have hbw_fwd : ∀ (nif : codegen.legalize.NvidiaIsaFamily), nif = facts.family →
-        (do
-          let r ← codegen.attention.plan.pick_prefill_kv req { facts with family := nif } false 128#u32 stages
-          match r with
-          | core.result.Result.Ok p =>
-            let (bkv, res) := p
-            ok (core.result.Result.Ok (128#u32, bkv, res))
-          | core.result.Result.Err first_err =>
-            let r1 ← codegen.attention.plan.pick_prefill_kv req { facts with family := nif } false 64#u32 stages
-            match r1 with
-            | core.result.Result.Ok p =>
-              let (bkv, res) := p
-              ok (core.result.Result.Ok (64#u32, bkv, res))
-            | core.result.Result.Err _ => ok (core.result.Result.Err first_err)) ⦃ r =>
-          match r with
-          | .Err _ => True
-          | .Ok t => PrefillCandOk facts false req.dtype t.1 t.2.1 req.head_dim stages t.2.2 ⦄ := by
-      intro nif hnif
-      have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
-        cases facts; cases hnif; rfl
-      rw [hfeq]
-      step as ⟨r, hr⟩
-      cases r with
-      | Ok p =>
-        rcases p with ⟨bkv, res⟩
-        change ok (core.result.Result.Ok (128#u32, bkv, res)) ⦃ _ ⦄
-        rw [WP.spec_ok]; exact hr
-      | Err _ =>
-        step as ⟨r1, hr1⟩
-        cases r1 with
+    cases is_bwd
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hfc : facts.family
+      · exact h64 false
+      · exact pick_prefill_rows_spec req facts 128#u32 stages
+      · -- Two warpgroups of 128 rows where they fit, else the rows the Hopper and older tiles have.
+        dsimp only
+        step as ⟨r, hr⟩
+        cases r with
         | Ok p =>
           rcases p with ⟨bkv, res⟩
-          change ok (core.result.Result.Ok (64#u32, bkv, res)) ⦃ _ ⦄
-          rw [WP.spec_ok]; exact hr1
-        | Err _ => simp only [WP.spec_ok]
-    cases hfc : facts.family
-    · simp only [bind_ok]; exact h64 _ hfc.symm
-    · simp only [bind_ok]; exact h64 _ hfc.symm
-    · cases is_bwd
-      · simp only [bind_ok]; exact hbw_fwd _ hfc.symm
-      · simp only [bind_ok]; exact h64 _ hfc.symm
-    · simp only [bind_ok]; exact h64 _ hfc.symm
+          change ok (core.result.Result.Ok (256#u32, bkv, res)) ⦃ _ ⦄
+          rw [WP.spec_ok]; exact hr
+        | Err _ =>
+          step as ⟨r1, hr1⟩
+          cases r1 with
+          | Ok t => simp only [WP.spec_ok]; exact hr1
+          | Err _ => simp only [WP.spec_ok]
+      · exact h64 false
+    · simp only [↓reduceIte]
+      exact h64 true
 
 @[step]
 private theorem check_prefill_caps_spec
@@ -2058,7 +2059,7 @@ private theorem try_decode_tensor_core_spec
                                     | some v5 =>
                                       if v5 > facts.max_smem_bytes then ok none
                                       else do
-                                        let r3 ← codegen.attention.plan.derive_prefill_tmem nif false block_kv req.head_dim facts.max_tmem_columns
+                                        let r3 ← codegen.attention.plan.derive_prefill_tmem nif false 64#u32 block_kv req.head_dim 1#u32 facts.max_tmem_columns
                                         match r3 with
                                         | .Ok v6 =>
                                           if gqa_ratio > 64#u32 then ok (some (64#u32, v5, v6))
