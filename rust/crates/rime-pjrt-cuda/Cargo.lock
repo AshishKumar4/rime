@@ -449,6 +449,7 @@ version = "0.1.6"
 dependencies = [
  "rime-algebra",
  "rime-canon",
+ "rime-facts",
  "rime-graph",
  "rime-xla",
 ]

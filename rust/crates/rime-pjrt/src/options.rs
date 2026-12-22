@@ -9,11 +9,28 @@ pub struct Options {
     pub partitions: u32,
     /// The device of each partition of each replica; empty where the caller leaves it open.
     pub devices: Vec<i64>,
+    /// The arguments and the results that may be split over partitions where the program does not say how. Of any others
+    /// each partition has all.
+    pub inputs: Which,
+    pub outputs: Which,
+}
+
+/// Some of a list: all or none of it where one thing is said, and else as is said of each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Which(pub Vec<bool>);
+
+impl Which {
+    pub fn has(&self, nth: usize) -> bool {
+        match self.0[..] {
+            [all] => all,
+            _ => self.0.get(nth).copied().unwrap_or(false),
+        }
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { replicas: 1, partitions: 1, devices: Vec::new() }
+        Self { replicas: 1, partitions: 1, devices: Vec::new(), inputs: Which::default(), outputs: Which::default() }
     }
 }
 
@@ -90,6 +107,13 @@ fn numbers(field: &Field<'_>, into: &mut Vec<i64>) -> Result<(), Error> {
     Ok(())
 }
 
+fn truths(field: &Field<'_>, into: &mut Which) -> Result<(), Error> {
+    let mut all = Vec::new();
+    numbers(field, &mut all)?;
+    into.0.extend(all.into_iter().map(|one| one != 0));
+    Ok(())
+}
+
 impl Options {
     /// Reads a serialized `CompileOptionsProto`. What it asks of XLA alone is left aside; what would change what
     /// the program takes or returns is refused.
@@ -122,6 +146,8 @@ impl Options {
                 (4, Field::Number(replicas)) => self.replicas = count(replicas)?,
                 (5, Field::Number(partitions)) => self.partitions = count(partitions)?,
                 (9, Field::Bytes(assignment)) => self.read_assignment(assignment)?,
+                (12, field) => truths(&field, &mut self.outputs)?,
+                (18, field) => truths(&field, &mut self.inputs)?,
                 _ => {}
             }
             Ok(())
@@ -155,7 +181,8 @@ mod tests {
     #[test]
     fn the_options_jax_sends_are_read() {
         let message = crate::fixtures::read("compile_options.pb");
-        assert_eq!(Options::read(&message), Ok(Options::default()));
+        let no = || Which(vec![false]);
+        assert_eq!(Options::read(&message), Ok(Options { inputs: no(), outputs: no(), ..Options::default() }));
         for end in 0..message.len() {
             let _ = Options::read(&message[..end]);
         }
@@ -173,8 +200,13 @@ mod tests {
         .concat();
         let build = [&[0x20, 2, 0x28, 3, 0x4a, assignment.len() as u8][..], &assignment].concat();
         let message = [&[0x1a, build.len() as u8][..], &build].concat();
-        let want = Options { replicas: 2, partitions: 3, devices: vec![10, 11, 12, 20, 21, 22] };
+        let want = Options { replicas: 2, partitions: 3, devices: vec![10, 11, 12, 20, 21, 22], ..Options::default() };
         assert_eq!(Options::read(&message), Ok(want));
+        // What is said of results and of arguments, as a list and one after the other.
+        let build = [0x62, 2, 1, 0, 0x90, 1, 1];
+        let options = Options::read(&[&[0x1a, build.len() as u8][..], &build].concat()).expect("options");
+        assert_eq!([0, 1, 2].map(|nth| options.outputs.has(nth)), [true, false, false]);
+        assert_eq!([0, 1, 2].map(|nth| options.inputs.has(nth)), [true, true, true]);
         assert!(Options::read(&[0x10, 1]).is_err());
         assert!(Options::read(&[0x1a, 2, 0x20, 0]).is_err());
     }

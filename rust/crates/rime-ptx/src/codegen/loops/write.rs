@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::index::Atom;
 use super::math::{Bank, Writer};
-use super::{Fold, Index, Loops, LoopsError, Node, Part, Store, Ty};
+use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 
 /// Bytes of the widest load and store.
@@ -56,7 +56,8 @@ fn is_vector(at: &Index, axis: usize, per: u64, needs: &[Needs]) -> bool {
         && at.terms.iter().all(|(atom, by)| *atom == Atom::Dim(axis) || by % per as i64 == 0)
 }
 
-fn shares(part: &Part, loops: &Loops) -> Shares {
+/// How the steps of `part` are shared out, on a target that adds vectors of floats to memory if `sums`.
+fn shares(part: &Part, loops: &Loops, sums: bool) -> Shares {
     let kept = part.dims.len();
     let loads = || {
         part.nodes.iter().filter_map(|node| match node {
@@ -83,7 +84,12 @@ fn shares(part: &Part, loops: &Loops) -> Shares {
     } else if let Some(extent) = part.dims.last() {
         // A thread that stores several elements one by one keeps others from storing them as one.
         let needs = needs(part, Some(kept - 1));
-        let whole = stores().all(|(at, bytes)| is_vector(at, kept - 1, VECTOR / bytes, &needs));
+        let whole = part.stores.iter().all(|store| {
+            let ty = loops.outputs[store.output].ty;
+            let alike = store.when.is_none_or(|when| !needs[when].axis);
+            let has = store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
+            alike && has && is_vector(&store.at, kept - 1, VECTOR / ty.bytes(), &needs)
+        });
         (Some(kept - 1), if whole { lanes(kept - 1, *extent, &needs) } else { 1 }, false)
     } else {
         (None, 1, false)
@@ -141,8 +147,9 @@ struct Body<'a> {
     held: Vec<Vec<String>>,
 }
 
-pub(super) fn write(loops: &Loops) -> Result<Written, LoopsError> {
-    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops)).collect();
+/// `loops` for a target that adds vectors of floats to memory if `sums`.
+pub(super) fn write(loops: &Loops, sums: bool) -> Result<Written, LoopsError> {
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, sums)).collect();
     let steps = shares.iter().try_fold(0u64, |sum, part| sum.checked_add(part.threads));
     let steps = steps.filter(|steps| *steps < u64::MAX).ok_or(LoopsError::TooLarge)?;
     let mut out = Writer::default();
@@ -573,7 +580,7 @@ impl<'a> Body<'a> {
     }
 
     fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
-        let Store { output, at, of } = store;
+        let Store { output, at, of, when, by } = store;
         let ty = self.loops.outputs[*output].ty;
         let base = self.outputs[*output].clone();
         let per = VECTOR / ty.bytes();
@@ -587,7 +594,14 @@ impl<'a> Body<'a> {
             }
             let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
             let to = place(&address, offset);
-            let statement = if vectors {
+            let statement = if let Some(op) = by.and_then(|by| reduction(by, ty)) {
+                if vectors {
+                    // Sums of floats of 32 bits, the only ones that have vectors.
+                    format!("red.global.add.v4.f32 {to}, {{{}}};", values.join(", "))
+                } else {
+                    format!("red.global.{} {to}, {};", op.text(), values[0])
+                }
+            } else if vectors {
                 let words = self.words(ty, &values);
                 let op = if ty.bytes() == 8 { "st.global.v2.b64" } else { "st.global.v4.b32" };
                 format!("{op} {to}, {{{}}};", words.join(", "))
@@ -601,7 +615,8 @@ impl<'a> Body<'a> {
                 };
                 format!("st.global.{op} {to}, {};", values[0])
             };
-            self.out.put(statement);
+            let guard = when.map(|when| self.node(when, step));
+            self.out.put(guard.map_or(statement.clone(), |guard| format!("@{guard} {statement}")));
             step += elements;
         }
     }

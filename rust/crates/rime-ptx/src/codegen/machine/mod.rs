@@ -41,7 +41,7 @@ use shadow::{
 use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Regs, Val, eval_val, lanes};
 
 use crate::codegen::inst::{
-    Access as Role, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, Reg, ScalarOp, Scope, ShflMode,
+    Access as Role, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Scope, ShflMode,
     Space, SpecialReg, Tcgen05Kind, WgmmaA,
 };
 use crate::codegen::ir::PtxType;
@@ -402,7 +402,7 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
         PtxInst::Scalar { .. }
         | PtxInst::Load { space: Space::Global, .. }
         | PtxInst::Store { space: Space::Global, .. }
-        | PtxInst::RedGlobalAddF32 { .. } => Vec::new(),
+        | PtxInst::RedGlobal { .. } => Vec::new(),
         PtxInst::TmaLoad { dst, map, bar, .. } => {
             let mut decide: Vec<u32> = bases(&[dst, bar]);
             decide.push(*map);
@@ -486,14 +486,14 @@ impl<'a> Program<'a> {
             });
         }
         for (pc, op) in ops.iter_mut().enumerate() {
-            if let PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobalAddF32 { .. } = op.inst {
+            if let PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } = op.inst {
                 op.around = Around::new(&loops, pc);
             }
         }
         let uses = |want: fn(&PtxInst<u32>) -> bool| ops.iter().any(|op| want(&op.inst));
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
         let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
-        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobalAddF32 { .. }));
+        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobal { .. }));
         let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
         let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
@@ -536,7 +536,7 @@ impl<'a> Program<'a> {
                 op.inst,
                 PtxInst::Load { space: Space::Global, .. }
                     | PtxInst::Store { space: Space::Global, .. }
-                    | PtxInst::RedGlobalAddF32 { .. }
+                    | PtxInst::RedGlobal { .. }
                     | PtxInst::CpAsync { .. }
             );
             op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
@@ -1867,7 +1867,7 @@ impl<'a> Machine<'a> {
                     self.shared_add((c, w, lane), pc, *dst, addr, Val::unknown(pc))?;
                 }
             }
-            PtxInst::Store { .. } | PtxInst::RedGlobalAddF32 { .. } => self.conditional_store = true,
+            PtxInst::Store { .. } | PtxInst::RedGlobal { .. } => self.conditional_store = true,
             PtxInst::Tcgen05Ld { .. } | PtxInst::Tcgen05St { .. } | PtxInst::Tcgen05Wait { .. }
                 if mask == ALL_LANES =>
             {
@@ -3383,7 +3383,7 @@ impl<'a> Machine<'a> {
                 self.shared_load((c, w), pc, mask, ty.bytes(), (dst, addr))?;
                 dst.iter().for_each(|&reg| self.followers.same(warp, reg, mask));
             }
-            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobalAddF32 { .. } => {
+            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
                 self.global_store((c, w), op, mask)?;
             }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
@@ -3763,7 +3763,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Load { .. }
             | PtxInst::Store { .. }
             | PtxInst::AtomSharedAddU32 { .. }
-            | PtxInst::RedGlobalAddF32 { .. }
+            | PtxInst::RedGlobal { .. }
             | PtxInst::NoUnroll
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
@@ -4347,11 +4347,13 @@ impl<'a> Machine<'a> {
     fn global_store(&mut self, (c, w): (usize, usize), op: &Op, mask: u32) -> Step<()> {
         let (addr, src, bytes, adds) = match &op.inst {
             PtxInst::Store { ty, addr, src, .. } => (addr, src, ty.bytes(), false),
-            PtxInst::RedGlobalAddF32 { addr, src } => (addr, src, 4, true),
+            PtxInst::RedGlobal { op, addr, src } => (addr, src, op.bytes(), true),
             _ => return Err("is no store".into()),
         };
         let total = bytes * src.len() as u32;
-        let scalar = src.len() == 1 && (!adds || self.launch.vector_reductions);
+        // Of reductions, only sums of floats have vectors.
+        let vectors = !adds || self.launch.vector_reductions && matches!(op.inst, PtxInst::RedGlobal { op: RedOp::AddF32, .. });
+        let scalar = src.len() == 1 && vectors;
         let warp = self.warp_comp(c, w) as usize;
         let regs = &self.ctas[c].warps[w].regs;
         let written = src.iter().all(|src| regs.all_written(reg_of(src), mask));
@@ -4382,7 +4384,7 @@ impl<'a> Machine<'a> {
             if adds {
                 for (i, value) in src.iter().enumerate() {
                     self.check_written(self.operand(place, value))?;
-                    self.global_add(Val { bits: at.bits.wrapping_add(4 * i as u64), ..at }, 4)?;
+                    self.global_add(Val { bits: at.bits.wrapping_add(u64::from(bytes) * i as u64), ..at }, bytes)?;
                 }
             } else {
                 self.global_write(at, total)?;

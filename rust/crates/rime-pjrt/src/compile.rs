@@ -1,6 +1,7 @@
 //! Turns a program into operations in an order that need not be kept, with a place for everything they compute.
 //!
-//! What a caller runs is `main` with its calls written out ([`frames`]). On a device that runs Rime's kernels,
+//! What a caller runs is what one device does of the program ([`partition`](crate::partition)), as work in order
+//! ([`frames`]). On a device that runs Rime's kernels,
 //! composites Rime knows and plain matrix products become kernels of their own, and all else loops that are as few as
 //! there need to be ([`fuse`](crate::fuse)). A value that updates another is computed where that is, if nothing needs
 //! the other any more. [`rime_graph`] then finds which operations need their order and packs what only they see, and
@@ -15,14 +16,17 @@ use rime_xla::loops::Loops;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
+use crate::composed::for_loops;
 use crate::eval::literal;
 use crate::exchange::Exchange;
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
-use crate::frames::{Doing, Frame, Turns, Whole, Work, frames};
+use crate::frames::{Doing, Frame, Turns, Work, frames};
 use crate::fuse::Fuser;
 use crate::kernel::Kernel;
+use crate::number::Element;
 use crate::options::Options;
+use crate::partition::{Local, partition};
 use crate::program::{Node, Op, Program, Shape, Value};
 use crate::sharding::Split;
 
@@ -97,8 +101,9 @@ pub enum Action {
     /// The one tensor it writes becomes all zeros.
     Zero,
     /// Each tensor it writes is what the device gets of the one it reads at that place, all of them as rows of elements:
-    /// parts of or for other devices lie one after the other.
-    Exchange(Exchange),
+    /// parts of or for other devices lie one after the other. Beside it, what the elements of each pair are: a tensor may
+    /// be in the memory of another, of which it has the bytes and not the type.
+    Exchange(Exchange, Vec<Element>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
@@ -127,8 +132,12 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
     }
     let fingerprint = to_hex(&fingerprint(&program, options, target));
-    let (mut program, mut without, mut refused) = (program, BTreeSet::new(), BTreeSet::new());
-    let mut whole = frames(&mut program, target.device.as_ref(), &mut without, &mut refused)?;
+    let mut local = partition(&program, options, target.device.as_ref())?;
+    if target.device.is_some() {
+        for_loops(&mut local.program);
+    }
+    let (mut without, mut refused) = (BTreeSet::new(), BTreeSet::new());
+    let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut refused)?;
     if !refused.is_empty() {
         let refused: Vec<String> = refused.into_iter().collect();
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
@@ -136,15 +145,15 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     let mut same = HashMap::new();
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
-        let mut fuser = Fuser { program: &mut program, processors: device.sm_count, same, refused };
-        whole.main = fuser.frame(whole.main);
+        let mut fuser = Fuser { program: &mut local.program, processors: device.sm_count, same, refused };
+        main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
         }
         same = fuser.same;
     }
-    let mut compiled = place(program, whole, same, target.device.as_ref(), fingerprint)?;
+    let mut compiled = place(local, main, same, target.device.as_ref(), fingerprint)?;
     compiled.plan = rime_graph::plan(&compiled.graph).map_err(|why| match why {
         rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
         _ => Error::internal(format!("the program has no plan: {why}")),
@@ -228,7 +237,7 @@ impl Placer<'_> {
             };
             let fixed = matches!(
                 frame.work[nth].doing,
-                Doing::Loop { .. } | Doing::Choose { .. } | Doing::Exchange(_) | Doing::Agreed(_)
+                Doing::Loop { .. } | Doing::Choose { .. } | Doing::Exchange(_) | Doing::Agreed { .. }
             );
             if fixed && self.is_given(tensor) {
                 break;
@@ -355,19 +364,18 @@ impl Placer<'_> {
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => Action::Launch(kernel),
             Doing::Loops(loops) => Action::Launch(self.kernel(*loops)?),
-            Doing::Exchange(what) | Doing::Agreed(what) => {
-                self.bring(&reads, steps);
-                from = self.all(&reads);
-                // Each is given for itself.
-                for nth in 1..from.len() {
-                    if from[..nth].contains(&from[nth]) {
+            Doing::Exchange(what) | Doing::Agreed { what, .. } => {
+                let elements = reads.iter().map(|value| self.program.values[*value].element).collect();
+                // It takes no tensor twice, and none that the caller gives.
+                for nth in 0..from.len() {
+                    if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
                         let shape = self.tensors[from[nth]].shape.clone();
-                        let again = self.workspace(&shape);
-                        steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![again] });
-                        from[nth] = again;
+                        let own = self.workspace(&shape);
+                        steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
+                        from[nth] = own;
                     }
                 }
-                Action::Exchange(what)
+                Action::Exchange(what, elements)
             }
             Doing::Loop { turns, body } => {
                 self.bring(&reads[to.len()..], steps);
@@ -390,7 +398,7 @@ impl Placer<'_> {
         Ok(())
     }
 
-    /// Copies those of `values` that the caller gives to where a loop or an exchange can use them.
+    /// Copies those of `values` that the caller gives to where a loop can use them.
     fn bring(&mut self, values: &[Value], steps: &mut Vec<Step>) {
         for value in values {
             let from = self.tensor(*value);
@@ -490,13 +498,13 @@ impl Placer<'_> {
 
 /// Gives `main` its arguments and results, and all that it computes a place.
 fn place(
-    program: Program,
-    whole: Whole,
+    local: Local,
+    mut main: Frame,
     same: HashMap<Value, Value>,
     device: Option<&DeviceTarget>,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
-    let Whole { mut main, inputs: input_splits, outputs: output_splits } = whole;
+    let Local { program, inputs: input_splits, outputs: output_splits, .. } = local;
     let mut placer = Placer {
         program: &program,
         device,

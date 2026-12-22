@@ -127,12 +127,12 @@ impl Element {
         }
     }
 
-    /// Bits that an integer's value takes.
+    /// Bits that a value of it takes.
     pub(crate) const fn width(self) -> u32 {
         match self {
             Pred => 1,
             S2 | U2 => 2,
-            S4 | U4 => 4,
+            S4 | U4 | F4E2M1FN => 4,
             _ => 8 * self.bytes() as u32,
         }
     }

@@ -1,31 +1,58 @@
-//! Shardy's meshes and shardings, in the terms of Rime's own sharding algebra, and which part of a tensor each device
-//! has by them.
+//! Shardy's meshes and shardings, and which part of a tensor each device has by them.
+//!
+//! A mesh numbers its devices, those along its last axis next to each other. An axis, or a part of one, is then the
+//! devices that are so many numbers apart, whatever mesh names it and however: axes of several meshes, whole ones and
+//! parts, can be compared, joined and divided as numbers.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rime_algebra::sharding::{DeviceMesh, ShardingSpec};
+use rime_algebra::sharding::DeviceMesh;
 
 use crate::Error;
 use crate::program::Shape;
 use crate::read::{Attr, AttrId, Module};
 
-/// The meshes a program names.
+/// The meshes a program names, and how many devices run it.
 #[derive(Clone, Debug, Default)]
-pub struct Meshes(BTreeMap<String, Mesh>);
+pub struct Meshes {
+    named: BTreeMap<String, Mesh>,
+    pub(crate) devices: u32,
+}
 
 /// Devices of a program, as places along axes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mesh {
-    pub axes: DeviceMesh,
-    /// The device at each place, those along the last axis next to each other. Empty where that is their own order.
-    pub devices: Vec<u32>,
+struct Mesh {
+    axes: Vec<(String, Axis)>,
+    /// The device of each number. Empty where that is the number itself.
+    devices: Vec<u32>,
+    /// How many there are.
+    count: u64,
 }
 
-/// How a tensor is split over a mesh.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Places along which `size` devices lie, their numbers `stride` apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Axis {
+    pub stride: u64,
+    pub size: u64,
+}
+
+/// How a tensor is split over devices, as far as that is said.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Sharding {
-    pub mesh: Mesh,
-    pub spec: ShardingSpec,
+    /// The device of each number that axes count by. Empty where that is the number itself.
+    pub devices: Vec<u32>,
+    pub dims: Vec<Dim>,
+    /// Axes along which all devices have the same.
+    pub replicated: Vec<Axis>,
+}
+
+/// How one dimension is split.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Dim {
+    /// Neighbouring parts are next to each other along the last of these.
+    pub axes: Vec<Axis>,
+    /// Whether it may be split further, over axes after these.
+    pub open: bool,
 }
 
 /// Which part of a tensor each device has: along each dimension, how many parts there are and which of them it is.
@@ -41,23 +68,53 @@ fn unfit<T>(what: &str) -> Result<T, Error> {
     Err(Error::invalid(format!("the program has a {what} that is not one")))
 }
 
+impl Axis {
+    /// Where the device of `number` is along it.
+    const fn place(self, number: u64) -> u64 {
+        number / self.stride % self.size
+    }
+
+    /// The first stride that is past it.
+    const fn end(self) -> u64 {
+        self.stride * self.size
+    }
+
+    /// Whether all of it is along `other`.
+    pub(crate) const fn is_in(self, other: Self) -> bool {
+        other.stride <= self.stride && self.end() <= other.end()
+    }
+
+    const fn meets(self, other: Self) -> bool {
+        self.stride < other.end() && other.stride < self.end()
+    }
+}
+
 impl Meshes {
     pub(crate) fn add(&mut self, name: String, module: &Module, attr: AttrId) -> Result<(), Error> {
-        let mesh = mesh(module, attr)?;
-        match self.0.insert(name.clone(), mesh) {
+        let mesh = Mesh::read(module, attr)?;
+        match self.named.insert(name.clone(), mesh) {
             None => Ok(()),
             Some(_) => Err(Error::invalid(format!("two meshes are named {name}"))),
         }
     }
 
-    /// The mesh that `attr` is, or names.
+    /// The mesh that `attr` is, or names. One without axes is any number of devices that all do the same.
     fn mesh(&self, module: &Module, attr: AttrId) -> Result<Mesh, Error> {
         let name = match &module.attrs[attr] {
             Attr::Symbol(path) => path.join("::"),
             Attr::String(name) => name.clone(),
-            _ => return mesh(module, attr),
+            _ => return self.fitting(Mesh::read(module, attr)?),
         };
-        self.0.get(&name).cloned().ok_or_else(|| Error::invalid(format!("no mesh is named {name}")))
+        let mesh = self.named.get(&name).cloned().ok_or_else(|| Error::invalid(format!("no mesh is named {name}")))?;
+        self.fitting(mesh)
+    }
+
+    fn fitting(&self, mesh: Mesh) -> Result<Mesh, Error> {
+        if mesh.count == self.devices.into() || mesh.axes.is_empty() && mesh.devices.is_empty() {
+            return Ok(mesh);
+        }
+        let sizes: Vec<u64> = mesh.axes.iter().map(|(_, axis)| axis.size).collect();
+        Err(Error::unimplemented(format!("a mesh of {sizes:?} in a program for {} devices", self.devices)))
     }
 
     pub(crate) fn sharding(&self, module: &Module, attr: AttrId) -> Result<Sharding, Error> {
@@ -65,15 +122,21 @@ impl Meshes {
             return unfit("sharding");
         };
         let mesh = self.mesh(module, *mesh)?;
+        if !unreduced.is_empty() {
+            return Err(Error::unimplemented("a tensor whose parts are still to be added up over devices"));
+        }
         let dims = dims.iter().map(|dim| match &module.attrs[*dim] {
-            Attr::Dimension { axes, .. } => axes.iter().map(|axis| axis_name(module, *axis)).collect(),
+            Attr::Dimension { axes, closed, .. } => Ok(Dim { axes: mesh.axes(module, axes)?, open: !closed }),
             _ => unfit("dimension sharding"),
         });
-        let dims = dims.collect::<Result<_, _>>()?;
-        let set = |axes: &[AttrId]| axes.iter().map(|axis| axis_name(module, *axis)).collect::<Result<_, _>>();
-        // An axis that nothing splits holds copies, whether or not the sharding says so.
-        let _: BTreeSet<String> = set(replicated)?;
-        Ok(Sharding { mesh, spec: ShardingSpec { dims, unreduced: set(unreduced)?, reduced: BTreeSet::new() } })
+        let sharding =
+            Sharding { dims: dims.collect::<Result<_, _>>()?, replicated: mesh.axes(module, replicated)?, devices: mesh.devices };
+        let mut axes: Vec<Axis> = sharding.axes().collect();
+        axes.sort_unstable();
+        if axes.windows(2).any(|pair| pair[0].meets(pair[1])) {
+            return unfit("sharding");
+        }
+        Ok(sharding)
     }
 
     /// The shardings of an attribute that lists them.
@@ -84,14 +147,27 @@ impl Meshes {
         }
     }
 
-    /// The groups of `devices` devices that differ only along some axes of a mesh, those along the last of the axes
-    /// next to each other: what StableHLO's `replica_group_mesh_axes` with these fields stands for.
-    pub(crate) fn groups(
-        &self,
-        module: &Module,
-        fields: &[(String, AttrId)],
-        devices: u32,
-    ) -> Result<Vec<Vec<u32>>, Error> {
+    /// The axes named by `attrs`, of the mesh that the first of `shardings` in `lists` is over.
+    pub(crate) fn manual(&self, module: &Module, attrs: &[AttrId], lists: &[AttrId]) -> Result<Vec<Axis>, Error> {
+        let shardings = lists.iter().filter_map(|list| match &module.attrs[*list] {
+            Attr::Array(items) => Some(items),
+            _ => None,
+        });
+        // One without axes is no mesh to find them in.
+        for sharding in shardings.flatten() {
+            if let Attr::Sharding { mesh, .. } = &module.attrs[*sharding] {
+                let mesh = self.mesh(module, *mesh)?;
+                if !mesh.axes.is_empty() {
+                    return mesh.axes(module, attrs);
+                }
+            }
+        }
+        if attrs.is_empty() { Ok(Vec::new()) } else { unfit("mesh axis") }
+    }
+
+    /// The groups of devices that differ only along some axes of a mesh, those along the last of the axes next to each
+    /// other: what StableHLO's `replica_group_mesh_axes` with these fields stands for.
+    pub(crate) fn groups(&self, module: &Module, fields: &[(String, AttrId)]) -> Result<Vec<Vec<u32>>, Error> {
         let field = |fields: &[(String, AttrId)], wanted: &str| {
             fields.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr)
         };
@@ -106,113 +182,227 @@ impl Meshes {
             let Attr::Dict(fields) = &module.attrs[*axis] else {
                 return unfit("mesh axis");
             };
-            if field(fields, "sub_axis_info").is_some_and(|sub| module.attrs[sub] != Attr::Unit) {
-                return Err(Error::unimplemented("groups of devices along a part of a mesh axis"));
-            }
-            match field(fields, "name").map(|name| &module.attrs[name]) {
-                Some(Attr::String(name)) => mesh.axes.axis_order(name).map_or_else(|| unfit("mesh axis"), Ok),
-                _ => unfit("mesh axis"),
-            }
+            let Some(Attr::String(name)) = field(fields, "name").map(|name| &module.attrs[name]) else {
+                return unfit("mesh axis");
+            };
+            let part = field(fields, "sub_axis_info").map(|part| &module.attrs[part]);
+            let part = match part {
+                None | Some(Attr::Unit) => None,
+                Some(Attr::Dict(part)) => {
+                    let number = |name: &str| match field(part, name).map(|attr| &module.attrs[attr]) {
+                        Some(Attr::Integer { value, .. }) => Some(*value),
+                        _ => None,
+                    };
+                    Some(number("pre_size").zip(number("size")).map_or_else(|| unfit("mesh axis"), Ok)?)
+                }
+                Some(_) => return unfit("mesh axis"),
+            };
+            mesh.axis(name, part)
         };
-        let along: Vec<usize> = axes.iter().map(axis).collect::<Result<_, _>>()?;
-        // By where they are along the other axes, then by where along these.
-        let mut groups: BTreeMap<Vec<u64>, BTreeMap<Vec<u64>, u32>> = BTreeMap::new();
-        for (device, at) in mesh.places(devices)? {
-            let inside = along.iter().map(|axis| at[*axis]).collect();
-            let others = at.iter().enumerate().filter(|(axis, _)| !along.contains(axis)).map(|(_, at)| *at);
-            groups.entry(others.collect()).or_default().insert(inside, device);
-        }
-        Ok(groups.into_values().map(|group| group.into_values().collect()).collect())
+        let along: Vec<Axis> = axes.iter().map(axis).collect::<Result<_, _>>()?;
+        Ok(groups(&along, &mesh.devices, self.devices))
     }
 }
 
+/// The groups of `devices` devices that differ only along `axes`, those along the last of them next to each other.
+/// `order` has the device of each number, if that is not the number itself.
+pub(crate) fn groups(axes: &[Axis], order: &[u32], devices: u32) -> Vec<Vec<u32>> {
+    // By the first number of each group, then by where along the axes.
+    let mut groups: BTreeMap<u64, BTreeMap<Vec<u64>, u32>> = BTreeMap::new();
+    for number in 0..u64::from(devices) {
+        let inside: Vec<u64> = axes.iter().map(|axis| axis.place(number)).collect();
+        let first = axes.iter().zip(&inside).fold(number, |first, (axis, place)| first - place * axis.stride);
+        groups.entry(first).or_default().insert(inside, device(order, number));
+    }
+    groups.into_values().map(|group| group.into_values().collect()).collect()
+}
+
+fn device(order: &[u32], number: u64) -> u32 {
+    order.get(number as usize).copied().unwrap_or(number as u32)
+}
+
 impl Mesh {
-    /// Each of `devices` devices, which are all there are, and where it is along each axis.
-    fn places(&self, devices: u32) -> Result<Vec<(u32, Vec<u64>)>, Error> {
-        if self.axes.total_devices() != devices.into() {
-            let sizes: Vec<u32> = self.axes.axes().iter().map(|(_, size)| *size).collect();
-            return Err(Error::unimplemented(format!("a mesh of {sizes:?} in a program for {devices} devices")));
+    fn read(module: &Module, attr: AttrId) -> Result<Self, Error> {
+        let Attr::Mesh { axes, device_ids } = &module.attrs[attr] else {
+            return unfit("mesh");
+        };
+        let mut named = Vec::with_capacity(axes.len());
+        let mut stride = 1u64;
+        for axis in axes.iter().rev() {
+            let Attr::MeshAxis { name, size } = &module.attrs[*axis] else {
+                return unfit("mesh axis");
+            };
+            let size = u64::try_from(*size).ok().filter(|size| *size > 0);
+            let next = size.and_then(|size| stride.checked_mul(size)).filter(|count| *count <= u32::MAX.into());
+            let (Some(size), Some(next)) = (size, next) else {
+                return unfit("mesh axis");
+            };
+            named.push((name.clone(), Axis { stride, size }));
+            stride = next;
         }
-        let mut found = Vec::with_capacity(devices as usize);
-        for nth in 0..devices {
-            let mut left = u64::from(nth);
-            let mut at = vec![0; self.axes.axes().len()];
-            for (at, (_, size)) in at.iter_mut().zip(self.axes.axes()).rev() {
-                *at = left % u64::from(*size);
-                left /= u64::from(*size);
-            }
-            found.push((self.devices.get(nth as usize).copied().unwrap_or(nth), at));
+        named.reverse();
+        let names: BTreeSet<&str> = named.iter().map(|(name, _)| name.as_str()).collect();
+        let devices: Option<Vec<u32>> = device_ids.iter().map(|device| u32::try_from(*device).ok()).collect();
+        // Each once, where they are listed.
+        let devices = devices.filter(|devices| {
+            let listed: BTreeSet<u32> = devices.iter().copied().collect();
+            devices.is_empty() || named.is_empty() || devices.len() as u64 == stride && (0..devices.len() as u32).eq(listed)
+        });
+        let Some(devices) = devices.filter(|_| names.len() == named.len()) else {
+            return unfit("mesh");
+        };
+        let is_plain = devices.iter().copied().eq(0..devices.len() as u32);
+        Ok(Self { axes: named, devices: if is_plain && stride > 1 { Vec::new() } else { devices }, count: stride })
+    }
+
+    /// The axis named `name`, or the part of it that is of the second size of `part`, behind parts of the first.
+    fn axis(&self, name: &str, part: Option<(i64, i64)>) -> Result<Axis, Error> {
+        let Some((_, axis)) = self.axes.iter().find(|(known, _)| known == name) else {
+            return unfit("mesh axis");
+        };
+        let Some((before, size)) = part else {
+            return Ok(*axis);
+        };
+        let (before, size) = (u64::try_from(before).unwrap_or(0), u64::try_from(size).unwrap_or(0));
+        match before.checked_mul(size).filter(|count| *count > 0 && axis.size.is_multiple_of(*count)) {
+            Some(count) => Ok(Axis { stride: axis.stride * (axis.size / count), size }),
+            None => unfit("mesh axis"),
         }
-        Ok(found)
+    }
+
+    /// The axes that `attrs` name, but for those of one device.
+    fn axes(&self, module: &Module, attrs: &[AttrId]) -> Result<Vec<Axis>, Error> {
+        let mut axes = Vec::with_capacity(attrs.len());
+        for attr in attrs {
+            let axis = match &module.attrs[*attr] {
+                Attr::Axis { name, sub: None } | Attr::String(name) => self.axis(name, None)?,
+                Attr::Axis { name, sub: Some(sub) } => match module.attrs[*sub] {
+                    Attr::SubAxis { pre_size, size } => self.axis(name, Some((pre_size, size)))?,
+                    _ => return unfit("mesh axis"),
+                },
+                _ => return unfit("mesh axis"),
+            };
+            axes.extend(Some(axis).filter(|axis| axis.size > 1));
+        }
+        Ok(axes)
     }
 }
 
 impl Sharding {
-    /// Whether a tensor of `shape` can be split so.
-    pub(crate) fn check(&self, shape: &Shape) -> Result<(), Error> {
-        self.part(shape).map(|_| ())
+    /// All axes it names.
+    pub(crate) fn axes(&self) -> impl Iterator<Item = Axis> {
+        self.dims.iter().flat_map(|dim| &dim.axes).chain(&self.replicated).copied()
     }
 
-    /// The shape of the part of a tensor of `shape` that each device has.
-    pub(crate) fn part(&self, shape: &Shape) -> Result<Shape, Error> {
-        let dims = self.spec.local_shape(&self.mesh.axes, &shape.dims);
-        let dims = dims.map_err(|why| Error::invalid(format!("a tensor of {:?}: {why}", shape.dims)))?;
-        Ok(Shape { element: shape.element, dims })
-    }
-
-    /// Which part each of `devices` devices has, or `None` where each has all of it.
-    pub(crate) fn split(&self, devices: u32) -> Result<Option<Split>, Error> {
-        if !self.spec.unreduced.is_empty() {
-            return Err(Error::unimplemented("a tensor whose parts are still to be added up over devices"));
+    /// The shape of the part of a tensor of `shape` that each device has by those of its axes that are along `over`.
+    pub(crate) fn part(&self, shape: &Shape, over: &[Axis]) -> Result<Shape, Error> {
+        let misfit = || Error::invalid(format!("a tensor of {:?} is not split into equal parts", shape.dims));
+        if self.dims.len() != shape.dims.len() {
+            return Err(misfit());
         }
-        let sizes = self.mesh.axes.axes();
-        let orders = |dim: &Vec<String>| dim.iter().filter_map(|axis| self.mesh.axes.axis_order(axis)).collect();
-        let dims: Vec<Vec<usize>> = self.spec.dims.iter().map(orders).collect();
-        let count = |dim: &Vec<usize>| dim.iter().map(|axis| u64::from(sizes[*axis].1)).product();
-        let counts: Vec<u64> = dims.iter().map(count).collect();
-        if counts.iter().all(|count| *count == 1) {
-            return Ok(None);
-        }
-        let mut places = vec![Vec::new(); devices as usize];
-        for (device, at) in self.mesh.places(devices)? {
-            let place = |dim: &Vec<usize>| {
-                dim.iter().fold(0, |place, axis| place * u64::from(sizes[*axis].1) + at[*axis])
-            };
-            places[device as usize] = dims.iter().map(place).collect();
-        }
-        Ok(Some(Split { counts, places }))
+        let count = |dim: &Dim| -> u64 {
+            let inside = dim.axes.iter().filter(|axis| over.iter().any(|over| axis.is_in(*over)));
+            inside.map(|axis| axis.size).product()
+        };
+        let part = |(dim, size): (&Dim, &u64)| size.is_multiple_of(count(dim)).then(|| size / count(dim));
+        let dims = self.dims.iter().zip(&shape.dims).map(part).collect::<Option<_>>();
+        Ok(Shape { element: shape.element, dims: dims.ok_or_else(misfit)? })
     }
 }
 
-fn mesh(module: &Module, attr: AttrId) -> Result<Mesh, Error> {
-    let Attr::Mesh { axes, device_ids } = &module.attrs[attr] else {
-        return unfit("mesh");
-    };
-    let axis = |axis: &AttrId| match &module.attrs[*axis] {
-        Attr::MeshAxis { name, size } => {
-            let size = u32::try_from(*size);
-            size.map(|size| (name.clone(), size)).or_else(|_| unfit("mesh axis"))
-        }
-        _ => unfit("mesh axis"),
-    };
-    let axes = axes.iter().map(axis).collect::<Result<_, _>>()?;
-    let axes = DeviceMesh::new(axes).map_err(|why| Error::invalid(why.to_string()))?;
-    let devices: Option<Vec<u32>> = device_ids.iter().map(|device| u32::try_from(*device).ok()).collect();
-    // Each once, where they are listed.
-    let devices = devices.filter(|devices| {
-        let listed: BTreeSet<u32> = devices.iter().copied().collect();
-        let count = devices.len() as u64;
-        devices.is_empty() || count == axes.total_devices() && (0..devices.len() as u32).eq(listed)
-    });
-    devices.map_or_else(|| unfit("mesh"), |devices| Ok(Mesh { axes, devices }))
+/// The devices of a program as places along axes so fine that all its shardings are made of whole ones.
+#[derive(Clone, Debug)]
+pub(crate) struct Grid {
+    /// Those with the largest strides first.
+    pub(crate) axes: Vec<Axis>,
+    /// The device of each number, if that is not the number itself.
+    order: Vec<u32>,
+    pub(crate) devices: u32,
 }
 
-fn axis_name(module: &Module, attr: AttrId) -> Result<String, Error> {
-    match &module.attrs[attr] {
-        Attr::Axis { name, sub: None } => Ok(name.clone()),
-        Attr::Axis { name, sub: Some(_) } => {
-            Err(Error::unimplemented(format!("splitting a tensor over a part of the mesh axis {name}")))
+impl Grid {
+    /// One for `devices` devices in which `shardings` can be said, and all of the axes `more`.
+    pub(crate) fn new<'s>(
+        devices: u32,
+        shardings: impl IntoIterator<Item = &'s Sharding>,
+        more: impl IntoIterator<Item = Axis>,
+    ) -> Result<Self, Error> {
+        let mut order: Option<&[u32]> = None;
+        let mut ends = BTreeSet::from([1, u64::from(devices)]);
+        for sharding in shardings {
+            // One that names no axes is for devices in any order.
+            if sharding.axes().next().is_none() {
+                continue;
+            }
+            if *order.get_or_insert(&sharding.devices) != sharding.devices {
+                return Err(Error::unimplemented("shardings over meshes that have the same devices in another order"));
+            }
+            ends.extend(sharding.axes().flat_map(|axis| [axis.stride, axis.end()]));
         }
-        _ => unfit("mesh axis"),
+        ends.extend(more.into_iter().flat_map(|axis| [axis.stride, axis.end()]));
+        let ends: Vec<u64> = ends.into_iter().collect();
+        if ends.windows(2).any(|pair| !pair[1].is_multiple_of(pair[0])) {
+            return Err(Error::unimplemented("shardings over meshes whose axes have no common parts"));
+        }
+        let mut axes: Vec<Axis> =
+            ends.windows(2).map(|pair| Axis { stride: pair[0], size: pair[1] / pair[0] }).collect();
+        axes.reverse();
+        Ok(Self { axes, order: order.unwrap_or_default().to_vec(), devices })
     }
+
+    /// Has the axis `nth` as two, the first of which is of `size`.
+    pub(crate) fn divide(&mut self, nth: usize, size: u64) {
+        let Axis { stride, size: whole } = self.axes[nth];
+        let after = Axis { stride, size: whole / size };
+        self.axes.splice(nth..=nth, [Axis { stride: after.end(), size }, after]);
+    }
+
+    /// The numbers here of the axes that `axis` is made of.
+    pub(crate) fn along(&self, axis: Axis) -> impl Iterator<Item = usize> {
+        (0..self.axes.len()).filter(move |nth| self.axes[*nth].is_in(axis))
+    }
+
+    /// How many devices lie along the axes `some` together.
+    pub(crate) fn count(&self, some: &[usize]) -> u64 {
+        some.iter().map(|axis| self.axes[*axis].size).product()
+    }
+
+    /// Where each device is along the axes `some`, taken as one of which the last changes fastest.
+    pub(crate) fn places(&self, some: &[usize]) -> Vec<u64> {
+        let mut places = vec![0; self.devices as usize];
+        for number in 0..u64::from(self.devices) {
+            let place = some.iter().map(|axis| self.axes[*axis]);
+            let place = place.fold(0, |place, axis| place * axis.size + axis.place(number));
+            places[device(&self.order, number) as usize] = place;
+        }
+        places
+    }
+
+    /// The groups of devices that differ only along the axes `some`, in the order that [`Self::places`] has them.
+    pub(crate) fn groups(&self, some: &[usize]) -> Vec<Vec<u32>> {
+        let axes: Vec<Axis> = some.iter().map(|axis| self.axes[*axis]).collect();
+        groups(&axes, &self.order, self.devices)
+    }
+
+    /// Which part each device has of a tensor whose dimensions are split over the axes `dims`, or `None` where each has
+    /// all of it.
+    pub(crate) fn split(&self, dims: &[Vec<usize>]) -> Option<Split> {
+        if dims.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let along: Vec<Vec<u64>> = dims.iter().map(|axes| self.places(axes)).collect();
+        let places = (0..self.devices as usize).map(|device| along.iter().map(|places| places[device]).collect());
+        Some(Split { counts: dims.iter().map(|axes| self.count(axes)).collect(), places: places.collect() })
+    }
+
+    /// The same for the planner of exchanges, which knows axes by names: [`name`] has them.
+    pub(crate) fn mesh(&self) -> Result<DeviceMesh, Error> {
+        let axes = self.axes.iter().enumerate().map(|(nth, axis)| (name(nth), axis.size as u32));
+        DeviceMesh::new(axes.collect()).map_err(|why| Error::internal(why.to_string()))
+    }
+}
+
+/// What the axis `nth` of a [`Grid`] is called.
+pub(crate) fn name(nth: usize) -> String {
+    nth.to_string()
 }

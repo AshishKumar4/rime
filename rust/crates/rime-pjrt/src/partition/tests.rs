@@ -1,0 +1,431 @@
+//! Programs compute the same however they are split.
+
+use std::collections::BTreeSet;
+
+use super::partition;
+use crate::compile::{Action, Compiled, Step, Target, compile};
+use crate::exchange::{Exchange, Kind};
+use crate::fuse::tests::{B200, Held, Maker, run};
+use crate::number::Element;
+use crate::options::{Options, Which};
+use crate::program::{Along, Binary, Composite, Dot, Function, Gather, Op, Program, Scatter, Shape, Unary, Value};
+use crate::sharding::{Axis, Dim, Sharding, Split};
+
+/// The axes of eight devices, two by two by two, as other meshes have them too: one of the first two together, and one of
+/// all.
+const AXES: [&[Axis]; 8] = [
+    &[Axis { stride: 4, size: 2 }],
+    &[Axis { stride: 2, size: 2 }],
+    &[Axis { stride: 1, size: 2 }],
+    &[Axis { stride: 2, size: 4 }],
+    &[Axis { stride: 1, size: 8 }],
+    &[Axis { stride: 1, size: 2 }, Axis { stride: 2, size: 4 }],
+    &[Axis { stride: 4, size: 2 }, Axis { stride: 2, size: 2 }],
+    &[Axis { stride: 1, size: 2 }, Axis { stride: 4, size: 2 }],
+];
+
+/// The devices in an order of their own.
+const ORDER: [u32; 8] = [3, 1, 2, 0, 7, 4, 5, 6];
+
+fn over(dims: Vec<Dim>) -> Sharding {
+    Sharding { devices: ORDER.to_vec(), dims, replicated: Vec::new() }
+}
+
+/// Some way to split a tensor of the extents `dims`, all of whose parts are of one size if it is to be `even`.
+fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
+    let mut free: Vec<Axis> = Vec::new();
+    let mut found = Vec::new();
+    for size in dims {
+        let axes = maker.random.one(&AXES);
+        let count: u64 = axes.iter().map(|axis| axis.size).product();
+        let meets = axes.iter().any(|axis| {
+            free.iter().any(|used| axis.stride < used.stride * used.size && used.stride < axis.stride * axis.size)
+        });
+        let fits = !meets && (size.is_multiple_of(count) || !even) && maker.random.below(3) > 0;
+        let axes = if fits { axes.to_vec() } else { Vec::new() };
+        free.extend(&axes);
+        found.push(Dim { axes, open: maker.random.below(3) == 0 });
+    }
+    over(found)
+}
+
+/// `program` for one device, which has all of every tensor.
+fn alone(program: &Program) -> Program {
+    let mut program = program.clone();
+    program.partitions = 1;
+    for function in &mut program.functions {
+        function.params.iter_mut().for_each(|param| param.sharding = None);
+        function.results.iter_mut().for_each(|sharding| *sharding = None);
+    }
+    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+        if matches!(node.op, Op::Constrain(_)) {
+            node.op = Op::Same;
+        }
+    }
+    program
+}
+
+/// The part of `bytes`, a tensor of the extents `dims`, that `device` has.
+fn part(bytes: &[u8], shape: &Shape, split: Option<&Split>, device: usize) -> Vec<u8> {
+    let Some(split) = split else {
+        return bytes.to_vec();
+    };
+    let size = shape.element.bytes();
+    let mut found = Vec::new();
+    for (nth, element) in bytes.chunks_exact(size).enumerate() {
+        let mut left = nth as u64;
+        let mut own = true;
+        for (dim, extent) in shape.dims.iter().enumerate().rev() {
+            let part = extent / split.counts[dim];
+            own &= left % extent / part == split.places[device][dim];
+            left /= extent;
+        }
+        if own {
+            found.extend(element);
+        }
+    }
+    found
+}
+
+/// Checks that as many devices as `options` say compute what one does of `program`, by its definition and as compiled for a device, which is
+/// returned.
+fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) -> Compiled {
+    let whole = alone(program);
+    let one = compile(whole.clone(), &Options::default(), &Target::default()).expect("a program for one device");
+    let shape = |value: &Value| whole.values[*value].clone();
+    let body = whole.body_of(whole.main);
+    let inputs: Vec<Vec<u8>> = body.args.iter().map(|arg| maker.random.tensor(&shape(arg))).collect();
+    let want = run(&one, &vec![inputs.clone()]).remove(0);
+    let count = options.partitions as usize;
+    let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect() };
+    let [defined, compiled] = [&Target::default(), &on].map(|target| {
+        compile(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
+    });
+    for compiled in [&defined, &compiled] {
+        let own = |device: usize| -> Vec<Vec<u8>> {
+            let args = inputs.iter().zip(&body.args).zip(&compiled.splits.0);
+            args.map(|((bytes, arg), split)| part(bytes, &shape(arg), split.as_ref(), device)).collect()
+        };
+        let found: Held = run(compiled, &(0..count).map(own).collect());
+        for (device, found) in found.iter().enumerate() {
+            let results = want.iter().zip(&body.results).zip(&compiled.splits.1);
+            for (nth, ((bytes, result), split)) in results.enumerate() {
+                let want = part(bytes, &shape(result), split.as_ref(), device);
+                assert!(found[nth] == want, "{name}: result {nth} of device {device}, split {split:?}\n{program:#?}\n{:#?}", compiled.steps);
+            }
+        }
+    }
+    compiled
+}
+
+fn anywhere() -> Options {
+    Options { partitions: 8, inputs: Which(vec![true]), outputs: Which(vec![true]), ..Options::default() }
+}
+
+/// The exchanges that a device makes, in loops and out of them.
+fn exchanges(steps: &[Step]) -> Vec<Kind> {
+    let kinds = |step: &Step| match &step.action {
+        Action::Exchange(what, _) => vec![what.kind.clone()],
+        Action::Loop { steps, .. } => exchanges(steps),
+        _ => Vec::new(),
+    };
+    steps.iter().flat_map(kinds).collect()
+}
+
+#[test]
+fn programs_compute_the_same_however_they_are_split() {
+    let (mut exchanged, mut kinds) = (0, BTreeSet::new());
+    for seed in 1..=1200 {
+        let mut maker = Maker::new(seed);
+        let mut pool = Vec::new();
+        for _ in 0..3 {
+            let rank = maker.random.below(4);
+            let dims: Vec<u64> = (0..rank).map(|_| [1, 2, 4, 8, 3, 6, 16][maker.random.below(7)]).collect();
+            let element = maker.random.one(&[Element::S32, Element::S32, Element::U8, Element::F32]);
+            pool.push(maker.param(element, &dims));
+        }
+        for _ in 0..3 + seed as usize % 14 {
+            maker.add(0, &mut pool, 2);
+            if maker.random.below(4) == 0 {
+                let value = maker.random.one(&pool);
+                let Shape { element, dims } = maker.shape(value);
+                let sharding = some_sharding(&mut maker, &dims, false);
+                pool.push(maker.op(0, Op::Constrain(sharding), &[value], (element, &dims)));
+            }
+        }
+        let mut results: Vec<Value> = (0..2).map(|_| maker.random.one(&pool)).collect();
+        results.extend(pool.last());
+        let mut program = maker.returns(&results);
+        program.partitions = 8;
+        for nth in 0..3 {
+            let shape = maker.shape(program.bodies[0].args[nth]);
+            let sharding = some_sharding(&mut maker, &shape.dims, true);
+            program.functions[0].params[nth].sharding = (maker.random.below(4) > 0).then_some(sharding);
+            let shape = maker.shape(results[nth]);
+            let sharding = some_sharding(&mut maker, &shape.dims, true);
+            program.functions[0].results[nth] = (maker.random.below(3) == 0).then_some(sharding);
+        }
+        let options = if maker.random.below(4) == 0 {
+            Options { partitions: 8, ..Options::default() }
+        } else {
+            anywhere()
+        };
+        let compiled = check(&program, &options, &mut maker, &format!("seed {seed}"));
+        let found = exchanges(&compiled.steps);
+        exchanged += usize::from(!found.is_empty());
+        kinds.extend(found.iter().map(|kind| format!("{kind:?}").split([' ', '(']).next().map(str::to_owned)));
+        // What is said is kept, for all axes that divide a tensor.
+        for (sharding, split) in program.functions[0].results.iter().zip(&compiled.splits.1) {
+            let Some(sharding) = sharding.as_ref().filter(|sharding| sharding.dims.iter().all(|dim| !dim.open)) else {
+                continue;
+            };
+            let counts: Vec<u64> = sharding.dims.iter().map(|dim| dim.axes.iter().map(|axis| axis.size).product()).collect();
+            let has = split.as_ref().map_or_else(|| vec![1; counts.len()], |split| split.counts.clone());
+            assert_eq!(has, counts, "seed {seed}");
+        }
+    }
+    // It is no test of exchanges if there are few.
+    assert!(exchanged > 500 && kinds.len() == 4, "{exchanged} {kinds:?}");
+}
+
+fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
+    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec() })
+}
+
+fn along(axes: &[Axis]) -> Dim {
+    Dim { axes: axes.to_vec(), open: false }
+}
+
+const DATA: Axis = Axis { stride: 2, size: 4 };
+const MODEL: Axis = Axis { stride: 1, size: 2 };
+
+/// A step of training two layers: what `weights` says of how theirs are split, and the new ones.
+fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
+    let (batch, width, inner) = (4096, 1024, 4096);
+    let f32 = |dims: &'static [u64]| (Element::F32, dims);
+    let x = maker.param(Element::F32, &[batch, width]);
+    let a = maker.param(Element::F32, &[width, inner]);
+    let b = maker.param(Element::F32, &[inner, width]);
+    let hidden = maker.op(0, dot(&[], &[(1, 0)]), &[x, a], f32(&[4096, 4096]));
+    let hidden = maker.op(0, Op::Unary(Unary::Tanh), &[hidden], f32(&[4096, 4096]));
+    let y = maker.op(0, dot(&[], &[(1, 0)]), &[hidden, b], f32(&[4096, 1024]));
+    let wrong = maker.op(0, Op::Binary(Binary::Subtract), &[y, x], f32(&[4096, 1024]));
+    let square = maker.op(0, Op::Binary(Binary::Multiply), &[wrong, wrong], f32(&[4096, 1024]));
+    let loss = maker.reduce(0, square, &[0, 1], Binary::Add, 0);
+    let by_b = maker.op(0, dot(&[], &[(0, 0)]), &[hidden, wrong], f32(&[4096, 1024]));
+    let back = maker.op(0, dot(&[], &[(1, 1)]), &[wrong, b], f32(&[4096, 4096]));
+    let by_a = maker.op(0, dot(&[], &[(0, 0)]), &[x, back], f32(&[1024, 4096]));
+    let new_a = maker.op(0, Op::Binary(Binary::Subtract), &[a, by_a], f32(&[1024, 4096]));
+    let new_b = maker.op(0, Op::Binary(Binary::Subtract), &[b, by_b], f32(&[4096, 1024]));
+    let mut program = maker.returns(&[new_a, new_b, loss]);
+    program.partitions = 8;
+    program.functions[0].params[0].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+    for (nth, dims) in weights.into_iter().enumerate() {
+        program.functions[0].params[1 + nth].sharding = Some(over(dims.to_vec()));
+    }
+    program
+}
+
+/// Nothing is exchanged that need not be, and results stay as they are made.
+#[test]
+fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
+    let on = Target { device: Some(B200), devices: (0..8).collect() };
+    let compiled = |weights| compile(step(&mut Maker::new(1), weights), &anywhere(), &on).expect("a program");
+    let count = |found: &[Kind], is: fn(&Kind) -> bool| found.iter().filter(|kind| is(kind)).count();
+    let counts = |compiled: &Compiled, nth: usize| compiled.splits.1[nth].as_ref().map(|split| split.counts.clone());
+
+    // Weights in parts on all devices are brought together to be used, and their gradients added up in parts.
+    let whole = [along(&[DATA]), along(&[])];
+    let sharded = compiled([whole.clone(), whole]);
+    let found = exchanges(&sharded.steps);
+    assert_eq!(count(&found, |kind| matches!(kind, Kind::AllGather { .. })), 2, "{found:?}");
+    assert_eq!(count(&found, |kind| matches!(kind, Kind::ReduceScatter { .. })), 2, "{found:?}");
+    assert_eq!(count(&found, |kind| matches!(kind, Kind::AllReduce(_))), 1, "{found:?}");
+    assert_eq!(found.len(), 5, "{found:?}");
+    assert_eq!([0, 1, 2].map(|nth| counts(&sharded, nth)), [Some(vec![4, 1]), Some(vec![4, 1]), None]);
+
+    // Each device has some columns of the first and those rows of the second, and nothing of them is exchanged.
+    let halves = compiled([[along(&[]), along(&[MODEL])], [along(&[MODEL]), along(&[])]]);
+    let found = exchanges(&halves.steps);
+    assert_eq!(count(&found, |kind| matches!(kind, Kind::AllReduce(_))), found.len(), "{found:?}");
+    assert!(found.len() <= 5, "{found:?}");
+    assert_eq!([0, 1, 2].map(|nth| counts(&halves, nth)), [Some(vec![1, 2]), Some(vec![2, 1]), None]);
+}
+
+/// What devices do by themselves along one axis is split along the others as anything is, and what is around it as it says.
+#[test]
+fn what_devices_do_by_themselves_is_split_along_the_other_axes() {
+    let mut maker = Maker::new(9);
+    let x = maker.param(Element::S32, &[8, 16]);
+    let twice = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[8, 16]));
+    let part = maker.value(Element::S32, &[2, 16]);
+    let body = maker.body(&[part]);
+    let inside = maker.program.bodies[body].args[0];
+    let square = maker.op(body, Op::Binary(Binary::Multiply), &[inside, inside], (Element::S32, &[2, 16]));
+    maker.program.bodies[body].results = vec![square];
+    let result = maker.value(Element::S32, &[8, 16]);
+    let own = || over(vec![Dim { axes: vec![DATA], open: true }, Dim { axes: Vec::new(), open: true }]);
+    maker.node(0, Op::Manual { body, inputs: vec![own()], outputs: vec![own()], manual: vec![DATA] }, &[twice], vec![result]);
+    let mut program = maker.returns(&[result]);
+    program.partitions = 8;
+    program.functions[0].params[0].sharding = Some(over(vec![along(&[]), along(&[MODEL])]));
+    let on = Target { device: Some(B200), devices: (0..8).collect() };
+    let compiled = compile(program, &anywhere(), &on).expect("a program");
+    assert!(exchanges(&compiled.steps).is_empty());
+    let counts = |split: &Option<Split>| split.as_ref().map(|split| split.counts.clone());
+    assert_eq!([counts(&compiled.splits.0[0]), counts(&compiled.splits.1[0])], [Some(vec![1, 2]), Some(vec![4, 2])]);
+}
+
+/// A composite whose definition does each row by itself stays whole on rows, and is taken apart on columns.
+#[test]
+fn composites_stay_whole_where_devices_have_whole_rows() {
+    for (dim, stays) in [(0, true), (1, false)] {
+        let mut maker = Maker::new(5);
+        let x = maker.param(Element::S32, &[8, 16]);
+        let body = maker.body(&[x]);
+        let inside = maker.program.bodies[body].args[0];
+        let sum = maker.reduce(body, inside, &[1], Binary::Add, 0);
+        maker.program.bodies[body].results = vec![sum];
+        let function = Function { name: "sums".into(), body, params: vec![Default::default()], results: vec![None] };
+        maker.program.functions.push(function);
+        let composite = Composite { name: "sums".into(), version: 1, attrs: Vec::new(), function: 1 };
+        let sums = maker.op(0, Op::Composite(composite), &[x], (Element::S32, &[8]));
+        let mut program = maker.returns(&[sums]);
+        program.partitions = 8;
+        let mut dims = vec![along(&[]), along(&[])];
+        dims[dim] = along(&[DATA]);
+        program.functions[0].params[0].sharding = Some(over(dims));
+        let local = partition(&program, &anywhere(), None).expect("what a device does");
+        let nodes = local.program.bodies.iter().flat_map(|body| &body.nodes);
+        assert_eq!(nodes.filter(|node| matches!(node.op, Op::Composite(_))).count(), usize::from(stays));
+        check(&program, &anywhere(), &mut maker, "sums");
+    }
+}
+
+/// What is looked up on the one device that has it, or put where several devices put something, is what it was: to add
+/// zero to its negative would change its sign.
+#[test]
+fn zeros_keep_their_sign_over_devices() {
+    let mut maker = Maker::new(1);
+    let row = |at: Option<usize>, start| Along { start, at, size: if start.is_some() { 1 } else { 16 } };
+    // Negated, a zero is the negative one.
+    let [table, rows] = [64, 8].map(|count| {
+        let given = maker.param(Element::F32, &[count, 16]);
+        maker.op(0, Op::Unary(Unary::Negate), &[given], (Element::F32, &[count, 16]))
+    });
+    let places = maker.param(Element::S32, &[8]);
+    let slices = vec![row(None, Some(0)), row(Some(1), None)];
+    let gather = Gather { from: slices.clone(), starts: vec![Some(0)] };
+    let found = maker.op(0, Op::Gather(gather), &[table, places], (Element::F32, &[8, 16]));
+    let scatter = Scatter { to: slices, starts: vec![Some(0)], by: Some(Binary::Add) };
+    let put = maker.op(0, Op::Scatter(scatter), &[table, places, rows], (Element::F32, &[64, 16]));
+    let mut program = maker.returns(&[found, put]);
+    program.partitions = 8;
+    for (which, all) in [(0, vec![along(&[DATA]), along(&[])]), (1, vec![along(&[DATA]), along(&[])]), (2, vec![along(&[DATA])])] {
+        let mut program = program.clone();
+        program.functions[0].params[which].sharding = Some(over(all));
+        let compiled = check(&program, &Options { partitions: 8, ..Options::default() }, &mut maker, "zeros");
+        assert!(which == 2 || !exchanges(&compiled.steps).is_empty());
+    }
+}
+
+/// Numbers of more digits than their type has are rounded as they are for one device: once.
+#[test]
+fn numbers_that_are_counted_in_parts_are_rounded_once() {
+    let mut maker = Maker::new(1);
+    let found = maker.op(0, Op::Iota { dim: 0 }, &[], (Element::Bf16, &[4096]));
+    let mut program = maker.returns(&[found]);
+    program.partitions = 8;
+    program.functions[0].results[0] = Some(over(vec![along(&[DATA])]));
+    let compiled = check(&program, &anywhere(), &mut maker, "numbers");
+    assert!(compiled.splits.1[0].is_some());
+}
+
+/// A definition that goes one way or another with a tensor from around both, which each device then has whole.
+#[test]
+fn a_composite_can_branch_on_what_is_around_it() {
+    for partitions in [1, 8] {
+        let mut maker = Maker::new(1);
+        let of = (Element::F32, &[16, 8][..]);
+        let (which, x) = (maker.param(Element::S32, &[]), maker.param(Element::F32, of.1));
+        let body = maker.body(&[which, x]);
+        let [which_way, own] = [0, 1].map(|nth| maker.program.bodies[body].args[nth]);
+        let twice = maker.op(body, Op::Binary(Binary::Add), &[own, own], of);
+        let ways = [0; 2].map(|_| maker.body(&[]));
+        maker.program.bodies[ways[0]].results = vec![twice];
+        let negated = maker.op(ways[1], Op::Unary(Unary::Negate), &[twice], of);
+        maker.program.bodies[ways[1]].results = vec![negated];
+        let chosen = maker.op(body, Op::Case { bodies: ways.to_vec() }, &[which_way], of);
+        maker.program.bodies[body].results = vec![chosen];
+        let function = Function { name: "ways".into(), body, params: vec![Default::default(); 2], results: vec![None] };
+        maker.program.functions.push(function);
+        let composite = Composite { name: "ways".into(), version: 1, attrs: Vec::new(), function: 1 };
+        let found = maker.op(0, Op::Composite(composite), &[which, x], of);
+        let mut program = maker.returns(&[found]);
+        program.partitions = partitions;
+        if partitions > 1 {
+            program.functions[0].params[1].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+        }
+        check(&program, &Options { partitions, ..anywhere() }, &mut maker, "ways");
+    }
+}
+
+/// A definition may itself say what each device does, in a branch and in a definition within it too.
+#[test]
+fn a_composite_can_go_over_devices() {
+    let mut maker = Maker::new(1);
+    let of = (Element::S32, &[16][..]);
+    let (which, x) = (maker.param(Element::S32, &[]), maker.param(Element::S32, of.1));
+    // Each device adds up the parts of all, in a mesh of one axis.
+    let axis = Axis { stride: 1, size: 8 };
+    let part = maker.value(Element::S32, &[2]);
+    let manual = maker.body(&[part]);
+    let own = maker.program.bodies[manual].args[0];
+    let all = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![(0..8).collect()] };
+    let sum = maker.op(manual, Op::Exchange(all), &[own], (Element::S32, &[2]));
+    maker.program.bodies[manual].results = vec![sum];
+    let sharding = |axes: &[Axis]| vec![over(vec![along(axes)])];
+    let inner = maker.body(&[x]);
+    let tensor = maker.program.bodies[inner].args[0];
+    let op = Op::Manual { body: manual, inputs: sharding(&[axis]), outputs: sharding(&[]), manual: vec![axis] };
+    let sums = maker.op(inner, op, &[tensor], (Element::S32, &[2]));
+    maker.program.bodies[inner].results = vec![sums];
+    let outer = maker.body(&[which, x]);
+    let [which_way, tensor] = [0, 1].map(|nth| maker.program.bodies[outer].args[nth]);
+    let ways = [0; 2].map(|_| maker.body(&[]));
+    for (nth, body) in [(1, inner), (2, outer)] {
+        let count = maker.program.bodies[body].args.len();
+        let function = Function { name: format!("of {nth}"), body, params: vec![Default::default(); count], results: vec![None] };
+        maker.program.functions.push(function);
+    }
+    let composite = |function| Op::Composite(Composite { name: "sums".into(), version: 1, attrs: Vec::new(), function });
+    let sums = maker.op(ways[0], composite(1), &[tensor], (Element::S32, &[2]));
+    maker.program.bodies[ways[0]].results = vec![sums];
+    let first = Op::Slice { start: vec![0], stride: vec![1] };
+    let first = maker.op(ways[1], first, &[tensor], (Element::S32, &[2]));
+    maker.program.bodies[ways[1]].results = vec![first];
+    let chosen = maker.op(outer, Op::Case { bodies: ways.to_vec() }, &[which_way], (Element::S32, &[2]));
+    maker.program.bodies[outer].results = vec![chosen];
+    let found = maker.op(0, composite(2), &[which, x], (Element::S32, &[2]));
+    let mut program = maker.returns(&[found]);
+    program.partitions = 8;
+    let options = Options { partitions: 8, ..Options::default() };
+    for target in [Target::default(), Target { device: Some(B200), devices: (0..8).collect() }] {
+        let compiled = compile(program.clone(), &options, &target).expect("a program");
+        let numbers: Vec<i32> = (0..16).collect();
+        let bytes = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
+        for (way, want) in [(0, [56, 64]), (1, [0, 1])] {
+            let found = run(&compiled, &vec![vec![bytes(&[way]), bytes(&numbers)]; 8]);
+            assert_eq!(found, vec![vec![bytes(&want)]; 8]);
+        }
+    }
+}
+
+/// A program as JAX writes it for a mesh, with shardings of its arguments alone.
+#[test]
+fn an_exported_program_is_split_over_a_mesh() {
+    let program = Program::read(&crate::fixtures::read("sharded.1.27.3.mixed.mlirbc")).expect("a program");
+    let on = Target { device: Some(B200), devices: (0..8).collect() };
+    let compiled = compile(program, &anywhere(), &on).expect("a program for eight devices");
+    assert!(compiled.splits.0.iter().any(Option::is_some));
+}

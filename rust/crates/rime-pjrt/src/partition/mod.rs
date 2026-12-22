@@ -1,0 +1,122 @@
+//! What each device does of a program over several.
+//!
+//! A program says how some of its tensors are split over devices, and what it computes as if there were one. Here it
+//! becomes what one device computes of parts, with the exchanges that this takes:
+//!
+//! 1. [`rules`] says of every operation which dimensions go together.
+//! 2. [`choose`] has every tensor split, and every operation divided among devices, at the least cost.
+//! 3. [`lower`] writes the operations on parts, and the exchanges between them.
+//!
+//! What devices do by themselves in a program, as `shard_map` has it, goes through the same steps: such a part is as any
+//! other along the axes of the mesh that it does not name.
+
+mod choose;
+mod lower;
+mod pbqp;
+mod rules;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeSet, HashMap};
+
+use rime_xla::wire::DeviceTarget;
+
+use crate::Error;
+use crate::flat::{definition, flat, rename};
+use crate::frames::visit;
+use crate::options::Options;
+use crate::program::{Composite, Op, Program};
+use crate::sharding::{Grid, Sharding, Split};
+pub(crate) use choose::sent_at_start;
+use choose::{Again, Layout, Open, Speeds};
+
+/// What one device does, and which part it has of each argument and result, where that is not all.
+pub(crate) struct Local {
+    pub(crate) program: Program,
+    pub(crate) inputs: Vec<Option<Split>>,
+    pub(crate) outputs: Vec<Option<Split>>,
+    /// Loops and branches whose condition is the same on all devices because the program says so, by their first body.
+    pub(crate) shared: BTreeSet<usize>,
+}
+
+/// What each device does of `program`, for which `device` says how fast devices are.
+pub(crate) fn partition(program: &Program, options: &Options, device: Option<&DeviceTarget>) -> Result<Local, Error> {
+    let mut program = flat(program)?;
+    // One may be in another's definition.
+    loop {
+        let places = over_devices(&program);
+        if places.is_empty() {
+            break;
+        }
+        take_apart(&mut program, &places);
+    }
+    let mut grid = grid(&program)?;
+    let speeds = Speeds::of(device);
+    let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
+    let layout = loop {
+        let mut layout = Layout::new(&program, &grid, &open)?;
+        match layout.settle(&grid, &speeds) {
+            Ok(()) => break layout,
+            Err(Again::Axis(axis, size)) => grid.divide(axis, size),
+            Err(Again::Composites(places)) => take_apart(&mut program, &places),
+        }
+    };
+    let split = |class: &usize| grid.split(&layout.classes[*class].spec);
+    let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
+    let (inputs, outputs) = (args.map(|class| split(&class)).collect(), layout.results.iter().map(split).collect());
+    let (program, shared) = lower::lower(&program, &layout, &grid)?;
+    Ok(Local { program, inputs, outputs, shared })
+}
+
+/// The axes of all shardings that `program` has.
+fn grid(program: &Program) -> Result<Grid, Error> {
+    let main = program.main();
+    let mut shardings: Vec<&Sharding> = main.params.iter().filter_map(|param| param.sharding.as_ref()).collect();
+    shardings.extend(main.results.iter().flatten());
+    let mut more = Vec::new();
+    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+        match &node.op {
+            Op::Constrain(sharding) => shardings.push(sharding),
+            Op::Manual { inputs, outputs, manual, .. } => {
+                shardings.extend(inputs.iter().chain(outputs));
+                more.extend(manual);
+            }
+            _ => {}
+        }
+    }
+    Grid::new(program.partitions, shardings, more)
+}
+
+/// The composites whose definitions have devices do something by themselves or with each other, by body and place in it.
+/// Nothing stands for one of these.
+fn over_devices(program: &Program) -> BTreeSet<(usize, usize)> {
+    let mut found = BTreeSet::new();
+    for (body, of) in program.bodies.iter().enumerate() {
+        for (nth, node) in of.nodes.iter().enumerate() {
+            if let Op::Composite(Composite { function, .. }) = node.op {
+                visit(program, &[program.functions[function].body], &mut |op| {
+                    if matches!(op, Op::Manual { .. } | Op::Exchange(_) | Op::PartitionId) {
+                        found.insert((body, nth));
+                    }
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Puts the definitions of the composites at `places`, by body and place in it, where they are.
+fn take_apart(program: &mut Program, places: &BTreeSet<(usize, usize)>) {
+    let mut names = HashMap::new();
+    // The last first, so that the places of the others stay.
+    for (body, nth) in places.iter().rev() {
+        let node = program.bodies[*body].nodes[*nth].clone();
+        if let Op::Composite(Composite { function, .. }) = node.op {
+            let (nodes, same) = definition(program, &node, function);
+            program.bodies[*body].nodes.splice(*nth..=*nth, nodes);
+            names.extend(same);
+        }
+    }
+    let bodies: Vec<usize> = program.functions.iter().map(|function| function.body).collect();
+    rename(program, &bodies, &names);
+}

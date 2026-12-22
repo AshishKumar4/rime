@@ -339,7 +339,7 @@ fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u
     // In one order on all devices, as the steps are.
     let mut groups: Vec<&Vec<u32>> = Vec::new();
     for_each(&compiled.steps, &mut |step| {
-        if let Action::Exchange(exchange) = &step.action {
+        if let Action::Exchange(exchange, _) = &step.action {
             for group in exchange.groups.iter().filter(|group| group.len() > 1) {
                 if !groups.contains(&group) {
                     groups.push(group);
@@ -429,10 +429,10 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => launch(step, (self.kernel)(kernel), kernel, &reads, &writes)?,
-                Action::Exchange(what) => {
-                    let pairs = operation.reads.iter().zip(&operation.writes);
-                    let pairs = pairs.filter_map(|(from, to)| Some((*from, values[*from]?, *to, values[*to]?)));
-                    let pairs: Vec<(usize, Value, usize, Value)> = pairs.collect();
+                Action::Exchange(what, elements) => {
+                    let pairs = elements.iter().zip(operation.reads.iter().zip(&operation.writes));
+                    let pairs = pairs.filter_map(|(of, (from, to))| Some((*of, [(*from, values[*from]?), (*to, values[*to]?)])));
+                    let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
                 Action::Loop { until, own, steps } => {
@@ -459,12 +459,13 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes.
+    /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes, and by what both are
+    /// of.
     fn exchange(
         &self,
         step: &mut Step,
         what: &Exchange,
-        pairs: &[(usize, Value, usize, Value)],
+        pairs: &[(Element, [(usize, Value); 2])],
     ) -> Result<(), RuntimeError> {
         let kind = match &what.kind {
             Kind::AllReduce(by) => Some(Collective::AllReduce(reduction(*by)?)),
@@ -475,14 +476,11 @@ impl Writer<'_> {
         };
         let reduces = matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. });
         let mut seen = Vec::with_capacity(pairs.len());
-        for (from, given, to, got) in pairs {
+        for (element, [from, to]) in pairs {
             // What is only moved is bytes, whatever they are of.
-            let see = |tensor: usize, value: Value| {
-                let element = self.tensors[tensor].shape.element;
-                let (dtype, size) = if reduces { (dtype(element)?, element.bytes() as u64) } else { (BufferDType::U8, 1) };
-                step.view(value, dtype, &[self.bytes(tensor) / size])
-            };
-            seen.push((see(*from, *given)?, see(*to, *got)?));
+            let (dtype, size) = if reduces { (dtype(*element)?, element.bytes() as u64) } else { (BufferDType::U8, 1) };
+            let see = |(tensor, value): &(usize, Value)| step.view(*value, dtype, &[self.bytes(*tensor) / size]);
+            seen.push((see(from)?, see(to)?));
         }
         let group = what.group(self.own);
         let givers = what.givers(group);
@@ -620,8 +618,9 @@ mod tests {
              }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
         );
         let client = Client::new(Box::new(Cuda::open().expect("devices")));
-        // Of a program for four partitions.
-        let options = [0x1a, 2, 0x28, 4];
+        // Of a program for four partitions, whose arguments and results may be split where it does not say how: fields 5,
+        // 12 and 18.
+        let options = [0x1a, 7, 0x28, 4, 0x60, 1, 0x90, 1, 1];
         // Two by two they go their own ways, through a branch and a loop: what the runtime asks of all of them is asked of
         // those that meet. The stand-in could not compute which way that is.
         let pairs = "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, use_global_device_ids, \

@@ -3,7 +3,8 @@
 //! Elementwise operations, broadcasts, transposes, reshapes, slices, concatenations, updates of a part and reductions
 //! all fit one form. A [`Loops`] has [`Part`]s, each a loop over an index space whose steps can be taken in any order.
 //! A step works out some numbers ([`Node`]s) from elements it loads at [`Index`]es, and stores them. A part may also
-//! fold numbers along dimensions of its own ([`Fold`]).
+//! fold numbers along dimensions of its own ([`Fold`]). Where an element goes may be what data says, so that several
+//! steps' go to one place: then they are combined there, by the target's atomic instructions ([`Store::by`]).
 //!
 //! # How they run
 //!
@@ -28,12 +29,13 @@ use crate::codegen::abi::{
     dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::inst::RedOp;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxType,
 };
 use crate::codegen::legalize::{IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::tma::{BufferContract, BufferDType};
+use crate::codegen::tma::{BufferContract, BufferDType, target_reduces_vectors};
 
 /// Threads of a block for a loop of `steps`: whole warps, and eight at most. What is past the last step does nothing.
 const fn threads(steps: u64) -> u64 {
@@ -191,11 +193,24 @@ pub struct Fold {
     pub next: Vec<usize>,
 }
 
+/// An element that a step puts into an output.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Store {
     pub output: usize,
     pub at: Index,
     pub of: usize,
+    /// It is only put there where this is true.
+    pub when: Option<usize>,
+    /// What it is combined with what is there by, whatever other steps put there at the same time. Where there is none
+    /// it takes its place, and of several steps' that go to one place any may be there in the end.
+    pub by: Option<Binary>,
+}
+
+impl Store {
+    /// An element that always takes the place of what is there.
+    pub const fn new(output: usize, at: Index, of: usize) -> Self {
+        Self { output, at, of, when: None, by: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,7 +220,8 @@ pub struct Buffer {
     pub count: u64,
 }
 
-/// What a kernel computes. Together its parts store every element of each output once, but for one that is in place.
+/// What a kernel computes. Together its parts store every element of each output once, but for one that is in place: of
+/// that they may leave out some, and put several into one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Loops {
     pub inputs: Vec<Buffer>,
@@ -259,6 +275,37 @@ pub const fn has_binary(op: Binary, ty: Ty) -> bool {
         }
         Binary::Atan2 | Binary::Power => ty.is_float() && !matches!(ty, Ty::F64),
     }
+}
+
+/// The instruction that combines an element of type `ty` in memory with another by `op` while others do too.
+const fn reduction(op: Binary, ty: Ty) -> Option<RedOp> {
+    Some(match (op, ty) {
+        (Binary::Add, Ty::F32) => RedOp::AddF32,
+        (Binary::Add, Ty::F64) => RedOp::AddF64,
+        (Binary::Add, Ty::S32 | Ty::U32) => RedOp::AddU32,
+        (Binary::Add, Ty::S64 | Ty::U64) => RedOp::AddU64,
+        (Binary::And, Ty::S32 | Ty::U32) => RedOp::AndB32,
+        (Binary::And, Ty::S64 | Ty::U64) => RedOp::AndB64,
+        (Binary::Maximum, Ty::S32) => RedOp::MaxS32,
+        (Binary::Maximum, Ty::S64) => RedOp::MaxS64,
+        (Binary::Maximum, Ty::U32) => RedOp::MaxU32,
+        (Binary::Maximum, Ty::U64) => RedOp::MaxU64,
+        (Binary::Minimum, Ty::S32) => RedOp::MinS32,
+        (Binary::Minimum, Ty::S64) => RedOp::MinS64,
+        (Binary::Minimum, Ty::U32) => RedOp::MinU32,
+        (Binary::Minimum, Ty::U64) => RedOp::MinU64,
+        (Binary::Or, Ty::S32 | Ty::U32) => RedOp::OrB32,
+        (Binary::Or, Ty::S64 | Ty::U64) => RedOp::OrB64,
+        (Binary::Xor, Ty::S32 | Ty::U32) => RedOp::XorB32,
+        (Binary::Xor, Ty::S64 | Ty::U64) => RedOp::XorB64,
+        _ => return None,
+    })
+}
+
+/// Whether a [`Store`] can combine elements of type `ty` by `op`. A sum of floats takes those too small to be normal for
+/// zero, as the target's instruction does.
+pub const fn has_reduction(op: Binary, ty: Ty) -> bool {
+    reduction(op, ty).is_some()
 }
 
 impl Part {
@@ -363,18 +410,13 @@ impl Part {
                 return malformed("a fold starts from what it works out itself");
             }
         }
-        // Those that are different for each step of the fold, which is over when results are stored.
-        let mut inside_fold = vec![false; self.nodes.len()];
-        for (nth, node) in self.nodes.iter().enumerate() {
-            let counts = |at: &Index| at.depends(&|atom| matches!(atom, index::Atom::Dim(dim) if *dim >= self.dims.len()));
-            let own = matches!(node, Node::Count(at) | Node::Load { at, .. } if counts(at));
-            inside_fold[nth] = own || write::operands(node).iter().any(|operand| inside_fold[*operand]);
-        }
-        let ends = |store: &Store| [store.at.starts(), vec![store.of]].concat();
+        // The fold is over when results are stored.
+        let inside_fold = self.turned_by(&|dim| dim >= self.dims.len());
+        let ends = |store: &Store| store.at.starts().into_iter().chain([store.of]).chain(store.when).collect::<Vec<_>>();
         if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
             return malformed("a part stores what is only known inside its fold");
         }
-        for Store { output, at, of } in &self.stores {
+        for Store { output, at, of, when, by } in &self.stores {
             let Some(buffer) = loops.outputs.get(*output) else {
                 return malformed("a part stores to no output");
             };
@@ -384,8 +426,56 @@ impl Part {
             if !inside(at, &self.dims, buffer.count, self.nodes.len()) {
                 return malformed(format!("a part stores {of} outside output {output}"));
             }
+            if when.is_some_and(|when| types.get(when) != Some(&Ty::Pred)) {
+                return malformed(format!("a part stores {of} where what is no truth is true"));
+            }
+            if by.is_some_and(|by| !has_reduction(by, buffer.ty)) {
+                return malformed(format!("a part combines elements of output {output} by {by:?}, which has no instruction"));
+            }
+            if (when.is_some() || by.is_some()) && loops.in_place.iter().all(|(own, _)| own != output) {
+                return malformed(format!("a part leaves elements of output {output} as nothing made them"));
+            }
         }
         Ok(())
+    }
+
+    /// Whether each node may be another when a counter that `is` moves.
+    fn turned_by(&self, is: &impl Fn(usize) -> bool) -> Vec<bool> {
+        let counts = |at: &Index| at.depends(&|atom| matches!(atom, index::Atom::Dim(dim) if is(*dim)));
+        let mut turned: Vec<bool> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let own = match node {
+                Node::Count(at) | Node::Load { at, .. } => counts(at),
+                // What a fold comes to is another for each step of the part.
+                Node::Held(_) => (0..self.dims.len()).any(is),
+                _ => false,
+            };
+            turned.push(own || write::operands(node).iter().any(|operand| turned[*operand]));
+        }
+        turned
+    }
+
+    /// Whether `at` is another place in every step.
+    fn is_apart(&self, at: &Index) -> bool {
+        let turned = self.turned_by(&|dim| dim < self.dims.len());
+        let mut moves = Vec::with_capacity(at.terms.len());
+        for (atom, by) in &at.terms {
+            match atom {
+                index::Atom::Dim(dim) if *dim < self.dims.len() => moves.push((by.unsigned_abs(), self.dims[*dim])),
+                index::Atom::Start(node, _) if turned.get(*node) == Some(&false) => {}
+                _ => return false,
+            }
+        }
+        // Each counter moves it further than all those that move it less do together.
+        moves.retain(|(_, extent)| *extent > 1);
+        moves.sort_unstable();
+        let mut reach = 0u128;
+        moves.len() == self.dims.iter().filter(|extent| **extent > 1).count()
+            && moves.into_iter().all(|(by, extent)| {
+                let before = reach;
+                reach += u128::from(by) * u128::from(extent - 1);
+                u128::from(by) > before
+            })
     }
 
     /// Takes away dimensions of one step, and makes one of neighbours that every index counts through as one.
@@ -432,7 +522,10 @@ impl Loops {
         let stores = |part: &Part| part.stores.iter().any(|store| store.output == output);
         let alone = self.parts.iter().filter(|part| stores(part)).count() == 1;
         self.parts.iter().all(|part| {
-            let own = |at: &Index| alone && part.stores.iter().any(|store| store.output == output && store.at == *at);
+            // All that the part stores there, and not only some of it, has to be the step's own.
+            let mut places = part.stores.iter().filter(|store| store.output == output).map(|store| &store.at);
+            let place = places.next().filter(|place| alone && places.all(|other| other == *place) && part.is_apart(place));
+            let own = |at: &Index| place == Some(at);
             part.nodes.iter().all(|node| !matches!(node, Node::Load { input: from, at } if *from == input && !own(at)))
         })
     }
@@ -461,7 +554,7 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let written = write::write(&loops)?;
+    let written = write::write(&loops, target_reduces_vectors(target))?;
     let threads = threads(written.steps);
     let grid = u32::try_from(written.steps.div_ceil(threads)).ok().filter(|grid| *grid <= CUDA_MAX_GRID_X);
     let grid = grid.ok_or(LoopsError::TooLarge)?;

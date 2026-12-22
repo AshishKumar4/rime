@@ -1,0 +1,445 @@
+//! Which dimensions of an operation's operands and results go together.
+//!
+//! A factor is a range of indices that an operation goes through. A dimension of a tensor is one factor, or several of
+//! which the last changes fastest, or none where a device needs all of it. Devices that each take a part of a factor
+//! each compute a part of the results, or something that all of them together make results of.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::exchange::{Exchange, Kind};
+use crate::number::Element;
+use crate::program::{Binary, Composite, Gather, Node, Op, Program, Scatter, Shape, Value};
+
+/// The factors of each dimension of a tensor.
+pub(super) type Dims = Vec<Vec<usize>>;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rule {
+    pub(super) factors: Vec<Factor>,
+    pub(super) operands: Vec<Dims>,
+    pub(super) results: Vec<Dims>,
+    /// Of a composite that stays whole: the factor of each dimension of the values inside.
+    pub(super) inside: HashMap<Value, Dims>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Factor {
+    pub(super) size: u64,
+    pub(super) role: Role,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    /// Each device computes its part of every tensor that has the factor.
+    Each,
+    /// No result has it: those of all devices are combined, each result by the operation at its place in
+    /// [`combined_by`].
+    Fold,
+    /// Along it, an element is looked up in the one device that has it, and the others have zeros.
+    Look,
+    /// Along it, each device puts what is for its part there, and leaves out the rest.
+    Keep,
+}
+
+impl Rule {
+    fn factor(&mut self, size: u64, role: Role) -> usize {
+        self.factors.push(Factor { size, role });
+        self.factors.len() - 1
+    }
+
+    pub(super) fn tensors(&self) -> impl Iterator<Item = &Dims> {
+        self.operands.iter().chain(&self.results)
+    }
+}
+
+/// The operations by which the results of devices that each fold a part are combined.
+pub(super) fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
+    match node.op {
+        Op::Reduce { body, .. } => reducers(program, body).unwrap_or_default(),
+        Op::Scatter(Scatter { by: Some(by), .. }) => vec![by],
+        // The others have zeros.
+        Op::Gather(_) if program.values[node.results[0]].element == Element::Pred => vec![Binary::Or],
+        _ => vec![Binary::Add; node.results.len()],
+    }
+}
+
+/// The operation that `body` combines each of its pairs of elements by, if that is all it does, and any order will do.
+pub(super) fn reducers(program: &Program, body: usize) -> Option<Vec<Binary>> {
+    let body = &program.bodies[body];
+    let count = body.results.len();
+    let by = |(nth, result): (usize, &Value)| {
+        let node = body.nodes.iter().find(|node| node.results == [*result])?;
+        let pair = [body.args[nth], body.args[nth + count]];
+        let fits = node.operands == pair || node.operands == [pair[1], pair[0]];
+        let Op::Binary(by) = node.op else {
+            return None;
+        };
+        let any_order = matches!(
+            by,
+            Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
+        );
+        // What devices can do among each other.
+        let element = program.values[*result].element;
+        (fits && any_order && crate::exchange::reduced_as(element, by).is_some()).then_some(by)
+    };
+    body.results.iter().enumerate().map(by).collect()
+}
+
+/// The rule of `node`, which has no bodies, or only one that combines elements.
+pub(super) fn rule(program: &Program, node: &Node) -> Rule {
+    let shapes = |values: &[Value]| values.iter().map(|value| &program.values[*value]).collect::<Vec<_>>();
+    let (ins, outs) = (shapes(&node.operands), shapes(&node.results));
+    let mut rule = Rule::default();
+    let none = |shape: &&Shape| vec![Vec::new(); shape.dims.len()];
+    rule.operands = ins.iter().map(none).collect();
+    rule.results = outs.iter().map(none).collect();
+    // One index goes through all of a dimension of size 1, or none.
+    let splits = |size: u64| size > 1;
+    match &node.op {
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Convert | Op::Bitcast
+        | Op::Constrain(_) => {
+            for (dim, size) in outs[0].dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
+                let factor = rule.factor(*size, Role::Each);
+                // Some may be scalars.
+                rule.operands.iter_mut().chain(&mut rule.results).filter(|dims| !dims.is_empty()).for_each(|dims| {
+                    dims[dim].push(factor);
+                });
+            }
+        }
+        Op::Constant(literal) if literal.splat => all_apart(&mut rule, outs[0]),
+        Op::Iota { .. } => all_apart(&mut rule, outs[0]),
+        Op::Broadcast { dims } => {
+            all_apart(&mut rule, outs[0]);
+            for (from, to) in dims.iter().enumerate().filter(|(from, _)| splits(ins[0].dims[*from])) {
+                rule.operands[0][from] = rule.results[0][*to].clone();
+            }
+        }
+        Op::Reshape => reshape(&mut rule, ins[0], outs[0]),
+        Op::Transpose { dims } => {
+            all_apart(&mut rule, outs[0]);
+            for (to, from) in dims.iter().enumerate() {
+                rule.operands[0][*from] = rule.results[0][to].clone();
+            }
+        }
+        // The dimensions that these leave as they are.
+        Op::Slice { .. } | Op::Pad { .. } | Op::Reverse { .. } | Op::DynamicSlice | Op::DynamicUpdateSlice
+        | Op::Concatenate { .. } => {
+            let tensors = match &node.op {
+                Op::Concatenate { .. } => ins.len(),
+                Op::DynamicUpdateSlice => 2,
+                _ => 1,
+            };
+            for (dim, size) in outs[0].dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
+                let same = ins[..tensors].iter().all(|shape| shape.dims[dim] == *size);
+                let as_it_is = match &node.op {
+                    Op::Slice { start, stride } => start[dim] == 0 && stride[dim] == 1,
+                    Op::Pad { low, interior } => low[dim] == 0 && interior[dim] == 0,
+                    Op::Reverse { dims } => !dims.contains(&dim),
+                    Op::Concatenate { dim: along } => *along != dim,
+                    _ => true,
+                };
+                if same && as_it_is {
+                    let factor = rule.factor(*size, Role::Each);
+                    rule.operands[..tensors].iter_mut().chain(&mut rule.results).for_each(|dims| dims[dim].push(factor));
+                }
+            }
+        }
+        Op::Gather(gather) => looks(&mut rule, gather, ins[0], ins[1], outs[0]),
+        Op::Scatter(scatter) => puts(&mut rule, scatter, [ins[0], ins[1], ins[2]]),
+        Op::Sort { dim: along, .. } => {
+            for (dim, size) in outs[0].dims.iter().enumerate().filter(|(dim, size)| dim != along && splits(**size)) {
+                let factor = rule.factor(*size, Role::Each);
+                rule.operands.iter_mut().chain(&mut rule.results).for_each(|dims| dims[dim].push(factor));
+            }
+        }
+        Op::Dot(dot) => {
+            let (a, b) = (&ins[0].dims, &ins[1].dims);
+            let (rows, columns) = dot.free(a.len(), b.len());
+            let pairs = dot.batch.iter().map(|(i, j)| (Some(*i), Some(*j)));
+            let pairs = pairs.chain(rows.iter().map(|i| (Some(*i), None))).chain(columns.iter().map(|j| (None, Some(*j))));
+            for (to, (i, j)) in pairs.enumerate() {
+                let size = outs[0].dims[to];
+                if splits(size) {
+                    let factor = rule.factor(size, Role::Each);
+                    rule.results[0][to].push(factor);
+                    i.into_iter().for_each(|i| rule.operands[0][i].push(factor));
+                    j.into_iter().for_each(|j| rule.operands[1][j].push(factor));
+                }
+            }
+            let adds = crate::exchange::reduced_as(outs[0].element, Binary::Add).is_some();
+            for (i, j) in dot.contract.iter().filter(|(i, _)| adds && splits(a[*i])) {
+                let factor = rule.factor(a[*i], Role::Fold);
+                rule.operands[0][*i].push(factor);
+                rule.operands[1][*j].push(factor);
+            }
+        }
+        Op::Reduce { dims, body } => {
+            let folds = reducers(program, *body).is_some();
+            let mut to = 0;
+            for (dim, size) in ins[0].dims.iter().enumerate() {
+                let folded = dims.contains(&dim);
+                if splits(*size) && (folds || !folded) {
+                    let factor = rule.factor(*size, if folded { Role::Fold } else { Role::Each });
+                    let inputs = outs.len();
+                    rule.operands[..inputs].iter_mut().for_each(|dims| dims[dim].push(factor));
+                    if !folded {
+                        rule.results.iter_mut().for_each(|dims| dims[to].push(factor));
+                    }
+                }
+                to += usize::from(!folded);
+            }
+        }
+        // Devices that do this among each other have the same part along any other axis.
+        Op::Exchange(Exchange { kind, .. }) => {
+            for (nth, shape) in ins.iter().enumerate() {
+                for (dim, size) in shape.dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
+                    let changed = match kind {
+                        Kind::AllReduce(_) | Kind::Permute(_) => false,
+                        Kind::AllGather { dim: along } | Kind::ReduceScatter { dim: along, .. } => *along == dim,
+                        Kind::AllToAll { split, concat } => [*split, *concat].contains(&dim),
+                    };
+                    if !changed {
+                        let factor = rule.factor(*size, Role::Each);
+                        rule.operands[nth][dim].push(factor);
+                        rule.results[nth][dim].push(factor);
+                    }
+                }
+            }
+        }
+        Op::Composite(Composite { function, .. }) => composite(&mut rule, program, *function),
+        _ => {}
+    }
+    rule
+}
+
+/// A factor for each dimension of the one result, which is of `shape`.
+fn all_apart(rule: &mut Rule, shape: &Shape) {
+    for (dim, size) in shape.dims.iter().enumerate().filter(|(_, size)| **size > 1) {
+        let factor = rule.factor(*size, Role::Each);
+        rule.results[0][dim].push(factor);
+    }
+}
+
+/// The parts in which both shapes divide the elements they have in the same order. Where they do not divide each other's,
+/// a device needs all.
+fn reshape(rule: &mut Rule, from: &Shape, to: &Shape) {
+    // After each dimension, how many of its indices there have been.
+    let ends = |shape: &Shape| -> Vec<u64> {
+        let ends = shape.dims.iter().scan(1, |count, size| {
+            *count *= size;
+            Some(*count)
+        });
+        ends.collect()
+    };
+    if from.count() == 0 {
+        return;
+    }
+    let sides = [ends(from), ends(to)];
+    let all: BTreeSet<u64> = sides.iter().flatten().copied().collect();
+    let mut before = 1;
+    for end in all.into_iter().filter(|end| *end > 1) {
+        // One that starts and ends within a dimension on both sides.
+        let start = before;
+        before = end;
+        if !end.is_multiple_of(start) {
+            continue;
+        }
+        let holds = |ends: &Vec<u64>| {
+            let dim = ends.iter().position(|last| *last >= end)?;
+            let first = if dim == 0 { 1 } else { ends[dim - 1] };
+            (first <= start && start.is_multiple_of(first) && ends[dim].is_multiple_of(end)).then_some(dim)
+        };
+        if let (Some(i), Some(j)) = (holds(&sides[0]), holds(&sides[1])) {
+            let factor = rule.factor(end / start, Role::Each);
+            rule.operands[0][i].push(factor);
+            rule.results[0][j].push(factor);
+        }
+    }
+    // A dimension of which only a part is known is not split, as what is missing may be its first, and neither is what it
+    // is on the other side.
+    let sizes: Vec<u64> = rule.factors.iter().map(|factor| factor.size).collect();
+    loop {
+        let of = |dims: &Dims| dims.iter().flatten().copied().collect::<BTreeSet<usize>>();
+        let (inside, outside) = (of(&rule.operands[0]), of(&rule.results[0]));
+        let mut broken = false;
+        for (dims, shape) in [(&mut rule.operands[0], from), (&mut rule.results[0], to)] {
+            for (factors, size) in dims.iter_mut().zip(&shape.dims).filter(|(factors, _)| !factors.is_empty()) {
+                let known = factors.iter().map(|factor| sizes[*factor]).product::<u64>() == *size;
+                if !known || !factors.iter().all(|factor| inside.contains(factor) && outside.contains(factor)) {
+                    factors.clear();
+                    broken = true;
+                }
+            }
+        }
+        if !broken {
+            return;
+        }
+    }
+}
+
+fn looks(rule: &mut Rule, gather: &Gather, of: &Shape, starts: &Shape, to: &Shape) {
+    let mut own: Vec<Option<usize>> = vec![None; to.dims.len()];
+    // One index that is taken along two dimensions of the operand cannot be counted from the first here in both.
+    let belongs = |at: usize| {
+        gather.from.iter().filter(|along| along.start.is_none() && along.size == 1 && along.at == Some(at)).count()
+    };
+    for (dim, at) in gather.starts.iter().enumerate() {
+        if let Some(at) = at.filter(|at| to.dims[*at] > 1 && belongs(*at) < 2) {
+            let factor = rule.factor(to.dims[at], Role::Each);
+            own[at] = Some(factor);
+            rule.operands[1][dim].push(factor);
+            rule.results[0][at].push(factor);
+        }
+    }
+    let folds = crate::exchange::reduced_as(to.element, if to.element == Element::Pred { Binary::Or } else { Binary::Add });
+    for (dim, along) in gather.from.iter().enumerate().filter(|(dim, _)| of.dims[*dim] > 1) {
+        match (along.start, along.at) {
+            // The element that belongs to the start.
+            (None, Some(at)) if along.size == 1 && own[at].is_some() => rule.operands[0][dim].extend(own[at]),
+            // All of it.
+            (None, Some(at)) if along.size == of.dims[dim] => {
+                let factor = rule.factor(along.size, Role::Each);
+                rule.operands[0][dim].push(factor);
+                rule.results[0][at].push(factor);
+            }
+            // Its numbers are compared as signed ones.
+            (Some(_), _) if along.size == 1 && folds.is_some() && starts.element != Element::U64 => {
+                let factor = rule.factor(of.dims[dim], Role::Look);
+                rule.operands[0][dim].push(factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn puts(rule: &mut Rule, scatter: &Scatter, [into, starts, updates]: [&Shape; 3]) {
+    let mut own: Vec<Option<usize>> = vec![None; updates.dims.len()];
+    let belongs = |at: usize| scatter.to.iter().filter(|along| along.start.is_none() && along.at == Some(at)).count();
+    let reduced = scatter.by.is_some_and(|by| crate::exchange::reduced_as(into.element, by).is_some());
+    for (dim, at) in scatter.starts.iter().enumerate() {
+        let Some(at) = at.filter(|at| updates.dims[*at] > 1) else {
+            continue;
+        };
+        // Slices that are each for a row of its own are apart, and any others are combined, if there is a way to.
+        let role = match belongs(at) {
+            1 => Role::Each,
+            0 if reduced => Role::Fold,
+            _ => continue,
+        };
+        let factor = rule.factor(updates.dims[at], role);
+        own[at] = Some(factor);
+        rule.operands[1][dim].push(factor);
+        rule.operands[2][at].push(factor);
+    }
+    for (dim, along) in scatter.to.iter().enumerate().filter(|(dim, _)| into.dims[*dim] > 1) {
+        let whole = into.dims[dim];
+        let factor = match (along.start, along.at) {
+            (None, Some(at)) if own[at].is_some() => own[at],
+            (None, Some(at)) if along.size == whole && belongs(at) == 1 => {
+                let factor = rule.factor(whole, Role::Each);
+                rule.operands[2][at].push(factor);
+                Some(factor)
+            }
+            // Its numbers are counted from the first one here as signed ones.
+            (Some(_), _) if along.size == 1 && starts.element != Element::U64 => Some(rule.factor(whole, Role::Keep)),
+            _ => None,
+        };
+        rule.operands[0][dim].extend(factor);
+        rule.results[0][dim].extend(factor);
+    }
+}
+
+/// The dimensions of a composite's operands and results that its definition computes each element along by itself. Any
+/// other of them would take it apart.
+fn composite(rule: &mut Rule, program: &Program, function: usize) {
+    let body = program.body_of(function);
+    let mut groups = Groups::default();
+    let mut values: Vec<Value> = body.args.clone();
+    for node in &body.nodes {
+        values.extend(&node.results);
+        let own = self::rule(program, node);
+        let known = node.op.bodies().is_empty() || matches!(node.op, Op::Reduce { .. } | Op::Sort { .. });
+        // Bodies in it are computed as they are, with all of what they use from around them.
+        for value in &node.captures {
+            (0..program.values[*value].dims.len()).for_each(|dim| groups.bar((*value, dim)));
+        }
+        let tensors = || node.operands.iter().chain(&node.results).zip(own.tensors());
+        let mut firsts: BTreeMap<usize, (Value, usize)> = BTreeMap::new();
+        for (value, dims) in tensors() {
+            for (dim, factors) in dims.iter().enumerate() {
+                let place = (*value, dim);
+                match factors[..] {
+                    [factor] if known => {
+                        let first = *firsts.entry(factor).or_insert(place);
+                        groups.join(first, place);
+                        // Where it is counted, a device would have to know its part.
+                        let counted = matches!(node.op, Op::Iota { dim: along } if along == dim);
+                        if own.factors[factor].role != Role::Each || counted {
+                            groups.bar(place);
+                        }
+                    }
+                    _ if program.values[*value].dims[dim] > 1 => groups.bar(place),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut factors: BTreeMap<(Value, usize), usize> = BTreeMap::new();
+    let mut inside: HashMap<Value, Dims> = HashMap::new();
+    // One that a tensor has twice cannot be split in both.
+    for value in &values {
+        let rank = program.values[*value].dims.len();
+        let firsts: Vec<_> = (0..rank).map(|dim| groups.first((*value, dim))).collect();
+        for (nth, first) in firsts.iter().enumerate() {
+            if firsts[..nth].contains(first) {
+                groups.bar(*first);
+            }
+        }
+    }
+    for value in values {
+        let dims = program.values[value].dims.clone();
+        let factors = dims.iter().enumerate().map(|(dim, size)| {
+            let first = groups.first((value, dim));
+            if *size == 1 || groups.barred.contains(&first) {
+                return Vec::new();
+            }
+            vec![*factors.entry(first).or_insert_with(|| rule.factor(*size, Role::Each))]
+        });
+        inside.insert(value, factors.collect());
+    }
+    rule.operands = body.args.iter().map(|value| inside[value].clone()).collect();
+    rule.results = body.results.iter().map(|value| inside[value].clone()).collect();
+    rule.inside = inside;
+}
+
+/// Dimensions of values that go together, by the first of them.
+#[derive(Default)]
+struct Groups {
+    before: BTreeMap<(Value, usize), (Value, usize)>,
+    /// The first of those that cannot be split.
+    barred: BTreeSet<(Value, usize)>,
+}
+
+impl Groups {
+    fn first(&self, mut place: (Value, usize)) -> (Value, usize) {
+        while let Some(before) = self.before.get(&place) {
+            place = *before;
+        }
+        place
+    }
+
+    fn join(&mut self, a: (Value, usize), b: (Value, usize)) {
+        let (a, b) = (self.first(a), self.first(b));
+        if a != b {
+            self.before.insert(b, a);
+            if self.barred.remove(&b) {
+                self.barred.insert(a);
+            }
+        }
+    }
+
+    fn bar(&mut self, place: (Value, usize)) {
+        let first = self.first(place);
+        self.barred.insert(first);
+    }
+}

@@ -52,7 +52,7 @@ pub(crate) fn check(program: &Program, main: &Frame, inputs: &[Option<Split>], r
 fn want(frame: &Frame, wanted: &mut HashSet<Value>) {
     for Work { reads, writes, doing } in frame.work.iter().rev() {
         match doing {
-            Doing::Agreed(_) => wanted.extend(reads),
+            Doing::Agreed { shared, .. } if !shared => wanted.extend(reads),
             Doing::Node(_) if writes.iter().any(|value| wanted.contains(value)) => wanted.extend(reads),
             Doing::Loop { turns, body } => {
                 want(body, wanted);
@@ -118,7 +118,8 @@ impl Alike<'_> {
                     };
                     vec![met; writes.len()]
                 }
-                Doing::Agreed(what) => {
+                Doing::Agreed { what, shared: true } => vec![by((0..self.devices).map(|device| what.group(device)))],
+                Doing::Agreed { what, shared: false } => {
                     let own = self.of(reads);
                     let differs = |group: &&Vec<u32>| group.iter().any(|device| own[*device as usize] != own[group[0] as usize]);
                     if let Some(group) = what.groups.iter().find(differs).filter(|_| last) {

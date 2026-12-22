@@ -264,7 +264,7 @@ jobs:
           target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
-          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_shard_map.py "$target/release/librime_pjrt_host.so"
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
 
       - name: Packaging and standalone export tests
         shell: bash

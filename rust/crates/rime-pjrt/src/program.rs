@@ -4,13 +4,15 @@
 //! What this crate does not know is kept as [`Op::Unknown`] by name, and a program that has any is refused as a
 //! whole when it is compiled ([`crate::compile`]), with all of them listed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::Error;
+use crate::composed::{Algorithm, Convolution, Maker, Places, Windows};
 use crate::exchange::{Exchange, Kind, together};
+use crate::flat::rename;
 use crate::number::{Class, Element, Number};
 use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, module};
-use crate::sharding::{Meshes, Sharding};
+use crate::sharding::{Axis, Meshes, Sharding};
 
 /// The extents of a tensor, and what it holds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +22,16 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Checks that a tensor like it can be in memory.
+    fn check(&self) -> Result<(), Error> {
+        let Self { element, dims } = self;
+        let bytes = dims.iter().try_fold(element.bytes() as u64, |n, dim| n.checked_mul(*dim));
+        if bytes.and_then(|bytes| isize::try_from(bytes).ok()).is_none() {
+            return invalid(format!("a tensor of {dims:?} {element} is larger than memory can be"));
+        }
+        Ok(())
+    }
+
     /// The number of elements. That it can be counted was checked when the program was read.
     pub fn count(&self) -> usize {
         self.dims.iter().product::<u64>() as usize
@@ -96,6 +108,9 @@ pub enum Op {
     Unary(Unary),
     Binary(Binary),
     Compare(Compare),
+    /// Of floats, where each has a place: what is no number before or after all others, by its sign, and zero below zero
+    /// before the other.
+    Order(Compare),
     Select,
     Clamp,
     /// The product of the first two and the third, rounded once.
@@ -118,6 +133,11 @@ pub enum Op {
     DynamicUpdateSlice,
     /// The operand, then where slices of it start.
     Gather(Gather),
+    /// The operand, then where slices of it start, then what is put there.
+    Scatter(Scatter),
+    /// The operands, sorted together along a dimension: `body` says of one element of each and another of each, in pairs,
+    /// whether the first come before. Those that are alike stay in their order.
+    Sort { dim: usize, body: usize },
     Dot(Dot),
     /// The inputs, then a start value for each; `body` combines what is so far with one more of each.
     Reduce { dims: Vec<usize>, body: usize },
@@ -132,8 +152,9 @@ pub enum Op {
     Same,
     /// The operand, where it is to be split over devices so.
     Constrain(Sharding),
-    /// `body`, run by each device on its part of each operand, for its part of each result.
-    Manual { body: usize, inputs: Vec<Sharding>, outputs: Vec<Sharding> },
+    /// `body`, run by each device on its part, along the axes `manual`, of each operand, for its part of each result.
+    /// Along other axes it is as any part of the program.
+    Manual { body: usize, inputs: Vec<Sharding>, outputs: Vec<Sharding>, manual: Vec<Axis> },
     Exchange(Exchange),
     /// The number of the device that computes it, among those that run the program together.
     PartitionId,
@@ -149,6 +170,19 @@ pub struct Gather {
     /// The dimension of the result that each dimension of the starts is. The numbers of one start lie along the one that
     /// is none.
     pub starts: Vec<Option<usize>>,
+}
+
+/// Slices put into a tensor, which start where another tensor has it. One that is not inside as a whole is left out as a
+/// whole, as XLA has it and JAX promises; by the text of StableHLO, only its elements outside would be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scatter {
+    /// Where an element of a slice goes, along each dimension of the operand. Its place in the slices is `at`.
+    pub to: Vec<Along>,
+    /// The dimension of the slices that each dimension of the starts is. The numbers of one start lie along the one that
+    /// is none.
+    pub starts: Vec<Option<usize>>,
+    /// What it is combined with what is there by, or none where it takes its place.
+    pub by: Option<Binary>,
 }
 
 /// Where an element is along one dimension: at the sum of what is here.
@@ -299,6 +333,8 @@ struct Builder {
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
+    /// Tensors whose elements are all these bytes.
+    splats: HashMap<Value, Vec<u8>>,
     meshes: Meshes,
     replicas: u32,
     partitions: u32,
@@ -313,7 +349,8 @@ impl Builder {
         let shapes = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
-        Self { module, shapes, known, symbols, values, bodies, open, meshes, replicas: 1, partitions: 1 }
+        let splats = HashMap::new();
+        Self { module, shapes, known, symbols, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -329,6 +366,7 @@ impl Builder {
             Some(_) => invalid(format!("{name} is no count")),
         };
         (self.replicas, self.partitions) = (count("mhlo.num_replicas")?, count("mhlo.num_partitions")?);
+        self.meshes.devices = self.partitions;
         let mut functions = Vec::new();
         for op in ops {
             match self.module.ops[op].name.as_str() {
@@ -356,7 +394,7 @@ impl Builder {
         }
         let main = self.symbols.get("main").copied();
         let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
-        let program = Program {
+        let mut program = Program {
             name: self.attr(root, "sym_name").map_or(Ok("main".into()), |_| self.text(root, "sym_name"))?,
             replicas: self.replicas,
             partitions: self.partitions,
@@ -365,6 +403,7 @@ impl Builder {
             main,
             bodies: self.bodies,
         };
+        own_constants(&mut program);
         program.checked()
     }
 
@@ -420,9 +459,10 @@ impl Builder {
                 let element = Element::from_name(name).filter(|element| element.class() == Class::Signed)?;
                 let read = |bytes| Number::read(element, bytes).int();
                 let mut items: Vec<i64> = dense.bytes.chunks_exact(element.bytes()).map(read).collect();
-                if let ([Some(count)], [one], true) = (&dims[..], &items[..], dense.splat) {
-                    // One integer for each dimension, of which there cannot be many.
-                    items = vec![*one; usize::try_from(*count).ok().filter(|n| *n <= self.module.values.len() + 64)?];
+                if let ([one], true) = (&items[..], dense.splat) {
+                    // One integer or two for each dimension, of which there cannot be many.
+                    let count = dims.iter().try_fold(1u64, |all, size| all.checked_mul((*size)?))?;
+                    items = vec![*one; usize::try_from(count).ok().filter(|n| *n <= self.module.values.len() + 64)?];
                 }
                 Some(items)
             }
@@ -470,11 +510,8 @@ impl Builder {
         let Some(dims) = dims.iter().copied().collect::<Option<Vec<u64>>>() else {
             return Err(Error::unimplemented("tensors whose extents are not known when compiling"));
         };
-        let bytes = dims.iter().try_fold(element.bytes() as u64, |n, dim| n.checked_mul(*dim));
-        if bytes.and_then(|bytes| isize::try_from(bytes).ok()).is_none() {
-            return invalid(format!("a tensor of {dims:?} {element} is larger than memory can be"));
-        }
         let shape = Shape { element, dims };
+        shape.check()?;
         self.known.insert(ty, shape.clone());
         Ok(Some(shape))
     }
@@ -562,7 +599,16 @@ impl Builder {
         };
         for op in ops {
             let node = self.node(*op)?;
-            self.bodies[body].nodes.push(node);
+            let mut nodes = self.composed(*op, node)?;
+            for node in &nodes {
+                let splat = match (&node.op, &node.operands[..]) {
+                    (Op::Constant(literal), _) if literal.splat => Some(literal.bytes.clone()),
+                    (Op::Broadcast { .. }, [of]) => self.splats.get(of).cloned(),
+                    _ => None,
+                };
+                self.splats.extend(splat.map(|bytes| (node.results[0], bytes)));
+            }
+            self.bodies[body].nodes.append(&mut nodes);
         }
         if !matches!(self.module.ops[*last].name.as_str(), "func.return" | "stablehlo.return" | "sdy.return") {
             return invalid(format!("a body ends in {}", self.module.ops[*last].name));
@@ -589,6 +635,151 @@ impl Builder {
         Ok(Node { op: found, operands, results, captures: Vec::new() })
     }
 
+    /// `node`, which `op` was read as, or where that is others put together, those.
+    fn composed(&mut self, op: OpId, node: Node) -> Result<Vec<Node>, Error> {
+        let Op::Unknown(name) = &node.op else {
+            return Ok(vec![node]);
+        };
+        let name = name.clone();
+        let shape = |builder: &Self, value: Value| builder.values[value].clone();
+        let known = self.values.len();
+        let mut done = None;
+        match (name.as_str(), &node.operands[..], &node.results[..]) {
+            ("stablehlo.rng_bit_generator", [state], [after, bits]) => {
+                let algorithm = match self.value(op, "rng_algorithm")? {
+                    Attr::Case(name) if name == "THREE_FRY" => Algorithm::ThreeFry,
+                    // What it is by default is up to whoever runs it, and with XLA this.
+                    Attr::Case(name) if matches!(name.as_str(), "DEFAULT" | "PHILOX") => Algorithm::Philox,
+                    _ => return self.unfit(op, "rng_algorithm"),
+                };
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                done = maker.random(algorithm, *state, [*after, *bits]).then_some(maker.nodes);
+            }
+            ("stablehlo.bitcast_convert", [value], [result]) => {
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                done = maker.resized(*value, *result).then_some(maker.nodes);
+            }
+            ("stablehlo.reduce_window", operands, results) if operands.len() == 2 * results.len() && !results.is_empty() => {
+                let (inputs, inits) = operands.split_at(results.len());
+                let of = shape(self, inputs[0]);
+                let rank = of.dims.len();
+                let sizes = self.integers(op, "window_dimensions")?;
+                let windows = self.moves(op, sizes, ["window_strides", "base_dilations", "window_dilations"])?;
+                let to = windows.as_ref().filter(|windows| windows.size.len() == rank).and_then(|windows| windows.count(&of.dims));
+                let fits = inputs.iter().zip(inits).zip(results).all(|((input, init), result)| {
+                    let (input, result) = (shape(self, *input), shape(self, *result));
+                    input.dims == of.dims
+                        && Some(&result.dims) == to.as_ref()
+                        && [result.element, shape(self, *init).element] == [input.element; 2]
+                        && shape(self, *init).dims.is_empty()
+                });
+                let Some(windows) = windows.filter(|_| fits) else {
+                    return invalid(format!("{name} has windows that do not fit its operands"));
+                };
+                if let Some(other) = self.other_than_each(op) {
+                    return Ok(vec![Node { op: Op::Unknown(format!("{name} by {other}")), ..node }]);
+                }
+                let by = self.combines(op).filter(|by| {
+                    self.splats.get(&inits[0]).is_some_and(|init| is_worth_nothing(of.element, *by, init))
+                });
+                let body = self.region(op, 0)?;
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                maker.window((inputs, inits), &windows, (body, by), results);
+                done = Some(maker.nodes);
+            }
+            ("stablehlo.convolution", [x, kernel], [result]) => {
+                let place = |names: [&str; 3]| -> Result<Places, Error> {
+                    let one = |name: &str| self.integer(op, name).map(|dim| dim as usize);
+                    let spatial = self.integers(op, names[2])?.into_iter().map(|dim| dim as usize).collect();
+                    Ok(Places { first: one(names[0])?, second: one(names[1])?, spatial })
+                };
+                let input = place(["input_batch_dimension", "input_feature_dimension", "input_spatial_dimensions"])?;
+                let output = place(["output_batch_dimension", "output_feature_dimension", "output_spatial_dimensions"])?;
+                let of_kernel =
+                    ["kernel_input_feature_dimension", "kernel_output_feature_dimension", "kernel_spatial_dimensions"];
+                let of_kernel = place(of_kernel)?;
+                let extents = shape(self, *kernel).dims;
+                let sizes = of_kernel.spatial.iter().map(|dim| extents.get(*dim).map_or(0, |size| *size as i64)).collect();
+                let windows = self.moves(op, sizes, ["window_strides", "lhs_dilation", "rhs_dilation"])?;
+                let count = |name: &str| self.integer(op, name).map(|count| u64::try_from(count).unwrap_or(0));
+                let (feature_groups, batch_groups) = (count("feature_group_count")?, count("batch_group_count")?);
+                let reversed = match self.attr(op, "window_reversal").map(|attr| self.truths(attr, input.spatial.len())) {
+                    None => vec![false; input.spatial.len()],
+                    Some(reversed) => reversed.map_or_else(|| self.unfit(op, "window_reversal"), Ok)?,
+                };
+                let fits = reversed.len() == input.spatial.len();
+                let Some(windows) = windows.filter(|windows| fits && windows.size.len() == input.spatial.len()) else {
+                    return invalid(format!("{name} has windows that do not fit its operands"));
+                };
+                let own =
+                    Convolution { input, kernel: of_kernel, output, windows, reversed, feature_groups, batch_groups };
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                if maker.convolution(&own, [*x, *kernel], *result).is_none() {
+                    return invalid(format!("{name} has features or groups that do not fit its operands"));
+                }
+                done = Some(maker.nodes);
+            }
+            _ => {}
+        }
+        // What is in between may be larger than what goes in and comes out.
+        self.values[known..].iter().try_for_each(Shape::check)?;
+        Ok(done.unwrap_or_else(|| vec![node]))
+    }
+
+    /// Windows of `sizes`, with what is said of how they move and how far elements are apart, one after another by `names`.
+    fn moves(&self, op: OpId, sizes: Vec<i64>, names: [&str; 3]) -> Result<Option<Windows>, Error> {
+        let rank = sizes.len();
+        // Where nothing is said, neighbours are next to each other.
+        let steps = names.map(|name| self.integers(op, name).map(|all| if all.is_empty() { vec![1; rank] } else { all }));
+        let [stride, spread, apart] = steps;
+        let all = [sizes, stride?, spread?, apart?].map(|all| {
+            all.into_iter().map(|one| u64::try_from(one).ok().filter(|one| *one > 0)).collect::<Option<Vec<u64>>>()
+        });
+        let padding = self.integers(op, "padding")?;
+        let padding = if padding.is_empty() { vec![0; 2 * rank] } else { padding };
+        let [Some(size), Some(stride), Some(spread), Some(apart)] = all else {
+            return Ok(None);
+        };
+        if [stride.len(), spread.len(), apart.len()] != [rank; 3] || padding.len() != 2 * rank {
+            return Ok(None);
+        }
+        let (low, high) = padding.as_chunks::<2>().0.iter().map(|[low, high]| (*low, *high)).unzip();
+        Ok(Some(Windows { size, stride, spread, apart, low, high }))
+    }
+
+    /// The truth values that an attribute lists, or `count` where it has one for all.
+    fn truths(&self, attr: AttrId, count: usize) -> Option<Vec<bool>> {
+        match &self.module.attrs[attr] {
+            Attr::Integers(items) => Some(items.iter().map(|item| *item != 0).collect()),
+            Attr::Array(items) => {
+                let truth = |item: &AttrId| match &self.module.attrs[*item] {
+                    Attr::Bool(truth) => Some(*truth),
+                    Attr::Integer { value, .. } => Some(*value != 0),
+                    _ => None,
+                };
+                items.iter().map(truth).collect()
+            }
+            Attr::Dense(dense) if dense.splat => Some(vec![*dense.bytes.first()? != 0; count]),
+            Attr::Dense(dense) => Some(dense.bytes.iter().map(|byte| *byte != 0).collect()),
+            _ => None,
+        }
+    }
+
+    /// The first operation in the bodies of `op` that is not done element by element, so that they can be computed for many
+    /// elements at once.
+    fn other_than_each(&self, op: OpId) -> Option<&str> {
+        const EACH: [&str; 7] = ["constant", "compare", "select", "clamp", "convert", "bitcast_convert", "return"];
+        let blocks = self.module.ops[op].regions.concat();
+        let mut inside = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops);
+        let other = inside.find(|op| {
+            let name = &self.module.ops[**op].name;
+            let short = name.strip_prefix("stablehlo.").unwrap_or(name);
+            let known = EACH.contains(&short) || is_nothing(name);
+            !(known || unary(short).is_some() || binary(short).is_some())
+        });
+        other.map(|op| self.module.ops[*op].name.as_str())
+    }
+
     fn op(&mut self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
         let misshapen = || {
             let show = |shapes: &[Shape]| -> Vec<String> {
@@ -603,7 +794,9 @@ impl Builder {
                 "sdy.sharding_constraint" => {
                     let sharding = self.attr(op, "sharding").map(|attr| self.meshes.sharding(&self.module, attr));
                     let sharding = sharding.unwrap_or_else(|| self.unfit(op, "sharding"))?;
-                    if ins == outs { Ok(Op::Constrain(sharding)) } else { misshapen() }
+                    // Of a scalar, there is nothing to say.
+                    let op = if sharding.dims.is_empty() { Op::Same } else { Op::Constrain(sharding) };
+                    if ins == outs { Ok(op) } else { misshapen() }
                 }
                 "sdy.manual_computation" => self.manual(op, ins, outs),
                 _ => Ok(Op::Unknown(name.into())),
@@ -670,11 +863,10 @@ impl Builder {
                     _ => return self.unfit(op, "comparison_direction"),
                 };
                 let order = self.attr(op, "compare_type").map(|attr| &self.module.attrs[attr]);
-                if matches!(order, Some(Attr::Case(order)) if order == "TOTALORDER" || order == "WEAKORDER") {
-                    return Ok(Op::Unknown(format!("{name} in the total order")));
-                }
-                (a == b && *out == Shape { element: Element::Pred, dims: a.dims.clone() })
-                    .then_some(Op::Compare(direction))
+                let total = matches!(order, Some(Attr::Case(order)) if order == "TOTALORDER");
+                let fits = a == b && *out == Shape { element: Element::Pred, dims: a.dims.clone() };
+                let of_floats = a.element.class() == Class::Float;
+                fits.then_some(if total && of_floats { Op::Order(direction) } else { Op::Compare(direction) })
             }
             ("select", [pred, yes, no], [out]) => {
                 let fits = pred.element == Element::Pred && (pred.dims.is_empty() || pred.dims == yes.dims);
@@ -689,7 +881,15 @@ impl Builder {
             }
             ("convert", [from], [to]) if number || from == to => (from.dims == to.dims).then_some(Op::Convert),
             ("bitcast_convert", [from], [to]) => {
-                (from.dims == to.dims && from.element.bytes() == to.element.bytes()).then_some(Op::Bitcast)
+                let bits = [from, to].map(|shape| shape.element.width());
+                let (one, parts) = if bits[0] > bits[1] { (from, to) } else { (to, from) };
+                let count = u64::from(bits[0].max(bits[1]) / bits[0].min(bits[1]));
+                if bits[0] == bits[1] {
+                    (from.dims == to.dims).then_some(Op::Bitcast)
+                } else {
+                    // Several along the last dimension are the bits of one.
+                    (parts.dims == [&one.dims[..], &[count]].concat()).then(|| Op::Unknown(name.into()))
+                }
             }
             ("broadcast_in_dim", [from], [to]) => {
                 let dims = self.dims(op, "broadcast_dimensions", to.dims.len())?;
@@ -732,6 +932,24 @@ impl Builder {
                 (inside && from.element == to.element && are_starts(starts, from)).then_some(Op::DynamicSlice)
             }
             ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
+            ("scatter", [into, starts, updates], [to]) if into == to => {
+                let by = match (self.combines(op), self.is_second(op)) {
+                    (_, true) => None,
+                    (Some(by), _) => Some(by),
+                    _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),
+                };
+                self.scatter(op, into, starts, updates, by)?
+            }
+            ("sort", [first, ..], _) if ins == outs => {
+                let rank = first.dims.len() as i64;
+                let dim = if self.attr(op, "dimension").is_some() { self.integer(op, "dimension")? } else { -1 };
+                let dim = usize::try_from(if dim < 0 { dim + rank } else { dim }).ok().filter(|dim| *dim < rank as usize);
+                if let Some(other) = self.other_than_each(op) {
+                    return Ok(Op::Unknown(format!("{name} by {other}")));
+                }
+                let body = self.region(op, 0)?;
+                dim.filter(|_| ins.iter().all(|shape| shape.dims == first.dims)).map(|dim| Op::Sort { dim, body })
+            }
             ("dynamic_update_slice", [into, from, starts @ ..], [to]) => {
                 let inside = into.dims.len() == from.dims.len() && into.dims.iter().zip(&from.dims).all(|(a, b)| a >= b);
                 (inside && into == to && into.element == from.element && are_starts(starts, into))
@@ -914,6 +1132,57 @@ impl Builder {
         Ok(fits.then_some(Op::Gather(Gather { from: parts, starts: own })))
     }
 
+    fn scatter(
+        &self,
+        op: OpId,
+        into: &Shape,
+        starts: &Shape,
+        updates: &Shape,
+        by: Option<Binary>,
+    ) -> Result<Option<Op>, Error> {
+        let (rank, places) = (into.dims.len(), starts.dims.len());
+        let windows = self.dims(op, "update_window_dims", updates.dims.len())?;
+        let dropped = self.dims(op, "inserted_window_dims", rank)?;
+        let batch = self.dims(op, "input_batching_dims", rank)?;
+        let paired = self.dims(op, "scatter_indices_batching_dims", places)?;
+        let map = self.dims(op, "scatter_dims_to_operand_dims", rank)?;
+        let along = if self.attr(op, "index_vector_dim").is_some() { self.integer(op, "index_vector_dim")? } else { 0 };
+        let Some(along) = usize::try_from(along).ok().filter(|along| *along <= places) else {
+            return Ok(None);
+        };
+        let mut outer = (0..updates.dims.len()).filter(|dim| !windows.contains(dim));
+        let own: Vec<Option<usize>> = (0..places).map(|dim| if dim == along { None } else { outer.next() }).collect();
+        let mut inner = windows.iter().copied();
+        let numbers = starts.dims.get(along).map_or(1, |count| *count);
+        let alike = |dim: Option<usize>, size: u64| dim.is_some_and(|dim| updates.dims[dim] == size);
+        let mut fits = into.element == updates.element
+            && matches!(starts.element.class(), Class::Signed | Class::Unsigned)
+            && windows.is_sorted()
+            && map.len() as u64 == numbers
+            && batch.len() == paired.len()
+            && own.iter().zip(&starts.dims).enumerate().all(|(dim, (own, size))| dim == along || alike(*own, *size));
+        let mut to = Vec::with_capacity(rank);
+        for (dim, whole) in into.dims.iter().enumerate() {
+            let start = map.iter().position(|other| *other == dim);
+            let pair = batch.iter().position(|other| *other == dim).and_then(|nth| paired.get(nth));
+            let at = match pair {
+                Some(place) => own[*place],
+                None if dropped.contains(&dim) => None,
+                None => inner.next(),
+            };
+            let size = if pair.is_some() { 1 } else { at.map_or(1, |at| updates.dims[at]) };
+            fits &= size <= *whole;
+            fits &= if pair.is_some() {
+                start.is_none() && !dropped.contains(&dim) && alike(at, *whole)
+            } else {
+                dropped.contains(&dim) || at.is_some()
+            };
+            to.push(Along { start, at, size });
+        }
+        fits &= outer.next().is_none() && inner.next().is_none();
+        Ok(fits.then_some(Op::Scatter(Scatter { to, starts: own, by })))
+    }
+
     fn dot(&self, op: OpId, a: &Shape, b: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
         let of = |name: &str, shape: &Shape| self.dims(op, name, shape.dims.len());
         let (a_batch, b_batch) = (of("lhs_batching_dimensions", a)?, of("rhs_batching_dimensions", b)?);
@@ -957,23 +1226,18 @@ impl Builder {
             if listed.len() == count { Ok(listed) } else { self.unfit(op, name) }
         };
         let (inputs, outputs) = (shardings("in_shardings", ins.len())?, shardings("out_shardings", outs.len())?);
-        let manual: BTreeSet<&str> = match self.attr(op, "manual_axes").map(|attr| &self.module.attrs[attr]) {
-            Some(Attr::Array(axes)) => axes.iter().filter_map(|axis| match &self.module.attrs[*axis] {
-                Attr::Axis { name, sub: None } | Attr::String(name) => Some(name.as_str()),
-                _ => None,
-            }).collect(),
+        let lists: Vec<AttrId> = ["in_shardings", "out_shardings"].iter().filter_map(|name| self.attr(op, name)).collect();
+        let manual = match self.attr(op, "manual_axes").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Array(axes)) => self.meshes.manual(&self.module, axes, &lists)?,
             _ => return self.unfit(op, "manual_axes"),
         };
-        let axes = inputs.iter().chain(&outputs).flat_map(|sharding| sharding.mesh.axes.axes());
-        let left: BTreeSet<&str> = axes
-            .filter(|(name, size)| *size > 1 && !manual.contains(name.as_str()))
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !left.is_empty() {
-            let left: Vec<&str> = left.into_iter().collect();
-            return Ok(Op::Unknown(format!("sdy.manual_computation that leaves the mesh axes {} out", left.join(", "))));
+        // Within a dimension, a device's own part is of parts next to each other only if the others divide that further.
+        let is_own = |axis: &Axis| manual.iter().any(|own| axis.is_in(*own));
+        let mut dims = inputs.iter().chain(&outputs).flat_map(|sharding| &sharding.dims);
+        if !dims.all(|dim| dim.axes.is_sorted_by_key(|axis| !is_own(axis))) {
+            return self.unfit(op, "manual_axes");
         }
-        Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs })
+        Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs, manual })
     }
 
     /// The operation that combines two elements in the one body of `op`, if that is all it does.
@@ -985,9 +1249,17 @@ impl Builder {
             return None;
         };
         let block = &self.module.blocks[*block];
-        let [one, last] = block.ops[..] else {
+        // Shardings of scalars, which say nothing, may follow.
+        let [one, ref same @ .., last] = block.ops[..] else {
             return None;
         };
+        let mut result = &self.module.ops[one].results;
+        for op in same.iter().map(|op| &self.module.ops[*op]) {
+            if !is_nothing(&op.name) || op.operands != *result {
+                return None;
+            }
+            result = &op.results;
+        }
         let (one, last) = (&self.module.ops[one], &self.module.ops[last]);
         let (by, _) = binary(one.name.strip_prefix("stablehlo.")?)?;
         let commutes = matches!(
@@ -996,7 +1268,17 @@ impl Builder {
         );
         let mut operands = one.operands.clone();
         operands.sort_unstable();
-        (commutes && operands == block.args && last.operands == one.results).then_some(by)
+        (commutes && operands == block.args && last.operands == *result).then_some(by)
+    }
+
+    /// Whether the one body of `op` returns the second of its two arguments.
+    fn is_second(&self, op: OpId) -> bool {
+        let blocks = self.module.ops[op].regions.concat();
+        let [block] = blocks[..] else {
+            return false;
+        };
+        let block = &self.module.blocks[block];
+        matches!((&block.ops[..], &block.args[..]), ([last], [_, second]) if self.module.ops[*last].operands == [*second])
     }
 
     /// Which devices do `op` among each other, in as large groups.
@@ -1017,7 +1299,7 @@ impl Builder {
             return Ok(all());
         }
         let groups = match self.value(op, "replica_groups")? {
-            Attr::Dict(fields) => self.meshes.groups(&self.module, fields, self.partitions)?,
+            Attr::Dict(fields) => self.meshes.groups(&self.module, fields)?,
             Attr::Dense(dense) => {
                 let rows = match &self.module.types[dense.ty] {
                     Type::Tensor { dims, .. } => dims.first().copied().flatten().unwrap_or(0) as usize,
@@ -1051,7 +1333,10 @@ impl Builder {
         }
         let reduction = matches!(name, "all_reduce" | "reduce_scatter").then(|| self.combines(op));
         let Some(by) = reduction.unwrap_or(Some(Binary::Add)) else {
-            return Ok(Some(Op::Unknown(format!("stablehlo.{name} by more than one operation"))));
+            let blocks = self.module.ops[op].regions.concat();
+            let inside = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops);
+            let inside: Vec<&str> = inside.map(|op| self.module.ops[*op].name.as_str()).collect();
+            return Ok(Some(Op::Unknown(format!("stablehlo.{name} by {}", inside.join(", ")))));
         };
         if name == "collective_permute" {
             let pairs = self.integers(op, "source_target_pairs")?;
@@ -1138,19 +1423,49 @@ impl Builder {
                 && *start == Shape::scalar(input.element)
                 && *out == Shape { element: input.element, dims: kept(input) }
         });
-        // Its body is computed for many elements at once, so it can hold only what is done element by element.
-        const EACH: [&str; 5] = ["constant", "compare", "select", "clamp", "convert"];
-        let blocks = self.module.ops[op].regions.concat();
-        let each = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops).find(|op| {
-            let name = &self.module.ops[**op].name;
-            let short = name.strip_prefix("stablehlo.").unwrap_or(name);
-            !(EACH.contains(&short) || short == "return" || unary(short).is_some() || binary(short).is_some())
-        });
-        if let Some(other) = each {
-            return Ok(Some(Op::Unknown(format!("stablehlo.reduce by {}", self.module.ops[*other].name))));
+        if let Some(other) = self.other_than_each(op) {
+            return Ok(Some(Op::Unknown(format!("stablehlo.reduce by {other}"))));
         }
         let body = self.region(op, 0)?;
         Ok(fits.then_some(Op::Reduce { dims, body }))
+    }
+}
+
+/// Whether the operation `name` gives back a scalar that it takes.
+fn is_nothing(name: &str) -> bool {
+    matches!(name, "sdy.sharding_constraint" | "builtin.unrealized_conversion_cast")
+}
+
+/// What changes nothing when it is combined with an element by `by`, if there is such a thing. To add zero to its negative
+/// makes it zero, so of floats it is the negative one.
+pub(crate) fn nothing(element: Element, by: Binary) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; element.bytes()];
+    let val = match (by, element.class()) {
+        (Binary::Add, Class::Float) => Number::Float(-0.0),
+        (Binary::Add, Class::Complex) => Number::Complex(-0.0, -0.0),
+        (Binary::Add | Binary::Or | Binary::Xor, _) => Number::Int(0),
+        (Binary::Multiply, _) => Number::Int(1),
+        (Binary::Maximum, Class::Float) => Number::Float(f64::NEG_INFINITY),
+        (Binary::Minimum, Class::Float) => Number::Float(f64::INFINITY),
+        (Binary::Maximum, Class::Signed | Class::Unsigned) => Number::Int(least(element)),
+        (Binary::Minimum, Class::Signed | Class::Unsigned) => Number::Int(element.most()? as i64),
+        _ => return None,
+    };
+    val.write(element, &mut bytes);
+    Some(bytes)
+}
+
+/// Whether a fold by `by` may start from the element `bytes` any number of times instead of once. Sums may from either zero.
+pub(crate) fn is_worth_nothing(element: Element, by: Binary, bytes: &[u8]) -> bool {
+    let zero = by == Binary::Add && Number::read(element, bytes) == Number::read(element, &vec![0; element.bytes()]);
+    zero || nothing(element, by).is_some_and(|nothing| nothing == bytes)
+}
+
+const fn least(element: Element) -> i64 {
+    match (element.class(), element.bytes()) {
+        (Class::Signed, 8) => i64::MIN,
+        (Class::Signed, bytes) => -(1 << (8 * bytes - 1)),
+        _ => 0,
     }
 }
 
@@ -1160,6 +1475,18 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
         start.dims.is_empty() && matches!(start.element.class(), Class::Signed | Class::Unsigned)
     };
     starts.len() == of.dims.len() && starts.iter().all(is_start)
+}
+
+impl Op {
+    /// The bodies it has, but for those of a function.
+    pub(crate) fn bodies(&self) -> Vec<usize> {
+        match self {
+            Self::While { condition, body } => vec![*condition, *body],
+            Self::Case { bodies } => bodies.clone(),
+            Self::Manual { body, .. } | Self::Reduce { body, .. } | Self::Sort { body, .. } => vec![*body],
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl Dot {
@@ -1278,12 +1605,18 @@ fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
                     }
                     bodies.clone()
                 }
-                Op::Manual { body, inputs, outputs } => {
+                Op::Manual { body, inputs, outputs, manual } => {
                     let parts = |shardings: &[Sharding], of: &[&Shape]| -> Result<Vec<Shape>, Error> {
-                        shardings.iter().zip(of).map(|(sharding, shape)| sharding.part(shape)).collect()
+                        shardings.iter().zip(of).map(|(sharding, shape)| sharding.part(shape, manual)).collect()
                     };
                     let (ins, outs) = (parts(inputs, &ins)?, parts(outputs, &outs)?);
                     fits(*body, &ins.iter().collect::<Vec<_>>(), &outs.iter().collect::<Vec<_>>())?;
+                    vec![*body]
+                }
+                Op::Sort { body, .. } => {
+                    let one = |shape: &&Shape| [Shape::scalar(shape.element), Shape::scalar(shape.element)];
+                    let pairs: Vec<Shape> = ins.iter().flat_map(one).collect();
+                    fits(*body, &pairs.iter().collect::<Vec<_>>(), &[&Shape::scalar(Element::Pred)])?;
                     vec![*body]
                 }
                 Op::Reduce { body, .. } => {
@@ -1305,7 +1638,8 @@ fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
     let shardings = main.params.iter().map(|param| &param.sharding).zip(&body.args);
     for (sharding, value) in shardings.chain(main.results.iter().zip(&body.results)) {
         if let Some(sharding) = sharding {
-            sharding.check(&program.values[*value])?;
+            let axes: Vec<Axis> = sharding.axes().collect();
+            sharding.part(&program.values[*value], &axes)?;
         }
     }
     for (param, arg) in main.params.iter().zip(&body.args) {
@@ -1331,6 +1665,39 @@ fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
     if order.len() == within.len() { Ok(order) } else { invalid("a function calls itself") }
 }
 
+/// Gives what reductions and sorts compute constants of its own, where it uses those around it: it is computed for many
+/// elements at once, apart from anything else.
+fn own_constants(program: &mut Program) {
+    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+    let of = |node: &Node| match &node.op {
+        Op::Constant(literal) => Some((node.results[0], literal.clone())),
+        _ => None,
+    };
+    let constants: HashMap<Value, Literal> = nodes.clone().filter_map(of).collect();
+    let apart = |node: &Node| match node.op {
+        Op::Reduce { body, .. } | Op::Sort { body, .. } => Some(body),
+        _ => None,
+    };
+    let apart: Vec<usize> = nodes.filter_map(apart).collect();
+    for body in apart {
+        let own = &program.bodies[body];
+        let inside: HashSet<Value> = own.nodes.iter().flat_map(|node| &node.results).copied().collect();
+        let used: BTreeSet<Value> = own.nodes.iter().flat_map(|node| &node.operands).chain(&own.results).copied().collect();
+        let mut same = HashMap::new();
+        let mut nodes = Vec::new();
+        for value in used.into_iter().filter(|value| !inside.contains(value)) {
+            if let Some(literal) = constants.get(&value) {
+                program.values.push(program.values[value].clone());
+                let new = program.values.len() - 1;
+                same.insert(value, new);
+                nodes.push(Node { op: Op::Constant(literal.clone()), results: vec![new], ..Node::default() });
+            }
+        }
+        rename(program, &[body], &same);
+        program.bodies[body].nodes.splice(0..0, nodes);
+    }
+}
+
 /// Finds what the bodies of each operation use of the values around it. `order` has every body before those inside.
 fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
     let mut free: Vec<BTreeSet<Value>> = vec![BTreeSet::new(); program.bodies.len()];
@@ -1344,8 +1711,9 @@ fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
                     node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
                     BTreeSet::new()
                 }
-                Op::Reduce { body, .. } if !free[*body].is_empty() => {
-                    node.op = Op::Unknown("stablehlo.reduce that uses values from around it".into());
+                Op::Reduce { body, .. } | Op::Sort { body, .. } if !free[*body].is_empty() => {
+                    let name = if matches!(node.op, Op::Sort { .. }) { "sort" } else { "reduce" };
+                    node.op = Op::Unknown(format!("stablehlo.{name} that uses values from around it"));
                     BTreeSet::new()
                 }
                 _ => BTreeSet::new(),
@@ -1430,8 +1798,22 @@ mod tests {
 
     #[test]
     fn what_has_no_meaning_is_named() {
-        let program = with("tensor<4xf32>", "%r = \"stablehlo.sort\"(%a) ({ }) : (tensor<4xf32>) -> tensor<4xf32>");
-        assert_eq!(program.expect("a module").unknown(), ["stablehlo.sort"]);
+        let program = with("tensor<4x4xf32>", "%r = \"stablehlo.cholesky\"(%a) : (tensor<4x4xf32>) -> tensor<4x4xf32>");
+        assert_eq!(program.expect("a module").unknown(), ["stablehlo.cholesky"]);
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
+        // Windows an exabyte apart, of which two are inside.
+        let windows = |by: i64| {
+            let attrs = format!("window_dimensions = array<i64: 1>, window_strides = array<i64: {by}>, padding = dense<[[0, {by}]]>");
+            let sum = "^bb0(%p: tensor<f32>, %q: tensor<f32>): %s = \"stablehlo.add\"(%p, %q) : (tensor<f32>, tensor<f32>) -> tensor<f32> \
+                       \"stablehlo.return\"(%s) : (tensor<f32>) -> ()";
+            let zero = "%z = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>";
+            let ty = "(tensor<1xf32>, tensor<f32>) -> tensor<2xf32>";
+            with("tensor<1xf32>", &format!(
+                "{zero}\n %w = \"stablehlo.reduce_window\"(%a, %z) <{{{attrs} : tensor<1x2xi64>}}> ({{ {sum} }}) : {ty}\n \
+                 %r = \"stablehlo.negate\"(%a) : (tensor<1xf32>) -> tensor<1xf32>"
+            ))
+        };
+        assert!(windows(1).is_ok());
+        assert!(windows(1 << 62).is_err());
     }
 }

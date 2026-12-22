@@ -140,7 +140,7 @@ impl HostProgram {
             let results: Vec<Bytes> = match &step.action {
                 Action::Define(node) => eval::node(program, node, ins, peers)?,
                 Action::Copy => ins,
-                Action::Launch(_) | Action::Zero | Action::Exchange(_) | Action::Loop { .. } => {
+                Action::Launch(_) | Action::Zero | Action::Exchange(..) | Action::Loop { .. } => {
                     return Err(Error::internal("the host was given a program for a device"));
                 }
             };

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rime_facts::TargetSm;
 
 use super::*;
-use crate::codegen::inst::{Addr, Operand, PtxInst, PtxStmt, Reg, ScalarOp, SpecialReg};
+use crate::codegen::inst::{Addr, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, SpecialReg};
 use crate::codegen::machine::eval_scalar;
 use crate::codegen::rows::ptx_eval::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 
@@ -29,6 +29,30 @@ fn scalar(op: ScalarOp, args: [u64; 3]) -> u64 {
         other => panic!("{other:?} is not one of a loop's"),
     };
     val.to_bits().into()
+}
+
+/// What `op` makes of an element in memory and another.
+fn reduced(op: RedOp, old: u64, new: u64) -> u64 {
+    let words = [old, new].map(|bits| bits as u32);
+    let ([a, b], [c, d]) = (words, words.map(|bits| bits as i32));
+    let (x, y) = (old as i64, new as i64);
+    match op {
+        RedOp::AddF32 => (f32::from_bits(a) + f32::from_bits(b)).to_bits().into(),
+        RedOp::AddF64 => (f64::from_bits(old) + f64::from_bits(new)).to_bits(),
+        RedOp::AddU32 => a.wrapping_add(b).into(),
+        RedOp::AddU64 => old.wrapping_add(new),
+        RedOp::AndB32 | RedOp::AndB64 => old & new,
+        RedOp::MaxS32 => (c.max(d) as u32).into(),
+        RedOp::MaxS64 => x.max(y) as u64,
+        RedOp::MaxU32 => a.max(b).into(),
+        RedOp::MaxU64 => old.max(new),
+        RedOp::MinS32 => (c.min(d) as u32).into(),
+        RedOp::MinS64 => x.min(y) as u64,
+        RedOp::MinU32 => a.min(b).into(),
+        RedOp::MinU64 => old.min(new),
+        RedOp::OrB32 | RedOp::OrB64 => old | new,
+        RedOp::XorB32 | RedOp::XorB64 => old ^ new,
+    }
 }
 
 /// Runs every thread of the kernel for `loops`, one after the other, on buffers that start `shift` bytes past an
@@ -110,6 +134,16 @@ fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
                         memory[buffer][offset + nth * bytes..][..bytes].copy_from_slice(&val[..bytes]);
                     }
                 }
+                PtxInst::RedGlobal { op, addr, src } => {
+                    let bytes = op.bytes() as usize;
+                    let (buffer, offset) = place(addr, bytes * src.len(), &registers);
+                    for (own, val) in memory[buffer][offset..].chunks_exact_mut(bytes).zip(src) {
+                        let mut old = [0; 8];
+                        old[..bytes].copy_from_slice(own);
+                        let sum = reduced(*op, u64::from_le_bytes(old), get(val, &registers));
+                        own.copy_from_slice(&sum.to_le_bytes()[..bytes]);
+                    }
+                }
                 PtxInst::Unpack { dst, src } => {
                     let word = registers[src];
                     for (nth, half) in dst.iter().enumerate() {
@@ -149,7 +183,7 @@ fn load(input: usize, at: Index) -> Node {
 fn each(dims: &[u64], nodes: Vec<Node>) -> Part {
     let at = (0..dims.len()).fold(Index::default(), |at, dim| at.times(dims[dim] as i64).plus(&Index::dim(dim)));
     let of = nodes.len() - 1;
-    Part { dims: dims.to_vec(), nodes, fold: None, stores: vec![Store { output: 0, at, of }] }
+    Part { dims: dims.to_vec(), nodes, fold: None, stores: vec![Store::new(0, at, of)] }
 }
 
 fn one(inputs: Vec<Buffer>, output: Buffer, part: Part) -> Loops {
@@ -344,7 +378,7 @@ fn folds_go_over_every_element_once() {
         let extents: Vec<u64> = kept.iter().map(|dim| dims[*dim]).collect();
         let count: u64 = extents.iter().product();
         let to = (0..kept.len()).fold(Index::default(), |at, dim| at.times(extents[dim] as i64).plus(&Index::dim(dim)));
-        let store = |output, of| Store { output, at: to.clone(), of };
+        let store = |output, of| Store::new(output, to.clone(), of);
         let fold = Fold { dims: over.iter().map(|dim| dims[*dim]).collect(), inits: vec![0, 1, 2], next: vec![7, 9, 11] };
         let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
         let outputs = vec![buffer(Ty::F32, count); 3];
@@ -372,7 +406,7 @@ fn parts_fill_one_output_and_update_another_in_place() {
         dims: vec![count],
         nodes: vec![load(input, Index::constant(from).plus(&Index::dim(0)))],
         fold: None,
-        stores: vec![Store { output: 0, at: Index::constant(to).plus(&Index::dim(0)), of: 0 }],
+        stores: vec![Store::new(0, Index::constant(to).plus(&Index::dim(0)), 0)],
     };
     let [a, b]: [Vec<f32>; 2] = [0, 100].map(|from| (from..from + 12).map(|val| val as f32).collect());
     let loops = Loops {
@@ -390,7 +424,7 @@ fn parts_fill_one_output_and_update_another_in_place() {
     for ty in [Ty::S32, Ty::S64, Ty::U8] {
         let nodes = vec![load(2, Index::default()), Node::Start { of: 0, most: 9 }, load(1, Index::dim(0))];
         let at = Index::start(1, 9).plus(&Index::dim(0));
-        let part = Part { dims: vec![3], nodes, fold: None, stores: vec![Store { output: 0, at, of: 2 }] };
+        let part = Part { dims: vec![3], nodes, fold: None, stores: vec![Store::new(0, at, 2)] };
         let loops = Loops {
             inputs: vec![buffer(Ty::F32, 12), buffer(Ty::F32, 3), buffer(ty, 1)],
             outputs: vec![buffer(Ty::F32, 12)],
@@ -511,6 +545,105 @@ fn narrow_integers_wrap_and_divide_as_their_type() {
     }
 }
 
+/// Rows of `width` elements that go into one of `rows`, each where an integer of input 1 says, if there is such a row.
+fn scattered(ty: Ty, (rows, width): (u64, u64), count: u64, by: Option<Binary>) -> Loops {
+    let nodes = vec![
+        load(1, Index::dim(0)),
+        Node::Start { of: 0, most: rows - 1 },
+        Node::Convert(Ty::S64, 0),
+        Node::Bitcast(Ty::U64, 2),
+        Node::Const(Ty::U64, rows - 1),
+        Node::Compare(Compare::Le, 3, 4),
+        load(2, Index::dim(0).times(width as i64).plus(&Index::dim(1))),
+    ];
+    let at = Index::start(1, rows - 1).times(width as i64).plus(&Index::dim(1));
+    let store = Store { when: Some(5), by, ..Store::new(0, at, 6) };
+    Loops {
+        inputs: vec![buffer(ty, rows * width), buffer(Ty::S32, count), buffer(ty, count * width)],
+        outputs: vec![buffer(ty, rows * width)],
+        parts: vec![Part { dims: vec![count, width], nodes, fold: None, stores: vec![store] }],
+        in_place: vec![(0, 0)],
+    }
+}
+
+#[test]
+fn elements_that_go_to_one_place_are_combined_there() {
+    let places = [2i32, 0, 2, -1, 4, 5, 2, i32::MIN];
+    let starts: Vec<u8> = places.iter().flat_map(|place| place.to_le_bytes()).collect();
+    let all = [Ty::S32, Ty::S64, Ty::U32, Ty::U64, Ty::F32, Ty::F64, Ty::U8, Ty::Bf16];
+    let ways = [Binary::Add, Binary::And, Binary::Maximum, Binary::Minimum, Binary::Or, Binary::Xor];
+    let mut combined = 0;
+    for (ty, by) in all.into_iter().flat_map(|ty| ways.map(Some).into_iter().chain([None]).map(move |by| (ty, by))) {
+        if by.is_some_and(|by| !has_reduction(by, ty)) {
+            continue;
+        }
+        combined += u32::from(by.is_some());
+        // Rows that fill vectors, and those that do not.
+        for width in [8, 3] {
+            let size = ty.bytes() as usize;
+            let of = |nth: u64| match ty {
+                Ty::F32 => u64::from((nth as f32 - 20.0).to_bits()),
+                Ty::F64 => (nth as f64 - 20.0).to_bits(),
+                _ => (nth as i64 * 37 - 400) as u64,
+            };
+            let vals = |first: u64, count: u64| -> Vec<u8> {
+                (first..first + count).flat_map(|nth| of(nth).to_le_bytes()[..size].to_vec()).collect()
+            };
+            let (into, updates) = (vals(0, 5 * width), vals(7, 8 * width));
+            let mut want = into.clone();
+            let bits = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
+            for (nth, place) in places.iter().enumerate().filter(|(_, place)| (0..5).contains(*place)) {
+                for at in 0..width as usize {
+                    let to = (*place as usize * width as usize + at) * size;
+                    let new = bits(&updates[(nth * width as usize + at) * size..][..size]);
+                    let op = by.and_then(|by| reduction(by, ty));
+                    let val = op.map_or(new, |op| reduced(op, bits(&want[to..to + size]), new));
+                    want[to..to + size].copy_from_slice(&val.to_le_bytes()[..size]);
+                }
+            }
+            let loops = scattered(ty, (5, width), 8, by);
+            for shift in SHIFTS {
+                assert_eq!(run(&loops, &[into.clone(), starts.clone(), updates.clone()], shift)[0], want, "{ty:?} {by:?} {width}");
+            }
+        }
+    }
+    assert_eq!(combined, 2 + 4 * 6);
+}
+
+/// Steps that may go to one place cannot load what is there: another may have been there before.
+#[test]
+fn steps_that_may_meet_do_not_load_what_they_update() {
+    let mut loops = scattered(Ty::F32, (5, 8), 8, None);
+    let part = &mut loops.parts[0];
+    let at = part.stores[0].at.clone();
+    part.nodes.push(load(0, at));
+    part.nodes.push(Node::Binary(Binary::Add, 6, 7));
+    part.stores[0].of = 8;
+    assert!(!loops.can_update(0, 0));
+    assert!(matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_)))));
+    // Nor where a step has a place of its own and puts something into another's too.
+    let own = |nth| Store { by: Some(Binary::Add), ..Store::new(0, Index::dim(0), nth) };
+    let others = Store { at: Index::constant(1).plus(&Index::dim(0).times(-1)), ..own(1) };
+    let both = |stores: Vec<Store>| Loops {
+        inputs: vec![buffer(Ty::F32, 2); 2],
+        outputs: vec![buffer(Ty::F32, 2)],
+        parts: vec![Part { dims: vec![2], nodes: vec![load(0, Index::dim(0)), load(1, Index::dim(0))], fold: None, stores }],
+        in_place: vec![(0, 0)],
+    };
+    assert!(both(vec![own(0), own(1)]).can_update(0, 0));
+    for stores in [vec![own(0), others.clone()], vec![others, own(0)]] {
+        let racing = both(stores);
+        assert!(!racing.can_update(0, 0));
+        assert!(matches!(emit(&racing, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_)))));
+    }
+    // Where one row goes to one place, they may.
+    let part = &mut loops.parts[0];
+    part.nodes[0] = load(1, Index::default());
+    part.dims[0] = 1;
+    assert!(loops.can_update(0, 0));
+    emit(&loops, TargetSm::Sm103a).expect("a kernel");
+}
+
 #[test]
 fn a_step_can_load_what_it_updates() {
     let own = |at: Index| Loops {
@@ -527,7 +660,7 @@ fn a_step_can_load_what_it_updates() {
         assert_eq!(read(&run(&own(Index::dim(0)), &[floats(&vals), floats(&vals)], shift)[0]), want);
     }
     // Zeros go where the old numbers were, and those elsewhere, in either order; and two change places.
-    let of = |output, of| Store { output, at: Index::dim(0), of };
+    let of = |output, of| Store::new(output, Index::dim(0), of);
     let (old, new) = (load(0, Index::dim(0)), load(1, Index::dim(0)));
     let zeros = vec![0f32; 37];
     let others: Vec<f32> = vals.iter().map(|val| -val).collect();
@@ -588,6 +721,18 @@ fn loops_that_make_no_sense_are_refused() {
     };
     assert_eq!([3, 5, 6, 8].map(divided), [false, false, true, true]);
 
+    // Only what was there before can be combined with, or stay; by an instruction there is, where something is true.
+    let sums = || scattered(Ty::F32, (5, 8), 8, Some(Binary::Add));
+    let is_refused = |change: &dyn Fn(&mut Loops)| {
+        let mut loops = sums();
+        change(&mut loops);
+        matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))
+    };
+    assert!(!is_refused(&|_| {}));
+    assert!(is_refused(&|loops| loops.in_place.clear()));
+    assert!(is_refused(&|loops| loops.parts[0].stores[0].by = Some(Binary::Multiply)));
+    assert!(is_refused(&|loops| loops.parts[0].stores[0].when = Some(0)));
+
     // A start is known before the step that names it, and is a number to nothing.
     let s32s = || vec![buffer(Ty::S32, 4)];
     let start = |of| Node::Start { of, most: 3 };
@@ -595,7 +740,7 @@ fn loops_that_make_no_sense_are_refused() {
         let loops = Loops {
             inputs: s32s(),
             outputs: vec![buffer(if of >= 9 { Ty::U64 } else { Ty::S32 }, 1)],
-            parts: vec![Part { dims: vec![1], nodes, fold, stores: vec![Store { output: 0, at: Index::dim(0), of: of % 9 }] }],
+            parts: vec![Part { dims: vec![1], nodes, fold, stores: vec![Store::new(0, Index::dim(0), of % 9)] }],
             in_place: Vec::new(),
         };
         matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))

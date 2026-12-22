@@ -6,7 +6,6 @@ use std::rc::Rc;
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use super::*;
-use rime_algebra::sharding::{DeviceMesh, ShardingSpec};
 
 use crate::Error;
 use crate::compile::{Action, Compiled, Step, Target, Until, compile};
@@ -15,9 +14,9 @@ use crate::exchange::{Exchange, Kind, Peers, Room, together};
 use crate::number::{Number, fused};
 use crate::options::Options;
 use crate::program::{Along, Body, Function, Param};
-use crate::sharding::{Mesh, Sharding};
+use crate::sharding::{Axis, Dim, Sharding};
 
-const B200: DeviceTarget = DeviceTarget {
+pub(crate) const B200: DeviceTarget = DeviceTarget {
     sm_major: 10,
     sm_minor: 0,
     arch_suffix: ArchSuffix::Accelerated,
@@ -47,6 +46,16 @@ fn held(element: Element, val: Number) -> Typed {
     (element, Number::read(element, &bytes))
 }
 
+/// The operation that a loop's is.
+fn own(op: loops::Binary) -> Binary {
+    const BINARY: [Binary; 15] = [
+        Binary::Add, Binary::And, Binary::Atan2, Binary::Divide, Binary::Maximum, Binary::Minimum, Binary::Multiply,
+        Binary::Or, Binary::Power, Binary::Remainder, Binary::ShiftLeft, Binary::ShiftRightArithmetic,
+        Binary::ShiftRightLogical, Binary::Subtract, Binary::Xor,
+    ];
+    BINARY.into_iter().find(|own| binary(*own) == Some(op)).expect("an operation")
+}
+
 struct Turn<'a> {
     part: &'a Part,
     loops: &'a Loops,
@@ -68,11 +77,6 @@ impl Turn<'_> {
             Unary::Not, Unary::Popcnt, Unary::RoundAwayFromZero, Unary::RoundEven, Unary::Rsqrt, Unary::Sign,
             Unary::Sine, Unary::Sqrt, Unary::Tan, Unary::Tanh,
         ];
-        const BINARY: [Binary; 15] = [
-            Binary::Add, Binary::And, Binary::Atan2, Binary::Divide, Binary::Maximum, Binary::Minimum,
-            Binary::Multiply, Binary::Or, Binary::Power, Binary::Remainder, Binary::ShiftLeft,
-            Binary::ShiftRightArithmetic, Binary::ShiftRightLogical, Binary::Subtract, Binary::Xor,
-        ];
         const COMPARE: [Compare; 6] =
             [Compare::Eq, Compare::Ne, Compare::Ge, Compare::Gt, Compare::Le, Compare::Lt];
         match &self.part.nodes[nth] {
@@ -93,9 +97,8 @@ impl Turn<'_> {
                 held(if own == Unary::IsFinite { Element::Pred } else { of }, eval::unary(own, of, a))
             }
             loops::Node::Binary(op, a, b) => {
-                let own = BINARY.into_iter().find(|own| binary(*own) == Some(*op)).expect("an operation");
                 let ((of, a), (_, b)) = (self.node(*a), self.node(*b));
-                held(of, eval::binary(own, of, a, b))
+                held(of, eval::binary(own(*op), of, a, b))
             }
             loops::Node::Compare(op, a, b) => {
                 let own = COMPARE.into_iter().find(|own| compare(*own) == *op).expect("an operation");
@@ -133,9 +136,14 @@ fn launch(loops: &Loops, inputs: &[Vec<u8>], outputs: &mut [Vec<u8>]) {
                     turn.held = next.iter().map(|next| turn.node(*next)).collect();
                 });
             }
-            for Store { output, at, of } in &part.stores {
+            for Store { output, at, of, when, by } in &part.stores {
+                if when.is_some_and(|when| turn.node(when).1.int() == 0) {
+                    continue;
+                }
                 let ((of, val), to) = (turn.node(*of), turn.at(at));
-                val.write(of, &mut outputs[*output][to * of.bytes()..][..of.bytes()]);
+                let place = &mut outputs[*output][to * of.bytes()..][..of.bytes()];
+                let val = by.map_or(val, |by| eval::binary(own(by), of, Number::read(of, place), val));
+                val.write(of, place);
             }
         });
     }
@@ -185,12 +193,11 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
-            Action::Exchange(what) => {
+            Action::Exchange(what, elements) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
-                for ((from, mine), to) in reads.iter().zip(&ins).zip(writes) {
-                    let element = compiled.tensors[*from].shape.element;
-                    memory[*to] = exchange(what, element, mine, memory[*to].len(), peer)?;
+                for ((element, mine), to) in elements.iter().zip(&ins).zip(writes) {
+                    memory[*to] = exchange(what, *element, mine, memory[*to].len(), peer)?;
                 }
             }
             Action::Launch(kernel) => {
@@ -225,10 +232,10 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
 }
 
 /// The bytes of some tensors on each device.
-type Held = Vec<Vec<Vec<u8>>>;
+pub(crate) type Held = Vec<Vec<Vec<u8>>>;
 
 /// The results of each device for the arguments of each.
-fn run(compiled: &Compiled, inputs: &Held) -> Held {
+pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
     let ended = Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
@@ -256,22 +263,22 @@ fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
 
 // --- making programs ----------------------------------------------------------------------------
 
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
     /// A number below `limit`.
-    fn below(&mut self, limit: usize) -> usize {
+    pub(crate) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 11) as usize % limit
     }
 
-    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+    pub(crate) fn one<T: Copy>(&mut self, of: &[T]) -> T {
         of[self.below(of.len())]
     }
 
-    fn tensor(&mut self, shape: &Shape) -> Vec<u8> {
+    pub(crate) fn tensor(&mut self, shape: &Shape) -> Vec<u8> {
         let mut bytes = vec![0; shape.bytes()];
         for bytes in bytes.chunks_exact_mut(shape.element.bytes()) {
             let val = self.below(17) as i64 - 8;
@@ -282,9 +289,9 @@ impl Random {
     }
 }
 
-struct Maker {
-    program: Program,
-    random: Random,
+pub(crate) struct Maker {
+    pub(crate) program: Program,
+    pub(crate) random: Random,
     /// The groups that devices may exchange tensors in where operations are added now, each a part of one of these:
     /// those of another group may not be there. None where a program is for one device.
     scope: Vec<Vec<u32>>,
@@ -298,14 +305,21 @@ fn is_inside(group: &[u32], scope: &[Vec<u32>]) -> bool {
     scope.iter().any(|scope| group.iter().all(|device| scope.contains(device)))
 }
 
-/// The four devices of programs that have several, two by two.
-fn mesh() -> Mesh {
-    let axes = DeviceMesh::new(vec![("x".into(), 2), ("y".into(), 2)]).expect("a mesh");
-    Mesh { axes, devices: vec![0, 1, 3, 2] }
+/// The axes of the four devices of programs that have several, two by two.
+const X: Axis = Axis { stride: 2, size: 2 };
+const Y: Axis = Axis { stride: 1, size: 2 };
+
+/// A sharding over them of a tensor that has dimension `dim` of `rank` split over `axes`.
+fn split_along(rank: usize, dim: usize, axes: &[Axis]) -> Sharding {
+    let mut dims = vec![Dim::default(); rank];
+    if let Some(dim) = dims.get_mut(dim) {
+        dim.axes = axes.to_vec();
+    }
+    Sharding { devices: vec![0, 1, 3, 2], dims, replicated: Vec::new() }
 }
 
 impl Maker {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new() };
         let program = Program {
             name: "made".into(),
@@ -319,19 +333,19 @@ impl Maker {
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
 
-    fn value(&mut self, element: Element, dims: &[u64]) -> Value {
+    pub(crate) fn value(&mut self, element: Element, dims: &[u64]) -> Value {
         self.program.values.push(Shape { element, dims: dims.to_vec() });
         self.program.values.len() - 1
     }
 
-    fn param(&mut self, element: Element, dims: &[u64]) -> Value {
+    pub(crate) fn param(&mut self, element: Element, dims: &[u64]) -> Value {
         let value = self.value(element, dims);
         self.program.bodies[0].args.push(value);
         self.program.functions[0].params.push(Param::default());
         value
     }
 
-    fn body(&mut self, args: &[Value]) -> usize {
+    pub(crate) fn body(&mut self, args: &[Value]) -> usize {
         let args = args.iter().map(|arg| self.like(*arg)).collect();
         self.program.bodies.push(Body { args, ..Body::default() });
         self.program.bodies.len() - 1
@@ -342,28 +356,28 @@ impl Maker {
         self.value(element, &dims)
     }
 
-    fn shape(&self, value: Value) -> Shape {
+    pub(crate) fn shape(&self, value: Value) -> Shape {
         self.program.values[value].clone()
     }
 
-    fn op(&mut self, body: usize, op: Op, operands: &[Value], (element, dims): (Element, &[u64])) -> Value {
+    pub(crate) fn op(&mut self, body: usize, op: Op, operands: &[Value], (element, dims): (Element, &[u64])) -> Value {
         let result = self.value(element, dims);
         self.node(body, op, operands, vec![result]);
         result
     }
 
-    fn node(&mut self, body: usize, op: Op, operands: &[Value], results: Vec<Value>) {
+    pub(crate) fn node(&mut self, body: usize, op: Op, operands: &[Value], results: Vec<Value>) {
         let node = Node { op, operands: operands.to_vec(), results, captures: Vec::new() };
         self.program.bodies[body].nodes.push(node);
     }
 
-    fn splat(&mut self, body: usize, element: Element, dims: &[u64], val: i64) -> Value {
+    pub(crate) fn splat(&mut self, body: usize, element: Element, dims: &[u64], val: i64) -> Value {
         let mut bytes = vec![0; element.bytes()];
         Number::Int(val).write(element, &mut bytes);
         self.op(body, Op::Constant(Literal { bytes, splat: true }), &[], (element, dims))
     }
 
-    fn returns(&mut self, results: &[Value]) -> Program {
+    pub(crate) fn returns(&mut self, results: &[Value]) -> Program {
         self.program.bodies[0].results = results.to_vec();
         self.program.functions[0].results = vec![None; results.len()];
         self.program.clone().checked().expect("a program that fits together")
@@ -379,7 +393,7 @@ impl Maker {
         body
     }
 
-    fn reduce(&mut self, body: usize, of: Value, dims: &[usize], op: Binary, init: i64) -> Value {
+    pub(crate) fn reduce(&mut self, body: usize, of: Value, dims: &[usize], op: Binary, init: i64) -> Value {
         let shape = self.shape(of);
         let combine = self.combine(shape.element, op);
         let init = self.splat(body, shape.element, &[], init);
@@ -490,7 +504,7 @@ impl Maker {
     }
 
     /// Adds an operation on some of `pool` to `body`, and its result to `pool`. `depth` bodies may still be nested.
-    fn add(&mut self, body: usize, pool: &mut Vec<Value>, depth: usize) {
+    pub(crate) fn add(&mut self, body: usize, pool: &mut Vec<Value>, depth: usize) {
         if !self.scope.is_empty() && self.random.below(4) == 0 {
             return self.exchange(body, pool);
         }
@@ -500,7 +514,7 @@ impl Maker {
         let calculates = element.is_integer();
         let dim = self.random.below(rank.max(1));
         let own = (element, &dims[..]);
-        let found = match self.random.below(26) {
+        let found = match self.random.below(30) {
             0 if number => {
                 let op = self.random.one(&[Unary::Negate, Unary::Abs]);
                 let op = if element == Element::U8 { Unary::Not } else { op };
@@ -595,14 +609,64 @@ impl Maker {
                 let to = self.random.one(&[Element::S32, Element::U8, Element::F32, Element::Pred, Element::S64]);
                 self.op(body, Op::Convert, &[a], (to, &dims))
             }
-            23 if depth > 0 => return self.nest(body, pool, depth - 1),
+            23 | 29 if depth > 0 => return self.nest(body, pool, depth - 1),
             24 | 25 if rank > 0 => self.gather(body, pool, a, dim),
+            26 | 27 if rank > 0 => self.scatter(body, pool, a, dim),
+            28 if rank > 0 => self.sort(body, pool, a, dim),
             _ if rank > 0 && number => self.op(body, Op::Iota { dim }, &[], own),
             _ => self.splat(body, element, &dims, 1),
         };
         if self.shape(found).count() <= 600 {
             pool.push(found);
         }
+    }
+
+    /// Puts slices into `a` where some integers of `pool` say, inside of it or not: as many of them as a gather of the same
+    /// places finds, which is what goes there but for what is added to it.
+    fn scatter(&mut self, body: usize, pool: &[Value], a: Value, first: usize) -> Value {
+        let Shape { element, dims } = self.shape(a);
+        let slices = self.gather(body, pool, a, first);
+        let node = self.program.bodies[body].nodes.last().expect("a gather");
+        let (Op::Gather(Gather { from, starts }), places) = (node.op.clone(), node.operands[1]) else {
+            unreachable!("a gather is last");
+        };
+        let one = self.splat(body, element, &self.shape(slices).dims, 1);
+        let more = if element == Element::Pred { Op::Binary(Binary::Xor) } else { Op::Binary(Binary::Add) };
+        let updates = self.like(slices);
+        self.node(body, more, &[slices, one], vec![updates]);
+        // Some starts are below zero, or too large.
+        let Shape { element: of, dims: own } = self.shape(places);
+        let by = self.random.below(3) as i64;
+        let by = self.splat(body, of, &own, by);
+        let moved = self.op(body, Op::Binary(Binary::Subtract), &[places, by], (of, &own));
+        let by = match element {
+            Element::Pred => self.random.one(&[None, Some(Binary::Or), Some(Binary::And), Some(Binary::Xor)]),
+            Element::F32 => self.random.one(&[None, Some(Binary::Add), Some(Binary::Maximum), Some(Binary::Minimum)]),
+            _ => self.random.one(&[None, Some(Binary::Add), Some(Binary::Maximum), Some(Binary::Minimum), Some(Binary::Xor)]),
+        };
+        self.op(body, Op::Scatter(Scatter { to: from, starts, by }), &[a, moved, updates], (element, &dims))
+    }
+
+    /// Sorts `a` along `dim`, with where each of its elements was, and takes some from the start of either.
+    fn sort(&mut self, body: usize, pool: &mut Vec<Value>, a: Value, dim: usize) -> Value {
+        let Shape { element, dims } = self.shape(a);
+        let places = self.op(body, Op::Iota { dim }, &[], (Element::S32, &dims));
+        let less = self.body(&[]);
+        let args = [element, element, Element::S32, Element::S32].map(|element| self.value(element, &[]));
+        let op = self.random.one(&[Compare::Lt, Compare::Gt]);
+        let op = if element == Element::F32 && self.random.below(2) == 0 { Op::Order(op) } else { Op::Compare(op) };
+        let before = self.op(less, op, &args[..2], (Element::Pred, &[]));
+        (self.program.bodies[less].args, self.program.bodies[less].results) = (args.to_vec(), vec![before]);
+        let sorted = [a, places].map(|value| self.like(value));
+        self.node(body, Op::Sort { dim, body: less }, &[a, places], sorted.to_vec());
+        let mut first = dims.clone();
+        first[dim] = 1 + self.random.below(dims[dim] as usize) as u64;
+        if self.random.below(4) == 0 {
+            pool.push(sorted[1]);
+        }
+        let cut = || Op::Slice { start: vec![0; dims.len()], stride: vec![1; dims.len()] };
+        pool.push(self.op(body, cut(), &[sorted[1]], (Element::S32, &first)));
+        self.op(body, cut(), &[sorted[0]], (element, &first))
     }
 
     /// Adds slices of `a` that start where some integers of `pool` say, along `first` and dimensions after it.
@@ -756,15 +820,14 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
         maker.program.partitions = 4;
         // How a tensor of the local extents `dims` is split, and its own.
         let split = |maker: &mut Maker, dims: &[u64]| {
-            let axes: [&[&str]; 4] = [&["x"], &["y"], &["x", "y"], &["y", "x"]];
-            let mut spec = ShardingSpec::replicated(dims.len());
+            let axes: [&[Axis]; 4] = [&[X], &[Y], &[X, Y], &[Y, X]];
             let mut whole = dims.to_vec();
-            if !dims.is_empty() && maker.random.below(3) > 0 {
-                let (dim, axes) = (maker.random.below(dims.len()), maker.random.one(&axes));
-                spec.dims[dim] = axes.iter().map(|axis| (*axis).to_owned()).collect();
-                whole[dim] <<= axes.len();
+            if dims.is_empty() || maker.random.below(3) == 0 {
+                return (split_along(dims.len(), 0, &[]), whole);
             }
-            (Sharding { mesh: mesh(), spec }, whole)
+            let (dim, axes) = (maker.random.below(dims.len()), maker.random.one(&axes));
+            whole[dim] <<= axes.len();
+            (split_along(dims.len(), dim, axes), whole)
         };
         let (mut params, mut inputs, mut local) = (Vec::new(), Vec::new(), Vec::new());
         for nth in 0..3 {
@@ -777,7 +840,7 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
             // It is said of the argument too, or only of that; or each device has all of it, and takes its part.
             maker.program.functions[0].params[nth].sharding = match maker.random.below(3) {
                 0 => Some(sharding.clone()),
-                1 => Some(Sharding { mesh: mesh(), spec: ShardingSpec::replicated(rank) }),
+                1 => Some(split_along(rank, 0, &[])),
                 _ => None,
             };
             inputs.push(sharding);
@@ -800,7 +863,7 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
             outputs.push(sharding);
             wholes.push(maker.value(shape.element, &whole));
         }
-        maker.node(0, Op::Manual { body, inputs, outputs }, &params, wholes.clone());
+        maker.node(0, Op::Manual { body, inputs, outputs, manual: vec![X, Y] }, &params, wholes.clone());
         for param in 0..3 {
             let bytes = maker.shape(params[param]).bytes();
             let free = wholes.iter().enumerate().find(|(nth, value)| {
@@ -812,13 +875,89 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
         let program = maker.returns(&wholes);
         let (compiled, found, want) = both(&program, &mut maker.random);
         assert_eq!(found, want, "seed {seed}: {program:#?}\n{:#?}", compiled.steps);
-        let is_exchange = |step: &Step| matches!(step.action, Action::Exchange(_));
+        let is_exchange = |step: &Step| matches!(step.action, Action::Exchange(..));
         let outside = compiled.steps.iter().filter(|step| is_exchange(step)).count();
         exchanges += outside;
         looped += count(&compiled.steps, &is_exchange) - outside;
     }
     // They are no test if nothing they compute is of use.
     assert!(exchanges > 600 && looped > 40, "{exchanges} {looped}");
+}
+
+/// Every pair of floats of a type is in the order of their bits: those with a sign from the last down, then the others from
+/// zero up. One type has no sign.
+#[test]
+fn small_floats_have_their_places() {
+    use Element::{F4E2M1FN, F8E3M4, F8E4M3, F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2, F8E5M2FNUZ, F8E8M0FNU};
+    for element in [F4E2M1FN, F8E3M4, F8E4M3, F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2, F8E5M2FNUZ, F8E8M0FNU] {
+        let bytes: Vec<u8> = (0..=u8::MAX).take(1 << element.width()).collect();
+        let count = bytes.len() as u64;
+        let mut maker = Maker::new(1);
+        let all = maker.op(0, Op::Constant(Literal { bytes: bytes.clone(), splat: false }), &[], (element, &[count]));
+        let [a, b] = [0, 1].map(|dim| maker.op(0, Op::Broadcast { dims: vec![dim] }, &[all], (element, &[count, count])));
+        let before = maker.op(0, Op::Order(Compare::Lt), &[a, b], (Element::Pred, &[count, count]));
+        let program = maker.returns(&[before]);
+        let (_, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{element}");
+        let signed = if element == F8E8M0FNU { bytes.len() } else { bytes.len() / 2 };
+        let order: Vec<u8> = bytes[signed..].iter().rev().chain(&bytes[..signed]).copied().collect();
+        let place = |bits: usize| order.iter().position(|other| usize::from(*other) == bits);
+        for (nth, before) in want[0][0].iter().enumerate() {
+            let (a, b) = (nth / bytes.len(), nth % bytes.len());
+            assert_eq!(*before != 0, place(a) < place(b), "{element} {a:#x} {b:#x}");
+        }
+    }
+}
+
+/// The bytes of floats below zero, taken for integers, are in the memory of the floats and in another order.
+#[test]
+fn what_devices_reduce_is_of_the_type_that_they_reduce_it_as() {
+    let mut maker = Maker::new(1);
+    maker.program.partitions = 4;
+    let (param, whole) = (maker.param(Element::F32, &[8]), maker.value(Element::S32, &[8]));
+    let own = maker.value(Element::F32, &[2]);
+    let body = maker.body(&[own]);
+    let own = maker.program.bodies[body].args[0];
+    let bits = maker.op(body, Op::Bitcast, &[own], (Element::S32, &[2]));
+    let all = Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: vec![vec![0, 1, 2, 3]] };
+    let most = maker.op(body, Op::Exchange(all), &[bits], (Element::S32, &[2]));
+    maker.program.bodies[body].results = vec![most];
+    let split = vec![split_along(1, 0, &[X, Y])];
+    maker.node(0, Op::Manual { body, inputs: split.clone(), outputs: split, manual: vec![X, Y] }, &[param], vec![whole]);
+    let program = maker.returns(&[whole]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want, "{:#?}", compiled.steps);
+}
+
+/// Small sums are sent together, whatever is computed of them in between; one that needs another's result is not, nor
+/// what is combined in another way or is too large to be worth it.
+#[test]
+fn small_exchanges_that_do_not_need_each_other_are_one() {
+    for (size, calls) in [(4, 3), (4 << 20, 4)] {
+        let mut maker = Maker::new(1);
+        maker.program.partitions = 4;
+        let of = (Element::S32, &[size][..]);
+        let (param, whole) = (maker.param(Element::S32, &[4 * size]), [0; 4].map(|_| maker.value(Element::S32, &[4 * size])));
+        let own = maker.value(Element::S32, &[size]);
+        let body = maker.body(&[own]);
+        let x = maker.program.bodies[body].args[0];
+        let all = |by| Op::Exchange(Exchange { kind: Kind::AllReduce(by), groups: vec![vec![0, 1, 2, 3]] });
+        let sum = maker.op(body, all(Binary::Add), &[x], of);
+        let twice = maker.op(body, Op::Binary(Binary::Add), &[sum, sum], of);
+        let most = maker.op(body, all(Binary::Maximum), &[x], of);
+        let square = maker.op(body, Op::Binary(Binary::Multiply), &[x, x], of);
+        let squares = maker.op(body, all(Binary::Add), &[square], of);
+        let needs = maker.op(body, Op::Binary(Binary::Xor), &[twice, x], of);
+        let last = maker.op(body, all(Binary::Add), &[needs], of);
+        maker.program.bodies[body].results = vec![twice, most, squares, last];
+        let split = |count| vec![split_along(1, 0, &[X, Y]); count];
+        maker.node(0, Op::Manual { body, inputs: split(1), outputs: split(4), manual: vec![X, Y] }, &[param], whole.to_vec());
+        let mut program = maker.returns(&whole);
+        program.functions[0].results = split(4).into_iter().map(Some).collect();
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{:#?}", compiled.steps);
+        assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Exchange(..))), calls);
+    }
 }
 
 /// How often a loop turns, by the number that a device has in its row.
@@ -890,12 +1029,11 @@ fn meeting(limit_by: Limit) -> Program {
     let own = maker.op(body, Op::Reshape, &[ended[1]], (Element::S32, &[1]));
     maker.program.bodies[body].results = vec![own];
     let whole = maker.value(Element::S32, &[4]);
-    let mut spec = ShardingSpec::replicated(1);
-    spec.dims[0] = vec!["x".into(), "y".into()];
-    let inputs = vec![Sharding { mesh: mesh(), spec: ShardingSpec::replicated(0) }];
-    let outputs = vec![Sharding { mesh: mesh(), spec }];
-    maker.node(0, Op::Manual { body, inputs, outputs }, &[param], vec![whole]);
-    maker.returns(&[whole])
+    let (inputs, outputs) = (vec![split_along(0, 0, &[])], vec![split_along(1, 0, &[X, Y])]);
+    maker.node(0, Op::Manual { body, inputs, outputs, manual: vec![X, Y] }, &[param], vec![whole]);
+    let mut program = maker.returns(&[whole]);
+    program.functions[0].results = vec![Some(split_along(1, 0, &[X, Y]))];
+    program
 }
 
 /// That each device comes to an exchange as often as those it meets there is no sign that they go the same way.
@@ -959,21 +1097,6 @@ fn devices_do_not_wait_for_what_never_comes() {
     ] {
         let ended = Room::run(vec![(); 4], |peer, ()| each(&peer));
         assert_eq!(ended.expect_err("an error").code, code);
-    }
-}
-
-/// What only a partitioner could do is refused by name.
-#[test]
-fn tensors_that_are_split_stay_with_the_device_that_has_them() {
-    let read = |name: &str| Program::read(&crate::fixtures::read(&format!("{name}.1.27.3.mixed.mlirbc"))).expect(name);
-    let options = Options { partitions: 8, ..Options::default() };
-    let on = Target { device: Some(B200), devices: (0..8).collect() };
-    for target in [&on, &Target::default()] {
-        let refused = compile(read("sharded"), &options, target).expect_err("an operation on parts of tensors");
-        assert_eq!(refused.code, crate::Code::Unimplemented);
-        assert!(refused.message.contains("dot of (2x16xf32, 16x2xf32)"), "{refused:?}");
-        assert!(compile(read("manual"), &options, target).is_ok());
-        assert!(compile(read("manual"), &Options::default(), target).is_err());
     }
 }
 

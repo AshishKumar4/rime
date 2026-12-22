@@ -30,6 +30,7 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_u32(options.partitions);
     out.write_u64(options.devices.len() as u64);
     options.devices.iter().for_each(|device| out.write_i64(*device));
+    out.write_str(&format!("{:?} {:?}", options.inputs, options.outputs));
     out.write_bool(target.device.is_some());
     if let Some(device) = &target.device {
         out.write_u16(device.sm_major);
@@ -162,8 +163,8 @@ impl Writer<'_> {
             // What these hold has no names of values or functions in it. Those of meshes are part of what they say.
             Op::Constrain(sharding) => self.out.write_str(&format!("constrain {sharding:?}")),
             Op::Exchange(exchange) => self.out.write_str(&format!("{exchange:?}")),
-            Op::Manual { body, inputs, outputs } => {
-                self.out.write_str(&format!("manual {inputs:?} {outputs:?}"));
+            Op::Manual { body, inputs, outputs, manual } => {
+                self.out.write_str(&format!("manual {inputs:?} {outputs:?} {manual:?}"));
                 self.inner(*body);
             }
             Op::Broadcast { dims: to } => {
@@ -198,6 +199,14 @@ impl Writer<'_> {
                 let parts = from.iter().flat_map(|along| [place(along.start), place(along.at), along.size]);
                 self.numbers(parts.collect::<Vec<_>>().into_iter());
                 self.numbers(starts.iter().map(|dim| place(*dim)));
+            }
+            Op::Order(op) => self.out.write_str(&format!("order {op:?}")),
+            // It has no names of values in it either.
+            Op::Scatter(scatter) => self.out.write_str(&format!("{scatter:?}")),
+            Op::Sort { dim, body } => {
+                self.out.write_str("sort");
+                self.out.write_u64(*dim as u64);
+                self.inner(*body);
             }
             Op::Dot(dot) => {
                 self.out.write_str("dot");

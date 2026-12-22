@@ -4,7 +4,7 @@
 use rime_ptx::codegen::certify::EmitError;
 pub use rime_ptx::codegen::loops::{
     Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, MOST_BUFFERS, Node, Part, Store, Ty, Unary, has_binary,
-    has_unary,
+    has_reduction, has_unary,
 };
 
 use crate::XlaError;

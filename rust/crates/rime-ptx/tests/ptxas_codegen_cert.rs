@@ -28,7 +28,7 @@ use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaIsaFamily;
 use rime_ptx::codegen::pipeline::OverlapRule;
 use rime_ptx::codegen::loops::{
-    self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Store, Ty, Unary, has_binary,
+    self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
 };
 use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
@@ -3342,7 +3342,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             nodes.push(Node::Convert(to, 0));
             outputs.push(to);
         }
-        let stores = (0..outputs.len()).map(|nth| Store { output: nth, at: Index::dim(0), of: nth + 2 });
+        let stores = (0..outputs.len()).map(|nth| Store::new(nth, Index::dim(0), nth + 2));
         let count = 70;
         kernels.push((
             format!("loops_{ty:?}"),
@@ -3369,11 +3369,40 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                     dims: vec![rows],
                     nodes,
                     fold: Some(fold),
-                    stores: vec![Store { output: 0, at: Index::dim(0), of: 1 }],
+                    stores: vec![Store::new(0, Index::dim(0), 1)],
                 }],
                 inputs: vec![Buffer { ty, count: rows * columns as u64 }],
                 outputs: vec![Buffer { ty, count: rows }],
                 in_place: Vec::new(),
+            },
+        ));
+    }
+    // Rows that go where integers say, if there is such a place, and are combined there in every way there is.
+    let ways = [Binary::Add, Binary::And, Binary::Maximum, Binary::Minimum, Binary::Or, Binary::Xor];
+    for (ty, by) in TYPES.into_iter().flat_map(|ty| ways.map(Some).into_iter().chain([None]).map(move |by| (ty, by))) {
+        if by.is_some_and(|by| !has_reduction(by, ty)) {
+            continue;
+        }
+        let (rows, width, count) = (100, 64, 37);
+        let nodes = vec![
+            Node::Load { input: 1, at: Index::dim(0) },
+            Node::Start { of: 0, most: rows - 1 },
+            Node::Convert(Ty::S64, 0),
+            Node::Bitcast(Ty::U64, 2),
+            Node::Const(Ty::U64, rows - 1),
+            Node::Compare(Compare::Le, 3, 4),
+            Node::Load { input: 2, at: Index::dim(0).times(width as i64).plus(&Index::dim(1)) },
+        ];
+        let at = Index::start(1, rows - 1).times(width as i64).plus(&Index::dim(1));
+        let store = Store { when: Some(5), by, ..Store::new(0, at, 6) };
+        let whole = Buffer { ty, count: rows * width };
+        kernels.push((
+            format!("loops_scatter_{ty:?}_{by:?}"),
+            Loops {
+                parts: vec![Part { dims: vec![count, width], nodes, fold: None, stores: vec![store] }],
+                inputs: vec![whole, Buffer { ty: Ty::S32, count }, Buffer { ty, count: count * width }],
+                outputs: vec![whole],
+                in_place: vec![(0, 0)],
             },
         ));
     }
@@ -3391,7 +3420,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 dims: vec![some],
                 nodes,
                 fold: None,
-                stores: vec![Store { output: 0, at: Index::dim(0), of: 2 }],
+                stores: vec![Store::new(0, Index::dim(0), 2)],
             }],
             inputs: vec![Buffer { ty: Ty::F32, count: many }, Buffer { ty: Ty::S64, count: 1 }],
             outputs: vec![Buffer { ty: Ty::F32, count: some }],

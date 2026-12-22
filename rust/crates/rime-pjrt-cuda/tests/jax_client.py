@@ -4,14 +4,17 @@
 """
 
 import os
+import sys
 
 os.environ["JAX_PLATFORMS"] = "rime_cuda,cpu"
+sys.path.append(os.path.join(os.path.dirname(__file__), "../../rime-pjrt-host/tests"))
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax._src.interpreters import mlir
+from programs import PROGRAMS
 
 # JAX asks for donation only on platforms that it knows by name.
 mlir._platforms_with_donation.append("rime_cuda")
@@ -205,6 +208,11 @@ same(folded, normal(5, 3, 7, 40), normal(6, 3, 7, 40), by=3e-5)
 same(lambda x: [x.sum(), x.max(), (x * x).mean(1)], normal(7, 3, 5000), by=3e-5)
 
 
+# Orders, scatters, windows and random bits.
+for function, *args in PROGRAMS:
+    same(function, *args, by=3e-5)
+
+
 # Loops whose turns are known, are not, or are none; loops in loops; branches.
 def looped(x, n):
     known = lax.fori_loop(0, 5, lambda i, c: c * 0.5 + i, x)
@@ -285,11 +293,11 @@ same(deep, *layered, by=1e-3)
 
 # What nothing computes is said by name, and leaves the device usable.
 try:
-    jax.jit(jnp.sort)(kept)
+    jax.jit(lax.linalg.cholesky)(np.eye(3, dtype=np.float32))
 except jax.errors.JaxRuntimeError as error:
-    assert "UNIMPLEMENTED" in str(error) and "stablehlo.sort" in str(error), error
+    assert "UNIMPLEMENTED" in str(error) and "stablehlo.cholesky" in str(error), error
 else:
-    raise AssertionError("a sort was compiled")
+    raise AssertionError("a Cholesky decomposition was compiled")
 near(rows(kept, right), x.astype(np.float64) @ right.T.astype(np.float64), 0.5)
 
 # Numbers of 64 bits.

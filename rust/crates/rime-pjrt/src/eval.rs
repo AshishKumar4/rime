@@ -241,6 +241,9 @@ fn compute(
     if let Op::Reduce { dims, body } = op {
         return reduce(program, (dims, *body), of, ins, to);
     }
+    if let Op::Sort { dim, body } = op {
+        return sort(program, (*dim, *body), of, ins);
+    }
     let [to] = to else {
         return Err(Error::internal("an operation has other results than it was read with"));
     };
@@ -268,6 +271,11 @@ fn compute(
         Op::Binary(op) => each(&mut |i| binary(*op, of[0].element, get(0, i), get(1, i))),
         Op::Compare(op) => {
             each(&mut |i| Number::Int(compare(*op, of[0].element, get(0, i), get(1, i)).into()));
+        }
+        Op::Order(op) => {
+            let size = of[0].element.bytes();
+            let place = |n: usize, i: usize| Number::Int(place(of[0].element, &ins[n][i * size..][..size]));
+            each(&mut |i| Number::Int(compare(*op, Element::S64, place(0, i), place(1, i)).into()));
         }
         Op::Convert => each(&mut |i| get(0, i).convert(of[0].element, to.element)),
         Op::Clamp => each(&mut |i| {
@@ -300,6 +308,18 @@ fn compute(
         _ => moves(op, of, ins, to, &mut out)?,
     }
     Ok(vec![out])
+}
+
+/// The place of a float, by its bits, among all there are of its type.
+fn place(element: Element, bytes: &[u8]) -> i64 {
+    let bits = bytes.iter().rev().fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
+    if element == Element::F8E8M0FNU {
+        // It is an exponent, and never below zero.
+        return bits as i64;
+    }
+    let unused = 64 - element.width();
+    let signed = ((bits << unused) as i64) >> unused;
+    if signed < 0 { signed ^ (i64::MAX >> unused) } else { signed }
 }
 
 /// Bytes between neighbours along each dimension of `shape`.
@@ -391,6 +411,35 @@ fn moves(op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> R
                 copy(source.sum(), offset(index, &into));
             });
         }
+        Op::Scatter(scatter) => {
+            out.copy_from_slice(ins[0]);
+            let (element, at, update) = (of[1].element, strides(of[1]), strides(of[2]));
+            let next = scatter.starts.iter().zip(&at).find_map(|(dim, stride)| dim.is_none().then_some(*stride)).unwrap_or(0);
+            indices(&of[2].dims, |index| {
+                let own = |dim: Option<usize>| dim.map_or(0, |dim| index[dim]);
+                let first: usize = scatter.starts.iter().zip(&at).map(|(dim, stride)| own(*dim) as usize * stride).sum();
+                let target = scatter.to.iter().zip(&to.dims).map(|(along, size)| {
+                    let start = along.start.map_or(0, |nth| {
+                        Number::read(element, &ins[1][first + nth * next..][..element.bytes()]).integer(element)
+                    });
+                    // Where the whole slice is inside.
+                    let start = u64::try_from(start).ok().filter(|start| *start <= size - along.size)?;
+                    Some(start + own(along.at))
+                });
+                let Some(target) = target.collect::<Option<Vec<u64>>>() else {
+                    return;
+                };
+                let (source, target) = (offset(index, &update), offset(&target, &into));
+                let new = &ins[2][source..source + size];
+                match scatter.by {
+                    None => out[target..target + size].copy_from_slice(new),
+                    Some(by) => {
+                        let (old, new) = (Number::read(to.element, &out[target..]), Number::read(to.element, new));
+                        binary(by, to.element, old, new).write(to.element, &mut out[target..target + size]);
+                    }
+                }
+            });
+        }
         Op::DynamicUpdateSlice => {
             let start = start(2, &of[1].dims);
             out.copy_from_slice(ins[0]);
@@ -453,6 +502,77 @@ fn dots(dot: &Dot, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) {
     });
 }
 
+/// Computes `body`, all of whose values are scalars, for `count` of each of `args`.
+fn each(program: &Program, body: usize, args: Vec<Vec<u8>>, count: usize) -> Result<Vec<Vec<u8>>, Error> {
+    let body = &program.bodies[body];
+    let shape = |value: &Value| Shape { element: program.values[*value].element, dims: vec![count as u64] };
+    let mut values: HashMap<Value, Vec<u8>> = body.args.iter().copied().zip(args).collect();
+    for node in &body.nodes {
+        let (of, to): (Vec<Shape>, Vec<Shape>) =
+            (node.operands.iter().map(shape).collect(), node.results.iter().map(shape).collect());
+        let ins: Vec<&[u8]> = node.operands.iter().map(|value| &values[value][..]).collect();
+        let op = match &node.op {
+            Op::Constant(one) => &Op::Constant(Literal { bytes: one.bytes.clone(), splat: true }),
+            op => op,
+        };
+        let results = compute(program, op, &of.iter().collect::<Vec<_>>(), &ins, &to.iter().collect::<Vec<_>>())?;
+        values.extend(node.results.iter().copied().zip(results));
+    }
+    Ok(body.results.iter().map(|value| values[value].clone()).collect())
+}
+
+/// Sorts all operands along `dim` by what `body` says of their elements, those that are alike staying in their order.
+fn sort(program: &Program, (dim, body): (usize, usize), of: &[&Shape], ins: &[&[u8]]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut lines = of[0].clone();
+    let count = std::mem::replace(&mut lines.dims[dim], 1) as usize;
+    let strides: Vec<Vec<usize>> = of.iter().map(|shape| strides(shape)).collect();
+    let mut out: Vec<Vec<u8>> = ins.iter().map(|bytes| bytes.to_vec()).collect();
+    let mut failed = None;
+    indices(&lines.dims, |index| {
+        let element = |nth: usize, at: usize| {
+            let first = offset(index, &strides[nth]) + at * strides[nth][dim];
+            first..first + of[nth].element.bytes()
+        };
+        let mut before = |a: usize, b: usize| -> bool {
+            let pair = |nth: usize| [a, b].map(|at| ins[nth][element(nth, at)].to_vec());
+            match each(program, body, (0..ins.len()).flat_map(pair).collect(), 1) {
+                Ok(found) => found[0][0] != 0,
+                Err(why) => {
+                    failed.get_or_insert(why);
+                    false
+                }
+            }
+        };
+        // Runs that are sorted become ones twice as long. What is before nothing, whatever it says, does no harm.
+        let mut order: Vec<usize> = (0..count).collect();
+        let mut run = 1;
+        while run < count {
+            let mut next = Vec::with_capacity(count);
+            for pair in order.chunks(2 * run) {
+                let (mut a, mut b) = pair.split_at(run.min(pair.len()));
+                while let ([first, a_rest @ ..], [second, b_rest @ ..]) = (a, b) {
+                    if before(*second, *first) {
+                        next.push(*second);
+                        b = b_rest;
+                    } else {
+                        next.push(*first);
+                        a = a_rest;
+                    }
+                }
+                next.extend(a.iter().chain(b));
+            }
+            order = next;
+            run *= 2;
+        }
+        for (nth, out) in out.iter_mut().enumerate() {
+            for (to, from) in order.iter().enumerate() {
+                out[element(nth, to)].copy_from_slice(&ins[nth][element(nth, *from)]);
+            }
+        }
+    });
+    failed.map_or(Ok(out), Err)
+}
+
 /// Combines the elements along `dims` with `body`, for all results at once: its scalars stand for vectors with an
 /// element for each.
 fn reduce(
@@ -462,9 +582,7 @@ fn reduce(
     ins: &[&[u8]],
     to: &[&Shape],
 ) -> Result<Vec<Vec<u8>>, Error> {
-    let body = &program.bodies[body];
     let count = to[0].count();
-    let shape = |value: &Value| Shape { element: program.values[*value].element, dims: vec![count as u64] };
     let mut held = Vec::with_capacity(to.len());
     for (to, start) in to.iter().zip(&ins[to.len()..]) {
         held.push(literal(&Literal { bytes: start.to_vec(), splat: true }, to)?);
@@ -489,19 +607,7 @@ fn reduce(
                 });
                 args.push(elements);
             }
-            let mut values: HashMap<Value, Vec<u8>> = body.args.iter().copied().zip(args).collect();
-            for node in &body.nodes {
-                let (of, to): (Vec<Shape>, Vec<Shape>) =
-                    (node.operands.iter().map(shape).collect(), node.results.iter().map(shape).collect());
-                let ins: Vec<&[u8]> = node.operands.iter().map(|value| &values[value][..]).collect();
-                let op = match &node.op {
-                    Op::Constant(one) => &Op::Constant(Literal { bytes: one.bytes.clone(), splat: true }),
-                    op => op,
-                };
-                let results = compute(program, op, &of.iter().collect::<Vec<_>>(), &ins, &to.iter().collect::<Vec<_>>())?;
-                values.extend(node.results.iter().copied().zip(results));
-            }
-            Ok(body.results.iter().map(|value| values[value].clone()).collect())
+            each(program, body, args, count)
         };
         match step() {
             Ok(next) => held = next,

@@ -1,0 +1,836 @@
+//! Operations that are others put together: bits taken for elements of another size, random bits, windows and
+//! convolutions as a program is read, and sorts and scatters where a device has only loops to compute them with.
+//!
+//! What they become computes the same elements, so whatever is known of the others, how they are split over devices and
+//! computed in loops, is known of these too.
+
+use std::collections::HashMap;
+
+use crate::number::{Class, Element, Number};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+
+/// Operations being added to a body.
+pub(crate) struct Maker<'m> {
+    pub(crate) values: &'m mut Vec<Shape>,
+    pub(crate) bodies: &'m mut Vec<Body>,
+    pub(crate) nodes: Vec<Node>,
+}
+
+impl Maker<'_> {
+    fn shape(&self, value: Value) -> Shape {
+        self.values[value].clone()
+    }
+
+    fn op(&mut self, op: Op, operands: &[Value], element: Element, dims: &[u64]) -> Value {
+        self.values.push(Shape { element, dims: dims.to_vec() });
+        let result = self.values.len() - 1;
+        self.nodes.push(Node { op, operands: operands.to_vec(), results: vec![result], captures: Vec::new() });
+        result
+    }
+
+    /// An operation whose result is like its first operand.
+    fn like(&mut self, op: Op, operands: &[Value]) -> Value {
+        let Shape { element, dims } = self.shape(operands[0]);
+        self.op(op, operands, element, &dims)
+    }
+
+    fn binary(&mut self, op: Binary, a: Value, b: Value) -> Value {
+        self.like(Op::Binary(op), &[a, b])
+    }
+
+    /// The first operand and a constant like it.
+    fn by(&mut self, op: Binary, a: Value, b: i64) -> Value {
+        let Shape { element, dims } = self.shape(a);
+        let b = self.all(element, &dims, b);
+        self.binary(op, a, b)
+    }
+
+    fn compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
+        let dims = self.shape(a).dims;
+        self.op(Op::Compare(op), &[a, b], Element::Pred, &dims)
+    }
+
+    fn select(&mut self, pred: Value, yes: Value, no: Value) -> Value {
+        let Shape { element, dims } = self.shape(yes);
+        self.op(Op::Select, &[pred, yes, no], element, &dims)
+    }
+
+    /// A tensor whose elements are all `val`.
+    fn all(&mut self, element: Element, dims: &[u64], val: i64) -> Value {
+        let mut bytes = vec![0; element.bytes()];
+        Number::Int(val).write(element, &mut bytes);
+        self.op(Op::Constant(Literal { bytes, splat: true }), &[], element, dims)
+    }
+
+    fn convert(&mut self, value: Value, element: Element) -> Value {
+        let Shape { element: from, dims } = self.shape(value);
+        if from == element { value } else { self.op(Op::Convert, &[value], element, &dims) }
+    }
+
+    fn bits(&mut self, value: Value, element: Element) -> Value {
+        let Shape { element: from, dims } = self.shape(value);
+        if from == element { value } else { self.op(Op::Bitcast, &[value], element, &dims) }
+    }
+
+    fn reshape(&mut self, value: Value, dims: &[u64]) -> Value {
+        let Shape { element, dims: from } = self.shape(value);
+        if from == dims { value } else { self.op(Op::Reshape, &[value], element, dims) }
+    }
+
+    fn transpose(&mut self, value: Value, order: Vec<usize>) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        if order.is_sorted() {
+            return value;
+        }
+        let to: Vec<u64> = order.iter().map(|dim| dims[*dim]).collect();
+        self.op(Op::Transpose { dims: order }, &[value], element, &to)
+    }
+
+    /// `value` with its dimension `dim` from `start` to `end`.
+    fn slice(&mut self, value: Value, dim: usize, (start, end): (u64, u64)) -> Value {
+        let Shape { element, mut dims } = self.shape(value);
+        if (start, end) == (0, dims[dim]) {
+            return value;
+        }
+        let mut starts = vec![0; dims.len()];
+        starts[dim] = start;
+        dims[dim] = end - start;
+        let stride = vec![1; dims.len()];
+        self.op(Op::Slice { start: starts, stride }, &[value], element, &dims)
+    }
+
+    fn concatenate(&mut self, values: &[Value], dim: usize) -> Value {
+        let Shape { element, mut dims } = self.shape(values[0]);
+        dims[dim] = values.iter().map(|value| self.values[*value].dims[dim]).sum();
+        self.op(Op::Concatenate { dim }, values, element, &dims)
+    }
+
+    /// A scalar as a tensor of the extents `dims`.
+    fn spread(&mut self, scalar: Value, dims: &[u64]) -> Value {
+        let element = self.shape(scalar).element;
+        self.op(Op::Broadcast { dims: Vec::new() }, &[scalar], element, dims)
+    }
+
+    fn iota(&mut self, element: Element, dims: &[u64], dim: usize) -> Value {
+        self.op(Op::Iota { dim }, &[], element, dims)
+    }
+
+    /// Has `result`, a value there is, be what `value` is.
+    fn becomes(&mut self, value: Value, result: Value) {
+        self.nodes.push(Node { op: Op::Reshape, operands: vec![value], results: vec![result], captures: Vec::new() });
+    }
+
+    /// Adds the operations of `body`, all of them on scalars, as operations on tensors of the extents `dims`, for `args`.
+    fn inlined(&mut self, body: usize, args: &[Value], dims: &[u64]) -> Vec<Value> {
+        let Body { args: inside, nodes, results } = self.bodies[body].clone();
+        let mut names: Vec<(Value, Value)> = inside.into_iter().zip(args.iter().copied()).collect();
+        let find = |names: &[(Value, Value)], value: Value| {
+            names.iter().rev().find(|(own, _)| *own == value).map_or(value, |(_, named)| *named)
+        };
+        for node in nodes {
+            let operands: Vec<Value> = node.operands.iter().map(|value| find(&names, *value)).collect();
+            let element = self.shape(node.results[0]).element;
+            let op = match node.op {
+                Op::Constant(one) => Op::Constant(Literal { splat: true, ..one }),
+                op => op,
+            };
+            let result = self.op(op, &operands, element, dims);
+            names.push((node.results[0], result));
+        }
+        results.into_iter().map(|value| find(&names, value)).collect()
+    }
+}
+
+// --- bits ---------------------------------------------------------------------------------------
+
+/// The integers without a sign that have the bits of an `element`, if that is one number.
+const fn unsigned(element: Element) -> Option<Element> {
+    if matches!(element.class(), Class::Pred | Class::Complex) {
+        return None;
+    }
+    match element.width() {
+        2 => Some(Element::U2),
+        4 => Some(Element::U4),
+        8 => Some(Element::U8),
+        16 => Some(Element::U16),
+        32 => Some(Element::U32),
+        64 => Some(Element::U64),
+        _ => None,
+    }
+}
+
+impl Maker<'_> {
+    /// Has `result` be the bits of `value`, where several elements along the last dimension of one are one of the other,
+    /// the first of them its lowest bits. Whether both are of single numbers.
+    pub(crate) fn resized(&mut self, value: Value, result: Value) -> bool {
+        let (of, to) = (self.shape(value), self.shape(result));
+        let (Some(from), Some(into)) = (unsigned(of.element), unsigned(to.element)) else {
+            return false;
+        };
+        let bits = self.bits(value, from);
+        let small = i64::from(from.width().min(into.width()));
+        let count = i64::from(from.width().max(into.width())) / small;
+        let found = if from.width() > into.width() {
+            let own = [&of.dims[..], &[1]].concat();
+            let part = |nth: i64| {
+                let part = self.by(Binary::ShiftRightLogical, bits, nth * small);
+                let part = self.convert(part, into);
+                self.reshape(part, &own)
+            };
+            let parts: Vec<Value> = (0..count).map(part).collect();
+            self.concatenate(&parts, of.dims.len())
+        } else {
+            let mut all = self.all(into, &to.dims, 0);
+            for nth in 0..count {
+                let part = self.slice(bits, to.dims.len(), (nth as u64, nth as u64 + 1));
+                let part = self.reshape(part, &to.dims);
+                let part = self.convert(part, into);
+                let part = self.by(Binary::ShiftLeft, part, nth * small);
+                all = self.binary(Binary::Or, all, part);
+            }
+            all
+        };
+        let found = self.bits(found, to.element);
+        self.becomes(found, result);
+        true
+    }
+}
+
+// --- random bits --------------------------------------------------------------------------------
+
+/// How random bits are made of a key and a counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Algorithm {
+    Philox,
+    ThreeFry,
+}
+
+impl Maker<'_> {
+    /// The low and the high half of integers of 64 bits.
+    fn halves(&mut self, value: Value) -> [Value; 2] {
+        let high = self.by(Binary::ShiftRightLogical, value, 32);
+        [self.convert(value, Element::U32), self.convert(high, Element::U32)]
+    }
+
+    fn whole(&mut self, [low, high]: [Value; 2]) -> Value {
+        let (low, high) = (self.convert(low, Element::U64), self.convert(high, Element::U64));
+        let high = self.by(Binary::ShiftLeft, high, 32);
+        self.binary(Binary::Or, low, high)
+    }
+
+    /// Element `nth` of `state`.
+    fn word(&mut self, state: Value, nth: u64) -> Value {
+        let word = self.slice(state, 0, (nth, nth + 1));
+        self.reshape(word, &[])
+    }
+
+    /// Random bits as XLA makes them (`xla/hlo/builder/lib/prng.cc` and `rng_bit_generator_expander.cc`), so that a key
+    /// gives the same numbers here. `results` are the state after it and the bits. Whether there are any of these types.
+    pub(crate) fn random(&mut self, algorithm: Algorithm, state: Value, results: [Value; 2]) -> bool {
+        let Shape { element, dims } = self.shape(results[1]);
+        let words = &self.shape(state);
+        let counts = match algorithm {
+            Algorithm::Philox => matches!(words.dims[..], [2 | 3]),
+            Algorithm::ThreeFry => words.dims == [2],
+        };
+        let bits = match element.bytes() {
+            1 => Element::U8,
+            2 => Element::U16,
+            4 => Element::U32,
+            _ => Element::U64,
+        };
+        if words.element != Element::U64 || !counts || !element.is_number() || element.bytes() > 8 || element == Element::Pred {
+            return false;
+        }
+        let wide = bits == Element::U64;
+        let key = self.word(state, 0);
+        let (found, rest) = match algorithm {
+            Algorithm::Philox => self.philox(state, key, &dims, wide),
+            Algorithm::ThreeFry => self.three_fry(state, key, &dims, wide),
+        };
+        let found = self.convert(found, bits);
+        let found = self.bits(found, element);
+        self.becomes(found, results[1]);
+        let mut after = vec![self.reshape(key, &[1])];
+        for word in rest {
+            after.push(self.reshape(word, &[1]));
+        }
+        let after = self.concatenate(&after, 0);
+        self.becomes(after, results[0]);
+        true
+    }
+
+    fn philox(&mut self, state: Value, key: Value, dims: &[u64], wide: bool) -> (Value, Vec<Value>) {
+        let long = self.shape(state).dims[0] == 3;
+        let (low, high) = (self.word(state, 1), if long { self.word(state, 2) } else { key });
+        let count: u64 = dims.iter().product();
+        // Four words at a time, each by a counter of its own.
+        let steps = if wide { 2 * count } else { count }.div_ceil(4);
+        let own = [steps];
+        let one = self.by(Binary::Add, high, 1);
+        let next = self.by(Binary::Add, low, steps as i64);
+        let over = self.compare(Compare::Lt, next, low);
+        let next_high = self.select(over, one, high);
+
+        let (first, count_up) = (self.spread(low, &own), self.iota(Element::U64, &own, 0));
+        let lows = self.binary(Binary::Add, first, count_up);
+        let over = self.compare(Compare::Lt, lows, first);
+        let (high, one) = (self.spread(high, &own), self.spread(one, &own));
+        let highs = self.select(over, one, high);
+        let ([a, b], [c, d]) = (self.halves(lows), self.halves(highs));
+        let mut x = [a, b, c, d];
+        let mut keys = self.halves(key);
+        for round in 0..10 {
+            if round > 0 {
+                keys = [(keys[0], 0x9E37_79B9), (keys[1], 0xBB67_AE85)].map(|(key, by)| self.by(Binary::Add, key, by));
+            }
+            let mut product = |value: Value, by: i64| {
+                let value = self.convert(value, Element::U64);
+                let product = self.by(Binary::Multiply, value, by);
+                self.halves(product)
+            };
+            let (first, second) = (product(x[0], 0xD251_1F53), product(x[2], 0xCD9E_8D57));
+            let mut mixed = |high: Value, other: Value, key: Value| {
+                let (key, high) = (self.spread(key, &own), self.binary(Binary::Xor, high, other));
+                self.binary(Binary::Xor, high, key)
+            };
+            x = [mixed(second[1], x[1], keys[0]), second[0], mixed(first[1], x[3], keys[1]), first[0]];
+        }
+        let words = if wide { vec![self.whole([x[0], x[1]]), self.whole([x[2], x[3]])] } else { x.to_vec() };
+        let columns: Vec<Value> = words.iter().map(|word| self.reshape(*word, &[steps, 1])).collect();
+        let all = self.concatenate(&columns, 1);
+        let all = self.reshape(all, &[steps * columns.len() as u64]);
+        let all = self.slice(all, 0, (0, count));
+        (self.reshape(all, dims), if long { vec![next, next_high] } else { vec![next] })
+    }
+
+    fn three_fry(&mut self, state: Value, key: Value, dims: &[u64], wide: bool) -> (Value, Vec<Value>) {
+        // Two words at a time: of 64 bits each is one element, and else the two halves of a dimension.
+        let split = dims.iter().position(|size| size % 2 == 0).unwrap_or_else(|| {
+            let most = dims.iter().max().copied().unwrap_or(1);
+            dims.iter().position(|size| *size == most).unwrap_or(0)
+        });
+        let mut half = if dims.is_empty() { vec![1] } else { dims.to_vec() };
+        if !wide {
+            half[split] = half[split].div_ceil(2);
+        }
+        let start = self.word(state, 1);
+        let mut counter = self.spread(start, &half);
+        let mut stride = 1;
+        for dim in (0..half.len()).rev().filter(|dim| dims.len() > *dim) {
+            if half[dim] > 1 {
+                let own = self.iota(Element::U64, &half, dim);
+                let own = self.by(Binary::Multiply, own, stride);
+                counter = self.binary(Binary::Add, counter, own);
+                stride *= half[dim] as i64;
+            }
+        }
+        let next = self.by(Binary::Add, start, half.iter().product::<u64>() as i64);
+        let [a, b] = self.halves(key);
+        let c = self.binary(Binary::Xor, a, b);
+        let keys = [a, b, self.by(Binary::Xor, c, 0x1BD1_1BDA)].map(|key| self.spread(key, &half));
+        let mut x = self.halves(counter);
+        x = [0, 1].map(|nth| self.binary(Binary::Add, x[nth], keys[nth]));
+        for (four, rotations) in [[13, 15, 26, 6], [17, 29, 16, 24]].into_iter().cycle().take(5).enumerate() {
+            for by in rotations {
+                let sum = self.binary(Binary::Add, x[0], x[1]);
+                let (left, right) = (self.by(Binary::ShiftLeft, x[1], by), self.by(Binary::ShiftRightLogical, x[1], 32 - by));
+                let turned = self.binary(Binary::Or, left, right);
+                x = [sum, self.binary(Binary::Xor, sum, turned)];
+            }
+            let round = four as i64 + 1;
+            let second = self.binary(Binary::Add, x[1], keys[(four + 2) % 3]);
+            x = [self.binary(Binary::Add, x[0], keys[(four + 1) % 3]), self.by(Binary::Add, second, round)];
+        }
+        if wide {
+            let all = self.whole(x);
+            return (self.reshape(all, dims), vec![next]);
+        }
+        if dims.is_empty() {
+            return (self.reshape(x[0], &[]), vec![next]);
+        }
+        let mut apart = half.clone();
+        apart.insert(split + 1, 1);
+        let columns = x.map(|word| self.reshape(word, &apart));
+        let all = self.concatenate(&columns, split + 1);
+        half[split] *= 2;
+        let all = self.reshape(all, &half);
+        (self.slice(all, split, (0, dims[split])), vec![next])
+    }
+}
+
+// --- windows ------------------------------------------------------------------------------------
+
+/// Windows that move over a tensor, by dimension.
+pub(crate) struct Windows {
+    pub(crate) size: Vec<u64>,
+    pub(crate) stride: Vec<u64>,
+    /// How far elements that are next to each other are apart in the tensor, and in a window.
+    pub(crate) spread: Vec<u64>,
+    pub(crate) apart: Vec<u64>,
+    pub(crate) low: Vec<i64>,
+    pub(crate) high: Vec<i64>,
+}
+
+impl Windows {
+    /// The extents of a tensor of `dims` between whose elements others are, and around it.
+    fn padded(&self, dims: &[u64]) -> Option<Vec<u64>> {
+        let sizes = dims.iter().enumerate().map(|(dim, size)| {
+            let spread = if *size == 0 { 0 } else { (*size as i128 - 1) * i128::from(self.spread[dim]) + 1 };
+            u64::try_from(spread + i128::from(self.low[dim]) + i128::from(self.high[dim])).ok()
+        });
+        sizes.collect()
+    }
+
+    /// How many windows there are along each dimension of a tensor of `dims`.
+    pub(crate) fn count(&self, dims: &[u64]) -> Option<Vec<u64>> {
+        let padded = self.padded(dims)?;
+        let count = |dim: usize| -> Option<u64> {
+            let whole = self.size[dim].checked_sub(1)?.checked_mul(self.apart[dim])?.checked_add(1)?;
+            Some(if whole > padded[dim] { 0 } else { (padded[dim] - whole) / self.stride[dim] + 1 })
+        };
+        (0..dims.len()).map(count).collect()
+    }
+
+    /// The dimensions along which there is anything to do.
+    fn moving(&self) -> Vec<usize> {
+        (0..self.size.len()).filter(|dim| self.size[*dim] != 1 || self.stride[*dim] != 1).collect()
+    }
+}
+
+impl Maker<'_> {
+    /// `value` with `with` around and between its elements.
+    fn padded(&mut self, value: Value, with: Value, windows: &Windows) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        let plain = |dim: usize| windows.low[dim] == 0 && windows.high[dim] == 0 && windows.spread[dim] == 1;
+        if (0..dims.len()).all(plain) {
+            return value;
+        }
+        let to = windows.padded(&dims).unwrap_or_default();
+        let interior = windows.spread.iter().map(|spread| spread - 1).collect();
+        self.op(Op::Pad { low: windows.low.clone(), interior }, &[value, with], element, &to)
+    }
+
+    /// The elements of every window of `value`: its dimensions count windows, and then there is one for each of `moving`.
+    fn windows(&mut self, value: Value, windows: &Windows, moving: &[usize], counts: &[u64]) -> Value {
+        if moving.is_empty() {
+            return value;
+        }
+        let Shape { element, dims } = self.shape(value);
+        let sizes = moving.iter().map(|dim| windows.size[*dim]);
+        let places: Vec<u64> = moving.iter().map(|dim| counts[*dim]).chain(sizes.clone()).collect();
+        let last = [&places[..], &[1]].concat();
+        let numbers: Vec<Value> = moving.iter().enumerate().map(|(nth, dim)| {
+            let (window, inside) = (self.iota(Element::S64, &places, nth), self.iota(Element::S64, &places, moving.len() + nth));
+            let window = self.by(Binary::Multiply, window, windows.stride[*dim] as i64);
+            let inside = self.by(Binary::Multiply, inside, windows.apart[*dim] as i64);
+            let at = self.binary(Binary::Add, window, inside);
+            self.reshape(at, &last)
+        }).collect();
+        let starts = self.concatenate(&numbers, places.len());
+        let from = (0..dims.len()).map(|dim| match moving.iter().position(|moving| *moving == dim) {
+            Some(nth) => Along { start: Some(nth), at: None, size: 1 },
+            None => Along { start: None, at: Some(dim), size: dims[dim] },
+        });
+        let own = moving.iter().copied().chain((0..moving.len()).map(|nth| dims.len() + nth)).map(Some).chain([None]);
+        let gather = Gather { from: from.collect(), starts: own.collect() };
+        let to: Vec<u64> = counts.iter().copied().chain(sizes).collect();
+        self.op(Op::Gather(gather), &[value, starts], element, &to)
+    }
+
+    /// What `body` combines the elements of every window of each of `inputs` to, from those of `inits` on. `by` is the
+    /// operation that it combines them by where it is one that `inits` changes nothing for.
+    pub(crate) fn window(
+        &mut self,
+        (inputs, inits): (&[Value], &[Value]),
+        windows: &Windows,
+        (body, by): (usize, Option<Binary>),
+        results: &[Value],
+    ) {
+        let dims = self.shape(inputs[0]).dims;
+        let moving = windows.moving();
+        let edges = |dim: usize| (windows.low[dim], windows.high[dim]);
+        // Whether each window ends or starts with an element, and has all before it or after it.
+        let is_all = |dim: usize| {
+            let last = dims[dim] as i64 - 1;
+            windows.size[dim] == dims[dim]
+                && (windows.stride[dim], windows.apart[dim]) == (1, 1)
+                && windows.spread.iter().all(|spread| *spread == 1)
+                && (0..dims.len()).all(|other| other == dim || edges(other) == (0, 0))
+                && [(last, 0), (0, last)].contains(&edges(dim))
+        };
+        // Sums of all up to each: of two, then of four, and so on.
+        if let ([dim], Some(by), [input], [init]) = (&moving[..], by, inputs, inits)
+            && is_all(*dim)
+        {
+            let up = windows.high[*dim] == 0;
+            let mut sums = *input;
+            let mut done = 1;
+            while done < dims[*dim] {
+                let kept = if up { (0, dims[*dim] - done) } else { (done, dims[*dim]) };
+                let part = self.slice(sums, *dim, kept);
+                let mut low = vec![0; dims.len()];
+                low[*dim] = if up { done as i64 } else { 0 };
+                let element = self.shape(part).element;
+                let others = self.op(Op::Pad { low, interior: vec![0; dims.len()] }, &[part, *init], element, &dims);
+                sums = self.binary(by, sums, others);
+                done *= 2;
+            }
+            self.becomes(sums, results[0]);
+            return;
+        }
+        let counts = self.shape(results[0]).dims;
+        let mut operands: Vec<Value> = inputs.iter().zip(inits).map(|(input, init)| {
+            let padded = self.padded(*input, *init, windows);
+            self.windows(padded, windows, &moving, &counts)
+        }).collect();
+        operands.extend(inits);
+        let over = (dims.len()..dims.len() + moving.len()).collect();
+        self.nodes.push(Node { op: Op::Reduce { dims: over, body }, operands, results: results.to_vec(), captures: Vec::new() });
+    }
+}
+
+/// The dimensions of a convolution's tensors: that of batches, that of features, and those that windows move along. Of a
+/// kernel they are that of the features that go in, that of those that come out, and those of a window.
+pub(crate) struct Places {
+    pub(crate) first: usize,
+    pub(crate) second: usize,
+    pub(crate) spatial: Vec<usize>,
+}
+
+pub(crate) struct Convolution {
+    pub(crate) input: Places,
+    pub(crate) kernel: Places,
+    pub(crate) output: Places,
+    /// By spatial dimension.
+    pub(crate) windows: Windows,
+    pub(crate) reversed: Vec<bool>,
+    /// In how many groups features go in, each for some that come out, and in how many batches do.
+    pub(crate) feature_groups: u64,
+    pub(crate) batch_groups: u64,
+}
+
+impl Maker<'_> {
+    /// Every window as a row of a matrix, and the kernel as its columns. Nothing where the shapes do not fit.
+    pub(crate) fn convolution(&mut self, own: &Convolution, [x, kernel]: [Value; 2], result: Value) -> Option<()> {
+        let count = own.windows.size.len();
+        let (of, by, to) = (self.shape(x), self.shape(kernel), self.shape(result));
+        let fits = [(&own.input, &of), (&own.kernel, &by), (&own.output, &to)].iter().all(|(places, shape)| {
+            let mut all: Vec<usize> = [&[places.first, places.second][..], &places.spatial].concat();
+            all.sort_unstable();
+            all.into_iter().eq(0..shape.dims.len()) && places.spatial.len() == count && shape.element == to.element
+        });
+        let groups = own.feature_groups.checked_mul(own.batch_groups)?;
+        let is_split = |size: u64| groups > 0 && size.is_multiple_of(groups);
+        if !fits || own.feature_groups.min(own.batch_groups) != 1 || !is_split(by.dims[own.kernel.second]) {
+            return None;
+        }
+        // Batches, then places, then features; and for the kernel, places, then features in, then features out.
+        let x = self.transpose(x, [&[own.input.first][..], &own.input.spatial, &[own.input.second]].concat());
+        let mut kernel = self.transpose(kernel, [&own.kernel.spatial[..], &[own.kernel.first, own.kernel.second]].concat());
+        let turned: Vec<usize> = (0..count).filter(|dim| own.reversed[*dim]).collect();
+        if !turned.is_empty() {
+            kernel = self.like(Op::Reverse { dims: turned }, &[kernel]);
+        }
+        let (dims, kernel_dims) = (self.shape(x).dims, self.shape(kernel).dims);
+        let around = |of: &[u64], other: u64| -> Vec<u64> { [&[other], of, &[other]].concat() };
+        let edges = |of: &[i64]| -> Vec<i64> { [&[0], of, &[0]].concat() };
+        let windows = Windows {
+            size: around(&own.windows.size, 1),
+            stride: around(&own.windows.stride, 1),
+            spread: around(&own.windows.spread, 1),
+            apart: around(&own.windows.apart, 1),
+            low: edges(&own.windows.low),
+            high: edges(&own.windows.high),
+        };
+        let counts = windows.count(&dims)?;
+        let (batches, features) = (dims[0], dims[count + 1]);
+        let (inside, outside) = (kernel_dims[count], kernel_dims[count + 1]);
+        let batch = batches / own.batch_groups;
+        let want = [&[batch], &counts[1..=count], &[outside]].concat();
+        let order = [&[own.output.first][..], &own.output.spatial, &[own.output.second]].concat();
+        let has: Vec<u64> = order.iter().map(|dim| to.dims[*dim]).collect();
+        if has != want || inside * own.feature_groups != features || !batches.is_multiple_of(own.batch_groups) {
+            return None;
+        }
+        let zero = self.all(of.element, &[], 0);
+        let x = self.padded(x, zero, &windows);
+        let moving = windows.moving();
+        let x = self.windows(x, &windows, &moving, &counts);
+        // Batches, places, features, and what is in a window: the groups are of the first or the third.
+        let sizes: Vec<u64> = moving.iter().map(|dim| windows.size[*dim]).collect();
+        let places = &counts[1..=count];
+        let rank = count + 2 + sizes.len();
+        let mut shape = [&[batches][..], places, &[features], &sizes].concat();
+        shape[count + 1] = inside;
+        shape[0] = batch;
+        let (x, order) = if own.batch_groups > 1 {
+            shape.insert(0, groups);
+            (self.reshape(x, &shape), (0..=rank).collect::<Vec<_>>())
+        } else {
+            shape.insert(count + 1, groups);
+            let order = [&[count + 1][..], &(0..=count).collect::<Vec<_>>(), &(count + 2..=rank).collect::<Vec<_>>()].concat();
+            (self.reshape(x, &shape), order)
+        };
+        // Groups, batches, places, a window, and features.
+        let mut order = order;
+        let feature = order.remove(count + 2);
+        order.push(feature);
+        let x = self.transpose(x, order);
+        let kernel = self.reshape(kernel, &[&sizes[..], &[inside, groups, outside / groups]].concat());
+        let over = sizes.len() + 1;
+        let contract: Vec<(usize, usize)> = (0..over).map(|nth| (count + 2 + nth, nth)).collect();
+        let found = if groups == 1 {
+            let x_dims = self.shape(x).dims;
+            let x = self.reshape(x, &x_dims[1..]);
+            let kernel = self.reshape(kernel, &[&sizes[..], &[inside, outside]].concat());
+            let contract = contract.into_iter().map(|(a, b)| (a - 1, b)).collect();
+            self.op(Op::Dot(Dot { batch: Vec::new(), contract }), &[x, kernel], to.element, &want)
+        } else {
+            let dims = [&[groups, batch][..], places, &[outside / groups]].concat();
+            let found = self.op(Op::Dot(Dot { batch: vec![(0, over)], contract }), &[x, kernel], to.element, &dims);
+            // The groups are next to the features that they are of.
+            let order = [&(1..count + 2).collect::<Vec<_>>()[..], &[0, count + 2]].concat();
+            let found = self.transpose(found, order);
+            self.reshape(found, &want)
+        };
+        let mut back = vec![0; count + 2];
+        [&[own.output.first][..], &own.output.spatial, &[own.output.second]].concat().into_iter().enumerate().for_each(
+            |(nth, dim)| back[dim] = nth,
+        );
+        let found = self.transpose(found, back);
+        self.becomes(found, result);
+        Some(())
+    }
+}
+
+// --- for devices --------------------------------------------------------------------------------
+
+/// Has `program`, which is flat, without the operations that loops do not compute as they are but as others.
+pub(crate) fn for_loops(program: &mut Program) {
+    // What a sort compares by becomes a part of it, and so comes first.
+    rewrite(program, &mut |maker, _, node| match node.op {
+        Op::Order(op) => {
+            let keys = [node.operands[0], node.operands[1]].map(|value| maker.key(value));
+            let found = maker.compare(op, keys[0], keys[1]);
+            maker.becomes(found, node.results[0]);
+        }
+        _ => maker.nodes.push(node),
+    });
+    rewrite(program, &mut |maker, read, node| match &node.op {
+        Op::Sort { dim, body } => {
+            let count = node.results.iter().map(|value| read.get(value).map_or(0, |ends| ends[*dim])).max();
+            maker.sort(*dim, *body, &node.operands, (&node.results, count.unwrap_or(0)));
+        }
+        Op::Scatter(scatter) => {
+            if maker.scatter(scatter, &node).is_none() {
+                maker.nodes.push(node);
+            }
+        }
+        _ => maker.nodes.push(node),
+    });
+}
+
+/// How far along each of its dimensions elements of a value are read.
+type Ends = HashMap<Value, Vec<u64>>;
+
+/// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
+fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, Node)) {
+    for body in 0..program.bodies.len() {
+        let read = read_to(&program.bodies[body], &program.values);
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut maker = Maker { values: &mut program.values, bodies: &mut program.bodies, nodes: Vec::with_capacity(nodes.len()) };
+        nodes.into_iter().for_each(|node| each(&mut maker, &read, node));
+        let written = maker.nodes;
+        program.bodies[body].nodes = written;
+    }
+}
+
+/// The ends of what `body` reads: slices may leave out the last elements.
+fn read_to(body: &Body, values: &[Shape]) -> Ends {
+    let mut read = Ends::new();
+    let mut note = |value: Value, ends: Vec<u64>| {
+        let all = read.entry(value).or_insert_with(|| vec![0; ends.len()]);
+        all.iter_mut().zip(ends).for_each(|(all, end)| *all = end.max(*all));
+    };
+    for node in &body.nodes {
+        if let (Op::Slice { start, stride }, [of]) = (&node.op, &node.operands[..]) {
+            let ends = values[node.results[0]].dims.iter().zip(start).zip(stride);
+            note(*of, ends.map(|((size, start), by)| if *size == 0 { 0 } else { start + (size - 1) * by + 1 }).collect());
+            continue;
+        }
+        node.operands.iter().chain(&node.captures).for_each(|value| note(*value, values[*value].dims.clone()));
+    }
+    body.results.iter().for_each(|value| note(*value, values[*value].dims.clone()));
+    read
+}
+
+/// The integers as large as a float, the number of their last bit, and the largest of them.
+const fn integers(float: Element) -> (Element, i64, i64) {
+    match float.bytes() {
+        1 => (Element::S8, 7, i8::MAX as i64),
+        2 => (Element::S16, 15, i16::MAX as i64),
+        4 => (Element::S32, 31, i32::MAX as i64),
+        _ => (Element::S64, 63, i64::MAX),
+    }
+}
+
+impl Maker<'_> {
+    /// Integers that are in order as floats are where every one has its place: below all others those that are no number
+    /// and below zero, then all from the least up, zero below zero before the other, and at last what is no number.
+    fn key(&mut self, value: Value) -> Value {
+        let element = self.shape(value).element;
+        if element == Element::F8E8M0FNU {
+            // It is an exponent, and never below zero.
+            return self.bits(value, Element::U8);
+        }
+        let (integer, last, most) = integers(element);
+        let bits = self.bits(value, integer);
+        // The sign comes first, where a byte has more bits than the float.
+        let unused = last + 1 - i64::from(element.width());
+        let bits = if unused > 0 { self.by(Binary::ShiftLeft, bits, unused) } else { bits };
+        self.flipped(bits, last, most)
+    }
+
+    /// Integers that are below zero with all bits but the first turned. Done twice, it changes nothing.
+    fn flipped(&mut self, bits: Value, last: i64, most: i64) -> Value {
+        let sign = self.by(Binary::ShiftRightArithmetic, bits, last);
+        let turned = self.by(Binary::And, sign, most);
+        self.binary(Binary::Xor, bits, turned)
+    }
+
+    /// Sorts `operands` along `dim` as `less`, a body, has them, by exchanging pairs: each pass has a partner for every
+    /// element, and the lesser of two comes first. Blocks of two are sorted, then of four, and so on: of two that are, each
+    /// element meets the one as far from the middle, and then those half as far away, and so on.
+    ///
+    /// Of the results only the first `count` along `dim` are read, and they become no longer than that takes: where blocks
+    /// have as many, the lesser half of two is in the first after one pass, and the other is left out.
+    fn sort(&mut self, dim: usize, less: usize, operands: &[Value], (results, count): (&[Value], u64)) {
+        let mut size = self.shape(operands[0]).dims[dim];
+        // Where each came from decides between those that are alike, and so keeps them in order.
+        let mut state: Vec<Value> = operands.to_vec();
+        let dims = self.shape(operands[0]).dims;
+        state.push(self.iota(if size <= i32::MAX as u64 { Element::S32 } else { Element::S64 }, &dims, dim));
+        let halves = |block: u64| std::iter::successors(Some(block / 2), |half| Some(half / 2)).take_while(|half| *half > 0);
+        let most = count.max(1).next_power_of_two();
+        let mut block = 1;
+        while block < most.min(size) {
+            for mask in std::iter::once(2 * block - 1).chain(halves(block)) {
+                state = self.exchange_pairs(dim, less, &state, mask as i64);
+            }
+            block *= 2;
+        }
+        while size > most {
+            state = self.exchange_pairs(dim, less, &state, 2 * most as i64 - 1);
+            size = size / (2 * most) * most + (size % (2 * most)).min(most);
+            let own = self.iota(Element::S64, &[size], 0);
+            let blocks = self.by(Binary::Divide, own, most as i64);
+            let skipped = self.by(Binary::Multiply, blocks, most as i64);
+            let from = self.binary(Binary::Add, own, skipped);
+            state = state.into_iter().map(|value| self.taken(value, dim, from)).collect();
+            for mask in halves(most) {
+                state = self.exchange_pairs(dim, less, &state, mask as i64);
+            }
+        }
+        for (value, result) in state.into_iter().zip(results) {
+            self.values[*result].dims[dim] = size;
+            self.becomes(value, *result);
+        }
+    }
+
+    /// The elements of `value` whose numbers along `dim` are those in `places`.
+    fn taken(&mut self, value: Value, dim: usize, places: Value) -> Value {
+        let Shape { element, mut dims } = self.shape(value);
+        let from = dims.iter().enumerate().map(|(at, size)| {
+            if at == dim { Along { start: Some(0), at: None, size: 1 } } else { Along { start: None, at: Some(at), size: *size } }
+        });
+        let from = from.collect();
+        dims[dim] = self.shape(places).dims[0];
+        self.op(Op::Gather(Gather { from, starts: vec![Some(dim)] }), &[value, places], element, &dims)
+    }
+
+    /// Exchanges each element with the one whose number along `dim` differs from its own in the bits `mask`, if there is
+    /// one and they are in the wrong order. The last of `state` is where each came from.
+    fn exchange_pairs(&mut self, dim: usize, less: usize, state: &[Value], mask: i64) -> Vec<Value> {
+        let dims = self.shape(state[0]).dims;
+        let line = [dims[dim]];
+        let own = self.iota(Element::S64, &line, 0);
+        // As a tensor, so that one kernel does all passes.
+        let mask = Literal { bytes: mask.to_le_bytes().to_vec(), splat: false };
+        let mask = self.op(Op::Constant(mask), &[], Element::S64, &[]);
+        let mask = self.spread(mask, &line);
+        let other = self.binary(Binary::Xor, own, mask);
+        let end = self.all(Element::S64, &line, dims[dim] as i64);
+        let (there, first) = (self.compare(Compare::Lt, other, end), self.compare(Compare::Lt, own, other));
+        let across = |maker: &mut Self, line: Value| maker.op(Op::Broadcast { dims: vec![dim] }, &[line], Element::Pred, &dims);
+        let (there, first) = (across(self, there), across(self, first));
+        let theirs: Vec<Value> = state.iter().map(|value| self.taken(*value, dim, other)).collect();
+        let (mut low, mut high) = (Vec::new(), Vec::new());
+        for (own, theirs) in state.iter().zip(&theirs) {
+            low.push(self.select(first, *own, *theirs));
+            high.push(self.select(first, *theirs, *own));
+        }
+        let count = state.len() - 1;
+        let pairs = |a: &[Value], b: &[Value]| -> Vec<Value> { (0..count).flat_map(|nth| [a[nth], b[nth]]).collect() };
+        let after = self.inlined(less, &pairs(&high, &low), &dims)[0];
+        let before = self.inlined(less, &pairs(&low, &high), &dims)[0];
+        let not_before = self.like(Op::Unary(Unary::Not), &[before]);
+        let came_after = self.compare(Compare::Lt, high[count], low[count]);
+        let alike = self.binary(Binary::And, not_before, came_after);
+        let wrong = self.binary(Binary::Or, after, alike);
+        let moves = self.binary(Binary::And, wrong, there);
+        state.iter().zip(&theirs).map(|(own, theirs)| self.select(moves, *theirs, *own)).collect()
+    }
+
+    /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one
+    /// already, or cannot be made of those.
+    fn scatter(&mut self, scatter: &Scatter, node: &Node) -> Option<()> {
+        let [into, starts, updates] = node.operands[..] else {
+            return None;
+        };
+        let by = scatter.by?;
+        let element = self.shape(into).element;
+        let as_wide = match element {
+            Element::F16 | Element::Bf16 => Element::F32,
+            Element::S8 | Element::S16 => Element::S32,
+            Element::Pred | Element::U8 | Element::U16 => Element::U32,
+            element => element,
+        };
+        // Truth is 1, and 0 is not.
+        let by = match (element, by) {
+            (Element::Pred, Binary::Add | Binary::Or) => Binary::Maximum,
+            (Element::Pred, Binary::Multiply | Binary::And) => Binary::Minimum,
+            (_, by) => by,
+        };
+        let is_float = matches!(as_wide, Element::F32 | Element::F64);
+        let compares = matches!(by, Binary::Maximum | Binary::Minimum);
+        if as_wide == element && !(is_float && compares) {
+            return None;
+        }
+        let mut wide = [into, updates].map(|value| self.convert(value, as_wide));
+        let (integer, last, most) = integers(as_wide);
+        if is_float && compares {
+            // As integers in the same order, of which what is no number is the most, or the least.
+            let mut none = [0; 8];
+            Number::Float(f64::NAN).write(as_wide, &mut none);
+            let none = Number::read(integer, &none).int();
+            wide = wide.map(|value| {
+                let Shape { dims, .. } = self.shape(value);
+                let key = self.key(value);
+                let end = if by == Binary::Maximum { none } else { !none };
+                let none = self.compare(Compare::Ne, value, value);
+                let end = self.all(integer, &dims, end);
+                self.select(none, end, key)
+            });
+        }
+        let op = Op::Scatter(Scatter { by: Some(by), ..scatter.clone() });
+        let mut found = self.like(op, &[wide[0], starts, wide[1]]);
+        if is_float && compares {
+            let bits = self.flipped(found, last, most);
+            found = self.bits(bits, as_wide);
+        }
+        let found = self.convert(found, element);
+        self.becomes(found, node.results[0]);
+        Some(())
+    }
+}

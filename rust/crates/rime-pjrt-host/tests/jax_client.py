@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax._src.interpreters import mlir
+from programs import PROGRAMS
 
 # JAX asks for donation only on platforms that it knows by name.
 mlir._platforms_with_donation.append("rime_host")
@@ -76,6 +77,9 @@ same(lambda x, i: (x[i], x[:, i], x[i, i], jnp.take(x, i, axis=0, mode="clip")),
 same(lambda x: jnp.take_along_axis(x, (x * 9).astype(jnp.int32) % 7, 1), x)
 same(jax.vmap(lambda x, i: (x[i], lax.dynamic_slice(x, (i,), (2,)))), x, np.array([0, 6, 3, 9, 1], np.uint8))
 
+for function, *args in PROGRAMS:
+    same(function, *args)
+
 shapes = [(16, 8), (16, 8), (16, 16), (16, 32), (32, 16)]
 weights = [normal(10 + i, *shape) / 4 for i, shape in enumerate(shapes)]
 zeros = [jnp.zeros_like(w) for w in weights]
@@ -99,11 +103,11 @@ for a, b in zip(jax.tree.leaves(state[RIME]), jax.tree.leaves(state[CPU]), stric
 
 # What Rime does not have is said by name, and leaves the client usable.
 try:
-    jax.jit(jnp.sort)(jax.device_put(x, RIME))
+    jax.jit(lax.linalg.cholesky)(jax.device_put(jnp.eye(3), RIME))
 except jax.errors.JaxRuntimeError as error:
-    assert "UNIMPLEMENTED" in str(error) and "stablehlo.sort" in str(error), error
+    assert "UNIMPLEMENTED" in str(error) and "stablehlo.cholesky" in str(error), error
 else:
-    raise AssertionError("a sort was compiled")
+    raise AssertionError("a Cholesky decomposition was compiled")
 assert float(jax.jit(jnp.sum)(jax.device_put(jnp.ones(3), RIME))) == 3
 
 analysis = jax.jit(lambda x: x @ x.T).lower(jax.device_put(x, RIME)).compile()

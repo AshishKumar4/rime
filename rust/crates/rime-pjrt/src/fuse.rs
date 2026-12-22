@@ -10,11 +10,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rime_xla::loops::{self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Store, Ty, has_binary, has_unary};
+use rime_xla::loops::{self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Store, Ty, has_binary, has_reduction, has_unary};
 
 use crate::frames::{Doing, Frame, Turns, Work};
 use crate::number::Element;
-use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Shape, Unary, Value};
+use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// Turns of a fold that cost about as much as launching one more kernel.
 const FOLD: u64 = 1024;
@@ -58,8 +58,19 @@ struct Open {
     known: HashMap<At, Made>,
     /// The starts its indices name.
     starts: Vec<(Start, u64)>,
-    /// The number of the result, where in it, and the element that goes there.
-    stores: Vec<(usize, Index, At)>,
+    stores: Vec<Put>,
+}
+
+/// An element that goes into a result.
+struct Put {
+    /// The number of the result, and where in it.
+    result: usize,
+    at: Index,
+    of: At,
+    /// The starts that have to be inside as they are, or it goes nowhere.
+    inside: Vec<usize>,
+    /// What it is combined with what is there by, if it does not take its place.
+    by: Option<loops::Binary>,
 }
 
 /// How an element is computed.
@@ -211,7 +222,7 @@ const fn is_free(op: &Op) -> bool {
 
 /// Whether `op` is only ever where a loop starts.
 const fn is_root(op: &Op) -> bool {
-    matches!(op, Op::Reduce { .. } | Op::Dot(_) | Op::Concatenate { .. } | Op::DynamicUpdateSlice)
+    matches!(op, Op::Reduce { .. } | Op::Dot(_) | Op::Concatenate { .. } | Op::DynamicUpdateSlice | Op::Scatter(_))
 }
 
 /// Each dimension's own counter.
@@ -222,6 +233,10 @@ fn counters(rank: usize) -> Vec<Index> {
 impl Open {
     fn over(dims: &[u64]) -> Self {
         Self { dims: dims.to_vec(), ..Self::default() }
+    }
+
+    fn put(&mut self, result: usize, at: Index, of: At) {
+        self.stores.push(Put { result, at, of, inside: Vec::new(), by: None });
     }
 
     fn extents(&self) -> Vec<u64> {
@@ -354,7 +369,12 @@ impl Fuser<'_> {
         let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(self.shape(*value).element));
         let moves = matches!(
             node.op,
-            Op::Select | Op::Pad { .. } | Op::Concatenate { .. } | Op::DynamicUpdateSlice | Op::Gather(_)
+            Op::Select
+                | Op::Pad { .. }
+                | Op::Concatenate { .. }
+                | Op::DynamicUpdateSlice
+                | Op::Gather(_)
+                | Op::Scatter(Scatter { by: None, .. })
         )
             || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
         let known = if moves { stored } else { ty };
@@ -367,12 +387,19 @@ impl Fuser<'_> {
                 // Starts are not only moved.
                 Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
                 Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
+                Op::Scatter(Scatter { by, .. }) => {
+                    let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| has_reduction(by, ty));
+                    of(1).is_some() && by.is_none_or(has)
+                }
                 Op::While { .. }
                 | Op::Case { .. }
                 | Op::Constrain(_)
                 | Op::Exchange(_)
                 | Op::Manual { .. }
                 | Op::PartitionId
+                // Others stand for these here (`composed::for_loops`).
+                | Op::Order(_)
+                | Op::Sort { .. }
                 | Op::Unknown(_) => false,
                 _ => true,
             }
@@ -603,13 +630,14 @@ impl Pass<'_, '_> {
             Op::Dot(dot) => self.dot(dot, node, &results[0]),
             Op::Concatenate { dim } => self.concatenate(*dim, node, &results[0]),
             Op::DynamicUpdateSlice if self.shape(node.operands[1]).count() > 0 => self.update(node),
+            Op::Scatter(scatter) if self.shape(node.operands[2]).count() > 0 => self.scatter(scatter, node),
             op => {
                 let own = counters(results[0].dims.len());
                 let mut part = Open::over(&results[0].dims);
                 let at = Index::ravel(&own, &results[0].dims);
-                part.stores.push((0, at, (node.results[0], own.clone())));
+                part.put(0, at, (node.results[0], own.clone()));
                 let group = self.group(vec![part], &node.results);
-                if matches!(op, Op::DynamicUpdateSlice) {
+                if matches!(op, Op::DynamicUpdateSlice | Op::Scatter(_)) {
                     // An update of nothing.
                     let from = (node.operands[0], own.clone());
                     self.groups[group].parts[0].known.insert((node.results[0], own), Made::Same(from.clone()));
@@ -650,7 +678,7 @@ impl Pass<'_, '_> {
             to[dim] = Index::constant(first).plus(&to[dim]);
             first += dims[dim] as i64;
             let mut part = Open::over(dims);
-            part.stores.push((0, Index::ravel(&to, &result.dims), (*value, own)));
+            part.put(0, Index::ravel(&to, &result.dims), (*value, own));
             parts.push(part);
         }
         let group = self.group(parts, &node.results);
@@ -677,11 +705,45 @@ impl Pass<'_, '_> {
                 asks.push((*start, Vec::new()));
             }
         }
-        part.stores.push((0, Index::ravel(&to, &whole), (*from, own)));
+        part.put(0, Index::ravel(&to, &whole), (*from, own));
+        self.updated(part, asks, *into, node);
+    }
+
+    /// Slices that go into what `node`'s result is an update of, where starts say.
+    fn scatter(&mut self, scatter: &Scatter, node: &Node) {
+        let [into, starts, updates] = node.operands[..] else {
+            return;
+        };
+        let (whole, dims) = (self.shape(into).dims.clone(), self.shape(updates).dims.clone());
+        let own = counters(dims.len());
+        let of = |dim: Option<usize>| dim.map(|dim| own[dim].clone());
+        let mut part = Open::over(&dims);
+        let mut asks = vec![(updates, own.clone())];
+        let mut inside = Vec::new();
+        let mut to = Vec::with_capacity(whole.len());
+        for (along, size) in scatter.to.iter().zip(&whole) {
+            let mut place = of(along.at).unwrap_or_default();
+            if let Some(nth) = along.start {
+                let number = Index::constant(nth as i64);
+                let start = scatter.starts.iter().map(|dim| of(*dim).unwrap_or_else(|| number.clone())).collect();
+                let start = (starts, start);
+                asks.push(start.clone());
+                inside.push(part.starts.len());
+                place = part.start(Start::Element(start), size - along.size).plus(&place);
+            }
+            to.push(place);
+        }
+        let by = scatter.by.and_then(binary);
+        part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by });
+        self.updated(part, asks, into, node);
+    }
+
+    /// Has `part`, which asks for `asks`, update `into` where it is to `node`'s result.
+    fn updated(&mut self, part: Open, asks: Vec<At>, into: Value, node: &Node) {
         let group = self.group(vec![part], &node.results);
-        self.groups[group].updates = Some(*into);
-        self.groups[group].asks.insert(*into);
-        self.needed.insert(*into);
+        self.groups[group].updates = Some(into);
+        self.groups[group].asks.insert(into);
+        self.needed.insert(into);
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }
 
@@ -747,7 +809,7 @@ impl Pass<'_, '_> {
             let mut asks = Vec::new();
             for (nth, (init, held)) in inits.iter().zip(&folding.held).enumerate() {
                 part.known.insert((*held, Vec::new()), Made::Same((*init, Vec::new())));
-                part.stores.push((nth, Index::ravel(&own, dims), (folding.out[nth], Vec::new())));
+                part.put(nth, Index::ravel(&own, dims), (folding.out[nth], Vec::new()));
                 asks.push((*init, Vec::new()));
             }
             self.scalars(&mut part, &folding.nodes);
@@ -837,7 +899,7 @@ impl Pass<'_, '_> {
             part.known.insert((*held, Vec::new()), Made::Held(nth));
         }
         self.scalars(&mut part, &folding.nodes);
-        part.stores = scalars(out).into_iter().enumerate().map(|(nth, out)| (nth, to.clone(), out)).collect();
+        scalars(out).into_iter().enumerate().for_each(|(nth, out)| part.put(nth, to.clone(), out));
         part
     }
 
@@ -928,6 +990,14 @@ impl Nodes {
         self.binary(loops::Binary::Subtract, at, low)
     }
 
+    /// Whether integer `of` is from 0 to `most`. One below zero is a large one without its sign.
+    fn is_at_most(&mut self, of: usize, most: u64) -> usize {
+        let of = self.add(loops::Node::Convert(Ty::S64, of));
+        let of = self.add(loops::Node::Bitcast(Ty::U64, of));
+        let most = self.add(loops::Node::Const(Ty::U64, most));
+        self.add(loops::Node::Compare(loops::Compare::Le, of, most))
+    }
+
     fn is_inside(&mut self, known: &Known, inside: &Inside) -> usize {
         let from = self.above_low(known, inside);
         let (zero, by) = (self.number(0), self.number(inside.by as i64));
@@ -966,12 +1036,20 @@ impl Writer<'_> {
             let next = next.iter().map(|next| self.element(&mut nodes, &known, next)).collect();
             Fold { dims, inits, next }
         });
-        let stores = stores.into_iter().map(|(output, at, of)| {
+        let stores = stores.into_iter().map(|Put { result, at, of, inside, by }| {
             for value in values(&known, &at) {
                 self.element(&mut nodes, &known, &value);
             }
             let of = self.element(&mut nodes, &known, &of);
-            Store { output, at: nodes.place(&known, &at), of }
+            let mut when = None;
+            for (start, most) in inside.into_iter().map(|start| &known.1[start]) {
+                if let Start::Element(start) = start {
+                    let start = self.element(&mut nodes, &known, start);
+                    let fits = nodes.is_at_most(start, *most);
+                    when = Some(when.map_or(fits, |when| nodes.binary(loops::Binary::And, when, fits)));
+                }
+            }
+            Store { output: result, at: nodes.place(&known, &at), of, when, by }
         });
         let stores = stores.collect();
         Part { dims, nodes: nodes.nodes, fold, stores }
@@ -1093,4 +1171,4 @@ fn values(known: &Known, index: &Index) -> Vec<At> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

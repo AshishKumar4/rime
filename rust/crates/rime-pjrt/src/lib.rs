@@ -4,10 +4,11 @@
 //! A program goes through these steps, each a module:
 //!
 //! 1. [`read`] turns MLIR bytecode or text into a tree of operations.
-//! 2. [`program`] gives each operation its meaning and checks its shapes.
-//! 3. [`compile`] writes out calls, finds kernels for what Rime has them for, makes loops of the rest, and has
-//!    [`rime_graph`] order the operations and place what they compute.
-//! 4. A [`Backend`] runs the plan: [`host`] here, by the definition of each operation ([`eval`]).
+//! 2. [`program`] gives each operation its meaning and checks its shapes. Some are others put together ([`composed`]).
+//! 3. [`partition`] has it as what one device does, with the exchanges between them that this takes.
+//! 4. [`compile`] finds kernels for what Rime has them for, makes loops of the rest, and has [`rime_graph`] order the
+//!    operations and place what they compute.
+//! 5. A [`Backend`] runs the plan: [`host`] here, by the definition of each operation ([`eval`]).
 //!
 //! [`client`] is a PJRT client in safe Rust. [`abi`] is the only unsafe part: it turns the C API's arguments into
 //! calls of the client and back, and does nothing else.
@@ -18,18 +19,21 @@ mod abi;
 mod alike;
 pub mod client;
 pub mod compile;
+mod composed;
 mod error;
 mod eval;
 pub mod exchange;
 mod fingerprint;
 #[cfg(test)]
 mod fixtures;
+mod flat;
 mod frames;
 mod fuse;
 pub mod host;
 pub mod kernel;
 mod number;
 pub mod options;
+mod partition;
 pub mod program;
 mod read;
 pub mod sharding;

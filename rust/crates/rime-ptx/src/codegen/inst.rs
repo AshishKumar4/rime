@@ -674,6 +674,41 @@ spelled! {
     }
 }
 
+spelled! {
+    /// What memory that others change at the same time is combined with.
+    RedOp {
+        AddF32 = "add.f32",
+        AddF64 = "add.f64",
+        AddU32 = "add.u32",
+        AddU64 = "add.u64",
+        AndB32 = "and.b32",
+        AndB64 = "and.b64",
+        MaxS32 = "max.s32",
+        MaxS64 = "max.s64",
+        MaxU32 = "max.u32",
+        MaxU64 = "max.u64",
+        MinS32 = "min.s32",
+        MinS64 = "min.s64",
+        MinU32 = "min.u32",
+        MinU64 = "min.u64",
+        OrB32 = "or.b32",
+        OrB64 = "or.b64",
+        XorB32 = "xor.b32",
+        XorB64 = "xor.b64",
+    }
+}
+
+impl RedOp {
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::AddF32 | Self::AddU32 | Self::AndB32 | Self::MaxS32 | Self::MaxU32 | Self::MinS32 | Self::MinU32
+            | Self::OrB32 | Self::XorB32 => 4,
+            Self::AddF64 | Self::AddU64 | Self::AndB64 | Self::MaxS64 | Self::MaxU64 | Self::MinS64 | Self::MinU64
+            | Self::OrB64 | Self::XorB64 => 8,
+        }
+    }
+}
+
 /// Block scales of one `mma.sync`: the packed scale register and its `{index, half}` selector, for
 /// A then B.
 pub type MmaScales<R> = [(Operand<R>, Vec<Operand<R>>); 2];
@@ -697,7 +732,8 @@ pub enum PtxInst<R = Reg> {
     Load { space: Space, ty: PtxType, dst: Vec<R>, addr: Addr<R> },
     Store { space: Space, ty: PtxType, addr: Addr<R>, src: Vec<Operand<R>> },
     AtomSharedAddU32 { dst: R, addr: Addr<R>, src: Operand<R> },
-    RedGlobalAddF32 { addr: Addr<R>, src: Vec<Operand<R>> },
+    /// Vectors are only of `AddF32`.
+    RedGlobal { op: RedOp, addr: Addr<R>, src: Vec<Operand<R>> },
     // --- collectives --------------------------------------------------------------------------
     Shfl { mode: ShflMode, dst: R, src: R, lane: Operand<R>, limit: Operand<R>, mask: Operand<R> },
     VoteBallot { dst: R, pred: R, mask: Operand<R> },
@@ -869,8 +905,8 @@ impl<R> PtxInst<R> {
                 let (addr, src) = (addr.map(f), src.map(f));
                 PtxInst::AtomSharedAddU32 { dst: f(Def, dst), addr, src }
             }
-            Self::RedGlobalAddF32 { addr, src } => {
-                PtxInst::RedGlobalAddF32 { addr: addr.map(f), src: map_operands(src, f) }
+            Self::RedGlobal { op, addr, src } => {
+                PtxInst::RedGlobal { op: *op, addr: addr.map(f), src: map_operands(src, f) }
             }
             Self::Shfl { mode, dst, src, lane, limit, mask } => {
                 let src = f(Use, src);
@@ -1035,7 +1071,7 @@ impl<R> PtxInst<R> {
             | Self::LdMatrix { addr, .. }
             | Self::Tcgen05Ld { addr, .. }
             | Self::Tcgen05St { addr, .. } => vec![&mut addr.base],
-            Self::Store { addr, src, .. } | Self::RedGlobalAddF32 { addr, src } => {
+            Self::Store { addr, src, .. } | Self::RedGlobal { addr, src, .. } => {
                 once(&mut addr.base).chain(src).collect()
             }
             Self::AtomSharedAddU32 { addr, src, .. } => vec![&mut addr.base, src],
@@ -1101,7 +1137,7 @@ impl<R> PtxInst<R> {
                 | Self::Load { .. }
                 | Self::Store { .. }
                 | Self::AtomSharedAddU32 { .. }
-                | Self::RedGlobalAddF32 { .. }
+                | Self::RedGlobal { .. }
                 | Self::NoUnroll
         )
     }
@@ -1177,9 +1213,10 @@ impl<R> PtxInst<R> {
                 format!("st.{}.{}{}", space.text(), vector_modifier(src.len()), &ty.as_ptx()[1..])
             }
             Self::AtomSharedAddU32 { .. } => "atom.shared.add.u32".into(),
-            Self::RedGlobalAddF32 { src, .. } => {
+            Self::RedGlobal { op: RedOp::AddF32, src, .. } => {
                 format!("red.global.add.{}f32", vector_modifier(src.len()))
             }
+            Self::RedGlobal { op, .. } => format!("red.global.{}", op.text()),
             Self::Shfl { mode, .. } => format!("shfl.sync.{}.b32", mode.text()),
             Self::VoteBallot { .. } => "vote.sync.ballot.b32".into(),
             Self::BarWarpSync { .. } => "bar.warp.sync".into(),
@@ -1315,7 +1352,7 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Load { dst, addr, .. } => write!(f, " {}, {addr}", Lanes(dst)),
             Self::Store { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
             Self::AtomSharedAddU32 { dst, addr, src } => write!(f, " {dst}, {addr}, {src}"),
-            Self::RedGlobalAddF32 { addr, src } => write!(f, " {addr}, {}", Lanes(src)),
+            Self::RedGlobal { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
             Self::Shfl { dst, src, lane, limit, mask, .. } => {
                 write!(f, " {dst}, {src}, {lane}, {limit}, {mask}")
             }
@@ -1824,11 +1861,12 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             addr: args.addr()?,
             src: args.operand()?,
         }),
-        (_, "red.global.add.f32") => {
-            Some(PtxInst::RedGlobalAddF32 { addr: args.addr()?, src: args.lanes(1)? })
-        }
         (_, "red.global.add.v4.f32") => {
-            Some(PtxInst::RedGlobalAddF32 { addr: args.addr()?, src: args.lanes(4)? })
+            Some(PtxInst::RedGlobal { op: RedOp::AddF32, addr: args.addr()?, src: args.lanes(4)? })
+        }
+        ("red", _) => {
+            let op = RedOp::from_text(opcode.strip_prefix("red.global.")?)?;
+            Some(PtxInst::RedGlobal { op, addr: args.addr()?, src: args.lanes(1)? })
         }
         (_, "vote.sync.ballot.b32") => Some(PtxInst::VoteBallot {
             dst: args.reg()?,
