@@ -17,5 +17,4 @@ pub mod ratchet;
 pub mod recurrence;
 pub mod reduction;
 pub mod rows;
-pub mod splits;
 pub mod tma;

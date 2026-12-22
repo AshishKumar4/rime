@@ -1666,15 +1666,15 @@ const fn ceil_quotient(x: u128, d: u128) -> u128 {
     x / d + !x.is_multiple_of(d) as u128
 }
 
-/// Whether the price `a` ([`spans_price`]) is below `b`.
-pub const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
+/// Whether the wide price `a` is below `b`.
+const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
 }
 
 /// The time `count` splits of `programs` take, counted in blocks: their waves, times each split's blocks and the
 /// `each` it costs besides, `⌈programs · count / wave_size⌉ · (⌈blocks / count⌉ + each)`. It is exact
 /// (`wide_product`) while `blocks + each` fits a `u64`.
-pub fn spans_price(
+fn spans_price(
     blocks: u64,
     each: u64,
     programs: u64,
@@ -1706,6 +1706,25 @@ pub fn waved_spans(
         }
     }
     best_count
+}
+
+/// The fewest parts to split `steps` steps into, for each of `outputs` outputs, that take the least time where `wave`
+/// programs run at once, or one if no split is faster. A part takes `output_steps` steps' time besides, to write its
+/// output. Bringing the parts together is taken to cost what writing whole outputs does, so those count as free.
+pub fn split_parts(outputs: u64, steps: u32, output_steps: u32, wave: u32) -> u32 {
+    let wave_size = match NonZeroU64::new(wave as u64) {
+        Some(v) => v,
+        None => return 1,
+    };
+    if steps < 2 {
+        return 1;
+    }
+    let (steps, each) = (steps as u64, output_steps as u64);
+    let parts = waved_spans(steps, each, outputs, wave_size, 2);
+    let split = spans_price(steps, each, outputs, wave_size, parts);
+    let whole = spans_price(steps, 0, outputs, wave_size, NonZeroU64::MIN);
+    // At most `steps` parts.
+    if cheaper(split, whole) { parts.get() as u32 } else { 1 }
 }
 
 pub fn sharing(programs: i64, resident: i64, target: &TargetSpec) -> i64 {
@@ -2412,6 +2431,16 @@ mod tests {
         assert_eq!(waved_spans(192, 0, 32, wave_296, 65).get(), 192);
         // A split that costs 2 blocks besides: 9 splits of 32 programs fill a wave, and more take a second one.
         assert_eq!(waved_spans(192, 2, 32, wave_296, 1).get(), 9);
+        // One output on 148 programs: every step apart. 32: 4 parts fill 128 of 148 places, and a fifth would start a
+        // second wave. 100: halves take two waves, 68 steps where whole ones take 64; quarters take three, and 54.
+        assert_eq!(split_parts(1, 64, 2, 148), 64);
+        assert_eq!(split_parts(32, 64, 2, 148), 4);
+        assert_eq!(split_parts(100, 64, 2, 148), 4);
+        // A full wave gains nothing, nor do ten and one output more, nor outputs slower to write than to compute.
+        assert_eq!(split_parts(148, 64, 2, 148), 1);
+        assert_eq!(split_parts(1481, 64, 2, 148), 1);
+        assert_eq!(split_parts(2, 2, 100, 148), 1);
+        assert_eq!(split_parts(1, 64, 2, 0), 1);
         // Both splits of 2^62 + 2 programs cost 2^62 + 2 exactly: the first is the fewest.
         let two = NonZeroU64::new(2).unwrap();
         assert_eq!(waved_spans(2, 0, (1 << 62) + 2, two, 1).get(), 1);

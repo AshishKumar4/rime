@@ -67,6 +67,7 @@
 --start-from=rime_facts::work::seconds
 --start-from=rime_facts::work::wave
 --start-from=rime_facts::work::waved_spans
+--start-from=rime_facts::work::split_parts
 --start-from=rime_facts::work::sharing
 --start-from=rime_facts::work::busiest_programs
 --start-from=rime_facts::work::streamed

@@ -12,7 +12,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
-use crate::codegen::splits::derive_splits;
+use rime_facts::work::split_parts;
 
 /// Maximum attention pipeline ring stages.
 pub const ATTENTION_MAX_STAGES: u32 = 4;
@@ -189,7 +189,7 @@ pub fn derive_decode_kv_splits(
         return Ok(requested_splits);
     }
     // What a split writes for the merge is less than a step loads.
-    Ok(derive_splits(batch as u64 * num_kv_heads as u64, kv_tiles, 1, multiprocessors.saturating_mul(2)))
+    Ok(split_parts(batch as u64 * num_kv_heads as u64, kv_tiles, 1, multiprocessors.saturating_mul(2)))
 }
 
 fn check_attention_request(

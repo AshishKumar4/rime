@@ -10,7 +10,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
-use crate::codegen::splits::derive_splits;
+use rime_facts::work::split_parts;
 use rime_schedule::plan::snake_band;
 
 /// Maximum ring stages auto-derived by the GEMM planner.
@@ -359,14 +359,14 @@ pub fn derive_planar_snake_band(
 }
 
 /// How many steps' loads as many bytes as a tile's output are, in FP32.
-fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) -> u64 {
-    let row_bytes = match dtype.checked_tile_bytes(tile_k) {
-        Some(v) => v,
-        None => return 0,
-    };
-    let loaded = (tile_m as u64 + tile_n as u64).saturating_mul(row_bytes as u64);
-    let written = (tile_m as u64 * tile_n as u64).saturating_mul(4);
-    if loaded == 0 || written == 0 { 0 } else { (written - 1) / loaded + 1 }
+const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) -> u32 {
+    let loaded_bits = (tile_m as u128 + tile_n as u128) * tile_k as u128 * dtype.element_bits() as u128;
+    let written_bits = tile_m as u128 * tile_n as u128 * 32;
+    if loaded_bits == 0 || written_bits == 0 {
+        return 0;
+    }
+    let steps = (written_bits - 1) / loaded_bits + 1;
+    if steps < u32::MAX as u128 { steps as u32 } else { u32::MAX }
 }
 
 /// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
@@ -1714,7 +1714,7 @@ fn plan_splitk_gemv(
     let k_steps = (req.k - 1) / block_k + 1;
     let blocks = (req.m as u64) * (n_tiles as u64);
     // Four such blocks run on a multiprocessor at once. What one writes for the merge is less than a step loads.
-    let splits = derive_splits(blocks, k_steps, 1, facts.multiprocessors.saturating_mul(4));
+    let splits = split_parts(blocks, k_steps, 1, facts.multiprocessors.saturating_mul(4));
     let active_ctas = if matches!(req.kind, GemmKernelKind::SplitKGemvMerge) {
         let m_ctas = (out_n - 1) / 128 + 1;
         let tot = (req.m as u64) * (m_ctas as u64);
@@ -1801,13 +1801,13 @@ fn derive_plan_splits_and_ctas(
     tiles_m: u32,
     tiles_n: u32,
     k_tiles: u32,
-    output_steps: u64,
+    output_steps: u32,
 ) -> (u32, u32) {
     let splits = if gemm_splits_k(req, exec_family, k_tiles) {
         let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
-        derive_splits(outputs, steps, output_steps, facts.multiprocessors / cluster_ctas)
+        split_parts(outputs, steps, output_steps, facts.multiprocessors / cluster_ctas)
     } else {
         1
     };
