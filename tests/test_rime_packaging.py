@@ -294,7 +294,7 @@ def _assert_wheel_isolated_and_coexistence_pickle(
         "except TypeError:\n"
         "    bad_nonmap = True\n"
         "assert bad_nonmap; "
-        "assert 'rime_gemm_s4_' in rime.codegen_emit_stage4_gemm_ptx('sm_103a', 128, 128, 128)['name']; "
+        "assert 'rime_gemm_s4_' in rime.codegen_emit_stage4_gemm_ptx('sm_103a', 128, 128, 128)['symbol']; "
         "sids = rime.algebra_schema_ids(); "
         "assert set(sids['ctor_sorts']) == set(sids['ctors']) and sids['ctor_sorts']['TermLeaf'] == 'Term'; "
         "assert sids['node_tags'] == {'Int': 0, 'Float': 1, 'Str': 2, 'IntVec': 3, 'TermVec': 4, 'Ctor': 5}; "

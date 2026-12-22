@@ -687,14 +687,6 @@ fn emit_recurrence_step_core(
                 body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
                 body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
             }
-            _ => {
-                for lane in 0..4u32 {
-                    body.push(format!("add.u32 %r_jc, %r_j, {lane};"));
-                    body.push(format!("mul.wide.u32 %rd_off, %r_jc, {elem_bytes};"));
-                    body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                    emit_scalar_store_from_f32(&mut body, "%rd_ptr", &format!("%f_y{lane}"), spec.io_dtype);
-                }
-            }
         }
         body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
         body.push("bra L_COL;".into());
