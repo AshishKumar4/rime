@@ -33,6 +33,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
@@ -868,7 +869,9 @@ fn build_gmm_hopper(
         body.push("L_AG_STAGE:".into());
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-        emit_stage_rowmajor_tile_to_smem(
+        // Hopper `build_gmm_hopper` always uses 3D TMA for `W`, so `k_rule` guarantees
+        // `k_bytes % 16 == 0` at every legal launch (16B `cp.async.cg` only, no dead scalar path).
+        emit_stage_rowmajor_tile_to_smem_aligned(
             &mut body,
             req.dtype,
             tile_m,
@@ -890,15 +893,7 @@ fn build_gmm_hopper(
         );
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-        body.push("and.b32 %r_remk, %r_kbytes, 15;".into());
-        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-        body.push("@%p_v bra L_HGA_REL_ARR;".into());
         body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
-        body.push("bra L_HGA_ARR_DONE;".into());
-        body.push("L_HGA_REL_ARR:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-        body.push("L_HGA_ARR_DONE:".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());

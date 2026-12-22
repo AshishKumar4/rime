@@ -26,6 +26,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
     epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
 };
@@ -1650,6 +1651,7 @@ fn build_ws_tcgen05_kernel(
         if !a_uses_tma || !b_uses_tma {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
         }
+        let k_always_16b_aligned = cfg.uses_tma || is_block_scaled_in || has_step_scales;
         if !a_uses_tma {
             let a_src = if has_gather {
                 TileRowSource::Gathered {
@@ -1664,7 +1666,12 @@ fn build_ws_tcgen05_kernel(
                     row_lim: if is_gmm { "%r_gend" } else { "%r_M" },
                 }
             };
-            emit_stage_rowmajor_tile_to_smem(
+            let stage_a = if k_always_16b_aligned {
+                emit_stage_rowmajor_tile_to_smem_aligned
+            } else {
+                emit_stage_rowmajor_tile_to_smem
+            };
+            stage_a(
                 &mut body,
                 req.dtype,
                 local_m,
@@ -1693,7 +1700,12 @@ fn build_ws_tcgen05_kernel(
                     row_lim: "%r_N",
                 }
             };
-            emit_stage_rowmajor_tile_to_smem(
+            let stage_b = if k_always_16b_aligned {
+                emit_stage_rowmajor_tile_to_smem_aligned
+            } else {
+                emit_stage_rowmajor_tile_to_smem
+            };
+            stage_b(
                 &mut body,
                 req.dtype,
                 local_n,
@@ -1772,20 +1784,25 @@ fn build_ws_tcgen05_kernel(
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
             body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
         } else if aux_uses_cp {
-            // Runtime branch matching `emit_stage_rowmajor_tile_to_smem`: aligned rows use
-            // `cp.async.mbarrier.arrive.noinc` (PTX ISA 9.7.15.16.18), while unaligned rows
-            // (`k_bytes & 15 != 0`, staged via plain `st.shared`) publish with a release arrive.
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-            body.push("and.b32 %r_remk, %r_kbytes, 15;".into());
-            body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-            body.push("@%p_v bra L_AUX_REL_ARR;".into());
-            body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
-            body.push("bra L_AUX_ARR_DONE;".into());
-            body.push("L_AUX_REL_ARR:".into());
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-            body.push("L_AUX_ARR_DONE:".into());
+            if k_always_16b_aligned {
+                // Formal ABI guarantees `k_bytes % 16 == 0` whenever TMA or scaled modes are
+                // active, so all staging is 16B `cp.async.cg` with zero scalar fallback.
+                body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
+            } else {
+                // Non-TMA unscaled kernels may receive unaligned `k_bytes` (`k_bytes & 15 != 0`,
+                // staged via plain `st.shared`), which must publish with a release arrive.
+                body.push("and.b32 %r_remk, %r_kbytes, 15;".into());
+                body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+                body.push("@%p_v bra L_AUX_REL_ARR;".into());
+                body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
+                body.push("bra L_AUX_ARR_DONE;".into());
+                body.push("L_AUX_REL_ARR:".into());
+                body.push("fence.proxy.async.shared::cta;".into());
+                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+                body.push("L_AUX_ARR_DONE:".into());
+            }
         } else {
             body.push("fence.proxy.async.shared::cta;".into());
             body.push("bar.warp.sync 0xffffffff;".into());
