@@ -943,7 +943,11 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             let g = emit_gather_row_ptx(GatherRowSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
-                out_dtype: ReductionIoDType::Bf16,
+                out_dtype: if matches!(kind, GatherRowKind::GatherDot) {
+                    ReductionIoDType::F32
+                } else {
+                    ReductionIoDType::Bf16
+                },
                 kind,
                 routes,
                 has_weights: hw,
