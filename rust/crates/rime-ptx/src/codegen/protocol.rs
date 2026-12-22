@@ -1893,7 +1893,7 @@ mod tests {
     /// What a lane fenced is no news to another lane, or to whoever waits for that one, until the warp meets.
     #[test]
     fn a_fence_counts_for_others_once_the_warp_met() {
-        let kernel = |between: &str| {
+        let kernel = |between: &str, arrives: u32, asks: u32| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -1904,14 +1904,17 @@ mod tests {
                  mov.f32 %f0, 0f00000000;
                  setp.eq.u32 %p0, %r0, 0;
                  setp.eq.u32 %p1, %r0, 1;
-                 setp.eq.u32 %p2, %r0, 32;
+                 setp.eq.u32 %p2, %r0, {asks};
+                 setp.eq.u32 %p4, %r0, {arrives};
+                 setp.eq.u32 %p5, %r0, 2;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
                  @%p1 st.shared.u32 [%r3], %r0;
+                 @%p5 st.shared.u32 [%r3+16], %r0;
                  {between}
-                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p4 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
                  @!%p2 bra L_JOIN;
                  L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
                  @!%p3 bra L_FIRST;
@@ -1926,10 +1929,14 @@ mod tests {
             ))
         };
         let fence = "@%p1 fence.proxy.async.shared::cta;";
-        assert_eq!(kernel(&format!("{fence} bar.warp.sync %r4;")), Ok(()));
-        for late in [fence.to_owned(), format!("bar.warp.sync %r4; {fence}")] {
-            let race = kernel(&late).expect_err("thread 0 may arrive before thread 1 fences");
-            assert!(race.contains("fence.proxy.async"), "{race}");
+        assert_eq!(kernel(&format!("{fence} bar.warp.sync %r4;"), 0, 32), Ok(()));
+        // Thread 1 can tell of its own fence, in its own warp too.
+        assert_eq!(kernel(fence, 1, 32), Ok(()));
+        assert_eq!(kernel(fence, 1, 0), Ok(()));
+        let late = format!("bar.warp.sync %r4; {fence}");
+        for (between, arrives, asks) in [(fence, 0, 32), (&late, 0, 32), (fence, 2, 32), (fence, 2, 0)] {
+            let race = kernel(between, arrives, asks).expect_err("nobody was told that thread 1 fenced");
+            assert!(race.contains("`@%p1 st.shared.u32 [%r3], %r0;`"), "{race}");
         }
     }
 
