@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod linear_ce;
 pub mod persistent;
 pub mod plan;
+pub mod ring;
 pub mod specialized;
 
 pub use gemv::{
@@ -3312,7 +3313,7 @@ mod tests {
             &[buf2(Bt::Bf16, 128, 64), buf2(Bt::Bf16, 48, 64)],
             &[buf2(Bt::Bf16, 128, 24)],
             [2, 1, 1],
-            [128, 1, 1],
+            bw_k.formal_abi.required_block,
             [1, 1, 1],
             bw_k.smem_bytes,
             Some(&[]),
@@ -7377,6 +7378,114 @@ mod tests {
             round_pre_act: true,
         })
         .is_err());
+    }
+
+    #[test]
+    fn behavioral_witness_blackwell_ws_tcgen05_ring_pipeline_persistent_wrap_and_v4_stores() {
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
+
+        // 1-SM persistent Blackwell `sm_100a` 256-thread 3-role `RingPipeline`:
+        // 128x256x256 BF16 with tile 128x64x64, stages=3, tmem_turns=2 -> ONE CTA runs 4 tiles
+        // × 4 K-steps = 16 K-steps, wrapping BOTH the 3-stage SMEM ring (>5×) and the 2-turn TMEM
+        // ring (2×) with early `tmem_empty` release and coalesced `st.global.v4.b32` stores.
+        let mut facts_1sm = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        facts_1sm.multiprocessors = 1;
+        let req = GemmPlanRequest {
+            m: 128,
+            n: 256,
+            k: 256,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            requested_stages: 3,
+            ..base_stage4_req()
+        };
+        let plan = derive_gemm_plan(req, facts_1sm).unwrap();
+        assert_eq!(plan.threads_per_block, 256);
+        assert_eq!(plan.stages, 3);
+        assert_eq!(plan.tmem_turns, 2);
+        assert_eq!(plan.active_ctas, 1);
+
+        let k = emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            facts_1sm,
+        )
+        .unwrap();
+        assert_eq!(k.threads_per_block, 256);
+        assert!(k.ptx_text.contains("st.global.v4.b32"));
+
+        let (m, n, kk) = (128usize, 256usize, 256usize);
+        let a: Vec<f32> = (0..m * kk)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625)))
+            .collect();
+        let b: Vec<f32> = (0..n * kk)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + 5) % 15) as f32 - 7.0) * 0.0625)))
+            .collect();
+        let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+        let res = run_ptx_grid(
+            &k.ptx_text,
+            [1, 1],
+            k.threads_per_block,
+            k.smem_bytes,
+            &[
+                (
+                    "tmap_a",
+                    ParamVal::Tma2d {
+                        buf: 0,
+                        rows: m as u32,
+                        cols: kk as u32,
+                        box_rows: box_m,
+                        box_cols: plan.tile_k,
+                        elem_bytes: 2,
+                    },
+                ),
+                (
+                    "tmap_b",
+                    ParamVal::Tma2d {
+                        buf: 1,
+                        rows: n as u32,
+                        cols: kk as u32,
+                        box_rows: box_n,
+                        box_cols: plan.tile_k,
+                        elem_bytes: 2,
+                    },
+                ),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(kk as u32)),
+            ],
+            vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+        );
+        let got = read_bf16s(&res.buffers[2]);
+        for r in [0usize, 31, 64, 95, 127] {
+            for c in [0usize, 15, 63, 64, 127, 128, 191, 192, 255] {
+                let mut acc = 0.0f32;
+                for p in 0..kk {
+                    acc += a[r * kk + p] * b[c * kk + p];
+                }
+                let want = bf16_to_f32(f32_to_bf16(acc));
+                assert!(
+                    (got[r * n + c] - want).abs() <= 1e-2,
+                    "WS tcgen05 mismatch at ({r},{c}): got {} want {want}",
+                    got[r * n + c]
+                );
+            }
+        }
     }
 }
 

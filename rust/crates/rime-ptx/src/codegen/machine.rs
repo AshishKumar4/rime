@@ -2979,12 +2979,15 @@ impl<'a> Machine<'a> {
         }
         let by = self.agent(c, w, lane, Proxy::Async);
         let clock = self.release(c, w, 1 << lane);
-        let ticket = self.ctas[c].warps[w].products.take();
+        let queue = Queue::Products(self.warp_comp(c, w));
+        self.ctas[c].warps[w].products = None;
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
             let event = self.phase_event(index);
-            if let Some(ticket) = ticket {
-                self.tickets[ticket as usize].done.push(event);
+            for ticket in &mut self.tickets {
+                if ticket.queue == Some(queue) {
+                    ticket.done.push(event);
+                }
             }
             self.arrive(index, 1, 0, &clock)?;
         }

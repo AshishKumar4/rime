@@ -15,6 +15,7 @@ use rime_facts::work::{
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
 };
+use crate::codegen::gemm::ring::{PipelineMode, derive_pipeline_mode};
 use crate::codegen::ir::MmaDType;
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 
@@ -27,8 +28,9 @@ fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, GemmPlanErro
 }
 
 /// What one program waits for in turn: each step's products, which add to the last step's, the barrier
-/// that ends the step, and its copy. Only Hopper's producer warps overlap copies across the ring; every
-/// other loop issues a step's copy and waits for it.
+/// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
+/// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
+/// on each step's copy in series.
 fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
     let steps = f64::from(req.k.div_ceil(plan.tile_k));
     let columns = steps * f64::from(plan.tile_n);
@@ -46,8 +48,12 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             Chain { mma_products: steps, mma_columns: columns, ..Chain::default() }
         }
     };
+    let pipelined = !matches!(
+        derive_pipeline_mode(*req, family, plan.uses_tma),
+        PipelineMode::SerialFallback
+    );
     match NonZeroU32::new(plan.stages) {
-        Some(stages) if family == NvidiaIsaFamily::HopperWgmmaTma && stages.get() > 1 => {
+        Some(stages) if pipelined && stages.get() > 1 => {
             Chain { copies: steps, copy_bytes: staged, stages, ..waited }
         }
         _ => Chain {

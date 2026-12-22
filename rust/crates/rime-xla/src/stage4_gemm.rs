@@ -2141,7 +2141,7 @@ mod tests {
             vec![tensor(Dtype::F32, &[4, 128, 128], false)],
             vec![
                 ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
-                ("requested_splits".into(), AttrValue::Int(1)),
+                ("requested_splits".into(), AttrValue::I64(1)),
             ],
             false,
         );

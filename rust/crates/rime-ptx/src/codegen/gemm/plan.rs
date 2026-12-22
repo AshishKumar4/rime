@@ -1811,6 +1811,21 @@ fn derive_plan_splits_and_ctas(
     (splits, active_ctas)
 }
 
+/// Whether a Blackwell `tcgen05` kernel uses the 256-thread 3-role warp-specialized
+/// `RingPipeline` (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA, `warps 6..7` scales/idle).
+pub const fn uses_blackwell_warp_spec(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    uses_tma: bool,
+) -> bool {
+    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && uses_tma
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && !req.uses_clc
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.dtype.is_block_scaled_fp4()
+}
+
 #[allow(clippy::question_mark)]
 fn plan_gemm_for_tma(
     req: GemmPlanRequest,
@@ -1896,6 +1911,13 @@ fn plan_gemm_for_tma(
     let threads_per_block = match exec_family {
         NvidiaIsaFamily::HopperWgmmaTma => {
             if is_tgmm { 128 } else { (1 + warpgroups) * 128 }
+        }
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            if uses_blackwell_warp_spec(req, exec_family, uses_tma) {
+                256
+            } else {
+                128
+            }
         }
         _ => 128,
     };
