@@ -11,23 +11,39 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-facts` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Explicit `TargetSm` identity, SKU catalogs with provenance, `nvgpu-lean` reconciliation, exact roofline `Work`/`Rates`/`Chain` pricing, GBDT calibration with canonical bytes and held-out reports |
 | `rime-canon` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Graph canonicalization in `O(V + E + B + Σ d log d)` (nodes, edges, payload bytes, and a sort of each unordered container's `d` children; linear without them), Merkle hashing, typed Region DAG IR, disjoint `SemanticKey`, `TargetArtifactKey`, and `LocalExecKey`; proved, unless two hashed streams collide: equal digests are of one structure, and equal recipe keys of recipes that state the same (named entries in any order, device limits as a set, other lists in order) |
 | `rime-algebra` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Verus (39 proofs), Kani | Typed relational e-graph, parallel saturation, single-source `RuleTable` replay certification, MILP formulation, Lean-proved `check_choice` and `check_optimal` validators, Verus-proved remat peak memory |
-| `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (Stage 4), `ptxas`/`nvdisasm` | Pure-Rust PTX emission, isolated `ptxas` assembly, ELF64 CUBIN/SASS inspection |
+| `rime-schedule` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Schedule`) | Backend-agnostic schedule IR with its verifier, and the ring protocol as a proved transition system |
+| `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (planners and encoders), protocol audit by execution, `ptxas`/`nvdisasm` | Typed PTX IR and emission, one launch ABI, isolated `ptxas` assembly, ELF64 CUBIN/SASS inspection |
 | `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | Static `librime_xla.a` library and C99/C++17 binary wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU integration |
 | `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, `.rimekb` kernel bundle codec, verified `ImageRegistry`, zero compile-time CUDA linkage |
 | `rime-highs` | Audited FFI boundary | Verus (66 proofs), C++17 `static_assert` | Static MIT HiGHS C-API solver wrapper; every solver output is untrusted and validated by `rime-algebra` |
 | `rime-fs` | Audited OS boundary | Verus (112 proofs), Miri, Spock | Root-anchored, handle-relative no-follow I/O, bounded reads, atomic rename publication, Windows DACL policy preservation |
 | `rime-py` | PyO3 `abi3-py312` bridge | Integration tests | Exposes compiled `_rime` to Python with zero CUDA or `jaxlib` linkage |
 
-Stage 3 adds `rime-schedule` (`#![forbid(unsafe_code)]` + Lean 4 deadlock-free async/TMA/tcgen05 schedule IR) alongside Stage 4 `rime-ptx::codegen`.
+## Code Generation (`rime-ptx::codegen`)
+
+Every kernel for every target, `sm_80` through `sm_120a`, goes through the same five owners:
+
+1. **Facts (`legalize`).** `NvidiaTargetFacts::for_sm` reads the `rime-facts` catalog; planners and legalizers take their limits from it. A target the catalog does not fully describe is an error, never a default.
+2. **Plans.** The planners decide legality in integers, and Lean proves them. Their default tiles follow policies measured for Dew's kernels. `cost` prices a dense plan with `rime_facts::work`; no run of Rime's own kernels has calibrated that price yet, so it is reported beside the plan and does not choose the tile.
+3. **Typed PTX (`inst`).** A kernel body is a list of typed statements with one printer and one strict parser. A statement outside that vocabulary, or an opcode that would not print back exactly, is a codegen defect.
+4. **Launch rules (`abi`).** `FormalKernelAbi::eval_launch` alone maps buffer shapes to a grid, parameter bindings, tensor maps and aliases. The emitters, XLA, the FFI handlers and Python all call it.
+5. **Certification (`certify`).** `certify_kernel` is the only way to a `GeneratedKernel`. It runs the static audit (`ir`) and the protocol audit (`protocol`), prints the kernel, and binds the printed bytes to the ABI. A rejected request is `EmitError::Plan`, which a caller may answer with another kernel; a kernel that fails its audit is `EmitError::Internal`, which no caller may treat as unsupported.
+
+### Protocol audit
+
+The audit executes the kernel (`machine`) on whole clusters, over launches derived from its own ABI: extents below, at and past one tile, enough tiles for barrier parities to repeat, and both ordinary and hostile integer operands. Tensor data stays unknown, so synchronization that depends on it is rejected. Races are decided by happens-before instead of by the interleaving that happened to run, separately for the generic and asynchronous memory proxies and for tensor memory. It rejects, among others, wrong `mbarrier` arrival or byte counts, a barrier that can complete twice before a waiter polls it, a slot reused before its readers finish, a missing proxy or `tcgen05` fence, registers reused under an asynchronous instruction, and unbalanced tensor memory. It also fails when a synchronizing instruction never ran in any audited launch.
+
+Its limits: it covers the launches it runs, not all extents; stores whose addresses tensor data decides are not judged against each other; and a release counts for its whole warp. The executor is tested against seeded defects, not proved. The Lean proofs of `rime-schedule::protocol` are about the design of one ring, not about emitted kernels or chained rings. `rime-ptx::leaf`, the hand-written Stage 1 kernel, uses only `bar.sync`, has no `FormalKernelAbi`, and is not audited this way.
 
 ## Verification Layers
 
-CI runs the first two and Miri on every change; Kani and Spock are run by hand:
+CI runs clippy, the workspace tests (which assemble every kernel family with the real `ptxas`), and the first three checks below on every change:
 
-1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla` into `rust/lean/Generated/`. `Rime.Audit` checks 244 guarantees with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
+1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract the functions listed in `rust/lean/Generated/<Crate>/charon-args` from `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla`. `Rime.Audit` lists every guarantee and checks each with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
 2. **Unbounded SMT proofs in Verus (`tools/verus.sh`).** Five harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`, `rime_remat_live`) directly include production Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins every harness source file and the 78 functions that must be verified; they discharge 361 proof obligations over 12 audited `external_body` primitives and 0 `assume_specification` entries.
-3. **UB detection and bounded model checking (`tools/miri.sh`, `tools/kani.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`. Kani harnesses in the compiler crates and `rime-ffi` check bounded framing and arithmetic invariants; no workflow runs them.
-4. **Concurrent protocol model checking (`rust/spock/`).** Spock state-machine models and syscall trace replay check multi-process atomic publish, cache locking, and crash-mid-write recovery, with `spock check`; no workflow runs them.
+3. **UB detection (`tools/miri.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
+
+Two more are run by hand, and no workflow enforces them: Kani harnesses for bounded framing and arithmetic invariants in the compiler crates and `rime-ffi` (`tools/kani.sh`), and Spock state-machine models with syscall trace replay for multi-process atomic publish, cache locking, and crash-mid-write recovery (`rust/spock/`).
 
 ## Standalone Packaging Artifacts
 

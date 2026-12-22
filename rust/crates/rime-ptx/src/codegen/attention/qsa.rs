@@ -741,6 +741,8 @@ fn emit_qsa_tc_mma_ss(
                     .into(),
             );
             body.push(format!("@!%p_wait bra L_BW_SPIN_{tag};"));
+            // Later stages rewrite the operands these products read through the other proxy.
+            body.push("fence.proxy.async.shared::cta;".into());
             body.push("xor.b32 %r_par, %r_par, 1;".into());
             body.push("bar.sync 0;".into());
             body.push("tcgen05.fence::after_thread_sync;".into());
@@ -1152,8 +1154,9 @@ fn build_tc_qsa_fwd_kernel(
                 body.push(format!("mul.f32 %f_o{j}, %f_o{j}, %f_al0;"));
             }
             body.push("tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tcol], {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7};".into());
+            // The next chunk loads into the source registers.
+            body.push("tcgen05.wait::st.sync.aligned;".into());
         }
-        body.push("tcgen05.wait::st.sync.aligned;".into());
 
         for c8 in 0..(bkv / 8) {
             let off = c8 * 8;
@@ -1440,7 +1443,7 @@ fn build_tc_qsa_fwd_kernel(
         },
         extern_shared_sym: Some("smem_qsa".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -2163,7 +2166,7 @@ fn build_tc_qsa_bwd_kernel(
         },
         extern_shared_sym: Some("smem_qsab".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -2583,7 +2586,7 @@ fn build_vec_qsa_fwd_kernel(
         },
         extern_shared_sym: Some("smem_qsa".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -3051,6 +3054,6 @@ fn build_vec_qsa_bwd_kernel(
         },
         extern_shared_sym: Some("smem_qsab".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }

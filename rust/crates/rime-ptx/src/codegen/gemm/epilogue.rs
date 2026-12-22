@@ -192,6 +192,21 @@ pub(crate) fn emit_tcgen05_unit_scale_panels(
         ));
     }
     body.push("tcgen05.wait::st.sync.aligned;".into());
+    emit_tmem_barrier(body, cta_group);
+}
+
+/// Ends the block's generic loads (`ldmatrix`, `ld.shared`) of a slot. Before TMA refills it each reader also
+/// fences them towards the async proxy: a barrier alone does not order the two proxies (PTX ISA §8.6).
+pub(crate) fn emit_slot_release(body: &mut Vec<String>, uses_tma: bool) {
+    if uses_tma {
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+    body.push("bar.sync 0;".into());
+}
+
+/// Orders every warp's finished tensor-memory loads and stores before any warp's later tensor-memory
+/// instructions, across both CTAs of a pair (PTX ISA §9.7.18.6.4.4).
+pub(crate) fn emit_tmem_barrier(body: &mut Vec<String>, cta_group: u32) {
     body.push("tcgen05.fence::before_thread_sync;".into());
     if cta_group == 2 {
         body.push("barrier.cluster.arrive.release.aligned;".into());

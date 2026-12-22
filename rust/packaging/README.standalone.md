@@ -42,7 +42,7 @@ Rime takes a different route:
 
 - **One source of hardware facts.** `rime-facts` holds target architectures (`sm_75` through `sm_121a`, plus TPU generations `v2` through `7x`) with explicit provenance and zero silent target promotion (`sm_90` never promotes to `sm_90a`). Hardware parameters reconcile directly against [nvgpu-lean](https://nvgpu.dewml.dev).
 - **Exact search over heuristics.** `rime-algebra` saturates typed region graphs with a native parallel e-graph and solves DAG extraction as a MILP via in-process MIT HiGHS (`rime-highs`). The solver itself is treated as an untrusted oracle: every proposed solution passes through a Lean-verified checker (`validate::choice::check_choice` and `validate::optimal::check_optimal`) before acceptance.
-- **Proofs on the shipping Rust, not a paper model.** Charon and Aeneas translate `rime-facts`, `rime-canon`, `rime-algebra`, and `rime-xla` into Lean 4 (`rust/lean/Generated/`), and `Rime.Audit` checks 156 guarantees with zero `sorry`, no extra axioms beyond Lean's three standard axioms, and verified zero-divisor safety. Across the four unsafe crates (`rime-xla`, `rime-ffi`, `rime-highs`, `rime-fs`), Verus directly includes the shipping Rust modules and proves 322 unbounded SMT obligations with zero shadow models.
+- **Proofs on the shipping Rust, not a paper model.** Charon and Aeneas translate the functions pinned in `rust/lean/Generated/<Crate>/charon-args` from `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla` into Lean 4, and `Rime.Audit` checks every guarantee it lists with zero `sorry`, no extra axioms beyond Lean's three standard axioms, and verified zero-divisor safety. Across the four unsafe crates (`rime-xla`, `rime-ffi`, `rime-highs`, `rime-fs`), Verus directly includes the shipping Rust modules and proves 322 unbounded SMT obligations with zero shadow models.
 - **Zero hidden CUDA toolchain linkage.** The entire workspace builds identically on Linux x86-64/aarch64, macOS arm64, and Windows x86-64. Native `ptxas` and `nvdisasm` run as isolated subprocesses with fingerprinted versions.
 
 ## Using Rime standalone
@@ -152,7 +152,7 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for full crate bounda
 | `rime-facts` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Canonical `TargetSm` identity, SKU catalog with provenance, `nvgpu-lean` reconciliation, `Work`/`Rates`/`Chain` roofline pricing, GBDT calibration |
 | `rime-canon` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Linear-time graph canonicalization, Merkle hashing, typed Region DAG IR, disjoint `SemanticKey` / `TargetArtifactKey` / `LocalExecKey` |
 | `rime-algebra` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Typed relational e-graph, parallel saturation, single-source `RuleTable` replay certification, MILP formulation, Lean-proved `check_choice` and `check_optimal` validators |
-| `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (Stage 4), `ptxas`/`nvdisasm` | Pure-Rust PTX emission, isolated `ptxas` assembly, native ELF64 CUBIN and SASS inspection |
+| `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (planners and encoders), protocol audit by execution, `ptxas`/`nvdisasm` | Typed PTX IR and emission, isolated `ptxas` assembly, native ELF64 CUBIN and SASS inspection |
 | `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | Static `librime_xla.a` pass & C99/C++17 wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) integrating Rime directly inside XLA:GPU |
 | `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, content-addressed `.rimekb` bundle codec, verified `ImageRegistry` |
 | `rime-highs` | Audited FFI boundary | Verus (66 proofs), C++17 `static_assert` | Static MIT HiGHS C-API solver wrapper; every solver output is untrusted and validated by `rime-algebra` |
@@ -161,9 +161,9 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for full crate bounda
 
 ## Verification
 
-Rime enforces four complementary mechanical checks:
+CI runs clippy, the workspace tests, and the Lean, Verus and Miri checks below on every change. The Kani and Spock checks are run by hand.
 
-1. **Unbounded deductive proofs (Charon + Aeneas + Lean 4).** `tools/aeneas_lean.sh` extracts the pinned safe Rust crates into `rust/lean/Generated/`, checks byte-for-byte agreement with the repository, builds all proofs in `rust/lean/Rime/`, and runs `Rime.Audit`. Today `Rime.Audit` audits **156 guarantees** across `RimeFacts`, `RimeCanon`, `RimeAlgebra`, and `RimeXla`. The build fails if any guarantee uses `sorry`, depends on any axiom outside `propext`, `Classical.choice`, and `Quot.sound`, or calls an unlisted external model or unguarded float division.
+1. **Unbounded deductive proofs (Charon + Aeneas + Lean 4).** `tools/aeneas_lean.sh` extracts the pinned safe Rust crates into `rust/lean/Generated/`, checks byte-for-byte agreement with the repository, builds all proofs in `rust/lean/Rime/`, and runs `Rime.Audit`. The build fails if any guarantee uses `sorry`, depends on any axiom outside `propext`, `Classical.choice`, and `Quot.sound`, or calls an unlisted external model or unguarded float division.
 2. **Unbounded SMT proofs across unsafe boundaries (Verus).** `tools/verus.sh` verifies four harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`) that directly include the shipping Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins **322 verified proof obligations** (0 errors), 73 required verified functions, 11 audited `external_body` primitives, and 0 `assume_specification` entries.
 3. **Bounded model checking and UB detection (Kani and Miri).** `tools/kani.sh` runs `cargo kani` harnesses over framing bounds and arithmetic edge cases; `tools/miri.sh` checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
 4. **Concurrent protocol model checking (Spock).** `rust/spock/` models and syscall trace replay check multi-process atomic publication, cache locking, and crash-mid-write recovery.
@@ -177,7 +177,7 @@ All commands use the pinned Rust toolchain in `rust-toolchain.toml`:
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace --release
 
-# Run Lean 4 extraction check, proof build, and Rime.Audit (156 guarantees)
+# Run Lean 4 extraction check, proof build, and Rime.Audit
 sh tools/aeneas_lean.sh
 
 # Run Verus trust-surface audit and unbounded SMT proofs (322 verified / 0 errors)

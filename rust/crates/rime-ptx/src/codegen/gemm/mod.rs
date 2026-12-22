@@ -323,47 +323,6 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitErro
         NvidiaIsaFamily::AmpereAdaMmaSync => build_ampere_ada_mma_kernel(spec, threads_per_block),
     };
 
-    let cta_div = plan.cta_group_size;
-    let local_m = spec.tile_m / cta_div;
-    let local_n = spec.tile_n / cta_div;
-    let stage_tx_bytes = u64::from(
-        spec.dtype.checked_tile_bytes(local_m * spec.tile_k).unwrap_or(0)
-            + spec.dtype.checked_tile_bytes(local_n * spec.tile_k).unwrap_or(0),
-    );
-    let atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.tile_k);
-    let tma_loads = if uses_tma {
-        vec![
-            ("%rd_tmap_a".into(), u64::from(local_m) * u64::from(atom_bytes)),
-            ("%rd_tmap_b".into(), u64::from(local_n) * u64::from(atom_bytes)),
-        ]
-    } else {
-        Vec::new()
-    };
-    let protocol_audit = crate::codegen::ir::EmittedProtocolAudit {
-        target_sm: spec.target_sm,
-        family: rime_schedule::ir::KernelFamily::Gemm,
-        stages: spec.stages,
-        consumers: if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) {
-            (spec.tile_m / 64).max(1)
-        } else {
-            1
-        },
-        in_flight: 0,
-        stage_tx_bytes,
-        prologue_tx_bytes: None,
-        tma_loads,
-        smem_bytes,
-        threads_per_block,
-        cluster_ctas: spec.cluster_ctas,
-        cta_group: plan.cta_group_size as u8,
-        tmem_columns,
-        requires_proxy_fence: uses_tma,
-        requires_wgmma_wait_group: matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma),
-        requires_tcgen05_tmem: matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem),
-        requires_tma: uses_tma,
-    };
-    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)
-        .map_err(EmitError::<GemmPlanError>::Internal)?;
     let formal_abi = build_gemm_formal_abi(
         spec,
         &plan,
@@ -929,7 +888,7 @@ fn build_blackwell_tcgen05_kernel(
             PtxRegDecl::named(PtxType::U64, &["%rd_tmap_a", "%rd_tmap_b", "%rd_row"]),
             PtxRegDecl::bank(PtxType::F32, "%f", 16),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1004,6 +963,8 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
 
     // Producer warpgroup: shed registers (`setmaxnreg.dec`) and drive `stages`-deep TMA ring.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
+    // Only the issuing thread may poll `empty`: a slower warp could miss a whole phase and hang.
+    body.push("@!%p0 bra L_PROD_EXIT;".into());
     body.push("mov.u32 %r8, 0;".into()); // k_idx
     body.push("mov.u32 %r9, 0;".into()); // empty parity (flips on wrap once k_idx >= stages)
     body.push("mov.u32 %r_stage, 0;".into());
@@ -1021,7 +982,6 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
     body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r_empty_bar], %r9;".into());
     body.push("@!%p3 bra L_SPIN_EMPTY;".into());
     body.push("L_PROD_ISSUE:".into());
-    body.push("@!%p0 bra L_PROD_NEXT;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r5;"));
     body.push(format!(
         "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_full_bar], {tx_bytes};"
@@ -1040,7 +1000,6 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
         "%r_full_bar",
         a_bytes,
     );
-    body.push("L_PROD_NEXT:".into());
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -1215,7 +1174,7 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
             PtxRegDecl::named(PtxType::U64, &["%rd_tmap_a", "%rd_tmap_b"]),
             PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1489,7 +1448,7 @@ fn build_blackwell_consumer_mma_kernel(
         "%r_la",
         "%r_lb",
     );
-    body.push("bar.sync 0;".into());
+    epilogue::emit_slot_release(&mut body, true);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -1559,7 +1518,7 @@ fn build_blackwell_consumer_mma_kernel(
             ),
             PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1807,7 +1766,7 @@ fn build_ampere_ada_mma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -
             PtxRegDecl::named(PtxType::U64, &["%rd_ep0", "%rd_ep1", "%rd_ep2"]),
             PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -4123,7 +4082,7 @@ mod tests {
                     ),
                     PtxRegDecl::named(PtxType::U64, &["%rd_out", "%rd_off", "%rd_ptr"]),
                 ],
-                body,
+                body: body.into(),
             };
             let ptx = PtxModule {
                 ptx_version: (8, 7),
@@ -4289,7 +4248,7 @@ mod tests {
                         ],
                     ),
                 ],
-                body: tbody,
+                body: tbody.into(),
             }],
         }
         .emit_text()
@@ -4381,7 +4340,7 @@ mod tests {
                         &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"],
                     ),
                 ],
-                body: qbody,
+                body: qbody.into(),
             }],
         }
         .emit_text()
@@ -5641,7 +5600,7 @@ mod tests {
                     PtxRegDecl::named(PtxType::U64, &["%rd_d0", "%rd_dr3", "%rd_dr4", "%rd_ep_off", "%rd_ep_ptr"]),
                     PtxRegDecl::Named { ty: PtxType::F32, names: f32_decls },
                 ],
-                body,
+                body: body.into(),
             };
             let ptx = PtxModule { ptx_version: (8, 0), target_sm: TargetSm::Sm80, kernels: vec![kernel] }
                 .emit_text()

@@ -541,13 +541,17 @@ fn emit_decode_common_prologue(
         emit_softcap_prologue_f32(body, "%f_scale", "%f_cap", req.accurate);
     }
 
-    // Clamp `kv_len = kv_lens[b]` (reject negative S32, bound contiguous to `kv_stride`).
+    // Clamp `kv_len = kv_lens[b]` to what the cache can hold: no negative S32, and at most `kv_stride`
+    // rows or a whole row of the page table.
     body.push("mul.wide.u32 %rd_off, %r_b, 4;".into());
     body.push("add.u64 %rd_ptr, %rd_lens, %rd_off;".into());
     body.push("ld.global.u32 %r_kv_len, [%rd_ptr];".into());
     body.push("setp.ge.u32 %p_tmp, %r_kv_len, 0x80000000;".into());
     body.push("selp.u32 %r_kv_len, 0, %r_kv_len, %p_tmp;".into());
-    if !is_paged {
+    if is_paged {
+        body.push(format!("mul.lo.u32 %r_tmp, %r_max_pg, {};", plan.page_size));
+        body.push("min.u32 %r_kv_len, %r_kv_len, %r_tmp;".into());
+    } else {
         body.push("min.u32 %r_kv_len, %r_kv_len, %r_kv_str;".into());
     }
     body.push("mov.u32 %r_klo, 0;".into());
@@ -1032,7 +1036,7 @@ fn build_vec_gqa_decode_kernel(
         },
         extern_shared_sym: Some("smem_dec".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -1454,8 +1458,9 @@ fn build_tc_gqa_decode_kernel(
                 body.push(format!("mul.f32 %f_o{j}, %f_o{j}, %f_al0;"));
             }
             body.push("tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tcol], {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7};".into());
+            // The next chunk loads into the source registers.
+            body.push("tcgen05.wait::st.sync.aligned;".into());
         }
-        body.push("tcgen05.wait::st.sync.aligned;".into());
 
         // Pass 2: `P = ex2(s - mnew)` -> pack into core-matrix SMEM `smem_p`.
         for c8 in 0..(block_kv / 8) {
@@ -1534,6 +1539,8 @@ fn build_tc_gqa_decode_kernel(
                 .into(),
         );
         body.push("@!%p_wait bra L_BW_SPIN_PV;".into());
+        // These products read `P` and `V`, which the next page rewrites through the other proxy.
+        body.push("fence.proxy.async.shared::cta;".into());
         body.push("xor.b32 %r_par, %r_par, 1;".into());
         body.push("bar.sync 0;".into());
     } else if is_hopper {
@@ -1860,7 +1867,7 @@ fn build_tc_gqa_decode_kernel(
         },
         extern_shared_sym: Some("smem_dec".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -2351,7 +2358,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         },
         extern_shared_sym: Some("smem_mrg".into()),
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

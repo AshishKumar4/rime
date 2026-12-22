@@ -356,6 +356,8 @@ fn emit_mbarrier_wait_phase(
         format!("L_WAIT_{tag}:"),
         format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {bar_off}], {phase_reg};"),
         format!("@!%p_done bra L_WAIT_{tag};"),
+        // The products read shared memory that later steps rewrite with ordinary stores.
+        "fence.proxy.async.shared::cta;".into(),
     ]);
     if toggle_phase {
         body.push(format!("xor.b32 {phase_reg}, {phase_reg}, 1;"));
@@ -1047,7 +1049,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1760,7 +1762,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2382,6 +2384,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         true,
         "L_MS_DQ",
     );
+    if uses_tma {
+        // TMA may refill Q only after these loads: they went through the other proxy.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
     body.extend([
         "bar.sync 0;".into(),
         format!("add.u32 %r_q, %r_q, {};", spec.block_q),
@@ -2565,6 +2571,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }

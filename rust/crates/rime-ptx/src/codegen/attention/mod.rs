@@ -389,107 +389,6 @@ pub fn emit_attention_ptx(
         }
     };
 
-    let cta_div = plan.cta_group_size;
-    let (prologue_tx_bytes, stage_tx_bytes) = if uses_tma {
-        match spec.direction {
-            AttentionDirection::Forward => {
-                let q_tx = u64::from(
-                    spec.dtype
-                        .checked_tile_bytes((spec.block_q / cta_div) * spec.head_dim)
-                        .unwrap_or(0),
-                );
-                let kv_tx = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                    u64::from(
-                        spec.dtype
-                            .checked_tile_bytes((spec.block_kv / cta_div) * spec.head_dim)
-                            .unwrap_or(0)
-                            + spec.dtype
-                                .checked_tile_bytes(spec.block_kv * (spec.head_dim / cta_div))
-                                .unwrap_or(0),
-                    )
-                } else {
-                    u64::from(
-                        2 * spec
-                            .dtype
-                            .checked_tile_bytes(spec.block_kv * spec.head_dim)
-                            .unwrap_or(0),
-                    )
-                };
-                (Some(q_tx), kv_tx)
-            }
-            AttentionDirection::BackwardDkvDq => {
-                let kv_tx = u64::from(
-                    2 * spec
-                        .dtype
-                        .checked_tile_bytes(spec.block_kv * spec.head_dim)
-                        .unwrap_or(0),
-                );
-                let q_tx = u64::from(
-                    2 * spec
-                        .dtype
-                        .checked_tile_bytes(spec.block_q * spec.head_dim)
-                        .unwrap_or(0),
-                );
-                (Some(kv_tx), q_tx)
-            }
-        }
-    } else {
-        (None, 0)
-    };
-    let tma_loads = if uses_tma {
-        let atom_d = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
-        match spec.direction {
-            AttentionDirection::Forward => {
-                if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                    let local_q = spec.block_q / cta_div;
-                    let local_kv = spec.block_kv / cta_div;
-                    let v_inner = spec.head_dim / cta_div;
-                    let v_swz = effective_local_swizzle(spec.dtype, v_inner, spec.swizzle);
-                    let atom_v = tma_atom_bytes(spec.dtype, v_swz, v_inner);
-                    vec![
-                        ("%rd_tmap_q".into(), u64::from(local_q) * u64::from(atom_d)),
-                        ("%rd_tmap_k".into(), u64::from(local_kv) * u64::from(atom_d)),
-                        ("%rd_tmap_v".into(), u64::from(spec.block_kv) * u64::from(atom_v)),
-                    ]
-                } else {
-                    vec![
-                        ("%rd_tmap_q".into(), u64::from(spec.block_q) * u64::from(atom_d)),
-                        ("%rd_tmap_k".into(), u64::from(spec.block_kv) * u64::from(atom_d)),
-                        ("%rd_tmap_v".into(), u64::from(spec.block_kv) * u64::from(atom_d)),
-                    ]
-                }
-            }
-            AttentionDirection::BackwardDkvDq => vec![
-                ("%rd_tmap_k".into(), u64::from(spec.block_kv) * u64::from(atom_d)),
-                ("%rd_tmap_v".into(), u64::from(spec.block_kv) * u64::from(atom_d)),
-                ("%rd_tmap_q".into(), u64::from(spec.block_q) * u64::from(atom_d)),
-                ("%rd_tmap_do".into(), u64::from(spec.block_q) * u64::from(atom_d)),
-            ],
-        }
-    } else {
-        Vec::new()
-    };
-    let protocol_audit = crate::codegen::ir::EmittedProtocolAudit {
-        target_sm: spec.target_sm,
-        family: rime_schedule::ir::KernelFamily::Attention,
-        stages: spec.stages,
-        consumers: 1,
-        in_flight: 0,
-        stage_tx_bytes,
-        prologue_tx_bytes,
-        tma_loads,
-        smem_bytes,
-        threads_per_block,
-        cluster_ctas: spec.cluster_ctas,
-        cta_group: plan.cta_group_size as u8,
-        tmem_columns,
-        requires_proxy_fence: uses_tma,
-        requires_wgmma_wait_group: matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma),
-        requires_tcgen05_tmem: matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem),
-        requires_tma: uses_tma,
-    };
-    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)
-        .map_err(EmitError::<AttentionPlanError>::Internal)?;
     let formal_abi = build_attention_formal_abi(
         spec,
         &plan,
@@ -1719,6 +1618,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         "L_WAIT_PV:".into(),
         format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {pv_bar_off}], %r_mma_phase;"),
         "@!%p_done bra L_WAIT_PV;".into(),
+        // These products read `P`, which the next key tile rewrites with ordinary stores.
+        "fence.proxy.async.shared::cta;".into(),
         "xor.b32 %r_mma_phase, %r_mma_phase, 1;".into(),
         format!("add.u32 %r_kv, %r_kv, {};", spec.block_kv),
     ]);
@@ -1933,7 +1834,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2340,7 +2241,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             ),
             PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2696,6 +2597,10 @@ fn build_mma_sync_attn_kernel(
             ]);
         }
     }
+    if uses_tma {
+        // TMA may refill a slot only after these loads: they went through the other proxy.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
     body.push("bar.sync 0;".into());
     if uses_tma {
         emit_ring_advance(&mut body, spec.stages, "SM120");
@@ -2851,7 +2756,7 @@ fn build_mma_sync_attn_kernel(
             ),
             PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -3055,17 +2960,17 @@ mod tests {
     }
 
     #[test]
-    fn hopper_attention_producer_ring_single_issuer_and_bwd_cluster_rejected() {
-        let fwd_spec = AttentionCodegenSpec {
-            symbol: "hopper_attn_ring_retire".into(),
+    fn backward_attention_rejects_clusters() {
+        let clustered = AttentionCodegenSpec {
+            symbol: "hopper_attn_bwd_cluster".into(),
             target_sm: TargetSm::Sm90a,
-            direction: AttentionDirection::Forward,
+            direction: AttentionDirection::BackwardDkvDq,
             dtype: MmaDType::Bf16,
             block_q: 64,
             block_kv: 64,
             head_dim: 64,
             stages: 2,
-            cluster_ctas: 1,
+            cluster_ctas: 2,
             allow_nonportable_cluster: false,
             uses_cta_group_2: false,
             uses_pdl: false,
@@ -3074,83 +2979,7 @@ mod tests {
             gqa_ratio: 1,
             swizzle: SwizzleMode::B128,
         };
-        let emitted = emit_attention_ptx(&fwd_spec).expect("Hopper full attention emits");
-        let kernel = &emitted.module.kernels[0];
-        let trace = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-            kernel,
-            2,
-            &[("seq_q", 64), ("seq_kv", 192)],
-        )
-        .expect("all 128 producer lanes terminate without recycled-barrier deadlock");
-        assert_eq!(trace.tid0_tx_count, 4); // 1 prologue Q + 3 KV tiles
-        assert_eq!(trace.tid0_tma_count, 7); // 1 Q + 3 * (K + V)
-        assert_eq!(trace.tid0_empty_polls, 1); // 3rd tile polls empty[0] once
-        assert_eq!(trace.non_issuer_empty_polls, 0);
-        assert_eq!(trace.retired_non_issuers, 127);
-
-        // Mutation 1: widening ONLY the post-dec issuer predicate from tid==0 to wg==0 lets all
-        // 128 producer lanes issue TMA/expect_tx (after mbarrier.init ran single-threaded).
-        let mut multi_lane = kernel.clone();
-        let dec_pos = multi_lane
-            .body
-            .iter()
-            .position(|l| l.starts_with("setmaxnreg.dec."))
-            .expect("producer setmaxnreg.dec");
-        multi_lane
-            .body
-            .insert(dec_pos + 1, "setp.eq.u32 %p_w0, %r_wg, 0;".into());
-        let multi_err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-            &multi_lane,
-            2,
-            &[("seq_q", 64), ("seq_kv", 192)],
-        )
-        .expect_err("widening post-dec %p_w0 must fail on non-issuer transaction");
-        assert!(
-            multi_err.contains("mbarrier.arrive.expect_tx"),
-            "expected non-issuer expect_tx error, got: {multi_err}"
-        );
-
-        // Mutation 2: restoring the pre-fix post-poll skip causes delayed warps to deadlock on
-        // recycled empty_bar[0] phase 0 across 3 KV tiles on 2 stages.
-        let mut pre_fix = kernel.clone();
-        pre_fix.body.retain(|l| l != "@!%p_w0 bra L_H_PROD_EXIT;");
-        let q_tx_pos = pre_fix
-            .body
-            .iter()
-            .position(|l| l.starts_with("mbarrier.arrive.expect_tx."))
-            .expect("prologue Q expect_tx");
-        pre_fix.body[q_tx_pos] = format!("@%p_w0 {}", pre_fix.body[q_tx_pos]);
-        let loop_pos = pre_fix
-            .body
-            .iter()
-            .position(|l| l == "L_H_PROD_LOOP:")
-            .expect("L_H_PROD_LOOP");
-        for line in &mut pre_fix.body[q_tx_pos + 1..loop_pos] {
-            if line.starts_with("cp.async.bulk.tensor.") {
-                *line = format!("@%p_w0 {line}");
-            }
-        }
-        let issue_pos = pre_fix
-            .body
-            .iter()
-            .position(|l| l == "L_H_PROD_ISSUE:")
-            .expect("L_H_PROD_ISSUE");
-        pre_fix
-            .body
-            .insert(issue_pos + 1, "@!%p_w0 bra L_H_PROD_NEXT;".into());
-        let err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-            &pre_fix,
-            2,
-            &[("seq_q", 64), ("seq_kv", 192)],
-        )
-        .expect_err("delayed non-issuing warps must deadlock when polling empty_bar");
-        assert!(err.contains("deadlock"), "expected deadlock, got: {err}");
-
-        // Backward attention must reject cluster_ctas > 1 consistently.
-        let mut bwd_clustered = fwd_spec;
-        bwd_clustered.direction = AttentionDirection::BackwardDkvDq;
-        bwd_clustered.cluster_ctas = 2;
-        assert!(emit_attention_ptx(&bwd_clustered).is_err());
+        assert!(emit_attention_ptx(&clustered).is_err());
     }
 
     #[test]
@@ -3632,7 +3461,7 @@ mod tests {
             swizzle: SwizzleMode::B128,
         })
         .unwrap();
-        assert!(bwd_cap.ptx_text.contains("0fc038aa3b") && !bwd_cap.ptx_text.contains("sub.f32 %f_dcap, 0f3F800000"));
+        assert!(bwd_cap.ptx_text.contains("0fc038aa3b") && !bwd_cap.ptx_text.contains("sub.f32 %f_dcap, 0f3f800000"));
     }
 
     /// End-to-end multi-thread PTX behavioral witness for FlashDecoding Split-KV + Merge

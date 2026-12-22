@@ -759,7 +759,7 @@ pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, Emi
         },
         extern_shared_sym: Some("smem_reduce".into()),
         reg_decls,
-        body,
+        body: body.into(),
     };
 
     let formal_abi = build_reduction_formal_abi(spec, layout);

@@ -5,8 +5,8 @@
 //! `HashMap`/`BTreeMap`, zero closures, zero nested `break`, `#![forbid(unsafe_code)]` — so
 //! Charon + Aeneas can extract it directly into Lean 4 alongside `nvgpu-lean`.
 //!
-//! Enforces ALL 6 static invariants on EVERY `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`,
-//! `Backward`, `Hooked`) before any backend emitter can emit code:
+//! Checks 6 static invariants on every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`,
+//! `Backward`, `Hooked`) of a schedule:
 //! 1. Masked/tail participants drain collective barriers (no collective wait inside masked region
 //!    without drain, and balanced masked/loop scopes);
 //! 2. Ring-slot wrap/phase-parity discipline, no reuse before release, and async proxy fence after

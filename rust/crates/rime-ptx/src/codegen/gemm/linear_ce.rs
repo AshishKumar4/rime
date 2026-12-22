@@ -22,7 +22,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
-    TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
+    TileRowSource, emit_slot_release, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
     legalize_gemm_isa_request, resolve_gemm_ptx_version,
 };
 use crate::codegen::gemm::hooks::emit_round_to_io_f32;
@@ -815,7 +815,7 @@ fn build_linear_ce_blackwell(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -1161,7 +1161,7 @@ fn build_linear_ce_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -1418,7 +1418,7 @@ fn build_linear_ce_mma_sync(
             }
         }
     }
-    body.push("bar.sync 0;".into());
+    emit_slot_release(&mut body, uses_tma);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -1625,7 +1625,7 @@ fn build_linear_ce_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -2018,7 +2018,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         },
         extern_shared_sym: None,
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

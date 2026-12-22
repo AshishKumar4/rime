@@ -229,71 +229,6 @@ pub fn emit_recurrence_ptx(
         }
     };
 
-    let k_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.chunk_size * spec.key_dim)
-        .unwrap_or(0);
-    let b_rows = match spec.stage {
-        RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
-        RecurrenceStage::ChunkOutput => spec.key_dim,
-    };
-    let b_cols = match spec.stage {
-        RecurrenceStage::IntraChunkSolve => spec.key_dim,
-        RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => spec.value_block,
-    };
-    let b_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(b_rows * b_cols)
-        .unwrap_or(0);
-    let stage_tx_bytes = u64::from(if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-        k_tile_bytes
-    } else {
-        k_tile_bytes + b_tile_bytes
-    });
-    let v_swz = spec.v_swizzle(plan.family);
-    let tma_loads = if uses_tma {
-        let atom_k = tma_atom_bytes(spec.dtype, spec.swizzle, spec.key_dim);
-        let k_outer_box = tma_outer_box_dim(spec.chunk_size);
-        let mut loads = vec![(
-            "%rd_tmap_k".into(),
-            u64::from(k_outer_box) * u64::from(atom_k),
-        )];
-        if !matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-            let atom_b = tma_atom_bytes(spec.dtype, v_swz, b_cols);
-            let b_outer_box = tma_outer_box_dim(b_rows);
-            loads.push((
-                "%rd_tmap_v".into(),
-                u64::from(b_outer_box) * u64::from(atom_b),
-            ));
-        }
-        loads
-    } else {
-        Vec::new()
-    };
-    let direct_pkd_gram = uses_direct_pkd_intra_gram(spec);
-    let protocol_audit = crate::codegen::ir::EmittedProtocolAudit {
-        target_sm: spec.target_sm,
-        family: rime_schedule::ir::KernelFamily::Recurrence,
-        stages: spec.stages,
-        consumers: 1,
-        in_flight: 0,
-        stage_tx_bytes,
-        prologue_tx_bytes: None,
-        tma_loads,
-        smem_bytes,
-        threads_per_block,
-        cluster_ctas: 1,
-        cta_group: plan.cta_group_size as u8,
-        tmem_columns,
-        requires_proxy_fence: uses_tma,
-        requires_wgmma_wait_group: matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma)
-            && !direct_pkd_gram,
-        requires_tcgen05_tmem: matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && !direct_pkd_gram,
-        requires_tma: uses_tma,
-    };
-    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)
-        .map_err(EmitError::<RecurrencePlanError>::Internal)?;
     let formal_abi = build_recurrence_formal_abi(
         spec,
         plan.family,
@@ -1619,6 +1554,8 @@ fn build_blackwell_tcgen05_rec_kernel(
     emit_rec_ring_advance(&mut body, spec.stages, "BW");
     if direct_pkd {
         body.extend([
+            // TMA may refill the slot only after these loads: they went through the other proxy.
+            "fence.proxy.async.shared::cta;".into(),
             "bar.sync 0;".into(),
             "bra L_CHUNK_LOOP;".into(),
             "L_CHUNK_EXIT:".into(),
@@ -1785,7 +1722,7 @@ fn build_blackwell_tcgen05_rec_kernel(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2034,6 +1971,8 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             "H",
         );
         body.extend([
+            // TMA may refill the slot only after these loads: they went through the other proxy.
+            "fence.proxy.async.shared::cta;".into(),
             "bar.sync 1, 128;".into(),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
         ]);
@@ -2260,7 +2199,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2664,6 +2603,10 @@ fn build_mma_sync_rec_kernel(
     if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
         emit_intra_tri_solve_and_store(&mut body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;", "MMA");
     }
+    if uses_tma {
+        // TMA may refill the slot only after these loads: they went through the other proxy.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
     body.push("bar.sync 0;".into());
     if uses_tma {
         emit_rec_ring_advance(&mut body, spec.stages, "MMA");
@@ -2838,7 +2781,7 @@ fn build_mma_sync_rec_kernel(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2946,79 +2889,6 @@ mod tests {
             assert!(!generated.ptx_text.contains("ptr_h"));
             assert!(generated.ptx_text.contains(&format!(".target {}", sm.ptx_arch_name().unwrap())));
         }
-    }
-
-    #[test]
-    fn hopper_recurrence_producer_ring_single_issuer_and_delayed_warp_termination() {
-        let spec = RecurrenceCodegenSpec {
-            symbol: "hopper_rec_ring_retire".into(),
-            target_sm: TargetSm::Sm90a,
-            stage: RecurrenceStage::InterChunkState,
-            decay: DecayKind::PerKeyDim,
-            delta_rule: true,
-            dtype: MmaDType::Bf16,
-            chunk_size: 64,
-            key_dim: 64,
-            value_block: 64,
-            stages: 2,
-            uses_pdl: false,
-            swizzle: SwizzleMode::B128,
-        };
-        let emitted = emit_recurrence_ptx(&spec).expect("Hopper recurrence emits");
-        let kernel = &emitted.module.kernels[0];
-        let trace = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-            kernel,
-            2,
-            &[("num_chunks", 3)],
-        )
-        .expect("all 128 producer lanes terminate without recycled-barrier deadlock");
-        assert_eq!(trace.tid0_tx_count, 3);
-        assert_eq!(trace.tid0_tma_count, 6); // 3 * (K + V)
-        assert_eq!(trace.tid0_empty_polls, 1);
-        assert_eq!(trace.non_issuer_empty_polls, 0);
-        assert_eq!(trace.retired_non_issuers, 127);
-
-        // Mutation 1: widening ONLY the post-dec issuer predicate from tid==0 to wg==0 lets all
-        // 128 producer lanes issue TMA/expect_tx (after mbarrier.init ran single-threaded).
-        let mut multi_lane = kernel.clone();
-        let dec_pos = multi_lane
-            .body
-            .iter()
-            .position(|l| l.starts_with("setmaxnreg.dec."))
-            .expect("producer setmaxnreg.dec");
-        multi_lane
-            .body
-            .insert(dec_pos + 1, "setp.eq.u32 %p_w0, %r_wg, 0;".into());
-        let multi_err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-            &multi_lane,
-            2,
-            &[("num_chunks", 3)],
-        )
-        .expect_err("widening post-dec %p_w0 must fail on non-issuer transaction");
-        assert!(
-            multi_err.contains("mbarrier.arrive.expect_tx"),
-            "expected non-issuer expect_tx error, got: {multi_err}"
-        );
-
-        // Mutation 2: restoring the pre-fix post-poll skip causes delayed warps to deadlock on
-        // recycled empty_bar[0] phase 0 across 3 chunks on 2 stages.
-        let mut pre_fix = kernel.clone();
-        pre_fix.body.retain(|l| l != "@!%p_w0 bra L_H_PROD_EXIT;");
-        let issue_pos = pre_fix
-            .body
-            .iter()
-            .position(|l| l == "L_H_PROD_ISSUE:")
-            .expect("L_H_PROD_ISSUE label");
-        pre_fix
-            .body
-            .insert(issue_pos + 1, "@!%p_w0 bra L_H_PROD_NEXT;".into());
-        let err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-            &pre_fix,
-            2,
-            &[("num_chunks", 3)],
-        )
-        .expect_err("delayed non-issuing warps must deadlock when polling empty_bar");
-        assert!(err.contains("deadlock"), "expected deadlock, got: {err}");
     }
 
     #[test]
@@ -3379,7 +3249,7 @@ mod tests {
             if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a)
                 && !matches!(stage, RecurrenceStage::IntraChunkSolve)
             {
-                assert!(emitted.ptx_text.contains("0x3FFF"));
+                assert!(emitted.ptx_text.contains("0x3fff"));
             }
         }
 

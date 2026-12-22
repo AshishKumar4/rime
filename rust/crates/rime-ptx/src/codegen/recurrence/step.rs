@@ -863,7 +863,7 @@ fn emit_recurrence_step_core(
         },
         extern_shared_sym: Some("smem_rst".into()),
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }
@@ -1605,7 +1605,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         },
         extern_shared_sym: Some("smem_rbwd".into()),
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

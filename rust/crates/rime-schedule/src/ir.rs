@@ -6,7 +6,8 @@
 //! - Mechanically derives `operand_dims` and `output_dims` directly from typed `TensorView`s on
 //!   every schedule so no kernel variant can omit buffer dimension provenance.
 //! - Every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`, `Backward`, `Hooked`) is represented
-//!   in this IR and MUST pass `verify::verify_schedule` before emission (zero side-door launches).
+//!   in this IR, and `verify::verify_schedule` decides whether a schedule is sound. `rime-ptx` does
+//!   not lower from this IR yet: its emitted kernels are audited on their own instructions.
 
 pub type BufferId = u32;
 pub type RoleId = u32;

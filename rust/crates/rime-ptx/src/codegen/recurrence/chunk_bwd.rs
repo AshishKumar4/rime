@@ -283,6 +283,8 @@ fn emit_rec_bwd_tc_mma_ss(
                     .into(),
             );
             body.push(format!("@!%p_wait bra L_BW_SPIN_{tag};"));
+            // Later stages rewrite the operands these products read through the other proxy.
+            body.push("fence.proxy.async.shared::cta;".into());
             body.push("xor.b32 %r_par, %r_par, 1;".into());
             body.push("bar.sync 0;".into());
             body.push("tcgen05.fence::after_thread_sync;".into());
@@ -1386,7 +1388,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         },
         extern_shared_sym: Some("smem_cbwd".into()),
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
@@ -2434,7 +2436,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         },
         extern_shared_sym: Some("smem_cbwd".into()),
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }

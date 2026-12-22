@@ -29,8 +29,9 @@ use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
-    emit_load_epilogue_scales, emit_planar_snake_coords, emit_stage_kn_b_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
+    emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release, emit_stage_kn_b_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, emit_tmem_barrier,
+    epilogue_side_elem_bytes,
     format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major,
     legalize_gemm_isa_request,
 };
@@ -946,6 +947,8 @@ fn build_gmm_blackwell(
         }
     }
 
+    // A later tile reuses these columns, and one without K steps has no barrier of its own.
+    emit_tmem_barrier(&mut body, cta_group);
     if plan.tmem_turns == 2 {
         body.push("xor.b32 %r_turn, %r_turn, 1;".into());
     }
@@ -1036,7 +1039,7 @@ fn build_gmm_blackwell(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -1597,7 +1600,7 @@ fn build_gmm_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -1986,7 +1989,7 @@ fn build_gmm_mma_sync(
             }
         }
     }
-    body.push("bar.sync 0;".into());
+    emit_slot_release(&mut body, uses_tma);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -2150,7 +2153,7 @@ fn build_gmm_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -2705,6 +2708,8 @@ fn build_tgmm_blackwell(
         }
     }
 
+    // A later tile reuses these columns, and one without K steps has no barrier of its own.
+    emit_tmem_barrier(&mut body, cta_group);
     if plan.tmem_turns == 2 {
         body.push("xor.b32 %r_turn, %r_turn, 1;".into());
     }
@@ -2781,7 +2786,7 @@ fn build_tgmm_blackwell(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -3022,7 +3027,7 @@ fn build_tgmm_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -3298,7 +3303,7 @@ fn build_tgmm_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 

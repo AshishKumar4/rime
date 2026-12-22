@@ -1,0 +1,1143 @@
+//! Audits a kernel's synchronization by running it on launches its own ABI allows
+//! (`#![forbid(unsafe_code)]`).
+//!
+//! The only inputs are the kernel, its [`FormalKernelAbi`] and its target, so every emitter gets
+//! the same audit and none has to describe its own protocol. Launches are derived from the ABI's
+//! dimension rules: extents below, at and past one tile, and along each looped dimension enough
+//! tiles for every barrier parity to repeat. [`FormalKernelAbi::eval_launch`] accepts or rejects
+//! each candidate, so nothing outside the ABI is ever run. Integer operands steer a kernel (group
+//! offsets, document ids, routes), so they are swept over ordinary and hostile contents.
+//!
+//! The audit passes only if every synchronizing instruction ran in some launch, and every launch
+//! with ordinary operands wrote each byte of its results. What it does not show: that the results
+//! are right (the families' execution tests do that), or anything about extents whose control flow
+//! no audited launch reaches.
+
+use std::collections::{BTreeSet, HashSet};
+
+use rime_facts::TargetSm;
+
+use crate::codegen::abi::{
+    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
+    ScalarParamRule, logical_pack_factor,
+};
+use crate::codegen::inst::{PtxInst, PtxStmt};
+use crate::codegen::ir::PtxKernel;
+use crate::codegen::machine::{
+    Buffer, Coverage, Launch, Machine, ParamValue, Program, buffer_address,
+};
+use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
+
+/// Tiles assumed along a looped dimension whose tile the ABI does not state.
+const UNKNOWN_TILE: u64 = 4;
+/// A parity bit repeats after 2 phases, so the third phase starts the second lap.
+const REPEATED_PHASES: u32 = 3;
+/// Tiles along one looped dimension, growing until the phases above are reached and every
+/// synchronizing loop repeats. A persistent kernel needs more tiles than the device has blocks.
+const LONG_RUNS: [u64; 5] = [4, 16, 64, 256, 1024];
+/// Clusters run along one grid axis: the first few, whose neighbours differ, and the last, whose tile
+/// is partial. The ones between repeat them.
+const CLUSTERS_PER_AXIS: u32 = 4;
+/// The same while sweeping the contents of integer operands: the first cluster and the last.
+const SWEPT_CLUSTERS_PER_AXIS: u32 = 2;
+
+/// Runs `kernel` on launches of `abi` and reports the first undefined or unsynchronized step.
+pub fn audit_protocol(
+    kernel: &PtxKernel,
+    abi: &FormalKernelAbi,
+    target: TargetSm,
+) -> Result<(), String> {
+    let stmts = kernel.body.stmts()?;
+    let program = Program::lower(stmts)?;
+    let mut audit = Audit {
+        kernel,
+        abi,
+        target,
+        free: free_dims(abi),
+        steals_tiles: stmts.iter().any(|stmt| {
+            matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
+        }),
+        coverage: Coverage::new(&program),
+        launches: 0,
+        seen: HashSet::new(),
+        program: &program,
+    };
+    audit.sweep().map_err(|why| format!("kernel {}: {why}", kernel.name))
+}
+
+// ------------------------------------------------------------------------------------------------
+// Extents
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Arg,
+    Ret,
+}
+
+/// One buffer dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DimRef {
+    side: Side,
+    buffer: usize,
+    dim: usize,
+}
+
+/// A dimension the ABI leaves to the caller.
+#[derive(Debug, Clone, Copy)]
+struct FreeDim {
+    at: DimRef,
+    /// Every extent is a multiple of this.
+    step: u64,
+    least: u64,
+    /// Elements one CTA (or one copy box) covers.
+    tile: Option<u64>,
+    /// Whether the grid grows with it, as opposed to a loop inside each CTA.
+    in_grid: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// The smallest legal extent.
+    Least,
+    /// This many tiles exactly.
+    Whole(u64),
+    /// This many tiles and a partial one.
+    Tiles(u64),
+}
+
+impl FreeDim {
+    fn size(&self, extent: Extent) -> u64 {
+        let tile = self.tile.unwrap_or(UNKNOWN_TILE.max(self.step));
+        let elems = match extent {
+            Extent::Least => 1,
+            Extent::Whole(n) => n * tile,
+            Extent::Tiles(n) => n * tile + 1,
+        };
+        elems.max(self.least).next_multiple_of(self.step)
+    }
+}
+
+const fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+const fn lcm(a: u64, b: u64) -> u64 {
+    a / gcd(a, b) * b
+}
+
+fn spec_of(abi: &FormalKernelAbi, at: DimRef) -> &FormalBufferSpec {
+    match at.side {
+        Side::Arg => &abi.arg_specs[at.buffer],
+        Side::Ret => &abi.ret_specs[at.buffer],
+    }
+}
+
+fn rank_of(spec: &FormalBufferSpec) -> usize {
+    spec.rank.map_or(1, usize::from)
+}
+
+fn arg_dim(arg: u8, dim: u8) -> DimRef {
+    DimRef { side: Side::Arg, buffer: arg.into(), dim: dim.into() }
+}
+
+fn dtype_of(abi: &FormalKernelAbi, spec: &FormalBufferSpec) -> Option<BufferDType> {
+    let spec = match spec.same_dtype_as_arg {
+        Some(arg) => &abi.arg_specs[usize::from(arg)],
+        None => spec,
+    };
+    BufferDType::from_u8(spec.dtype_mask.trailing_zeros() as u8)
+}
+
+fn pack_of(abi: &FormalKernelAbi, at: DimRef) -> u64 {
+    dtype_of(abi, spec_of(abi, at)).map_or(1, |dtype| logical_pack_factor(dtype, abi.subbyte_fp4))
+}
+
+const fn is_free(rule: DimConstraint) -> bool {
+    matches!(
+        rule,
+        DimConstraint::AnyPos
+            | DimConstraint::AtLeast(_)
+            | DimConstraint::MultipleOf(_)
+            | DimConstraint::LogicalMultipleOf(_)
+    )
+}
+
+/// The dimension `rule` computes its own from, and by what factor that one is larger.
+fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
+    match rule {
+        DimConstraint::EqArgDim { arg, dim }
+        | DimConstraint::AddArgDim { arg, dim, .. }
+        | DimConstraint::SubMulArgDim { arg, dim, .. }
+        | DimConstraint::MultipleOfArgDim { arg, dim } => Some((arg_dim(arg, dim), 1)),
+        DimConstraint::DivArgDim { arg, dim, div }
+        | DimConstraint::LogicalDivArgDim { arg, dim, div }
+        | DimConstraint::CeilDivArgDim { arg, dim, div } => Some((arg_dim(arg, dim), div.into())),
+        DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
+            Some((arg_dim(arg, dim), u64::from(div).div_ceil(mul.into())))
+        }
+        DimConstraint::EqRetDim { ret, dim } => Some((
+            DimRef { side: Side::Ret, buffer: ret.into(), dim: dim.into() },
+            1,
+        )),
+        DimConstraint::AnyPos
+        | DimConstraint::AtLeast(_)
+        | DimConstraint::MultipleOf(_)
+        | DimConstraint::LogicalMultipleOf(_)
+        | DimConstraint::Fixed(_)
+        | DimConstraint::LogicalFixed(_) => None,
+    }
+}
+
+/// The caller-chosen dimension `at` follows from, and how much larger it is.
+fn root_of(abi: &FormalKernelAbi, mut at: DimRef) -> Option<(DimRef, u64)> {
+    let mut factor = 1u64;
+    // Each step names another dimension, so a longer walk is a cycle and has no root.
+    for _ in 0..=4 * (abi.arg_specs.len() + abi.ret_specs.len()) {
+        let spec = spec_of(abi, at);
+        let rule = *spec.dims.get(at.dim).filter(|_| at.dim < rank_of(spec))?;
+        if is_free(rule) {
+            return Some((at, factor));
+        }
+        let (next, larger) = source_of(rule)?;
+        (at, factor) = (next, factor * larger);
+    }
+    None
+}
+
+fn all_dims(abi: &FormalKernelAbi) -> impl Iterator<Item = (DimRef, DimConstraint)> + '_ {
+    let args = abi.arg_specs.iter().enumerate().map(|(i, s)| (Side::Arg, i, s));
+    let rets = abi.ret_specs.iter().enumerate().map(|(i, s)| (Side::Ret, i, s));
+    args.chain(rets).flat_map(|(side, buffer, spec)| {
+        (0..rank_of(spec)).map(move |dim| (DimRef { side, buffer, dim }, spec.dims[dim]))
+    })
+}
+
+fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
+    let mut free: Vec<FreeDim> = all_dims(abi)
+        .filter(|(_, rule)| is_free(*rule))
+        .map(|(at, rule)| {
+            let (step, least) = match rule {
+                DimConstraint::MultipleOf(m) => (m.into(), 1),
+                DimConstraint::LogicalMultipleOf(m) => {
+                    (u64::from(m) / gcd(m.into(), pack_of(abi, at)), 1)
+                }
+                DimConstraint::AtLeast(least) => (1, least.into()),
+                _ => (1, 1),
+            };
+            FreeDim { at, step, least, tile: None, in_grid: false }
+        })
+        .collect();
+    let mut refine = |at: DimRef, multiple: u64, tile: Option<u64>, in_grid: bool| {
+        let Some((root, factor)) = root_of(abi, at) else {
+            return;
+        };
+        if let Some(dim) = free.iter_mut().find(|f| f.at == root) {
+            dim.step = lcm(dim.step, multiple * if multiple > 1 { factor } else { 1 });
+            dim.tile = dim.tile.max(tile.map(|t| t * factor));
+            dim.in_grid |= in_grid;
+        }
+    };
+    for (_, rule) in all_dims(abi) {
+        match rule {
+            DimConstraint::DivArgDim { arg, dim, div } => {
+                refine(arg_dim(arg, dim), div.into(), None, false);
+            }
+            DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
+                let div = u64::from(div);
+                refine(arg_dim(arg, dim), div / gcd(div, mul.into()), None, false);
+            }
+            DimConstraint::LogicalDivArgDim { arg, dim, div } => {
+                let (at, div) = (arg_dim(arg, dim), u64::from(div));
+                refine(at, div / gcd(div, pack_of(abi, at)), None, false);
+            }
+            _ => {}
+        }
+    }
+    for rule in &abi.scalar_rules {
+        match *rule {
+            ScalarParamRule::EqArgDiv { arg, dim, div } => {
+                refine(arg_dim(arg, dim), div.into(), None, false);
+            }
+            ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
+                let (at, div) = (arg_dim(arg, dim), u64::from(div));
+                refine(at, div / gcd(div, pack_of(abi, at)), None, false);
+            }
+            ScalarParamRule::Any
+            | ScalarParamRule::EqArgDim { .. }
+            | ScalarParamRule::SubArgDim { .. }
+            | ScalarParamRule::Fixed(_) => {}
+        }
+    }
+    for (rule, cluster) in abi.grid_rules.iter().zip(abi.required_cluster) {
+        match *rule {
+            GridDimRule::Fixed(_) => {}
+            GridDimRule::EqArgDim { arg, dim } => {
+                refine(arg_dim(arg, dim), cluster.into(), Some(1), true);
+            }
+            GridDimRule::EqRetDim { ret, dim } => {
+                let at = DimRef { side: Side::Ret, buffer: ret.into(), dim: dim.into() };
+                refine(at, cluster.into(), Some(1), true);
+            }
+            GridDimRule::CeilDivArgDim { arg, dim, div, .. }
+            | GridDimRule::CeilDivArgDimClamped { arg, dim, div, .. } => {
+                refine(arg_dim(arg, dim), 1, Some(div.into()), true);
+            }
+        }
+    }
+    for exp in &abi.tma_expectations {
+        let at = match abi.param_roles.get(usize::from(exp.param_index)) {
+            Some(FormalParamRole::TmaInput(arg)) => (Side::Arg, usize::from(*arg)),
+            Some(FormalParamRole::TmaOutput(ret)) => (Side::Ret, usize::from(*ret)),
+            _ => continue,
+        };
+        let last = rank_of(spec_of(abi, DimRef { side: at.0, buffer: at.1, dim: 0 })) - 1;
+        let inner = DimRef { side: at.0, buffer: at.1, dim: last };
+        // A tensor map strides rows in multiples of 16 bytes.
+        let bits = match dtype_of(abi, spec_of(abi, inner)) {
+            Some(BufferDType::F4E2M1Fn) => 4,
+            Some(dtype) => 8 * dtype.element_bytes(),
+            None => continue,
+        };
+        let copied = exp.data_type.inner_box_bytes(exp.box_dim[0]).unwrap_or(0);
+        refine(inner, 128 / bits, Some(copied * 8 / bits), false);
+        if last > 0 {
+            refine(DimRef { dim: last - 1, ..inner }, 1, Some(exp.box_dim[1].into()), false);
+        }
+    }
+    free
+}
+
+/// Every extent, given the free ones; `None` where the rules have no solution.
+fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 4]>; 2]> {
+    let mut args = vec![[0u64; 4]; abi.arg_specs.len()];
+    let mut rets = vec![[0u64; 4]; abi.ret_specs.len()];
+    let mut open: Vec<(DimRef, DimConstraint)> = all_dims(abi).collect();
+    while !open.is_empty() {
+        let before = open.len();
+        let mut later = Vec::new();
+        for (at, rule) in open {
+            let of = |r: DimRef| {
+                let side = match r.side {
+                    Side::Arg => &args,
+                    Side::Ret => &rets,
+                };
+                side.get(r.buffer).and_then(|dims| dims.get(r.dim)).copied().filter(|v| *v > 0)
+            };
+            let source = source_of(rule).map(|(source, _)| of(source));
+            let value = match (rule, source) {
+                (_, Some(None)) => {
+                    later.push((at, rule));
+                    continue;
+                }
+                (DimConstraint::Fixed(v), _) => v.into(),
+                (DimConstraint::LogicalFixed(v), _) => u64::from(v) / pack_of(abi, at),
+                (_, None) => free.iter().find(|(f, _)| *f == at)?.1,
+                (DimConstraint::DivArgDim { div, .. }, Some(Some(v))) => v / u64::from(div),
+                (DimConstraint::CeilDivArgDim { div, .. }, Some(Some(v))) => {
+                    v.div_ceil(div.into())
+                }
+                (DimConstraint::MulDivArgDim { mul, div, .. }, Some(Some(v))) => {
+                    v * u64::from(mul) / u64::from(div)
+                }
+                (DimConstraint::LogicalDivArgDim { arg, dim, div }, Some(Some(v))) => {
+                    v * pack_of(abi, arg_dim(arg, dim)) / u64::from(div)
+                }
+                (DimConstraint::AddArgDim { add, .. }, Some(Some(v))) => v + u64::from(add),
+                (DimConstraint::SubMulArgDim { sub, mul, .. }, Some(Some(v))) => {
+                    v.saturating_sub(sub.into()) * u64::from(mul)
+                }
+                (DimConstraint::MultipleOfArgDim { .. }, Some(Some(v))) => 2 * v,
+                (_, Some(Some(v))) => v,
+            };
+            match at.side {
+                Side::Arg => args[at.buffer][at.dim] = value,
+                Side::Ret => rets[at.buffer][at.dim] = value,
+            }
+        }
+        if later.len() == before {
+            return None;
+        }
+        open = later;
+    }
+    Some([args, rets])
+}
+
+// ------------------------------------------------------------------------------------------------
+// Launches
+// ------------------------------------------------------------------------------------------------
+
+/// Contents of the integer operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Integers {
+    Zero,
+    Index,
+    Reversed,
+    Alternating,
+    /// `0..=end` split evenly, as group offsets are.
+    Split { end: u64 },
+    Negative,
+    Largest,
+}
+
+impl Integers {
+    fn at(self, i: u64, n: u64) -> u32 {
+        match self {
+            Self::Zero => 0,
+            Self::Index => i as u32,
+            Self::Reversed => (n - 1 - i) as u32,
+            Self::Alternating => (i & 1) as u32,
+            Self::Split { end } => (i * end / (n - 1).max(1)) as u32,
+            Self::Negative => u32::MAX,
+            Self::Largest => i32::MAX as u32,
+        }
+    }
+}
+
+/// Which contents of integer operands and free scalars a shape is launched with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Values {
+    /// One set that gives the kernel work to do.
+    Ordinary,
+    /// Every set, hostile ones included.
+    All,
+}
+
+const fn is_integer(dtype: BufferDType) -> bool {
+    matches!(
+        dtype,
+        BufferDType::S32 | BufferDType::U32 | BufferDType::S64 | BufferDType::U64
+    )
+}
+
+struct Audit<'a> {
+    kernel: &'a PtxKernel,
+    abi: &'a FormalKernelAbi,
+    target: TargetSm,
+    program: &'a Program<'a>,
+    free: Vec<FreeDim>,
+    steals_tiles: bool,
+    coverage: Coverage,
+    launches: usize,
+    /// Launches tried so far: buffer extents, integer contents and scalar bits.
+    seen: HashSet<(Vec<[u64; 4]>, Integers, u32)>,
+}
+
+impl Audit<'_> {
+    fn sweep(&mut self) -> Result<(), String> {
+        let dims = self.free.len();
+        self.run_shape(&vec![Extent::Least; dims], Values::Ordinary)?;
+        self.run_shape(&vec![Extent::Whole(1); dims], Values::Ordinary)?;
+        self.run_shape(&vec![Extent::Tiles(2); dims], Values::All)?;
+        let long = |i: usize, extent: Extent| {
+            let mut shape = vec![Extent::Whole(1); dims];
+            shape[i] = extent;
+            shape
+        };
+        let (gridded, looped): (Vec<usize>, Vec<usize>) =
+            (0..dims).partition(|&i| self.free[i].in_grid);
+        for i in gridded {
+            self.run_shape(&long(i, Extent::Tiles(2)), Values::Ordinary)?;
+        }
+        // Phases completed at the previous length, until that stops growing or parities repeated.
+        let mut growing: Vec<(usize, u32)> = looped.iter().map(|&i| (i, 0)).collect();
+        for tiles in LONG_RUNS {
+            let mut still = Vec::new();
+            for (i, phases) in growing {
+                self.run_shape(&long(i, Extent::Tiles(tiles)), Values::Ordinary)?;
+                // Some kernels copy rows of whole vectors another way than others.
+                if self.missed().is_some() {
+                    self.run_shape(&long(i, Extent::Whole(tiles)), Values::Ordinary)?;
+                }
+                let reached = self.coverage.phases;
+                if reached < REPEATED_PHASES && reached != phases {
+                    still.push((i, reached));
+                }
+            }
+            if self.missed().is_some() {
+                still = looped.iter().map(|&i| (i, 0)).collect();
+            }
+            growing = still;
+        }
+        if self.launches == 0 {
+            return Err("no launch satisfies the kernel's own ABI".into());
+        }
+        match self.missed() {
+            Some(pc) => Err(format!(
+                "`{}` ran in none of {} audited launches",
+                self.program.text(pc),
+                self.launches
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// A synchronizing instruction no launch has run yet.
+    fn missed(&self) -> Option<usize> {
+        self.program.protocol_ops().find(|&pc| !self.coverage.executed[pc])
+    }
+
+    /// Audits the launches of one shape.
+    fn run_shape(&mut self, shape: &[Extent], values: Values) -> Result<(), String> {
+        let sizes: Vec<(DimRef, u64)> = self
+            .free
+            .iter()
+            .zip(shape)
+            .map(|(dim, extent)| (dim.at, dim.size(*extent)))
+            .collect();
+        let Some([args, rets]) = solve(self.abi, &sizes) else {
+            return Ok(());
+        };
+        let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 4]>| {
+            specs
+                .iter()
+                .zip(dims)
+                .map(|(spec, dims)| {
+                    let rank = rank_of(spec) as u8;
+                    Some(BufferContract { dtype: dtype_of(self.abi, spec)?, rank, dims })
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let (Some(args), Some(rets)) = (
+            contracts(&self.abi.arg_specs, args),
+            contracts(&self.abi.ret_specs, rets),
+        ) else {
+            return Err("a buffer rule names no storage type".into());
+        };
+        let ends: BTreeSet<u64> = args
+            .iter()
+            .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
+            .collect();
+        let split = |end: u64| Integers::Split { end };
+        let steered = args.iter().any(|arg| is_integer(arg.dtype));
+        let most = ends.last().copied().unwrap_or(0);
+        let contents = match (steered, values) {
+            (false, _) => vec![Integers::Zero],
+            (true, Values::Ordinary) => vec![split(most)],
+            (true, Values::All) => [
+                split(most),
+                Integers::Zero,
+                Integers::Index,
+                Integers::Reversed,
+                Integers::Alternating,
+                Integers::Negative,
+                Integers::Largest,
+            ]
+            .into_iter()
+            .chain(ends.iter().map(|end| split(*end)))
+            .collect(),
+        };
+        let scalars: &[f32] = match values {
+            Values::All if self.free_scalars(0.0).next().is_some() => &[1.0, 0.0],
+            _ => &[1.0],
+        };
+        for &scalar in scalars {
+            self.run_launch(&args, &rets, contents[0], scalar, CLUSTERS_PER_AXIS)?;
+        }
+        for &integers in &contents[1..] {
+            self.run_launch(&args, &rets, integers, 1.0, SWEPT_CLUSTERS_PER_AXIS)?;
+        }
+        Ok(())
+    }
+
+    /// Values for the parameters the ABI leaves to the caller.
+    fn free_scalars(&self, value: f32) -> impl Iterator<Item = KernelParamBinding> + '_ {
+        self.abi
+            .param_roles
+            .iter()
+            .zip(&self.abi.scalar_rules)
+            .filter(|(_, rule)| matches!(rule, ScalarParamRule::Any))
+            .filter_map(move |(role, _)| match role {
+                FormalParamRole::ScalarU32 => Some(KernelParamBinding::ScalarU32(value as u32)),
+                FormalParamRole::ScalarU64 => Some(KernelParamBinding::ScalarU64(value as u64)),
+                FormalParamRole::ScalarF32 => {
+                    Some(KernelParamBinding::ScalarF32Bits(value.to_bits()))
+                }
+                FormalParamRole::ScalarF64 => {
+                    Some(KernelParamBinding::ScalarF64Bits(f64::from(value).to_bits()))
+                }
+                FormalParamRole::DeviceArg(_)
+                | FormalParamRole::DeviceRet(_)
+                | FormalParamRole::TmaInput(_)
+                | FormalParamRole::TmaOutput(_) => None,
+            })
+    }
+
+    fn run_launch(
+        &mut self,
+        args: &[BufferContract],
+        rets: &[BufferContract],
+        integers: Integers,
+        scalar: f32,
+        clusters_per_axis: u32,
+    ) -> Result<(), String> {
+        let abi = self.abi;
+        let shape = args.iter().chain(rets).map(|buffer| buffer.dims).collect();
+        if !self.seen.insert((shape, integers, scalar.to_bits())) {
+            return Ok(());
+        }
+        let free: Vec<KernelParamBinding> = self.free_scalars(scalar).collect();
+        let Ok(certified) = abi.eval_launch(self.target, args, rets, &free, None) else {
+            return Ok(());
+        };
+        let steered = args.iter().any(|arg| is_integer(arg.dtype));
+        // A result the ABI requires in place shares its operand's storage.
+        let storage = |ret: usize| {
+            abi.allowed_aliases
+                .iter()
+                .find(|rule| rule.required && usize::from(rule.ret_index) == ret)
+                .map_or(args.len() + ret, |rule| rule.arg_index.into())
+        };
+        let mut buffers = Vec::with_capacity(args.len() + rets.len());
+        for (i, contract) in args.iter().chain(rets).enumerate() {
+            let is_arg = i < args.len();
+            let count = contract.checked_numel().unwrap_or(0);
+            buffers.push(Buffer {
+                bytes: contract.checked_byte_len().unwrap_or(0),
+                words: (is_arg && is_integer(contract.dtype))
+                    .then(|| (0..count).map(|e| integers.at(e, count)).collect()),
+                word_bytes: contract.dtype.element_bytes() as u32,
+                writable: !is_arg || (0..rets.len()).any(|ret| storage(ret) == i),
+                initialized: is_arg
+                    || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
+            });
+        }
+        let mut params = Vec::with_capacity(abi.param_roles.len());
+        for (param, binding) in self.kernel.params.iter().zip(certified.bindings()) {
+            let value = match *binding {
+                KernelParamBinding::DeviceArg(arg) => {
+                    ParamValue::Word(buffer_address(arg.into()))
+                }
+                KernelParamBinding::DeviceRet(ret) => {
+                    ParamValue::Word(buffer_address(storage(ret.into())))
+                }
+                KernelParamBinding::ScalarU32(v) | KernelParamBinding::ScalarF32Bits(v) => {
+                    ParamValue::Word(v.into())
+                }
+                KernelParamBinding::ScalarU64(v) | KernelParamBinding::ScalarF64Bits(v) => {
+                    ParamValue::Word(v)
+                }
+                KernelParamBinding::TmaInput { spec, .. }
+                | KernelParamBinding::TmaOutput { spec, .. } => {
+                    let row = spec
+                        .data_type
+                        .inner_box_bytes(spec.box_dim[0])
+                        .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
+                    let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
+                    ParamValue::TensorMap { box_bytes: row as u32 * rows }
+                }
+            };
+            params.push((param.name.clone(), value));
+        }
+        let grid = certified.grid();
+        let cluster = abi.required_cluster;
+        let along = |axis: usize| -> Vec<u32> {
+            let clusters = grid[axis] / cluster[axis];
+            (0..clusters)
+                .filter(|i| *i + 1 < clusters_per_axis || *i + 1 == clusters)
+                .map(|i| i * cluster[axis])
+                .collect()
+        };
+        let (xs, ys, zs) = (along(0), along(1), along(2));
+        let every = [&xs, &ys, &zs]
+            .iter()
+            .zip(grid.iter().zip(cluster))
+            .all(|(along, (grid, cluster))| along.len() as u32 * cluster == *grid);
+        let origins: Vec<[u32; 3]> = zs
+            .iter()
+            .flat_map(|&z| ys.iter().map(move |&y| (y, z)))
+            .flat_map(|(y, z)| xs.iter().map(move |&x| [x, y, z]))
+            .collect();
+        let mut launch = Launch {
+            grid,
+            block: abi.required_block,
+            cluster,
+            smem_bytes: abi.smem_bytes,
+            params,
+            shared_symbol: self.kernel.extern_shared_sym.clone(),
+            buffers,
+            in_bounds: !steered || integers == Integers::Zero,
+            pending_tiles: Vec::new(),
+        };
+        self.launches += 1;
+        self.coverage.begin(&launch);
+        let describe = |why: String| {
+            let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
+                buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
+            };
+            format!(
+                "operands {:?}, results {:?}, integer operands {integers:?}, grid {grid:?}: {why}",
+                dims(args),
+                dims(rets)
+            )
+        };
+        for (i, &origin) in origins.iter().enumerate() {
+            Machine::run(self.program, &launch, origin, &mut self.coverage).map_err(describe)?;
+            if self.steals_tiles && i == 0 {
+                launch.pending_tiles = origins[1..].iter().copied().take(3).collect();
+                Machine::run(self.program, &launch, origin, &mut self.coverage)
+                    .map_err(describe)?;
+                launch.pending_tiles.clear();
+            }
+        }
+        if !every || steered || self.coverage.conditional_store {
+            return Ok(());
+        }
+        for ret in 0..rets.len() {
+            let buffer = storage(ret);
+            if launch.buffers[buffer].initialized {
+                continue;
+            }
+            if let Some(byte) = self.coverage.written[buffer].iter().position(|w| !w) {
+                return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::abi::dtype_bit;
+    use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
+    use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp};
+    use crate::codegen::ir::{
+        GeneratedKernel, KernelDirectives, MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode,
+        encode_smem_matrix_desc, swizzle_lbo_sbo,
+    };
+
+    fn gemm(target_sm: TargetSm, cluster_ctas: u32) -> GeneratedKernel {
+        let paired = cluster_ctas == 2;
+        emit_gemm_ptx(&GemmCodegenSpec {
+            symbol: "audited".into(),
+            target_sm,
+            dtype: MmaDType::Bf16,
+            tile_m: if paired { 256 } else { 128 },
+            tile_n: if paired { 128 } else { 64 },
+            tile_k: 64,
+            stages: 2,
+            cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: paired,
+            uses_pdl: false,
+            swizzle: SwizzleMode::B128,
+        })
+        .expect("legal GEMM")
+    }
+
+    type Edit = fn(&mut Vec<PtxStmt>);
+
+    fn inst(stmt: &PtxStmt) -> Option<&PtxInst> {
+        match stmt {
+            PtxStmt::Op { inst, .. } => Some(inst),
+            PtxStmt::Label(_) => None,
+        }
+    }
+
+    fn inst_mut(stmt: &mut PtxStmt) -> Option<&mut PtxInst> {
+        match stmt {
+            PtxStmt::Op { inst, .. } => Some(inst),
+            PtxStmt::Label(_) => None,
+        }
+    }
+
+    fn all(stmts: &[PtxStmt], want: fn(&PtxInst) -> bool) -> Vec<usize> {
+        let found: Vec<usize> = (0..stmts.len())
+            .filter(|&i| inst(&stmts[i]).is_some_and(want))
+            .collect();
+        assert!(!found.is_empty(), "the kernel lacks the instruction this mutant edits");
+        found
+    }
+
+    fn drop_first(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
+        stmts.remove(all(stmts, want)[0]);
+    }
+
+    fn drop_last(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
+        let at = all(stmts, want);
+        stmts.remove(at[at.len() - 1]);
+    }
+
+    /// Removes the guarded branch that keeps other lanes away from the first `want`.
+    fn let_every_lane_in(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
+        let end = all(stmts, want)[0];
+        let skips = |i: usize| match &stmts[i] {
+            PtxStmt::Op { guard: Some(guard), inst: PtxInst::Bra { target } } => {
+                let label = PtxStmt::Label(target.clone());
+                guard.negated && stmts[end..].contains(&label)
+            }
+            _ => false,
+        };
+        let branch = (0..end).rev().find(|&i| skips(i)).expect("an election branch");
+        stmts.remove(branch);
+    }
+
+    fn audit(generated: &GeneratedKernel, target: TargetSm, edit: Edit) -> Result<(), String> {
+        let mut kernel = generated.module.kernels[0].clone();
+        let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
+        edit(&mut stmts);
+        kernel.body = stmts.into();
+        audit_protocol(&kernel, &generated.formal_abi, target)
+    }
+
+    fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
+        let generated = gemm(target, cluster_ctas);
+        assert_eq!(audit(&generated, target, |_| {}), Ok(()));
+        for (name, edit) in mutants {
+            assert!(
+                audit(&generated, target, *edit).is_err(),
+                "{target:?} x{cluster_ctas}: `{name}` passes the audit"
+            );
+        }
+    }
+
+    const IS_RELEASE: fn(&PtxInst) -> bool =
+        |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. });
+    const IS_EXPECT: fn(&PtxInst) -> bool =
+        |i| matches!(i, PtxInst::MbarArrive { expect_tx: Some(_), .. });
+    const IS_INIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::MbarInit { .. });
+    const IS_TMA: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::TmaLoad { .. });
+    const IS_POLL: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::MbarTryWait { .. });
+    const IS_PROXY_FENCE: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ProxyFence);
+    const IS_BAR: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BarSync { .. });
+    const IS_FLIP: fn(&PtxInst) -> bool =
+        |i| matches!(i, PtxInst::Scalar { op: ScalarOp::XorB32, .. });
+
+    /// Drops a barrier wait together with the branch that repeats it.
+    fn drop_poll(stmts: &mut Vec<PtxStmt>, pick: fn(&[usize]) -> Option<&usize>) {
+        let polls = all(stmts, IS_POLL);
+        let at = *pick(&polls).expect("a poll");
+        stmts.drain(at..at + 2);
+    }
+
+    /// Makes the last poll watch the barrier after the one its slot belongs to.
+    fn watch_next_slot(stmts: &mut [PtxStmt]) {
+        let polls = all(stmts, IS_POLL);
+        if let Some(PtxInst::MbarTryWait { addr, .. }) = inst_mut(&mut stmts[polls[polls.len() - 1]])
+        {
+            addr.offset += 8;
+        }
+    }
+
+    fn set_first_count(stmts: &mut [PtxStmt], change: fn(u64) -> u64) {
+        let at = all(stmts, IS_INIT)[0];
+        if let Some(PtxInst::MbarInit { arrivals: Operand::Imm(imm), .. }) = inst_mut(&mut stmts[at])
+        {
+            *imm = Imm::Dec(change(imm.bits()));
+        }
+    }
+
+    fn expect_more_bytes(stmts: &mut [PtxStmt]) {
+        let at = all(stmts, IS_EXPECT)[0];
+        if let Some(PtxInst::MbarArrive { expect_tx: Some(Operand::Imm(tx)), .. }) =
+            inst_mut(&mut stmts[at])
+        {
+            *tx = Imm::Dec(tx.bits() + 64);
+        }
+    }
+
+    /// Sends the last copy of a stage where the first one lands.
+    fn overlap_copies(stmts: &mut [PtxStmt]) {
+        let at = all(stmts, IS_TMA);
+        let Some(PtxInst::TmaLoad { dst: first, .. }) = inst(&stmts[at[0]]).cloned() else {
+            unreachable!()
+        };
+        if let Some(PtxInst::TmaLoad { dst, .. }) = inst_mut(&mut stmts[at[at.len() - 1]]) {
+            *dst = first;
+        }
+    }
+
+    const TMA_RING: &[(&str, Edit)] = &[
+        ("a barrier waits for one arrival too many", |s| set_first_count(s, |n| n + 1)),
+        ("a copy is never issued", |s| drop_first(s, IS_TMA)),
+        ("the barrier expects more bytes than the copies bring", |s| expect_more_bytes(s)),
+        ("copies are not announced", |s| drop_first(s, IS_EXPECT)),
+        ("two copies land on the same bytes", |s| overlap_copies(s)),
+        ("every lane issues the copies", |s| let_every_lane_in(s, IS_EXPECT)),
+        ("parity never flips", |s| {
+            while s.iter().filter_map(inst).any(IS_FLIP) {
+                drop_first(s, IS_FLIP);
+            }
+        }),
+        ("TMA uses barriers it cannot see initialized", |s| drop_first(s, IS_PROXY_FENCE)),
+        ("lanes use barriers before they are initialized", |s| drop_first(s, IS_BAR)),
+        ("the consumer does not wait for its data", |s| drop_poll(s, <[usize]>::last)),
+    ];
+
+    #[test]
+    fn hopper_ring_defects_are_rejected() {
+        rejects(TargetSm::Sm90a, 1, TMA_RING);
+        rejects(
+            TargetSm::Sm90a,
+            1,
+            &[
+                ("the consumer never frees a slot", |s| drop_last(s, IS_RELEASE)),
+                ("the producer refills a slot without waiting for it", |s| {
+                    drop_poll(s, <[usize]>::first);
+                }),
+                ("the consumer waits for another slot", |s| watch_next_slot(s)),
+                ("the slot is freed before the products read it", |s| {
+                    let at = all(s, IS_RELEASE)[0];
+                    let release = s.remove(at);
+                    let wait = all(s, |i| matches!(i, PtxInst::WgmmaWait { .. }))[0];
+                    s.insert(wait, release);
+                }),
+                ("one product group is still in flight at release", |s| {
+                    let at = all(s, |i| matches!(i, PtxInst::WgmmaWait { .. }))[0];
+                    if let Some(PtxInst::WgmmaWait { pending }) = inst_mut(&mut s[at]) {
+                        *pending = 1;
+                    }
+                }),
+                ("accumulators are initialized without wgmma.fence", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::WgmmaFence));
+                }),
+                ("warps that issue nothing poll the empty barrier", |s| {
+                    // The branch that retires every producer lane but the issuer.
+                    let lower = all(s, |i| matches!(i, PtxInst::SetMaxNReg { raise: false, .. }))[0];
+                    let retire = (lower..s.len())
+                        .find(|&i| {
+                            matches!(&s[i], PtxStmt::Op { guard: Some(_), inst: PtxInst::Bra { .. } })
+                        })
+                        .expect("the branch retiring the other producer lanes");
+                    let PtxStmt::Op { guard: Some(others), .. } = s.remove(retire) else {
+                        unreachable!()
+                    };
+                    for stmt in s.iter_mut() {
+                        if let PtxStmt::Op { guard, inst } = stmt
+                            && (IS_EXPECT(inst) || IS_TMA(inst))
+                        {
+                            let issuer = Guard { negated: !others.negated, ..others.clone() };
+                            *guard = Some(issuer);
+                        }
+                    }
+                }),
+            ],
+        );
+    }
+
+    #[test]
+    fn blackwell_tensor_memory_defects_are_rejected() {
+        rejects(TargetSm::Sm100a, 1, TMA_RING);
+        const IS_DEALLOC: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::Tcgen05Dealloc { .. });
+        const IS_BEFORE: fn(&PtxInst) -> bool =
+            |i| matches!(i, PtxInst::Tcgen05Fence { after_sync: false });
+        rejects(
+            TargetSm::Sm100a,
+            1,
+            &[
+                ("tensor memory is never freed", |s| drop_first(s, IS_DEALLOC)),
+                ("every warp frees tensor memory", |s| let_every_lane_in(s, IS_DEALLOC)),
+                ("part of the allocation is freed", |s| {
+                    let at = all(s, IS_DEALLOC)[0];
+                    if let Some(PtxInst::Tcgen05Dealloc { columns, .. }) = inst_mut(&mut s[at]) {
+                        *columns /= 2;
+                    }
+                }),
+                ("tensor memory is freed under the other warps' loads", |s| drop_last(s, IS_BAR)),
+                ("loads are not ordered before the teardown barrier", |s| drop_last(s, IS_BEFORE)),
+                ("the allocation permit is kept", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::Tcgen05Relinquish { .. }));
+                }),
+                ("no load is waited for", |s| {
+                    for at in all(s, |i| matches!(i, PtxInst::Tcgen05Wait { store: false })).into_iter().rev()
+                    {
+                        s.remove(at);
+                    }
+                }),
+                ("the last load is still in flight at teardown", |s| {
+                    drop_last(s, |i| matches!(i, PtxInst::Tcgen05Wait { store: false }));
+                }),
+                ("products are never committed", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::Tcgen05Commit { .. }));
+                }),
+                ("loads do not follow the products' fence", |s| {
+                    let fences = all(s, |i| matches!(i, PtxInst::Tcgen05Fence { after_sync: true }));
+                    s.remove(fences[1]);
+                }),
+            ],
+        );
+    }
+
+    #[test]
+    fn paired_cta_defects_are_rejected() {
+        fn commit_to(stmts: &mut [PtxStmt], mask: u64) {
+            let at = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
+            if let Some(PtxInst::Tcgen05Commit { peers, .. }) = inst_mut(&mut stmts[at]) {
+                *peers = Some(Operand::Imm(Imm::Dec(mask)));
+            }
+        }
+        const IS_CLUSTER_WAIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ClusterWait);
+        rejects(
+            TargetSm::Sm100a,
+            2,
+            &[
+                ("the peer's barriers are not published", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::MbarInitFence));
+                }),
+                ("the commit names a CTA outside the cluster", |s| commit_to(s, 0b111)),
+                ("the commit leaves out the peer", |s| commit_to(s, 0b01)),
+                ("products read the peer's slot unsynchronized", |s| {
+                    let waits = all(s, IS_CLUSTER_WAIT);
+                    s.remove(waits[1]);
+                }),
+                ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
+            ],
+        );
+    }
+
+    #[test]
+    fn mma_sync_tma_ring_defects_are_rejected() {
+        rejects(TargetSm::Sm120a, 1, TMA_RING);
+        rejects(
+            TargetSm::Sm120a,
+            1,
+            &[("TMA refills a slot its readers never fenced", |s| drop_last(s, IS_PROXY_FENCE))],
+        );
+    }
+
+    #[test]
+    fn cp_async_ring_defects_are_rejected() {
+        for target in [TargetSm::Sm80, TargetSm::Sm89] {
+            rejects(
+                target,
+                1,
+                &[
+                    ("copies are read in flight", |s| {
+                        let waits = all(s, |i| matches!(i, PtxInst::CpAsyncWait { .. }));
+                        for at in waits.into_iter().rev() {
+                            s.remove(at);
+                        }
+                    }),
+                    ("other lanes read copies nobody published", |s| {
+                        let bars = all(s, IS_BAR);
+                        for at in bars.into_iter().rev() {
+                            s.remove(at);
+                        }
+                    }),
+                    ("a collective runs on some lanes only", |s| {
+                        let at = all(s, |i| matches!(i, PtxInst::LdMatrix { .. }))[0];
+                        let skipped = "%p_mutant";
+                        let op = |guard, inst| PtxStmt::Op { guard, inst };
+                        let first_lane = PtxInst::Scalar {
+                            op: ScalarOp::SetpEqU32,
+                            dst: skipped.into(),
+                            srcs: vec![
+                                Operand::Special(crate::codegen::inst::SpecialReg::LaneId),
+                                Operand::Imm(Imm::Dec(0)),
+                            ],
+                        };
+                        let guard = Guard { pred: skipped.into(), negated: false };
+                        let skip = PtxInst::Bra { target: "L_MUTANT".into() };
+                        s.insert(at + 1, PtxStmt::Label("L_MUTANT".into()));
+                        s.insert(at, op(Some(guard), skip));
+                        s.insert(at, op(None, first_lane));
+                    }),
+                ],
+            );
+        }
+    }
+
+    /// One 64x8 WGMMA over a tile the block fills itself, `fill` storing the 16 bytes at `%r3`.
+    fn wgmma_over(fill: &str, publish: &str) -> Result<(), String> {
+        let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
+        let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
+        let body = format!(
+            "ld.param.u64 %rd0, [out];
+             ld.param.u64 %rd1, [in];
+             mov.u32 %r0, %tid.x;
+             mul.lo.u32 %r1, %r0, 64;
+             mov.u32 %r2, 0;
+             L_FILL: add.u32 %r3, %r1, %r2;
+             {fill}
+             add.u32 %r2, %r2, 16;
+             setp.lt.u32 %p0, %r2, 64;
+             @%p0 bra L_FILL;
+             {publish}
+             mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
+             mov.u64 %rd2, {desc};
+             wgmma.fence.sync.aligned;
+             wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd2, 1, 1, 1, 0, 0;
+             wgmma.commit_group.sync.aligned;
+             wgmma.wait_group.sync.aligned 0;
+             mul.wide.u32 %rd3, %r0, 4;
+             add.u64 %rd3, %rd0, %rd3;
+             st.global.f32 [%rd3], %f0;
+             ret;"
+        );
+        let pointer = |name: &str| PtxParam {
+            name: name.into(),
+            kind: PtxParamKind::Scalar(PtxType::U64),
+        };
+        let kernel = PtxKernel {
+            name: "handwritten".into(),
+            params: vec![pointer("in"), pointer("out")],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        };
+        let floats = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(1),
+            dims: [
+                DimConstraint::Fixed(128),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let abi = FormalKernelAbi {
+            param_roles: vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
+            scalar_rules: vec![ScalarParamRule::Any; 2],
+            tma_expectations: Vec::new(),
+            arg_specs: vec![floats],
+            ret_specs: vec![floats],
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: Vec::new(),
+            required_block: [128, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [GridDimRule::Fixed(1); 3],
+            smem_bytes: 8192,
+            subbyte_fp4: false,
+            ptx_blake3: [0; 32],
+        };
+        audit_protocol(&kernel, &abi, TargetSm::Sm90a)
+    }
+
+    #[test]
+    fn generic_writes_reach_tensor_cores_only_through_a_proxy_fence() {
+        let store = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+        let copy = "cp.async.cg.shared.global [%r3], [%rd1], 16;";
+        let (fence, bar) = ("fence.proxy.async.shared::cta;", "bar.sync 0;");
+        let finish = "cp.async.commit_group; cp.async.wait_group 0;";
+        assert_eq!(wgmma_over(store, &format!("{fence}{bar}")), Ok(()));
+        // The issuing warps fence only their own stores, and only after the barrier.
+        assert!(wgmma_over(store, &format!("{bar}{fence}")).is_err());
+        assert!(wgmma_over(store, bar).is_err());
+        assert!(wgmma_over(store, fence).is_err());
+        assert_eq!(wgmma_over(copy, &format!("{finish}{fence}{bar}")), Ok(()));
+        assert!(wgmma_over(copy, &format!("{finish}{bar}")).is_err());
+        assert!(wgmma_over(copy, &format!("{fence}{bar}")).is_err());
+        // The fence came before the copies it should publish had finished.
+        assert!(wgmma_over(copy, &format!("{fence}{finish}{bar}")).is_err());
+        // One elected lane fences for everyone.
+        let elected = format!("setp.ne.u32 %p1, %r0, 0; @%p1 bra L_SKIP; {fence} L_SKIP: {bar}");
+        assert!(wgmma_over(store, &elected).is_err());
+    }
+
+    #[test]
+    fn unknown_statements_never_reach_a_kernel() {
+        for stmt in [
+            "membar.cta;",
+            "mbarrier.try_wait.parity.relaxed.cta.shared::cta.b64 %p0, [%r0], 0;",
+            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r0], [%rd0, {0, 0}], [%r1];",
+            "add.u32 %r0, %r1;",
+            "ld.shared.v4.f32 {%f0, %f1}, [%r0];",
+            "bar.sync 0",
+        ] {
+            assert!(crate::codegen::inst::parse_ptx_body(&[stmt]).is_err(), "{stmt}");
+        }
+    }
+}

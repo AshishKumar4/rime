@@ -22,6 +22,7 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::cost::gemm_plan_seconds;
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
     GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
@@ -1604,6 +1605,9 @@ fn codegen_plan_gemm_launch<'py>(
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     d.set_item("tma_box_m", tma_box_m)?;
     d.set_item("tma_box_n", tma_box_n)?;
+    let seconds = gemm_plan_seconds(&req, &plan, &facts)
+        .map_err(|err| val_err(format!("gemm launch price: {err:?}")))?;
+    d.set_item("seconds", seconds)?;
     Ok(d)
 }
 

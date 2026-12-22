@@ -513,60 +513,6 @@ pub fn emit_scale_tile_byte_offset(
     body.push(format!("add.u64 {dst_u64}, %rd_st_tmp, {dst_u64};"));
 }
 
-/// Normalizes compound PTX body items (inline `L_...:` labels and `;`-separated statements)
-/// into one label or one instruction per line so `audit_kernel_ir` checks every label, branch
-/// target, register, and directive uniformly.
-fn normalize_ptx_body(body: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(body.len());
-    for raw_item in body {
-        for raw_line in raw_item.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.starts_with("//") {
-                out.push(trimmed.to_string());
-                continue;
-            }
-            let mut rest = trimmed.split("//").next().unwrap_or("").trim();
-            while !rest.is_empty() {
-                let bytes = rest.as_bytes();
-                if !bytes[0].is_ascii_digit()
-                    && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_' || bytes[0] == b'$')
-                {
-                    let mut end = 1usize;
-                    while end < bytes.len()
-                        && (bytes[end].is_ascii_alphanumeric()
-                            || bytes[end] == b'_'
-                            || bytes[end] == b'$')
-                    {
-                        end += 1;
-                    }
-                    if end < bytes.len()
-                        && bytes[end] == b':'
-                        && bytes.get(end + 1) != Some(&b':')
-                    {
-                        out.push(rest[..=end].to_string());
-                        rest = rest[end + 1..].trim_start();
-                        continue;
-                    }
-                }
-                if let Some(semi) = rest.find(';') {
-                    let stmt = rest[..=semi].trim();
-                    if !stmt.is_empty() {
-                        out.push(stmt.to_string());
-                    }
-                    rest = rest[semi + 1..].trim_start();
-                } else {
-                    out.push(rest.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Single-source-of-truth OCP MXFP8 E8M0 block scale & inverse multiplier from unsigned magnitude
 /// bit-peak `peak_u32` (shared by `rows::quantize` and `gemm::epilogue`).
 #[allow(clippy::too_many_arguments)]
@@ -718,7 +664,6 @@ pub fn finalize_row_kernel(
     body: Vec<String>,
     formal_abi: FormalKernelAbi,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let body = normalize_ptx_body(body);
     let legalize_req = IsaRequest {
         target_sm,
         mma_dtype: io_dtype.to_mma_dtype(),
@@ -749,7 +694,7 @@ pub fn finalize_row_kernel(
         },
         extern_shared_sym,
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(target_sm, plan, 0, kernel, formal_abi)
 }

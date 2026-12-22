@@ -20,8 +20,8 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
     TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
-    emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
-    legalize_gemm_isa_request,
+    emit_slot_release, emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
+    format_hopper_wgmma_ss_inst, legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
@@ -579,7 +579,7 @@ fn build_syrk_blackwell(
             PtxRegDecl::bank(PtxType::F32, "%f", 16),
             PtxRegDecl::named(PtxType::F32, &["%f_sv", "%f_ep_tmp"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -836,7 +836,7 @@ fn build_syrk_hopper(
             PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
             PtxRegDecl::named(PtxType::F32, &["%f_sv", "%f_ep_tmp"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1029,7 +1029,7 @@ fn build_syrk_mma_sync(
             }
         }
     }
-    body.push("bar.sync 0;".into());
+    emit_slot_release(&mut body, plan.uses_tma);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -1122,7 +1122,7 @@ fn build_syrk_mma_sync(
             PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
             PtxRegDecl::named(PtxType::F32, &["%f_sv", "%f_ep_tmp"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1647,7 +1647,7 @@ fn build_chained_blackwell(
             PtxRegDecl::bank(PtxType::F32, "%f", 16),
             PtxRegDecl::named(PtxType::F32, &["%f_ep_tmp"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -1928,7 +1928,7 @@ fn build_chained_hopper(
             PtxRegDecl::bank(PtxType::F32, "%f", total_acc),
             PtxRegDecl::named(PtxType::F32, &["%f_ep_tmp"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2143,7 +2143,7 @@ fn build_chained_mma_sync(
             }
         }
     }
-    body.push("bar.sync 0;".into());
+    emit_slot_release(&mut body, plan.uses_tma);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -2252,7 +2252,7 @@ fn build_chained_mma_sync(
             PtxRegDecl::bank(PtxType::F32, "%f", total_acc),
             PtxRegDecl::named(PtxType::F32, &["%f_ep_tmp"]),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -2789,7 +2789,7 @@ fn build_batched_blackwell(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -3074,7 +3074,7 @@ fn build_batched_hopper(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 
@@ -3294,7 +3294,7 @@ fn build_batched_mma_sync(
             }
         }
     }
-    body.push("bar.sync 0;".into());
+    emit_slot_release(&mut body, plan.uses_tma);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -3399,7 +3399,7 @@ fn build_batched_mma_sync(
                 ],
             ),
         ],
-        body,
+        body: body.into(),
     }
 }
 

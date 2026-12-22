@@ -17,9 +17,11 @@ use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_and_split,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_load_epilogue_scales,
-    emit_planar_snake_coords, emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
+    emit_planar_snake_coords, emit_quadlane_block_quantize_store, emit_slot_release,
+    emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tcgen05_unit_scale_panels,
-    emit_thread_block_quantize_store, emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major,
+    emit_thread_block_quantize_store, emit_tma_kn_b_atoms, emit_tmem_barrier,
+    format_hopper_wgmma_ss_inst_major,
     legalize_gemm_isa_request, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::hooks::emit_gelu_f32;
@@ -1105,17 +1107,11 @@ fn build_stage4_blackwell_tcgen05(
                     "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfb0, %r_sfb1, %r_sfb2, %r_sfb3};"
                         .into(),
                 );
+                // The next chunk reuses the source registers.
+                body.push("tcgen05.wait::st.sync.aligned;".into());
             }
             if sync {
-                body.push("tcgen05.wait::st.sync.aligned;".into());
-                body.push("tcgen05.fence::before_thread_sync;".into());
-                if cta_group == 2 {
-                    body.push("barrier.cluster.arrive.release.aligned;".into());
-                    body.push("barrier.cluster.wait.acquire.aligned;".into());
-                } else {
-                    body.push("bar.sync 0;".into());
-                }
-                body.push("tcgen05.fence::after_thread_sync;".into());
+                emit_tmem_barrier(body, cta_group);
             }
         };
 
@@ -1174,20 +1170,12 @@ fn build_stage4_blackwell_tcgen05(
                     &format!("bs{ks}"),
                 );
             }
-            body.push("tcgen05.wait::st.sync.aligned;".into());
         }
         body.push("L_SPIN_TMA:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_tma_bar], %r_parity;".into());
         body.push("@!%p_wait bra L_SPIN_TMA;".into());
         if batched_nvfp4_scales {
-            body.push("tcgen05.fence::before_thread_sync;".into());
-            if cta_group == 2 {
-                body.push("barrier.cluster.arrive.release.aligned;".into());
-                body.push("barrier.cluster.wait.acquire.aligned;".into());
-            } else {
-                body.push("bar.sync 0;".into());
-            }
-            body.push("tcgen05.fence::after_thread_sync;".into());
+            emit_tmem_barrier(&mut body, cta_group);
         } else if cta_group == 2 {
             body.push("barrier.cluster.arrive.release.aligned;".into());
             body.push("barrier.cluster.wait.acquire.aligned;".into());
@@ -1256,15 +1244,11 @@ fn build_stage4_blackwell_tcgen05(
                     &format!("bs{ks}"),
                 );
             }
-            body.push("tcgen05.wait::st.sync.aligned;".into());
-            body.push("tcgen05.fence::before_thread_sync;".into());
-            if cta_group == 2 {
-                body.push("barrier.cluster.arrive.release.aligned;".into());
-                body.push("barrier.cluster.wait.acquire.aligned;".into());
-            } else {
-                body.push("bar.sync 0;".into());
-            }
-            body.push("tcgen05.fence::after_thread_sync;".into());
+            emit_tmem_barrier(&mut body, cta_group);
+        } else if cta_group == 2 {
+            // The leader reads the tiles both CTAs copied.
+            body.push("barrier.cluster.arrive.release.aligned;".into());
+            body.push("barrier.cluster.wait.acquire.aligned;".into());
         } else {
             body.push("bar.sync 0;".into());
         }
@@ -1330,6 +1314,8 @@ fn build_stage4_blackwell_tcgen05(
             body.push(format!("L_SPIN_SUB_{ks}:"));
             body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_sub_bar], %r_sub_par;".into());
             body.push(format!("@!%p_wait bra L_SPIN_SUB_{ks};"));
+            // The next subtile overwrites the scales this product read.
+            body.push("tcgen05.fence::after_thread_sync;".into());
             body.push("xor.b32 %r_sub_par, %r_sub_par, 1;".into());
         }
     } else {
@@ -1404,6 +1390,10 @@ fn build_stage4_blackwell_tcgen05(
         body.push("L_SPIN_MMA:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_mma_bar], %r_parity;".into());
         body.push("@!%p_wait bra L_SPIN_MMA;".into());
+        if is_block_scaled_tc {
+            // The next stage overwrites the scales these products read.
+            body.push("tcgen05.fence::after_thread_sync;".into());
+        }
     }
 
     // DeepSeek-V3 `StepScales1x128`: drain window from TMEM, scale `(partial * row_s) * col_s`, add to `%f_acc`.
@@ -1505,7 +1495,10 @@ fn build_stage4_blackwell_tcgen05(
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
     body.push("@%p_wrap xor.b32 %r_parity, %r_parity, 1;".into());
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    if cta_group == 2 {
+    if has_step_scales {
+        // The next step's products overwrite the window this one drained.
+        emit_tmem_barrier(&mut body, cta_group);
+    } else if cta_group == 2 {
         body.push("barrier.cluster.arrive.release.aligned;".into());
         body.push("barrier.cluster.wait.acquire.aligned;".into());
     } else {
@@ -1892,6 +1885,14 @@ fn build_stage4_blackwell_tcgen05(
     }
 
     // Advance persistent tile (CLC dynamic claiming vs planar-snake wave stride) and flip TMEM turn.
+    if plan.uses_clc {
+        // The next claim overwrites the response these lanes loaded, through the other proxy.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+    if plan.uses_clc || plan.persistent {
+        // A later tile reuses these columns, and one without K steps has no barrier of its own.
+        emit_tmem_barrier(&mut body, cta_group);
+    }
     if plan.tmem_turns == 2 {
         body.push("xor.b32 %r_turn, %r_turn, 1;".into());
     }
@@ -1900,8 +1901,6 @@ fn build_stage4_blackwell_tcgen05(
     }
     if plan.uses_clc {
         if cta_group == 2 {
-            body.push("barrier.cluster.arrive.release.aligned;".into());
-            body.push("barrier.cluster.wait.acquire.aligned;".into());
             body.push("@!%p_t0 bra L_CLC_SYNC;".into());
             body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_bar], 16;".into());
             body.push("L_CLC_SYNC:".into());
@@ -1912,7 +1911,6 @@ fn build_stage4_blackwell_tcgen05(
             body.push("clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r_clc_buf], [%r_clc_bar];".into());
             body.push("L_CLC_WAIT:".into());
         } else {
-            body.push("bar.sync 0;".into());
             body.push("@!%p_t0 bra L_CLC_WAIT;".into());
             body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_bar], 16;".into());
             body.push("clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r_clc_buf], [%r_clc_bar];".into());
@@ -2049,7 +2047,7 @@ fn build_stage4_blackwell_tcgen05(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -2715,7 +2713,7 @@ fn build_stage4_hopper_wgmma(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 
@@ -3266,7 +3264,7 @@ fn build_stage4_mma_sync(
             }
         }
     }
-    body.push("bar.sync 0;".into());
+    emit_slot_release(&mut body, uses_tma);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -3517,7 +3515,7 @@ fn build_stage4_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body,
+        body: body.into(),
     }
 }
 

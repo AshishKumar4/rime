@@ -1,14 +1,16 @@
 //! The ONE path from an emitted kernel body to a launchable artifact (`#![forbid(unsafe_code)]`).
 //!
 //! Every Stage 4 emitter ends in [`certify_kernel`], so no kernel reaches `ptxas` or a launch
-//! without the same audits, and a kernel an audit rejects is always reported as the codegen defect
-//! it is ([`EmitError::Internal`]), never as a shape the target does not support.
+//! without the same static ([`audit_kernel_ir`]) and executed ([`audit_protocol`]) audits. A kernel
+//! an audit rejects is always reported as the codegen defect it is ([`EmitError::Internal`]), never as
+//! a shape the target does not support.
 
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
 use crate::codegen::legalize::LegalizedIsaPlan;
+use crate::codegen::protocol::audit_protocol;
 
 /// Why an emitter returned no kernel. `P` is the family's own `Copy`, Aeneas-extractable planning
 /// error; an audit's diagnosis is text, so it lives here and never in the planner's error.
@@ -48,6 +50,7 @@ pub fn certify_kernel<P>(
     mut formal_abi: FormalKernelAbi,
 ) -> Result<GeneratedKernel, EmitError<P>> {
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
+    audit_protocol(&kernel, &formal_abi, target_sm).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version: plan.ptx_version,

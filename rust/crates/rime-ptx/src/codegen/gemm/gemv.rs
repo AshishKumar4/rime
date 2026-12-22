@@ -1116,7 +1116,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         },
         extern_shared_sym: None,
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }
@@ -1467,7 +1467,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         },
         extern_shared_sym: None,
         reg_decls,
-        body,
+        body: body.into(),
     };
     certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

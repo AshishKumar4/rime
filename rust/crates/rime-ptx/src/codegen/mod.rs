@@ -4,9 +4,13 @@
 pub mod abi;
 pub mod attention;
 pub mod certify;
+pub mod cost;
 pub mod gemm;
+pub mod inst;
 pub mod ir;
 pub mod legalize;
+mod machine;
+pub mod protocol;
 pub mod recurrence;
 pub mod reduction;
 pub mod rows;

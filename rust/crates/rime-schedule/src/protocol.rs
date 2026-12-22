@@ -1,8 +1,9 @@
-//! Production Rule 4 GPU Async Protocol Labeled Transition System (LTS) and exhaustive
-//! interleaving model checker (`rime-schedule::protocol`).
+//! The GPU async ring protocol as a labeled transition system (LTS), with an exhaustive
+//! interleaving model checker.
 //!
-//! Directly consumed by `rime-schedule` planning/verification AND `rime-ptx` codegen refinement
-//! audits (single source of truth — never a parallel shadow model).
+//! This is the design Rime's producer/consumer rings follow: one ring of staged slots with its
+//! tensor-memory lifecycle. Lean proves the design; it says nothing about chained rings or about any
+//! emitted kernel. Emitted PTX is audited by execution in `rime-ptx::codegen::protocol`.
 //!
 //! Design & formal verification invariants (`ARCHITECTURE.md §7.3` Rule 4):
 //! 1. **Aeneas-extractable pure safe sequential Rust** (`#![forbid(unsafe_code)]`, zero
@@ -267,16 +268,6 @@ pub enum ProtocolAction {
     TmemPeerRelease,
     /// `tcgen05.dealloc.cta_group::{1,2}`
     TmemDealloc { columns: u32 },
-}
-
-/// Concrete protocol plan emitted by `rime-ptx` and audited against emitted PTX instructions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KernelProtocolPlan {
-    pub cfg: RingLtsConfig,
-    pub requires_proxy_fence: bool,
-    pub requires_wgmma_wait_group: bool,
-    pub requires_tcgen05_tmem: bool,
-    pub requires_tma: bool,
 }
 
 fn any_slot_dirty(slots: &[SlotLtsState]) -> bool {

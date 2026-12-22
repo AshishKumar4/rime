@@ -993,7 +993,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
         },
         extern_shared_sym: None,
         reg_decls,
-        body,
+        body: body.into(),
     };
     let generated =
         certify_kernel::<GemmPlanError>(spec.target_sm, isa_plan, 0, kernel, formal_abi)?;
@@ -1278,7 +1278,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         },
         extern_shared_sym: None,
         reg_decls,
-        body,
+        body: body.into(),
     };
     let generated =
         certify_kernel::<GemmPlanError>(spec.target_sm, isa_plan, 0, kernel, formal_abi)?;
