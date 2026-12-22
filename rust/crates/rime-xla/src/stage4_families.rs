@@ -8,7 +8,7 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, PrefillTileConfig, derive_attention_plan, derive_prefill_resources,
+    AttentionScheduleKind, PrefillTileConfig, derive_attention_plan, derive_prefill_resources, walks_one_key_tile,
     emit_attention_ptx_with_facts, validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -830,7 +830,7 @@ fn build_family_plan(
                     } else if is_blackwell_dc && uses_cta_group_2 {
                         &[256, 128]
                     } else if is_blackwell_dc && !is_bwd {
-                        &[128, 64]
+                        &[256, 128, 64]
                     } else {
                         &[64]
                     };
@@ -881,6 +881,7 @@ fn build_family_plan(
                                     head_dim,
                                     stages: st,
                                     cta_div,
+                                    one_tile: walks_one_key_tile(is_bwd, mask, bq, bkv),
                                 }) else {
                                     continue;
                                 };
@@ -1678,7 +1679,7 @@ mod tests {
         else {
             panic!("expected Attention plan");
         };
-        assert_eq!((block_q, block_kv, head_dim, stages, gqa_ratio, swizzle), (128, 64, 64, 3, 4, SwizzleMode::B128));
+        assert_eq!((block_q, block_kv, head_dim, stages, gqa_ratio, swizzle), (256, 64, 64, 3, 4, SwizzleMode::B128));
         let b300_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: b300_plan.backend_config,
             target: b300,
