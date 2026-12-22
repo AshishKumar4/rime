@@ -1649,7 +1649,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     } else {
         // Wider tiles: scale and mask a chunk at a time, keeping the scaled scores in tensor memory for the second pass.
         for chunk in 0..chunks {
+            // The chunk before stored from these registers.
             body.extend([
+                "tcgen05.wait::st.sync.aligned;".into(),
                 format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16),
                 format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
                 "tcgen05.wait::ld.sync.aligned;".into(),
@@ -1683,6 +1685,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         let base = if in_regs { chunk * 16 } else { 0 };
         if !in_regs {
             body.extend([
+                "tcgen05.wait::st.sync.aligned;".into(),
                 format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16),
                 format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
                 "tcgen05.wait::ld.sync.aligned;".into(),
@@ -1697,19 +1700,21 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.f32 %f_row_sum, %f_row_sum, {sr};"),
             ]);
         }
-        let words = emit_pack_p(&mut body, spec.dtype, base);
+        // A `tcgen05.st` holds its registers until `tcgen05.wait::st`, so each chunk packs into its own.
+        let words = emit_pack_p(&mut body, spec.dtype, base, chunk * p_chunk_cols);
         body.extend([
             format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * p_chunk_cols),
             format!(
                 "tcgen05.st.sync.aligned.32x32b.x{words}.b32 [%r_tmem_col], {{{}}};",
-                regs_of(0, words, "%r_p")
+                regs_of(chunk * p_chunk_cols, words, "%r_p")
             ),
         ]);
     }
     if p_pad_cols > 0 {
         // The products read `pv_k` keys; the ones past `block_kv` weigh nothing.
-        body.push("mov.b32 %r_p0, 0;".into());
-        let zeros = vec!["%r_p0"; p_pad_cols as usize].join(", ");
+        let zero = format!("%r_p{}", chunks * p_chunk_cols);
+        body.push(format!("mov.b32 {zero}, 0;"));
+        let zeros = vec![zero.as_str(); p_pad_cols as usize].join(", ");
         body.extend([
             format!("add.u32 %r_tmem_col, %r_scol, {};", chunks * p_chunk_cols),
             format!("tcgen05.st.sync.aligned.32x32b.x{p_pad_cols}.b32 [%r_tmem_col], {{{zeros}}};"),
@@ -1724,6 +1729,9 @@ fn build_blackwell_tcgen05_attn_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
     for chunk in 0..o_chunks {
+        if chunk > 0 {
+            body.push("tcgen05.wait::st.sync.aligned;".into());
+        }
         body.extend([
             format!("add.u32 %r_tmem_col, %r_tmem_o, {};", chunk * 16),
             format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_o")),
@@ -1937,7 +1945,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]),
-        PtxRegDecl::bank(PtxType::B32, "%r_p", 8),
+        PtxRegDecl::bank(PtxType::B32, "%r_p", chunks * p_chunk_cols + 1),
         PtxRegDecl::named(PtxType::B32, &["%r_tmem", "%r_idesc_qk", "%r_idesc_pv", "%r_ballot"]),
         PtxRegDecl::named(PtxType::U32, &u32s),
         PtxRegDecl::named(PtxType::B64, &["%rd_desc_q", "%rd_desc_k", "%rd_desc_v"]),
@@ -1985,14 +1993,14 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
 }
 
-/// Packs 16 probabilities `%f_s{base}..` into `%r_p` words, `32 / bits` a word with the lowest key in the low bits, as
-/// tensor memory holds an A operand (PTX ISA 9.7.18.10.4). Returns the words.
-fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32) -> u32 {
+/// Packs 16 probabilities `%f_s{base}..` into the `%r_p` words from `word` on, `32 / bits` a word with the lowest key in the
+/// low bits, as tensor memory holds an A operand (PTX ISA 9.7.18.10.4). Returns the words.
+fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32, word: u32) -> u32 {
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => {
             let op = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
             for i in 0..8 {
-                body.push(format!("{op} %r_p{i}, %f_s{}, %f_s{};", base + 2 * i + 1, base + 2 * i));
+                body.push(format!("{op} %r_p{}, %f_s{}, %f_s{};", word + i, base + 2 * i + 1, base + 2 * i));
             }
             8
         }
@@ -2002,7 +2010,7 @@ fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32) -> u32 {
                 body.push(format!("{op} %h_p{i}, %f_s{}, %f_s{};", base + 2 * i + 1, base + 2 * i));
             }
             for i in 0..4 {
-                body.push(format!("mov.b32 %r_p{i}, {{%h_p{}, %h_p{}}};", 2 * i, 2 * i + 1));
+                body.push(format!("mov.b32 %r_p{}, {{%h_p{}, %h_p{}}};", word + i, 2 * i, 2 * i + 1));
             }
             4
         }
