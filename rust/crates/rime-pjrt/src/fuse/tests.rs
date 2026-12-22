@@ -832,6 +832,8 @@ enum Limit {
     Step,
     /// Once, which takes floats to work out.
     Float,
+    /// Once, by a sum of numbers that differ.
+    Sum,
 }
 
 /// Two devices of each row meet once in a loop, in its first turn.
@@ -858,6 +860,14 @@ fn meeting(limit_by: Limit) -> Program {
             let none = maker.op(body, Op::Binary(Binary::Multiply), &[row, none], floats);
             let none = maker.op(body, Op::Convert, &[none], scalar);
             (maker.op(body, Op::Binary(Binary::Add), &[none, one], scalar), one)
+        }
+        Limit::Sum => {
+            let rows = maker.op(body, Op::Broadcast { dims: Vec::new() }, &[row], (Element::S32, &[2]));
+            let signs = [1i32, -1].iter().flat_map(|sign| sign.to_le_bytes()).collect();
+            let signs = Op::Constant(Literal { bytes: signs, splat: false });
+            let signs = maker.op(body, signs, &[], (Element::S32, &[2]));
+            let apart = maker.op(body, Op::Binary(Binary::Multiply), &[rows, signs], (Element::S32, &[2]));
+            (maker.reduce(body, apart, &[0], Binary::Add, 1), one)
         }
     };
     let state = [none, first];
@@ -900,6 +910,7 @@ fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
         (Limit::Agreed, [43, 43, 43, 43]),
         (Limit::Step, [43, 42, 43, 42]),
         (Limit::Float, [42, 42, 42, 42]),
+        (Limit::Sum, [42, 42, 42, 42]),
     ] {
         let program = meeting(limit);
         let defined = compile(program.clone(), &options, &Target::default()).expect("a program");

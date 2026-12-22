@@ -169,18 +169,14 @@ impl Alike<'_> {
         state
     }
 
-    /// Whether `node` computes the same bytes by its definition as on a device: of integers it does, and floats are
-    /// added up in another order there.
+    /// Whether `node` computes the same bytes by its definition as on a device. Of integers it does, but for reductions:
+    /// a device takes them in pieces, and what combines them need not be the same for any grouping.
     fn is_exact(&self, node: &Node, reads: &[Value]) -> bool {
-        let mut values = reads.to_vec();
-        values.extend(&node.results);
-        if let Op::Reduce { body, .. } = node.op {
-            values.extend(self.program.bodies[body].nodes.iter().flat_map(|node| &node.results));
-        }
-        values.iter().all(|value| {
-            let element = self.program.values[*value].element;
-            element == Element::Pred || element.is_integer()
-        })
+        !matches!(node.op, Op::Reduce { .. })
+            && reads.iter().chain(&node.results).all(|value| {
+                let element = self.program.values[*value].element;
+                element == Element::Pred || element.is_integer()
+            })
     }
 
     /// The groups of `node`'s results: by what each device computes, where that is known now, else by what from.
