@@ -23,7 +23,7 @@ use rime_ptx::codegen::tma::{
     TmaSwizzle, TmaTiledSpec,
 };
 
-use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
+use crate::compile::{CompiledKernel, EmittedKernel, assemble_or_wrap_ptx, compute_kernel_digest};
 use crate::plan::{PlanOutcome, driver_ptx_supports_target};
 use crate::wire::{
     AttrValue, CompileKernelRequest, CompileKernelResponse, Dtype, KernelArgBinding, OutputAlias,
@@ -658,34 +658,6 @@ pub(crate) fn certify_xla_launch(
     })
 }
 
-/// Shared emitted Stage 4 PTX payload + metadata consumed by `finalize_stage4_plan` and
-/// `finalize_stage4_compile` across `stage4_families`, `stage4_gemm`, and `stage4_attention`.
-pub(crate) struct EmittedStage4Kernel {
-    pub(crate) entry_symbol: String,
-    pub(crate) ptx_version: (u32, u32),
-    pub(crate) ptx_text: String,
-    pub(crate) formal_abi: FormalKernelAbi,
-    pub(crate) zeroed_output_indices: Vec<u32>,
-}
-
-impl EmittedStage4Kernel {
-    pub(crate) fn from_generated(generated: GeneratedKernel) -> Self {
-        let zeroed_output_indices = generated
-            .formal_abi
-            .zeroed_ret_indices
-            .iter()
-            .map(|&i| u32::from(i))
-            .collect();
-        Self {
-            entry_symbol: generated.symbol,
-            ptx_version: generated.module.ptx_version,
-            ptx_text: generated.ptx_text,
-            formal_abi: generated.formal_abi,
-            zeroed_output_indices,
-        }
-    }
-}
-
 /// A family's planning error as the reason XLA logs for falling back; an internal defect stays one.
 pub(crate) fn emit_reason<P: std::fmt::Debug>(err: EmitError<P>) -> EmitError<String> {
     match err {
@@ -697,9 +669,9 @@ pub(crate) fn emit_reason<P: std::fmt::Debug>(err: EmitError<P>) -> EmitError<St
 /// Splits an emission at plan time: a request the planner rejects declines, so XLA falls back to its
 /// own lowering, while a kernel its own audit rejects fails the compile instead of hiding as one.
 pub(crate) fn planned_emission(
-    emission: Result<EmittedStage4Kernel, EmitError<String>>,
+    emission: Result<GeneratedKernel, EmitError<String>>,
     composite_name: &str,
-) -> Result<Result<EmittedStage4Kernel, String>, XlaError> {
+) -> Result<Result<GeneratedKernel, String>, XlaError> {
     match emission {
         Ok(kernel) => Ok(Ok(kernel)),
         Err(EmitError::Plan(reason)) => Ok(Err(format!(
@@ -924,7 +896,7 @@ pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, Str
 pub(crate) fn finalize_stage4_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
-    emitted: &EmittedStage4Kernel,
+    emitted: &GeneratedKernel,
     output_aliases: Vec<OutputAlias>,
     scalar_f32_bits: &[u32],
     backend_config: Vec<u8>,
@@ -938,7 +910,7 @@ pub(crate) fn finalize_stage4_plan(
             emitted.formal_abi.smem_bytes, smem_limit
         )));
     }
-    let (ptx_maj, ptx_min) = emitted.ptx_version;
+    let (ptx_maj, ptx_min) = emitted.module.ptx_version;
     if !driver_ptx_supports_version(
         req.target.driver_ptx_major,
         req.target.driver_ptx_minor,
@@ -1049,11 +1021,11 @@ pub(crate) fn check_compile_target(
 pub(crate) fn finalize_stage4_compile(
     req: &CompileKernelRequest,
     target_sm: TargetSm,
-    emitted: EmittedStage4Kernel,
+    emitted: GeneratedKernel,
     scalar_f32_bits: &[u32],
     use_pdl: bool,
     composite_name: &str,
-) -> Result<CompileKernelResponse, XlaError> {
+) -> Result<CompiledKernel, XlaError> {
     let smem_limit = req.target.smem_per_block_optin;
     if smem_limit > 0 && emitted.formal_abi.smem_bytes > smem_limit {
         return Err(XlaError::Verification(format!(
@@ -1061,7 +1033,7 @@ pub(crate) fn finalize_stage4_compile(
             emitted.formal_abi.smem_bytes, smem_limit
         )));
     }
-    let (ptx_maj, ptx_min) = emitted.ptx_version;
+    let (ptx_maj, ptx_min) = emitted.module.ptx_version;
     if req.ptxas_path.is_none()
         && !driver_ptx_supports_version(
             req.target.driver_ptx_major,
@@ -1088,7 +1060,7 @@ pub(crate) fn finalize_stage4_compile(
     )?;
 
     let (payload, metrics) =
-        assemble_or_wrap_ptx(emitted.ptx_text, target_sm, &emitted.entry_symbol, req)?;
+        assemble_or_wrap_ptx(emitted.ptx_text.clone(), target_sm, &emitted.symbol, req)?;
     let block_dims = emitted.formal_abi.required_block;
     let raw_cluster = emitted.formal_abi.required_cluster;
     let cluster_dims = if raw_cluster == [1, 1, 1] {
@@ -1097,10 +1069,11 @@ pub(crate) fn finalize_stage4_compile(
         raw_cluster
     };
     let shared_memory_bytes = emitted.formal_abi.smem_bytes;
-    let zeroed_output_indices = emitted.zeroed_output_indices;
+    let zeroed = emitted.formal_abi.zeroed_ret_indices.iter();
+    let zeroed_output_indices: Vec<u32> = zeroed.map(|&index| u32::from(index)).collect();
     let kernel_digest = compute_kernel_digest(
         target_sm,
-        &emitted.entry_symbol,
+        &emitted.symbol,
         &payload,
         evaluated.grid_dims,
         block_dims,
@@ -1112,9 +1085,9 @@ pub(crate) fn finalize_stage4_compile(
         use_pdl,
     );
 
-    Ok(CompileKernelResponse {
+    let response = CompileKernelResponse {
         kernel_digest,
-        entry_symbol: emitted.entry_symbol,
+        entry_symbol: emitted.symbol.clone(),
         payload,
         grid_dims: evaluated.grid_dims,
         block_dims,
@@ -1125,5 +1098,7 @@ pub(crate) fn finalize_stage4_compile(
         zeroed_output_indices,
         use_pdl,
         metrics,
-    })
+    };
+    let scalars = scalar_f32_bits.to_vec();
+    Ok(CompiledKernel { response, emitted: Some(EmittedKernel { kernel: emitted, scalars }) })
 }

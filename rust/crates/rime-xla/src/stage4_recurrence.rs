@@ -8,6 +8,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx_with_facts,
@@ -18,13 +19,14 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
+use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
+    AttrMap, PlanCursor, check_compile_target, check_plan_target,
     decay_kind_from_u8, decay_kind_to_u8, device_facts, emission_failure, emit_reason,
     finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
     parse_recurrence_decay_attr, planned_emission, positive_u32_dim, wire_dtype_to_io_dtype,
 };
-use crate::wire::{CompileKernelRequest, CompileKernelResponse, OutputAlias, RegionPlanRequest};
+use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 recurrence step/backward/conv1d plans (`"RXR4"`).
@@ -266,7 +268,7 @@ impl Stage4RecurrencePlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let facts =
             device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let req = self.to_plan_request();
@@ -328,7 +330,7 @@ impl Stage4RecurrencePlan {
                 facts,
             ),
         };
-        res.map(EmittedStage4Kernel::from_generated).map_err(emit_reason)
+        res.map_err(emit_reason)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -808,7 +810,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
 /// XLA `LayoutAssignment` and `BufferAssignment`.
 pub fn compile_stage4_recurrence_kernel(
     req: &CompileKernelRequest,
-) -> Result<CompileKernelResponse, XlaError> {
+) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4RecurrencePlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
     let emitted = plan
@@ -827,6 +829,7 @@ pub fn compile_stage4_recurrence_kernel(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::wire::CompileKernelResponse;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::wire::{

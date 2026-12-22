@@ -10,6 +10,7 @@ use std::path::Path;
 
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
+use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::leaf::{
     FLAG_ACCUMULATE_BF16_ROUNDED, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B,
     GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta, emit_gemm_bf16_leaf_specialized_ptx,
@@ -185,8 +186,30 @@ pub const fn derive_gemm_leaf_meta(
     }
 }
 
+/// A kernel compiled for finalized tensors.
+#[derive(Debug, Clone)]
+pub struct CompiledKernel {
+    /// Its code and how XLA launches it on those tensors.
+    pub response: CompileKernelResponse,
+    /// What a runtime of Rime's own launches. The hand-written leaf has none.
+    pub emitted: Option<EmittedKernel>,
+}
+
+/// A kernel with the ABI its launches follow, on any tensors that ABI accepts.
+#[derive(Debug, Clone)]
+pub struct EmittedKernel {
+    pub kernel: GeneratedKernel,
+    /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
+    pub scalars: Vec<u32>,
+}
+
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
+    compile_kernel_with_abi(req).map(|compiled| compiled.response)
+}
+
+/// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
+pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     if req.backend_config.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         return compile_rows_kernel(req);
     }
@@ -226,16 +249,19 @@ pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRespons
             transpose_a,
             transpose_b,
             accumulate,
-        } => compile_gemm_bf16_leaf(
-            req,
-            target_sm,
-            m,
-            n,
-            k,
-            transpose_a,
-            transpose_b,
-            accumulate,
-        ),
+        } => {
+            let response = compile_gemm_bf16_leaf(
+                req,
+                target_sm,
+                m,
+                n,
+                k,
+                transpose_a,
+                transpose_b,
+                accumulate,
+            )?;
+            Ok(CompiledKernel { response, emitted: None })
+        }
     }
 }
 
