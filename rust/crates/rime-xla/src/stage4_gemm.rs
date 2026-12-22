@@ -2095,8 +2095,8 @@ mod tests {
         // 2. `rime.grouped_tgmm` on B300 with `M_tok=16384, N=128, K=128, G=4` (`GatheredSteps`):
         //    v0.1.6 reduces Split-K partials in-kernel via `red.global.add.f32` directly into
         //    `dW[G, N, K]` (`[4, 128, 128]`):
-        //    - F32 `!accumulate` -> `sp8` with `zeroed_ret_indices = [0]` and no aliases;
-        //    - F32 `accumulate=true` (even with `has_inplace_accumulator=false`) -> `sp8` with
+        //    - F32 `!accumulate` -> a split for each step with `zeroed_ret_indices = [0]` and no aliases;
+        //    - F32 `accumulate=true` (even with `has_inplace_accumulator=false`) -> the same splits with
         //      required in-place alias `ret 0 -> operand 4` and `zeroed_ret_indices = []`;
         //    - F32 `requested_splits=1` -> `sp1` deterministic overwrite (`zeroed_ret_indices = []`);
         //    - BF16 -> `sp1` overwrite directly into `[4, 128, 128]`.
@@ -2114,7 +2114,7 @@ mod tests {
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp8_gath"));
+        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
         assert!(tgmm_f32_plan.output_aliases.is_empty());
         assert_eq!(tgmm_f32.zeroed_output_indices, vec![0]);
         assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
@@ -2134,7 +2134,7 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp8_gath"));
+        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
         assert_eq!(
             tgmm_acc_plan.output_aliases,
             vec![OutputAlias { result_index: 0, operand_index: 4 }]

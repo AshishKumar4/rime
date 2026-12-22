@@ -535,9 +535,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(384),
             ],
         },
-        // 4. Stage 4 MoE grouped TGMM (8-way token split; pins groups=4, m_tok=16384, m_src=8192).
+        // 4. Stage 4 MoE grouped TGMM (split along its tokens; pins groups=4, m_tok=16384, m_src=8192).
         CertCase {
-            label: "grouped_tgmm_b300_sp8",
+            label: "grouped_tgmm_b300_split",
             composite: COMPOSITE_GROUPED_TGMM,
             target: b300,
             operands: vec![
