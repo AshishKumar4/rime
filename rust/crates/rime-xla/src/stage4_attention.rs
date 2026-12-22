@@ -839,8 +839,8 @@ mod tests {
     fn stage4_decode_split_kv_merge_and_sm_count_auto_splits() {
         let b300_small = target(10, 3, true, 232_448, 8);
         let b300_full = target(10, 3, true, 232_448, 148);
-        // Auto-derived splits MUST honor runtime `sm_count`: for B=1, Hkv=4, Skv=1024 (32 tiles),
-        // `sm_count=8` -> target_wave=16 -> splits=4; `sm_count=148` -> target_wave=296 -> splits=32.
+        // Splits follow `sm_count`. Of B=1, Hkv=4, Skv=1024 (32 tiles), 4 splits fill the 16 places of 8 multiprocessors.
+        // On 148, 16 splits take least: 2 tiles, one to write and two to merge.
         let make_req = |dev: DeviceTarget, splits: u64, scale: f64| RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV.into(),
             composite_version: 1,
@@ -880,9 +880,9 @@ mod tests {
             PlanOutcome::Declined(_)
         ));
         let PlanOutcome::Accepted(full_plan) =
-            plan_region(&make_req(b300_full, 32, 0.125)).unwrap()
+            plan_region(&make_req(b300_full, 16, 0.125)).unwrap()
         else {
-            panic!("expected sm_count=148 auto-derived 32-split decode accepted");
+            panic!("expected sm_count=148 auto-derived 16-split decode accepted");
         };
         assert_ne!(small_plan.plan_digest, full_plan.plan_digest);
 

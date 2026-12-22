@@ -518,7 +518,6 @@ fn pick_decode_tc(
 
 /// The splits of a decode kernel, and the shared memory of its blocks: `tile_bytes`, or for a merge the FP32 weight of
 /// each split.
-#[allow(clippy::question_mark)]
 fn decode_splits(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
