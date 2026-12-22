@@ -146,6 +146,7 @@ CUresult allocate(CUdeviceptr* out, size_t bytes) {
     std::memset(block, 0xCD, bytes);
     *out = reinterpret_cast<CUdeviceptr>(block);
     memory[*out] = {bytes, true, current};
+    note("allocate ", *out, " ", bytes);
     return CUDA_SUCCESS;
 }
 
@@ -511,7 +512,9 @@ CUresult CUDAAPI cuTensorMapEncodeTiled(CUtensorMap* out, CUtensorMapDataType ty
 }
 
 CUresult CUDAAPI cuGraphCreate(CUgraph* graph, unsigned int) {
+    Guard guard(lock);
     *graph = reinterpret_cast<CUgraph>(new Graph);
+    note("create-graph ", id(*graph));
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuGraphConditionalHandleCreate(CUgraphConditionalHandle* handle, CUgraph graph, CUcontext context,
@@ -622,14 +625,14 @@ CUresult CUDAAPI cuGraphLaunch(CUgraphExec exec, CUstream stream) {
         run(graph);
     });
 }
-CUresult CUDAAPI cuGraphExecDestroy(CUgraphExec) {
+CUresult CUDAAPI cuGraphExecDestroy(CUgraphExec exec) {
     Guard guard(lock);
-    note("destroy-exec");
+    note("destroy-exec ", id(exec));
     return CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuGraphDestroy(CUgraph) {
+CUresult CUDAAPI cuGraphDestroy(CUgraph graph) {
     Guard guard(lock);
-    note("destroy-graph");
+    note("destroy-graph ", id(graph));
     return CUDA_SUCCESS;
 }
 

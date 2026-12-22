@@ -9,7 +9,7 @@ pools and access tracking; this crate adds the kernels, the checks their ABIs as
 
 | `unsafe` in the public API | The caller promises |
 | --- | --- |
-| `Kernel::load`, `Kernel::load_ptx` | The image is whole, and in every launch its ABI accepts, its code stays within the buffers the launch describes, writes only results, and has no data races. |
+| `Kernel::load`, `Kernel::load_ptx` | The image is whole. In every launch its ABI accepts, its code stays within the buffers the launch describes, writes only its results and all of each, uses nothing a result held before unless it is zeroed or shared with an argument, and has no data races. |
 | `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live while `owner` is. A borrowed stream is one stream on every thread, is left alone while a call here uses it, and records no graph until `owner` is released. |
 | `Tensor::from_storage` | Other users of the memory are ordered with the streams that use the tensor, and accept any bytes written to it. Every byte is initialized when it is read. |
 

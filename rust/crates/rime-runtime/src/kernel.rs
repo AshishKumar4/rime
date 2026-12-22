@@ -51,7 +51,9 @@ impl Kernel {
     /// accepts, whatever its buffers hold, its code must:
     /// - take the parameters the ABI lists;
     /// - read and write nothing outside the buffers they describe;
-    /// - write no argument, but for one the ABI lets a result share;
+    /// - write nothing but its results, and so an argument only where it is the same buffer as one;
+    /// - write all of each result, and use nothing the result held before, unless the ABI has it start at
+    ///   zeros or it is the same buffer as an argument;
     /// - be free of data races.
     ///
     /// The digests show the image is the one its author made, not that these are true of it.

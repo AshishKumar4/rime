@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rime_graph::Access;
+use rime_graph::{Access, Writes};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -114,7 +114,7 @@ fn read(tensor: usize) -> Access {
     Access {
         tensor,
         reads: true,
-        writes: false,
+        writes: Writes::Nothing,
     }
 }
 
@@ -122,7 +122,7 @@ fn write(tensor: usize) -> Access {
     Access {
         tensor,
         reads: false,
-        writes: true,
+        writes: Writes::All,
     }
 }
 
@@ -130,7 +130,7 @@ fn update(tensor: usize) -> Access {
     Access {
         tensor,
         reads: true,
-        writes: true,
+        writes: Writes::All,
     }
 }
 
@@ -168,8 +168,9 @@ impl Step {
         self.last_value()
     }
 
-    /// A tensor only the step sees, which an operation must write before any reads it. One made while a
-    /// loop is being written lasts one turn of it.
+    /// A tensor only the step sees. All of it must be written before anything reads it, and a loop that
+    /// may take no turns does not count as writing it. One made while a loop is being written lasts one
+    /// turn of it.
     pub fn workspace(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
         self.place(Some(contract), bytes as u64);
@@ -291,7 +292,8 @@ impl Step {
     }
 
     /// Adds what `start` adds, then a loop of what `body` and `decide` add. `start` and `decide` set
-    /// `condition`. `runs` says the loop takes at least one turn. Where `body` fails, nothing is added.
+    /// `condition`. `runs` says the loop takes at least one turn. Where `body` fails or panics, nothing is
+    /// added.
     fn add_loop(
         &mut self,
         condition: usize,
@@ -300,24 +302,29 @@ impl Step {
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
         decide: impl FnOnce(&mut Self),
     ) -> Result<(), RuntimeError> {
+        let (id, depth) = (self.id, self.frames.len());
         self.frames.push(Frame {
             id: self.frames_made,
             nodes: Vec::new(),
         });
         self.frames_made += 1;
-        let (id, depth) = (self.id, self.frames.len());
-        let written = body(self);
-        if self.id != id {
+        let open = OpenLoop {
+            step: self,
+            id,
+            depth,
+        };
+        body(open.step)?;
+        if open.step.id != id {
             // `body` has put another step in this one's place, whose slots are not ours.
             return Err(RuntimeError::OutOfScope);
         }
-        // A loop inside whose own body panicked would still be open.
-        self.frames.truncate(depth);
-        if written.is_ok() {
-            decide(self);
-        }
-        let body = self.frames.pop().ok_or(RuntimeError::UnfinishedLoop)?;
-        written?;
+        decide(open.step);
+        let body = open
+            .step
+            .frames
+            .pop()
+            .expect("the loop is open until `open` is dropped");
+        drop(open);
         // Its size is one turn's plan, which `Graph::compile` makes.
         let workspace = self.place(None, 0);
         let mut accesses = outside(&body, &self.slots, runs);
@@ -392,10 +399,26 @@ impl Step {
     }
 }
 
+/// A loop being written in `step`. Dropping this closes it, whether its body returned or panicked.
+struct OpenLoop<'a> {
+    step: &'a mut Step,
+    id: u64,
+    /// How many frames are around it.
+    depth: usize,
+}
+
+impl Drop for OpenLoop<'_> {
+    fn drop(&mut self) {
+        if self.step.id == self.id {
+            self.step.frames.truncate(self.depth);
+        }
+    }
+}
+
 /// What a loop does with the slots outside it, over all its turns.
 ///
-/// It reads what a turn reads before writing it. One that may run no turns (`runs` false) also leaves
-/// what it would have written as it was, which later operations then read through it.
+/// It uses what a slot held before where a turn reads the slot before it has surely written all of it. One
+/// that may take no turns (`runs` false) may write what a turn writes, but surely writes nothing.
 fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
     let mut found: Vec<Access> = Vec::new();
     for node in &body.nodes {
@@ -405,16 +428,21 @@ fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
             }
             match found.iter_mut().find(|other| other.tensor == access.tensor) {
                 Some(other) => {
-                    other.reads |= access.reads && !other.writes;
-                    other.writes |= access.writes;
+                    other.reads |= access.reads && other.writes != Writes::All;
+                    if other.writes == Writes::Nothing || access.writes == Writes::All {
+                        other.writes = access.writes;
+                    }
                 }
                 None => found.push(*access),
             }
         }
     }
     if !runs {
-        for access in &mut found {
-            access.reads |= access.writes;
+        for access in found
+            .iter_mut()
+            .filter(|access| access.writes == Writes::All)
+        {
+            access.writes = Writes::Some;
         }
     }
     found

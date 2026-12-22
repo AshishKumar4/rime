@@ -2,7 +2,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use cuda_core::{Context, DriverError, Function, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Memory, Plan, Program};
+use rime_graph::{Memory, Plan, Program, Writes};
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::error::INVALID_CONTEXT;
@@ -149,17 +149,16 @@ impl Executable {
 
 impl Drop for Executable {
     fn drop(&mut self) {
-        if self.context.bind_to_thread().is_err() {
-            return;
+        // Both are destroyed by handle alone. Making the context current would first take an error it has
+        // yet to report.
+        if !self.launchable.is_null() {
+            // SAFETY: nothing else has the handle now, and CUDA lets a launch under way finish first.
+            let destroyed = unsafe { sys::cuGraphExecDestroy(self.launchable) };
+            self.context.record_err(destroyed.result());
         }
-        // SAFETY: nothing else has the handles now. CUDA lets a launch under way finish first. An error
-        // leaves nothing to do about it.
-        unsafe {
-            if !self.launchable.is_null() {
-                let _ = sys::cuGraphExecDestroy(self.launchable);
-            }
-            let _ = sys::cuGraphDestroy(self.graph);
-        }
+        // SAFETY: nothing else has the handle now.
+        let destroyed = unsafe { sys::cuGraphDestroy(self.graph) };
+        self.context.record_err(destroyed.result());
     }
 }
 
@@ -180,12 +179,7 @@ impl Graph {
     ) -> Result<Self, RuntimeError> {
         let (mut slots, frame) = step.finish()?;
         let context = gpu.context();
-        let elsewhere = |slot: &Slot| {
-            slot.tensor
-                .as_ref()
-                .is_some_and(|tensor| tensor.storage().context() != context)
-        };
-        if slots.iter().any(elsewhere) || !kernels_in(&frame, context) {
+        if !kernels_in(&frame, context) {
             return Err(INVALID_CONTEXT.into());
         }
         let plan = StepPlan::make(&mut slots, &frame)?;
@@ -199,8 +193,12 @@ impl Graph {
         }
         for (tensor, &slot) in plan.slots.iter().enumerate() {
             if let Some(bound) = &slots[slot].tensor {
+                if bound.storage().context() != context {
+                    return Err(INVALID_CONTEXT.into());
+                }
                 let mut uses = plan.program.ops.iter().flatten();
-                let written = uses.any(|access| access.tensor == tensor && access.writes);
+                let written =
+                    uses.any(|access| access.tensor == tensor && access.writes != Writes::Nothing);
                 buffers.push((bound.storage().clone(), written));
             }
         }
