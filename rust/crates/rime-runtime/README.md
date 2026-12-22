@@ -115,5 +115,5 @@ reports what the real one could hang on. It is built from NVIDIA's own `nccl.h`,
 check that it has every function by the name used here. `NCCL_PATH` names one.
 
 `cargo test --test numerics` checks the numbers those kernels compute, on whichever device the process sees. CI runs it on
-[nvgpu-lean](https://github.com/AshishKumar4/nvgpu-lean)'s emulated B200, which runs one node at a time: it shows a graph
-computes what its launches do, not how fast. No test has run collectives on real devices yet.
+the B200, H100 and A100 that [nvgpu-lean](https://github.com/AshishKumar4/nvgpu-lean) emulates, one node at a time: it
+shows a graph computes what its launches do, not how fast. No test has run collectives on real devices yet.

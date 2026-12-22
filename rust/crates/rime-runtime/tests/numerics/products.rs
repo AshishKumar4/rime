@@ -1,0 +1,294 @@
+//! Products of small integers, which every type holds and F32 sums exactly, by each kind of kernel that multiplies.
+
+use rime_facts::TargetSm;
+use rime_ptx::codegen::gemm::{
+    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind,
+    GemmOutputDType, GemmPlanRequest, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, SyrkSpec,
+    emit_batched_gemm_ptx, emit_chained_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
+    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
+    emit_syrk_ptx,
+};
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
+use rime_ptx::codegen::legalize::dtype_supported_on;
+use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_runtime::{BufferDType, Gpu, Stream, Tensor};
+
+use crate::common::{dense, gemm_of, load};
+use crate::{STAGED, device, matrix, product};
+
+/// The products of every type but BF16, whose are launched and replayed elsewhere, on rows that threads load and not TMA:
+/// of small integers, which every type the target multiplies holds.
+#[test]
+fn a_product_of_any_type_is_exact_where_threads_load_its_rows() {
+    let (gpu, mut stream, target) = device();
+    let [m, n, k] = STAGED;
+    let (left, right) = (matrix(m, k as usize, 1), matrix(n, k as usize, 2));
+    // How each type writes 0, 1, 2 and 3.
+    let types = [
+        (MmaDType::F16, BufferDType::F16, [0, 0x3C00, 0x4000, 0x4200]),
+        (MmaDType::Tf32, BufferDType::F32, [0, 0x3F80_0000, 0x4000_0000, 0x4040_0000]),
+        (MmaDType::F8E4M3, BufferDType::F8E4M3Fn, [0, 0x38, 0x40, 0x44]),
+        (MmaDType::F8E5M2, BufferDType::F8E5M2, [0, 0x3C, 0x40, 0x42]),
+    ];
+    let multiplied = types.into_iter().filter(|(dtype, ..)| dtype_supported_on(target, *dtype));
+    for (dtype, stored, magnitudes) in multiplied {
+        let mut upload = |rows, values: &[i32]| {
+            let sign = 1u32 << (8 * stored.element_bytes() - 1);
+            let code = |value: &i32| magnitudes[value.unsigned_abs() as usize] | if *value < 0 { sign } else { 0 };
+            let (codes, dims) = (values.iter().map(code), [rows, k]);
+            match stored.element_bytes() {
+                1 => gpu.from_host(&mut stream, stored, &dims, &codes.map(|code| code as u8).collect::<Vec<_>>()),
+                2 => gpu.from_host(&mut stream, stored, &dims, &codes.map(|code| code as u16).collect::<Vec<_>>()),
+                _ => gpu.from_host(&mut stream, stored, &dims, &codes.collect::<Vec<_>>()),
+            }
+            .unwrap()
+        };
+        let (a, b) = (upload(m, &left), upload(n, &right));
+        let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+        let kernel = load(&gpu, &gemm_of(target, dtype, [m, n, k]));
+        stream
+            .run(kernel.launch(&[&a, &b], &[&y], &[]).unwrap())
+            .unwrap();
+        assert!(
+            y.to_host::<f32>(&mut stream).unwrap() == product(&left, &right, k as usize),
+            "{dtype:?}"
+        );
+    }
+}
+
+/// `values` on the device, in BF16.
+fn upload(gpu: &Gpu, stream: &mut Stream, dims: &[u64], values: &[i32]) -> Tensor {
+    let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
+    crate::upload(gpu, stream, dims, &values)
+}
+
+/// What `kernel` makes of `args`: results of F32, of these sizes.
+fn run<const RESULTS: usize>(
+    gpu: &Gpu,
+    stream: &mut Stream,
+    kernel: &GeneratedKernel,
+    args: &[&Tensor],
+    dims: [&[u64]; RESULTS],
+) -> [Tensor; RESULTS] {
+    let results = dims.map(|dims| gpu.zeros(stream, BufferDType::F32, dims).unwrap());
+    let kernel = load(gpu, kernel);
+    let launch = kernel.launch(args, &results.each_ref(), &[]);
+    stream.run(launch.unwrap()).unwrap();
+    results
+}
+
+/// Columns of the products below: a step and a half.
+const K: usize = 96;
+
+#[test]
+fn a_batch_of_products_is_exact() {
+    let (gpu, mut stream, target_sm) = device();
+    let [batch, m, n] = [3u64, 150, 200];
+    let (a, b) = (matrix(batch * m, K, 1), matrix(batch * n, K, 2));
+    let kernel = emit_batched_gemm_ptx(BatchedGemmSpec {
+        target_sm,
+        dtype: MmaDType::Bf16,
+        output_dtype: GemmOutputDType::F32,
+        epilogue: GemmEpilogue::Plain,
+        batch: batch as u32,
+        m: m as u32,
+        n: n as u32,
+        k: K as u32,
+        accumulate: false,
+        uses_pdl: false,
+        accurate: false,
+    });
+    let operands = [(m, &a), (n, &b)].map(|(rows, values)| upload(&gpu, &mut stream, &[batch, rows, K as u64], values));
+    let [y] = run(&gpu, &mut stream, &kernel.unwrap(), &operands.each_ref(), [&[batch, m, n]]);
+    let expected: Vec<f32> = (a.chunks(m as usize * K).zip(b.chunks(n as usize * K)))
+        .flat_map(|(a, b)| product(a, b, K))
+        .collect();
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == expected);
+}
+
+#[test]
+fn products_that_share_an_operand_are_exact() {
+    let (gpu, mut stream, target_sm) = device();
+    let (m, widths) = (150u64, [200u64, 130, 64]);
+    let kernel = emit_chained_gemm_ptx(ChainedGemmSpec {
+        target_sm,
+        dtype: MmaDType::Bf16,
+        output_dtype: GemmOutputDType::F32,
+        num_outputs: 3,
+        m: m as u32,
+        k: K as u32,
+        n_dims: widths.map(|width| width as u32),
+        has_bias: false,
+        uses_pdl: false,
+    });
+    let x = matrix(m, K, 1);
+    let weights = [0, 1, 2].map(|i| matrix(widths[i], K, 2 + i));
+    let on_device = upload(&gpu, &mut stream, &[m, K as u64], &x);
+    let [a, b, c] = [0, 1, 2].map(|i| upload(&gpu, &mut stream, &[widths[i], K as u64], &weights[i]));
+    let dims = widths.map(|width| [m, width]);
+    let results = run(&gpu, &mut stream, &kernel.unwrap(), &[&on_device, &a, &b, &c], dims.each_ref().map(|dims| &dims[..]));
+    for (i, y) in results.iter().enumerate() {
+        assert!(y.to_host::<f32>(&mut stream).unwrap() == product(&x, &weights[i], K), "output {i}");
+    }
+}
+
+#[test]
+fn a_product_with_itself_is_exact() {
+    let (gpu, mut stream, target_sm) = device();
+    let m = 300u64;
+    let kernel = emit_syrk_ptx(SyrkSpec {
+        target_sm,
+        dtype: MmaDType::Bf16,
+        output_dtype: GemmOutputDType::F32,
+        m: m as u32,
+        k: K as u32,
+        accumulate: false,
+        uses_pdl: false,
+        requested_tile: 0,
+    });
+    let a = matrix(m, K, 1);
+    let on_device = upload(&gpu, &mut stream, &[m, K as u64], &a);
+    let [y] = run(&gpu, &mut stream, &kernel.unwrap(), &[&on_device], [&[m, m]]);
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == product(&a, &a, K));
+}
+
+/// Each group's rows times its own weights, the rows in order or gathered, and the gradients of those weights: groups of
+/// 37, 0, 163 and 100 rows.
+#[test]
+fn products_of_groups_are_exact() {
+    let (gpu, mut stream, target_sm) = device();
+    let ends = [0usize, 37, 37, 200, 300];
+    let [groups, m, n, k] = [4u64, 300, 200, K as u64];
+    let (rows, weights) = (matrix(m, K, 1), matrix(groups * n, K, 2));
+    let offsets = gpu.from_host(&mut stream, BufferDType::S32, &[5], &ends.map(|end| end as i32)).unwrap();
+    let request = |kind| GemmPlanRequest {
+        kind,
+        groups: groups as u32,
+        ..dense(MmaDType::Bf16, [m, n, k])
+    };
+    let spec = |req| GroupedGemmSpec {
+        target_sm,
+        req,
+        b_kn: false,
+        epilogue_scales: GemmEpilogueScales::default(),
+        input_tiled_scales: false,
+        round_pre_act: false,
+    };
+    let of_group = |g: usize, row: usize, of: &[i32]| -> Vec<i32> { of[ends[g] * row..ends[g + 1] * row].to_vec() };
+
+    let on_device = upload(&gpu, &mut stream, &[m, k], &rows);
+    let w = upload(&gpu, &mut stream, &[groups, n, k], &weights);
+    let expected: Vec<f32> = (0..groups as usize)
+        .flat_map(|g| product(&of_group(g, K, &rows), &weights[g * n as usize * K..][..n as usize * K], K))
+        .collect();
+    let kernel = emit_grouped_gmm_ptx(spec(request(GemmKernelKind::GroupedGmm))).unwrap();
+    let [y] = run(&gpu, &mut stream, &kernel, &[&on_device, &w, &offsets], [&[m, n]]);
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "in order");
+
+    // Row `i` of the operand is row `7 * i % 300` of the groups.
+    let place = |i: usize| i * 7 % m as usize;
+    let mut scattered = vec![0; rows.len()];
+    let mut from = vec![0i32; m as usize];
+    for i in 0..m as usize {
+        scattered[i * K..][..K].copy_from_slice(&rows[place(i) * K..][..K]);
+        from[place(i)] = i as i32;
+    }
+    let scattered = upload(&gpu, &mut stream, &[m, k], &scattered);
+    let from = gpu.from_host(&mut stream, BufferDType::S32, &[m], &from).unwrap();
+    let gathered = GemmPlanRequest {
+        gather_mode: GemmGatherMode::GatheredRows,
+        ..request(GemmKernelKind::GroupedGmm)
+    };
+    let kernel = emit_grouped_gmm_ptx(spec(gathered)).unwrap();
+    let [y] = run(&gpu, &mut stream, &kernel, &[&scattered, &w, &offsets, &from], [&[m, n]]);
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "gathered");
+
+    let cotangent = matrix(m, n as usize, 3);
+    let across = |of: Vec<i32>, width: usize| -> Vec<i32> {
+        (0..width).flat_map(|col| of.iter().skip(col).step_by(width).copied().collect::<Vec<_>>()).collect()
+    };
+    let expected: Vec<f32> = (0..groups as usize)
+        .flat_map(|g| {
+            let rows_of_group = ends[g + 1] - ends[g];
+            if rows_of_group == 0 {
+                return vec![0.0; n as usize * K];
+            }
+            let cotangent = across(of_group(g, n as usize, &cotangent), n as usize);
+            product(&cotangent, &across(of_group(g, K, &rows), K), rows_of_group)
+        })
+        .collect();
+    let dy = upload(&gpu, &mut stream, &[m, n], &cotangent);
+    for requested_splits in [0, 1] {
+        let request = GemmPlanRequest { requested_splits, ..request(GemmKernelKind::GroupedTgmm) };
+        let kernel = emit_grouped_tgmm_ptx(spec(request)).unwrap();
+        let [dw] = run(&gpu, &mut stream, &kernel, &[&dy, &on_device, &offsets], [&[groups, n, k]]);
+        assert!(dw.to_host::<f32>(&mut stream).unwrap() == expected, "gradients, {requested_splits} splits");
+    }
+}
+
+#[test]
+fn a_product_of_few_rows_is_exact_whole_and_in_parts() {
+    let (gpu, mut stream, target_sm) = device();
+    let [m, n, k] = [2u64, 100, 4096];
+    let (x, w) = (matrix(m, k as usize, 1), matrix(n, k as usize, 2));
+    let expected = product(&x, &w, k as usize);
+    let operands = [(m, &x), (n, &w)].map(|(rows, values)| upload(&gpu, &mut stream, &[rows, k], values));
+    let spec = |requested_splits| SplitKGemvSpec {
+        target_sm,
+        io_dtype: ReductionIoDType::Bf16,
+        req: GemmPlanRequest {
+            kind: GemmKernelKind::SplitKGemv,
+            requested_splits,
+            ..dense(MmaDType::Bf16, [m, n, k])
+        },
+        round_pre_act: false,
+    };
+    let whole = emit_splitk_gemv_ptx(spec(1)).unwrap();
+    let [y] = run(&gpu, &mut stream, &whole, &operands.each_ref(), [&[m, n]]);
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "whole");
+    let (parts, merge) = (emit_splitk_gemv_ptx(spec(4)).unwrap(), emit_splitk_gemv_merge_ptx(spec(4)).unwrap());
+    let [partial] = run(&gpu, &mut stream, &parts, &operands.each_ref(), [&[m, 4, n]]);
+    let [y] = run(&gpu, &mut stream, &merge, &[&partial], [&[m, n]]);
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "in parts");
+}
+
+/// Cross-entropy of the products as logits, by tiles of them and then of the tiles.
+#[test]
+fn cross_entropy_is_that_of_the_products() {
+    let (gpu, mut stream, target_sm) = device();
+    let [m, vocabulary, k] = [150u64, 1000, K as u64];
+    const TILE: u32 = 128;
+    // A sixteenth of small integers, so that more than one logit counts.
+    let (x, w) = (matrix(m, K, 1), matrix(vocabulary, K, 2));
+    let sixteenths: Vec<f32> = x.iter().map(|x| *x as f32 / 16.0).collect();
+    let on_device = crate::upload(&gpu, &mut stream, &[m, k], &sixteenths);
+    let weights = upload(&gpu, &mut stream, &[vocabulary, k], &w);
+    let target = |row: usize| row * 97 % vocabulary as usize;
+    let targets: Vec<i32> = (0..m as usize).map(|row| target(row) as i32).collect();
+    let targets = gpu.from_host(&mut stream, BufferDType::S32, &[m], &targets).unwrap();
+    let spec = |kind| LinearCeSpec {
+        target_sm,
+        req: GemmPlanRequest {
+            kind,
+            persistent: false,
+            requested_tile_n: TILE,
+            ..dense(MmaDType::Bf16, [m, vocabulary, k])
+        },
+        round_logits: false,
+        emit_best: false,
+        keep_oob_logsumexp: false,
+    };
+    let tiles = [vocabulary.div_ceil(u64::from(TILE)), m];
+    let forward = emit_linear_ce_fwd_ptx(spec(GemmKernelKind::LinearCe)).unwrap();
+    let [peak, mass, label, rest] = run(&gpu, &mut stream, &forward, &[&on_device, &weights, &targets], [&tiles; 4]);
+    let merge = emit_linear_ce_merge_ptx(spec(GemmKernelKind::LinearCeMerge)).unwrap();
+    let [loss, ..] = run(&gpu, &mut stream, &merge, &[&peak, &mass, &label, &rest, &targets], [&[m]; 4]);
+    let losses = loss.to_host::<f32>(&mut stream).unwrap();
+    for (row, logits) in product(&x, &w, K).chunks(vocabulary as usize).enumerate() {
+        let logit = |at: usize| f64::from(logits[at]) / 16.0;
+        let sum: f64 = (0..logits.len()).map(|at| logit(at).exp()).sum();
+        let want = sum.ln() - logit(target(row));
+        let got = f64::from(losses[row]);
+        assert!((got - want).abs() < 1e-4 * want.max(1.0), "row {row}: {got}, not {want}");
+    }
+}
