@@ -3048,25 +3048,31 @@ pub(super) fn build_attention_delta_kernel(
                 emit_mbarrier_wait_phase(&mut body, 0, &(j % 2).to_string(), false, &format!("DELTA{j}"));
                 body.push("tcgen05.fence::after_thread_sync;".into());
                 emit_tcgen05_local_row_map(&mut body, bq, "%r_tid", "%r_warp", "%r_local_q", "%p_active_q", "%r_lane");
-                // The warp's first row is its columns' first; a thread's column is its row's less that.
+                // A warp holds `bq / 4` rows from its first one on; those of this tile of columns lie in a window of
+                // `width` of the product's columns, from the first row's column, kept within the columns it wrote.
+                let width = (bq / 4).min(bkv);
                 body.extend([
                     "shfl.sync.idx.b32 %r_first, %r_local_q, 0, 31, 0xffffffff;".into(),
-                    format!("sub.u32 %r_dcol, %r_first, {};", j * bkv),
-                    "setp.lt.u32 %p_diag, %r_dcol, 0x80000000;".into(),
-                    "selp.u32 %r_dcol, %r_dcol, 0, %p_diag;".into(),
+                    format!("sub.s32 %r_dcol, %r_first, {};", j * bkv),
+                    "max.s32 %r_dcol, %r_dcol, 0;".into(),
+                    format!("min.s32 %r_dcol, %r_dcol, {};", bkv - width),
                     "shl.b32 %r_trow, %r_warp, 21;".into(),
                     "add.u32 %r_trow, %r_trow, %r_tmem;".into(),
                     "add.u32 %r_trow, %r_trow, %r_dcol;".into(),
-                    format!("tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{}}}, [%r_trow];", (0..32).map(|i| format!("%f_x{i}")).collect::<Vec<_>>().join(", ")),
+                    format!(
+                        "tcgen05.ld.sync.aligned.32x32b.x{width}.b32 {{{}}}, [%r_trow];",
+                        (0..width).map(|i| format!("%f_x{i}")).collect::<Vec<_>>().join(", ")
+                    ),
                     "tcgen05.wait::ld.sync.aligned;".into(),
-                    "sub.u32 %r_at, %r_local_q, %r_first;".into(),
-                    format!("sub.u32 %r_dcol, %r_local_q, {};", j * bkv),
-                    "setp.lt.u32 %p_diag, %r_dcol, 0x80000000;".into(),
-                    format!("setp.lt.u32 %p_stage, %r_dcol, {bkv};"),
+                    // The row's column of this tile, and its place in the window.
+                    format!("sub.u32 %r_at, %r_local_q, {};", j * bkv),
+                    "setp.lt.u32 %p_diag, %r_at, 0x80000000;".into(),
+                    format!("setp.lt.u32 %p_stage, %r_at, {bkv};"),
                     "and.pred %p_diag, %p_diag, %p_stage;".into(),
                     "and.pred %p_diag, %p_diag, %p_active_q;".into(),
+                    "sub.u32 %r_at, %r_at, %r_dcol;".into(),
                 ]);
-                for i in 0..32 {
+                for i in 0..width {
                     body.extend([format!("setp.eq.u32 %p_stage, %r_at, {i};"), format!("@%p_stage mov.f32 %f_d0, %f_x{i};")]);
                 }
                 emit_delta_store(&mut body, "%r_local_q", "%f_d0", "%p_diag");
