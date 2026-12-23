@@ -31,8 +31,10 @@ pub use plan::{
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
-    decode_runs_on_forward, derive_decode_forward_plan, derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources,
-    validate_paged_kv_alignment, validate_prefill_tiles, walks_one_key_tile,
+    decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward,
+    derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
+    validate_paged_kv_alignment,
+    validate_prefill_tiles, walks_one_key_tile,
 };
 pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
@@ -63,9 +65,10 @@ use surface::Side;
 
 /// Whether a Blackwell forward's output lies over its one tile's scores past `P` in tensor memory: where every CTA walks a
 /// single tile of keys of `(block_q, block_kv)` under `mask`, and no carried sum of values is in the output before the
-/// scores are.
+/// scores are. A cache's queries sit at the ends of their rows' keys, wherever those fall, so its tiles of queries may
+/// reach two tiles of keys under any window.
 pub fn output_over_scores(is_bwd: bool, mask: AttentionMask, (block_q, block_kv): (u32, u32), surface: &AttentionSurface) -> bool {
-    walks_one_key_tile(is_bwd, mask, block_q, block_kv) && !surface.starts_with_values()
+    walks_one_key_tile(is_bwd, mask, block_q, block_kv) && !surface.starts_with_values() && surface.cache.is_none()
 }
 
 /// Forward vs backward attention lowering pass.
@@ -134,12 +137,49 @@ pub struct AttentionCodegenSpec {
     pub gqa_ratio: u32,
     pub swizzle: SwizzleMode,
     pub surface: AttentionSurface,
-    /// Forward: the parts its keys split into, each a CTA's (`0` and `1` none). Each part's output then comes out
-    /// `f32` and normalized with its LSE, as partials that a merge folds: `[BH, Sq, splits, Dv]` and `[BH, Sq, splits]`.
+    /// Forward: the parts its keys split into, each a CTA's, at least 1; a cache's that writes partials
+    /// (`KeyCache::partials`) writes each part's output `f32` and normalized with its LSE, which a merge folds:
+    /// `[BH, Sq, splits, Dv]` and `[BH, Sq, splits]`.
     pub kv_splits: u32,
     /// Forward, `[B, S, H, D]`: the query heads of a key head that one tile packs (`1` none), so that its keys stream once
     /// for all of them: row `t * packed_heads + g` of the tile is query `t` of its `g`-th head.
     pub packed_heads: u32,
+}
+
+impl AttentionCodegenSpec {
+    /// The forward that decodes `req` (`DecodeDirect` or `DecodeSplitKv`) as `derive_attention_plan` planned it on the
+    /// forward (`plan.uses_tensor_core`), over the cache `surface` describes (`[B, T, H, D]`): the request's mask, cap and
+    /// PDL, the plan's tiles, stages, splits and packed heads.
+    pub fn decoding(
+        symbol: String,
+        target_sm: TargetSm,
+        req: &AttentionPlanRequest,
+        plan: &AttentionLaunchPlan,
+        surface: AttentionSurface,
+    ) -> Self {
+        Self {
+            symbol,
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: req.dtype,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: req.head_dim,
+            value_dim: req.value_dim,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: req.uses_pdl,
+            mask: req.mask,
+            softcap: req.softcap,
+            gqa_ratio: plan.gqa_ratio,
+            swizzle: plan.swizzle,
+            surface,
+            kv_splits: plan.kv_splits,
+            packed_heads: plan.gqa_group_tile,
+        }
+    }
 }
 
 /// Canonical symbol tag for `AttentionMask` so distinct masks never collide on symbol name.
@@ -258,9 +298,14 @@ impl AttentionCodegenSpec {
         self.block_q / self.packed_heads.max(1)
     }
 
-    /// Whether the forward's output takes the queries' type: a cache's whole (unsplit) call, as decoding takes it.
+    /// Whether the forward's output takes the queries' type: a cache's whole call, as decoding takes it.
     pub(super) fn narrow_output(&self) -> bool {
-        self.surface.cache.is_some() && self.kv_splits <= 1
+        self.surface.cache.is_some_and(|cache| !cache.partials)
+    }
+
+    /// Whether the forward writes its parts of the keys for a merge (`KeyCache::partials`).
+    pub(super) fn writes_partials(&self) -> bool {
+        self.surface.cache.is_some_and(|cache| cache.partials)
     }
 
     /// The most tiles that one CTA's loop goes over: the key tiles a block of queries attends to or, backward,
@@ -430,8 +475,11 @@ pub fn emit_attention_ptx_with_facts(
     let surface = spec.surface;
     let forward = spec.direction == AttentionDirection::Forward;
     // Where operands give each batch row its own, a batch row holds whole groups of query heads, so the rows of one key
-    // head share them.
-    if surface.heads == 0 || spec.reads_rows() && !surface.heads.is_multiple_of(spec.gqa_ratio) {
+    // head share them. The ABI states heads in its 16-bit factors.
+    if surface.heads == 0
+        || surface.heads > u32::from(u16::MAX)
+        || spec.reads_rows() && !surface.heads.is_multiple_of(spec.gqa_ratio)
+    {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
     // A tile packs whole groups of a key head's query heads, of the rows a model's projections lay out, by itself; a cache
@@ -447,9 +495,12 @@ pub fn emit_attention_ptx_with_facts(
                 || surface.dropout.is_some()
                 || surface.quantized()
                 || !forward)
-        || (surface.cache.is_some() || spec.kv_splits > 1) && (!forward || spec.uses_cta_group_2)
-        || spec.kv_splits > 1 && (surface.fill || surface.starts_with_state())
-        || surface.cache.is_some_and(|cache| cache.pages.is_some_and(|pages| pages.size == 0))
+        || surface.cache.is_some() && (!forward || spec.uses_cta_group_2)
+        || spec.kv_splits == 0
+        || spec.kv_splits > 1 && !spec.writes_partials()
+        || spec.writes_partials() && (surface.fill || surface.starts_with_state())
+        // The ABI ties the operands along a pool's keys to its table by the page's size, a 16-bit factor.
+        || surface.cache.is_some_and(|cache| cache.pages.is_some_and(|pages| pages.size == 0 || pages.size > u32::from(u16::MAX)))
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
         || surface.starts_with_state() && !forward
@@ -580,6 +631,9 @@ fn build_attention_formal_abi(
     // groups of the keys'.
     let (heads, gqa) = (surface.heads, spec.gqa_ratio);
     let kv_heads = heads / gqa;
+    let (Ok(heads16), Ok(gqa16)) = (u16::try_from(heads), u16::try_from(gqa)) else {
+        return Err(format!("{heads} query heads in groups of {gqa} pass the ABI's 16-bit factors"));
+    };
     let any = Dim::AnyPos;
     let buffer = |dtype_mask: u16, dims: &[Dim], same_dtype_as_arg: Option<u8>| {
         let mut all = [any; 5];
@@ -623,7 +677,7 @@ fn build_attention_formal_abi(
     } else if tokens {
         buffer(in_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, any, Dim::LogicalFixed(kv_heads), head_width], Some(q))
     } else {
-        buffer(in_mask, &[Dim::DivArgDim { arg: q, dim: 0, div: gqa as u16 }, any, head_width], Some(q))
+        buffer(in_mask, &[Dim::DivArgDim { arg: q, dim: 0, div: gqa16 }, any, head_width], Some(q))
     };
     let mut args = vec![q_spec, k_spec];
     let v = if surface.values_in_key {
@@ -652,8 +706,8 @@ fn build_attention_formal_abi(
         roles.extend([Role::DeviceRet(0), Role::DeviceRet(1)]);
         // Split, the partials of each flattened head, query and part (`[BH, Sq, splits(, Dv)]`); a cache's whole call
         // writes its output in the queries' type.
-        let mut rets = if spec.kv_splits > 1 {
-            let bh = if tokens { Dim::MulDivArgDim { arg: q, dim: 0, mul: heads as u16, div: 1 } } else { Dim::EqArgDim { arg: q, dim: 0 } };
+        let mut rets = if spec.writes_partials() {
+            let bh = if tokens { Dim::MulDivArgDim { arg: q, dim: 0, mul: heads16, div: 1 } } else { Dim::EqArgDim { arg: q, dim: 0 } };
             let parts = Dim::Fixed(spec.kv_splits);
             vec![
                 buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts, Dim::Fixed(spec.value_dim)], None),
@@ -692,14 +746,17 @@ fn build_attention_formal_abi(
     let batch = if tokens || heads == 1 {
         Dim::EqArgDim { arg: q, dim: 0 }
     } else {
-        Dim::DivArgDim { arg: q, dim: 0, div: heads as u16 }
+        Dim::DivArgDim { arg: q, dim: 0, div: heads16 }
     };
     let seq_q = Dim::EqArgDim { arg: q, dim: 1 };
-    // A cache's keys span its reach: a row of the table's pages, or its rows' keys.
+    // A cache's keys span its reach: a row of the table's pages (of a size the validation holds to 16 bits), or its
+    // rows' keys.
+    let pages = surface.cache.and_then(|cache| cache.pages);
+    let bits_at = (args.len() + surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids))) as u8;
     let table = (args.len() + 1 + surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits))) as u8;
-    let seq_kv = match surface.cache {
-        Some(KeyCache { pages: Some(_), .. }) => any,
-        _ => Dim::EqArgDim { arg: k, dim: 1 },
+    let seq_kv = match pages {
+        Some(pages) => Dim::MulDivArgDim { arg: table, dim: 1, mul: pages.size as u16, div: 1 },
+        None => Dim::EqArgDim { arg: k, dim: 1 },
     };
     // The spans' bounds before a cache's lengths: an audit's bounds `[start, end)` lead the integer operands.
     let mut extra = Vec::new();
@@ -710,11 +767,13 @@ fn build_attention_formal_abi(
             buffer(i32_mask, &[batch, seq_q, Dim::Fixed(spans.runs)], None)
         };
         extra.extend([bound, bound]);
+        // A pool's bits, bit `k % 32` of word `k / 32` of its row's keys, are as many words as the operand holds
+        // (`key_words`): a key past them is seen by none.
         if spans.ids {
             extra.extend([buffer(i32_mask, &[batch, seq_q], None), buffer(i32_mask, &[batch, seq_kv], None)]);
         }
         if spans.bits {
-            let words = if surface.cache.is_some_and(|cache| cache.pages.is_some()) { any } else { Dim::CeilDivArgDim { arg: k, dim: 1, div: 32 } };
+            let words = if pages.is_some() { any } else { Dim::CeilDivArgDim { arg: k, dim: 1, div: 32 } };
             extra.push(buffer(i32_mask, &[batch, words, seq_q], None));
         }
     }
@@ -806,7 +865,6 @@ fn build_attention_formal_abi(
     let mut scalar_rules = vec![ScalarParamRule::Any; roles.len()];
     roles.extend([Role::ScalarU32, Role::ScalarU32, Role::ScalarF32]);
     // A pool's keys: the pages a row of its table holds.
-    let pages = surface.cache.and_then(|cache| cache.pages);
     scalar_rules.extend([
         ScalarParamRule::EqArgDim { arg: q, dim: 1 },
         if pages.is_some() { ScalarParamRule::EqArgDim { arg: table, dim: 1 } } else { ScalarParamRule::EqArgDim { arg: k, dim: 1 } },
@@ -828,6 +886,11 @@ fn build_attention_formal_abi(
     if surface.cache.is_some_and(|cache| cache.sources) {
         roles.push(Role::ScalarU32);
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: k, dim: 0 });
+    }
+    // The words of a pool's bits a row holds.
+    if pages.is_some() && surface.spans.is_some_and(|spans| spans.bits) {
+        roles.push(Role::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: bits_at, dim: 1 });
     }
 
     // Each map's box: `rows` rows of a head `inner` wide; the queries' of the heads a tile packs, and a head-major
@@ -989,6 +1052,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
     }
     if spec.surface.cache.is_some_and(|cache| cache.sources) {
         params.push(PtxParam { name: "pool_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    }
+    if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) && spec.surface.spans.is_some_and(|spans| spans.bits) {
+        params.push(PtxParam { name: "key_words".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     }
     params
 }
@@ -1450,7 +1516,7 @@ fn emit_stats_offset(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &
         format!("cvt.u64.u32 %rd_tmp, {};", row.tok),
         "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
     ]);
-    if spec.kv_splits > 1 {
+    if spec.writes_partials() && spec.kv_splits > 1 {
         body.extend([
             format!("mul.lo.u64 %rd_off, %rd_off, {};", spec.kv_splits),
             "cvt.u64.u32 %rd_tmp, %r_split;".into(),
@@ -1496,19 +1562,22 @@ fn emit_lse_store_regs(
 }
 
 /// Emits `dst = base + (row `row` of the output) * its bytes`: `f32` rows of the output's layout, the queries' type
-/// where it is narrow (`narrow_output`), or split, the row of its part in `[BH, Sq, splits, Dv]`.
+/// where it is narrow (`narrow_output`), or, writing partials, the row of its part in `[BH, Sq, splits, Dv]`.
 fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &surface::QueryRow, dst: &str, base: &str) {
-    if spec.kv_splits > 1 {
+    if spec.writes_partials() {
         body.extend([
             format!("mul.wide.u32 {dst}, {}, %r_seq_q;", row.bh),
             format!("cvt.u64.u32 %rd_tmp, {};", row.tok),
             format!("add.u64 {dst}, {dst}, %rd_tmp;"),
-            format!("mul.lo.u64 {dst}, {dst}, {};", spec.kv_splits),
-            "cvt.u64.u32 %rd_tmp, %r_split;".into(),
-            format!("add.u64 {dst}, {dst}, %rd_tmp;"),
-            format!("mul.lo.u64 {dst}, {dst}, {};", 4 * spec.value_dim),
-            format!("add.u64 {dst}, {dst}, {base};"),
         ]);
+        if spec.kv_splits > 1 {
+            body.extend([
+                format!("mul.lo.u64 {dst}, {dst}, {};", spec.kv_splits),
+                "cvt.u64.u32 %rd_tmp, %r_split;".into(),
+                format!("add.u64 {dst}, {dst}, %rd_tmp;"),
+            ]);
+        }
+        body.extend([format!("mul.lo.u64 {dst}, {dst}, {};", 4 * spec.value_dim), format!("add.u64 {dst}, {dst}, {base};")]);
     } else {
         let elem = if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 };
         surface::emit_row_address(body, spec, Side::Query, dst, base, (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * spec.value_dim);
@@ -4026,7 +4095,8 @@ fn build_mma_sync_attn_kernel(
 
 #[cfg(test)]
 mod tests {
-    /// The merge of the split decode `req` plans for `target_sm` (its splits), of no sinks or carried state.
+    /// The merge of the vector kernels' split decode `req` plans for `target_sm` (its splits), of no sinks or carried
+    /// state.
     fn merge_of(
         target_sm: TargetSm,
         io_dtype: crate::codegen::reduction::ReductionIoDType,
@@ -4034,7 +4104,7 @@ mod tests {
     ) -> DecodeMergeSpec {
         let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
         let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..req };
-        let splits = derive_attention_plan(split, facts).unwrap().kv_splits;
+        let splits = derive_vector_decode_plan(split, facts).unwrap().kv_splits;
         DecodeMergeSpec {
             target_sm,
             io_dtype,
@@ -4473,10 +4543,12 @@ mod tests {
             derive_attention_plan(AttentionPlanRequest { has_doc_ids: true, ..dec_req }, b300).unwrap_err(),
             AttentionPlanError::TileUnsupportedOnFamily
         );
+        // The vector kernels' ring is their own; the forward takes the stages asked for.
         assert_eq!(
-            derive_attention_plan(AttentionPlanRequest { requested_stages: 2, ..dec_req }, b300).unwrap_err(),
+            derive_vector_decode_plan(AttentionPlanRequest { requested_stages: 2, ..dec_req }, b300).unwrap_err(),
             AttentionPlanError::TileUnsupportedOnFamily
         );
+        assert_eq!(derive_attention_plan(AttentionPlanRequest { requested_stages: 2, ..dec_req }, b300).unwrap().stages, 2);
         assert_eq!(
             derive_attention_plan(
                 AttentionPlanRequest { kind: AttentionScheduleKind::QsaForward, page_size: 16, ..dec_req },
@@ -4598,7 +4670,7 @@ mod tests {
                 assert_eq!(pre_gen.threads_per_block, pre_plan.threads_per_block);
             }
             let split_req = AttentionPlanRequest { uses_pdl: pdl, ..dec_req };
-            let split_plan = derive_attention_plan(split_req, hw).unwrap();
+            let split_plan = derive_vector_decode_plan(split_req, hw).unwrap();
             let split_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
@@ -5998,7 +6070,7 @@ mod tests {
             }
         }
 
-        // 4. Planner witnesses: `page_size=96` chooses the vector decode's legal `block_kv=32` across all decode kinds;
+        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32, on the forward and the merge after it;
         //    tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
         {
             let facts103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();

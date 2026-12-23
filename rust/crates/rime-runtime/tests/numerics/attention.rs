@@ -4,7 +4,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages, QsaAttentionSpec,
-    Rounds, Sinks, derive_decode_forward_plan, emit_attention_ptx, emit_decode_merge_ptx, emit_flash_decode_direct_ptx,
+    Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -1243,39 +1243,18 @@ fn decoding_reads_every_cache_on_the_forward() {
             batch: B as u32,
             ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
         };
-        let plan = derive_decode_forward_plan(req, facts).unwrap();
+        let plan = derive_attention_plan(req, facts).unwrap();
         let surface = AttentionSurface {
             layout: AttentionLayout::Bshd,
             heads: HQ as u32,
             spans: case.spans.then_some(KeySpans { runs: 1, ids: false, bits: false }),
             sinks: case.sinks.filter(|_| !split),
             carried: case.carried.filter(|_| !split),
-            cache: Some(KeyCache { pages: case.pages, sources: case.sources }),
+            cache: Some(KeyCache { pages: case.pages, sources: case.sources, partials: split }),
             values_in_key: case.values_in_key,
             ..AttentionSurface::default()
         };
-        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
-            symbol: "decode".into(),
-            target_sm,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: plan.block_q,
-            block_kv: plan.block_kv,
-            head_dim: d as u32,
-            value_dim: dv as u32,
-            stages: plan.stages,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: req.mask,
-            softcap: false,
-            gqa_ratio: (HQ / HKV) as u32,
-            swizzle: plan.swizzle,
-            surface,
-            kv_splits: plan.kv_splits,
-            packed_heads: plan.gqa_group_tile,
-        })
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
         .unwrap_or_else(|e| panic!("{}: {e}", case.what));
         let refs: Vec<&Tensor> = args.iter().collect();
         let (output, lse) = if split {

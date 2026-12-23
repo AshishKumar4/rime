@@ -58,6 +58,10 @@ pub struct KeyCache {
     pub pages: Option<Pages>,
     /// Without pages: the row of the cache each batch row reads (`sources`, `i32 [B]`), else its own (`R = B`).
     pub sources: bool,
+    /// The call writes its parts of the keys (`AttentionCodegenSpec::kv_splits` of them, one or more) for a merge: `f32`
+    /// partial outputs `[BH, Sq, splits, Dv]` and their statistics `[BH, Sq, splits]`; else the output in the queries'
+    /// type and the statistics.
+    pub partials: bool,
 }
 
 /// A pool of pages of `size` keys: `[Hkv, P, size, D]` (`head_major`), else `[P, size, Hkv, D]`.
@@ -996,10 +1000,14 @@ fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
         body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
     }
     if spans.bits {
-        // A batch row's words, `ceil(Skv / 32) * Sq`, pass 2^32 at long sequences: the offset is worked in 64 bits.
+        // A row's words: `ceil(Skv / 32)`, or those a pool's operand holds (`key_words`). A batch row's, `words * Sq`,
+        // pass 2^32 at long sequences: the offset is worked in 64 bits.
+        if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
+            body.push("ld.param.u32 %r_sf_words, [key_words];".into());
+        } else {
+            body.extend(["add.u32 %r_sf_words, %r_seq_kv, 31;".into(), "shr.u32 %r_sf_words, %r_sf_words, 5;".into()]);
+        }
         body.extend([
-            "add.u32 %r_sf_words, %r_seq_kv, 31;".into(),
-            "shr.u32 %r_sf_words, %r_sf_words, 5;".into(),
             "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
             "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),
             "mul.wide.u32 %rd_sf, %r_sf_words, %r_seq_q;".into(),

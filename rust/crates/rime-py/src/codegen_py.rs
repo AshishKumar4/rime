@@ -22,7 +22,7 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
     Carried, KeyCache, KeySpans, Pages, Sinks, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
-    decode_runs_on_forward, derive_attention_plan, derive_decode_forward_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
+    derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -256,6 +256,7 @@ fn codegen_emit_gemm_ptx<'py>(
     head_major_pages=false,
     sources=false,
     cache=false,
+    partials=false,
     kv_splits=1,
     packed_heads=1,
 ))]
@@ -308,11 +309,12 @@ fn codegen_emit_attention_ptx<'py>(
     head_major_pages: bool,
     sources: bool,
     cache: bool,
+    partials: bool,
     kv_splits: u32,
     packed_heads: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
-    if !cache && (page_size > 0 || head_major_pages || sources) {
-        return Err(val_err("page_size, head_major_pages and sources describe a cache: set cache"));
+    if !cache && (page_size > 0 || head_major_pages || sources || partials) {
+        return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
     }
     if spans.is_none() && (span_ids || span_bits) {
         return Err(val_err("span_ids and span_bits describe spans: set spans"));
@@ -355,6 +357,7 @@ fn codegen_emit_attention_ptx<'py>(
         cache: cache.then_some(KeyCache {
             pages: (page_size > 0).then_some(Pages { size: page_size, head_major: head_major_pages }),
             sources,
+            partials,
         }),
         values_in_key,
         accurate,
@@ -2372,11 +2375,8 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
     };
-    // A decode the forward's tiles take runs on the prefill forward, planned as the bridge plans it.
-    let on_forward = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv)
-        && decode_runs_on_forward(facts.family, req.dtype, req.head_dim, req.value_dim);
-    let plan = if on_forward { derive_decode_forward_plan(req, facts) } else { derive_attention_plan(req, facts) }
-        .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
+    let plan =
+        derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
     d.set_item("block_q", plan.block_q)?;
@@ -2486,10 +2486,10 @@ fn codegen_emit_flash_decode_ptx<'py>(
         },
         kv_head_major_pages,
     };
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let generated = if merge {
-        // The merge of the split this request plans: its splits, no sinks nor carried state.
+        // The merge of the split this request plans, its splits' and the sinks' that a split leaves to it.
         let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..spec.req };
-        let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
         let splits = derive_attention_plan(split, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
         emit_decode_merge_ptx(DecodeMergeSpec {
             target_sm: spec.target_sm,
@@ -2497,15 +2497,43 @@ fn codegen_emit_flash_decode_ptx<'py>(
             splits,
             value_dim: spec.req.value_dim,
             heads: num_q_heads,
-            sinks: None,
+            sinks: has_sinks.then_some(Sinks::Head),
             carried: None,
             accurate,
             uses_pdl,
         })
-    } else if direct {
-        emit_flash_decode_direct_ptx(spec)
     } else {
-        emit_flash_decode_split_kv_ptx(spec)
+        let plan = derive_attention_plan(spec.req, facts).map_err(|e| val_err(format!("{e:?}")))?;
+        if plan.uses_tensor_core {
+            // On the forward over the cache, as the bridge decodes it; a split's sinks are its merge's.
+            if has_sinks && !direct {
+                return Err(val_err("a split decode leaves its sinks to its merge: set has_sinks on the merge"));
+            }
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: num_q_heads,
+                sinks: has_sinks.then_some(Sinks::Head),
+                cache: Some(KeyCache {
+                    pages: (page_size > 0).then_some(Pages { size: page_size, head_major: kv_head_major_pages }),
+                    sources: false,
+                    partials: !direct,
+                }),
+                accurate,
+                ..AttentionSurface::default()
+            };
+            let symbol = format!(
+                "rime_attn_decode_{}_fwd_{io_dtype}_h{num_q_heads}_hkv{num_kv_heads}_d{head_dim}_dv{}_pg{page_size}{}_{}",
+                if direct { "direct" } else { "split" },
+                spec.req.value_dim,
+                if kv_head_major_pages { "_hm" } else { "" },
+                spec.target_sm.ptx_arch_name().unwrap_or("sm_80"),
+            );
+            emit_attention_ptx(&AttentionCodegenSpec::decoding(symbol, spec.target_sm, &spec.req, &plan, surface))
+        } else if direct {
+            emit_flash_decode_direct_ptx(spec)
+        } else {
+            emit_flash_decode_split_kv_ptx(spec)
+        }
     }
     .map_err(|err| emit_err("flash decode", err))?;
     kernel_to_py(py, &generated)

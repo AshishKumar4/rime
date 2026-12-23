@@ -719,7 +719,7 @@ ptxas: &Path, version: Version) -> Report {
             (
                 "decode_sources_split",
                 AttentionSurface {
-                    cache: Some(KeyCache { pages: None, sources: true }),
+                    cache: Some(KeyCache { pages: None, sources: true, partials: true }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     ..decoding
                 },
@@ -727,12 +727,12 @@ ptxas: &Path, version: Version) -> Report {
             ),
             (
                 "decode_pages64",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false }), sinks: Some(Sinks::Head), ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false }), sinks: Some(Sinks::Head), ..decoding },
                 1,
             ),
             (
                 "decode_pages1_in_key",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false }), values_in_key: true, ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true }), values_in_key: true, ..decoding },
                 2,
             ),
         ] {
