@@ -709,8 +709,14 @@ fn build_attention_formal_abi(
         let mut rets = if spec.writes_partials() {
             let bh = if tokens { Dim::MulDivArgDim { arg: q, dim: 0, mul: heads16, div: 1 } } else { Dim::EqArgDim { arg: q, dim: 0 } };
             let parts = Dim::Fixed(spec.kv_splits);
+            // The partials' columns are the values' (their last), or the keys' leading ones.
+            let columns = if surface.values_in_key {
+                Dim::Fixed(spec.value_dim)
+            } else {
+                Dim::EqArgDim { arg: v, dim: if tokens || !own_rows { 3 } else { 2 } }
+            };
             vec![
-                buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts, Dim::Fixed(spec.value_dim)], None),
+                buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts, columns], None),
                 buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts], None),
             ]
         } else if spec.narrow_output() {
