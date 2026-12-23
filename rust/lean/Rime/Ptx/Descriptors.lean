@@ -253,6 +253,83 @@ theorem mn_major_swizzled_reads_atoms_of_rows (start rows : Nat) (s : NV.Async.S
     congr 1
     omega
 
+private theorem u32size' : U32.size = 2 ^ 32 := by
+  rw [U32.size_def, U32.numBits_def, UScalarTy.U32_numBits_eq]
+
+private theorem u64size' : U64.size = 2 ^ 64 := by
+  rw [U64.size_def, U64.numBits_def, UScalarTy.U64_numBits_eq]
+
+/-- The audit reads M, N and the majors of a `tcgen05.mma` instruction descriptor as nvgpu-lean's decoders do (the
+scaled kinds keep M in 128-row units at bits 27 and 28). -/
+theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
+    codegen.ir.decode_tcgen05_idesc d scaled ⦃ r =>
+      r.m.val = (if scaled then d.val / 2 ^ 27 % 4 * 128 else (NV.Async.Tcgen05.IDesc.decode d.val).m) ∧
+      r.n.val = (NV.Async.Tcgen05.IDesc.decode d.val).n ∧
+      r.a_mn_major = (NV.Async.Tcgen05.IDesc.decode d.val).transA ∧
+      r.b_mn_major = (NV.Async.Tcgen05.IDesc.decode d.val).transB ⦄ := by
+  unfold codegen.ir.decode_tcgen05_idesc
+  have hm : (if scaled = true then
+        (do let i ← 1#u32 <<< 27#i32; let i1 ← d / i; let i2 ← i1 % 4#u32; i2 * 128#u32)
+      else (do let i ← 1#u32 <<< 24#i32; let i1 ← d / i; let i2 ← i1 % 32#u32; i2 * 16#u32)) ⦃ m =>
+      m.val = if scaled then d.val / 2 ^ 27 % 4 * 128 else d.val / 2 ^ 24 % 32 * 16 ⦄ := by
+    cases scaled
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      step as ⟨i, hi⟩
+      have hi' : i.val = 2 ^ 24 := by rw [hi, u32size', Nat.shiftLeft_eq]; decide
+      step as ⟨i1, hi1⟩
+      step as ⟨i2, hi2⟩
+      have hk : (32#u32 : Std.U32).val = 32 := by decide
+      have hlt : i2.val < 32 := by rw [hi2, hk]; exact Nat.mod_lt _ (by decide)
+      step as ⟨m, hmv⟩
+      have hu : (16#u32 : Std.U32).val = 16 := by decide
+      rw [hmv, hi2, hi1, hi', hk, hu]
+    · simp only [↓reduceIte]
+      step as ⟨i, hi⟩
+      have hi' : i.val = 2 ^ 27 := by rw [hi, u32size', Nat.shiftLeft_eq]; decide
+      step as ⟨i1, hi1⟩
+      step as ⟨i2, hi2⟩
+      have hk : (4#u32 : Std.U32).val = 4 := by decide
+      have hlt : i2.val < 4 := by rw [hi2, hk]; exact Nat.mod_lt _ (by decide)
+      step as ⟨m, hmv⟩
+      have hu : (128#u32 : Std.U32).val = 128 := by decide
+      rw [hmv, hi2, hi1, hi', hk, hu]
+  apply WP.spec_bind hm
+  intro m hmv
+  step as ⟨i, hi⟩
+  have hi' : i.val = 2 ^ 17 := by rw [hi, u32size', Nat.shiftLeft_eq]; decide
+  step as ⟨i1, hi1⟩
+  step as ⟨i2, hi2⟩
+  have h64 : (64#u32 : Std.U32).val = 64 := by decide
+  have hlt : i2.val < 64 := by rw [hi2, h64]; exact Nat.mod_lt _ (by decide)
+  step as ⟨n, hn⟩
+  step as ⟨i4, hi4⟩
+  have hi4' : i4.val = 2 ^ 15 := by rw [hi4, u32size', Nat.shiftLeft_eq]; decide
+  step as ⟨i5, hi5⟩
+  step as ⟨a, ha⟩
+  step as ⟨i7, hi7⟩
+  have hi7' : i7.val = 2 ^ 16 := by rw [hi7, u32size', Nat.shiftLeft_eq]; decide
+  step as ⟨i8, hi8⟩
+  step as ⟨b, hb⟩
+  have h2 : (2#u32 : Std.U32).val = 2 := by decide
+  have h8 : (8#u32 : Std.U32).val = 8 := by decide
+  have hone : ∀ x : Std.U32, (x = 1#u32) ↔ x.val = 1 := fun x => by
+    constructor
+    · intro h; rw [h]; decide
+    · intro h; scalar_tac
+  simp only [WP.spec_ok, NV.Async.Tcgen05.IDesc.decode, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [hmv]; cases scaled <;> simp
+  · rw [hn, hi2, hi1, hi', h64, h8]
+  · simp [hone, ha, hi5, hi4', h2]
+  · simp [hone, hb, hi8, hi7', h2]
+
+/-- The swizzle nvgpu-lean's `wgmma` decoder names for each value of bits 62 and 63. -/
+def nvOfCode : Nat → NV.Async.Swizzle
+  | 0 => .none
+  | 1 => .b128
+  | 2 => .b64
+  | _ => .b32
+
 /-- The audit reads a descriptor's fields as nvgpu-lean's `wgmma` decoder does. -/
 theorem decode_smem_matrix_desc_spec (d : Std.U64) :
     codegen.ir.decode_smem_matrix_desc d ⦃ r =>
@@ -260,17 +337,67 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).lbo = r.lbo.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).sbo = r.sbo.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).swizzle = nvSwizzle r.swizzle ⦄ := by
+  have hlt : d.val < 2 ^ 64 := by scalar_tac
+  have f := fun lo w (h : lo < 64) => field_ofNat d.val lo w hlt h
   unfold codegen.ir.decode_smem_matrix_desc
-  step*
-
-/-- The audit reads M, N and the majors of a `tcgen05.mma` instruction descriptor as nvgpu-lean's decoders do. -/
-theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
-    codegen.ir.decode_tcgen05_idesc d scaled ⦃ r =>
-      (if scaled then (d.val >>> 27 % 2 ^ 2) <<< 7 else (NV.Async.Tcgen05.IDesc.decode d.val).m) = r.m.val ∧
-      (NV.Async.Tcgen05.IDesc.decode d.val).n = r.n.val ∧
-      (NV.Async.Tcgen05.IDesc.decode d.val).transA = r.a_mn_major ∧
-      (NV.Async.Tcgen05.IDesc.decode d.val).transB = r.b_mn_major ⦄ := by
-  unfold codegen.ir.decode_tcgen05_idesc
-  step*
+  step as ⟨i, hi⟩
+  have hi' : i.val = 2 ^ 62 := by rw [hi, u64size', Nat.shiftLeft_eq]; decide
+  step as ⟨code, hcode⟩
+  have hc : code.val = d.val / 2 ^ 62 := by rw [hcode, hi']
+  have hc4 : code.val < 4 := by rw [hc]; omega
+  have hsw : (if code = 0#u64 then ok codegen.ir.SwizzleMode.None
+      else if code = 1#u64 then ok codegen.ir.SwizzleMode.B128
+      else if code = 2#u64 then ok codegen.ir.SwizzleMode.B64 else ok codegen.ir.SwizzleMode.B32) ⦃ sw =>
+      nvSwizzle sw = nvOfCode code.val ⦄ := by
+    by_cases h0 : code = 0#u64
+    · simp only [h0, ↓reduceIte, WP.spec_ok]; decide
+    · by_cases h1 : code = 1#u64
+      · simp only [h1, ↓reduceIte, WP.spec_ok]; decide
+      · by_cases h2 : code = 2#u64
+        · simp only [h2, ↓reduceIte, WP.spec_ok]; decide
+        · have hv0 : code.val ≠ 0 := fun h => h0 (by scalar_tac)
+          have hv1 : code.val ≠ 1 := fun h => h1 (by scalar_tac)
+          have hv2 : code.val ≠ 2 := fun h => h2 (by scalar_tac)
+          have h3 : code.val = 3 := by omega
+          simp only [h0, h1, h2, ↓reduceIte, WP.spec_ok]
+          rw [h3]
+          rfl
+  apply WP.spec_bind hsw
+  intro sw hswv
+  step as ⟨i1, hi1⟩
+  have hi1' : i1.val = 2 ^ 14 := by rw [hi1, u64size', Nat.shiftLeft_eq]; decide
+  have h16 : (16#u64 : Std.U64).val = 16 := by decide
+  step as ⟨i2, hi2⟩
+  have hi2lt : i2.val < 2 ^ 14 := by rw [hi2, hi1']; exact Nat.mod_lt _ (by decide)
+  step as ⟨i3, hi3⟩
+  step as ⟨i4, hi4⟩
+  have hi4v : i4.val = i3.val := by scalar_tac
+  step as ⟨i5, hi5⟩
+  have hi5' : i5.val = 2 ^ 16 := by rw [hi5, u64size', Nat.shiftLeft_eq]; decide
+  step as ⟨i6, hi6⟩
+  step as ⟨i7, hi7⟩
+  have hi7lt : i7.val < 2 ^ 14 := by rw [hi7, hi1']; exact Nat.mod_lt _ (by decide)
+  step as ⟨i8, hi8⟩
+  step as ⟨i9, hi9⟩
+  have hi9v : i9.val = i8.val := by scalar_tac
+  step as ⟨i10, hi10⟩
+  have hi10' : i10.val = 2 ^ 32 := by rw [hi10, u64size', Nat.shiftLeft_eq]; decide
+  step as ⟨i11, hi11⟩
+  step as ⟨i12, hi12⟩
+  have hi12lt : i12.val < 2 ^ 14 := by rw [hi12, hi1']; exact Nat.mod_lt _ (by decide)
+  step as ⟨i13, hi13⟩
+  step as ⟨i14, hi14⟩
+  have hi14v : i14.val = i13.val := by scalar_tac
+  simp only [WP.spec_ok]
+  unfold NV.Async.Wgmma.Desc.decode
+  rw [f 0 14 (by decide), f 16 14 (by decide), f 32 14 (by decide), f 62 2 (by decide)]
+  have hcode : d.val / 2 ^ 62 % 2 ^ 2 = code.val := by rw [hc]; omega
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp only [Nat.shiftLeft_eq]; rw [hi4v, hi3, hi2, hi1', h16]; omega
+  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1', h16]
+  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1', h16]
+  · rw [hcode, hswv]
+    rcases (show code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 by omega) with h | h | h | h <;>
+      rw [h] <;> rfl
 
 end Rime.Ptx

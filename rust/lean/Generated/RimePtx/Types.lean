@@ -787,7 +787,7 @@ structure codegen.ir.SmemMatrixDesc where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::ir::Tcgen05Shape]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 512:0-517:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 518:0-523:1
     Visibility: public -/
 structure codegen.ir.Tcgen05Shape where
   m : Std.U32
