@@ -1326,11 +1326,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         ]);
         for c in 0..8u32 {
             body.push(format!("setp.eq.f32 %p_m2, %f_p{c}, 0f00000000;"));
-            // `dP` of what the dropout keeps.
+            // `dP` of what the dropout keeps, rounded on its own (`.rn`, which no fused add takes in): the very `z dP` a delta
+            // sums into `D` and a backward subtracts it from.
             if dropout {
                 body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {};", col_base + c));
                 surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
-                body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_drop;"));
+                body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_drop;"));
             }
             // A delta call sums `P z dP` of the row, with the very `z dP` its backward subtracts `D` from.
             if spec.surface.delta {
@@ -1889,7 +1890,8 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 // `dP` of what the dropout keeps; `dV` takes the probabilities it keeps.
                 if spec.surface.dropout.is_some() {
                     surface::emit_drop(body, spec, slot, "%r_kv_tok");
-                    body.push(format!("mul.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
+                    // Rounded on its own (`.rn`, which no fused add takes in): the very `z dP` a delta sums into `D`.
+                    body.push(format!("mul.rn.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
                 }
                 // A delta call sums `P z dP` of the row, with the very `z dP` its backward subtracts `D` from.
                 if spec.surface.delta {
