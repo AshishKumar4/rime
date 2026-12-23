@@ -2264,6 +2264,16 @@ def codegen_emit_attention_ptx(
     softcap: bool = False,
     gqa_ratio: int = 1,
     swizzle: str = "b128",
+    value_dim: int | None = None,
+    layout: str = "bhsd",
+    heads: int = 1,
+    spans: int | None = None,
+    span_ids: bool = False,
+    span_bits: bool = False,
+    initial: str | None = None,
+    values_in_key: bool = False,
+    accurate: bool = False,
+    dq_only: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
