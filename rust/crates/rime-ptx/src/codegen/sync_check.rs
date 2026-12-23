@@ -1,49 +1,37 @@
 //! Checks each ring a kernel prints against what its engine knows of it ([`Ring`]: a pipelined ring's
-//! [`RingSkeleton`], or a side of a warp-specialized one, [`WsSide`]), over the typed statements the printer prints, in
-//! one pass each: translation validation, which fails closed (`#![forbid(unsafe_code)]`).
+//! [`RingSkeleton`], or a side of a warp-specialized one, [`WsSide`]), over the typed statements the printer prints:
+//! translation validation, which fails closed (`#![forbid(unsafe_code)]`).
 //!
-//! The emitter states a ring's depth and how its stages arrive; the check refuses the kernel unless every
-//! synchronizing statement inside the ring is one that ring's protocol has, at the slot and parity its counters
-//! name:
-//! - **Counters.** A ring's slot counters (`%r_stage` the consumer's, `%r_pstage` the producer's) and its phase
-//!   bit (`%r_par`) are written by nothing but their initialization to zero and the ring's step: `add 1`, then
-//!   `setp.eq` against the depth and, under that predicate, back to zero and the phase bit flipped (the consumer's
-//!   step alone flips it). An mbarrier ring's counters start before every loop around it, so its phases never
-//!   restart while its barriers keep counting (`emit_pipelined_mma_sync_k_loop`'s precondition); a `cp.async`
-//!   ring's groups are the thread's own, so its counters may restart a tile.
-//! - **Barriers.** Every mbarrier a ring waits on is `bars + 8 * %r_stage`, at parity `%r_par`; every one it arrives
-//!   on or loads into is `bars + 8 *` one of its slot counters. The registers holding them are written by that
-//!   form alone.
-//! - **Waits.** A `cp.async` ring waits for all but its prefetch depth of groups (or for all, on the step whose
-//!   prefetch went past the last), a TMA ring spins on `try_wait` until its slot's phase completes, and a slot is
-//!   released by `bar.sync 0`, after `fence.proxy.async` where TMA writes it.
-//! - **Sides.** A warp-specialized ring's consumers wait on a slot's full barrier at their phase and free it, after
-//!   their named barrier (and a proxy fence where TMA writes the slot), by thread 0's arrival on its empty barrier; its
-//!   producers wait on the empty barrier at the phase before (`%r_epar`, their phase flipped just before), and
-//!   complete the full one by the TMA transactions they expect or by their copies' and their own arrivals.
-//! - **Nothing else.** Any other synchronizing statement inside the ring is refused.
+//! From the skeleton alone the check states the ring's protocol as the exact statements it consists of, in order,
+//! between the stages the engine's callers supply ([`Item`]: what a step issues, and what it computes), and requires
+//! the kernel to print exactly them:
+//! - **Every event, once, in order.** Each wait, commit, arrival, barrier, release and the ring's own counter step is
+//!   one statement of the template with its operands and its guard, so a missing, extra, reordered, re-guarded or
+//!   re-addressed one is refused. A ring's labels are its own: no other statement of the kernel may name one, nor
+//!   branch to one, so no path enters the ring but through its template.
+//! - **The callers' stages are opaque and inert.** What a step issues or computes writes none of the ring's
+//!   registers, branches only within itself, and synchronizes not at all, but that an issued stage copies with
+//!   `cp.async` or loads by TMA onto the slot's own barrier.
+//! - **Counters start once.** A ring's counters and phase bit are written outside its template only by their start at
+//!   zero, which no branch jumps over, never on a loop that passes through an mbarrier ring (its barriers keep counting
+//!   phases across a kernel's tiles), and a ring whose template does not start them has a start before it.
 //!
-//! What this establishes is the correspondence of the printed protocol to the skeleton's; that the skeleton's
-//! protocol is deadlock- and race-free is `Rime/Schedule/Protocol.lean`'s ring, refined to `NV.PTX`. The trust
-//! base is the printer's spelling of these statements and their semantics as `nvgpu-lean` states them.
+//! That the template's protocol is deadlock- and race-free is `Rime/Schedule/Protocol.lean`'s ring, refined to
+//! `NV.PTX`; this check establishes that the printed kernel is that template. The trust base is the printer's spelling
+//! of these statements and their semantics as `nvgpu-lean` states them.
 
-use crate::codegen::gemm::ring::{CONSUMERS, Ring, RingSkeleton, WsRole, WsSide};
-use crate::codegen::inst::{Access, Imm, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp};
+use crate::codegen::gemm::ring::{CONSUMERS, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
+use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, parse_ptx_body};
 
-/// The consumer's slot counter.
-const STAGE: &str = "%r_stage";
-/// The producer's slot counter.
-const PSTAGE: &str = "%r_pstage";
-/// The consumer's phase bit.
-const PARITY: &str = "%r_par";
-/// The register a slot's byte offset among the ring's barriers is computed into.
-const OFFSET: &str = "%r_boff";
-/// The register holding the barrier a consumer waits on.
-const FULL: &str = "%r_fbar";
-/// The register holding the barrier a producer arrives on or loads into.
-const ISSUED: &str = "%r_pbar";
-/// A warp-specialized producer's phase: the consumers' flipped.
-const EMPTIED: &str = "%r_epar";
+/// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, and
+/// the predicates of its branches. Nothing a caller's stage does may write one.
+const RING_REGISTERS: [&str; 16] = [
+    "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_kidx", "%r_pk", "%r_boff", "%r_fbar", "%r_pbar", "%r_sbase",
+    "%r_psbase", "%p_kdone", "%p_wait", "%p_wrap", "%p_pref", "%p_t0",
+];
+
+/// A ring's counters: the slot each side is at and its phase.
+const COUNTERS: [&str; 3] = ["%r_stage", "%r_pstage", "%r_par"];
 
 /// `text` as a kernel body whose every ring in `rings` is checked: the body, or its first refusal as the body's
 /// defect, which `certify_kernel` reports as the codegen defect it is.
@@ -56,228 +44,380 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
     refused.map_or(body, PtxBody::refused)
 }
 
-/// A ring's statements in `stmts`: from its loop's first label to its end, and the skeleton its counters step by.
-struct Region {
-    span: (usize, usize),
-    counted: RingSkeleton,
+/// One element of a ring's template.
+enum Item {
+    /// A statement the ring prints, exactly.
+    Stmt(PtxStmt),
+    /// What a step issues into its slot: `cp.async` copies, or TMA loads onto the barrier in `%r_pbar` where
+    /// `loads` (a producer completing its slot by transactions).
+    Issue { loads: bool },
+    /// What a step computes from its slot: no synchronization at all.
+    Compute,
 }
 
-impl Region {
-    fn holds(&self, at: usize) -> bool {
-        (self.span.0..=self.span.1).contains(&at)
-    }
+/// A ring's protocol as its statements: the template, whether its barriers are mbarriers (whose phases never
+/// restart), and the counters a start before it must have set.
+struct Template {
+    name: String,
+    items: Vec<Item>,
+    mbarriers: bool,
+    started_before: &'static [&'static str],
+    /// Whether its template guards on `%p_t0`, which must say the thread is the block's first.
+    elected: bool,
 }
 
-fn region_of(stmts: &[PtxStmt], ring: &Ring) -> Result<Region, String> {
-    let label = |name: &str| stmts.iter().position(|stmt| matches!(stmt, PtxStmt::Label(l) if l == name));
-    match ring {
-        Ring::Pipelined(ring) => {
-            let tag = &ring.tag;
-            let start = label(&format!("L_PRE_{tag}"))
-                .or_else(|| label(&format!("L_K_LOOP_{tag}")))
-                .ok_or_else(|| format!("ring {tag}: its loop is not printed"))?;
-            let end = label(&format!("L_K_DONE_{tag}")).ok_or_else(|| format!("ring {tag}: its loop has no end"))?;
-            Ok(Region { span: (start, end), counted: ring.clone() })
-        }
-        Ring::WarpSpecialized(side) => {
-            let name = &side.k_loop;
-            let start = label(name).ok_or_else(|| format!("ring side {name}: its loop is not printed"))?;
-            let end = (start..stmts.len())
-                .find(|&at| matches!(&stmts[at], PtxStmt::Op { inst: PtxInst::Bra { target }, .. } if target == name))
-                .ok_or_else(|| format!("ring side {name}: its loop never closes"))?;
-            let counted =
-                RingSkeleton { tag: name.clone(), stages: side.stages, cp_async: false, tma: true, bars: side.full.clone() };
-            Ok(Region { span: (start, end), counted })
-        }
-    }
-}
-
-/// Whether every ring of `rings` in `stmts` is as its engine printed it, or the first statement that is not: first
-/// the counters, which the rings of a kernel's roles share by name (a write inside a ring is that ring's step, any
-/// other starts a ring at zero, never on a loop through an mbarrier ring), then each ring's sync ops.
-pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), String> {
-    let regions = rings.iter().map(|ring| region_of(stmts, ring)).collect::<Result<Vec<_>, _>>()?;
-    let mbarrier_spans: Vec<(usize, usize)> = regions.iter().filter(|r| r.counted.tma).map(|r| r.span).collect();
-    for (at, stmt) in stmts.iter().enumerate() {
-        let PtxStmt::Op { inst, .. } = stmt else { continue };
-        for counter in [STAGE, PSTAGE, PARITY] {
-            if !defines(inst, counter) {
-                continue;
-            }
-            let fits = match regions.iter().find(|region| region.holds(at)) {
-                Some(region) => is_step_write(stmts, at, counter, &region.counted),
-                None => starts_once(stmts, at, counter, &mbarrier_spans),
-            };
-            if !fits {
-                return Err(format!("`{stmt}` writes a ring counter outside its step"));
-            }
-        }
-    }
-    for (ring, region) in rings.iter().zip(&regions) {
-        match ring {
-            Ring::Pipelined(ring) => check_ring(stmts, ring, region.span)?,
-            Ring::WarpSpecialized(side) => check_side(stmts, side, region.span)?,
-        }
-    }
-    Ok(())
-}
-
-/// Whether a write of `counter` at `at`, outside every ring, starts a ring (an unguarded `mov 0`) on no loop that also
-/// passes through an mbarrier ring (`mbarrier_spans`), so that no ring's phases restart while its barriers keep counting.
-fn starts_once(stmts: &[PtxStmt], at: usize, counter: &str, mbarrier_spans: &[(usize, usize)]) -> bool {
-    let PtxStmt::Op { guard, inst } = &stmts[at] else { return false };
-    guard.is_none()
-        && is_mov_zero(inst, counter)
-        && !back_edges(stmts).iter().any(|&(head, edge)| {
-            head <= at && at <= edge && mbarrier_spans.iter().any(|&(start, end)| head <= end && start <= edge)
-        })
-}
-
-/// The nearest statement before `at`, back to `from`, that writes `register`: the value it holds at `at` where the
-/// region runs straight to it.
-fn last_write(stmts: &[PtxStmt], from: usize, at: usize, register: &str) -> Option<usize> {
-    (from..at).rev().find(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, register)))
-}
-
-/// Whether `register` at `at` holds the barrier `bars + 8 * %r_stage`: its last write in the side's loop is
-/// `add.u32 r, bars, %r_boff`, and `%r_boff`'s is `shl.b32 %r_boff, %r_stage, 3`.
-fn holds_slot_barrier(stmts: &[PtxStmt], from: usize, at: usize, register: &str, bars: &str) -> bool {
-    last_write(stmts, from, at, register).is_some_and(|write| {
-        op_at(stmts, write).is_some_and(|(guard, inst)| {
-            guard.is_none() && is_scalar(inst, ScalarOp::AddU32, register, &[&|o| is_reg(o, bars), &|o| is_reg(o, OFFSET)])
-        }) && last_write(stmts, from, write, OFFSET).is_some_and(|shift| {
-            op_at(stmts, shift).is_some_and(|(guard, inst)| {
-                guard.is_none() && is_scalar(inst, ScalarOp::ShlB32, OFFSET, &[&|o| is_reg(o, STAGE), &|o| is_imm(o, 3)])
+impl Template {
+    /// The ring's own labels: every label its template prints.
+    fn labels(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stmt(PtxStmt::Label(label)) => Some(label.as_str()),
+                _ => None,
             })
+            .collect()
+    }
+}
+
+/// `lines` as template statements, with `Issue` and `Compute` where a line names them.
+fn template(name: String, mbarriers: bool, started_before: &'static [&'static str], lines: &[String]) -> Template {
+    let items = lines
+        .iter()
+        .map(|line| match line.as_str() {
+            "<issue>" => Item::Issue { loads: false },
+            "<load>" => Item::Issue { loads: true },
+            "<compute>" => Item::Compute,
+            text => Item::Stmt(parse_ptx_body(&[text]).expect("a template statement parses").remove(0)),
         })
-    })
+        .collect();
+    let elected = items.iter().any(|item| {
+        matches!(item, Item::Stmt(PtxStmt::Op { guard: Some(g), .. }) if g.pred.as_str() == "%p_t0")
+    });
+    Template { name, items, mbarriers, started_before, elected }
 }
 
-/// Whether the sync ops of one side of a warp-specialized ring, its K loop from the loop's label to the branch back to
-/// it (`start`, `end`), are `side`'s, or the first that is not.
-fn check_side(stmts: &[PtxStmt], side: &WsSide, (start, end): (usize, usize)) -> Result<(), String> {
-    let name = &side.k_loop;
-    let refuse = |at: usize, why: &str| format!("ring side {name}: `{}` {why}", stmts[at]);
-    let mut released = false;
-    for (at, stmt) in stmts.iter().enumerate().take(end + 1).skip(start) {
+/// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
+fn pipelined(ring: &RingSkeleton) -> Template {
+    let RingSkeleton { tag, stages, stride, kt, refills } = ring;
+    let lines: Vec<String> = if *stages > 1 {
+        let mut lines = vec![
+            "mov.u32 %r_stage, 0;".into(),
+            "mov.u32 %r_pstage, 0;".into(),
+            "mov.u32 %r_pk, 0;".into(),
+            format!("L_PRE_{tag}:"),
+            format!("setp.ge.u32 %p_kdone, %r_pk, {stages};"),
+            format!("@%p_kdone bra L_PRE_DONE_{tag};"),
+            format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+            format!("@!%p_pref bra L_PRE_COM_{tag};"),
+            format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            format!("L_PRE_COM_{tag}:"),
+            "cp.async.commit_group;".into(),
+            "add.u32 %r_pstage, %r_pstage, 1;".into(),
+            "add.u32 %r_pk, %r_pk, 1;".into(),
+            format!("bra L_PRE_{tag};"),
+            format!("L_PRE_DONE_{tag}:"),
+            "mov.u32 %r_kidx, 0;".into(),
+            format!("L_K_LOOP_{tag}:"),
+            format!("setp.ge.u32 %p_kdone, %r_kidx, {kt};"),
+            format!("@%p_kdone bra L_K_DONE_{tag};"),
+            format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+            format!("cp.async.wait_group {};", stages - 1),
+            "bar.sync 0;".into(),
+            "<compute>".into(),
+            "bar.sync 0;".into(),
+        ];
+        if *refills {
+            lines.extend([
+                format!("add.u32 %r_pk, %r_kidx, {stages};"),
+                format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+                format!("@!%p_pref bra L_REF_COM_{tag};"),
+                "<issue>".into(),
+                format!("L_REF_COM_{tag}:"),
+            ]);
+        }
+        lines.extend([
+            "cp.async.commit_group;".into(),
+            "add.u32 %r_stage, %r_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+            "@%p_wrap mov.u32 %r_stage, 0;".into(),
+            "add.u32 %r_kidx, %r_kidx, 1;".into(),
+            format!("bra L_K_LOOP_{tag};"),
+            format!("L_K_DONE_{tag}:"),
+        ]);
+        lines
+    } else {
+        vec![
+            "mov.u32 %r_kidx, 0;".into(),
+            format!("L_K_LOOP_{tag}:"),
+            format!("setp.ge.u32 %p_kdone, %r_kidx, {kt};"),
+            format!("@%p_kdone bra L_K_DONE_{tag};"),
+            format!("mad.lo.u32 %r_psbase, %r_stage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            "cp.async.commit_group;".into(),
+            format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+            "cp.async.wait_group 0;".into(),
+            "bar.sync 0;".into(),
+            "<compute>".into(),
+            "bar.sync 0;".into(),
+            "add.u32 %r_stage, %r_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+            "@%p_wrap mov.u32 %r_stage, 0;".into(),
+            "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+            "add.u32 %r_kidx, %r_kidx, 1;".into(),
+            format!("bra L_K_LOOP_{tag};"),
+            format!("L_K_DONE_{tag}:"),
+        ]
+    };
+    let started: &'static [&'static str] = if *stages > 1 { &[] } else { &["%r_stage", "%r_par"] };
+    template(format!("ring {tag}"), false, started, &lines)
+}
+
+/// The step of a warp-specialized side: the next slot, and the next phase where the slots wrap.
+fn ws_step(stages: u32) -> [String; 4] {
+    [
+        "add.u32 %r_stage, %r_stage, 1;".into(),
+        format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+        "@%p_wrap mov.u32 %r_stage, 0;".into(),
+        "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+    ]
+}
+
+/// A warp-specialized side's template (`WsRing::consume`, `WsRing::produce`).
+fn ws_side(side: &WsSide) -> Template {
+    let WsSide { stages, stride, full, empty, wait, arrive, role } = side;
+    let mut lines: Vec<String> = Vec::new();
+    let name = match role {
+        WsRole::Consumer { async_writes } => {
+            let (id, threads) = CONSUMERS;
+            lines.extend([
+                "mov.u32 %r_kidx, 0;".into(),
+                "L_WS_CK:".into(),
+                "setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into(),
+                "@%p_kdone bra L_WS_CK_DONE;".into(),
+                format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+                "shl.b32 %r_boff, %r_stage, 3;".into(),
+                format!("add.u32 %r_fbar, {full}, %r_boff;"),
+                "L_WS_SPIN_F:".into(),
+                format!("{wait} %p_wait, [%r_fbar], %r_par;"),
+                "@!%p_wait bra L_WS_SPIN_F;".into(),
+                "<compute>".into(),
+            ]);
+            if *async_writes {
+                lines.push("fence.proxy.async.shared::cta;".into());
+            }
+            lines.extend([
+                format!("bar.sync {id}, {threads};"),
+                "@!%p_t0 bra L_WS_SKIP_E;".into(),
+                format!("add.u32 %r_fbar, {empty}, %r_boff;"),
+                format!("{arrive} [%r_fbar];"),
+                "L_WS_SKIP_E:".into(),
+            ]);
+            lines.extend(ws_step(*stages));
+            lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), "bra L_WS_CK;".into(), "L_WS_CK_DONE:".into()]);
+            "ring side L_WS_CK".to_owned()
+        }
+        WsRole::Producer { role, k_loop, done, arrival } => {
+            lines.extend([
+                "mov.u32 %r_kidx, 0;".into(),
+                format!("{k_loop}:"),
+                "setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into(),
+                format!("@%p_kdone bra {done};"),
+                "shl.b32 %r_boff, %r_stage, 3;".into(),
+                format!("add.u32 %r_pbar, {empty}, %r_boff;"),
+                "xor.b32 %r_epar, %r_par, 1;".into(),
+                format!("L_{role}_SPIN_E:"),
+                format!("{wait} %p_wait, [%r_pbar], %r_epar;"),
+                format!("@!%p_wait bra L_{role}_SPIN_E;"),
+                format!("mad.lo.u32 %r_psbase, %r_stage, {stride}, %r_smem;"),
+            ]);
+            match arrival {
+                OwnedArrival::Transactions(bytes) => lines.extend([
+                    format!("add.u32 %r_pbar, {full}, %r_boff;"),
+                    format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
+                    "<load>".into(),
+                ]),
+                OwnedArrival::Copies(copies_arrive) => lines.extend([
+                    "<issue>".into(),
+                    format!("add.u32 %r_pbar, {full}, %r_boff;"),
+                    format!("{copies_arrive} [%r_pbar];"),
+                    format!("{arrive} [%r_pbar];"),
+                ]),
+            }
+            lines.extend(ws_step(*stages));
+            lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), format!("bra {k_loop};")]);
+            format!("ring side {k_loop}")
+        }
+    };
+    template(name, true, &["%r_stage", "%r_par"], &lines)
+}
+
+/// Whether every ring of `rings` in `stmts` is its template exactly (the module's rules), or the first statement
+/// that is not.
+pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), String> {
+    let templates: Vec<Template> = rings
+        .iter()
+        .map(|ring| match ring {
+            Ring::Pipelined(ring) => pipelined(ring),
+            Ring::WarpSpecialized(side) => ws_side(side),
+        })
+        .collect();
+    let spans = templates.iter().map(|t| matched(stmts, t)).collect::<Result<Vec<_>, _>>()?;
+    let mbarrier_spans: Vec<(usize, usize)> =
+        templates.iter().zip(&spans).filter(|(t, _)| t.mbarriers).map(|(_, &span)| span).collect();
+    let edges = back_edges(stmts);
+    let inside = |at: usize| spans.iter().any(|&(start, end)| (start..=end).contains(&at));
+    // No statement outside a ring names one of its labels, so no path enters a ring but through its template.
+    for template in &templates {
+        for label in template.labels() {
+            let named = stmts.iter().enumerate().filter(|(at, stmt)| match stmt {
+                PtxStmt::Label(l) => l == label,
+                PtxStmt::Op { inst: PtxInst::Bra { target }, .. } => target == label && !inside(*at),
+                PtxStmt::Op { .. } => false,
+            });
+            if named.count() != 1 {
+                return Err(format!("{}: its label {label} is not the ring's alone", template.name));
+            }
+        }
+    }
+    // Outside every ring, a counter is written only by its start, which no loop through an mbarrier ring repeats.
+    for (at, stmt) in stmts.iter().enumerate() {
         let PtxStmt::Op { guard, inst } = stmt else { continue };
-        if defines(inst, OFFSET)
-            && !(guard.is_none() && is_scalar(inst, ScalarOp::ShlB32, OFFSET, &[&|o| is_reg(o, STAGE), &|o| is_imm(o, 3)]))
-        {
-            return Err(refuse(at, "is no slot offset of the ring"));
-        }
-        for register in [FULL, ISSUED] {
-            if defines(inst, register)
-                && !(guard.is_none()
-                    && [side.full.as_str(), side.empty.as_str()].iter().any(|bars| {
-                        is_scalar(inst, ScalarOp::AddU32, register, &[&|o| is_reg(o, bars), &|o| is_reg(o, OFFSET)])
-                    }))
-            {
-                return Err(refuse(at, "is no slot barrier of the ring"));
-            }
-        }
-        if defines(inst, EMPTIED)
-            && !(guard.is_none() && is_scalar(inst, ScalarOp::XorB32, EMPTIED, &[&|o| is_reg(o, PARITY), &|o| is_imm(o, 1)]))
-        {
-            return Err(refuse(at, "is no producer phase of the ring"));
-        }
-        if !inst.is_protocol() {
+        if inside(at) {
             continue;
         }
-        let holds = |register: &str, bars: &str| holds_slot_barrier(stmts, start, at, register, bars);
-        let (full, empty) = (side.full.as_str(), side.empty.as_str());
-        let fits = match (side.role, inst) {
-            (WsRole::Consumer { .. }, PtxInst::MbarTryWait { addr, parity, pred, .. }) => {
-                addr.offset == 0 && is_reg(&addr.base, FULL) && holds(FULL, full) && is_reg(parity, PARITY) && spins(stmts, at, pred)
+        for counter in COUNTERS {
+            if defines(inst, counter) {
+                let start = guard.is_none() && is_mov_zero(stmt, counter);
+                let repeated = edges.iter().any(|&(head, edge)| {
+                    head <= at && at <= edge && mbarrier_spans.iter().any(|&(start, end)| head <= end && start <= edge)
+                });
+                if !start || repeated {
+                    return Err(format!("`{stmt}` writes a ring counter outside its ring"));
+                }
             }
-            (WsRole::Consumer { async_writes }, PtxInst::ProxyFence) => {
-                async_writes
-                    && matches!(op_at(stmts, at + 1), Some((None, PtxInst::BarSync { id, threads })) if (*id, *threads) == (CONSUMERS.0, Some(CONSUMERS.1)))
+        }
+    }
+    // A side that elects thread 0 reads `%p_t0` as the kernel sets it, alone: whether the thread is the block's first.
+    let first = stmt_of("setp.eq.u32 %p_t0, %r_tid, 0;");
+    for (template, &(start, _)) in templates.iter().zip(&spans) {
+        let sets: Vec<usize> = (0..stmts.len())
+            .filter(|&at| matches!(&stmts[at], PtxStmt::Op { inst, .. } if defines(inst, "%p_t0")))
+            .collect();
+        if template.elected && (sets.iter().any(|&at| stmts[at] != first) || !sets.iter().any(|&at| at < start)) {
+            return Err(format!("{}: %p_t0 is not the block's first thread", template.name));
+        }
+    }
+    // A ring whose template does not start its counters has their start before it, which no branch jumps over.
+    for (template, &(start, _)) in templates.iter().zip(&spans) {
+        for &counter in template.started_before {
+            let found = (0..start).rev().find(|&at| is_mov_zero(&stmts[at], counter));
+            let bypassed = |from: usize| {
+                stmts[..from].iter().any(|stmt| {
+                    matches!(stmt, PtxStmt::Op { inst: PtxInst::Bra { target }, .. }
+                        if stmts[from + 1..=start].iter().any(|s| matches!(s, PtxStmt::Label(l) if l == target)))
+                })
+            };
+            if found.is_none_or(bypassed) {
+                return Err(format!("{}: {counter} has no start before it that every path passes", template.name));
             }
-            (WsRole::Consumer { async_writes }, PtxInst::BarSync { id, threads }) => {
-                (*id, *threads) == (CONSUMERS.0, Some(CONSUMERS.1))
-                    && (!async_writes || matches!(op_at(stmts, at.wrapping_sub(1)), Some((None, PtxInst::ProxyFence))))
-                    && {
-                        released = true;
-                        true
-                    }
-            }
-            (WsRole::Consumer { .. }, PtxInst::MbarArrive { addr, expect_tx: None, .. }) => {
-                released && addr.offset == 0 && is_reg(&addr.base, FULL) && holds(FULL, empty)
-            }
-            (WsRole::Producer { .. }, PtxInst::MbarTryWait { addr, parity, pred, .. }) => {
-                addr.offset == 0
-                    && is_reg(&addr.base, ISSUED)
-                    && holds(ISSUED, empty)
-                    && is_reg(parity, EMPTIED)
-                    && last_write(stmts, start, at, EMPTIED).is_some()
-                    && spins(stmts, at, pred)
-            }
-            (WsRole::Producer { transactions: true }, PtxInst::MbarArrive { addr, expect_tx: Some(_), .. })
-            | (WsRole::Producer { transactions: true }, PtxInst::TmaLoad { bar: addr, .. }) => {
-                addr.offset == 0 && is_reg(&addr.base, ISSUED) && holds(ISSUED, full)
-            }
-            (WsRole::Producer { transactions: false }, PtxInst::CpAsync { .. }) => true,
-            (WsRole::Producer { transactions: false }, PtxInst::CpAsyncMbarArrive { addr, noinc: true })
-            | (WsRole::Producer { transactions: false }, PtxInst::MbarArrive { addr, expect_tx: None, .. }) => {
-                addr.offset == 0 && is_reg(&addr.base, ISSUED) && holds(ISSUED, full)
-            }
-            _ => false,
-        };
-        if !fits {
-            return Err(refuse(at, "is no sync op of the ring's side"));
         }
     }
     Ok(())
 }
 
-/// Whether the sync ops of a pipelined ring, from its loop's first label to its end (`start`, `end`), are `ring`'s
-/// skeleton's, or the first that is not.
-fn check_ring(stmts: &[PtxStmt], ring: &RingSkeleton, (start, end): (usize, usize)) -> Result<(), String> {
-    let tag = &ring.tag;
-    let refuse = |at: usize, why: &str| format!("ring {tag}: `{}` {why}", stmts[at]);
-    for (at, stmt) in stmts.iter().enumerate().take(end + 1).skip(start) {
+/// Where `template` stands in `stmts`, its first statement to its last, once each of its statements is matched exactly
+/// in order and each caller's stage between them is inert ([`inert`]); or why it is not there.
+fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), String> {
+    let name = &template.name;
+    // Anchored at its first label, which is the kernel's only one of that name.
+    let first_label = template.items.iter().position(|item| matches!(item, Item::Stmt(PtxStmt::Label(_))));
+    let Some(Item::Stmt(PtxStmt::Label(anchor))) = first_label.map(|i| &template.items[i]) else {
+        return Err(format!("{name}: its template has no label"));
+    };
+    let labelled: Vec<usize> =
+        (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Label(l) if l == anchor)).collect();
+    let &[at] = labelled.as_slice() else {
+        return Err(format!("{name}: its loop label {anchor} is not printed once"));
+    };
+    let start = at.checked_sub(first_label.unwrap_or(0)).ok_or_else(|| format!("{name}: it starts before the kernel"))?;
+    let mut q = start;
+    for (i, item) in template.items.iter().enumerate() {
+        match item {
+            Item::Stmt(expected) => {
+                if stmts.get(q) != Some(expected) {
+                    let found = stmts.get(q).map_or_else(|| "the kernel's end".to_owned(), |s| format!("`{s}`"));
+                    return Err(format!("{name}: `{expected}` expected, {found} printed"));
+                }
+                q += 1;
+            }
+            Item::Issue { .. } | Item::Compute => {
+                let Some(Item::Stmt(next)) = template.items.get(i + 1) else {
+                    return Err(format!("{name}: a stage ends its template"));
+                };
+                let until = (q..stmts.len()).find(|&j| stmts[j] == *next).ok_or_else(|| format!("{name}: `{next}` never printed"))?;
+                inert(&stmts[q..until], item).map_err(|why| format!("{name}: {why}"))?;
+                q = until;
+            }
+        }
+    }
+    Ok((start, q - 1))
+}
+
+/// Whether a caller's stage (`span`, an `Issue` or a `Compute`) is inert to its ring: it writes none of the ring's
+/// registers, branches only to its own labels, and synchronizes not at all, but that an issued stage copies with
+/// `cp.async` or (`loads`) loads by TMA onto the slot's barrier in `%r_pbar`.
+fn inert(span: &[PtxStmt], stage: &Item) -> Result<(), String> {
+    let own = |target: &str| span.iter().any(|stmt| matches!(stmt, PtxStmt::Label(l) if l == target));
+    for stmt in span {
         let PtxStmt::Op { inst, .. } = stmt else { continue };
-        for (register, counters) in [(FULL, &[STAGE][..]), (ISSUED, &[PSTAGE, STAGE][..])] {
-            if defines(inst, register) && !is_slot_barrier(stmts, at, register, &ring.bars, counters) {
-                return Err(refuse(at, "is no slot barrier of the ring"));
-            }
+        if let Some(register) = RING_REGISTERS.iter().find(|r| defines(inst, r)) {
+            return Err(format!("its stage's `{stmt}` writes the ring's {register}"));
         }
-        if !inst.is_protocol() {
-            continue;
-        }
-        let pure_cp_async = ring.cp_async && !ring.tma && ring.stages > 1;
-        let fits = match inst {
-            // A TMA ring's slot is released after the proxy fence that orders its generic reads before the async
-            // proxy's next write; its other `bar.sync 0` ends a `cp.async` wait (the hybrid ring's).
-            PtxInst::BarSync { id: 0, threads: None } => {
-                !ring.tma
-                    || matches!(op_at(stmts, at.wrapping_sub(1)), Some((None, PtxInst::ProxyFence | PtxInst::CpAsyncWait { .. })))
-                    || matches!(stmts.get(at.wrapping_sub(1)), Some(PtxStmt::Label(l)) if *l == format!("L_WAIT_DONE_{tag}"))
+        let fits = match (stage, inst) {
+            (_, PtxInst::Bra { target }) => own(target),
+            (Item::Issue { loads: false }, PtxInst::CpAsync { .. }) => true,
+            (Item::Issue { loads: true }, PtxInst::TmaLoad { bar, .. }) => {
+                bar.offset == 0 && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
             }
-            PtxInst::CpAsync { .. } | PtxInst::CpAsyncCommit => ring.cp_async,
-            PtxInst::CpAsyncWait { pending } => {
-                ring.cp_async && (*pending == ring.stages - 1 || (*pending == 0 && !pure_cp_async))
-            }
-            PtxInst::ProxyFence => {
-                ring.tma && matches!(stmts.get(at + 1), Some(PtxStmt::Op { guard: None, inst: PtxInst::BarSync { id: 0, threads: None } }))
-            }
-            PtxInst::MbarTryWait { addr, parity, pred, .. } => {
-                ring.tma
-                    && addr.offset == 0
-                    && is_reg(&addr.base, FULL)
-                    && is_reg(parity, PARITY)
-                    && spins(stmts, at, pred)
-            }
-            PtxInst::MbarArrive { addr, expect_tx: Some(_), .. } => ring.tma && addr.offset == 0 && is_reg(&addr.base, ISSUED),
-            PtxInst::TmaLoad { bar, .. } => ring.tma && bar.offset == 0 && is_reg(&bar.base, ISSUED),
-            _ => false,
+            (_, inst) => !synchronizes(inst),
         };
         if !fits {
-            return Err(refuse(at, "is no sync op of the ring's skeleton"));
+            return Err(format!("its stage's `{stmt}` is no part of a stage"));
         }
     }
     Ok(())
+}
+
+/// Whether `inst` synchronizes threads, orders memory between them or proxies, or ends them: none of which a stage
+/// between a ring's events may do.
+fn synchronizes(inst: &PtxInst) -> bool {
+    inst.is_protocol()
+        || matches!(
+            inst,
+            PtxInst::BarWarpSync { .. }
+                | PtxInst::ClusterArrive
+                | PtxInst::ClusterWait
+                | PtxInst::MapaCluster { .. }
+                | PtxInst::WgmmaFence
+                | PtxInst::WgmmaCommit
+                | PtxInst::WgmmaWait { .. }
+                | PtxInst::Tcgen05Alloc { .. }
+                | PtxInst::Tcgen05Relinquish { .. }
+                | PtxInst::Tcgen05Dealloc { .. }
+                | PtxInst::Tcgen05Wait { .. }
+                | PtxInst::DependencyWait
+                | PtxInst::LaunchDependents
+                | PtxInst::ClcIsCanceled { .. }
+                | PtxInst::ClcFirstCtaid { .. }
+                | PtxInst::AtomGlobalCas { .. }
+                | PtxInst::AtomGlobalAddU32 { .. }
+                | PtxInst::LoadAcquireU32 { .. }
+                | PtxInst::StoreReleaseU32 { .. }
+                | PtxInst::RedGlobal { .. }
+                | PtxInst::SetMaxNReg { .. }
+                | PtxInst::Ret
+        )
 }
 
 /// Each backward branch as (its target's position, its own).
@@ -304,221 +444,48 @@ fn defines(inst: &PtxInst, register: &str) -> bool {
     found
 }
 
-fn is_reg(operand: &Operand, register: &str) -> bool {
-    matches!(operand, Operand::Reg(reg) if reg.as_str() == register)
+fn stmt_of(text: &str) -> PtxStmt {
+    parse_ptx_body(&[text]).expect("a statement of the check parses").remove(0)
 }
 
-fn is_imm(operand: &Operand, value: u64) -> bool {
-    matches!(operand, Operand::Imm(Imm::Dec(v) | Imm::Hex(v)) if *v == value)
-}
-
-/// `inst` is `op dst, srcs...` over exactly these operands.
-fn is_scalar(inst: &PtxInst, op: ScalarOp, dst: &str, srcs: &[&dyn Fn(&Operand) -> bool]) -> bool {
-    matches!(inst, PtxInst::Scalar { op: o, dst: d, srcs: s }
-        if *o == op && d.as_str() == dst && s.len() == srcs.len() && s.iter().zip(srcs).all(|(s, f)| f(s)))
-}
-
-fn is_mov_zero(inst: &PtxInst, register: &str) -> bool {
-    is_scalar(inst, ScalarOp::MovU32, register, &[&|o| is_imm(o, 0)])
-}
-
-fn op_at(stmts: &[PtxStmt], at: usize) -> Option<(&Option<crate::codegen::inst::Guard>, &PtxInst)> {
-    match stmts.get(at) {
-        Some(PtxStmt::Op { guard, inst }) => Some((guard, inst)),
-        _ => None,
-    }
-}
-
-/// Whether the write of `counter` at `at` is one of its ring's step: `add.u32 c, c, 1; setp.eq.u32 p, c, S;
-/// @p mov.u32 c, 0;` and, for the consumer's slot, `@p xor.b32 %r_par, %r_par, 1;` after it (which an mbarrier ring's
-/// consumer step must have). A `cp.async` ring's prologue counts its producer's slots up to its depth without
-/// wrapping.
-fn is_step_write(stmts: &[PtxStmt], at: usize, counter: &str, ring: &RingSkeleton) -> bool {
-    let depth = u64::from(ring.stages);
-    let add = |at: usize, c: &str| {
-        op_at(stmts, at).is_some_and(|(guard, inst)| {
-            guard.is_none() && is_scalar(inst, ScalarOp::AddU32, c, &[&|o| is_reg(o, c), &|o| is_imm(o, 1)])
-        })
-    };
-    let wrap_pred = |at: usize, c: &str| match op_at(stmts, at) {
-        Some((None, PtxInst::Scalar { op: ScalarOp::SetpEqU32, dst, srcs }))
-            if srcs.len() == 2 && is_reg(&srcs[0], c) && is_imm(&srcs[1], depth) =>
-        {
-            Some(dst.as_str().to_owned())
-        }
-        _ => None,
-    };
-    let under = |at: usize, pred: &str, f: &dyn Fn(&PtxInst) -> bool| {
-        op_at(stmts, at).is_some_and(|(guard, inst)| {
-            guard.as_ref().is_some_and(|g| !g.negated && g.pred.as_str() == pred) && f(inst)
-        })
-    };
-    let flips = |inst: &PtxInst| {
-        is_scalar(inst, ScalarOp::XorB32, PARITY, &[&|o| is_reg(o, PARITY), &|o| is_imm(o, 1)])
-    };
-    // The step whose `add` is at `head`: its predicate, if it wraps `c` at the depth.
-    let step = |head: usize, c: &str| {
-        (add(head, c))
-            .then(|| wrap_pred(head + 1, c))
-            .flatten()
-            .filter(|pred| under(head + 2, pred, &|inst| is_mov_zero(inst, c)))
-    };
-    let pure_cp_async = ring.cp_async && !ring.tma && ring.stages > 1;
-    match counter {
-        PARITY => at >= 3 && step(at - 3, STAGE).is_some_and(|pred| under(at, &pred, &flips)),
-        _ => {
-            let wraps = step(at, counter).is_some() || (at >= 2 && step(at - 2, counter).is_some());
-            let flipped = counter == STAGE && ring.tma;
-            let parity_follows = |head: usize| {
-                step(head, STAGE).is_some_and(|pred| under(head + 3, &pred, &flips))
-            };
-            let consumer_ok = !flipped
-                || (step(at, STAGE).is_some() && parity_follows(at))
-                || (at >= 2 && step(at - 2, STAGE).is_some() && parity_follows(at - 2));
-            (wraps && consumer_ok) || (pure_cp_async && counter == PSTAGE && add(at, counter))
-        }
-    }
-}
-
-/// Whether the write of `register` at `at` is `add.u32 r, bars, %r_boff` right after `shl.b32 %r_boff, c, 3` for one
-/// of the slot `counters`: a slot's mbarrier among the ring's 8-byte ones.
-fn is_slot_barrier(stmts: &[PtxStmt], at: usize, register: &str, bars: &str, counters: &[&str]) -> bool {
-    at >= 1
-        && op_at(stmts, at).is_some_and(|(guard, inst)| {
-            guard.is_none() && is_scalar(inst, ScalarOp::AddU32, register, &[&|o| is_reg(o, bars), &|o| is_reg(o, OFFSET)])
-        })
-        && op_at(stmts, at - 1).is_some_and(|(guard, inst)| {
-            guard.is_none()
-                && counters.iter().any(|c| is_scalar(inst, ScalarOp::ShlB32, OFFSET, &[&|o| is_reg(o, c), &|o| is_imm(o, 3)]))
-        })
-}
-
-/// Whether the `try_wait` at `at`, its result in `pred`, is a spin: its own label just before it, and the branch back
-/// to that label while `pred` is false just after it.
-fn spins(stmts: &[PtxStmt], at: usize, pred: &Reg) -> bool {
-    let Some(PtxStmt::Label(head)) = at.checked_sub(1).and_then(|before| stmts.get(before)) else { return false };
-    matches!(stmts.get(at + 1), Some(PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { target } })
-        if g.negated && g.pred == *pred && target == head)
+/// Whether `stmt` is the unguarded `mov.u32 register, 0`.
+fn is_mov_zero(stmt: &PtxStmt, register: &str) -> bool {
+    *stmt == stmt_of(&format!("mov.u32 {register}, 0;"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codegen::gemm::ring::{Arrival, WsRing, emit_pipelined_mma_sync_k_loop};
-    use crate::codegen::inst::parse_ptx_body;
 
-    fn check_ring(stmts: &[PtxStmt], ring: &RingSkeleton) -> Result<(), String> {
-        check_rings(stmts, &[Ring::Pipelined(ring.clone())])
+    fn parsed(text: &[String]) -> Vec<PtxStmt> {
+        parse_ptx_body(text).expect("the kernel parses")
     }
 
-    /// A ring as `emit_pipelined_mma_sync_k_loop` prints it, its counters started before its tile loop, its stages
-    /// issued as `transport` copies them (a `cp.async` and its group's commit by the engine, or an expect-tx arrive and
-    /// a TMA load on the issued slot's barrier).
-    fn printed(stages: u32, cp_async: bool, tma: bool, steps: Option<u32>) -> (Vec<PtxStmt>, RingSkeleton) {
-        let mut body = vec![
-            "mov.u32 %r_stage, 0;".to_owned(),
-            "mov.u32 %r_pstage, 0;".to_owned(),
-            "mov.u32 %r_par, 0;".to_owned(),
-            "L_TILE:".to_owned(),
-        ];
+    /// A pipelined ring as the engine prints it inside a tile loop, its single-slot form's counters started before it,
+    /// each step issuing a predicated pair of copies and computing one add.
+    fn pipelined_kernel(stages: u32, steps: Option<u32>) -> (Vec<PtxStmt>, Vec<Ring>) {
+        let mut body = vec!["mov.u32 %r_stage, 0;".to_owned(), "mov.u32 %r_par, 0;".to_owned(), "L_TILE:".to_owned()];
         let ring = emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
-            cp_async,
-            tma,
-            "%r_bars",
             4096,
             ("%r_kt", steps),
             "T",
-            |body, _pk, psbase, pbar, _itag| {
-                if cp_async {
-                    body.push(format!("cp.async.cg.shared.global [{psbase}], [%rd_a], 16;"));
-                }
-                if tma {
-                    body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{pbar}], 4096;"));
-                    body.push(format!(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{psbase}], [%rd_map, {{%r_x, %r_y}}], [{pbar}];"
-                    ));
-                }
+            |body, _pk, psbase, _pbar, itag| {
+                body.push(format!("@%p_row bra L_COPY_{itag};"));
+                body.push(format!("cp.async.cg.shared.global [{psbase}], [%rd_a], 16;"));
+                body.push(format!("L_COPY_{itag}:"));
+                body.push(format!("cp.async.cg.shared.global [{psbase}+16], [%rd_a+16], 16;"));
             },
             |body, _kidx, _sbase| body.push("add.u32 %r_acc, %r_acc, 1;".to_owned()),
         );
-        body.push("setp.lt.u32 %p_tile, %r_acc, %r_tiles;".to_owned());
-        body.push("@%p_tile bra L_TILE;".to_owned());
-        (parse_ptx_body(&body).expect("the ring parses"), ring)
+        body.extend(["setp.lt.u32 %p_tile, %r_acc, %r_tiles;".to_owned(), "@%p_tile bra L_TILE;".to_owned()]);
+        (parsed(&body), vec![Ring::Pipelined(ring)])
     }
 
-    const TRANSPORTS: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
-
-    /// Every ring the engine prints, at every depth and with its steps known or not, is its skeleton's.
-    #[test]
-    fn every_printed_ring_is_its_skeletons() {
-        for (cp_async, tma) in TRANSPORTS {
-            for stages in 1..=6 {
-                for steps in [None, Some(1), Some(stages), Some(stages + 3)] {
-                    let (stmts, ring) = printed(stages, cp_async, tma, steps);
-                    check_ring(&stmts, &ring).unwrap_or_else(|why| panic!("{cp_async} {tma} {stages} {steps:?}: {why}"));
-                }
-            }
-        }
-    }
-
-    /// The statement at the first position `found` names, replaced by `with`'s.
-    fn mutated(stmts: &[PtxStmt], found: impl Fn(&PtxStmt) -> bool, with: &str) -> Vec<PtxStmt> {
-        let at = stmts.iter().position(found).expect("a statement to mutate");
-        let mut out = stmts.to_vec();
-        out[at] = parse_ptx_body(&[with]).expect("the mutation parses").remove(0);
-        out
-    }
-
-    fn text_is(text: &'static str) -> impl Fn(&PtxStmt) -> bool {
-        let wanted = parse_ptx_body(&[text]).expect("the statement parses").remove(0);
-        move |stmt| *stmt == wanted
-    }
-
-    /// `stmts` with `with`'s statement inserted after the first that `found` names.
-    fn inserted(stmts: &[PtxStmt], found: impl Fn(&PtxStmt) -> bool, with: &str) -> Vec<PtxStmt> {
-        let at = stmts.iter().position(found).expect("a statement to insert after");
-        let mut out = stmts.to_vec();
-        out.insert(at + 1, parse_ptx_body(&[with]).expect("the insertion parses").remove(0));
-        out
-    }
-
-    /// A ring whose printed protocol leaves its skeleton's is refused: a wait at another parity or another barrier, a
-    /// counter that never wraps or wraps at another depth, a phase that flips off the step, a wait for fewer groups,
-    /// a counter restarted inside the loop around an mbarrier ring, a release without its proxy fence, a foreign
-    /// barrier.
-    #[test]
-    fn a_ring_off_its_skeleton_is_refused() {
-        let (tma, ring) = printed(4, false, true, None);
-        let (cp, cp_ring) = printed(4, true, false, None);
-        let wait = "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;";
-        let refusals = [
-            (&tma, &ring, mutated(&tma, text_is(wait), "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_epar;")),
-            (&tma, &ring, mutated(&tma, text_is(wait), "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_pbar], %r_par;")),
-            (&tma, &ring, mutated(&tma, text_is("shl.b32 %r_boff, %r_stage, 3;"), "shl.b32 %r_boff, %r_stage, 4;")),
-            (&tma, &ring, mutated(&tma, text_is("setp.eq.u32 %p_wrap, %r_stage, 4;"), "setp.eq.u32 %p_wrap, %r_stage, 5;")),
-            (&tma, &ring, mutated(&tma, text_is("@%p_wrap mov.u32 %r_stage, 0;"), "mov.u32 %r_stage, 0;")),
-            (&tma, &ring, mutated(&tma, text_is("@%p_wrap xor.b32 %r_par, %r_par, 1;"), "xor.b32 %r_par, %r_par, 1;")),
-            (&tma, &ring, mutated(&tma, text_is("fence.proxy.async.shared::cta;"), "add.u32 %r_acc, %r_acc, 0;")),
-            (&tma, &ring, inserted(&tma, |stmt| matches!(stmt, PtxStmt::Label(l) if l == "L_TILE"), "mov.u32 %r_par, 0;")),
-            (&tma, &ring, mutated(&tma, text_is("add.u32 %r_acc, %r_acc, 1;"), "bar.sync 1, 128;")),
-            (&cp, &cp_ring, mutated(&cp, text_is("cp.async.wait_group 3;"), "cp.async.wait_group 2;")),
-        ];
-        for (at, (original, skeleton, broken)) in refusals.iter().enumerate() {
-            check_ring(original, skeleton).expect("the printed ring");
-            assert!(check_ring(broken, skeleton).is_err(), "mutation {at} was not refused");
-        }
-        // A start of the counters before every loop is no restart, and a `cp.async` ring's counters may restart a tile.
-        let mut started = tma.clone();
-        started.insert(0, parse_ptx_body(&["mov.u32 %r_par, 0;"]).unwrap().remove(0));
-        check_ring(&started, &ring).expect("a second start before every loop");
-        let restarted = inserted(&cp, |stmt| matches!(stmt, PtxStmt::Label(l) if l == "L_TILE"), "mov.u32 %r_stage, 0;");
-        check_ring(&restarted, &cp_ring).expect("a cp.async ring restarted a tile");
-    }
-
-    /// A warp-specialized ring as the engine prints it: the consumers' walk and a producer's beside it (by TMA or by
-    /// copies), each side's counters started before its tile loop, as a kernel's warp roles branch to them.
+    /// A warp-specialized ring as the engine prints it: the consumers' walk and a producer's (by TMA or by copies) in
+    /// their warp roles' branches, each side's counters started before its tile loop.
     fn warp_specialized(transactions: bool) -> (Vec<PtxStmt>, Vec<Ring>) {
         let ring = WsRing {
             stages: 4,
@@ -528,7 +495,7 @@ mod tests {
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
         };
-        let mut body = vec!["@%p_prod bra L_PROD;".to_owned()];
+        let mut body = vec!["setp.eq.u32 %p_t0, %r_tid, 0;".to_owned(), "@%p_prod bra L_PROD;".to_owned()];
         WsRing::start(&mut body);
         body.push("L_C_TILE:".to_owned());
         let consumer = ring.consume(&mut body, transactions, |body, _kidx, _sbase| {
@@ -537,7 +504,8 @@ mod tests {
         body.extend(["@%p_tile bra L_C_TILE;".to_owned(), "bra L_EXIT;".to_owned(), "L_PROD:".to_owned()]);
         WsRing::start(&mut body);
         body.push("L_P_TILE:".to_owned());
-        let arrival = if transactions { Arrival::Transactions(4096) } else { Arrival::Copies("cp.async.mbarrier.arrive.noinc.shared::cta.b64") };
+        let arrival =
+            if transactions { Arrival::Transactions(4096) } else { Arrival::Copies("cp.async.mbarrier.arrive.noinc.shared::cta.b64") };
         let producer = ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), arrival, |body, _kidx, psbase, pbar| {
             if transactions {
                 body.push(format!(
@@ -548,32 +516,116 @@ mod tests {
             }
         });
         body.extend(["L_P_NEXT:".to_owned(), "@%p_tile bra L_P_TILE;".to_owned(), "L_EXIT:".to_owned(), "ret;".to_owned()]);
-        (parse_ptx_body(&body).expect("the ring parses"), vec![consumer, producer])
+        (parsed(&body), vec![consumer, producer])
     }
 
-    /// Both sides of a warp-specialized ring, by TMA and by copies, are their skeletons'; each mutation off them (a
-    /// wait at the producer's phase or on the empty barrier, a free before the consumers meet, a TMA load on the empty
-    /// barrier, a producer phase not the consumers' flipped, a restart inside a side's tile loop) is refused.
+    /// Every ring the engines print, at every depth with its steps known or not and on both transports, is its template.
     #[test]
-    fn a_warp_specialized_ring_is_its_sides() {
+    fn every_printed_ring_is_its_template() {
+        for stages in 1..=6 {
+            for steps in [None, Some(1), Some(stages), Some(stages + 3)] {
+                let (stmts, rings) = pipelined_kernel(stages, steps);
+                check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("{stages} {steps:?}: {why}"));
+            }
+        }
         for transactions in [true, false] {
             let (stmts, rings) = warp_specialized(transactions);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("{transactions}: {why}"));
         }
-        let (stmts, rings) = warp_specialized(true);
-        let consumer_wait = "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;";
-        let label = |name: &'static str| move |stmt: &PtxStmt| matches!(stmt, PtxStmt::Label(l) if l == name);
-        let broken = [
-            mutated(&stmts, text_is(consumer_wait), "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_epar;"),
-            mutated(&stmts, text_is("add.u32 %r_fbar, %r_bars, %r_boff;"), "add.u32 %r_fbar, %r_ebars, %r_boff;"),
-            mutated(&stmts, text_is("bar.sync 1, 128;"), "add.u32 %r_acc, %r_acc, 0;"),
-            mutated(&stmts, text_is("add.u32 %r_pbar, %r_bars, %r_boff;"), "add.u32 %r_pbar, %r_ebars, %r_boff;"),
-            mutated(&stmts, text_is("xor.b32 %r_epar, %r_par, 1;"), "mov.u32 %r_epar, %r_par;"),
-            inserted(&stmts, label("L_P_TILE"), "mov.u32 %r_stage, 0;"),
-            inserted(&stmts, label("L_C_TILE"), "mov.u32 %r_par, 0;"),
+    }
+
+    fn stmt(text: &str) -> PtxStmt {
+        parsed(&[text.to_owned()]).remove(0)
+    }
+
+    /// `stmts` with the first statement equal to `old` replaced by `new` (removed where `new` is empty), or with `new`
+    /// inserted after it (`after`).
+    fn edited(stmts: &[PtxStmt], old: &str, new: &[&str], after: bool) -> Vec<PtxStmt> {
+        let at = stmts.iter().position(|s| *s == stmt(old)).unwrap_or_else(|| panic!("{old} is printed"));
+        let mut out = stmts.to_vec();
+        let new: Vec<PtxStmt> = new.iter().map(|t| stmt(t)).collect();
+        if after {
+            out.splice(at + 1..at + 1, new);
+        } else {
+            out.splice(at..=at, new);
+        }
+        out
+    }
+
+    fn refused(stmts: &[PtxStmt], rings: &[Ring], what: &str) {
+        assert!(check_rings(stmts, rings).is_err(), "{what} was not refused");
+    }
+
+    /// `stmts` without the `n`-th (from 0) statement equal to `text`.
+    fn without_nth(stmts: &[PtxStmt], text: &str, n: usize) -> Vec<PtxStmt> {
+        let at = stmts.iter().enumerate().filter(|(_, s)| **s == stmt(text)).nth(n).map(|(at, _)| at);
+        let mut out = stmts.to_vec();
+        out.remove(at.unwrap_or_else(|| panic!("{text} printed {} times", n + 1)));
+        out
+    }
+
+    /// `stmts` with `text` first.
+    fn prefixed(stmts: &[PtxStmt], text: &str) -> Vec<PtxStmt> {
+        let mut out = vec![stmt(text)];
+        out.extend_from_slice(stmts);
+        out
+    }
+
+    /// A pipelined ring missing, doubling, guarding or moving a commit, a wait or a release, waiting for another count,
+    /// restarting its single slot's counters in the tile loop or losing their start, or entered by a branch from
+    /// outside or a stage that synchronizes or writes a counter, is refused.
+    #[test]
+    fn a_pipelined_ring_off_its_template_is_refused() {
+        let (ring4, rings4) = pipelined_kernel(4, None);
+        let (ring1, rings1) = pipelined_kernel(1, None);
+        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 15] = [
+            ("a deleted commit", edited(&ring4, "cp.async.commit_group;", &[], false), &rings4),
+            ("an extra commit", edited(&ring4, "cp.async.commit_group;", &["cp.async.commit_group;"], true), &rings4),
+            ("a guarded commit", edited(&ring4, "cp.async.commit_group;", &["@%p_row cp.async.commit_group;"], false), &rings4),
+            ("a shallower wait", edited(&ring4, "cp.async.wait_group 3;", &["cp.async.wait_group 2;"], false), &rings4),
+            ("a deleted wait", edited(&ring4, "cp.async.wait_group 3;", &[], false), &rings4),
+            ("a guarded wait", edited(&ring1, "cp.async.wait_group 0;", &["@%p_row cp.async.wait_group 0;"], false), &rings1),
+            ("a deleted barrier after the wait", without_nth(&ring4, "bar.sync 0;", 0), &rings4),
+            ("a deleted release", without_nth(&ring4, "bar.sync 0;", 1), &rings4),
+            ("a deleted wrap", edited(&ring4, "@%p_wrap mov.u32 %r_stage, 0;", &[], false), &rings4),
+            ("a deleted start", edited(&ring1, "mov.u32 %r_stage, 0;", &[], false), &rings1),
+            ("a start skipped by a branch", prefixed(&ring1, "@%p_row bra L_TILE;"), &rings1),
+            ("a branch into the ring", edited(&ring4, "L_TILE:", &["@%p_row bra L_K_LOOP_T;"], true), &rings4),
+            ("a stage that synchronizes", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["bar.sync 1, 128;"], true), &rings4),
+            ("a stage that writes a counter", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["mov.u32 %r_stage, 2;"], true), &rings4),
+            ("a stage leaving the ring", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["@%p_row bra L_TILE;"], true), &rings4),
         ];
-        for (at, stmts) in broken.iter().enumerate() {
-            assert!(check_rings(stmts, &rings).is_err(), "mutation {at} was not refused");
+        for (what, stmts, rings) in &cases {
+            refused(stmts, rings, what);
+        }
+    }
+
+    /// A warp-specialized side missing, adding, re-guarding or re-addressing an event is refused: a wait at the
+    /// producer's phase, on the empty barrier or guarded; a free before the consumers meet, by every thread but one, or
+    /// none; a whole step deleted; a TMA load onto the empty barrier or another transaction count; a producer phase not
+    /// the consumers' flipped; a restart inside a side's tile loop or a side without its start.
+    #[test]
+    fn a_warp_specialized_side_off_its_template_is_refused() {
+        let (tma, rings) = warp_specialized(true);
+        let (cp, cp_rings) = warp_specialized(false);
+        let wait = "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;";
+        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 13] = [
+            ("a wait at the producer's phase", edited(&tma, wait, &["mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_epar;"], false), &rings),
+            ("a wait on the empty barrier", edited(&tma, "add.u32 %r_fbar, %r_bars, %r_boff;", &["add.u32 %r_fbar, %r_ebars, %r_boff;"], false), &rings),
+            ("a guarded wait", edited(&tma, wait, &[&format!("@%p_row {wait}")], false), &rings),
+            ("a free before the consumers meet", edited(&tma, "bar.sync 1, 128;", &[], false), &rings),
+            ("a free by 127 threads", edited(&tma, "@!%p_t0 bra L_WS_SKIP_E;", &["@%p_t0 bra L_WS_SKIP_E;"], false), &rings),
+            ("no free", edited(&tma, "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];", &[], false), &rings),
+            ("a deleted step", edited(&tma, "@%p_wrap xor.b32 %r_par, %r_par, 1;", &[], false), &rings),
+            ("a load onto the empty barrier", edited(&tma, "add.u32 %r_pbar, %r_bars, %r_boff;", &["add.u32 %r_pbar, %r_ebars, %r_boff;"], false), &rings),
+            ("another transaction count", edited(&tma, "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], 4096;", &["mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], 2048;"], false), &rings),
+            ("a producer phase not flipped", edited(&tma, "xor.b32 %r_epar, %r_par, 1;", &["mov.u32 %r_epar, %r_par;"], false), &rings),
+            ("a restart in the producer's tile loop", edited(&tma, "L_P_TILE:", &["mov.u32 %r_stage, 0;"], true), &rings),
+            ("a producer without its start", without_nth(&tma, "mov.u32 %r_par, 0;", 1), &rings),
+            ("copies that never arrive", edited(&cp, "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];", &[], false), &cp_rings),
+        ];
+        for (what, stmts, rings) in &cases {
+            refused(stmts, rings, what);
         }
     }
 }

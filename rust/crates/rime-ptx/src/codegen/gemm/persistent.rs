@@ -1866,9 +1866,6 @@ fn build_stage4_mma_sync(
         rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
-            true,
-            false,
-            "%r_bars",
             stage_stride,
             ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k))),
             "DM",

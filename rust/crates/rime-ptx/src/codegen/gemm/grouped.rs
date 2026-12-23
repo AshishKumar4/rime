@@ -2120,9 +2120,6 @@ fn build_gmm_mma_sync(
         rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
-            true,
-            false,
-            "%r_bars",
             stage_stride,
             ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k))),
             "GM",
@@ -2787,9 +2784,6 @@ fn build_gmm_weight_only_mxfp8(
     rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
         &mut body,
         stages,
-        true,
-        false,
-        "%r_bars",
         stage_stride,
         ("%r_kt", None),
         "WM",
