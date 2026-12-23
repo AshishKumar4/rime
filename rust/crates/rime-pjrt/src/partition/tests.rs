@@ -352,7 +352,9 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     let (gathers, tensors, all) = compiled(true, Some(1 << 40));
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
     let (gathers, tensors, less) = compiled(true, Some(1 << 30));
-    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= 6, "{tensors} tensors of {gathers}");
+    // Those that are used again soon are held from one use to the other, beside those on their way.
+    let held = 2 * LAYERS - gathers;
+    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= held + 4, "{tensors} tensors of {gathers}");
     assert!(few < less && less < all, "{less} bytes of {all}, and {few} on the way there");
 }
 
