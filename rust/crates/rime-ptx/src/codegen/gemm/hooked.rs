@@ -297,16 +297,27 @@ impl<'a> Hooks<'a> {
                 return Err(GemmPlanError::ProgramUnfit);
             }
         }
+        // A packed operand's rows hold K's whole groups, a row's bytes within the kernels' 32-bit row offsets.
+        let packed_rows_fit = |read: Read<'_>| match read.stored {
+            Stored::Packed(packing) => {
+                packing.group != 0 && req.k.is_multiple_of(packing.group) && read.stored.raw().row_bytes(req.k).is_some()
+            }
+            Stored::Elements(_) => true,
+        };
+        if ![self.a, self.b].into_iter().flatten().all(packed_rows_fit) {
+            return Err(GemmPlanError::ProgramUnfit);
+        }
         self.fits(req).map_err(|_| GemmPlanError::ProgramUnfit)
     }
 
-    /// The depths K is a whole number of where an operand it reads lies packed: its groups' (`Packing::group`), so
-    /// that each row's words are its groups' whole.
-    pub fn depth_multiple(&self) -> Option<u32> {
-        [self.a, self.b].into_iter().flatten().find_map(|read| match read.stored {
-            Stored::Packed(packing) => Some(packing.group),
-            Stored::Elements(_) => None,
-        })
+    /// The K a kernel reading an operand that lies packed is launched at: the planned one (`Fixed`), whose whole
+    /// groups and row bytes `admitted` checked, so that no launch replays it at a K whose packed rows were not.
+    pub fn packed_depth(&self, req: GemmPlanRequest) -> Option<DimConstraint> {
+        [self.a, self.b]
+            .into_iter()
+            .flatten()
+            .any(|read| matches!(read.stored, Stored::Packed(_)))
+            .then_some(DimConstraint::Fixed(req.k))
     }
 
     /// Whether the operands it reads lie as `b_kn` says B does: a packed B's words run along K, each row one of
