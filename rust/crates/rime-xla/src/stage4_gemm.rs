@@ -12,12 +12,12 @@ use rime_ptx::codegen::gemm::{
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx_with_facts,
     emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
-    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_hooked,
+    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_ptx_hooked,
     plan_grouped_gmm_called, plan_grouped_tgmm_with_facts, plan_linear_ce_fwd_with_facts,
-    plan_linear_ce_merge_with_facts, plan_splitk_gemv_merge_with_facts, plan_splitk_gemv_with_facts,
+    plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked, plan_splitk_gemv_merge_with_facts,
     plan_stage4_gemm_hooked, validate_gemm_round_pre_act,
 };
-use rime_ptx::codegen::gemm::{Hooks, Read};
+use rime_ptx::codegen::gemm::{Hooks, Packing, Plane, Read, Stored};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -293,17 +293,90 @@ pub struct Stage4GemmPlan {
 
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
 /// attribute as `Program::canonical` text: `hook`, its epilogue's; `prologue_a` and `prologue_b`, an
-/// operand's, which lies as that operand's own type (`gemm::Read`).
+/// operand's, which lies as that operand's own type (`gemm::Read`), or packed as `prologue_b_packing` says
+/// (`packing_of`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanHooks {
     pub epilogue: Option<Program>,
-    pub a: Option<(MmaDType, Program)>,
-    pub b: Option<(MmaDType, Program)>,
+    pub a: Option<(Stored, Program)>,
+    pub b: Option<(Stored, Program)>,
+}
+
+/// A packed operand's `Packing` from its composite's text: `g{group} w{words}` and each stream's
+/// `p{bits}.{words}.{offset}`, space apart (`gemm::Packing`, `gemm::Plane`).
+/// How an operand read through a program lies, of wire type `dtype`: packed in 32-bit words as `packing` says,
+/// or as its own type's elements.
+fn stored_as(packing: Option<&str>, dtype: Dtype) -> Option<Stored> {
+    match (packing, dtype) {
+        (Some(text), Dtype::U32) => packing_of(text).map(Stored::Packed),
+        (None, dtype) => wire_dtype_to_mma_dtype(dtype).map(Stored::Elements),
+        (Some(_), _) => None,
+    }
+}
+
+fn packing_of(text: &str) -> Option<Packing> {
+    let mut fields = text.split(' ');
+    let group = fields.next()?.strip_prefix('g')?.parse().ok()?;
+    let words = fields.next()?.strip_prefix('w')?.parse().ok()?;
+    let mut planes = [None, None];
+    for (at, field) in fields.enumerate() {
+        let mut parts = field.strip_prefix('p')?.split('.');
+        let plane = Plane {
+            bits: parts.next()?.parse().ok()?,
+            words: parts.next()?.parse().ok()?,
+            offset: parts.next()?.parse().ok()?,
+        };
+        *planes.get_mut(at)? = Some(plane);
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    Some(Packing { group, words, planes })
+}
+
+/// A read operand's `Stored` on the wire: its tag, then its element type's, or its packing's counts.
+fn encode_stored(out: &mut Vec<u8>, stored: Stored) {
+    match stored {
+        Stored::Elements(dtype) => {
+            out.push(0);
+            out.push(mma_dtype_to_u8(dtype));
+        }
+        Stored::Packed(packing) => {
+            out.push(1);
+            out.extend_from_slice(&packing.group.to_le_bytes());
+            out.extend_from_slice(&packing.words.to_le_bytes());
+            out.push(packing.planes().count() as u8);
+            for plane in packing.planes() {
+                out.push(plane.bits);
+                out.extend_from_slice(&plane.words.to_le_bytes());
+                out.extend_from_slice(&plane.offset.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn decode_stored(cur: &mut PlanCursor<'_>) -> Result<Stored, XlaError> {
+    match cur.read_u8()? {
+        0 => Ok(Stored::Elements(mma_dtype_from_u8(cur.read_u8()?)?)),
+        1 => {
+            let (group, words) = (cur.read_u32()?, cur.read_u32()?);
+            let mut planes = [None, None];
+            let count = usize::from(cur.read_u8()?);
+            if count == 0 || count > planes.len() {
+                return Err(XlaError::Wire(format!("a packed GEMM operand of {count} streams")));
+            }
+            for plane in planes.iter_mut().take(count) {
+                *plane = Some(Plane { bits: cur.read_u8()?, words: cur.read_u16()?, offset: cur.read_u16()? });
+            }
+            Ok(Stored::Packed(Packing { group, words, planes }))
+        }
+        tag => Err(XlaError::Wire(format!("unknown GEMM read operand tag {tag}"))),
+    }
 }
 
 impl PlanHooks {
     pub fn hooks(&self) -> Hooks<'_> {
-        fn read(read: &Option<(MmaDType, Program)>) -> Option<Read<'_>> {
+        fn read(read: &Option<(Stored, Program)>) -> Option<Read<'_>> {
             read.as_ref().map(|(stored, program)| Read { stored: *stored, program })
         }
         Hooks { epilogue: self.epilogue.as_ref(), a: read(&self.a), b: read(&self.b) }
@@ -338,7 +411,7 @@ fn multiplied_as(program: &Program) -> Option<MmaDType> {
         Some(HookDtype::F32) => Some(MmaDType::Tf32),
         Some(HookDtype::F8E4M3) => Some(MmaDType::F8E4M3),
         Some(HookDtype::F8E5M2) => Some(MmaDType::F8E5M2),
-        Some(HookDtype::Pred) | None => None,
+        Some(HookDtype::Pred | HookDtype::U8 | HookDtype::U32) | None => None,
     }
 }
 
@@ -362,8 +435,11 @@ impl Stage4GemmPlan {
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
         }
-        if !self.hooks.is_empty() && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
-            return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm".into());
+        let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
+            && self.hooks.epilogue.is_none()
+            && self.hooks.a.is_none();
+        if !self.hooks.is_empty() && !gemv_read && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
+            return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm, W's alone in rime.splitk_gemv".into());
         }
         validate_out_tensor_scale(
             self.req.kind,
@@ -639,12 +715,15 @@ impl Stage4GemmPlan {
                 input_tiled_scales: self.input_tiled_scales,
                 round_pre_act: false,
             }),
-            GemmKernelKind::SplitKGemv => Stage4GemmKernelSpec::SplitKGemv(SplitKGemvSpec {
-                target_sm: self.target_sm,
-                io_dtype: self.io_dtype,
-                req: self.req,
-                round_pre_act: self.round_pre_act,
-            }),
+            GemmKernelKind::SplitKGemv => Stage4GemmKernelSpec::SplitKGemv(
+                SplitKGemvSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: self.req,
+                    round_pre_act: self.round_pre_act,
+                },
+                self.hooks.hooks(),
+            ),
             GemmKernelKind::SplitKGemvMerge => {
                 Stage4GemmKernelSpec::SplitKGemvMerge(SplitKGemvSpec {
                     target_sm: self.target_sm,
@@ -677,8 +756,8 @@ impl Stage4GemmPlan {
             Stage4GemmKernelSpec::Dense(s, hooks) => plan_stage4_gemm_hooked(s, facts, hooks),
             Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s) => plan_grouped_tgmm_with_facts(s, facts),
-            Stage4GemmKernelSpec::SplitKGemv(s) => {
-                plan_splitk_gemv_with_facts(s, facts).map_err(EmitError::Plan)
+            Stage4GemmKernelSpec::SplitKGemv(s, hooks) => {
+                plan_splitk_gemv_hooked(s, facts, hooks).map_err(EmitError::Plan)
             }
             Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
                 plan_splitk_gemv_merge_with_facts(s, facts).map_err(EmitError::Plan)
@@ -697,7 +776,7 @@ impl Stage4GemmPlan {
             Stage4GemmKernelSpec::Dense(s, hooks) => emit_stage4_gemm_ptx_hooked(s, facts, hooks),
             Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s) => emit_grouped_tgmm_ptx_with_facts(s, facts),
-            Stage4GemmKernelSpec::SplitKGemv(s) => emit_splitk_gemv_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::SplitKGemv(s, hooks) => emit_splitk_gemv_ptx_hooked(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
                 emit_splitk_gemv_merge_ptx_with_facts(s, facts)
             }
@@ -786,7 +865,7 @@ impl Stage4GemmPlan {
                     encode_program(&mut out, program)?;
                 }
                 for (stored, program) in [&self.hooks.a, &self.hooks.b].into_iter().flatten() {
-                    out.push(mma_dtype_to_u8(*stored));
+                    encode_stored(&mut out, *stored);
                     encode_program(&mut out, program)?;
                 }
             }
@@ -902,7 +981,7 @@ impl Stage4GemmPlan {
                 scatter = (flags & 0x80) != 0;
                 for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
                     if (flags & bit) != 0 {
-                        let stored = mma_dtype_from_u8(cur.read_u8()?)?;
+                        let stored = decode_stored(&mut cur)?;
                         *read = Some((stored, decode_program(&mut cur)?));
                     }
                 }
@@ -1096,16 +1175,26 @@ fn build_gemm_plan(
                     )));
                 }
             };
-            // An operand read through a program lies as its own type, and is multiplied as its program makes it.
+            // An operand read through a program lies as its own type, or packed in 32-bit words as its packing
+            // says, and is multiplied as its program makes it.
             let mut reads = [None, None];
-            for (at, (read, program)) in reads.iter_mut().zip([prologue_a, prologue_b]).enumerate() {
-                let Some(program) = program else { continue };
-                let stored = wire_dtype_to_mma_dtype(req.operands[at].dtype);
-                match (stored, multiplied_as(&program)) {
+            let packings = [attrs.take_str("prologue_a_packing")?, attrs.take_str("prologue_b_packing")?];
+            // A's rows are the product's own, never packed; a packing names how a read operand lies.
+            if packings[0].is_some() {
+                return Ok(Err("a GEMM's A is read as its own elements, never packed".into()));
+            }
+            for (at, ((read, program), packing)) in reads.iter_mut().zip([prologue_a, prologue_b]).zip(packings).enumerate() {
+                let Some(program) = program else {
+                    if packing.is_some() {
+                        return Ok(Err("a GEMM operand's packing without the prologue that reads it".into()));
+                    }
+                    continue;
+                };
+                match (stored_as(packing, req.operands[at].dtype), multiplied_as(&program)) {
                     (Some(stored), Some(_)) => *read = Some((stored, program)),
                     _ => {
                         return Ok(Err(format!(
-                            "a GEMM operand of {:?} read through a program making {:?}",
+                            "a GEMM operand of {:?} (packed as {packing:?}) read through a program making {:?}",
                             req.operands[at].dtype,
                             program.outputs().first().map(|output| output.dtype),
                         )));
@@ -1518,6 +1607,32 @@ fn build_gemm_plan(
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
             let req_splits_attr = attrs.take_u32("requested_splits", 0)?;
             let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
+            // W read through its program (`gemm::Read`), lying as its own type or packed as its packing says, its
+            // elements made X's type.
+            let packing = attrs.take_str("prologue_b_packing")?;
+            let read_b = match attrs.take_str("prologue_b")? {
+                None if packing.is_some() => {
+                    return Ok(Err("a GEMV's W packing without the prologue that reads it".into()));
+                }
+                None => None,
+                Some(text) => {
+                    let program = match Program::parse(text) {
+                        Ok(parsed) => parsed,
+                        Err(error) => return Ok(Err(format!("unreadable GEMV prologue_b program: {error}"))),
+                    };
+                    match (stored_as(packing, req.operands[1].dtype), multiplied_as(&program)) {
+                        (Some(stored), Some(dtype)) if dtype == io_dtype.to_mma_dtype() => Some((stored, program)),
+                        _ => {
+                            return Ok(Err(format!(
+                                "a GEMV's W of {:?} (packed as {packing:?}) read through a program making {:?} for X \
+                                 of {io_dtype:?}",
+                                req.operands[1].dtype,
+                                program.outputs().first().map(|output| output.dtype),
+                            )));
+                        }
+                    }
+                }
+            };
 
             let (m, n, k, groups) = if has_routes {
                 if req.operands.len() < 3
@@ -1652,7 +1767,7 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
-                hooks: PlanHooks::default(),
+                hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
                 scatter: false,
             }
@@ -1971,7 +2086,7 @@ enum Stage4GemmKernelSpec<'a> {
     Dense(Stage4GemmSpec, Hooks<'a>),
     GroupedGmm(GroupedGemmSpec, GroupedCall<'a>),
     GroupedTgmm(GroupedGemmSpec),
-    SplitKGemv(SplitKGemvSpec),
+    SplitKGemv(SplitKGemvSpec, Hooks<'a>),
     SplitKGemvMerge(SplitKGemvSpec),
     LinearCe(LinearCeSpec),
     LinearCeMerge(LinearCeSpec),
@@ -2685,7 +2800,69 @@ mod tests {
             merge_plan.backend_config
         );
 
-        // 3. Vocab-tiled fused Linear-CE forward (B300 TMA + bias + round_logits + emit_best)
+        // 3. Routed experts' W packed as ternary words (2 bits a depth, 256 depths in 16 words), read through its
+        //    program times each expert row's scale (`prologue_b`, `prologue_b_packing`), the scales its last
+        //    operand; the plan reads back as written.
+        let ternary = {
+            use rime_ptx::codegen::hooks::{Binary, Bits, Builder, Convert, Index, Kind};
+            let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+            let code = b.lane(0).unwrap();
+            let one = b.integer(1).unwrap();
+            let high = b.bits(Bits::Shr, code, one).unwrap();
+            let mixed = b.bits(Bits::Xor, code, high).unwrap();
+            let nz = b.bits(Bits::And, mixed, one).unwrap();
+            let neg = b.bits(Bits::And, high, nz).unwrap();
+            let thirty_one = b.integer(31).unwrap();
+            let sign = b.bits(Bits::Shl, neg, thirty_one).unwrap();
+            let unit = b.integer(0x3F80_0000).unwrap();
+            let magnitude = b.bits(Bits::Mul, nz, unit).unwrap();
+            let bits = b.bits(Bits::Or, sign, magnitude).unwrap();
+            let value = b.convert(Convert::FromBits, bits).unwrap();
+            let scale = b.side(HookDtype::F32, Index { group: true, ..Index::ROW }).unwrap();
+            let scaled = b.binary(Binary::Mul, value, scale).unwrap();
+            b.output(scaled, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let read_attrs = vec![
+            ("prologue_b".into(), AttrValue::Str(ternary.canonical())),
+            ("prologue_b_packing".into(), AttrValue::Str("g256 w16 p2.16.0".into())),
+        ];
+        let (packed_plan, packed) = plan_and_compile(
+            COMPOSITE_SPLITK_GEMV,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4, 1024], false),
+                tensor(Dtype::U32, &[8, 512, 64], false),
+                tensor(Dtype::S32, &[8], false),
+                tensor(Dtype::F32, &[8, 512], false),
+            ],
+            vec![tensor(Dtype::F32, &[8, 512], false)],
+            read_attrs.clone(),
+            false,
+        );
+        assert_eq!(packed.grid_dims, [32, 8, 1]);
+        let decoded = Stage4GemmPlan::decode(&packed_plan.backend_config).unwrap();
+        assert!(matches!(decoded.hooks.b, Some((Stored::Packed(_), _))));
+        assert_eq!(decoded.encode().unwrap(), packed_plan.backend_config);
+        // W's words over a K its group does not divide is declined, as XLA's own product then runs.
+        let declined = plan_region(&RegionPlanRequest {
+            composite_name: COMPOSITE_SPLITK_GEMV.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 1000], false),
+                tensor(Dtype::U32, &[8, 512, 64], false),
+                tensor(Dtype::S32, &[8], false),
+                tensor(Dtype::F32, &[8, 512], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[8, 512], false)],
+            attrs: read_attrs,
+            has_inplace_accumulator: false,
+        })
+        .unwrap();
+        assert!(matches!(declined, PlanOutcome::Declined(_)), "{declined:?}");
+
+        // 4. Vocab-tiled fused Linear-CE forward (B300 TMA + bias + round_logits + emit_best)
         //    chained into Linear-CE merge (`vocab_size = 4096` -> Fixed `p_v = 4096`).
         let (lce_plan, lce) = plan_and_compile(
             COMPOSITE_LINEAR_CE,
