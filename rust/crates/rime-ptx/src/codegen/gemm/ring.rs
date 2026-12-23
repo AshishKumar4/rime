@@ -47,7 +47,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
-use crate::codegen::sync_check::{CONSUMERS, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
+use crate::codegen::sync_check::{CONSUMERS, Consumed, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
