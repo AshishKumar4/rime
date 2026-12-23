@@ -4,7 +4,7 @@
 //! - Pure-safe TMA 2D tiled descriptor derivation & validation (never exporting pointer-bound maps)
 //! - Pure-safe NVIDIA ISA request legalizer
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString};
 
@@ -41,8 +41,9 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
+use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
@@ -70,10 +71,7 @@ use rime_ptx::codegen::tma::{
     TmaOobFill, TmaSwizzle, TmaTiledSpec, derive_tma_2d_plan_with_swizzle,
     derive_tma_3d_plan_with_swizzle, encode_buffer_contracts, encode_param_bindings,
 };
-
-fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
+use crate::errors::val_err;
 
 /// A request the planner rejects is the caller's `ValueError`; a kernel Rime's own audit rejects is a
 /// defect in Rime, raised as `RuntimeError` so no caller falls back over it.
@@ -1114,11 +1112,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         "gate_first_rounded" | "gate first, rounded" => GateForm::GateFirstRounded,
         other => return Err(val_err(format!("unknown GateForm {other:?}"))),
     };
-    let ga = match gate_activation {
-        "silu" => GateActivation::Silu,
-        "sigmoid" => GateActivation::Sigmoid,
-        other => return Err(val_err(format!("unknown GateActivation {other:?}"))),
-    };
+    let ga = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
     let epi = match epilogue {
         "plain" => RowNormEpilogue::Plain,
         "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
@@ -2808,6 +2802,14 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     stochastic_bf16_state=false,
     accurate=false,
     uses_pdl=false,
+    last_only=false,
+    has_output=true,
+    out_dtype=None,
+    has_write_gate=false,
+    readout="after",
+    has_own=false,
+    gate_activation="silu",
+    norm_rounded=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -2842,9 +2844,22 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     stochastic_bf16_state: bool,
     accurate: bool,
     uses_pdl: bool,
+    last_only: bool,
+    has_output: bool,
+    out_dtype: Option<&str>,
+    has_write_gate: bool,
+    readout: &str,
+    has_own: bool,
+    gate_activation: &str,
+    norm_rounded: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
+    let out = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let gate_activation = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
     let hd = parse_io_dtype(hist_dtype)?;
     let td = match taps_dtype {
         Some(s) => parse_io_dtype(s)?,
@@ -2898,6 +2913,14 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         norm_eps_bits: norm_eps.to_bits(),
         norm_round_in,
         stochastic_bf16_state,
+        last_only,
+        has_output,
+        out_dtype: out,
+        has_write_gate,
+        readout: StagedReadout::from_str_name(readout).map_err(val_err)?,
+        has_own,
+        gate_activation,
+        norm_rounded,
     };
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;
@@ -2922,6 +2945,10 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     has_state_out=false,
     accurate=false,
     uses_pdl=false,
+    pieces=None,
+    has_valid=false,
+    has_documents=false,
+    norm_eps=1e-6,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_depthwise_conv1d_ptx<'py>(
@@ -2939,12 +2966,13 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     has_state_out: bool,
     accurate: bool,
     uses_pdl: bool,
+    pieces: Option<Vec<(u32, u32, String)>>,
+    has_valid: bool,
+    has_documents: bool,
+    norm_eps: f32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
-    let spec = DepthwiseConv1dSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
-        req: RecurrencePlanRequest {
+    let mut spec = DepthwiseConv1dSpec::whole(parse_target_sm(target_sm)?, io, RecurrencePlanRequest {
             kind: if backward {
                 RecurrenceKernelKind::DepthwiseConv1dBwd
             } else {
@@ -2968,8 +2996,18 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
             uses_pdl,
             requested_chunk_size: 0,
             requested_value_block: 0,
-        },
-    };
+        });
+    if let Some(pieces) = pieces {
+        spec.pieces = pieces
+            .iter()
+            .map(|(width, head, out_dtype)| {
+                Ok(ConvPiece { width: *width, head: *head, out_dtype: parse_io_dtype(out_dtype)? })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+    }
+    spec.has_valid = has_valid;
+    spec.has_documents = has_documents;
+    spec.norm_eps_bits = norm_eps.to_bits();
     let generated = if backward {
         emit_depthwise_conv1d_bwd_ptx(spec)
     } else {

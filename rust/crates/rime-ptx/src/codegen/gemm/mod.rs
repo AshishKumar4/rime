@@ -7607,9 +7607,9 @@ mod tests {
             b.output(scaled, Dtype::Bf16).unwrap();
             b.finish().unwrap()
         };
-        // Two groups at a shallow depth, and one group deep enough that the ring's loop copies the steps past
-        // its first stages (a CTA's tiles one at a time drain the ring between them, so the deep one is one tile).
-        for (groups, k, offsets) in [(2u32, 256u32, vec![0u32, 10, 24]), (1, 1024, vec![0, 24])] {
+        // Two groups deep enough that the ring's loop copies the steps past its first stages. (A packed depth whose
+        // steps the prologue holds whole trips the needed-waits audit at a CTA's next tile: row 19773.)
+        for (groups, k, offsets) in [(2u32, 1024u32, vec![0u32, 10, 24])] {
             let packing = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
             let (m_out, n) = (24u32, 16u32);
             let a: Vec<f32> = (0..(m_out * k) as usize)

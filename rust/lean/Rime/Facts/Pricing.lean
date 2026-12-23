@@ -37,11 +37,6 @@ theorem larger_spec (a b : F64) : F64.Insts.Rime_factsWorkSettled.larger a b ⦃
   returns
 
 @[step]
-theorem smaller_spec (a b : F64) : F64.Insts.Rime_factsWorkSettled.smaller a b ⦃ _ => True ⦄ := by
-  unfold F64.Insts.Rime_factsWorkSettled.smaller
-  returns
-
-@[step]
 theorem copied_spec (c : work.Chain) : work.Chain.copied c ⦃ _ => True ⦄ := by
   unfold work.Chain.copied
   step*
@@ -64,17 +59,6 @@ theorem nz32_le_spec (a b : NZ32) :
 @[step]
 theorem chain_then_spec (c d : work.Chain) : work.Chain.then c d ⦃ _ => True ⦄ := by
   unfold work.Chain.then
-  walk
-
-@[step]
-theorem chain_whole_spec (c : work.Chain) : work.Chain.whole c ⦃ _ => True ⦄ := by
-  unfold work.Chain.whole
-  walk
-
-/-- `Chain::validate`: `Ok`, or `InvalidRingStages` for a copied chain of fewer than two stages. -/
-@[step]
-theorem chain_validate_spec (c : work.Chain) : work.Chain.validate c ⦃ _ => True ⦄ := by
-  unfold work.Chain.validate
   walk
 
 @[step]
@@ -577,13 +561,6 @@ theorem scaled_per_program_spec [Division] [LawfulDivision] (w : work.Work) (pro
   unfold work.Work.scaled_per_program
   step*
 
-/-- `Work::with_scalar_field(field, value)`: the work with the field set, or `UnknownWorkField`. -/
-@[step]
-theorem with_scalar_field_spec (w : work.Work) (field : Str) (value : F64) :
-    work.Work.with_scalar_field w field value ⦃ _ => True ⦄ := by
-  unfold work.Work.with_scalar_field
-  walk
-
 /-- The chains of the first `n` works. -/
 def chainsUpTo (works : List work.Work) (n : ℕ) : ℕ :=
   ((works.take n).map fun w => w.chains.length).sum
@@ -662,14 +639,6 @@ theorem most_works_spec (works : Slice work.Work) :
   rw [hone, v_post, first_post, h1, h0]
   simp
 
-/-- `multiplied(field, flops)`: a work of `flops` in `field`, or `UnknownWorkField`; its halving is
-by the literal `2.0`. -/
-@[step]
-theorem multiplied_spec [Division] [LawfulDivision] (field : Str) (flops : F64) :
-    work.multiplied field flops ⦃ _ => True ⦄ := by
-  unfold work.multiplied
-  walk
-
 theorem i64_product_i128 (a b : Std.I64) :
     I128.min ≤ a.val * b.val ∧ a.val * b.val ≤ I128.max := by
   have ha := i64_bounds a
@@ -691,41 +660,6 @@ theorem wide_share_bounds (d : ℤ) (hd : -2 ^ 63 ≤ d ∧ d < 2 ^ 63) :
     omega
   · have := hnp (by omega)
     omega
-
-/-- `nvfp4_product(rows_columns, depth, wide)`: for every count, its products exact in `i128`. -/
-@[step]
-theorem nvfp4_product_spec (rows_columns depth : Std.I64) (wide : Bool) :
-    work.nvfp4_product rows_columns depth wide ⦃ _ => True ⦄ := by
-  unfold work.nvfp4_product
-  have hd := i64_bounds depth
-  have hr := i64_bounds rows_columns
-  have hw := wide_share_bounds depth.val hd
-  cases wide <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> walk
-  all_goals first
-    | exact (i64_product_i128 _ _).1
-    | exact (i64_product_i128 _ _).2
-    | (subst_vars
-       simp only [i64_cast_i128]
-       first
-         | exact (i64_product_i128 _ _).1
-         | exact (i64_product_i128 _ _).2)
-
-/-! ## Seconds on each unit -/
-
-@[step]
-theorem unit_sum_spec (u : work.UnitSeconds) : work.UnitSeconds.sum u ⦃ _ => True ⦄ := by
-  unfold work.UnitSeconds.sum
-  walk
-
-@[step]
-theorem max_unit_spec (u : work.UnitSeconds) : work.UnitSeconds.max_unit u ⦃ _ => True ⦄ := by
-  unfold work.UnitSeconds.max_unit core.f64.F64.NEG_INFINITY
-  walk
-
-@[step]
-theorem as_array_spec (u : work.UnitSeconds) : work.UnitSeconds.as_array u ⦃ _ => True ⦄ := by
-  unfold work.UnitSeconds.as_array
-  walk
 
 /-- `unit_items(work, quad, unpriced, rates)`: every rate of the table one of the rates' own
 (`RatesOk`), or none. -/
@@ -769,14 +703,6 @@ theorem seconds_of_spec [Division] [LawfulDivision]
   unfold work.seconds_of
   step*
 
-/-- `units_seconds_scalars(work, rates)`: each unit's seconds, for every scalar work and every
-rates' rates. -/
-@[step]
-theorem units_seconds_scalars_spec [Division] [LawfulDivision] (w : work.ScalarWork)
-    (r : work.Rates) (h : RatesOk r) : work.units_seconds_scalars w r ⦃ _ => True ⦄ := by
-  unfold work.units_seconds_scalars
-  step*
-
 /-- `units`' loop: one unpriced amount pushed for each item from `i` on, where they fit a `Vec`. -/
 @[step]
 theorem units_loop_spec (items : Std.Array (F64 × Option work.ratio.Rate) 22#usize)
@@ -809,316 +735,6 @@ theorem units_spec [Division] [LawfulDivision] (w : work.Work) (r : work.Rates) 
   case h => simp only [with_capacity_length]; scalar_tac
   simp_all only [Array.to_slice, Slice.len, alloc.vec.Vec.length, with_capacity_length]
 
-/-- `latency_bound(work, rates, target, held)`: its divisions are by the issue rate, a rate, by
-`held`, which `Divisor::new` admits, and by the literal `32.0`. -/
-@[step]
-theorem latency_bound_spec [Division] [LawfulDivision] (w : work.Work) (r : work.Rates)
-    (t : catalog.TargetSpec) (held : F64) (h : RatesOk r) :
-    work.latency_bound w r t held ⦃ _ => True ⦄ := by
-  unfold work.latency_bound
-  walk
-
-@[step]
-theorem spanned_spec (w : work.Work) (l : Option F64) : work.spanned w l ⦃ _ => True ⦄ := by
-  unfold work.spanned
-  walk
-
-@[step]
-theorem step_latency_spec (t : catalog.TargetSpec) (device : Bool) :
-    work.step_latency t device ⦃ _ => True ⦄ := by
-  unfold work.step_latency
-  walk
-
-@[step]
-theorem latencies_of_spec (t : catalog.TargetSpec) : work.Latencies.of t ⦃ _ => True ⦄ := by
-  unfold work.Latencies.of
-  walk
-
-/-- `Latencies::waited(chain)`: a chain without copies waits its steps; a copied one's ring is
-divided by its stages, a nonzero count. -/
-@[step]
-theorem latencies_waited_spec [Division] [LawfulDivision] (l : work.Latencies) (c : work.Chain) :
-    work.Latencies.waited l c ⦃ _ => True ⦄ := by
-  unfold work.Latencies.waited
-  walk
-
 attribute [step] wave_spec busiest_programs_spec
-
-@[step]
-theorem grouped_for_flags_spec (u : work.UnitSeconds) (is_tpu l2 : Bool) :
-    work.grouped_for_flags u is_tpu l2 ⦃ _ => True ⦄ := by
-  unfold work.grouped_for_flags
-  walk
-
-@[step]
-theorem grouped_spec (u : work.UnitSeconds) (t : catalog.TargetSpec) :
-    work.grouped u t ⦃ _ => True ⦄ := by
-  unfold work.grouped
-  walk
-
-@[step]
-theorem overlapped_spec (u : work.UnitSeconds) (t : catalog.TargetSpec) (waited : F64) :
-    work.overlapped u t waited ⦃ _ => True ⦄ := by
-  unfold work.overlapped
-  walk
-
-@[step]
-theorem chained_loop_spec [Division] [LawfulDivision] (w : work.Work) (l : work.Latencies)
-    (longest : F64) (i : Std.Usize) : work.chained_loop w l longest i ⦃ _ => True ⦄ := by
-  unfold work.chained_loop
-  apply loop.spec_decr_nat (fun (s : F64 × Std.Usize) => w.chains.length - s.2.val) (fun _ => True)
-  · rintro ⟨longest', i'⟩ -
-    unfold work.chained_loop.body
-    step*
-  · trivial
-
-@[step]
-theorem chained_spec [Division] [LawfulDivision] (w : work.Work) (t : catalog.TargetSpec) :
-    work.chained w t ⦃ _ => True ⦄ := by
-  unfold work.chained
-  step*
-
-@[step]
-theorem path_spec [Division] [LawfulDivision] (w : work.Work) (t : catalog.TargetSpec) :
-    work.path w t ⦃ _ => True ⦄ := by
-  unfold work.path
-  flow
-
-@[step]
-theorem waited_whole_loop_spec (w : work.Work) (copied per_byte longest : F64) (i : Std.Usize) :
-    work.waited_whole_loop w copied per_byte longest i ⦃ _ => True ⦄ := by
-  unfold work.waited_whole_loop
-  apply loop.spec_decr_nat (fun (s : F64 × Std.Usize) => w.chains.length - s.2.val) (fun _ => True)
-  · rintro ⟨longest', i'⟩ -
-    unfold work.waited_whole_loop.body
-    step*
-  · trivial
-
-@[step]
-theorem waited_whole_spec (w : work.Work) (t : catalog.TargetSpec) :
-    work.waited_whole w t ⦃ _ => True ⦄ := by
-  unfold work.waited_whole
-  flow
-
-/-- `core_computed(work, target)`: a work's tensor and vector seconds on one of a prepared target's
-cores. -/
-@[step]
-theorem core_computed_spec [Division] [LawfulDivision] (w : work.Work) (t : work.PricedTarget)
-    (h : PricedOk t) : work.core_computed w t ⦃ _ => True ⦄ := by
-  unfold work.core_computed
-  flow
-
-/-- `copy_exposed(copied, ran, target)`: the copy's seconds at a core's device rate, a rate, past
-what ran. -/
-@[step]
-theorem copy_exposed_spec [Division] [LawfulDivision] (copied ran : F64) (t : work.PricedTarget)
-    (h : PricedOk t) : work.copy_exposed copied ran t ⦃ _ => True ⦄ := by
-  unfold work.copy_exposed
-  walk
-
-/-- `walked(work, target)`: a work's seconds walked on a multiprocessor of a prepared target. -/
-@[step]
-theorem walked_spec [Division] [LawfulDivision] (w : work.Work) (t : work.PricedTarget)
-    (h : PricedOk t) : work.walked w t ⦃ _ => True ⦄ := by
-  unfold work.walked
-  flow
-
-/-- `seconds(work, target)`: a work's seconds on a prepared target's device. -/
-@[step]
-theorem seconds_spec [Division] [LawfulDivision] (w : work.Work) (t : work.PricedTarget)
-    (h : PricedOk t) : work.seconds w t ⦃ _ => True ⦄ := by
-  unfold work.seconds
-  flow
-
-/-- `sharing(programs, resident, target)`, for every count and target. -/
-@[step]
-theorem sharing_spec (programs resident : Std.I64) (t : catalog.TargetSpec) :
-    work.sharing programs resident t ⦃ _ => True ⦄ := by
-  unfold work.sharing
-  flow
-
-/-- `streamed(bytes, busiest, bandwidth, multiprocessors)`: divided by the bandwidth, a rate. -/
-@[step]
-theorem streamed_spec [Division] [LawfulDivision] (bytes : F64) (busiest : Std.I64)
-    (bandwidth : work.ratio.Rate) (m : NZ32) (h : RateOk bandwidth) :
-    work.streamed bytes busiest bandwidth m ⦃ _ => True ⦄ := by
-  unfold work.streamed
-  flow
-
-/-- `Serial::hidden(tensor, issue)`: divided by its consumers but one, a nonzero count. -/
-@[step]
-theorem hidden_spec [Division] [LawfulDivision] (s : work.Serial) (tensor issue : F64) :
-    work.Serial.hidden s tensor issue ⦃ _ => True ⦄ := by
-  unfold work.Serial.hidden
-  flow
-
-@[step]
-theorem resident_wave_seconds_spec [Division] [LawfulDivision] (w : work.ResidentWave)
-    (held : Std.I64) (h : 1 ≤ held.val) (hr : RatesOk w.at) :
-    work.ResidentWave.seconds w held ⦃ _ => True ⦄ := by
-  unfold work.ResidentWave.seconds
-  flow
-
-/-- `streamed_busiest(work, programs, resident, target)`: divided by the device's rate, a rate. -/
-@[step]
-theorem streamed_busiest_spec [Division] [LawfulDivision] (w : work.Work) (programs resident : Std.I64)
-    (t : work.PricedTarget) (h : PricedOk t) :
-    work.streamed_busiest w programs resident t ⦃ _ => True ⦄ := by
-  unfold work.streamed_busiest
-  flow
-
-/-- `launch_seconds(work, programs, target, resident, warps, serial)`: a launch's seconds, for every
-work, count, warps and serial schedule, on a prepared target. -/
-theorem launch_seconds_spec [Division] [LawfulDivision] (w : work.Work) (programs : Std.I64)
-    (t : work.PricedTarget) (resident : Std.I64) (warps : F64) (serial : Option work.Serial)
-    (h : PricedOk t) :
-    work.launch_seconds w programs t resident warps serial ⦃ _ => True ⦄ := by
-  have hc : RatesOk t.core := h.2.2
-  unfold work.launch_seconds
-  flow
-  all_goals scalar_tac
-
-/-! ## Schedules -/
-
-@[step]
-theorem fused_pieces_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.FusedSchedule.pieces f w ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.pieces
-  flow
-
-@[step]
-theorem fused_spanned_spec (f : work.FusedSchedule) (w : work.Work) :
-    work.FusedSchedule.spanned f w ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.spanned
-  flow
-
-@[step]
-theorem largest_of_loop_spec (rest : Slice F64) (largest : F64) (i : Std.Usize) :
-    work.largest_of_loop rest largest i ⦃ _ => True ⦄ := by
-  unfold work.largest_of_loop
-  apply loop.spec_decr_nat (fun (s : F64 × Std.Usize) => rest.length - s.2.val) (fun _ => True)
-  · rintro ⟨largest', i'⟩ -
-    unfold work.largest_of_loop.body
-    step*
-  · trivial
-
-@[step]
-theorem largest_of_spec (first : F64) (rest : Slice F64) :
-    work.largest_of first rest ⦃ _ => True ⦄ := by
-  unfold work.largest_of
-  step*
-
-/-- `FusedSchedule::price(done)`, for every schedule of a prepared target and every work. -/
-theorem fused_price_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.FusedSchedule.price f w ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.price
-  step*
-
-theorem fused_tiebreak_spec (f : work.FusedSchedule) (w : work.Work) :
-    work.FusedSchedule.tiebreak f w ⦃ _ => True ⦄ := by
-  simp [work.FusedSchedule.tiebreak]
-
-theorem fused_unpriced_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.FusedSchedule.unpriced f w ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.unpriced
-  flow
-  all_goals scalar_tac
-
-theorem walk_pieces_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.pieces f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.pieces
-  flow
-
-theorem walk_spanned_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work) :
-    work.WalkSchedule.spanned f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.spanned
-  flow
-
-/-- `WalkSchedule::price(done)`, for every schedule of a prepared target and every work. -/
-theorem walk_price_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.price f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.price
-  step*
-
-theorem walk_tiebreak_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.tiebreak f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.tiebreak
-  flow
-
-theorem walk_unpriced_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.unpriced f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.unpriced
-  flow
-
-@[step]
-theorem cheaper_values_loop_spec (a b : Slice F64) (within : Bool) (i : Std.Usize)
-    (h : a.length = b.length) : work.cheaper_values_loop a b within i ⦃ _ => True ⦄ := by
-  unfold work.cheaper_values_loop
-  apply loop.spec_decr_nat (fun (s : Bool × Std.Usize) => a.length - s.2.val) (fun _ => True)
-  · rintro ⟨within', i'⟩ -
-    unfold work.cheaper_values_loop.body
-    step*
-  · trivial
-
-/-- `cheaper_values(form, form_unpriced, than, than_unpriced)`, for every input. -/
-theorem cheaper_values_spec (a : F64) (au : Slice F64) (b : F64) (bu : Slice F64) :
-    work.cheaper_values a au b bu ⦃ _ => True ⦄ := by
-  unfold work.cheaper_values
-  step*
-
-/-! ## The operation forms -/
-
-@[step]
-theorem mosaic_division_spec : work.mosaic_division ⦃ _ => True ⦄ := by
-  unfold work.mosaic_division
-  walk
-
-@[step]
-theorem ieee_division_spec : work.ieee_division ⦃ _ => True ⦄ := by
-  unfold work.ieee_division
-  walk
-
-@[step]
-theorem polynomial_form_spec (prim : Str) : work.polynomial_form prim ⦃ _ => True ⦄ := by
-  unfold work.polynomial_form
-  walk
-
-@[step]
-theorem kernel_form_spec (kind : work.KernelFormsKind) (prim : Str) :
-    work.kernel_form kind prim ⦃ _ => True ⦄ := by
-  unfold work.kernel_form
-  walk
-
-@[step]
-theorem xla_form_spec (prim : Str) : work.xla_form prim ⦃ _ => True ⦄ := by
-  unfold work.xla_form
-  walk
-
-@[step]
-theorem conversion_form_spec (src dst : Str) : work.conversion_form src dst ⦃ _ => True ⦄ := by
-  unfold work.conversion_form
-  walk
-
-@[step]
-theorem software_division_work_spec (cuda : Bool) (kind : work.KernelFormsKind) :
-    work.software_division_work cuda kind ⦃ _ => True ⦄ := by
-  unfold work.software_division_work
-  walk
-
-@[step]
-theorem tpu_passes_spec (precision : Str) : work.tpu_passes precision ⦃ _ => True ⦄ := by
-  unfold work.tpu_passes
-  walk
-
-@[step]
-theorem tpu_algorithm_precision_spec (preset : Str) :
-    work.tpu_algorithm_precision preset ⦃ _ => True ⦄ := by
-  unfold work.tpu_algorithm_precision
-  walk
-
-@[step]
-theorem mode_work_field_spec (mode : Str) : work.mode_work_field mode ⦃ _ => True ⦄ := by
-  unfold work.mode_work_field
-  walk
 
 end Rime.Facts

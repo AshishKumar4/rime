@@ -3,7 +3,6 @@
 //! - Resource budget / register liveness estimate + derived-limit tile splitter + `rime-facts` pricing
 //! - Exhaustive pure-Rust async-protocol model checkers (ring wrap/phase, 2-CTA TMEM, masked drain, remat)
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
@@ -31,10 +30,7 @@ use rime_schedule::protocol::{
 use rime_schedule::verify::verify_schedule;
 
 use crate::facts_py::{PyWork, extract_target};
-
-fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
+use crate::errors::val_err;
 
 fn extract_mp(target: &Bound<'_, PyAny>) -> PyResult<Multiprocessor> {
     extract_target(target)?

@@ -10,7 +10,7 @@ use rime_ptx::codegen::hooks::{
     Value,
 };
 
-use crate::val_err;
+use crate::errors::val_err;
 
 fn hook_err(error: HookError) -> PyErr {
     val_err(error.to_string())
