@@ -2104,6 +2104,52 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(3),
             ],
         },
+        // Row 19648: the gated delta rule's chunked plans at a lab shape (128-wide keys and values, 64-token
+        // chunks, 32 rows of heads over 4,096 tokens) as the plan chooses them, spill-free.
+        CertCase {
+            label: "rec_inter_state_b300_gdn_lab",
+            composite: COMPOSITE_RECURRENCE,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 4096, 128]),
+                tensor(Dtype::Bf16, &[32, 4096, 128]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+            ],
+            results: vec![tensor(Dtype::F32, &[32, 64, 128, 128])],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(64), Operand(3)],
+        },
+        CertCase {
+            label: "rec_chunk_output_b300_gdn_lab",
+            composite: COMPOSITE_RECURRENCE,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 4096, 128]),
+                tensor(Dtype::Bf16, &[32, 8192, 128]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+            ],
+            results: vec![tensor(Dtype::F32, &[32, 64, 64, 128])],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("chunk_output".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(64), Operand(3)],
+        },
         // 30-34. Stage 5.2 multi-hop fused GEMM / GroupedGmm epilogue C ABI certs on B300.
         CertCase {
             label: "gemm_silu_mxfp8_b300_tma",
