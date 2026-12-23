@@ -47,8 +47,8 @@ use shadow::{
 use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Regs, Val, eval_val, lanes};
 
 use crate::codegen::inst::{
-    Access as Role, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Scope, ShflMode,
-    Space, SpecialReg, Tcgen05A, Tcgen05Kind, WgmmaA,
+    Access as Role, Addr, Axis, Elem, Guard, MemOrder, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Scope,
+    ShflMode, Space, SpecialReg, Tcgen05A, Tcgen05Kind, WgmmaA,
 };
 use crate::codegen::ir::{PtxType, SwizzleMode, decode_smem_matrix_desc, decode_tcgen05_idesc};
 use crate::codegen::semantics::{self, BARRIER_MOST, Matrix, Overrun, Shuffle, Swizzle};
@@ -342,6 +342,8 @@ struct Op {
     decides: Vec<u32>,
     /// Of a store to global memory, the loops around it.
     around: Around,
+    /// Of an atomic add, whether it draws the CTA's ticket ([`Program::find_turns`]).
+    ticket: bool,
 }
 
 /// A kernel body with dense registers and resolved branch targets.
@@ -360,6 +362,8 @@ pub(crate) struct Program<'a> {
     reads_global: bool,
     /// Whether some statement gives all lanes one value that is unknown.
     votes: bool,
+    /// The back edges of the spins by which CTAs wait for their turns ([`Program::find_turns`]).
+    turn_waits: Vec<usize>,
     n_regs: usize,
 }
 
@@ -409,7 +413,10 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
         | PtxInst::Load { space: Space::Global, .. }
         | PtxInst::Store { space: Space::Global, .. }
         | PtxInst::AtomGlobalCas { .. }
-        | PtxInst::RedGlobal { .. } => Vec::new(),
+        | PtxInst::RedGlobal { .. }
+        | PtxInst::AtomGlobalAddU32 { .. }
+        | PtxInst::LoadAcquireU32 { .. }
+        | PtxInst::StoreReleaseU32 { .. } => Vec::new(),
         PtxInst::TmaLoad { dst, map, bar, .. } => {
             let mut decide: Vec<u32> = bases(&[dst, bar]);
             decide.push(*map);
@@ -490,12 +497,15 @@ impl<'a> Program<'a> {
             let (differs, around) = (false, Around::default());
             ops.push(Op {
                 guard, inst, target, repeats, counts: false, uses, defs, stmt: index, plain, srcs, differs, decides, around,
+                ticket: false,
             });
         }
         for (pc, op) in ops.iter_mut().enumerate() {
             if let PtxInst::Store { space: Space::Global, .. }
             | PtxInst::RedGlobal { .. }
-            | PtxInst::AtomGlobalCas { .. } = op.inst
+            | PtxInst::AtomGlobalCas { .. }
+            | PtxInst::AtomGlobalAddU32 { .. }
+            | PtxInst::StoreReleaseU32 { .. } = op.inst
             {
                 op.around = Around::new(&loops, pc);
             }
@@ -510,6 +520,8 @@ impl<'a> Program<'a> {
                     | PtxInst::CpAsync { .. }
                     | PtxInst::RedGlobal { .. }
                     | PtxInst::AtomGlobalCas { .. }
+                    | PtxInst::AtomGlobalAddU32 { .. }
+                    | PtxInst::LoadAcquireU32 { .. }
             )
         });
         let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
@@ -528,9 +540,11 @@ impl<'a> Program<'a> {
             fences_registers,
             reads_global,
             votes,
+            turn_waits: Vec::new(),
             n_regs,
         };
         program.find_differences();
+        program.find_turns()?;
         for Loop { first, last } in program.loops.clone() {
             program.ops[last].counts = program.counts(first..last + 1);
         }
@@ -553,6 +567,8 @@ impl<'a> Program<'a> {
                     PtxInst::Load { space: Space::Global | Space::Shared, .. }
                         | PtxInst::AtomSharedAddU32 { .. }
                         | PtxInst::AtomGlobalCas { .. }
+                        | PtxInst::AtomGlobalAddU32 { .. }
+                        | PtxInst::LoadAcquireU32 { .. }
                 );
                 if !reads && !swayed[nth] && !any(&read, &op.uses) {
                     continue;
@@ -611,6 +627,9 @@ impl<'a> Program<'a> {
                     | PtxInst::Store { space: Space::Global, .. }
                     | PtxInst::RedGlobal { .. }
                     | PtxInst::AtomGlobalCas { .. }
+                    | PtxInst::AtomGlobalAddU32 { .. }
+                    | PtxInst::LoadAcquireU32 { .. }
+                    | PtxInst::StoreReleaseU32 { .. }
                     | PtxInst::CpAsync { .. }
             );
             op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
@@ -778,7 +797,148 @@ impl<'a> Program<'a> {
                 && gives(moved, old);
             holds.then_some(())
         };
+        if self.turn_waits.contains(&pc) {
+            return Ok(());
+        }
         is_retry().ok_or_else(|| "a backward branch".into())
+    }
+
+    /// Finds the turns CTAs take and the tickets they draw, and holds them to what the proof of ticket-ordered turns
+    /// (`Rime/Sync/Tickets.lean`, `Rime/Sync/AttentionTurns.lean`) assumes. A ticket ([`Op::ticket`]) is a relaxed add of
+    /// 1 to a word whose address every CTA makes of the parameters alone. A turn is a spin, of nothing but an acquire
+    /// load of the turn's word and its comparison with the CTA's rank, back while they differ ([`Program::turn_waits`]):
+    /// (a) nothing but a release of the rank plus 1 writes that word; (b) nothing the rank is made of reads the CTA's
+    /// place, and the kernel draws a ticket; (c) the spin is those two instructions; (d) the release follows the spin in
+    /// the loop around it, with no return between, nothing in that loop goes past the release from before the spin and
+    /// nothing between them leaves the loop but for the instruction after the release. That every CTA hands on each
+    /// turn it takes, the machine follows ([`Warp::turns`]).
+    fn find_turns(&mut self) -> Result<(), String> {
+        let constant = |reg: u32, want: &dyn Fn(&Constant) -> bool| {
+            self.constants.iter().any(|(r, constant)| *r == reg && want(constant))
+        };
+        let one = |reg: u32| constant(reg, &|c| matches!(c, Constant::Bits(1)));
+        // Registers every CTA makes alike: each of their definitions of parameters and numbers alone.
+        let mut alike = vec![true; self.n_regs];
+        for (reg, c) in &self.constants {
+            alike[*reg as usize] = matches!(c, Constant::Bits(_) | Constant::Symbol(_));
+        }
+        let mut fell = true;
+        while fell {
+            fell = false;
+            for op in &self.ops {
+                let of_params = match &op.inst {
+                    PtxInst::Load { space: Space::Param, .. } => op.guard.is_none(),
+                    PtxInst::Scalar { .. } => op.guard.is_none() && op.uses.iter().all(|reg| alike[*reg as usize]),
+                    _ => false,
+                };
+                if !of_params {
+                    for reg in &op.defs {
+                        fell |= std::mem::replace(&mut alike[*reg as usize], false);
+                    }
+                }
+            }
+        }
+        let mut tickets = 0;
+        for op in &mut self.ops {
+            if let PtxInst::AtomGlobalAddU32 { order: MemOrder::Relaxed, addr, src, .. } = &op.inst {
+                op.ticket = one(reg_of(src)) && alike[reg_of(&addr.base) as usize];
+                tickets += usize::from(op.ticket);
+            }
+        }
+        // A register is made by each of its definitions.
+        let defined_by = |reg: u32| self.ops.iter().filter(move |op| op.defs.contains(&reg));
+        let mut waits = Vec::new();
+        for (pc, op) in self.ops.iter().enumerate() {
+            let (PtxInst::Bra { .. }, Some(guard)) = (&op.inst, &op.guard) else { continue };
+            let first = op.target;
+            if first + 2 != pc || guard.negated {
+                continue;
+            }
+            let (load, compare) = (&self.ops[first], &self.ops[first + 1]);
+            let (PtxInst::LoadAcquireU32 { dst: seen, addr }, PtxInst::Scalar { op: ScalarOp::SetpNeU32, dst: differs, .. }) =
+                (&load.inst, &compare.inst)
+            else {
+                continue;
+            };
+            let place = || format!("the turn at {}", self.place(first));
+            if load.guard.is_some() || compare.guard.is_some() || *differs != guard.pred || !compare.srcs.contains(seen) {
+                return Err(format!("{}: (c) a spin is an acquire load and its comparison alone", place()));
+            }
+            let Some(&rank) = compare.srcs.iter().find(|reg| *reg != seen) else {
+                return Err(format!("{}: (c) it compares the word with the CTA's rank", place()));
+            };
+            let word = reg_of(&addr.base);
+            // (b) Of the rank, every definition back to the start: none reads the CTA's place.
+            let mut slice = vec![false; self.n_regs];
+            let mut todo = vec![rank];
+            while let Some(reg) = todo.pop() {
+                if std::mem::replace(&mut slice[reg as usize], true) {
+                    continue;
+                }
+                for def in defined_by(reg) {
+                    todo.extend(def.uses.iter().copied());
+                }
+            }
+            let at_place = (0..self.n_regs as u32).any(|reg| {
+                slice[reg as usize] && constant(reg, &|c| matches!(c, Constant::Special(SpecialReg::Ctaid(_))))
+            });
+            if at_place || tickets == 0 {
+                return Err(format!("{}: (b) the rank comes of a drawn ticket, not of %ctaid", place()));
+            }
+            // (a) What writes the word: releases of the rank plus 1 alone.
+            let mut release = None;
+            for (at, other) in self.ops.iter().enumerate() {
+                let base = match &other.inst {
+                    PtxInst::Store { space: Space::Global, addr, .. }
+                    | PtxInst::RedGlobal { addr, .. }
+                    | PtxInst::AtomGlobalCas { addr, .. }
+                    | PtxInst::AtomGlobalAddU32 { addr, .. } => reg_of(&addr.base),
+                    PtxInst::StoreReleaseU32 { addr, src } => {
+                        let next = |def: &Op| match &def.inst {
+                            PtxInst::Scalar { op: ScalarOp::AddU32, .. } => {
+                                def.srcs.contains(&rank) && def.srcs.iter().any(|reg| one(*reg))
+                            }
+                            _ => false,
+                        };
+                        let base = reg_of(&addr.base);
+                        if base == word {
+                            if !defined_by(reg_of(src)).all(next) {
+                                return Err(format!("{}: (a) its release hands on the rank plus 1", place()));
+                            }
+                            if at > pc && release.is_none() {
+                                release = Some(at);
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if base == word {
+                    return Err(format!("{}: (a) only the release of a turn writes its word", place()));
+                }
+            }
+            let Some(release) = release else {
+                return Err(format!("{}: (d) the release of the turn follows it", place()));
+            };
+            // (d) In the loop around the spin and the release, nothing goes past the release from before the spin, and
+            // nothing between them leaves.
+            let around = self.loops.iter().filter(|l| l.first <= first && l.last >= release).min_by_key(|l| l.last - l.first);
+            let (start, end) = around.map_or((0, self.ops.len()), |l| (l.first, l.last + 1));
+            for (at, other) in self.ops.iter().enumerate().take(end).skip(start) {
+                let leaves = match &other.inst {
+                    PtxInst::Ret => (first..=release).contains(&at),
+                    PtxInst::Bra { .. } if at < first => other.target > release + 1,
+                    PtxInst::Bra { .. } if at > pc && at < release => other.target < start || other.target > release + 1,
+                    _ => false,
+                };
+                if leaves {
+                    return Err(format!("{}: (d) every CTA that waits hands its turn on, at {}", place(), self.place(at)));
+                }
+            }
+            waits.push(pc);
+        }
+        self.turn_waits = waits;
+        Ok(())
     }
 }
 
@@ -1373,6 +1533,8 @@ struct Warp {
     open: Vec<(u32, u64)>,
     /// The access last made by some statements, with the statement, time and epoch.
     recent: [(u32, u32, u32, Option<Access>); RECENT],
+    /// The lanes that waited for a turn ([`Program::turn_waits`]) and have not handed it on.
+    turns: u32,
 }
 
 /// Products of one warp that one `tcgen05.commit` will cover.
@@ -1459,6 +1621,7 @@ impl Warp {
             store_runs: LaneRuns::default(),
             open: vec![(0, 0); pages],
             recent: [(0, 0, 0, None); RECENT],
+            turns: 0,
         }
     }
 
@@ -1669,6 +1832,8 @@ struct Cta {
     copied: HashMap<(usize, u32), u32>,
     /// How often its warps met at `bar.sync`.
     meetings: u32,
+    /// Whether it drew its ticket ([`Op::ticket`]).
+    drew: bool,
 }
 
 /// The shared addresses some lanes name, all known.
@@ -1769,6 +1934,7 @@ impl<'a> Machine<'a> {
                         loads: Stages::default(),
                         copied: HashMap::new(),
                         meetings: 0,
+                        drew: false,
                     });
                 }
             }
@@ -2319,6 +2485,29 @@ impl<'a> Machine<'a> {
                 for lane in lanes(mask) {
                     let at = self.global_addr((c, w, lane), addr);
                     self.check_global_access(base_reg, at, total, total, true, true)?;
+                }
+            }
+            PtxInst::LoadAcquireU32 { addr, dst } => {
+                self.part_ways((c, w), mask, addr);
+                let base_reg = reg_of(&addr.base);
+                for lane in lanes(mask) {
+                    let from = self.global_addr((c, w, lane), addr);
+                    self.check_global_access(base_reg, from, 4, 4, false, false)?;
+                }
+                self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                self.followers.same(warp, *dst, mask);
+            }
+            PtxInst::StoreReleaseU32 { addr, .. } | PtxInst::AtomGlobalAddU32 { addr, .. } => {
+                self.conditional_store = true;
+                self.part_ways((c, w), mask, addr);
+                let base_reg = reg_of(&addr.base);
+                for lane in lanes(mask) {
+                    let at = self.global_addr((c, w, lane), addr);
+                    self.check_global_access(base_reg, at, 4, 4, true, true)?;
+                }
+                if let PtxInst::AtomGlobalAddU32 { dst, .. } = &op.inst {
+                    self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                    self.followers.same(warp, *dst, mask);
                 }
             }
             PtxInst::AtomGlobalCas { dst, ty, addr, .. } => {
@@ -3896,6 +4085,47 @@ impl<'a> Machine<'a> {
                 self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
                 self.followers.same(warp, *dst, mask);
             }
+            PtxInst::AtomGlobalAddU32 { dst, .. } => {
+                self.global_store((c, w), op, mask)?;
+                if op.ticket {
+                    // CTAs draw their tickets in the order they start, which one schedule is the order of the grid.
+                    let cta = &mut self.ctas[c];
+                    if mask.count_ones() != 1 || std::mem::replace(&mut cta.drew, true) {
+                        return Err("draws a CTA's ticket more than once".into());
+                    }
+                    let [x, y, z] = cta.id;
+                    let [gx, gy, _] = self.launch.grid;
+                    let ticket = u64::from(x) + u64::from(gx) * (u64::from(y) + u64::from(gy) * u64::from(z));
+                    cta.warps[w].regs.fill(*dst, mask, Val::known(ticket));
+                    // Each CTA has its own.
+                    self.followers.keep(0);
+                } else {
+                    self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                    self.followers.same(warp, *dst, mask);
+                }
+            }
+            PtxInst::LoadAcquireU32 { dst, addr } => {
+                // Another CTA's release writes what a turn waits for: the machine knows nothing of it.
+                self.part_ways((c, w), mask, addr);
+                let base_reg = reg_of(&addr.base);
+                for lane in lanes(mask) {
+                    let from = self.global_addr((c, w, lane), addr);
+                    self.check_global_access(base_reg, from, 4, 4, false, false)?;
+                }
+                if self.program.turn_waits.contains(&(pc + 2)) {
+                    let held = &mut self.ctas[c].warps[w].turns;
+                    if *held & mask != 0 {
+                        return Err("waits for a turn before it hands on the last".into());
+                    }
+                    *held |= mask;
+                }
+                self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                self.followers.same(warp, *dst, mask);
+            }
+            PtxInst::StoreReleaseU32 { .. } => {
+                self.global_store((c, w), op, mask)?;
+                self.ctas[c].warps[w].turns &= !mask;
+            }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
@@ -4273,6 +4503,9 @@ impl<'a> Machine<'a> {
             }
             PtxInst::Ret => {
                 let warp = &mut self.ctas[c].warps[w];
+                if warp.turns & mask != 0 {
+                    return Err("exits with a turn it did not hand on".into());
+                }
                 warp.live &= !mask;
                 Ok(Next::Moved(mask))
             }
@@ -4284,6 +4517,9 @@ impl<'a> Machine<'a> {
             | PtxInst::AtomSharedAddU32 { .. }
             | PtxInst::RedGlobal { .. }
             | PtxInst::AtomGlobalCas { .. }
+            | PtxInst::AtomGlobalAddU32 { .. }
+            | PtxInst::LoadAcquireU32 { .. }
+            | PtxInst::StoreReleaseU32 { .. }
             | PtxInst::NoUnroll
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
@@ -4952,6 +5188,8 @@ impl<'a> Machine<'a> {
             PtxInst::Store { ty, addr, src, .. } => (addr, &src[..], ty.bytes(), false),
             PtxInst::RedGlobal { op, addr, src } => (addr, &src[..], op.bytes(), true),
             PtxInst::AtomGlobalCas { ty, addr, new, .. } => (addr, std::slice::from_ref(new), ty.bytes(), true),
+            PtxInst::AtomGlobalAddU32 { addr, src, .. } => (addr, std::slice::from_ref(src), 4, true),
+            PtxInst::StoreReleaseU32 { addr, src } => (addr, std::slice::from_ref(src), 4, false),
             _ => return Err("is no store".into()),
         };
         let total = bytes * src.len() as u32;

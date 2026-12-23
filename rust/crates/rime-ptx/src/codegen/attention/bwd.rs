@@ -65,9 +65,9 @@ pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
         "cvt.u32.u64 %r_tk_s, %rd_tk;".into(),
         "setp.eq.u32 %p_tk, %r_tid, 0;".into(),
         "@!%p_tk bra L_TICKET_DRAWN;".into(),
-        "ld.param.u64 %rd_tk, [ptr_ticket];".into(),
-        "cvta.to.global.u64 %rd_tk, %rd_tk;".into(),
-        "atom.relaxed.gpu.global.add.u32 %r_tk_x, [%rd_tk], 1;".into(),
+        "ld.param.u64 %rd_ticket, [ptr_ticket];".into(),
+        "cvta.to.global.u64 %rd_ticket, %rd_ticket;".into(),
+        "atom.relaxed.gpu.global.add.u32 %r_tk_x, [%rd_ticket], 1;".into(),
         "st.shared.u32 [%r_tk_s], %r_tk_x;".into(),
         "L_TICKET_DRAWN:".into(),
         "bar.sync 0;".into(),
@@ -156,12 +156,13 @@ pub(super) fn emit_turn_end(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     ]);
     let back = spec.surface.rope_pullback.filter(|back| back.query);
     if spec.surface.deterministic {
-        body.extend(["add.u32 %r_tk_s, %r_rank, 1;".into(), "st.release.gpu.global.u32 [%rd_turn], %r_tk_s;".into()]);
+        body.extend(["add.u32 %r_tk_next, %r_rank, 1;".into(), "st.release.gpu.global.u32 [%rd_turn], %r_tk_next;".into()]);
     } else {
         body.extend(["atom.acq_rel.gpu.global.add.u32 %r_tk_s, [%rd_turn], 1;".into(), "add.u32 %r_tk_s, %r_tk_s, 1;".into()]);
     }
     if back.is_some() {
-        body.push(format!("st.shared.u32 [{slot}], %r_tk_s;"));
+        let handed = if spec.surface.deterministic { "%r_tk_next" } else { "%r_tk_s" };
+        body.push(format!("st.shared.u32 [{slot}], {handed};"));
     }
     body.push(format!("L_TURNED_{tag}:"));
     let Some(back) = back else { return };
@@ -169,8 +170,8 @@ pub(super) fn emit_turn_end(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
         "bar.sync 0;".into(),
         format!("ld.shared.u32 %r_tk_s, [{slot}];"),
         "setp.eq.u32 %p_tk, %r_tk_s, %r_turns;".into(),
-        // The last partial's CTA, acquiring the others' (thread 0 above, then the meeting), reads the whole rows.
-        "fence.acq_rel.gpu;".into(),
+        // The last partial's CTA reads the whole rows: thread 0 acquired the others' (above), and the meeting orders the
+        // CTA's threads after it.
         format!("setp.lt.u32 %p_tk_row, %r_tid, {};", spec.block_q.min(threads)),
         "and.pred %p_tk_row, %p_tk_row, %p_tk;".into(),
         format!("@!%p_tk_row bra L_ROTATED_{tag};"),
@@ -259,10 +260,10 @@ pub(super) fn turn_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     }
     vec![
         PtxRegDecl::named(PtxType::U32, &[
-            "%r_tk_x", "%r_tk_y", "%r_tk_z", "%r_tk_s", "%r_tk_first", "%r_tk_last", "%r_tq", "%r_rank", "%r_turns",
+            "%r_tk_x", "%r_tk_y", "%r_tk_z", "%r_tk_s", "%r_tk_next", "%r_tk_first", "%r_tk_last", "%r_tq", "%r_rank", "%r_turns",
             "%r_rt_tok", "%r_rt_b", "%r_rt_t", "%r_rt_p", "%r_rt_a", "%r_rt_bc",
         ]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_tk", "%rd_turn", "%rd_rt_row", "%rd_rt_cs", "%rd_rt_cos", "%rd_rt_ptr", "%rd_rt_a", "%rd_rt_b"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_tk", "%rd_ticket", "%rd_turn", "%rd_rt_row", "%rd_rt_cs", "%rd_rt_cos", "%rd_rt_ptr", "%rd_rt_a", "%rd_rt_b"]),
         PtxRegDecl::named(PtxType::F32, &["%f_rt_a", "%f_rt_b", "%f_rt_c", "%f_rt_s", "%f_rt_x", "%f_rt_y"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_tk", "%p_tk_row", "%p_rt"]),
     ]
