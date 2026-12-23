@@ -6,7 +6,6 @@ pub mod attention;
 pub mod certify;
 pub mod cost;
 pub mod gemm;
-pub mod hooks;
 pub mod inst;
 pub mod ir;
 pub mod legalize;

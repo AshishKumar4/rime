@@ -165,15 +165,27 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
         (laid.index.row, site.row, site.rows),
         (laid.index.col, site.col, site.cols),
     ] {
-        let Axis::Block(span) = axis else { continue };
-        // Its runs over the extent, and the element's run: `ceil(extent / span)` and `coordinate / span`.
-        if span == 1 {
-            body.push(format!("mov.u32 {INDEX}1, {extent};"));
-            body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
-        } else {
-            body.push(format!("add.u32 {INDEX}1, {extent}, {};", span - 1));
-            body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
-            body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
+        match axis {
+            Axis::Broadcast => continue,
+            // Its runs over the extent, and the element's run: `ceil(extent / span)` and `coordinate / span`.
+            Axis::Block(1) => {
+                body.push(format!("mov.u32 {INDEX}1, {extent};"));
+                body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
+            }
+            Axis::Block(span) => {
+                body.push(format!("add.u32 {INDEX}1, {extent}, {};", span - 1));
+                body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
+                body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
+            }
+            // Its period, and the element's place in it: `coordinate % period`.
+            Axis::Periodic(period) => {
+                body.push(format!("mov.u32 {INDEX}1, {period};"));
+                if period.is_power_of_two() {
+                    body.push(format!("and.b32 {INDEX}2, {coordinate}, {};", period - 1));
+                } else {
+                    body.push(format!("rem.u32 {INDEX}2, {coordinate}, {period};"));
+                }
+            }
         }
         body.push(format!("mad.lo.u32 {at}, {at}, {INDEX}1, {INDEX}2;"));
     }
@@ -204,6 +216,10 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
             body.push(format!("ld.global.u8 {INDEX}3, [{ADDRESS}0];"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
+        Dtype::Pred => {
+            body.push(format!("ld.global.u8 {INDEX}3, [{ADDRESS}0];"));
+            body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
+        }
     }
 }
 
@@ -223,7 +239,8 @@ fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
 /// `dst`, `a` rounded to nearest even in `dtype` (an FP8 type's largest where it is past it), read back.
 fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
-        Dtype::F32 => body.push(format!("mov.f32 {dst}, {a};")),
+        // A mask's type no rounding takes (`Builder::round`).
+        Dtype::F32 | Dtype::Pred => body.push(format!("mov.f32 {dst}, {a};")),
         Dtype::Bf16 => {
             body.push(format!("cvt.rn.bf16.f32 {HALF}0, {a};"));
             body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));

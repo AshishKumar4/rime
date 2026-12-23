@@ -27,7 +27,8 @@ impl Value {
     }
 }
 
-/// The storage type of a side operand or an output; every value computes in FP32.
+/// The storage type of a side operand or an output; every value computes in FP32, but a `Pred` side's, a
+/// mask's byte read as a predicate (nonzero where it holds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dtype {
     F32,
@@ -35,10 +36,18 @@ pub enum Dtype {
     F16,
     F8E4M3,
     F8E5M2,
+    Pred,
 }
 
 impl Dtype {
-    pub const ALL: [Self; 5] = [Self::F32, Self::Bf16, Self::F16, Self::F8E4M3, Self::F8E5M2];
+    pub const ALL: [Self; 6] = [
+        Self::F32,
+        Self::Bf16,
+        Self::F16,
+        Self::F8E4M3,
+        Self::F8E5M2,
+        Self::Pred,
+    ];
 
     pub const fn tag(self) -> &'static str {
         match self {
@@ -47,6 +56,7 @@ impl Dtype {
             Self::F16 => "f16",
             Self::F8E4M3 => "f8e4m3",
             Self::F8E5M2 => "f8e5m2",
+            Self::Pred => "pred",
         }
     }
 
@@ -54,7 +64,15 @@ impl Dtype {
         match self {
             Self::F32 => 4,
             Self::Bf16 | Self::F16 => 2,
-            Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::F8E4M3 | Self::F8E5M2 | Self::Pred => 1,
+        }
+    }
+
+    /// What a value read as this type is: a predicate for a mask, else an FP32 value.
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Pred => Kind::Pred,
+            _ => Kind::F32,
         }
     }
 
@@ -65,6 +83,7 @@ impl Dtype {
             Self::F16 => BufferDType::F16,
             Self::F8E4M3 => BufferDType::F8E4M3Fn,
             Self::F8E5M2 => BufferDType::F8E5M2,
+            Self::Pred => BufferDType::U8,
         }
     }
 
@@ -76,12 +95,14 @@ impl Dtype {
     }
 }
 
-/// How a side operand spans one of the element's coordinates: one value for every coordinate, or one for
-/// each run of `span` of them (`Block(1)`, one for each).
+/// How a side operand spans one of the element's coordinates: one value for every coordinate, one for each
+/// run of `span` of them (`Block(1)`, one for each: `coordinate / span`), or one for each place in a period
+/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
     Broadcast,
     Block(u16),
+    Periodic(u16),
 }
 
 impl Axis {
@@ -92,15 +113,21 @@ impl Axis {
             Self::Broadcast => "-".into(),
             Self::Block(1) => "*".into(),
             Self::Block(span) => format!("/{span}"),
+            Self::Periodic(period) => format!("%{period}"),
         }
     }
 
     fn parse(tag: &str) -> Result<Self, HookError> {
+        let number = |text: &str| text.parse::<u16>().ok().filter(|count| *count > 1);
         match tag {
             "-" => Ok(Self::Broadcast),
             "*" => Ok(Self::EACH),
-            _ => match tag.strip_prefix('/').map(str::parse::<u16>) {
-                Some(Ok(span)) if span > 1 => Ok(Self::Block(span)),
+            _ => match (
+                tag.strip_prefix('/').and_then(number),
+                tag.strip_prefix('%').and_then(number),
+            ) {
+                (Some(span), _) => Ok(Self::Block(span)),
+                (_, Some(period)) => Ok(Self::Periodic(period)),
                 _ => Err(HookError::Unreadable),
             },
         }
@@ -303,7 +330,7 @@ impl Program {
 
     /// What `value`'s node makes.
     pub fn kind(&self, value: Value) -> Kind {
-        kind_of(&self.nodes[value.index()])
+        kind_of(&self.nodes[value.index()], &self.sides)
     }
 
     /// Whether the program reads `lane` only through one rounding to `dtype` (a stored output of that
@@ -433,6 +460,9 @@ impl Program {
                     match axis {
                         Axis::Broadcast => {}
                         Axis::Block(1) => spanned.push(DimConstraint::EqArgDim { arg, dim }),
+                        Axis::Periodic(period) => {
+                            spanned.push(DimConstraint::Fixed(u32::from(period)))
+                        }
                         Axis::Block(span) => spanned.push(DimConstraint::CeilDivArgDim {
                             arg,
                             dim,
@@ -528,9 +558,10 @@ fn made_at(made: &[Value], text: &str) -> Result<Value, HookError> {
     made.get(at).copied().ok_or(HookError::NoSuchValue)
 }
 
-fn kind_of(node: &Node) -> Kind {
+fn kind_of(node: &Node, sides: &[Side]) -> Kind {
     match node {
         Node::Compare(..) | Node::Logic(..) | Node::Not(_) => Kind::Pred,
+        Node::Side(side) => sides[usize::from(*side)].dtype.kind(),
         _ => Kind::F32,
     }
 }
@@ -583,7 +614,7 @@ impl Builder {
             .nodes
             .get(value.index())
             .ok_or(HookError::NoSuchValue)?;
-        if kind_of(node) == kind {
+        if kind_of(node, &self.sides) == kind {
             Ok(value)
         } else {
             Err(HookError::KindMismatch)
@@ -665,15 +696,19 @@ impl Builder {
 
     pub fn round(&mut self, dtype: Dtype, a: Value) -> Result<Value, HookError> {
         let a = self.checked(a, Kind::F32)?;
-        if dtype == Dtype::F32 {
-            return Ok(a);
+        match dtype {
+            Dtype::F32 => Ok(a),
+            Dtype::Pred => Err(HookError::KindMismatch),
+            _ => self.add(Node::Round(dtype, a)),
         }
-        self.add(Node::Round(dtype, a))
     }
 
     /// `value` stored as `dtype`, the next of the family's outputs.
     pub fn output(&mut self, value: Value, dtype: Dtype) -> Result<(), HookError> {
         let value = self.checked(value, Kind::F32)?;
+        if dtype == Dtype::Pred {
+            return Err(HookError::KindMismatch);
+        }
         self.outputs.push(Output { value, dtype });
         Ok(())
     }
@@ -827,6 +862,39 @@ mod tests {
             }
         );
         assert_eq!(specs[1].dims[0], DimConstraint::EqArgDim { arg: 0, dim: 1 });
+        assert_eq!(Program::parse(&program.canonical()).unwrap(), program);
+    }
+
+    #[test]
+    fn a_periodic_side_spans_its_period_and_a_mask_reads_as_a_predicate() {
+        let mut b = Builder::new(1);
+        let streams = b.lane(0).unwrap();
+        let weight = b
+            .side(
+                Dtype::Bf16,
+                Index {
+                    group: false,
+                    row: Axis::Broadcast,
+                    col: Axis::Periodic(2048),
+                },
+            )
+            .unwrap();
+        let mask = b.side(Dtype::Pred, Index::ROW).unwrap();
+        let zero = b.constant(0.0).unwrap();
+        assert_eq!(
+            b.binary(Binary::Mul, mask, weight),
+            Err(HookError::KindMismatch)
+        );
+        let scaled = b.binary(Binary::Mul, streams, weight).unwrap();
+        let kept = b.select(mask, scaled, zero).unwrap();
+        b.output(kept, Dtype::Bf16).unwrap();
+        let program = b.finish().unwrap();
+        let specs = program.side_specs((0, 0), (0, 1), DimConstraint::AnyPos);
+        assert_eq!(
+            (specs[0].rank, specs[0].dims[0]),
+            (Some(1), DimConstraint::Fixed(2048))
+        );
+        assert_eq!(specs[1].dtype_mask, dtype_bit(BufferDType::U8));
         assert_eq!(Program::parse(&program.canonical()).unwrap(), program);
     }
 }
