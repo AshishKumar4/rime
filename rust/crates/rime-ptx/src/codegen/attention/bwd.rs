@@ -3093,11 +3093,15 @@ pub(super) fn build_attention_delta_kernel(
                 }
             }
         }
-        body.push("bar.sync 0;".into());
+        // Every warp's reads of the diagonal come before the next tile's product, and the last before the free.
+        if blackwell {
+            emit_tmem_barrier(&mut body, 1);
+        } else {
+            body.push("bar.sync 0;".into());
+        }
     }
     if blackwell {
         body.extend([
-            "tcgen05.fence::before_thread_sync;".into(),
             "@!%p_alloc bra L_DELTA_FREED;".into(),
             format!("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_tmem, {tmem};"),
             "L_DELTA_FREED:".into(),
