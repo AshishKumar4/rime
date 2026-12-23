@@ -1309,13 +1309,6 @@ fn build_gemm_plan(
                             "rime.grouped_gmm dimensions exceed u32 or are zero".into(),
                         ));
                     };
-                    // A bank holds the call's groups' matrices, wherever `first` puts them (`GroupedCall::first`).
-                    if first && req.operands[1].dims[0] < u64::from(g) {
-                        return Ok(Err(format!(
-                            "rime.grouped_gmm reads {g} matrices of a bank of {}",
-                            req.operands[1].dims[0]
-                        )));
-                    }
                     (m, n, k, g)
                 }
                 GemmKernelKind::GroupedTgmm => {

@@ -2300,7 +2300,7 @@ pub fn plan_stage4_gemm_hooked(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
-    hooks.admitted(spec.req, facts)?;
+    hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());

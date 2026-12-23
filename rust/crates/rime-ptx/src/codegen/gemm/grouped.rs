@@ -397,15 +397,23 @@ fn build_gmm_abi_and_params(
     param_roles.push(FormalParamRole::DeviceArg(2));
     scalar_rules.extend([ScalarParamRule::Any; 3]);
 
+    // A bank's matrices from `first` on hold the call's groups' (`GroupedCall::first`): its offsets are the
+    // call's `req.groups + 1`, its matrices at least the groups, so the bank's room past them is never negative.
+    let (bank, offsets_len) = if first {
+        let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
+        (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len))
+    } else {
+        (d_any, DimConstraint::AddArgDim { arg: 1, dim: 0, add: 1 })
+    };
     let w_dims = if spec.b_kn {
         let n_rule = if w_uses_tma {
             DimConstraint::LogicalMultipleOf(tma_k_align)
         } else {
             d_any
         };
-        [d_any, eq_k, n_rule, d_any, d_any]
+        [bank, eq_k, n_rule, d_any, d_any]
     } else {
-        [d_any, d_any, eq_k, d_any, d_any]
+        [bank, d_any, eq_k, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
     let a_mask = hooks.a.map_or(in_mask, |read| mma_dtype_mask(read.stored));
@@ -421,9 +429,8 @@ fn build_gmm_abi_and_params(
         FormalBufferSpec {
             dtype_mask: s32_mask,
             rank: Some(1),
-            // A bank's matrices from `first` on are more than the call's groups (`GroupedCall::first`).
             dims: [
-                if first { DimConstraint::AtLeast(2) } else { DimConstraint::AddArgDim { arg: 1, dim: 0, add: 1 } },
+                offsets_len,
                 d_any,
                 d_any,
                 d_any,
@@ -2829,7 +2836,7 @@ pub fn plan_grouped_gmm_called(
     call: GroupedCall<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let hooks = call.hooks;
-    hooks.admitted(spec.req, facts)?;
+    hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || facts.target_sm != spec.target_sm

@@ -109,6 +109,14 @@ pub enum Axis {
 impl Axis {
     pub const EACH: Self = Self::Block(1);
 
+    /// Whether it names coordinates at all, as its canonical text does (`parse`): runs and periods of some.
+    pub const fn valid(self) -> bool {
+        match self {
+            Self::Broadcast => true,
+            Self::Block(span) | Self::Periodic(span) => span > 0,
+        }
+    }
+
     fn tag(self) -> String {
         match self {
             Self::Broadcast => "-".into(),
@@ -703,6 +711,9 @@ impl Builder {
 
     /// The next side operand declared, not yet read (`read`): its place among the family's buffers.
     pub fn declare(&mut self, dtype: Dtype, index: Index) -> Result<u8, HookError> {
+        if !(index.row.valid() && index.col.valid()) {
+            return Err(HookError::Unreadable);
+        }
         let side = u8::try_from(self.sides.len()).map_err(|_| HookError::TooLarge)?;
         self.sides.push(Side { dtype, index });
         Ok(side)
@@ -883,6 +894,10 @@ mod tests {
         let positive = b.compare(Compare::Gt, acc, acc).unwrap();
         assert_eq!(b.output(positive, Dtype::F32), Err(HookError::KindMismatch));
         assert_eq!(b.lane(1), Err(HookError::NoSuchLane));
+        // A side spanning runs of no coordinates is refused as its text would be.
+        let empty = Index { group: false, row: Axis::Block(0), col: Axis::Broadcast };
+        assert_eq!(b.side(Dtype::F32, empty), Err(HookError::Unreadable));
+        assert_eq!(b.side(Dtype::F32, Index { col: Axis::Periodic(0), ..Index::ROW }), Err(HookError::Unreadable));
     }
 
     #[test]

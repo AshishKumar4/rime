@@ -7341,6 +7341,26 @@ mod tests {
                 }
             }
         }
+
+        // Its launches hold the call's groups within the bank: offsets of the call's groups, a bank of at least
+        // so many matrices (`FormalKernelAbi::eval_launch`, whoever launches).
+        use crate::codegen::tma::BufferDType;
+        let launch = |matrices: u64, offsets_len: u64| {
+            let args = [
+                buf2(BufferDType::Bf16, u64::from(m_out), u64::from(k)),
+                buf3(BufferDType::Bf16, matrices, u64::from(n), u64::from(k)),
+                buf1(BufferDType::S32, offsets_len),
+                buf2(BufferDType::F32, matrices, u64::from(n)),
+                buf1(BufferDType::S32, 1),
+            ];
+            let rets = [buf2(BufferDType::F32, u64::from(m_out), u64::from(n))];
+            kernel.formal_abi.eval_launch(TargetSm::Sm80, &args, &rets, &[], None)
+        };
+        let groups_len = u64::from(groups) + 1;
+        assert!(launch(u64::from(bank), groups_len).is_ok());
+        assert!(launch(u64::from(groups), groups_len).is_ok());
+        assert!(launch(u64::from(groups) - 1, groups_len).is_err());
+        assert!(launch(u64::from(bank), groups_len + 1).is_err());
     }
 
     #[test]
@@ -8502,6 +8522,20 @@ mod tests {
         };
         let read_tf32 = Hooks { b: Some(Read { stored: MmaDType::Tf32, program: &tf32 }), ..Hooks::default() };
         assert!(unfit(plan_stage4_gemm_hooked(tf32_kn, sm90_facts, read_tf32)));
+        // A gated pair's program rounds as its own nodes say: a request rounding the pair before an activation the
+        // program has none of is declined, not dropped.
+        let gate_less_up = {
+            use crate::codegen::hooks::{Binary, Builder};
+            let mut b = Builder::new(2);
+            let (gate, up) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+            let less = b.binary(Binary::Sub, gate, up).unwrap();
+            b.output(less, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let gated = Stage4GemmSpec { req: GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..sm90_dense.req }, ..sm90_dense };
+        assert!(plan_stage4_gemm_hooked(gated, sm90_facts, epilogue(&gate_less_up)).is_ok());
+        let rounded = Stage4GemmSpec { round_pre_act: true, ..gated };
+        assert!(unfit(plan_stage4_gemm_hooked(rounded, sm90_facts, epilogue(&gate_less_up))));
     }
 }
 

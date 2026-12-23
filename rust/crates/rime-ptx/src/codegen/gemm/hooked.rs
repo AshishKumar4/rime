@@ -172,8 +172,18 @@ impl<'a> Hooks<'a> {
 
     /// Whether the kernel takes its programs on a target of `facts` at the sites the product `req` names: an
     /// element's group read where the kernel is grouped alone, FP8 made where the target converts to it, and each
-    /// fitting the product (`Hooked::fits`, `Read::fits`).
-    pub fn admitted(&self, req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(), GemmPlanError> {
+    /// fitting the product (`Hooked::fits`, `Read::fits`). An epilogue program states its own roundings (its
+    /// `Round` nodes): a request that also rounds a gated pair before its activation (`round_pre_act`) names an
+    /// activation the program has none of, and is declined.
+    pub fn admitted(
+        &self,
+        req: GemmPlanRequest,
+        round_pre_act: bool,
+        facts: NvidiaTargetFacts,
+    ) -> Result<(), GemmPlanError> {
+        if round_pre_act && self.epilogue.is_some() {
+            return Err(GemmPlanError::ProgramUnfit);
+        }
         let grouped = matches!(req.kind, GemmKernelKind::GroupedGmm);
         let programs = self.epilogue.into_iter().chain([self.a, self.b].into_iter().flatten().map(|read| read.program));
         for program in programs {
