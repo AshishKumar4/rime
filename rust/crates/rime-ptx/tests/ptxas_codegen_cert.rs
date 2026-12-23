@@ -2746,6 +2746,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             heads: 32,
             sinks: Some(Sinks::Query),
             carried: Some(Carried { values: true }),
+            gate: None,
             accurate: false,
             uses_pdl: pdl,
         })

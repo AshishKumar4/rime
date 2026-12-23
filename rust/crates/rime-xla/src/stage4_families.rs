@@ -8,8 +8,8 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, KeyCache, KeySpans, Pages, PrefillTileConfig, Sinks,
-    Rounds, decode_runs_on_forward, derive_attention_plan, derive_decode_forward_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
+    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages,
+    PrefillTileConfig, QueryPrologue, Rope, RopePullback, Sinks, Rounds, decode_runs_on_forward, derive_attention_plan, derive_decode_forward_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -97,6 +97,10 @@ struct AttentionShape {
     heads: u32,
     /// The bias, with the batch rows, heads and queries its operands have.
     bias: Option<Bias>,
+    /// The gate, the query prologue and the pullback of rotations, with what their operands give them.
+    gate: Option<Gate>,
+    query_prologue: Option<QueryPrologue>,
+    rope_pullback: Option<RopePullback>,
 }
 
 /// What a `rime.attention` call states beyond its tiles: `layout` (`"bhsd"`, `"bshd"`), `heads`, `spans` with `runs`,
@@ -170,6 +174,10 @@ fn parse_attention_surface(
     if rate.is_none() && (drop_queries || drop_keys) {
         return Ok(Err("rime.attention drop_queries and drop_keys describe a dropout: set dropout".into()));
     }
+    let (gate, query_prologue, rope_pullback) = match parse_attention_edges(attrs, forward)? {
+        Ok(edges) => edges,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let surface = AttentionSurface {
         layout,
         heads,
@@ -188,8 +196,81 @@ fn parse_attention_surface(
         key_scales: attrs.take_bool("key_scales", false)?,
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
         delta: false,
+        gate,
+        query_prologue,
+        rope_pullback,
+        deterministic: attrs.take_bool("deterministic", false)?,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
+}
+
+/// A call's edges: the output's `gate` (`"sigmoid"`, `"silu"`, `"softplus"`, `"softplus2"`) with `output_scale` and
+/// `keeps_ungated`; a forward's query prologue, `query_norm` with `query_norm_eps` and the rotation `rope`
+/// (`"interleaved"`, `"half"`) with `rotary_dim` (0: the head's), `rope_span` (`"leading"`, `"trailing"`),
+/// `prologue_order` (`"norm_rope"`, `"rope_norm"`), `query_rope` and `keeps_prologued`; a backward's pullback of its
+/// rotations, `query_rope` and `key_rope`. Keys come prologued, and the norms' pullbacks are the caller's. A gate of each
+/// head and the tables' batch rows follow from the operands (`attention_shape`).
+#[allow(clippy::type_complexity)]
+fn parse_attention_edges(
+    attrs: &mut AttrMap<'_>,
+    forward: bool,
+) -> Result<Result<(Option<Gate>, Option<QueryPrologue>, Option<RopePullback>), String>, XlaError> {
+    let act = match attrs.take_str("gate")? {
+        None => None,
+        Some("sigmoid") => Some(GateAct::Sigmoid),
+        Some("silu") => Some(GateAct::Silu),
+        Some("softplus") => Some(GateAct::Softplus),
+        Some("softplus2") => Some(GateAct::Softplus2),
+        Some(other) => return Ok(Err(format!("unsupported attention gate {other:?}"))),
+    };
+    let scale = attrs.take_opt_f32("output_scale")?;
+    let keeps_ungated = attrs.take_bool("keeps_ungated", false)?;
+    if act.is_none() && (scale.is_some() || keeps_ungated) {
+        return Ok(Err("rime.attention output_scale and keeps_ungated describe a gate: set gate".into()));
+    }
+    let gate = act.map(|act| Gate { act, per_head: false, scale: scale.unwrap_or(1.0).to_bits(), keeps_ungated });
+    let query_norm = attrs.take_bool("query_norm", false)?;
+    let eps = attrs.take_opt_f32("query_norm_eps")?;
+    let pairing = match attrs.take_str("rope")? {
+        None => None,
+        Some("interleaved") => Some(true),
+        Some("half") => Some(false),
+        Some(other) => return Ok(Err(format!("unsupported attention rope {other:?}"))),
+    };
+    let rotary_dim = attrs.take_u32("rotary_dim", 0)?;
+    let trailing = match attrs.take_str("rope_span")? {
+        None | Some("leading") => false,
+        Some("trailing") => true,
+        Some(other) => return Ok(Err(format!("unsupported attention rope_span {other:?}"))),
+    };
+    let rope_first = match attrs.take_str("prologue_order")? {
+        None | Some("norm_rope") => false,
+        Some("rope_norm") => true,
+        Some(other) => return Ok(Err(format!("unsupported attention prologue_order {other:?}"))),
+    };
+    let query_rope = attrs.take_bool("query_rope", pairing.is_some())?;
+    let key_rope = attrs.take_bool("key_rope", pairing.is_some() && !forward)?;
+    let keeps = attrs.take_bool("keeps_prologued", false)?;
+    if attrs.take_bool("key_norm", false)? || forward && key_rope {
+        return Ok(Err("rime.attention takes its keys prologued: the caller normalizes and rotates them".into()));
+    }
+    if pairing.is_none() && (query_rope || key_rope || rotary_dim > 0 || trailing) || !query_norm && eps.is_some() {
+        return Ok(Err("rime.attention rotary_dim, rope_span, query_rope and key_rope describe rope, query_norm_eps query_norm".into()));
+    }
+    let rope = pairing.map(|interleaved| Rope { rotary_dim, interleaved, trailing, rows: false });
+    if forward {
+        let prologue = (query_norm || query_rope).then(|| QueryPrologue {
+            norm_eps: query_norm.then(|| eps.unwrap_or(1e-6).to_bits()),
+            rope: rope.filter(|_| query_rope),
+            rope_first,
+            keeps,
+        });
+        return Ok(Ok((gate, prologue, None)));
+    }
+    if query_norm || keeps {
+        return Ok(Err("a backward takes the prologued queries; the norm's pullback is the caller's".into()));
+    }
+    Ok(Ok((gate, None, rope.filter(|_| query_rope || key_rope).map(|rope| RopePullback { rope, query: query_rope, key: key_rope }))))
 }
 
 /// The shape of a `rime.attention` call from its operands, laid out as `surface` states, with the bias of form `bias`.
@@ -252,7 +333,17 @@ fn attention_shape(
         None => None,
         Some(form) => Some(bias_of(form, &operands[bias_at..], (batch, heads, q[1], k[1]))?),
     };
-    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, bias })
+    // A gate of each head is one wide; the tables' rows are each batch row's or one; a rotation of 0 channels is the head's.
+    let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && operands[2 + usize::from(!surface.values_in_key)].dims.last() == Some(&1), ..gate });
+    let tables_at = count - prologue_operands(surface) - if surface.bias_grads { terms } else { 0 } + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
+    let shaped = |rope: Rope| Rope {
+        rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },
+        rows: operands.get(tables_at).is_some_and(|table| table.dims.first() == Some(&u64::from(batch)) && batch > 1),
+        ..rope
+    };
+    let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue { rope: prologue.rope.map(shaped), ..prologue });
+    let rope_pullback = surface.rope_pullback.map(|back| RopePullback { rope: shaped(back.rope), ..back });
+    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback })
 }
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
@@ -262,9 +353,15 @@ fn attention_shape(
 /// gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
-    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros.
+    // The gate, after the values.
+    count += usize::from(surface.gate.is_some());
+    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros, then the turns and ticket of one that
+    // takes turns.
     if direction == AttentionDirection::BackwardDkvDq {
         count += 4 + usize::from(surface.fill);
+        if surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query) {
+            count += 2;
+        }
     }
     // A cache's lengths, before the spans, and its table or sources after them.
     if let Some(cache) = surface.cache {
@@ -280,10 +377,18 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     }
     count += usize::from(surface.query_scales) + usize::from(surface.key_scales);
     count += usize::from(surface.sinks.is_some()) + surface.carried.map_or(0, |carried| 2 + usize::from(carried.values));
+    count += prologue_operands(surface);
     if surface.bias_grads {
         count += terms;
     }
     (bias_at, count)
+}
+
+/// The operands of a query prologue (its norm's weight and its tables) or of a backward's pullback of its rotations (the
+/// tables of each side), after the initial state.
+fn prologue_operands(surface: &AttentionSurface) -> usize {
+    let prologue = surface.query_prologue.map_or(0, |prologue| usize::from(prologue.norm_eps.is_some()) + 2 * usize::from(prologue.rope.is_some()));
+    prologue + surface.rope_pullback.map_or(0, |back| 2 * (usize::from(back.query) + usize::from(back.key)))
 }
 
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
@@ -409,6 +514,45 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
             }
         }
     }
+    // The gate: its activation (0 none), each head's and kept ungated, and its scale.
+    match surface.gate {
+        None => out.push(0),
+        Some(gate) => {
+            out.push(match gate.act {
+                GateAct::Sigmoid => 1,
+                GateAct::Silu => 2,
+                GateAct::Softplus => 3,
+                GateAct::Softplus2 => 4,
+            } | (u8::from(gate.per_head) << 4) | (u8::from(gate.keeps_ungated) << 5));
+            out.extend_from_slice(&gate.scale.to_le_bytes());
+        }
+    }
+    let rope = |out: &mut Vec<u8>, rope: Rope| {
+        out.push(u8::from(rope.interleaved) | (u8::from(rope.trailing) << 1) | (u8::from(rope.rows) << 2));
+        out.extend_from_slice(&rope.rotary_dim.to_le_bytes());
+    };
+    // The query prologue: whether it norms, rotates (first) and keeps; the norm's epsilon and the rotation.
+    match surface.query_prologue {
+        None => out.push(0),
+        Some(prologue) => {
+            out.push(1 | (u8::from(prologue.norm_eps.is_some()) << 1) | (u8::from(prologue.rope.is_some()) << 2) | (u8::from(prologue.rope_first) << 3) | (u8::from(prologue.keeps) << 4));
+            if let Some(eps) = prologue.norm_eps {
+                out.extend_from_slice(&eps.to_le_bytes());
+            }
+            if let Some(r) = prologue.rope {
+                rope(out, r);
+            }
+        }
+    }
+    // The backward's pullback of its rotations: of which sides, and the rotation; then whether it is deterministic.
+    match surface.rope_pullback {
+        None => out.push(0),
+        Some(back) => {
+            out.push(1 | (u8::from(back.query) << 1) | (u8::from(back.key) << 2));
+            rope(out, back.rope);
+        }
+    }
+    out.push(u8::from(surface.deterministic));
 }
 
 fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface, XlaError> {
@@ -476,6 +620,40 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         }),
         v => return Err(wire("cache", v)),
     };
+    let gate = match cur.read_u8()? {
+        0 => None,
+        v if v >> 6 == 0 && (1..=4).contains(&(v & 15)) => {
+            let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
+            Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: v & 32 != 0, scale: cur.read_u32()? })
+        }
+        v => return Err(wire("gate", v)),
+    };
+    let rope = |cur: &mut PlanCursor<'_>| -> Result<Rope, XlaError> {
+        let v = cur.read_u8()?;
+        if v >> 3 != 0 {
+            return Err(wire("rope", v));
+        }
+        Ok(Rope { interleaved: v & 1 != 0, trailing: v & 2 != 0, rows: v & 4 != 0, rotary_dim: cur.read_u32()? })
+    };
+    let query_prologue = match cur.read_u8()? {
+        0 => None,
+        v if v & 1 == 1 && v >> 5 == 0 => Some(QueryPrologue {
+            norm_eps: if v & 2 != 0 { Some(cur.read_u32()?) } else { None },
+            rope: if v & 4 != 0 { Some(rope(cur)?) } else { None },
+            rope_first: v & 8 != 0,
+            keeps: v & 16 != 0,
+        }),
+        v => return Err(wire("query prologue", v)),
+    };
+    let rope_pullback = match cur.read_u8()? {
+        0 => None,
+        v if v & 1 == 1 && v >> 3 == 0 => Some(RopePullback { query: v & 2 != 0, key: v & 4 != 0, rope: rope(cur)? }),
+        v => return Err(wire("rope pullback", v)),
+    };
+    let deterministic = match cur.read_u8()? {
+        v @ (0 | 1) => v == 1,
+        v => return Err(wire("deterministic", v)),
+    };
     Ok(AttentionSurface {
         layout,
         heads,
@@ -494,6 +672,10 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         key_scales: flags & 128 != 0,
         rounds,
         delta: false,
+        gate,
+        query_prologue,
+        rope_pullback,
+        deterministic,
     })
 }
 
@@ -1175,8 +1357,8 @@ fn build_family_plan(
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, bias } = shape;
-            let surface = AttentionSurface { heads, bias, ..surface };
+            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback } = shape;
+            let surface = AttentionSurface { heads, bias, gate, query_prologue, rope_pullback, ..surface };
             // A fill walks every key, whatever the static mask hides.
             let walk_mask = if surface.fill { AttentionMask::Full } else { mask };
             let fill_bits = fill.map(f32::to_bits);

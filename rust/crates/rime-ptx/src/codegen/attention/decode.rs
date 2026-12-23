@@ -27,7 +27,7 @@ use crate::codegen::attention::plan::{
     AttentionScheduleKind, derive_attention_plan,
 };
 use crate::codegen::attention::{
-    AttentionMask, Carried, Sinks, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
+    AttentionMask, Carried, Gate, Sinks, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32, surface,
 };
 use crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
@@ -615,6 +615,40 @@ fn emit_decode_common_prologue(
 
 /// Puts a row's number in the 64-bit `%rd_row`, as a buffer may have more rows than 32 bits count: `first`, and for each
 /// `(count, at)` then `count` times what is there and `at` more. Overwrites `%rd_count`.
+/// Gates a merge's `sums` of the columns at `%rd_off` past the row's first (`%rd_gate_row`), each by `scale · act(gate)`
+/// (`surface::emit_gate_act`), the gate in `io_dtype`.
+fn emit_merge_gate(body: &mut Vec<String>, io_dtype: ReductionIoDType, gate: Gate, sums: &[&str]) {
+    let column = |body: &mut Vec<String>, at: String| {
+        match io_dtype {
+            ReductionIoDType::F32 => body.push(format!("ld.global.f32 %f_gx, [{at}];")),
+            ReductionIoDType::Bf16 => body.extend([
+                format!("ld.global.b16 %h0, [{at}];"),
+                "mov.b32 %r_gcv, {%h0, %h0};".into(),
+                "shl.b32 %r_gcv, %r_gcv, 16;".into(),
+                "mov.b32 %f_gx, %r_gcv;".into(),
+            ]),
+            ReductionIoDType::F16 => body.extend([format!("ld.global.b16 %h0, [{at}];"), "cvt.f32.f16 %f_gx, %h0;".into()]),
+        }
+        surface::emit_gate_act(body, gate.act, false);
+        if f32::from_bits(gate.scale) != 1.0 {
+            body.push(format!("mul.f32 %f_ga, %f_ga, 0f{:08X};", gate.scale));
+        }
+    };
+    if gate.per_head {
+        column(body, "%rd_gate_row".into());
+        for sum in sums {
+            body.push(format!("mul.f32 {sum}, {sum}, %f_ga;"));
+        }
+        return;
+    }
+    body.push("add.u64 %rd_gate_at, %rd_gate_row, %rd_off;".into());
+    let elem = io_dtype.element_bytes();
+    for (c, sum) in sums.iter().enumerate() {
+        column(body, format!("%rd_gate_at + {}", c as u32 * elem));
+        body.push(format!("mul.f32 {sum}, {sum}, %f_ga;"));
+    }
+}
+
 fn emit_row(body: &mut Vec<String>, first: &str, within: &[(&str, &str)]) {
     body.push(format!("cvt.u64.u32 %rd_row, {first};"));
     for (count, at) in within {
@@ -1195,6 +1229,8 @@ pub struct DecodeMergeSpec {
     pub heads: u32,
     pub sinks: Option<Sinks>,
     pub carried: Option<Carried>,
+    /// The output's gate (`[B, Sq, Hq, Dv|1]` in the output's type), which the merge applies as a whole forward does.
+    pub gate: Option<Gate>,
     pub accurate: bool,
     pub uses_pdl: bool,
 }
@@ -1270,6 +1306,10 @@ pub fn plan_decode_merge_with_facts(
             arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads), DimConstraint::Fixed(dv)]));
             params.push(pointer("p_cacc"));
         }
+    }
+    if let Some(gate) = spec.gate {
+        arg_specs.push(buffer(io_mask, &[batch, sq, DimConstraint::Fixed(heads), DimConstraint::Fixed(if gate.per_head { 1 } else { dv })]));
+        params.push(pointer("p_gate"));
     }
     let mut param_roles: Vec<FormalParamRole> = (0..arg_specs.len() as u8).map(FormalParamRole::DeviceArg).collect();
     params.extend([pointer("p_out"), pointer("p_lse")]);
@@ -1517,6 +1557,12 @@ pub fn emit_decode_merge_ptx_with_facts(
         emit_row_address(&mut body, "%rd_acc_base", "%rd_ptr", u64::from(dv * 4));
         body.push(format!("ld.shared.f32 %f_cw, [%r_smem_base + {}];", splits * 4));
     }
+    if let Some(gate) = spec.gate {
+        // The gate's row: `[B, Sq, Hq, Dv|1]`.
+        emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&heads.to_string(), "%r_h")]);
+        body.extend(["ld.param.u64 %rd_ptr, [p_gate];".into(), "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into()]);
+        emit_row_address(&mut body, "%rd_gate_row", "%rd_ptr", u64::from(if gate.per_head { 1 } else { dv } * elem_bytes));
+    }
 
     // Each thread sums some columns over the splits, whose loads for it are under way several at a time. A split of
     // weight 0 may hold anything.
@@ -1565,6 +1611,9 @@ pub fn emit_decode_merge_ptx_with_facts(
         }
     }
     body.extend([format!("mul.wide.u32 %rd_off, %r_d, {};", width * elem_bytes), "add.u64 %rd_ptr, %rd_out_base, %rd_off;".into()]);
+    if let Some(gate) = spec.gate {
+        emit_merge_gate(&mut body, spec.io_dtype, gate, &sums[..width as usize]);
+    }
     match spec.io_dtype {
         _ if !vec4 => emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_a0", spec.io_dtype),
         ReductionIoDType::F32 => body.push("st.global.v4.f32 [%rd_ptr], {%f_a0, %f_a1, %f_a2, %f_a3};".into()),
@@ -1603,6 +1652,15 @@ pub fn emit_decode_merge_ptx_with_facts(
         PtxRegDecl::bank(PtxType::F32, "%f_w", loads),
         PtxRegDecl::named(PtxType::F32, &(0..loads).flat_map(|j| (0..4).map(move |c| format!("%f_v{j}_{c}"))).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>()),
     ];
+    let mut reg_decls = reg_decls;
+    if spec.gate.is_some() {
+        reg_decls.extend([
+            PtxRegDecl::named(PtxType::F32, &["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gt0", "%f_gt1", "%f_gt2"]),
+            PtxRegDecl::named(PtxType::B32, &["%r_gcv"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_gate_row", "%rd_gate_at"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_gz"]),
+        ]);
+    }
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),
         params: planned.params.clone(),
@@ -1709,6 +1767,7 @@ mod plan_only_tests {
             heads: 8,
             sinks: Some(Sinks::Query),
             carried: Some(Carried { values: true }),
+            gate: None,
             accurate: false,
             uses_pdl: false,
         };

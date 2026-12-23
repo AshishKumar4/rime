@@ -285,6 +285,7 @@ fn decoding_is_attention_whole_and_in_parts() {
         heads: heads as u32,
         sinks: None,
         carried: None,
+        gate: None,
         accurate: false,
         uses_pdl: false,
     })
@@ -1312,6 +1313,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 heads: HQ as u32,
                 sinks: case.sinks,
                 carried: case.carried,
+                gate: None,
                 accurate: false,
                 uses_pdl: false,
             })

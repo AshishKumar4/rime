@@ -195,6 +195,7 @@ impl Stage4AttentionPlan {
                 heads: self.num_q_heads,
                 sinks: self.merge_sinks,
                 carried: self.merge_carried,
+                gate: None,
                 accurate: self.accurate,
                 uses_pdl: self.uses_pdl,
             }),

@@ -2646,6 +2646,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             heads: num_q_heads,
             sinks: None,
             carried: None,
+            gate: None,
             accurate,
             uses_pdl,
         })
