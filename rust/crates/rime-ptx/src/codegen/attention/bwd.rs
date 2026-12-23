@@ -1743,7 +1743,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
 /// Emits swizzled 2-row (`row0 = %r_local_q`, `row1 = %r_local_q + 8`) BF16/F16 SMEM pair store
 /// from Table-139 4-lane fragment registers (`%f_v{r0..r0+3}` for every 8-col group `g in 0..s_groups`).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn emit_two_row_fragment_store_smem(
     body: &mut Vec<String>,
     dtype: MmaDType,
@@ -1974,13 +1973,13 @@ fn emit_two_row_bwd_p_and_ds_stage(
 
 /// Emits Table-139 2-row global store or atomic-add (`is_atomic`) of `[rows, width]` registers: rows from token `row0` on
 /// of head `bh` (flattened; `head` of batch row `%r_batch` for `[B, S, H, D]`) of `side`, a warp's `d_groups` groups of 8
-/// columns from column `first` on (its column group's part, `WarpGrid::parts`).
+/// columns from column `col0` on (its column group's part, `WarpGrid::parts`).
 #[allow(clippy::too_many_arguments)]
 fn emit_two_row_matrix_write(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     side: Side,
-    (width, first, d_groups): (u32, u32, u32),
+    (width, col0, d_groups): (u32, u32, u32),
     base_ptr_reg: &str,
     heads: (&str, &str),
     (seq_reg, row0_tok_reg): (&str, &str),
@@ -2004,7 +2003,7 @@ fn emit_two_row_matrix_write(
         surface::emit_row_address(body, spec, side, "%rd_out", base_ptr_reg, ("%r_row_cur", seq_reg), heads, 4 * width);
         for g in 0..d_groups {
             body.extend([
-                format!("add.u32 %r_col_cur, %r_col_base, {};", first + g * 8),
+                format!("add.u32 %r_col_cur, %r_col_base, {};", col0 + g * 8),
                 "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
                 "add.u64 %rd_ptr, %rd_out, %rd_off;".into(),
                 format!("{op} [%rd_ptr], {reg_prefix}{};", g * 4 + first),
