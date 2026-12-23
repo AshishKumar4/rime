@@ -558,6 +558,7 @@ fn build_stage4_gemm_abi_and_params(
         scalar_rules,
         arg_specs,
         ret_specs,
+        scratch_specs: Vec::new(),
         allowed_aliases,
         zeroed_ret_indices,
         required_block: [plan.threads_per_block, 1, 1],

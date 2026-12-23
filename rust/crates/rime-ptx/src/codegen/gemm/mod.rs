@@ -439,6 +439,7 @@ fn build_gemm_formal_abi(
             ],
             same_dtype_as_arg: None,
         }],
+        scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
         required_block: [threads_per_block, 1, 1],
