@@ -1727,6 +1727,16 @@ private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaF
   cases b <;> decide
 
 @[step]
+private theorem key_tile_sets_spec (family : codegen.legalize.NvidiaIsaFamily) (stages staged : Std.U32) :
+    codegen.attention.plan.key_tile_sets family stages staged ⦃ n => n.val = keyTileSets family stages.val staged.val ⦄ := by
+  unfold codegen.attention.plan.key_tile_sets
+  by_cases h : staged > 0#u32
+  · have h' : 0 < staged.val := by scalar_tac
+    cases family <;> simp [keyTileSets, h, h']
+  · have h' : ¬ 0 < staged.val := by scalar_tac
+    cases family <;> simp [keyTileSets, h, h']
+
+@[step]
 private theorem compute_prefill_smem_for_cfg_spec
     (cfg : codegen.attention.plan.PrefillTileConfig)
     (local_q local_kv local_dv pv_k : Std.U32)
@@ -1783,103 +1793,96 @@ private theorem compute_prefill_smem_for_cfg_spec
                 | some v5 =>
                   have hv5 := attn_u32_checked_add_some ha_kv
                   dsimp only
-                  -- The bytes each key lands past the stage's tiles.
-                  cases hm_st : U32.checked_mul local_kv cfg.staged_key_bytes with
+                  apply WP.spec_bind (checked_align_up_spec v5 1024#u32)
+                  intro o6 ho6
+                  cases o6 with
                   | none => simp only [WP.spec_ok]
-                  | some vs =>
-                    have hvs := attn_u32_checked_mul_some hm_st
-                    dsimp only
-                    cases ha_st : U32.checked_add v5 vs with
+                  | some v6 =>
+                    obtain ⟨_, _, h6a, h6b, h6c⟩ := ho6
+                    have h1024 : (1024#u32 : U32).val = 1024 := by decide
+                    rw [h1024] at h6b h6c
+                    have hv6_eq : v6.val = alignUp1024 v5.val := alignUp1024_eq_of_bounds h6a h6b h6c
+                    have hkv_eq :
+                        v6.val = alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
+                                              tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
+                      rw [hv6_eq, hv5, ho2, ho4]
+                    -- The sets of tiles, then each stage's area of the bytes its keys land in.
+                    step as ⟨sets, hsets⟩
+                    cases hm8 : U32.checked_mul v6 sets with
                     | none => simp only [WP.spec_ok]
-                    | some vk =>
-                      have hvk := attn_u32_checked_add_some ha_st
+                    | some v8 =>
+                      have hv8 := attn_u32_checked_mul_some hm8
                       dsimp only
-                      apply WP.spec_bind (checked_align_up_spec vk 1024#u32)
-                      intro o6 ho6
-                      cases o6 with
+                      cases hm_st : U32.checked_mul local_kv cfg.staged_key_bytes with
                       | none => simp only [WP.spec_ok]
-                      | some v6 =>
-                        obtain ⟨_, _, h6a, h6b, h6c⟩ := ho6
-                        have h1024 : (1024#u32 : U32).val = 1024 := by decide
-                        rw [h1024] at h6b h6c
-                        have hv6_eq : v6.val = alignUp1024 vk.val := alignUp1024_eq_of_bounds h6a h6b h6c
-                        have hkv_eq :
-                            v6.val = alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
-                                                  tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val) +
-                                                  local_kv.val * cfg.staged_key_bytes.val) := by
-                          rw [hv6_eq, hvk, hv5, hvs, ho2, ho4]
-                        have htail :
-                            (match U32.checked_mul v6 cfg.stages with
-                             | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                             | some v8 =>
-                               match U32.checked_add v8 val with
-                               | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                               | some v9 =>
-                                 match U32.checked_mul cfg.stages 16#u32 with
-                                 | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                 | some v11 =>
-                                   match U32.checked_add v11 128#u32 with
-                                   | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                   | some v12 => do
-                                     let o13 ← codegen.ir.checked_align_up v12 1024#u32
-                                     match o13 with
-                                     | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                     | some v13 =>
-                                       match U32.checked_add v9 v13 with
-                                       | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                                       | some v14 => ok (core.result.Result.Ok v14)) ⦃ r =>
-                              match r with
-                              | .Err _ => True
-                              | .Ok smem =>
-                                prefillSmemBytesMin cfg.family false cfg.dtype
-                                  local_q.val local_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val
-                                    cfg.staged_key_bytes.val (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ smem.val ⦄ := by
-                          cases hm8 : U32.checked_mul v6 cfg.stages with
-                           | none => simp only [WP.spec_ok]
-                           | some v8 =>
-                            have hv8 := attn_u32_checked_mul_some hm8
+                      | some vs =>
+                        have hvs := attn_u32_checked_mul_some hm_st
+                        dsimp only
+                        apply WP.spec_bind (checked_align_up_spec vs 1024#u32)
+                        intro oa hoa
+                        cases oa with
+                        | none => simp only [WP.spec_ok]
+                        | some va =>
+                          obtain ⟨_, _, ha1, ha2, ha3⟩ := hoa
+                          rw [h1024] at ha2 ha3
+                          have hva : va.val = alignUp1024 vs.val := alignUp1024_eq_of_bounds ha1 ha2 ha3
+                          dsimp only
+                          cases hmt : U32.checked_mul va cfg.stages with
+                          | none => simp only [WP.spec_ok]
+                          | some vt =>
+                            have hvt := attn_u32_checked_mul_some hmt
                             dsimp only
-                            cases ha9 : U32.checked_add v8 val with
+                            cases hak : U32.checked_add v8 vt with
                             | none => simp only [WP.spec_ok]
-                            | some v9 =>
-                              have hv9 := attn_u32_checked_add_some ha9
+                            | some vk =>
+                              have hvk := attn_u32_checked_add_some hak
                               dsimp only
-                              cases hm11 : U32.checked_mul cfg.stages 16#u32 with
+                              have htiles :
+                                  v8.val = keyTileSets cfg.family cfg.stages.val cfg.staged_key_bytes.val *
+                                    alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
+                                      tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
+                                rw [hv8, hkv_eq, hsets, Nat.mul_comm (alignUp1024 _)]
+                              have hstaged : vt.val = cfg.stages.val * alignUp1024 (local_kv.val * cfg.staged_key_bytes.val) := by
+                                rw [hvt, hva, hvs, Nat.mul_comm (alignUp1024 _)]
+                              cases ha9 : U32.checked_add vk val with
                               | none => simp only [WP.spec_ok]
-                              | some v11 =>
-                                have hv11 := attn_u32_checked_mul_some hm11
-                                have h16 : (16#u32 : U32).val = 16 := by decide
-                                rw [h16] at hv11
+                              | some v9 =>
+                                have hv9 := attn_u32_checked_add_some ha9
                                 dsimp only
-                                cases ha12 : U32.checked_add v11 128#u32 with
+                                cases hm11 : U32.checked_mul cfg.stages 16#u32 with
                                 | none => simp only [WP.spec_ok]
-                                | some v12 =>
-                                  have hv12 := attn_u32_checked_add_some ha12
-                                  have h128 : (128#u32 : U32).val = 128 := by decide
-                                  rw [h128] at hv12
+                                | some v11 =>
+                                  have hv11 := attn_u32_checked_mul_some hm11
+                                  have h16 : (16#u32 : U32).val = 16 := by decide
+                                  rw [h16] at hv11
                                   dsimp only
-                                  apply WP.spec_bind (checked_align_up_spec v12 1024#u32)
-                                  intro o13 ho13
-                                  cases o13 with
+                                  cases ha12 : U32.checked_add v11 128#u32 with
                                   | none => simp only [WP.spec_ok]
-                                  | some v13 =>
-                                    obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
-                                    rw [h1024] at h13b h13c
-                                    have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
-                                      rw [← hv11, ← hv12]
-                                      exact alignUp1024_eq_of_bounds h13a h13b h13c
+                                  | some v12 =>
+                                    have hv12 := attn_u32_checked_add_some ha12
+                                    have h128 : (128#u32 : U32).val = 128 := by decide
+                                    rw [h128] at hv12
                                     dsimp only
-                                    cases ha14 : U32.checked_add v9 v13 with
+                                    apply WP.spec_bind (checked_align_up_spec v12 1024#u32)
+                                    intro o13 ho13
+                                    cases o13 with
                                     | none => simp only [WP.spec_ok]
-                                    | some v14 =>
-                                      have hv14 := attn_u32_checked_add_some ha14
-                                      simp only [WP.spec_ok]
-                                      unfold prefillSmemBytesMin
+                                    | some v13 =>
+                                      obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
+                                      rw [h1024] at h13b h13c
+                                      have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
+                                        rw [← hv11, ← hv12]
+                                        exact alignUp1024_eq_of_bounds h13a h13b h13c
                                       dsimp only
-                                      simp only [Bool.false_eq_true, ↓reduceIte]
-                                      rw [hv8, Nat.mul_comm v6.val cfg.stages.val, hkv_eq] at hv9
-                                      omega
-                        exact htail
+                                      cases ha14 : U32.checked_add v9 v13 with
+                                      | none => simp only [WP.spec_ok]
+                                      | some v14 =>
+                                        have hv14 := attn_u32_checked_add_some ha14
+                                        simp only [WP.spec_ok]
+                                        unfold prefillSmemBytesMin
+                                        dsimp only
+                                        simp only [Bool.false_eq_true, ↓reduceIte]
+                                        omega
       · simp only [↓reduceIte]
         have hpvk_eq : pv_k.val = cfg.block_kv.val := by
           rw [hisbwd] at hpvk
