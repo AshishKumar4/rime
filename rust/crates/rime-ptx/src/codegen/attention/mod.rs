@@ -29,7 +29,7 @@ pub use decode::{
 pub use plan::{
     ATTENTION_MAX_STAGES, AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
-    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile,
+    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources,
     validate_paged_kv_alignment, validate_prefill_tiles, walks_one_key_tile,
@@ -232,7 +232,7 @@ impl AttentionCodegenSpec {
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
     /// other `dK` and `dQ`. A backward of the queries alone holds neither.
     pub(super) fn splits_key_gradients(&self) -> bool {
-        matches!(backward_columns(self.block_kv, self.head_dim, self.value_dim, !self.surface.dq_only), Some((_, true)))
+        splits_key_tile(self.block_kv, self.head_dim, self.value_dim, !self.surface.dq_only)
     }
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).

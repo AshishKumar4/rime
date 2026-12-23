@@ -1130,8 +1130,14 @@ pub const fn owns_probability_tile(
     keeps: bool,
 ) -> bool {
     let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let split = matches!(backward_columns(block_kv, head_dim, value_dim, key_grads), Some((_, true)));
-    keeps && key_grads && blackwell && !split
+    keeps && key_grads && blackwell && !splits_key_tile(block_kv, head_dim, value_dim, key_grads)
+}
+
+/// Blackwell backward: whether each tile of keys takes two CTAs, where the gradients of its keys and values and its
+/// scratch (`max(block_kv, head_dim)` columns) pass the 512 columns of tensor memory.
+pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> bool {
+    let tail = if block_kv >= head_dim { block_kv } else { head_dim };
+    key_grads && head_dim as u64 + value_dim as u64 + tail as u64 > 512
 }
 
 pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> Option<(u32, bool)> {
@@ -1139,16 +1145,9 @@ pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_
     if !key_grads {
         return Some((tail, false));
     }
-    let grads = match head_dim.checked_add(value_dim) {
-        Some(v) => v,
-        None => return None,
-    };
-    let whole = match grads.checked_add(tail) {
-        Some(v) => v,
-        None => return None,
-    };
-    if whole <= 512 {
-        return Some((whole, false));
+    if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
+        // At most 512 columns, so no sum overflows.
+        return Some((head_dim + value_dim + tail, false));
     }
     let wider = if head_dim >= value_dim { head_dim } else { value_dim };
     match wider.checked_add(tail) {
@@ -1594,10 +1593,10 @@ fn pick_prefill_kv(
             try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities)?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, false) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, false)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1609,7 +1608,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    false,
+                    req.keeps_probabilities,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),
