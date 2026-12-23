@@ -173,6 +173,40 @@ impl Index {
     }
 }
 
+/// One of a family's extents as its own buffers state it: dimension `dim` of argument `arg`, over `div`
+/// (a gated pair's output columns half its matrix's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Extent {
+    pub arg: u8,
+    pub dim: u8,
+    pub div: u16,
+}
+
+impl Extent {
+    pub const fn of(arg: u8, dim: u8) -> Self {
+        Self { arg, dim, div: 1 }
+    }
+
+    /// The extent itself as a formal dimension.
+    pub const fn whole(self) -> DimConstraint {
+        self.runs(1)
+    }
+
+    /// Its runs of `span`, each one value (`ceil(extent / span)`).
+    pub const fn runs(self, span: u16) -> DimConstraint {
+        let (arg, dim) = (self.arg, self.dim);
+        match (self.div, span) {
+            (1, 1) => DimConstraint::EqArgDim { arg, dim },
+            (div, 1) => DimConstraint::DivArgDim { arg, dim, div },
+            (div, span) => DimConstraint::CeilDivArgDim {
+                arg,
+                dim,
+                div: div * span,
+            },
+        }
+    }
+}
+
 /// A side operand: its storage type and where its value of an element lies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Side {
@@ -440,12 +474,12 @@ impl Program {
         builder.finish()
     }
 
-    /// Each side operand's formal buffer, its dimensions the family's extents': the rows' and the
-    /// columns' as `(argument, dimension)` of its own buffers, a group's as it states its groups' count.
+    /// Each side operand's formal buffer, its dimensions the family's extents': the rows' and the columns'
+    /// where its own buffers state them (`Extent`), a group's as it states its groups' count.
     pub fn side_specs(
         &self,
-        rows: (u8, u8),
-        cols: (u8, u8),
+        rows: Extent,
+        cols: Extent,
         groups: DimConstraint,
     ) -> Vec<FormalBufferSpec> {
         self.sides
@@ -456,18 +490,13 @@ impl Program {
                 if index.group {
                     spanned.push(groups);
                 }
-                for (axis, (arg, dim)) in [(index.row, rows), (index.col, cols)] {
+                for (axis, extent) in [(index.row, rows), (index.col, cols)] {
                     match axis {
                         Axis::Broadcast => {}
-                        Axis::Block(1) => spanned.push(DimConstraint::EqArgDim { arg, dim }),
+                        Axis::Block(span) => spanned.push(extent.runs(span)),
                         Axis::Periodic(period) => {
                             spanned.push(DimConstraint::Fixed(u32::from(period)))
                         }
-                        Axis::Block(span) => spanned.push(DimConstraint::CeilDivArgDim {
-                            arg,
-                            dim,
-                            div: span,
-                        }),
                     }
                 }
                 if spanned.is_empty() {
@@ -851,7 +880,7 @@ mod tests {
         let normed = b.binary(Binary::Mul, scaled, weight).unwrap();
         b.output(normed, Dtype::Bf16).unwrap();
         let program = b.finish().unwrap();
-        let specs = program.side_specs((0, 0), (0, 1), DimConstraint::AnyPos);
+        let specs = program.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos);
         assert_eq!(specs[0].rank, Some(2));
         assert_eq!(
             specs[0].dims[1],
@@ -889,7 +918,7 @@ mod tests {
         let kept = b.select(mask, scaled, zero).unwrap();
         b.output(kept, Dtype::Bf16).unwrap();
         let program = b.finish().unwrap();
-        let specs = program.side_specs((0, 0), (0, 1), DimConstraint::AnyPos);
+        let specs = program.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos);
         assert_eq!(
             (specs[0].rank, specs[0].dims[0]),
             (Some(1), DimConstraint::Fixed(2048))

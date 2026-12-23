@@ -43,9 +43,13 @@ const SCRATCH_PREDICATE: &str = "%hkq";
 const INDEX: &str = "%hkr";
 const ADDRESS: &str = "%hkd";
 const HALF: &str = "%hkh";
+/// A family's side addresses and further outputs' addresses where it names them in the programs' namespace
+/// (`gemm::hooked`).
+const SIDE_ADDRESS: &str = "%hks";
+const OUTPUT_ADDRESS: &str = "%hko";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 7] = [
+const BANKS: [(&str, PtxType); 9] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -53,6 +57,8 @@ const BANKS: [(&str, PtxType); 7] = [
     (INDEX, PtxType::U32),
     (ADDRESS, PtxType::U64),
     (HALF, PtxType::B16),
+    (SIDE_ADDRESS, PtxType::U64),
+    (OUTPUT_ADDRESS, PtxType::U64),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body

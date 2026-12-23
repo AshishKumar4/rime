@@ -10,11 +10,12 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
-    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
+    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_hooked,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
     emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
 };
+use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
@@ -288,6 +289,9 @@ pub struct Stage4GemmPlan {
     pub b_kn: bool,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
+    /// The element program a grouped GEMM's epilogue runs (`rime_ptx::codegen::hooks`), its composite's
+    /// `hook` attribute (`Program::canonical`).
+    pub hook: Option<Program>,
 }
 
 impl Stage4GemmPlan {
@@ -304,6 +308,9 @@ impl Stage4GemmPlan {
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
+        if self.hook.is_some() && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
+            return Err("a GEMM hook program runs in rime.grouped_gmm alone".into());
+        }
         validate_out_tensor_scale(
             self.req.kind,
             self.req.output_dtype,
@@ -559,7 +566,7 @@ impl Stage4GemmPlan {
                 },
                 facts,
             ),
-            GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_with_facts(
+            GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_hooked(
                 GroupedGemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -569,6 +576,7 @@ impl Stage4GemmPlan {
                     round_pre_act: self.round_pre_act,
                 },
                 facts,
+                self.hook.as_ref(),
             ),
             GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
@@ -678,7 +686,7 @@ impl Stage4GemmPlan {
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
         ) && self.req.requested_splits != 0;
-        let has_v016_ext = self.input_tiled_scales || gemm_rpa || gemm_splits;
+        let has_v016_ext = self.input_tiled_scales || gemm_rpa || gemm_splits || self.hook.is_some();
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
             out.push(self.epilogue_scales.to_mask());
@@ -686,10 +694,19 @@ impl Stage4GemmPlan {
             if has_v016_ext {
                 let flags = u8::from(self.input_tiled_scales)
                     | (u8::from(gemm_rpa) << 1)
-                    | (u8::from(gemm_splits) << 2);
+                    | (u8::from(gemm_splits) << 2)
+                    | (u8::from(self.hook.is_some()) << 3);
                 out.push(flags);
                 if gemm_splits {
                     out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
+                }
+                if let Some(program) = &self.hook {
+                    // The element program as its canonical text, its length first.
+                    let text = program.canonical();
+                    let length = u32::try_from(text.len())
+                        .map_err(|_| XlaError::Wire("a GEMM hook program past 4 GiB".into()))?;
+                    out.extend_from_slice(&length.to_le_bytes());
+                    out.extend_from_slice(text.as_bytes());
                 }
             }
         }
@@ -747,6 +764,7 @@ impl Stage4GemmPlan {
                 (ReductionIoDType::F32, false, 0, false, false)
             }
         };
+        let mut hook = None;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -758,7 +776,7 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 || (flags & !0x07) != 0 {
+                if flags == 0 || (flags & !0x0f) != 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
@@ -793,6 +811,16 @@ impl Stage4GemmPlan {
                         ));
                     }
                     requested_splits = rs;
+                }
+                if (flags & 0x08) != 0 {
+                    let length = cur.read_u32()? as usize;
+                    let bytes = (0..length).map(|_| cur.read_u8()).collect::<Result<Vec<u8>, _>>()?;
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| XlaError::Wire("a GEMM hook program not UTF-8".into()))?;
+                    hook = Some(
+                        Program::parse(&text)
+                            .map_err(|error| XlaError::Wire(format!("unreadable GEMM hook program: {error}")))?,
+                    );
                 }
                 (flags & 0x01) != 0
             } else {
@@ -844,6 +872,7 @@ impl Stage4GemmPlan {
             b_kn,
             epilogue_scales,
             input_tiled_scales,
+            hook,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -923,6 +952,15 @@ fn build_gemm_plan(
     let plan = match kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
             let accurate = attrs.take_bool("accurate", false)?;
+            // A grouped GEMM's element program (`hooks::Program::canonical`), read through its Builder.
+            let hook = match attrs.take_str("hook")? {
+                Some(text) if matches!(kind, GemmKernelKind::GroupedGmm) => match Program::parse(text) {
+                    Ok(program) => Some(program),
+                    Err(error) => return Ok(Err(format!("unreadable GEMM hook program: {error}"))),
+                },
+                Some(_) => return Ok(Err("a GEMM hook program runs in rime.grouped_gmm alone".into())),
+                None => None,
+            };
             let scale_mode = match attrs.take_str("scale_mode")? {
                 Some(s) => match GemmScaleMode::from_str_name(s) {
                     Ok(sm) => sm,
@@ -1278,6 +1316,7 @@ fn build_gemm_plan(
                 b_kn,
                 epilogue_scales,
                 input_tiled_scales,
+                hook,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1456,6 +1495,7 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hook: None,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1597,6 +1637,7 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hook: None,
             }
         }
         GemmKernelKind::LinearCe => {
@@ -1670,6 +1711,7 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hook: None,
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -1726,6 +1768,7 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hook: None,
             }
         }
     };

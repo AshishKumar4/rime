@@ -13,6 +13,7 @@
 pub mod epilogue;
 pub mod gemv;
 pub mod grouped;
+pub mod hooked;
 pub mod hooks;
 pub mod linear_ce;
 pub mod persistent;
@@ -34,7 +35,8 @@ pub use epilogue::{
     GemmEpilogueScales, derive_gemm_plan_for_layout, validate_gemm_round_pre_act,
 };
 pub use grouped::{
-    GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
+    GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_hooked, emit_grouped_gmm_ptx_with_facts,
+    emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts,
 };
 pub use hooks::{
@@ -7284,6 +7286,109 @@ mod tests {
         );
         let got_mg = crate::codegen::rows::ptx_eval::read_bf16s(&res_mg.buffers[1]);
         assert_eq!(got_mg[0], 0.46484375f32, "splitk_gemv_merge post-act BF16 round");
+    }
+
+    #[test]
+    fn a_grouped_gemm_runs_its_element_program_at_every_element_behavioral_ptx_eval() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index, Unary};
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
+        };
+
+        // silu(acc + bias[g, col]) as the output, the biased sum rounded to bf16 a further output.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let bias = b.side(Dtype::F32, Index { group: true, ..Index::COL }).unwrap();
+        let sum = b.binary(Binary::Add, acc, bias).unwrap();
+        let act = b.unary(Unary::Silu, sum).unwrap();
+        b.output(act, Dtype::F32).unwrap();
+        b.output(sum, Dtype::Bf16).unwrap();
+        let program = b.finish().unwrap();
+
+        let base = base_stage4_req();
+        let mut sm80_2cta = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        sm80_2cta.multiprocessors = 2;
+        let (m_out, n, k, groups) = (24u32, 16u32, 32u32, 2u32);
+        let kernel = emit_grouped_gmm_ptx_hooked(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm80,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    m: m_out,
+                    n,
+                    k,
+                    groups,
+                    uses_pdl: false,
+                    accurate: true,
+                    ..base
+                },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm80_2cta,
+            Some(&program),
+        )
+        .unwrap();
+        let grid_x = match kernel.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(count) => count,
+            _ => 1,
+        };
+        let a: Vec<f32> = (0..(m_out * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
+            .collect();
+        let w: Vec<f32> = (0..(groups * n * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 9) as f32 - 4.0) * 0.25)))
+            .collect();
+        let bias: Vec<f32> = (0..(groups * n) as usize).map(|i| (i as f32) * 0.125 - 1.0).collect();
+        let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [grid_x, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_hook_s0", ParamVal::Buf(4)),
+                ("p_hook_o1", ParamVal::Buf(5)),
+            ],
+            vec![
+                bf16_bytes(&a),
+                bf16_bytes(&w),
+                offsets,
+                f32_bytes(&vec![999.0; (m_out * n) as usize]),
+                f32_bytes(&bias),
+                vec![0u8; (2 * m_out * n) as usize],
+            ],
+        );
+        let (out, sums) = (read_f32s(&res.buffers[3]), read_bf16s(&res.buffers[5]));
+        for r in 0..m_out as usize {
+            let g = usize::from(r >= 10);
+            for c in 0..n as usize {
+                let mut acc = 0.0f64;
+                for kk in 0..k as usize {
+                    acc += f64::from(a[r * k as usize + kk]) * f64::from(w[(g * n as usize + c) * k as usize + kk]);
+                }
+                let sum = acc + f64::from(bias[g * n as usize + c]);
+                let want = sum / (1.0 + (-sum).exp());
+                let got = f64::from(out[r * n as usize + c]);
+                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
+                let kept = f64::from(sums[r * n as usize + c]);
+                assert!((kept - sum).abs() <= 1e-2 * sum.abs().max(1.0), "({r}, {c}) sum: {kept} != {sum}");
+            }
+        }
     }
 
     #[test]

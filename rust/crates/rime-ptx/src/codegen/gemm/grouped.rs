@@ -36,6 +36,9 @@ use crate::codegen::gemm::epilogue::{
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
+use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked};
+use crate::codegen::gemm::plan::GemmEpilogue;
+use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
@@ -212,6 +215,7 @@ fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
+    hook: Option<&Program>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let req = spec.req;
     let w_n_dim: u8 = if spec.b_kn { 2 } else { 1 };
@@ -521,6 +525,22 @@ fn build_gmm_abi_and_params(
         ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
         ScalarParamRule::EqArgDim { arg: if has_gather { gather_arg_idx } else { 0 }, dim: 0 },
     ]);
+    let mut ret_specs = ret_specs;
+    if let Some(program) = hook {
+        // The element program's sides and further outputs over the output's `[M_out, N_out]` and the groups.
+        let rows = Extent::of(if has_gather { gather_arg_idx } else { 0 }, 0);
+        let cols = Extent { arg: 1, dim: w_n_dim, div: if is_gated { 2 } else { 1 } };
+        Hooked::new(program).declare(
+            &mut Declared {
+                params: &mut params,
+                param_roles: &mut param_roles,
+                scalar_rules: &mut scalar_rules,
+                arg_specs: &mut arg_specs,
+                ret_specs: &mut ret_specs,
+            },
+            Extents { rows, cols, groups: DimConstraint::EqArgDim { arg: 1, dim: 0 } },
+        );
+    }
 
     let abi = FormalKernelAbi {
         param_roles,
@@ -545,6 +565,49 @@ fn build_gmm_abi_and_params(
     Ok((params, abi))
 }
 
+/// One element of a grouped product's epilogue: the element program where the call gives one (`hook`, its
+/// lanes the accumulator or a gated pair's two, then the element's initial accumulator where accumulating),
+/// else the fused epilogue the request names; the FP32 register the kernel stores.
+#[allow(clippy::too_many_arguments)]
+fn grouped_element(
+    body: &mut Vec<String>,
+    spec: GroupedGemmSpec,
+    hook: Option<&Hooked<'_>>,
+    lanes: &[&str],
+    element: Element<'_>,
+    bias_ptr: Option<&str>,
+    res_ptr: Option<&str>,
+    acc_in_ptr: Option<&str>,
+) -> String {
+    let req = spec.req;
+    match (hook, lanes) {
+        (Some(hooked), _) => {
+            let out = hooked.element(body, lanes, element, req.accurate);
+            if acc_in_ptr.is_some() {
+                emit_epilogue_elem_f32(
+                    body, &out, GemmEpilogue::Plain, req.output_dtype, req.accurate, None, None, acc_in_ptr,
+                    element.row, element.col, element.cols,
+                );
+            }
+            out
+        }
+        (None, [gate, up]) => {
+            emit_gated_pair_f32(
+                body, req.epilogue, req.output_dtype, gate, up, "%f_ep_tmp", spec.round_pre_act, req.accurate,
+            );
+            "%f_ep_tmp".into()
+        }
+        (None, _) => {
+            let reg = lanes.first().copied().unwrap_or("%f_ep_tmp");
+            emit_epilogue_elem_f32(
+                body, reg, req.epilogue, req.output_dtype, req.accurate, bias_ptr, res_ptr, acc_in_ptr,
+                element.row, element.col, element.cols,
+            );
+            reg.to_string()
+        }
+    }
+}
+
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`) `tcgen05.mma.cta_group::{1,2}` + double-buffered
 /// TMEM + 3D TMA `W[G, N, K]` + 2D TMA / gathered core-matrix `A` MoE grouped GEMM (`gmm`).
 fn build_gmm_blackwell(
@@ -565,7 +628,9 @@ fn build_gmm_hopper(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
+    let hooked = hook.map(Hooked::new);
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
@@ -685,6 +750,9 @@ fn build_gmm_hopper(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    if let Some(hooked) = &hooked {
+        hooked.loads(&mut body);
+    }
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -1094,17 +1162,12 @@ fn build_gmm_hopper(
                     &mut body, &format!("%f{gi}"), &format!("%f{ui}"),
                     "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
                 );
-                emit_gated_pair_f32(
-                    &mut body,
-                    req.epilogue,
-                    req.output_dtype,
-                    &format!("%f{gi}"),
-                    &format!("%f{ui}"),
-                    "%f_ep_tmp",
-                    spec.round_pre_act,
-                    req.accurate,
+                let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
+                let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                let out = grouped_element(
+                    &mut body, spec, hooked.as_ref(), &[&gate, &up], element, None, None, None,
                 );
-                emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
             }
         } else {
@@ -1122,11 +1185,11 @@ fn build_gmm_hopper(
                 emit_apply_epilogue_input_scales_f32(
                     &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                 );
-                emit_epilogue_elem_f32(
-                    &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                    bias_ptr, res_ptr, acc_in_ptr, rreg, "%r_gcol", "%r_ldo",
+                let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                let out = grouped_element(
+                    &mut body, spec, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
                 );
-                emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
             }
         }
@@ -1229,7 +1292,9 @@ fn build_gmm_mma_sync(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
+    let hooked = hook.map(Hooked::new);
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
@@ -1330,6 +1395,9 @@ fn build_gmm_mma_sync(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    if let Some(hooked) = &hooked {
+        hooked.loads(&mut body);
+    }
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -1784,17 +1852,13 @@ fn build_gmm_mma_sync(
                         spec.epilogue_scales,
                         b_col_ptr,
                     );
-                    emit_gated_pair_f32(
-                    &mut body,
-                    req.epilogue,
-                    req.output_dtype,
-                    &format!("%f{gi}"),
-                    &format!("%f{ui}"),
-                    "%f_ep_tmp",
-                    spec.round_pre_act,
-                    req.accurate,
-                );
-                    emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                    let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
+                    let element =
+                        Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                    let out = grouped_element(
+                        &mut body, spec, hooked.as_ref(), &[&gate, &up], element, None, None, None,
+                    );
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
                 }
             } else {
@@ -1816,11 +1880,12 @@ fn build_gmm_mma_sync(
                         spec.epilogue_scales,
                         b_col_ptr,
                     );
-                    emit_epilogue_elem_f32(
-                        &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                        bias_ptr, res_ptr, acc_in_ptr, rreg, "%r_gcol", "%r_ldo",
+                    let element =
+                        Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                    let out = grouped_element(
+                        &mut body, spec, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
                     );
-                    emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
                 }
             }
@@ -2598,6 +2663,29 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    emit_grouped_gmm_ptx_hooked(spec, facts, None)
+}
+
+/// Emits a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel whose epilogue runs `hook` at each element where
+/// given (`codegen::hooks`): its lanes the accumulator, or a gated pair's gate and up (the request's gated
+/// epilogue naming the pair alone), its sides and further outputs the kernel's (`gemm::hooked`), in place of
+/// the fused epilogue the request names, which is then `Plain` or a gated pair's.
+pub fn emit_grouped_gmm_ptx_hooked(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hook: Option<&Program>,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    if let Some(program) = hook {
+        let gated = spec.req.epilogue.is_gated_packed();
+        let lanes = if gated { 2 } else { 1 };
+        if program.lanes() != lanes || !(gated || spec.req.epilogue == GemmEpilogue::Plain) {
+            return Err(EmitError::Internal(format!(
+                "a grouped GEMM's element program reads {} lanes beside its {:?} epilogue, which hands it {lanes}",
+                program.lanes(),
+                spec.req.epilogue,
+            )));
+        }
+    }
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || facts.target_sm != spec.target_sm
@@ -2636,8 +2724,12 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     } else {
         String::new()
     };
+    // A program's identity in its kernel's name: its canonical text's digest (`hooks::Program::canonical`).
+    let hook_tag = hook.map_or_else(String::new, |program| {
+        format!("_hk{}", &blake3::hash(program.canonical().as_bytes()).to_hex()[..12])
+    });
     let kernel_name = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -2649,26 +2741,30 @@ pub fn emit_grouped_gmm_ptx_with_facts(
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
         if req.uses_pdl { "_pdl" } else { "" },
+        hook_tag,
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
         arch,
     );
 
-    let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz)?;
-    let kernel = if is_weight_only_mxfp8 {
-        build_gmm_weight_only_mxfp8(spec, plan, facts.supports_fp8, kernel_name, params)
-    } else {
-        match exec_family {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                build_gmm_blackwell(spec, plan, b_kn_swz, kernel_name, params)
-            }
-            NvidiaIsaFamily::HopperWgmmaTma => {
-                build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params)
-            }
-            NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-                build_gmm_mma_sync(spec, plan, kernel_name, params)
-            }
+    let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz, hook)?;
+    let kernel = match (is_weight_only_mxfp8, exec_family, hook) {
+        (true, _, None) => build_gmm_weight_only_mxfp8(spec, plan, facts.supports_fp8, kernel_name, params),
+        (false, NvidiaIsaFamily::BlackwellTcgen05Tmem, None) => {
+            build_gmm_blackwell(spec, plan, b_kn_swz, kernel_name, params)
+        }
+        (false, NvidiaIsaFamily::HopperWgmmaTma, _) => {
+            build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, hook)
+        }
+        (false, NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync, _) => {
+            build_gmm_mma_sync(spec, plan, kernel_name, params, hook)
+        }
+        (_, family, Some(_)) => {
+            return Err(EmitError::Internal(format!(
+                "a grouped GEMM's element program on {family:?}{} is not yet run by its kernel",
+                if is_weight_only_mxfp8 { " (weight-only MXFP8)" } else { "" },
+            )));
         }
     };
     certify_kernel(Emitter::GroupedGmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
