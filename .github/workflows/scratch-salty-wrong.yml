@@ -1,0 +1,39 @@
+name: Semantics
+on:
+  push:
+    branches: ["scratch/salty-wrong"]
+permissions:
+  contents: read
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust
+            ~/.rustup/toolchains
+          key: quick-${{ github.run_id }}
+          restore-keys: quick-
+      - name: Tools
+        run: |
+          set -euo pipefail
+          venv="$RUNNER_TEMP/v"
+          uv venv --seed -p 3.12 "$venv"
+          uv pip install --python "$venv/bin/python" nvidia-cuda-nvcc==13.4.92
+          ptxas=$(find "$venv" -path '*bin/ptxas' | head -1)
+          echo "DEW_PTXAS=$ptxas" >> "$GITHUB_ENV"
+          echo "DEW_REQUIRE_PTXAS=1" >> "$GITHUB_ENV"
+          echo "PYO3_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+          echo "DEW_RUST_HOME=$HOME/.cache/dew/rust" >> "$GITHUB_ENV"
+          sh tools/rust_toolchain.sh rustup component add clippy
+      - name: Tests
+        if: always()
+        run: timeout --signal=KILL 1200 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --lib --release --locked --no-fail-fast -- --nocapture

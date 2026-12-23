@@ -572,7 +572,7 @@ pub const fn int_rem(signed: bool, width: u32, a: u64, b: u64) -> u64 {
 
 pub const fn int_min_max(signed: bool, larger: bool, width: u32, a: u64, b: u64) -> u64 {
     let (x, y) = (number(signed, width, a), number(signed, width, b));
-    wrapped(width, if (x < y) != larger { x } else { y })
+    wrapped(width, if (x < y) == larger { x } else { y })
 }
 
 pub const fn int_compare(by: Comparison, signed: bool, width: u32, a: u64, b: u64) -> bool {
