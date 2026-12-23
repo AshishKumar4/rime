@@ -1550,6 +1550,8 @@ mod tests {
             words: 48,
             planes: [Some(Plane { bits: 8, words: 16, offset: 0 }), Some(Plane { bits: 4, words: 16, offset: 32 })],
         };
+        // Dew's NvFp4: eight codes a word in their depths' order, a 16-deep block two words.
+        let nvfp4 = Packing { group: 16, words: 2, planes: [Some(Plane { bits: 4, words: 1, offset: 0 }), None] };
         // Each stream's code at (row, depth), and the words that hold them.
         let code = |stream: u32, row: u32, depth: u32| -> u32 {
             let mixed = (row * DEPTH + depth).wrapping_mul(2_654_435_761) ^ (stream * 0x9E37);
@@ -1604,6 +1606,8 @@ mod tests {
             (ternary, 256, SwizzleMode::B128),
             (window, 64, SwizzleMode::B64),
             (window, 128, SwizzleMode::B128),
+            (nvfp4, 64, SwizzleMode::B128),
+            (nvfp4, 32, SwizzleMode::B64),
         ] {
             let streams = packing.planes().count();
             let made = program(streams);
