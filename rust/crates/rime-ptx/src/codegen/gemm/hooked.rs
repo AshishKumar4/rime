@@ -6,16 +6,18 @@
 //! their addresses loaded once.
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
+    RawOperand,
 };
 use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
-use crate::codegen::hooks::{Dtype, Extent, Program};
+use crate::codegen::hooks::{Dtype, Extent, Kind, Program};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::tma::BufferDType;
 
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
 pub struct Declared<'a> {
@@ -92,13 +94,110 @@ const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
     }
 }
 
-/// An operand a GEMM reads through an element program: the type it lies in global memory as, and the program,
-/// whose one lane is each element widened to FP32 and whose one output is the element the product multiplies,
-/// of the product's type. Threads stage the operand (`gemm::staging`), running it on each element; one past K
-/// is zero, whatever the program makes of it.
+/// One stream of a packed operand's codes (`Packing`): codes of `bits` bits, `32 / bits` a word, in blocks of
+/// `words` words, word `w` of a block holding its code `c` at depth `words * c + w` of the block; the stream's
+/// blocks of a group are consecutive from word `offset` of the group's on. One word a block (`words = 1`) is
+/// the plain packing, each word's codes consecutive depths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Plane {
+    pub bits: u8,
+    pub words: u16,
+    pub offset: u16,
+}
+
+impl Plane {
+    /// Depths a block of the stream holds.
+    pub const fn block(self) -> u32 {
+        self.words as u32 * (32 / self.bits as u32)
+    }
+}
+
+/// How an operand's codes lie packed in 32-bit words: each `group` depths of a row in `words` words, which hold
+/// each of its streams' blocks of the group (`Plane`). A depth's code in each stream is a lane of its program,
+/// an unsigned value (`hooks::Kind::U32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Packing {
+    pub group: u32,
+    pub words: u32,
+    pub planes: [Option<Plane>; 2],
+}
+
+impl Packing {
+    /// Its streams, in their lanes' order.
+    pub fn planes(&self) -> impl Iterator<Item = Plane> + '_ {
+        self.planes.iter().flatten().copied()
+    }
+
+    /// Whether each stream's blocks tile its groups within the group's words: a group whole blocks of each
+    /// (bits dividing 32), each stream's blocks within the words, apart from every other's.
+    fn tiles(&self) -> bool {
+        // Each stream's words of a group, `[first, end)`.
+        let spans: Vec<Option<(u32, u32)>> = self
+            .planes()
+            .map(|plane| {
+                let whole = (1..=32).contains(&plane.bits) && 32 % u32::from(plane.bits) == 0 && plane.words > 0;
+                let blocks = (whole && self.group % plane.block() == 0).then(|| self.group / plane.block())?;
+                let first = u32::from(plane.offset);
+                let end = first.checked_add(blocks.checked_mul(u32::from(plane.words))?)?;
+                (end <= self.words).then_some((first, end))
+            })
+            .collect();
+        let apart = match spans.as_slice() {
+            [Some(_)] => true,
+            [Some((a, b)), Some((c, d))] => b <= c || d <= a,
+            _ => false,
+        };
+        self.planes[0].is_some() && apart
+    }
+}
+
+/// How an operand read through a program lies in global memory: as elements of a type, each a lane of FP32
+/// widened from it, or packed (`Packing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stored {
+    Elements(MmaDType),
+    Packed(Packing),
+}
+
+impl Stored {
+    /// How the plan keeps it in a stage's raw slot.
+    pub const fn raw(self) -> RawOperand {
+        match self {
+            Stored::Elements(dtype) => RawOperand::Elements(dtype),
+            Stored::Packed(packing) => RawOperand::Packed { group: packing.group, words: packing.words },
+        }
+    }
+
+    /// The buffer types it lies as: its elements', or 32-bit words.
+    pub const fn buffer_mask(self) -> u16 {
+        match self {
+            Stored::Elements(dtype) => mma_dtype_mask(dtype),
+            Stored::Packed(_) => dtype_bit(BufferDType::U32),
+        }
+    }
+
+    /// The extent its rows span along K as it lies, from K's (dimension `dim` of argument `arg`): K itself, or
+    /// its groups' words; none where a packing's counts exceed what the ABI states.
+    pub fn depth_rule(self, arg: u8, dim: u8) -> Option<DimConstraint> {
+        match self {
+            Stored::Elements(_) => Some(DimConstraint::EqArgDim { arg, dim }),
+            Stored::Packed(packing) => Some(DimConstraint::MulDivArgDim {
+                arg,
+                dim,
+                mul: u16::try_from(packing.words).ok()?,
+                div: u16::try_from(packing.group).ok()?,
+            }),
+        }
+    }
+}
+
+/// An operand a GEMM reads through an element program: how it lies in global memory, and the program, whose
+/// lanes are each element widened to FP32 (or its codes, packed) and whose one output is the element the product
+/// multiplies, of the product's type. Threads stage the operand (`gemm::staging`), running it on each element;
+/// one past K is zero, whatever the program makes of it.
 #[derive(Debug, Clone, Copy)]
 pub struct Read<'a> {
-    pub stored: MmaDType,
+    pub stored: Stored,
     pub program: &'a Program,
 }
 
@@ -112,11 +211,11 @@ pub struct Hooks<'a> {
 }
 
 impl<'a> Hooks<'a> {
-    /// The types the operands it reads through programs lie as, which the plan stages them from.
+    /// How the operands it reads through programs lie, which the plan stages them from.
     pub fn reads(&self) -> GemmReads {
         GemmReads {
-            a: self.a.map(|read| read.stored),
-            b: self.b.map(|read| read.stored),
+            a: self.a.map(|read| read.stored.raw()),
+            b: self.b.map(|read| read.stored.raw()),
         }
     }
 
@@ -184,6 +283,15 @@ impl<'a> Hooks<'a> {
         self.fits(req).map_err(|_| GemmPlanError::ProgramUnfit)
     }
 
+    /// Whether the operands it reads lie as `b_kn` says B does: a packed B's words run along K, each row one of
+    /// N's (`Packing`).
+    pub fn lies(&self, b_kn: bool) -> Result<(), GemmPlanError> {
+        match self.b {
+            Some(Read { stored: Stored::Packed(_), .. }) if b_kn => Err(GemmPlanError::ProgramUnfit),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether its programs fit the product `req` names (`Hooked::fits`, `Read::fits`).
     pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
         if let Some(hooked) = self.epilogue() {
@@ -209,15 +317,26 @@ pub(crate) const fn element_type(dtype: MmaDType) -> Option<Dtype> {
 }
 
 impl Read<'_> {
-    /// `dst` (a `.u32`), the bytes of a row of the depths in `k` as the operand lies: the stride between a
-    /// grouped B's matrices is its rows' (a bank's too), whatever type the product multiplies.
+    /// `dst` (a `.u32`), the bytes of a row of the depths in `k` as the operand lies: its elements', or its groups'
+    /// words. The stride between a grouped B's matrices is its rows' (a bank's too), whatever type the product
+    /// multiplies.
     pub(crate) fn emit_row_bytes(&self, body: &mut Vec<String>, k: &str, dst: &str) {
-        let bytes = self.stored.checked_tile_bytes(1).unwrap_or(1);
-        body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
+        match self.stored {
+            Stored::Elements(dtype) => {
+                let bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
+                body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
+            }
+            Stored::Packed(packing) => {
+                body.push(format!("mul.lo.u32 {dst}, {k}, {};", 4 * packing.words));
+                body.push(format!("div.u32 {dst}, {dst}, {};", packing.group));
+            }
+        }
     }
 
-    /// Whether the read fits the product `req` names: an operand that lies as a whole element type, a program
-    /// of one lane and one output of the product's type, on a product its own elements scale none of.
+    /// Whether the read fits the product `req` names: an operand that lies as a whole element type, each
+    /// element a lane of FP32, or packed whole groups of its depths (`Packing`), each stream's code an unsigned
+    /// lane; a program of those lanes and one output of the product's type, on a product its own elements
+    /// scale none of.
     pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
         let made = self
             .program
@@ -226,16 +345,24 @@ impl Read<'_> {
             .map(|output| output.dtype)
             .collect::<Vec<_>>();
         let kept = element_type(req.dtype);
-        if element_type(self.stored).is_none() || kept.is_none() {
+        let lanes: Vec<Kind> = match self.stored {
+            Stored::Elements(dtype) if element_type(dtype).is_some() => vec![Kind::F32],
+            Stored::Packed(packing) if packing.tiles() && req.k % packing.group == 0 => {
+                packing.planes().map(|_| Kind::U32).collect()
+            }
+            stored => {
+                return Err(format!(
+                    "a GEMM operand read through a program lies as {stored:?} over K {}: neither a whole element type \
+                     nor whole groups of packed streams within their words",
+                    req.k,
+                ));
+            }
+        };
+        let read: Vec<Kind> = (0..self.program.lanes()).map(|lane| self.program.lane_kind(lane)).collect();
+        if kept.is_none() || read != lanes || made != [kept.unwrap_or(Dtype::F32)] {
             return Err(format!(
-                "a GEMM operand read through a program lies as {:?} for a {:?} product: one of them packs its elements",
-                self.stored, req.dtype,
-            ));
-        }
-        if self.program.lanes() != 1 || made != [kept.unwrap_or(Dtype::F32)] {
-            return Err(format!(
-                "a GEMM operand's program reads {} lanes and makes {made:?}; its product multiplies one {:?}",
-                self.program.lanes(),
+                "a GEMM operand's program reads {read:?} and makes {made:?}; its operand hands it {lanes:?} and \
+                 its product multiplies one {:?}",
                 req.dtype,
             ));
         }
