@@ -1,0 +1,72 @@
+import NV.Bounds.Ptx
+import Mathlib.Tactic
+
+/-!
+# How far a Rime kernel or plan can be from the fastest the hardware allows
+
+`nvgpu-lean`'s bounds (`NV.Bounds`) give, from the part's capacity facts alone, a number of cycles below which no run
+of a launch (`launchBound`, `Bound.cycles_le`) or of a plan of launches one after another (`planCycles`,
+`planCycles_le`) can finish: every term's work must pass its resource at no more than its capacity. Rime prices what
+it emits. The theorems here bound how much slower than the fastest possible a Rime choice can run, by the ratio of
+its price to that floor and NV's timing error `ε` on the family's prices:
+
+- (A) `kernel_gap`: a kernel priced at `P` and measured within `(1 + ε)·P` runs within `(1 + ε)·(P / floor)` of any
+  run that does the same work, the fastest included;
+- (B) `choice_gap`: a planner that takes, among candidates, one priced at `P` while every candidate's floor is at
+  least `L`, runs within `(1 + ε)·(P / L)` of every candidate's run;
+- (C) `plan_gap`: a plan chosen by bound-priced cost, its own floor `planCycles` least among the plans, runs within
+  `(1 + ε)·(P / floor)` of any plan's run.
+
+The lower side rests on capacity facts only; `ε` enters as a hypothesis on the upper side, the timing error NV
+measures for the family's prices, and nowhere else.
+-/
+
+namespace Rime.Optimality
+
+open NV.Bounds
+
+/-- The gap: a time `T` within `(1 + ε)·P` of a price `P`, and a floor `L > 0` below another time `Topt`, puts `T`
+within `(1 + ε)·(P / L)` of `Topt`. -/
+theorem gap {ε P L Topt T : ℚ} (hε : 0 ≤ 1 + ε) (hP : 0 ≤ P) (hL : 0 < L) (hfloor : L ≤ Topt)
+    (htime : T ≤ (1 + ε) * P) : T ≤ (1 + ε) * (P / L) * Topt := by
+  have hscaled : P ≤ P / L * Topt := by
+    rw [div_mul_eq_mul_div, le_div_iff₀ hL]
+    exact mul_le_mul_of_nonneg_left hfloor hP
+  calc T ≤ (1 + ε) * P := htime
+    _ ≤ (1 + ε) * (P / L * Topt) := mul_le_mul_of_nonneg_left hscaled hε
+    _ = (1 + ε) * (P / L) * Topt := by ring
+
+/-- (A) A kernel priced at `P` cycles and measured at `T ≤ (1 + ε)·P` runs within `(1 + ε)·(P / b.cycles)` of any run
+of `Topt` cycles that does its launch's work, `b` its bound: no such run is faster than `b.cycles`. -/
+theorem kernel_gap (b : Bound) {ε P : ℚ} {T Topt : ℕ} (hε : 0 ≤ 1 + ε) (hP : 0 ≤ P) (hpos : 0 < b.cycles)
+    (htime : (T : ℚ) ≤ (1 + ε) * P) (hopt : ∀ t ∈ b.terms, t.demand.Met Topt) :
+    (T : ℚ) ≤ (1 + ε) * (P / b.cycles) * Topt :=
+  gap hε hP (by exact_mod_cast hpos) (by exact_mod_cast Bound.cycles_le b hopt) htime
+
+/-- (B) A planner's choice among candidates `s`, priced at `P` and measured at `T ≤ (1 + ε)·P`, where every
+candidate's bound is at least `L > 0`, runs within `(1 + ε)·(P / L)` of every candidate's run: candidate `j`'s run of
+`Topt j` cycles, doing `j`'s work, is no faster than `j`'s bound. Pruning candidates whose bound exceeds a priced one
+and timing the rest keeps the fastest among those left. -/
+theorem choice_gap {ι : Type*} (s : Finset ι) (b : ι → Bound) {ε P : ℚ} {L : ℕ} {T : ℕ} (Topt : ι → ℕ)
+    (hε : 0 ≤ 1 + ε) (hP : 0 ≤ P) (hL : 0 < L) (hfloors : ∀ j ∈ s, L ≤ (b j).cycles)
+    (htime : (T : ℚ) ≤ (1 + ε) * P) (hopt : ∀ j ∈ s, ∀ t ∈ (b j).terms, t.demand.Met (Topt j)) :
+    ∀ j ∈ s, (T : ℚ) ≤ (1 + ε) * (P / L) * Topt j := by
+  intro j hj
+  have hfloor : L ≤ Topt j := (hfloors j hj).trans (Bound.cycles_le (b j) (hopt j hj))
+  exact gap hε hP (by exact_mod_cast hL) (by exact_mod_cast hfloor) htime
+
+/-- (C) A plan whose floor `planCycles launches dram` is least among the plans (`hleast`: every plan's floor is at
+least it), priced at `P` and measured at `T ≤ (1 + ε)·P`, runs within `(1 + ε)·(P / floor)` of any plan's run: a
+plan's launches one after another, each doing its terms' work, its DRAM traffic over their sum, take no fewer cycles
+than its own floor (`planCycles_le`). -/
+theorem plan_gap (launches : List Bound) (dram : Term) {ε P : ℚ} {T : ℕ} (hε : 0 ≤ 1 + ε) (hP : 0 ≤ P)
+    (hpos : 0 < planCycles launches dram) (htime : (T : ℚ) ≤ (1 + ε) * P)
+    (others : List Bound) (otherDram : Term) (Topt : ℕ → ℕ)
+    (hleast : planCycles launches dram ≤ planCycles others otherDram)
+    (h : ∀ i (hi : i < others.length), ∀ t ∈ others[i].terms, t.demand.Met (Topt i))
+    (hd : otherDram.demand.Met ((List.range others.length).map Topt).sum) :
+    (T : ℚ) ≤ (1 + ε) * (P / planCycles launches dram) * ((List.range others.length).map Topt).sum := by
+  have hfloor := hleast.trans (planCycles_le others otherDram Topt h hd)
+  exact gap hε hP (by exact_mod_cast hpos) (by exact_mod_cast hfloor) htime
+
+end Rime.Optimality
