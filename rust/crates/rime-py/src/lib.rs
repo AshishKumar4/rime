@@ -5,6 +5,8 @@ mod algebra_proofs_py;
 mod algebra_py;
 mod canon_py;
 mod codegen_py;
+mod digests;
+mod errors;
 mod facts_py;
 mod hooks_py;
 mod native_algebra_py;
@@ -16,7 +18,10 @@ mod sharding_py;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use rime_canon::framing::{from_hex, to_hex};
+use rime_canon::framing::to_hex;
+
+use crate::digests::parse_hash32;
+use crate::errors::val_err;
 use rime_canon::region::{
     Atom, Aval, AvalId, AxisMode, ConstBinding, EqnNode, MeshAxis, OpaqueBoundary,
     OpaqueBoundaryId, OpaqueKind, REGION_IR_VERSION, RegionArena, RegionBody, RegionId, VarId,
@@ -35,17 +40,8 @@ use rime_ptx::codegen::abi::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 use rime_ptx::cubin::{audit_sass, inspect_cubin};
 use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-
-pub(crate) fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
-
-pub(crate) fn parse_hash32(hex: &str) -> PyResult<[u8; 32]> {
-    from_hex(hex).ok_or_else(|| val_err(format!("expected 64-char hex digest, got {hex:?}")))
-}
 
 /// Arena builder for post-JAX-transform typed Region DAGs (`REGION_IR_VERSION = 2`).
 #[pyclass]
