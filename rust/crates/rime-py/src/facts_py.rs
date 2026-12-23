@@ -2522,14 +2522,9 @@ impl PyResidualCalibrator {
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (sku, launches, rime_seconds=None, sm_clock_mhz=None))]
-fn facts_extract_residual_features(
-    sku: &str,
-    launches: &Bound<'_, PyAny>,
-    rime_seconds: Option<f64>,
-    sm_clock_mhz: Option<f64>,
-) -> PyResult<(f64, Vec<f64>)> {
+/// Launches as a planner states them (`LaunchFeatureDict`: work, programs, residency, warps, and optional live
+/// registers and shared bytes a CTA), each read into Rime's `LaunchFeatureInput`.
+fn launch_inputs(launches: &Bound<'_, PyAny>) -> PyResult<Vec<LaunchFeatureInput>> {
     let mut parsed = Vec::new();
     for item in launches.try_iter()? {
         let item = item?;
@@ -2572,10 +2567,35 @@ fn facts_extract_residual_features(
             shared_bytes_cta,
         });
     }
+    Ok(parsed)
+}
+
+#[pyfunction]
+#[pyo3(signature = (sku, launches, rime_seconds=None, sm_clock_mhz=None))]
+fn facts_extract_residual_features(
+    sku: &str,
+    launches: &Bound<'_, PyAny>,
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+) -> PyResult<(f64, Vec<f64>)> {
+    let parsed = launch_inputs(launches)?;
     let (lean_s, feats) =
         gbdt::extract_residual_features(sku, &parsed, rime_seconds, sm_clock_mhz)
             .map_err(val_err)?;
     Ok((lean_s, feats.to_vec()))
+}
+
+/// What `launches` of a kernel `family` on `sku` are quoted at (`rime_facts::quote::quote`): Rime's `analytic`
+/// price calibrated by the calibration Rime ships, and never less than their physics bound.
+#[pyfunction]
+fn facts_quote(sku: &str, family: &str, launches: &Bound<'_, PyAny>, analytic: f64) -> PyResult<f64> {
+    rime_facts::quote::quote(sku, family, &launch_inputs(launches)?, analytic).map_err(val_err)
+}
+
+/// What a planner ranks `launches` by among the other candidates of one decision (`rime_facts::quote::rank_key`).
+#[pyfunction]
+fn facts_rank_key(sku: &str, family: &str, launches: &Bound<'_, PyAny>, analytic: f64) -> PyResult<f64> {
+    rime_facts::quote::rank_key(sku, family, &launch_inputs(launches)?, analytic).map_err(val_err)
 }
 
 /// Native Rust handle holding a target prepared for pricing (`PricedTarget`): its facts, read in
@@ -4061,6 +4081,8 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(facts_held_out_report, m)?)?;
     m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_quote, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_rank_key, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
     m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
     m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;
