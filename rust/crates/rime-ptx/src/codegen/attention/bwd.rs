@@ -22,7 +22,7 @@
 
 use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::{
-    AttentionCodegenSpec, AttentionMask, attention_params, effective_local_swizzle,
+    AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
     emit_score_mask_pred, lanes_of_four,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
@@ -200,7 +200,7 @@ pub(super) fn emit_rope_pullback_rows(body: &mut Vec<String>, spec: &AttentionCo
         AttentionLayout::Bhsd => {
             let heads = match side {
                 Side::Query => spec.surface.heads,
-                Side::Key => spec.kv_heads(),
+                Side::Key => spec.surface.heads / spec.gqa_ratio,
             };
             body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
             "%r_rt_b".to_string()
