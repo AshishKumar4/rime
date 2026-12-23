@@ -1,0 +1,75 @@
+name: Runtime scratch
+on:
+  push:
+    branches: ["scratch/rime-long"]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    name: Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
+
+      # The wheels share one directory, nvidia/cu13, laid out as a toolkit.
+      - name: Install CUDA 13.4 headers, ptxas, NCCL and libclang
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cuda"
+          "$RUNNER_TEMP/cuda/bin/pip" install --quiet --no-deps \
+            nvidia-cuda-runtime==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-curand==10.4.4.72 \
+            nvidia-cuda-nvcc==13.4.92 nvidia-nccl-cu13==2.32.7 libclang==18.1.1
+          site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          {
+            echo "CUDA_TOOLKIT_PATH=$site/nvidia/cu13"
+            echo "DEW_PTXAS=$site/nvidia/cu13/bin/ptxas"
+            echo "LIBCLANG_PATH=$site/clang/native"
+            echo "NCCL_PATH=$site/nvidia/nccl"
+          } >> "$GITHUB_ENV"
+
+      - name: Clippy
+        run: |
+          sh tools/rust_toolchain.sh rustup component add clippy
+          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-runtime/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Test
+        if: always()
+        run: sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
+
+      - name: Check the kernels' numbers on an emulated B200
+        env:
+          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-9150b615eddc/nvgpu-lean-bundle.tar.gz
+          SHA256: 5e4d3ffa3e7c37fe926006757446c0dfaf06605c6294c6d1e536171ddbb67633
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"
+          echo "$SHA256  bundle.tar.gz" | sha256sum -c -
+          tar xzf bundle.tar.gz
+          export NVGPU_LEAN_GPU=b200
+          . nvgpu-lean/env.sh
+          cd "$GITHUB_WORKSPACE"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --locked --test numerics
+
+      - name: Run JAX on the PJRT plugin for CUDA, on the emulated B200
+        if: always()
+        run: |
+          set -euo pipefail
+          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --all-targets --locked -- -D warnings
+          sh tools/rust_toolchain.sh cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked
+          python3 -m venv "$RUNNER_TEMP/jax"
+          "$RUNNER_TEMP/jax/bin/pip" install --quiet jax==0.12.2 jaxlib==0.12.2
+          target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          export NVGPU_LEAN_GPU=b200
+          . "$RUNNER_TEMP/nvgpu-lean/env.sh"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
+          PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
+            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
