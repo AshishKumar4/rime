@@ -8,10 +8,13 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::FormalKernelAbi;
-use crate::codegen::gemm::hooks::emit_gelu_f32;
+use crate::codegen::hooks::emit::{Site, defect, emit};
+use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
+    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
 };
+use crate::codegen::gemm::grouped::emit_scattered_row;
+use crate::codegen::gemm::hooked::{Element, Hooked};
 use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{MmaDType, PtxParam, SwizzleMode};
 use crate::codegen::legalize::{
@@ -618,13 +621,14 @@ pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<S
     super::plan::gemm_n_minor_swizzle(plan.family, req.dtype, box_n, plan.swizzle)
 }
 
-/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, for dense `rime.gemm`, grouped
-/// `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`. Returns with the plan how such a B lies in
-/// its stages: N-minor with that swizzle, or K-minor where `None`.
+/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, its operands `reads` names read through element
+/// programs, for dense `rime.gemm`, grouped `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`.
+/// Returns with the plan how such a B lies in its stages: N-minor with that swizzle, or K-minor where `None`.
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     b_kn: bool,
+    reads: GemmReads,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
         && (req.dtype.is_block_scaled_fp4()
@@ -637,7 +641,7 @@ pub fn derive_gemm_plan_for_layout(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn)?;
+    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
     Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
 }
 
@@ -1285,10 +1289,57 @@ pub fn emit_stage_kn_b_tile_to_smem(
     body.push(format!("L_KND_{tag}:"));
 }
 
-/// Applies fused elementwise / activation epilogue to FP32 register `val_f32` at `(row_u32, col_u32)`
-/// (caller guarantees `row_u32 < M && col_u32 < N` when loading bias/residual/acc_in).
+/// A fused epilogue as the one element program every family runs (`hooks`): the accumulator (lane 0) plus
+/// its column's bias (`biased`, FP32 `[N]`) and its element's residual (`residual`, of the output's side type,
+/// `epilogue_side_elem_bytes`), through the activation `epilogue` names, as one FP32 output. A gated pair's
+/// activation runs where both accumulators are (`emit_gated_pair_f32`); its program adds nothing.
+pub fn epilogue_program(
+    epilogue: GemmEpilogue,
+    out_dtype: GemmOutputDType,
+    biased: bool,
+    residual: bool,
+) -> Result<Program, HookError> {
+    let mut b = Builder::new(1);
+    let mut value = b.lane(0)?;
+    if biased && epilogue.has_bias() {
+        let bias = b.side(Dtype::F32, Index::COL)?;
+        value = b.binary(Binary::Add, value, bias)?;
+    }
+    if residual && epilogue.has_residual() {
+        let side = match out_dtype {
+            GemmOutputDType::F32 | GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => Dtype::F32,
+            GemmOutputDType::Bf16 => Dtype::Bf16,
+            GemmOutputDType::F16 => Dtype::F16,
+            GemmOutputDType::F8E4M3 => Dtype::F8E4M3,
+        };
+        let added = b.side(side, Index::ELEMENT)?;
+        value = b.binary(Binary::Add, value, added)?;
+    }
+    value = match epilogue {
+        GemmEpilogue::Silu => b.unary(Unary::Silu, value)?,
+        GemmEpilogue::Gelu => b.unary(Unary::GeluTanh, value)?,
+        GemmEpilogue::ReluSq => {
+            let zero = b.constant(0.0)?;
+            let relu = b.binary(Binary::Max, value, zero)?;
+            b.binary(Binary::Mul, relu, relu)?
+        }
+        GemmEpilogue::Plain
+        | GemmEpilogue::Bias
+        | GemmEpilogue::ResidualAdd
+        | GemmEpilogue::BiasResidualAdd
+        | GemmEpilogue::SwigluPacked
+        | GemmEpilogue::GegluPacked => value,
+    };
+    b.output(value, Dtype::F32)?;
+    b.finish()
+}
+
+/// Applies the fused epilogue `epilogue` names to FP32 register `val_f32` at `(row_u32, col_u32)`, as its
+/// element program (`epilogue_program`, run by `hooks::emit`), then adds the element's initial accumulator
+/// (`acc_in_ptr`) where given (caller guarantees `row_u32 < M && col_u32 < N` when loading
+/// bias/residual/acc_in); a residual's and an accumulator's rows `ld_out_u32` apart.
 ///
-/// Scratch registers used: `%f_ep_tmp`, `%f_ep_tmp2`, `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero`,
+/// Scratch registers used: the program's own (`hooks::emit::declared`) and, for `acc_in`, `%f_ep_tmp`,
 /// `%rd_ep_ptr`, `%rd_ep_off`, `%uh0`, `%h0`, `%h1`, `%r_cvt`, `%b_qf16x2`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_epilogue_elem_f32(
@@ -1304,54 +1355,52 @@ pub fn emit_epilogue_elem_f32(
     col_u32: &str,
     ld_out_u32: &str,
 ) {
-    if let Some(bptr) = bias_ptr.filter(|_| epilogue.has_bias()) {
-        body.push(format!("mul.wide.u32 %rd_ep_off, {col_u32}, 4;"));
-        body.push(format!("add.u64 %rd_ep_ptr, {bptr}, %rd_ep_off;"));
-        body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
-        body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
-    }
-    if let Some(rptr) = res_ptr.filter(|_| epilogue.has_residual()) {
-        let eb = epilogue_side_elem_bytes(out_dtype);
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if eb > 1 {
-            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-        }
-        body.push(format!("add.u64 %rd_ep_ptr, {rptr}, %rd_ep_off;"));
-        emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", out_dtype);
-        body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
-    }
-    match epilogue {
-        GemmEpilogue::Plain
-        | GemmEpilogue::Bias
-        | GemmEpilogue::ResidualAdd
-        | GemmEpilogue::BiasResidualAdd
-        | GemmEpilogue::SwigluPacked
-        | GemmEpilogue::GegluPacked => {}
-        GemmEpilogue::Silu => {
-            emit_gate_act_f32(body, val_f32, val_f32, None, GateActivation::Silu, accurate);
-        }
-        GemmEpilogue::Gelu => {
-            emit_gelu_f32(body, val_f32, val_f32, None, accurate);
-        }
-        GemmEpilogue::ReluSq => {
-            body.push(format!("max.f32 {val_f32}, {val_f32}, 0f00000000;"));
-            body.push(format!("mul.f32 {val_f32}, {val_f32}, {val_f32};"));
-        }
+    let bias = bias_ptr.filter(|_| epilogue.has_bias());
+    let residual = res_ptr.filter(|_| epilogue.has_residual());
+    let sides: Vec<&str> = bias.into_iter().chain(residual).collect();
+    let site = Site {
+        lanes: &[val_f32],
+        row: row_u32,
+        col: col_u32,
+        group: None,
+        rows: "0",
+        cols: ld_out_u32,
+        sides: &sides,
+        accurate,
+    };
+    // A program that cannot be built or run travels with the kernel as its defect (`hooks::emit::defect`).
+    match epilogue_program(epilogue, out_dtype, bias.is_some(), residual.is_some()) {
+        Ok(program) => match emit(body, &program, &site) {
+            Ok(outputs) => body.push(format!("mov.f32 {val_f32}, {};", outputs[0])),
+            Err(error) => defect(body, &error.to_string()),
+        },
+        Err(error) => defect(body, &error.to_string()),
     }
     if let Some(aptr) = acc_in_ptr {
-        let eb = epilogue_side_elem_bytes(out_dtype);
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if eb > 1 {
-            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-        }
-        body.push(format!("add.u64 %rd_ep_ptr, {aptr}, %rd_ep_off;"));
-        emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", out_dtype);
-        body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
+        emit_accumulated(body, val_f32, out_dtype, aptr, row_u32, col_u32, ld_out_u32);
     }
+}
+
+/// `val_f32` plus the output it accumulates into (`acc_in_ptr`, of `out_dtype`) at `[row_u32, col_u32]`.
+pub fn emit_accumulated(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    out_dtype: GemmOutputDType,
+    acc_in_ptr: &str,
+    row_u32: &str,
+    col_u32: &str,
+    ld_out_u32: &str,
+) {
+    let eb = epilogue_side_elem_bytes(out_dtype);
+    body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
+    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    if eb > 1 {
+        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
+    }
+    body.push(format!("add.u64 %rd_ep_ptr, {acc_in_ptr}, %rd_ep_off;"));
+    emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", out_dtype);
+    body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
 }
 
 /// Stores one FP32 epilogue value to `out_ptr[row_u32, col_u32]` (`F32`, `Bf16`, `F16`, or `F8E4M3`).
@@ -1620,7 +1669,10 @@ pub fn emit_quadlane_block_quantize_store(
 }
 
 /// Emits coalesced in-kernel zero-fill (or zero-accumulator epilogue when `residual`/`accumulate`
-/// is active) for unrouted `GroupedGmm` rows `[0, offsets[0]) ∪ [offsets[G], M_out)`.
+/// is active) for unrouted `GroupedGmm` rows `[0, offsets[0]) ∪ [offsets[G], M_out)`. Each lies at the
+/// row the call scatters it to where it scatters its rows (`grouped::GroupedCall::scatter`); where an epilogue
+/// program runs (`hooked`), no program runs there: the output is zero, or the output it accumulates into,
+/// and each further output zero (`Hooked::store_zeros`).
 ///
 /// Zero-cost early exit (`unrouted == 0`) when every output row belongs to a group.
 /// Uses scratch registers `%r_ps0..%r_ps5`, `%r_gcol`, `%p_ps0`, `%f0`, plus
@@ -1634,6 +1686,8 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     local_threads: u32,
     res_ptr: Option<&str>,
     acc_in_ptr: Option<&str>,
+    hooked: Option<&Hooked<'_>>,
+    scatter: bool,
 ) {
     let apply_epilogue =
         !req.epilogue.is_gated_packed() && (req.epilogue.has_residual() || req.accumulate);
@@ -1667,32 +1721,57 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     body.push("sub.u32 %r_ps4, %r_ps3, %r_ps0;".into());
     body.push("add.u32 %r_ps4, %r_ps4, %r_ps1;".into());
     body.push("selp.u32 %r_ps4, %r_ps3, %r_ps4, %p_ps0;".into());
+    let stored = emit_scattered_row(body, scatter, "%r_ps4", None, "%r_srow");
+    if scatter {
+        // A row scattered where the output has none stores nothing.
+        body.push("@!%p_sct bra L_TAIL_ROW_NEXT;".into());
+    }
     body.push("mov.u32 %r_gcol, %r_ps5;".into());
     body.push("L_TAIL_COL:".into());
     body.push("setp.ge.u32 %p_ps0, %r_gcol, %r_ldo;".into());
     body.push("@%p_ps0 bra L_TAIL_ROW_NEXT;".into());
     body.push("mov.f32 %f0, 0f00000000;".into());
-    if apply_epilogue {
-        emit_epilogue_elem_f32(
-            body,
-            "%f0",
-            req.epilogue,
-            req.output_dtype,
-            req.accurate,
-            None,
-            res_ptr,
-            acc_in_ptr,
-            "%r_ps4",
-            "%r_gcol",
-            "%r_ldo",
-        );
+    match hooked {
+        None if apply_epilogue => {
+            emit_epilogue_elem_f32(
+                body,
+                "%f0",
+                req.epilogue,
+                req.output_dtype,
+                req.accurate,
+                None,
+                res_ptr,
+                None,
+                "%r_ps4",
+                "%r_gcol",
+                "%r_ldo",
+            );
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, "%f0", req.output_dtype, acc_in, stored, "%r_gcol", "%r_ldo");
+            }
+        }
+        None => {}
+        Some(hooked) => {
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, "%f0", req.output_dtype, acc_in, stored, "%r_gcol", "%r_ldo");
+            }
+            let element = Element {
+                row: "%r_ps4",
+                col: "%r_gcol",
+                stored,
+                group: None,
+                rows: "%r_M_out",
+                cols: "%r_ldo",
+            };
+            hooked.store_zeros(body, element);
+        }
     }
     emit_epilogue_store_f32(
         body,
         "%f0",
         req.output_dtype,
         "%rd_out",
-        "%r_ps4",
+        stored,
         "%r_gcol",
         "%r_ldo",
     );
@@ -1702,4 +1781,50 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     body.push(format!("add.u32 %r_ps3, %r_ps3, {num_ctas};"));
     body.push("bra L_TAIL_ROW;".into());
     body.push("L_TAIL_DONE:".into());
+}
+
+/// Exact tanh-GELU cubic coefficient (`0.044715`); forward and derivative derive from this single
+/// constant (`3 * 0.044715 = 0.134145_f32`, bits `0x3e095a9c`).
+const GELU_TANH_COEFF: f32 = 0.044715_f32;
+const GELU_TANH_COEFF_3X: f32 = 3.0_f32 * GELU_TANH_COEFF;
+const GELU_SQRT_2_OVER_PI: f32 = 0.797_884_6_f32;
+const GELU_TWO_SQRT_2_OVER_PI: f32 = 2.0_f32 * GELU_SQRT_2_OVER_PI;
+
+/// Emits forward tanh-GELU and optional exact derivative `d/dx gelu(x)` into `dst` (and `slope_dst`).
+///
+/// Uses the exact identity `gelu(x) = x * sigmoid(2 * u)` where `u = sqrt(2/pi) * (x + 0.044715 * x^3)`,
+/// so `gelu'(x) = s + 2 * x * s * (1 - s) * sqrt(2/pi) * (1 + 3 * 0.044715 * x^2)`.
+pub fn emit_gelu_f32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    slope_dst: Option<&str>,
+    accurate: bool,
+) {
+    let c1 = GELU_TANH_COEFF.to_bits();
+    let c3 = GELU_TANH_COEFF_3X.to_bits();
+    let s2p = GELU_SQRT_2_OVER_PI.to_bits();
+    let two_s2p = GELU_TWO_SQRT_2_OVER_PI.to_bits();
+    body.push(format!("mul.f32 %f_hk_x2, {src}, {src};"));
+    body.push(format!("mul.f32 %f_hk_t0, %f_hk_x2, {src};"));
+    body.push(format!("fma.rn.f32 %f_hk_t0, %f_hk_t0, 0f{c1:08x}, {src};"));
+    body.push(format!("mul.f32 %f_hk_t0, %f_hk_t0, 0f{s2p:08x};"));
+    body.push("mul.f32 %f_hk_t0, %f_hk_t0, 0f40000000;".into()); // 2 * u
+    emit_gate_act_f32(
+        body,
+        "%f_hk_t0",
+        "%f_hk_sig",
+        None,
+        GateActivation::Sigmoid,
+        accurate,
+    );
+    if let Some(sd) = slope_dst {
+        body.push("sub.f32 %f_hk_t1, 0f3f800000, %f_hk_sig;".into());
+        body.push("mul.f32 %f_hk_t1, %f_hk_sig, %f_hk_t1;".into()); // s * (1 - s)
+        body.push(format!("fma.rn.f32 %f_hk_t0, %f_hk_x2, 0f{c3:08x}, 0f3f800000;"));
+        body.push(format!("mul.f32 %f_hk_t0, %f_hk_t0, 0f{two_s2p:08x};"));
+        body.push(format!("mul.f32 %f_hk_t0, %f_hk_t0, {src};"));
+        body.push(format!("fma.rn.f32 {sd}, %f_hk_t0, %f_hk_t1, %f_hk_sig;"));
+    }
+    body.push(format!("mul.f32 {dst}, {src}, %f_hk_sig;"));
 }

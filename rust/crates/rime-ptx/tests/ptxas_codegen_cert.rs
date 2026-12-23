@@ -18,11 +18,10 @@ use rime_ptx::codegen::attention::{
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
     emit_syrk_ptx,
-    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
-    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx,
-    emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx, GroupedCall,
+    emit_stage4_gemm_ptx_hooked, Hooks, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
@@ -2155,42 +2154,123 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let hook_spec = GemmHookKernelSpec {
-            target_sm: sm,
-            ops: vec![
-                GemmHookOp::GatedMul {
-                    gate_act: GemmGateActivation::Gelu,
-                    pre_round: Some(ReductionIoDType::Bf16),
-                },
-                GemmHookOp::BiasCol { side_idx: 0 },
-                GemmHookOp::ScaleConst { scale_bits: 0.5f32.to_bits() },
-            ],
-            out_dtype: ReductionIoDType::Bf16,
-            cotangent_dtype: ReductionIoDType::Bf16,
-            num_sides: 1,
-            accurate: false,
-            uses_pdl: pdl,
+        // An element program (`codegen::hooks`) in a dense and a grouped GEMM: a gated pair's GELU on its
+        // lanes rounded to bf16, a column bias, a halving, the biased sum a further FP32 output.
+        let program = {
+            use rime_ptx::codegen::hooks as hk;
+            let mut b = hk::Builder::new(2);
+            let (gate, up) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+            let gate = b.round(hk::Dtype::Bf16, gate).unwrap();
+            let up = b.round(hk::Dtype::Bf16, up).unwrap();
+            let act = b.unary(hk::Unary::GeluTanh, gate).unwrap();
+            let product = b.binary(hk::Binary::Mul, act, up).unwrap();
+            let bias = b.side(hk::Dtype::F32, hk::Index::COL).unwrap();
+            let sum = b.binary(hk::Binary::Add, product, bias).unwrap();
+            let half = b.constant(0.5).unwrap();
+            let out = b.binary(hk::Binary::Mul, sum, half).unwrap();
+            b.output(out, hk::Dtype::Bf16).unwrap();
+            b.output(sum, hk::Dtype::F32).unwrap();
+            b.finish().unwrap()
         };
-        let (hk_fwd, _) = emit_gemm_hook_epilogue_ptx(&hook_spec).unwrap();
-        check_clean_cubin(
-            "gemm_s4_hook_epilogue_fwd",
-            &hk_fwd,
-            sm,
-            &hk_fwd.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let (hk_vjp, _) = emit_gemm_hook_epilogue_vjp_ptx(&hook_spec).unwrap();
-        check_clean_cubin(
-            "gemm_s4_hook_epilogue_vjp",
-            &hk_vjp,
-            sm,
-            &hk_vjp.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let hooked_req = GemmPlanRequest {
+                epilogue: GemmEpilogue::GegluPacked,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 128,
+                n: 256,
+                k: 128,
+                ..base_req
+            };
+            let dense = emit_stage4_gemm_ptx_hooked(
+                Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest { kind: GemmKernelKind::Dense, ..hooked_req },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                Hooks { epilogue: Some(&program), ..Hooks::default() },
+            )
+            .unwrap();
+            check_clean_cubin("gemm_s4_hooked_dense", &dense, sm, &dense.module.kernels[0].name, ptxas, &scratch, &mut report);
+            // Its rows where they lie and scattered (`GroupedCall::scatter`), the further output alike.
+            for (scatter, label) in [(false, "gemm_s4_hooked_grouped"), (true, "gemm_s4_hooked_grouped_scattered")] {
+                let grouped = emit_grouped_gmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..hooked_req },
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, scatter, ..GroupedCall::default() },
+                )
+                .unwrap();
+                check_clean_cubin(label, &grouped, sm, &grouped.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+        }
+
+        // A 256-expert MoE's grouped products at a 35B lab model's widths (hidden 2048, expert width 512): the
+        // gate and up halves under SwiGLU with rows gathered by their routes, the down projection, and each
+        // matrix's gradient, in BF16 and in MXFP8, each planned once as Rime plans it and spilling nothing.
+        let moe = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 256, m: 65_536, ..base_req };
+        // Block-scaled MXFP8 multiplies on Blackwell's datacenter tensor cores alone.
+        let blackwell = matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a);
+        let moe_inputs = [
+            ("bf16", MmaDType::Bf16, GemmScaleMode::None),
+            ("mxfp8", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8),
+        ];
+        for (format, dtype, scale_mode) in moe_inputs {
+            for (label, gather_mode, epilogue, n, k) in [
+                ("gate_up", GemmGatherMode::GatheredRows, GemmEpilogue::SwigluPacked, 1024, 2048),
+                ("down", GemmGatherMode::None, GemmEpilogue::Plain, 2048, 512),
+            ] {
+                let req = GemmPlanRequest { dtype, scale_mode, gather_mode, epilogue, n, k, ..moe };
+                let spec = GroupedGemmSpec {
+                    target_sm: sm,
+                    req,
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                match emit_grouped_gmm_ptx(spec) {
+                    Ok(kernel) => {
+                        let name = kernel.module.kernels[0].name.clone();
+                        let label = format!("lab_moe_{format}_{label}");
+                        check_clean_cubin(&label, &kernel, sm, &name, ptxas, &scratch, &mut report);
+                    }
+                    Err(error) if scale_mode != GemmScaleMode::None && !blackwell => {
+                        eprintln!("[LAB MOE] {format} {label} on {sm}: {error:?}");
+                    }
+                    Err(error) => report.failures.push(format!("lab_moe_{format}_{label} ({sm}): {error:?}")),
+                }
+                let gradient = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm,
+                    gather_mode: GemmGatherMode::None,
+                    epilogue: GemmEpilogue::Plain,
+                    output_dtype: GemmOutputDType::F32,
+                    ..req
+                };
+                let spec = GroupedGemmSpec { req: gradient, ..spec };
+                match emit_grouped_tgmm_ptx(spec) {
+                    Ok(kernel) => {
+                        let name = kernel.module.kernels[0].name.clone();
+                        let label = format!("lab_moe_{format}_{label}_gradient");
+                        check_clean_cubin(&label, &kernel, sm, &name, ptxas, &scratch, &mut report);
+                    }
+                    Err(error) if scale_mode != GemmScaleMode::None && !blackwell => {
+                        eprintln!("[LAB MOE] {format} {label} gradient on {sm}: {error:?}");
+                    }
+                    Err(error) => report.failures.push(format!("lab_moe_{format}_{label}_gradient ({sm}): {error:?}")),
+                }
+            }
+        }
 
         if matches!(sm, TargetSm::Sm90a) {
             // Non-16-bit Hopper WGMMA (`F8E4M3` GMM/TGMM and `Tf32` LinearCe) must emit the exact
