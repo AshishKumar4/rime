@@ -2209,7 +2209,7 @@ pub(super) fn gate_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     }
     vec![
         PtxRegDecl::named(PtxType::F32, &["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gt0", "%f_gt1", "%f_gt2", "%f_gsum"]),
-        PtxRegDecl::named(PtxType::B32, &["%r_gw", "%r_gcv"]),
+        PtxRegDecl::named(PtxType::B32, &["%r_gw", "%r_gcv", "%r_gw0", "%r_gw1", "%r_gw2", "%r_gw3", "%r_dg0", "%r_dg1", "%r_dg2", "%r_dg3"]),
         PtxRegDecl::named(PtxType::B16, &["%h_glo", "%h_ghi"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_gate_row", "%rd_ou_row", "%rd_gate_at", "%rd_dg_row", "%rd_de_row"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_gz"]),

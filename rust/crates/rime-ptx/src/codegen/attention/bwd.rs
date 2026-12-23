@@ -3454,14 +3454,16 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
         format!("@%p_in_q ld.global.v4.f32 {{%f_x0, %f_x1, %f_x2, %f_x3}}, [%rd_ou_row + {}];", c * 32),
         format!("@%p_in_q ld.global.v4.f32 {{%f_x4, %f_x5, %f_x6, %f_x7}}, [%rd_ou_row + {}];", c * 32 + 16),
     ]);
+    // A gate of each column: its eight elements, and their gradients, 16 bytes at a time.
+    if !gate.per_head {
+        body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
+        body.push(format!("@%p_in_q ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_row + {}];", c * 8 * elem));
+    }
     for pair in 0..4u32 {
-        if !gate.per_head {
-            body.extend(["mov.b32 %r_gw, 0;".into(), format!("@%p_in_q ld.global.b32 %r_gw, [%rd_gate_row + {}];", (c * 8 + 2 * pair) * elem)]);
-        }
         for high in 0..2u32 {
             let i = 2 * pair + high;
             if !gate.per_head {
-                surface::emit_gate_element(body, spec, "%r_gw", high == 1);
+                surface::emit_gate_element(body, spec, &format!("%r_gw{pair}"), high == 1);
                 surface::emit_gate_act(body, gate.act, true);
             }
             body.extend([
@@ -3475,11 +3477,11 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
             }
         }
         if !gate.per_head {
-            body.extend([
-                format!("{cvt} %r_gw, %f_x{}, %f_x{};", 2 * pair + 1, 2 * pair),
-                format!("@%p_in_q st.global.b32 [%rd_dg_row + {}], %r_gw;", (c * 8 + 2 * pair) * elem),
-            ]);
+            body.push(format!("{cvt} %r_dg{pair}, %f_x{}, %f_x{};", 2 * pair + 1, 2 * pair));
         }
+    }
+    if !gate.per_head {
+        body.push(format!("@%p_in_q st.global.v4.b32 [%rd_dg_row + {}], {{%r_dg0, %r_dg1, %r_dg2, %r_dg3}};", c * 8 * elem));
     }
     for k in 0..4u32 {
         body.push(format!("{cvt} %r_v{k}, %f_p{}, %f_p{};", 2 * k + 1, 2 * k));
