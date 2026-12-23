@@ -421,6 +421,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         // Each row's part of `D` (`emit_two_row_bwd_p_and_ds_stage`).
         f32s.extend(slots.iter().map(|slot| format!("%f_dsum{slot}")));
         preds.extend(["%p_dlead", "%p_dvalid"].map(String::from));
+        // The lanes' sum (`emit_lane_sum`), whose registers a delta call shares with no bias's gradient.
+        b32s.extend(["%r_gsh_in", "%r_gsh_out"].map(String::from));
+        f32s.push("%f_gshfl".into());
     }
     if spec.surface.spans.is_some() || spec.surface.initial.is_some() {
         preds.push("%p_sf_in".into());
