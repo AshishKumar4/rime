@@ -956,10 +956,15 @@ private theorem swiglu_out_dtype_ok (spec : codegen.rows.plan.SwigluSpec) :
   unfold codegen.rows.plan.SwigluSpec.out_dtype
   rw [swiglu_is_mixed_eq]
   cases spec.io_dtype <;> cases spec.up_dtype
-  all_goals first
-    | exact ⟨.F32, by simp [bind_ok]⟩
-    | exact ⟨.Bf16, by simp [bind_ok]⟩
-    | exact ⟨.F16, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.Bf16, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.F32, by simp [bind_ok]⟩
+  · exact ⟨.F16, by simp [bind_ok]⟩
 
 private theorem swiglu_tail_spec
     (s : codegen.rows.plan.SwigluSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -1012,11 +1017,21 @@ theorem validate_swiglu_spec_sound
     rw [swiglu_is_mixed_eq]
     dsimp only
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype
-    all_goals first
-      | (simp only [bind_ok, ↓reduceIte, WP.spec_ok]; done)
-      | (simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-         apply WP.spec_mono (swiglu_tail_spec _ facts)
-         intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨fun _ => trivial, hr⟩)
+    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_mono (swiglu_tail_spec { spec with io_dtype := .F32, up_dtype := .F32, layout := sl } facts)
+      intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨fun _ => trivial, hr⟩
+    · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+    · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+    · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_mono (swiglu_tail_spec { spec with io_dtype := .Bf16, up_dtype := .Bf16, layout := sl } facts)
+      intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨fun _ => trivial, hr⟩
+    · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+    · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+    · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
+    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_mono (swiglu_tail_spec { spec with io_dtype := .F16, up_dtype := .F16, layout := sl } facts)
+      intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨fun _ => trivial, hr⟩
 
 /-- `validate_mhc_collapsed_spec` never panics and certifies PDL, `streams ∈ [1, 16]`, and `RowPlanOk`. -/
 theorem validate_mhc_collapsed_spec_sound
