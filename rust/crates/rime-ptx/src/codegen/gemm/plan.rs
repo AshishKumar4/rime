@@ -752,7 +752,9 @@ fn check_gemm_scale_mode(
             if !matches!(req.dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2) {
                 return Err(GemmPlanError::StepScalesRequiresFp8K128);
             }
-            if !req.k.is_multiple_of(128) {
+            // The steps run along the contraction: a kernel gradient's rows, every other kind's depth.
+            let depth = if matches!(req.kind, GemmKernelKind::GroupedTgmm) { req.m } else { req.k };
+            if !depth.is_multiple_of(128) {
                 return Err(GemmPlanError::StepScalesRequiresFp8K128);
             }
             Ok(())
@@ -815,9 +817,6 @@ fn check_gemm_scale_mode(
 fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     if !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm) {
         return Ok(());
-    }
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.output_dtype.is_block_quant() {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
