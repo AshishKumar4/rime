@@ -2523,19 +2523,33 @@ pub fn derive_gemm_plan_for_b(
     }
 
     let tensor_cores = is_tensor_core_family(facts.family);
-    let minor = b_n_minor && tensor_cores;
-    // An operand read through a program is staged, and so is a B lying K-minor beside such an A, or an A beside
-    // such a B. The `mma.sync` kernel stages both operands itself where B lies N-minor.
-    let read_as_lies = reads.a.is_none() && (minor || reads.b.is_none());
-    let a_tma = read_as_lies
-        && facts.supports_tma
-        && (tensor_cores || !b_n_minor)
-        && gemm_a_rows_tma_aligned(req);
-    let b_tma = if minor {
-        reads.b.is_none() && facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
+    // The `mma.sync` kernel stages both operands itself where B lies N-minor.
+    let a_tma =
+        facts.supports_tma && (tensor_cores || !b_n_minor) && gemm_a_rows_tma_aligned(req);
+    let b_n_minor = b_n_minor && tensor_cores;
+    let b_tma = if b_n_minor {
+        facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
     } else {
         a_tma
     };
-    let (a_raw, b_raw) = (reads.a.unwrap_or(req.dtype), reads.b.unwrap_or(req.dtype));
-    plan_gemm_rows(req, facts, GemmRows { a_tma, b_tma, b_n_minor: minor, a_raw, b_raw })
+    let rows = GemmRows { a_tma, b_tma, b_n_minor, a_raw: req.dtype, b_raw: req.dtype };
+    plan_gemm_rows(req, facts, read_rows(rows, reads))
+}
+
+/// `rows` where `reads` names operands read through programs: each lies in its raw slot as its own type and is
+/// staged, never loaded by TMA, and so is a B lying K-minor beside such an A, or an A beside such a B, so that TMA
+/// loads both K-minor operands or neither (`GemmLaunchPlan::uses_tma`).
+fn read_rows(rows: GemmRows, reads: GemmReads) -> GemmRows {
+    let beside = !rows.b_n_minor;
+    let staged_a = reads.a.is_some() || (beside && reads.b.is_some());
+    let staged_b = reads.b.is_some() || (beside && reads.a.is_some());
+    let a_raw = match reads.a {
+        Some(stored) => stored,
+        None => rows.a_raw,
+    };
+    let b_raw = match reads.b {
+        Some(stored) => stored,
+        None => rows.b_raw,
+    };
+    GemmRows { a_tma: rows.a_tma && !staged_a, b_tma: rows.b_tma && !staged_b, b_n_minor: rows.b_n_minor, a_raw, b_raw }
 }
