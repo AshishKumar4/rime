@@ -36,7 +36,7 @@ pub use norm::{
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_FUSED_STREAMS, MAX_SINKHORN_DIM,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
     ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
     RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan,
@@ -82,8 +82,8 @@ mod tests {
     use crate::codegen::ir::audit_kernel_ir;
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::machine::launch::{
-        ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, read_bf16s, read_f32s, read_u32s,
-        run_ptx_grid, s32_bytes,
+        ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
+        read_bf16s, read_f32s, read_u32s, run_ptx_grid, s32_bytes,
     };
     use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
@@ -180,13 +180,31 @@ mod tests {
         let ctas_p4 = derive_persistent_ctas(12_288, 4, 4, h100).unwrap();
         assert_eq!(ctas_p4 % 4, 0);
 
-        // Sinkhorn H=4 I=20 B200 keeps all 19 checkpoints (stride=1); H=8 I=20 B200 128t fits cleanly in SMEM!
+        // Sinkhorn H=4 I=20 B200 forward is register-resident (0 B SMEM); backward keeps working
+        // state in registers and all 19 checkpoints in SMEM; H=8 I=20 backward uses SMEM cleanly!
+        let sk4_fwd = derive_sinkhorn_plan(4, 20, false, 4, b200).unwrap();
+        assert!(sk4_fwd.working_in_regs);
+        assert_eq!(sk4_fwd.smem_bytes, 0);
+        assert_eq!(sk4_fwd.per_thread_floats, 0);
+
+        let sk8_fwd = derive_sinkhorn_plan(8, 20, false, 4, b200).unwrap();
+        assert!(sk8_fwd.working_in_regs);
+        assert_eq!(sk8_fwd.smem_bytes, 0);
+
+        let sk16_fwd = derive_sinkhorn_plan(16, 20, false, 4, b200).unwrap();
+        assert!(!sk16_fwd.working_in_regs);
+        assert_eq!(sk16_fwd.per_thread_floats, 256);
+        assert!(sk16_fwd.smem_bytes > 0 && sk16_fwd.smem_bytes <= b200.max_smem_bytes);
+
         let sk4 = derive_sinkhorn_plan(4, 20, true, 4, b200).unwrap();
+        assert!(sk4.working_in_regs);
         assert_eq!(sk4.kept_checkpoints, 19);
         assert_eq!(sk4.checkpoint_every, 1);
+        assert_eq!(sk4.per_thread_floats, 19 * 16);
         assert!(sk4.smem_bytes <= b200.max_smem_bytes);
 
         let sk8 = derive_sinkhorn_plan(8, 20, true, 4, b200).unwrap();
+        assert!(!sk8.working_in_regs);
         assert_eq!(sk8.threads_per_block, 128);
         assert_eq!(sk8.kept_checkpoints, 1);
         assert!(sk8.smem_bytes <= b200.max_smem_bytes);
@@ -1013,10 +1031,42 @@ mod tests {
             ],
             vec![f32_bytes(&logits4), f32_bytes(&cot4), vec![0u8; 64]],
         );
-        // Zero replay rounds (`L_rp_r_oe`), 18 checkpoint-advance rounds (`L_ck_r_oe`), 19 capture rounds (`L_br_r_oe`).
-        assert_eq!(sk4_res.label_hits.get("L_rp_r_oe").copied().unwrap_or(0), 0);
-        assert_eq!(sk4_res.label_hits.get("L_ck_r_oe").copied().unwrap_or(0), 18);
-        assert_eq!(sk4_res.label_hits.get("L_br_r_oe").copied().unwrap_or(0), 19);
+        // Zero replay rounds (`L_rp`), 18 checkpoint-advance rounds (`L_ck_adve`), 19 capture rounds (`L_br` hits 20 incl. exit).
+        assert_eq!(sk4_res.label_hits.get("L_rp").copied().unwrap_or(0), 0);
+        assert_eq!(sk4_res.label_hits.get("L_ck_adve").copied().unwrap_or(0), 18);
+        assert_eq!(sk4_res.label_hits.get("L_br").copied().unwrap_or(0), 20);
+
+        // Register-resident 4x4 forward uses 0 B SMEM and matches f64 truth.
+        let sk4_fwd = emit_sinkhorn_ptx(SinkhornSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 4,
+            iters: 20,
+            backward: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        assert_eq!(sk4_fwd.smem_bytes, 0);
+        let sk4_fwd_res = run_ptx_grid(
+            &sk4_fwd.ptx_text,
+            [1, 1],
+            sk4_fwd.threads_per_block,
+            sk4_fwd.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_eps", ParamVal::F32(eps)),
+            ],
+            vec![f32_bytes(&logits4), vec![0u8; 64]],
+        );
+        let got_fwd4 = read_f32s(&sk4_fwd_res.buffers[1]);
+        let exp_fwd4 = sinkhorn_fwd_f64(&logits4.iter().map(|&v| v as f64).collect::<Vec<_>>(), 4, 20, eps as f64);
+        for (idx, (&g, &e)) in got_fwd4.iter().zip(exp_fwd4.iter()).enumerate() {
+            assert!((g as f64 - e).abs() < 1e-5, "H4 I20 fwd[{idx}]={g}, exp={e}");
+        }
 
         let grad4 = read_f32s(&sk4_res.buffers[2]);
         let l4_f64: Vec<f64> = logits4.iter().map(|&v| v as f64).collect();
@@ -1160,6 +1210,7 @@ mod tests {
                     let g = emit_swiglu_ptx(SwigluSpec {
                         target_sm: TargetSm::Sm100a,
                         io_dtype: ReductionIoDType::Bf16,
+                        up_dtype: ReductionIoDType::Bf16,
                         layout,
                         backward,
                         accurate,
@@ -1177,6 +1228,7 @@ mod tests {
                 let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
                     target_sm: TargetSm::Sm100a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
                     kind,
                     streams: 4,
                     backward,
@@ -2441,6 +2493,7 @@ mod tests {
         let swiglu_sm80 = SwigluSpec {
             target_sm: TargetSm::Sm80,
             io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
             layout: SwigluLayout::Apart,
             backward: false,
             accurate: false,
@@ -2494,5 +2547,875 @@ mod tests {
         tiny_sm103.max_smem_bytes = 64;
         assert!(plan_row_norm_fwd_with_facts(norm_sm103, tiny_sm103).is_err());
         assert!(emit_row_norm_fwd_ptx_with_facts(norm_sm103, tiny_sm103).is_err());
+    }
+
+    #[test]
+    fn swiglu_mixed_dtype_matches_contract_forward_and_backward_across_all_pairs_and_sms() {
+        let round_io = |v: f32, dt: ReductionIoDType| -> f32 {
+            match dt {
+                ReductionIoDType::F32 => v,
+                ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
+                ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
+            }
+        };
+        let encode_io = |vals: &[f32], dt: ReductionIoDType| -> Vec<u8> {
+            match dt {
+                ReductionIoDType::F32 => f32_bytes(vals),
+                ReductionIoDType::Bf16 => bf16_bytes(vals),
+                ReductionIoDType::F16 => vals
+                    .iter()
+                    .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                    .collect(),
+            }
+        };
+        let decode_io = |bytes: &[u8], dt: ReductionIoDType| -> Vec<f32> {
+            match dt {
+                ReductionIoDType::F32 => read_f32s(bytes),
+                ReductionIoDType::Bf16 => read_bf16s(bytes),
+                ReductionIoDType::F16 => bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                    .collect(),
+            }
+        };
+        let to_buf_dt = crate::codegen::rows::primitives::io_to_buffer_dtype;
+
+        assert_eq!(
+            emit_swiglu_ptx(SwigluSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                up_dtype: ReductionIoDType::Bf16,
+                layout: SwigluLayout::Packed,
+                backward: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 128,
+            })
+            .unwrap_err(),
+            crate::codegen::certify::EmitError::Plan(RowSpecError::MixedPackedSwiglu)
+        );
+
+        let mixed_pairs = [
+            (ReductionIoDType::F32, ReductionIoDType::Bf16),
+            (ReductionIoDType::Bf16, ReductionIoDType::F32),
+            (ReductionIoDType::F32, ReductionIoDType::F16),
+            (ReductionIoDType::F16, ReductionIoDType::F32),
+            (ReductionIoDType::Bf16, ReductionIoDType::F16),
+            (ReductionIoDType::F16, ReductionIoDType::Bf16),
+        ];
+
+        for sm in ALL_SMS {
+            let pdl = matches!(
+                sm,
+                TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+            );
+            for (gate_dt, up_dt) in mixed_pairs {
+                for backward in [false, true] {
+                    let g = emit_swiglu_ptx(SwigluSpec {
+                        target_sm: sm,
+                        io_dtype: gate_dt,
+                        up_dtype: up_dt,
+                        layout: SwigluLayout::Apart,
+                        backward,
+                        accurate: false,
+                        uses_pdl: pdl,
+                        threads_per_block: 0,
+                        row_width_hint: 256,
+                    })
+                    .unwrap();
+                    audit_kernel_ir(&g.module.kernels[0]).unwrap();
+                    if backward {
+                        validate_stage4_launch_against_abi(
+                            &g.formal_abi,
+                            &[
+                                KernelParamBinding::DeviceArg(0),
+                                KernelParamBinding::DeviceArg(1),
+                                KernelParamBinding::DeviceArg(2),
+                                KernelParamBinding::DeviceRet(0),
+                                KernelParamBinding::DeviceRet(1),
+                                KernelParamBinding::ScalarU32(3),
+                                KernelParamBinding::ScalarU32(13),
+                            ],
+                            sm,
+                            &[
+                                buf2(to_buf_dt(gate_dt), 3, 13),
+                                buf2(to_buf_dt(up_dt), 3, 13),
+                                buf2(BufferDType::F32, 3, 13),
+                            ],
+                            &[
+                                buf2(to_buf_dt(gate_dt), 3, 13),
+                                buf2(to_buf_dt(up_dt), 3, 13),
+                            ],
+                            [3, 1, 1],
+                            g.formal_abi.required_block,
+                            g.formal_abi.required_cluster,
+                            g.smem_bytes,
+                            Some(&[]),
+                        )
+                        .unwrap();
+                    } else {
+                        validate_stage4_launch_against_abi(
+                            &g.formal_abi,
+                            &[
+                                KernelParamBinding::DeviceArg(0),
+                                KernelParamBinding::DeviceArg(1),
+                                KernelParamBinding::DeviceRet(0),
+                                KernelParamBinding::ScalarU32(3),
+                                KernelParamBinding::ScalarU32(13),
+                            ],
+                            sm,
+                            &[
+                                buf2(to_buf_dt(gate_dt), 3, 13),
+                                buf2(to_buf_dt(up_dt), 3, 13),
+                            ],
+                            &[buf2(BufferDType::F32, 3, 13)],
+                            [3, 1, 1],
+                            g.formal_abi.required_block,
+                            g.formal_abi.required_cluster,
+                            g.smem_bytes,
+                            Some(&[]),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+
+        for (gate_dt, up_dt) in mixed_pairs {
+            for &(rows, cols) in &[(2usize, 12usize), (3usize, 13usize)] {
+                let n = rows * cols;
+                let gate: Vec<f32> = (0..n)
+                    .map(|i| round_io(-2.1 + 0.137 * (i as f32), gate_dt))
+                    .collect();
+                let up: Vec<f32> = (0..n)
+                    .map(|i| round_io(1.4 - 0.083 * (i as f32), up_dt))
+                    .collect();
+                let dy: Vec<f32> = (0..n)
+                    .map(|i| 0.35 + 0.041 * ((i % 11) as f32) - 0.2)
+                    .collect();
+
+                for accurate in [false, true] {
+                    let fwd = emit_swiglu_ptx(SwigluSpec {
+                        target_sm: TargetSm::Sm100a,
+                        io_dtype: gate_dt,
+                        up_dtype: up_dt,
+                        layout: SwigluLayout::Apart,
+                        backward: false,
+                        accurate,
+                        uses_pdl: false,
+                        threads_per_block: 128,
+                        row_width_hint: cols as u32,
+                    })
+                    .unwrap();
+                    let fwd_res = run_ptx_grid(
+                        &fwd.ptx_text,
+                        [rows as u32, 1],
+                        fwd.threads_per_block,
+                        0,
+                        &[
+                            ("p_gate", ParamVal::Buf(0)),
+                            ("p_up", ParamVal::Buf(1)),
+                            ("p_out", ParamVal::Buf(2)),
+                            ("p_rows", ParamVal::U32(rows as u32)),
+                            ("p_cols", ParamVal::U32(cols as u32)),
+                        ],
+                        vec![
+                            encode_io(&gate, gate_dt),
+                            encode_io(&up, up_dt),
+                            vec![0u8; n * 4],
+                        ],
+                    );
+                    let got_out = read_f32s(&fwd_res.buffers[2]);
+                    for i in 0..n {
+                        let g64 = gate[i] as f64;
+                        let sig = 1.0 / (1.0 + (-g64).exp());
+                        let act = round_io((g64 * sig) as f32, gate_dt);
+                        let exp_out = act * up[i];
+                        let tol = if accurate { 1e-5 } else { 2e-3 } * exp_out.abs().max(1.0);
+                        assert!(
+                            (got_out[i] - exp_out).abs() <= tol,
+                            "fwd ({gate_dt:?},{up_dt:?}) acc={accurate} {rows}x{cols} [{i}]: got {} exp {exp_out}",
+                            got_out[i]
+                        );
+                    }
+
+                    let bwd = emit_swiglu_ptx(SwigluSpec {
+                        target_sm: TargetSm::Sm100a,
+                        io_dtype: gate_dt,
+                        up_dtype: up_dt,
+                        layout: SwigluLayout::Apart,
+                        backward: true,
+                        accurate,
+                        uses_pdl: false,
+                        threads_per_block: 128,
+                        row_width_hint: cols as u32,
+                    })
+                    .unwrap();
+                    let bwd_res = run_ptx_grid(
+                        &bwd.ptx_text,
+                        [rows as u32, 1],
+                        bwd.threads_per_block,
+                        0,
+                        &[
+                            ("p_gate", ParamVal::Buf(0)),
+                            ("p_up", ParamVal::Buf(1)),
+                            ("p_dy", ParamVal::Buf(2)),
+                            ("p_dgate", ParamVal::Buf(3)),
+                            ("p_dup", ParamVal::Buf(4)),
+                            ("p_rows", ParamVal::U32(rows as u32)),
+                            ("p_cols", ParamVal::U32(cols as u32)),
+                        ],
+                        vec![
+                            encode_io(&gate, gate_dt),
+                            encode_io(&up, up_dt),
+                            f32_bytes(&dy),
+                            vec![0u8; n * gate_dt.element_bytes() as usize],
+                            vec![0u8; n * up_dt.element_bytes() as usize],
+                        ],
+                    );
+                    let got_dg = decode_io(&bwd_res.buffers[3], gate_dt);
+                    let got_du = decode_io(&bwd_res.buffers[4], up_dt);
+                    for i in 0..n {
+                        let g64 = gate[i] as f64;
+                        let sig = 1.0 / (1.0 + (-g64).exp());
+                        let slope = (sig * (1.0 + g64 * (1.0 - sig))) as f32;
+                        let exp_dg = round_io((dy[i] * up[i]) * slope, gate_dt);
+                        let act_c = round_io((g64 * sig) as f32, gate_dt);
+                        let exp_du = round_io(dy[i] * act_c, up_dt);
+                        let dg_tol = match gate_dt {
+                            ReductionIoDType::F32 => if accurate { 1e-5 } else { 2e-3 },
+                            ReductionIoDType::F16 => 3e-3,
+                            ReductionIoDType::Bf16 => 2e-2,
+                        } * exp_dg.abs().max(1.0);
+                        let du_tol = match up_dt {
+                            ReductionIoDType::F32 => if accurate { 1e-5 } else { 2e-3 },
+                            ReductionIoDType::F16 => 3e-3,
+                            ReductionIoDType::Bf16 => 2e-2,
+                        } * exp_du.abs().max(1.0);
+                        assert!(
+                            (got_dg[i] - exp_dg).abs() <= dg_tol,
+                            "bwd dg ({gate_dt:?},{up_dt:?}) acc={accurate} {rows}x{cols} [{i}]: got {} exp {exp_dg}",
+                            got_dg[i]
+                        );
+                        assert!(
+                            (got_du[i] - exp_du).abs() <= du_tol,
+                            "bwd du ({gate_dt:?},{up_dt:?}) acc={accurate} {rows}x{cols} [{i}]: got {} exp {exp_du}",
+                            got_du[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pin exact backward du rounding split: mixed (bf16 gate, f32 up) rounds silu to bf16
+        // before multiplying by dy, while same-dtype (bf16, bf16) keeps f32 silu (Liger contract).
+        let g_val = 2.0f32;
+        let silu_exact = g_val / (1.0 + (-g_val).exp());
+        let silu_bf16 = bf16_to_f32(f32_to_bf16(silu_exact));
+        let dy_split = 1.125f32;
+        let exp_unrounded = bf16_to_f32(f32_to_bf16(dy_split * silu_exact));
+        let exp_rounded = bf16_to_f32(f32_to_bf16(dy_split * silu_bf16));
+        assert_ne!(exp_unrounded, exp_rounded);
+
+        let mixed_bwd = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::F32,
+            layout: SwigluLayout::Apart,
+            backward: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let m_res = run_ptx_grid(
+            &mixed_bwd.ptx_text,
+            [1, 1],
+            mixed_bwd.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_dgate", ParamVal::Buf(3)),
+                ("p_dup", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[g_val; 4]),
+                f32_bytes(&[1.0; 4]),
+                f32_bytes(&[1.0; 4]),
+                vec![0u8; 8],
+                vec![0u8; 16],
+            ],
+        );
+        for &v in &read_f32s(&m_res.buffers[4]) {
+            assert_eq!(v, silu_bf16, "mixed (bf16,f32) du must use bf16-rounded silu");
+        }
+
+        let same_bwd = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
+            layout: SwigluLayout::Apart,
+            backward: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let s_res = run_ptx_grid(
+            &same_bwd.ptx_text,
+            [1, 1],
+            same_bwd.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_dgate", ParamVal::Buf(3)),
+                ("p_dup", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[g_val; 4]),
+                bf16_bytes(&[1.0; 4]),
+                bf16_bytes(&[dy_split; 4]),
+                vec![0u8; 8],
+                vec![0u8; 8],
+            ],
+        );
+        for &v in &read_bf16s(&s_res.buffers[4]) {
+            assert_eq!(v, exp_unrounded, "same-dtype (bf16,bf16) du must keep f32 silu");
+        }
+
+        // 4. Pin accurate range-protection witnesses:
+        //    (a) underflow-protected dgate: BF16 gate=-40, F32 up=2^120, F32 dy=2^-120 -> finite ~-1.66e-16;
+        //    (b) overflow-protected dgate (row 15166): gate=0, up=2, dy=2^127 -> 2^127;
+        //    (c) join-path dgate: gate=2, up=0, dy=2^127 -> 0.0 (no inf*0 NaN);
+        //    (d) finite gate=-88 accurate forward with up=2^120 -> ~-0.7082, while gate=-inf -> 0.0.
+        let acc_bwd_bf16_f32 = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::F32,
+            layout: SwigluLayout::Apart,
+            backward: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let u2_120 = 2.0f32.powi(120);
+        let u2_m120 = 2.0f32.powi(-120);
+        let u2_127 = 2.0f32.powi(127);
+        let edge_bwd = run_ptx_grid(
+            &acc_bwd_bf16_f32.ptx_text,
+            [1, 1],
+            acc_bwd_bf16_f32.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_dgate", ParamVal::Buf(3)),
+                ("p_dup", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[-40.0, 0.0, 2.0, f32::NEG_INFINITY]),
+                f32_bytes(&[u2_120, 2.0, 0.0, 1.0]),
+                f32_bytes(&[u2_m120, u2_127, 3.2e38f32, 1.0]),
+                vec![0u8; 8],
+                vec![0u8; 16],
+            ],
+        );
+        let edge_dg = read_bf16s(&edge_bwd.buffers[3]);
+        let g40 = -40.0f64;
+        let s40 = 1.0 / (1.0 + (-g40).exp());
+        let exp_dg40 = bf16_to_f32(f32_to_bf16((s40 * (1.0 + g40 * (1.0 - s40))) as f32));
+        assert!(edge_dg[0] != 0.0 && edge_dg[0].is_finite(), "dgate(-40) must not underflow to 0: {}", edge_dg[0]);
+        assert!((edge_dg[0] - exp_dg40).abs() <= 2e-2 * exp_dg40.abs(), "dgate(-40): got {} exp {exp_dg40}", edge_dg[0]);
+        assert_eq!(edge_dg[1], u2_127, "row 15166 overflow-safe dgate");
+        assert_eq!(edge_dg[2], 0.0, "join path zero up * large dy must stay 0.0, not NaN");
+        assert_eq!(edge_dg[3], 0.0, "-inf gate dgate must stay 0.0, not NaN");
+
+        let acc_fwd_bf16_f32 = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::F32,
+            layout: SwigluLayout::Apart,
+            backward: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let edge_fwd = run_ptx_grid(
+            &acc_fwd_bf16_f32.ptx_text,
+            [1, 1],
+            acc_fwd_bf16_f32.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[-88.0, f32::NEG_INFINITY, 0.0, 2.0]),
+                f32_bytes(&[u2_120, u2_120, 1.0, 1.0]),
+                vec![0u8; 16],
+            ],
+        );
+        let edge_out = read_f32s(&edge_fwd.buffers[2]);
+        let g88 = -88.0f64;
+        let silu88_bf16 = bf16_to_f32(f32_to_bf16((g88 / (1.0 + (-g88).exp())) as f32));
+        let exp_out88 = silu88_bf16 * u2_120;
+        assert!(
+            (edge_out[0] - exp_out88).abs() <= 2e-2 * exp_out88.abs(),
+            "accurate fwd at gate=-88, up=2^120: got {} exp {exp_out88}",
+            edge_out[0]
+        );
+        assert_eq!(edge_out[1], 0.0, "-inf gate forward must stay 0.0, not NaN");
+    }
+
+    #[test]
+    fn rows_parity_wave_sinkhorn_hc12_mixed_memblend_wide_gather_and_rounded_inv_rms() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+
+        // 1. Row 19725: Sinkhorn dim > 8 (9-stream & 12-stream hc12) derives SMEM workspace without
+        //    any static H=8 cap, refusing only when workspace exceeds max_smem_bytes.
+        let sk9 = validate_sinkhorn_spec(
+            SinkhornSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                dim: 9,
+                iters: 20,
+                backward: true,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+            },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sk9.per_thread_floats, 5 * 81 + 18 + sk9.kept_checkpoints * 81);
+        assert!(sk9.smem_bytes <= NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap().max_smem_bytes);
+
+        for sm in ALL_SMS {
+            let pdl = matches!(
+                sm,
+                TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+            );
+            for backward in [false, true] {
+                let g = emit_sinkhorn_ptx(SinkhornSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    dim: 12,
+                    iters: 20,
+                    backward,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 0,
+                })
+                .unwrap();
+                audit_kernel_ir(&g.module.kernels[0]).unwrap();
+            }
+        }
+        // Numerical witness for dim=12 Sinkhorn forward against independent f64 truth.
+        let h12 = 12usize;
+        let logits12: Vec<f32> = (0..h12 * h12)
+            .map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.15)
+            .collect();
+        let sk12_fwd = emit_sinkhorn_ptx(SinkhornSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 12,
+            iters: 10,
+            backward: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 0,
+        })
+        .unwrap();
+        let sk12_res = run_ptx_grid(
+            &sk12_fwd.ptx_text,
+            [1, 1],
+            sk12_fwd.threads_per_block,
+            sk12_fwd.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_eps", ParamVal::F32(1e-6)),
+            ],
+            vec![f32_bytes(&logits12), vec![0u8; h12 * h12 * 4]],
+        );
+        let got_sk12 = read_f32s(&sk12_res.buffers[1]);
+        let exp_sk12 = sinkhorn_fwd_f64(
+            &logits12.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            h12,
+            10,
+            1e-6,
+        );
+        for (i, (&got, &exp)) in got_sk12.iter().zip(exp_sk12.iter()).enumerate() {
+            assert!(
+                (got as f64 - exp).abs() < 1e-4,
+                "sinkhorn dim=12 [{i}]: got {got} exp {exp}"
+            );
+        }
+        assert_eq!(
+            validate_sinkhorn_spec(
+                SinkhornSpec {
+                    target_sm: TargetSm::Sm100a,
+                    io_dtype: ReductionIoDType::F32,
+                    dim: 200,
+                    iters: 4,
+                    backward: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+                b200,
+            )
+            .unwrap_err(),
+            RowSpecError::SmemBudgetInsufficient
+        );
+
+        // 2. Row 19725: stream-mix, collapsed-norm, and mixed-sources admit S > 16 (and > 128
+        //    strided SMEM loads) bounded by checked SMEM & ABI budget rather than a static 16 cap.
+        let col132 = emit_mhc_collapsed_norm_ptx(MhcCollapsedNormSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            streams: 132,
+            has_weight: true,
+            weight_offset: false,
+            after_cast: false,
+            backward: false,
+            has_read_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 64,
+        })
+        .unwrap();
+        audit_kernel_ir(&col132.module.kernels[0]).unwrap();
+        let mix24 = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::F32,
+            kind: StreamMixKind::MemoryBlend,
+            streams: 24,
+            backward: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 256,
+        })
+        .unwrap();
+        audit_kernel_ir(&mix24.module.kernels[0]).unwrap();
+        let ms32 = emit_mixed_sources_ptx(MixedSourcesSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            kind: MixedSourcesKind::Anchored,
+            sources: 32,
+            scaled: true,
+            has_known: false,
+            has_valid: false,
+            shifted: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 256,
+        })
+        .unwrap();
+        audit_kernel_ir(&ms32.module.kernels[0]).unwrap();
+        assert_eq!(
+            validate_mhc_stream_mix_spec(
+                MhcStreamMixSpec {
+                    target_sm: TargetSm::Sm90a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
+                    kind: StreamMixKind::MemoryBlend,
+                    streams: 400,
+                    backward: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 64,
+                },
+                h100,
+            )
+            .unwrap_err(),
+            RowSpecError::SmemBudgetInsufficient
+        );
+        assert_eq!(
+            validate_mixed_sources_spec(
+                MixedSourcesSpec {
+                    target_sm: TargetSm::Sm90a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kind: MixedSourcesKind::Mixture,
+                    sources: MAX_ABI_STREAM_DIVISOR + 1,
+                    scaled: false,
+                    has_known: false,
+                    has_valid: false,
+                    shifted: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 64,
+                },
+                h100,
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidStreamCount
+        );
+
+        // 3. Mixed-dtype memory_blend (bf16 lanes + f32 total): out in bf16, dtotal in f32.
+        let s = 2usize;
+        let cols = 5usize;
+        let lanes: Vec<f32> = (0..s * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16(0.25 + 0.1 * (i as f32))))
+            .collect();
+        let mix_mat = vec![0.6f32, 0.4, 0.3, 0.7];
+        let rates = vec![0.25f32, 0.5];
+        let total_f32 = vec![1.000_123_4f32, -0.750_312_5, 2.125_488_3, 0.333_333_34, -1.777_777_8];
+        let mb_fwd = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::F32,
+            kind: StreamMixKind::MemoryBlend,
+            streams: s as u32,
+            backward: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        let mb_fres = run_ptx_grid(
+            &mb_fwd.ptx_text,
+            [1, 1],
+            mb_fwd.threads_per_block,
+            mb_fwd.smem_bytes,
+            &[
+                ("p_lanes", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_branch", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&lanes),
+                f32_bytes(&mix_mat),
+                f32_bytes(&rates),
+                f32_bytes(&total_f32),
+                vec![0u8; s * cols * 2],
+            ],
+        );
+        let got_mb_out = read_bf16s(&mb_fres.buffers[4]);
+        for i in 0..s {
+            for c in 0..cols {
+                let msum: f32 = (0..s).map(|j| mix_mat[i * s + j] * lanes[j * cols + c]).sum();
+                let exp = bf16_to_f32(f32_to_bf16((1.0 - rates[i]) * msum + rates[i] * total_f32[c]));
+                assert_eq!(got_mb_out[i * cols + c], exp, "memblend fwd ({i},{c})");
+            }
+        }
+        let dout: Vec<f32> = (0..s * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16(0.5 + 0.125 * (i as f32))))
+            .collect();
+        let mb_bwd = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::F32,
+            kind: StreamMixKind::MemoryBlend,
+            streams: s as u32,
+            backward: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        let mb_bres = run_ptx_grid(
+            &mb_bwd.ptx_text,
+            [1, 1],
+            mb_bwd.threads_per_block,
+            mb_bwd.smem_bytes,
+            &[
+                ("p_dout", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_dlanes", ParamVal::Buf(3)),
+                ("p_dbranch", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&dout),
+                f32_bytes(&mix_mat),
+                f32_bytes(&rates),
+                vec![0u8; s * cols * 2],
+                vec![0u8; cols * 4],
+            ],
+        );
+        let got_dlanes = read_bf16s(&mb_bres.buffers[3]);
+        let got_dtotal = read_f32s(&mb_bres.buffers[4]);
+        for c in 0..cols {
+            let exp_dt: f32 = (0..s).map(|i| rates[i] * dout[i * cols + c]).sum();
+            assert!((got_dtotal[c] - exp_dt).abs() < 1e-6, "memblend bwd dtotal[{c}]");
+            for j in 0..s {
+                let exp_dl: f32 = (0..s)
+                    .map(|i| mix_mat[i * s + j] * (1.0 - rates[i]) * dout[i * cols + c])
+                    .sum();
+                let exp_dl_bf16 = bf16_to_f32(f32_to_bf16(exp_dl));
+                assert_eq!(got_dlanes[j * cols + c], exp_dl_bf16, "memblend bwd dlanes({j},{c})");
+            }
+        }
+
+        // 4. gather_sum with wider f32 initial and f32 output over bf16 rows (no double rounding).
+        let g_rows: Vec<f32> = vec![
+            bf16_to_f32(f32_to_bf16(0.5)), bf16_to_f32(f32_to_bf16(1.25)), bf16_to_f32(f32_to_bf16(-0.75)),
+            bf16_to_f32(f32_to_bf16(0.25)), bf16_to_f32(f32_to_bf16(-0.5)), bf16_to_f32(f32_to_bf16(2.0)),
+        ];
+        let g_init = vec![1.000_061f32, -0.333_333_34, 0.000_122_070_31]; // non-bf16-representable f32
+        let g_tbl = vec![0i32, 1];
+        let g_w = vec![0.3f32, 0.7];
+        let gsum = emit_gather_row_ptx(GatherRowSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::F32,
+            kind: GatherRowKind::GatherSum,
+            routes: 2,
+            has_weights: true,
+            has_initial: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 3,
+        })
+        .unwrap();
+        let gs_res = run_ptx_grid(
+            &gsum.ptx_text,
+            [1, 1],
+            gsum.threads_per_block,
+            gsum.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_weights", ParamVal::Buf(2)),
+                ("p_init", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_src_rows", ParamVal::U32(2)),
+                ("p_tokens", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(3)),
+            ],
+            vec![
+                bf16_bytes(&g_rows),
+                s32_bytes(&g_tbl),
+                f32_bytes(&g_w),
+                f32_bytes(&g_init),
+                vec![0u8; 12],
+            ],
+        );
+        let got_gs = read_f32s(&gs_res.buffers[4]);
+        for c in 0..3 {
+            let exp = g_init[c] + g_w[0] * g_rows[c] + g_w[1] * g_rows[3 + c];
+            assert!(
+                (got_gs[c] - exp).abs() < 1e-6,
+                "gather_sum f32 init/out [{c}]: got {} exp {exp}",
+                got_gs[c]
+            );
+        }
+
+        // 5. Row 19669: BF16 inverse_rounded=true unweighted RMSNorm backward matches the
+        //    established separate-rounding pullback contract and independent f64 truth.
+        let d_rn = 16usize;
+        let x_rn: Vec<f32> = (0..d_rn)
+            .map(|i| bf16_to_f32(f32_to_bf16(-1.5 + 0.21 * (i as f32))))
+            .collect();
+        let dy_rn: Vec<f32> = (0..d_rn)
+            .map(|i| bf16_to_f32(f32_to_bf16(0.75 - 0.09 * (i as f32))))
+            .collect();
+        let msq_rn: f32 = x_rn.iter().map(|&v| v * v).sum::<f32>() / (d_rn as f32) + 1e-6;
+        let inv_rn = 1.0 / msq_rn.sqrt();
+        let mult_rn = bf16_to_f32(f32_to_bf16(inv_rn));
+        let red_rn: f32 = bf16_to_f32(f32_to_bf16(
+            x_rn.iter()
+                .zip(dy_rn.iter())
+                .map(|(&x, &dy)| bf16_to_f32(f32_to_bf16(dy * x)))
+                .sum::<f32>(),
+        ));
+        let corr_rn = red_rn * (-0.5 * (inv_rn / msq_rn)) / (d_rn as f32);
+
+        let rn_bwd = emit_row_norm_bwd_ptx(RowNormSpec {
+            target_sm: TargetSm::Sm100a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: true,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: d_rn as u32,
+        })
+        .unwrap();
+        let rn_res = run_ptx_grid(
+            &rn_bwd.ptx_text,
+            [1, 1],
+            rn_bwd.threads_per_block,
+            rn_bwd.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_dy", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_dx", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(d_rn as u32)),
+            ],
+            vec![
+                bf16_bytes(&x_rn),
+                bf16_bytes(&dy_rn),
+                f32_bytes(&[msq_rn]),
+                vec![0u8; d_rn * 2],
+            ],
+        );
+        let got_dx = read_bf16s(&rn_res.buffers[3]);
+        // Independent float64 analytical gradient of x / sqrt(mean(x^2) + eps).
+        let msq64: f64 = x_rn.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (d_rn as f64) + 1e-6;
+        let inv64 = 1.0 / msq64.sqrt();
+        let dot64: f64 = x_rn.iter().zip(dy_rn.iter()).map(|(&x, &dy)| (x as f64) * (dy as f64)).sum();
+        for i in 0..d_rn {
+            let direct = bf16_to_f32(f32_to_bf16(dy_rn[i] * mult_rn));
+            let term2 = bf16_to_f32(f32_to_bf16((2.0 * x_rn[i]) * corr_rn));
+            let exp_contract = bf16_to_f32(f32_to_bf16(direct + term2));
+            let exp_f64 = (dy_rn[i] as f64) * inv64 - (x_rn[i] as f64) * dot64 * inv64 / (msq64 * d_rn as f64);
+            assert_eq!(got_dx[i], exp_contract, "inverse_rounded rms bwd contract [{i}]");
+            assert!(
+                (got_dx[i] as f64 - exp_f64).abs() <= 2e-2 * exp_f64.abs().max(1.0),
+                "inverse_rounded rms bwd f64 [{i}]: got {} exp_f64 {exp_f64}",
+                got_dx[i]
+            );
+        }
     }
 }

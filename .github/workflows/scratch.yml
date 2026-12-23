@@ -28,17 +28,6 @@ jobs:
         with:
           enable-cache: false
 
-      # A lane's own last build, which only its branch can read; else main's Cargo registry and HiGHS source.
-      - name: Cache the lane's Rust toolchain and build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/dew/rust
-            ~/.rustup/toolchains
-          key: scratch-${{ github.run_id }}
-          restore-keys: |
-            scratch-
-
       - name: Restore main's Cargo registry and HiGHS source
         uses: actions/cache/restore@v4
         with:
@@ -67,11 +56,34 @@ jobs:
           restore-keys: |
             rime-lean-
 
+      # A lane's own last build, which only its branch can read, over main's: the Rust it built, the crates Charon
+      # extracted and the proofs Lake built, so a run rebuilds what the lane changed since its last. No toolchain, which
+      # the scripts install in half a minute: every lane's entries share the repository's 10 GB with main's.
+      - name: Restore the lane's builds
+        uses: actions/cache/restore@v4
+        with:
+          path: &kept |
+            ~/.cache/dew/rust/target
+            ~/.cache/dew/verify/extracted
+            ~/.cache/dew/verify/charon-target
+            rust/lean/.lake/build
+          key: scratch-${{ github.run_id }}
+          restore-keys: |
+            scratch-
+
       - name: Run the lane's script
         env:
           GH_TOKEN: ${{ github.token }}
           DEW_RUST_HOME: /home/runner/.cache/dew/rust
         run: bash .scratch/run.sh
+
+      # A red run's too, as most of a proof's are.
+      - name: Keep the lane's builds
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: *kept
+          key: scratch-${{ github.run_id }}
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() && hashFiles('.scratch/out/**') != '' }}

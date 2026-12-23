@@ -1,0 +1,1873 @@
+//! Single source of truth for all `stablehlo.composite` contracts lowered by `librime_xla.a`.
+//!
+//! Every composite's canonical name, version, owning family, typed attribute schema (including
+//! static defaults and allowed enum values), and operand/result slot layout live here once,
+//! consumed both by `rime-xla`'s `plan_region` / `AttrMap` parsers and by `rime-py`'s Python
+//! schema binding (`xla_composite_schema`).
+
+#![forbid(unsafe_code)]
+
+use crate::wire::Dtype;
+
+/// Canonical `stablehlo.composite` version lowered by `librime_xla.a`.
+pub const COMPOSITE_VERSION: u32 = 1;
+
+// Stage 4 rows family.
+pub const COMPOSITE_ROW_NORM_FWD: &str = "rime.row_norm_fwd";
+pub const COMPOSITE_ROW_NORM_BWD: &str = "rime.row_norm_bwd";
+pub const COMPOSITE_SWIGLU: &str = "rime.swiglu";
+pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
+pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
+pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
+pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
+pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
+pub const COMPOSITE_ROUTER: &str = "rime.router";
+pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
+pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
+pub const COMPOSITE_CHUNKED_PREFIX_SCAN: &str = "rime.chunked_prefix_scan";
+pub const COMPOSITE_ROW_CHAIN: &str = "rime.row_chain";
+
+// Stage 4 reduction / attention prefill / chunked recurrence families.
+pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
+pub const COMPOSITE_ATTENTION: &str = "rime.attention";
+pub const COMPOSITE_RECURRENCE: &str = "rime.recurrence";
+
+// Stage 4 FlashDecoding / QSA attention family.
+pub const COMPOSITE_ATTENTION_DECODE_SPLIT_KV: &str = "rime.attention_decode_split_kv";
+pub const COMPOSITE_ATTENTION_DECODE_MERGE: &str = "rime.attention_decode_merge";
+pub const COMPOSITE_ATTENTION_DECODE_DIRECT: &str = "rime.attention_decode_direct";
+pub const COMPOSITE_QSA_ATTENTION_FWD: &str = "rime.qsa_attention_fwd";
+pub const COMPOSITE_QSA_ATTENTION_BWD: &str = "rime.qsa_attention_bwd";
+
+// Stage 4 GEMM / grouped GEMM / Split-K GEMV / Linear-CE family.
+pub const COMPOSITE_STAGE4_GEMM: &str = "rime.gemm";
+pub const COMPOSITE_GROUPED_GMM: &str = "rime.grouped_gmm";
+pub const COMPOSITE_GROUPED_TGMM: &str = "rime.grouped_tgmm";
+pub const COMPOSITE_SPLITK_GEMV: &str = "rime.splitk_gemv";
+pub const COMPOSITE_SPLITK_GEMV_MERGE: &str = "rime.splitk_gemv_merge";
+pub const COMPOSITE_LINEAR_CE: &str = "rime.linear_ce";
+pub const COMPOSITE_LINEAR_CE_MERGE: &str = "rime.linear_ce_merge";
+
+// Stage 4 specialized GEMM family.
+pub const COMPOSITE_SYRK: &str = "rime.syrk";
+pub const COMPOSITE_CHAINED_GEMM: &str = "rime.chained_gemm";
+pub const COMPOSITE_BATCHED_GEMM: &str = "rime.batched_gemm";
+
+// Stage 4 recurrence step / backward / depthwise conv1d family.
+pub const COMPOSITE_RECURRENCE_STEP: &str = "rime.recurrence_step";
+pub const COMPOSITE_RECURRENCE_STEP_POOL: &str = "rime.recurrence_step_pool";
+pub const COMPOSITE_RECURRENCE_STEP_STAGED: &str = "rime.recurrence_step_staged";
+pub const COMPOSITE_RECURRENCE_BWD: &str = "rime.recurrence_bwd";
+pub const COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH: &str = "rime.recurrence_chunk_bwd_dq_dh";
+pub const COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY: &str = "rime.recurrence_chunk_bwd_wy_key";
+pub const COMPOSITE_DEPTHWISE_CONV1D_FWD: &str = "rime.depthwise_conv1d_fwd";
+pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
+
+/// Dispatch family owning planning and compilation for a `stablehlo.composite`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompositeFamily {
+    Rows,
+    Reduction,
+    AttentionPrefill,
+    AttentionDecodeQsa,
+    Gemm,
+    GemmExt,
+    RecurrenceChunked,
+    RecurrenceStep,
+}
+
+impl CompositeFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rows => "rows",
+            Self::Reduction => "reduction",
+            Self::AttentionPrefill => "attention_prefill",
+            Self::AttentionDecodeQsa => "attention_decode_qsa",
+            Self::Gemm => "gemm",
+            Self::GemmExt => "gemm_ext",
+            Self::RecurrenceChunked => "recurrence_chunked",
+            Self::RecurrenceStep => "recurrence_step",
+        }
+    }
+}
+
+/// Wire value kind of a composite attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttrKind {
+    Bool,
+    I64,
+    F64,
+    Str,
+    I64List,
+}
+
+impl AttrKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::I64 => "i64",
+            Self::F64 => "f64",
+            Self::Str => "str",
+            Self::I64List => "i64_list",
+        }
+    }
+}
+
+/// Static default value of an optional composite attribute.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AttrDefault {
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(&'static str),
+}
+
+/// Typed declaration of one composite attribute.
+#[derive(Debug, Clone, Copy)]
+pub struct AttrSpec {
+    pub name: &'static str,
+    pub kind: AttrKind,
+    pub required: bool,
+    pub default: Option<AttrDefault>,
+    pub allowed_values: &'static [&'static str],
+}
+
+/// Positional operand or result slot of a composite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotSpec {
+    pub name: &'static str,
+    pub optional: bool,
+    /// Attribute expression indicating when an optional slot is present (informational for emitters).
+    pub guard: Option<&'static str>,
+}
+
+/// Complete schema of one `rime.*` StableHLO composite.
+#[derive(Debug, Clone, Copy)]
+pub struct CompositeSchema {
+    pub name: &'static str,
+    pub family: CompositeFamily,
+    pub version: u32,
+    pub attrs: &'static [AttrSpec],
+    pub operands: &'static [SlotSpec],
+    pub results: &'static [SlotSpec],
+}
+
+impl CompositeSchema {
+    pub fn attr(&self, name: &str) -> Option<&'static AttrSpec> {
+        self.attrs.iter().find(|a| a.name == name)
+    }
+}
+
+const fn req_str(name: &'static str, allowed_values: &'static [&'static str]) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::Str, required: true, default: None, allowed_values }
+}
+const fn opt_str(name: &'static str, default: &'static str, allowed_values: &'static [&'static str]) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::Str, required: false, default: Some(AttrDefault::Str(default)), allowed_values }
+}
+const fn opt_str_none(name: &'static str, allowed_values: &'static [&'static str]) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::Str, required: false, default: None, allowed_values }
+}
+const fn req_bool(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::Bool, required: true, default: None, allowed_values: &[] }
+}
+const fn opt_bool(name: &'static str, default: bool) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::Bool, required: false, default: Some(AttrDefault::Bool(default)), allowed_values: &[] }
+}
+const fn opt_bool_inferred(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::Bool, required: false, default: None, allowed_values: &[] }
+}
+const fn req_u32(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::I64, required: true, default: None, allowed_values: &[] }
+}
+const fn opt_u32(name: &'static str, default: u32) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::I64, required: false, default: Some(AttrDefault::I64(default as i64)), allowed_values: &[] }
+}
+const fn opt_u32_inferred(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::I64, required: false, default: None, allowed_values: &[] }
+}
+const fn req_f64(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::F64, required: true, default: None, allowed_values: &[] }
+}
+const fn opt_f64(name: &'static str, default: f64) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::F64, required: false, default: Some(AttrDefault::F64(default)), allowed_values: &[] }
+}
+const fn opt_f64_none(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::F64, required: false, default: None, allowed_values: &[] }
+}
+const fn opt_i64_list(name: &'static str) -> AttrSpec {
+    AttrSpec { name, kind: AttrKind::I64List, required: false, default: None, allowed_values: &[] }
+}
+
+const fn req_slot(name: &'static str) -> SlotSpec {
+    SlotSpec { name, optional: false, guard: None }
+}
+const fn opt_slot(name: &'static str, guard: &'static str) -> SlotSpec {
+    SlotSpec { name, optional: true, guard: Some(guard) }
+}
+
+const IO_DTYPE_NAMES: &[&str] = &["bf16", "bfloat16", "f16", "float16", "f32", "float32"];
+const SWIZZLE_NAMES: &[&str] = &["none", "b32", "32", "b64", "64", "b128", "128"];
+const DECAY_NAMES: &[&str] = &["none", "per_head", "per_key_dim"];
+const MASK_NAMES: &[&str] = &["full", "causal", "sliding_window"];
+const CONV_ORDER_NAMES: &[&str] = &["qkv", "vqk", "kqv", "qvk", "kvq", "vkq"];
+const STAGED_READOUT_NAMES: &[&str] = &["after", "before", "apart"];
+const STEP_GATES_NAMES: &[&str] = &["given", "law", "rated"];
+const GEMM_SCALE_MODES: &[&str] = &[
+    "none", "unscaled", "step_scales", "step_scales_1x128", "step128",
+    "mxfp8", "block_scaled_mxfp8", "nvfp4", "block_scaled_nvfp4", "mxfp8_w", "weight_only_mxfp8",
+];
+const GEMM_OUT_DTYPES: &[&str] = &[
+    "f32", "float32", "bf16", "bfloat16", "f16", "float16",
+    "f8e4m3", "fp8_e4m3", "f8e4m3fn", "float8_e4m3fn", "mxfp8", "nvfp4",
+];
+const GEMM_EPILOGUES: &[&str] = &[
+    "plain", "none", "bias", "residual", "residual_add", "bias_residual", "bias_residual_add",
+    "silu", "gelu", "relu_sq", "relusq", "swiglu", "swiglu_packed", "geglu", "geglu_packed",
+];
+const GEMM_GATHER_MODES: &[&str] = &["none", "gathered_rows", "rows", "gathered_steps", "steps"];
+
+const ROW_NORM_ATTRS: &[AttrSpec] = &[
+    req_str("kind", &["rmsnorm", "layernorm"]),
+    opt_str("residual", "none", &["none", "add", "stream", "injected"]),
+    opt_str("gate_form", "none", &["none", "gate_after", "gate_after_rounded", "gate_first", "gate_first_rounded"]),
+    opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
+    opt_str("epilogue", "plain", &["plain", "fp8_e4m3", "row_quantize_fp8_e4m3"]),
+    opt_bool("has_weight", true),
+    opt_bool("has_bias", false),
+    opt_bool("weight_offset", false),
+    opt_bool("after_cast", false),
+    opt_bool("inverse_rounded", false),
+    opt_bool("weight_first", false),
+    opt_u32("weight_period", 1),
+    opt_u32("inject_group_size", 1),
+    opt_bool("has_stream_cotangent", false),
+    opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const SWIGLU_ATTRS: &[AttrSpec] = &[
+    req_str("layout", &["apart", "packed"]),
+    req_bool("backward"),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const MHC_COLLAPSED_ATTRS: &[AttrSpec] = &[
+    req_u32("streams"),
+    req_bool("backward"),
+    opt_bool("has_weight", true),
+    opt_bool("weight_offset", false),
+    opt_bool("after_cast", false),
+    opt_bool("has_read_cotangent", false),
+    opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const MHC_STREAM_MIX_ATTRS: &[AttrSpec] = &[
+    req_str("kind", &["memory_blend", "mhc_residual_mix", "mhc"]),
+    req_u32("streams"),
+    req_bool("backward"),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const SINKHORN_ATTRS: &[AttrSpec] = &[
+    req_u32("dim"),
+    req_u32("iters"),
+    req_bool("backward"),
+    opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const MIXED_SOURCES_ATTRS: &[AttrSpec] = &[
+    req_str("kind", &["anchored", "mixture"]),
+    req_u32("sources"),
+    req_bool("scaled"),
+    opt_bool("has_known", false),
+    opt_bool("has_valid", false),
+    opt_bool("shifted", false),
+    opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
+    req_str("format", &["mxfp8", "nvfp4"]),
+    opt_bool("transpose", false),
+    opt_bool("tiled_scales", false),
+    opt_bool("dual_orientation", false),
+    opt_bool("tiled_scales_col", false),
+    opt_bool_inferred("batched"),
+    opt_bool("has_live", false),
+    opt_str_none("rounded_to", IO_DTYPE_NAMES),
+    opt_bool("dynamic_tensor_scale", false),
+    opt_f64_none("tensor_scale"),
+    opt_bool("fused_gated_swiglu", false),
+    opt_bool("keep_activation", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const ROUTER_ATTRS: &[AttrSpec] = &[
+    req_u32("top_k"),
+    req_bool("renormalize"),
+    opt_bool("emit_counts", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const GATHER_ROW_ATTRS: &[AttrSpec] = &[
+    req_str("kind", &["gather_sum", "gather_dot"]),
+    req_u32("routes"),
+    opt_str_none("output_dtype", IO_DTYPE_NAMES),
+    opt_bool("has_weights", true),
+    opt_bool("has_initial", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const TOP_K_MASK_ATTRS: &[AttrSpec] = &[
+    req_u32("top_k"),
+    opt_bool_inferred("has_keep"),
+    opt_bool_inferred("mask_output"),
+    opt_bool("emit_indices", false),
+    opt_bool("emit_values", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const CHUNKED_PREFIX_SCAN_ATTRS: &[AttrSpec] = &[
+    req_str("op", &["add", "mul", "logsumexp", "lse", "affine"]),
+    opt_bool("exclusive", false),
+    opt_bool("reverse", false),
+    opt_bool("emit_chunk_totals", false),
+    opt_bool("has_carry_in", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const ROW_CHAIN_ATTRS: &[AttrSpec] = &[
+    opt_str_none("out_dtype", IO_DTYPE_NAMES),
+    opt_str("reduce", "none", &["none", "sum", "max", "mean", "softmax", "rmsnorm", "layernorm"]),
+    opt_bool("has_weight", true),
+    opt_bool("has_bias", false),
+    opt_bool("weight_offset", false),
+    opt_f64("eps", 1e-6),
+    opt_u32_inferred("num_sides"),
+    opt_u32_inferred("num_aux_outs"),
+    opt_str_none("pre_ops", &[]),
+    opt_str_none("post_ops", &[]),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const REDUCTION_ATTRS: &[AttrSpec] = &[
+    req_str("kind", &["rmsnorm", "layernorm", "softmax", "row_softmax", "rowsum", "row_sum", "rowmax", "row_max"]),
+    opt_str("epilogue", "plain", &["plain", "silu_gate", "fp8_e4m3", "row_quantize_fp8_e4m3"]),
+    opt_bool_inferred("has_weight"),
+    opt_bool("has_bias", false),
+    opt_bool("has_residual", false),
+    opt_f64_none("eps"),
+    opt_f64_none("scale"),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 256),
+    opt_u32("row_width_hint", 0),
+];
+
+const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
+    req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
+    req_str("mask", MASK_NAMES),
+    opt_u32_inferred("window_size"),
+    req_f64("scale"),
+    opt_bool("softcap", false),
+    opt_f64_none("softcap_val"),
+    opt_u32("block_q", 0),
+    opt_u32("block_kv", 0),
+    opt_u32("head_dim", 0),
+    opt_u32("value_dim", 0),
+    opt_u32("stages", 0),
+    opt_u32("cluster_ctas", 1),
+    opt_bool("allow_nonportable_cluster", false),
+    opt_bool("uses_cta_group_2", false),
+    opt_u32("gqa_ratio", 0),
+    opt_str_none("swizzle", SWIZZLE_NAMES),
+    opt_str("layout", "bhsd", &["bhsd", "bshd"]),
+    opt_u32("heads", 0),
+    opt_bool("spans", false),
+    opt_u32("runs", 1),
+    opt_bool("ids", false),
+    opt_bool("bits", false),
+    opt_str_none("sinks", &["head", "query"]),
+    opt_str_none("initial", &["carried", "carried_values"]),
+    opt_str("values", "value", &["value", "key"]),
+    opt_bool("accurate", false),
+    opt_str("grads", "all", &["all", "dq"]),
+    opt_str_none("bias", &["key", "dense", "separable", "band"]),
+    opt_bool("bias_grads", false),
+    opt_f64_none("fill"),
+    opt_f64_none("dropout"),
+    opt_bool("drop_queries", false),
+    opt_bool("drop_keys", false),
+    opt_bool("query_scales", false),
+    opt_bool("key_scales", false),
+    opt_f64_none("rounds"),
+    // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
+    // their rotations, and a deterministic backward.
+    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+    opt_f64_none("output_scale"),
+    opt_bool("keeps_ungated", false),
+    opt_bool("query_norm", false),
+    opt_f64_none("query_norm_eps"),
+    opt_bool("key_norm", false),
+    opt_str_none("rope", &["half", "interleaved"]),
+    opt_str_none("rope_span", &["leading", "trailing"]),
+    opt_u32("rotary_dim", 0),
+    opt_bool_inferred("query_rope"),
+    opt_bool_inferred("key_rope"),
+    opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
+    opt_bool("keeps_prologued", false),
+    opt_bool("deterministic", false),
+    opt_bool("uses_pdl", false),
+];
+
+/// A decode's, split or direct: the cache (its pages, rows the batch rows choose, values in the keys), and on the
+/// prefill forward the surface `rime.attention` takes (`stage4_families::decode_on_forward`); a direct call takes no
+/// splits nor `seq_kv`, which the bridge leaves unconsumed and refuses.
+const ATTENTION_DECODE_ATTRS: &[AttrSpec] = &[
+    req_str("mask", MASK_NAMES),
+    opt_u32_inferred("window_size"),
+    req_f64("scale"),
+    opt_bool("softcap", false),
+    opt_f64_none("softcap_val"),
+    opt_u32("page_size", 0),
+    opt_bool("kv_head_major_pages", false),
+    opt_bool("sources", false),
+    opt_bool("has_sinks", false),
+    opt_u32("requested_block_kv", 0),
+    opt_u32("requested_splits", 0),
+    opt_u32("seq_kv", 0),
+    opt_u32("value_dim", 0),
+    opt_str("values", "value", &["value", "key"]),
+    opt_str_none("kv_scales", &["token", "block32"]),
+    opt_str("layout", "bhsd", &["bhsd", "bshd"]),
+    opt_u32("heads", 0),
+    opt_bool("spans", false),
+    opt_u32("runs", 1),
+    opt_bool("ids", false),
+    opt_bool("bits", false),
+    opt_str_none("sinks", &["head", "query"]),
+    opt_str_none("initial", &["carried", "carried_values"]),
+    opt_str("grads", "all", &["all", "dq"]),
+    opt_str_none("bias", &["key", "dense", "separable", "band"]),
+    opt_bool("bias_grads", false),
+    opt_f64_none("fill"),
+    opt_f64_none("dropout"),
+    opt_bool("drop_queries", false),
+    opt_bool("drop_keys", false),
+    opt_bool("query_scales", false),
+    opt_bool("key_scales", false),
+    opt_f64_none("rounds"),
+    // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
+    // their rotations, and a deterministic backward.
+    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+    opt_f64_none("output_scale"),
+    opt_bool("keeps_ungated", false),
+    opt_bool("query_norm", false),
+    opt_f64_none("query_norm_eps"),
+    opt_bool("key_norm", false),
+    opt_str_none("rope", &["half", "interleaved"]),
+    opt_str_none("rope_span", &["leading", "trailing"]),
+    opt_u32("rotary_dim", 0),
+    opt_bool_inferred("query_rope"),
+    opt_bool_inferred("key_rope"),
+    opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
+    opt_bool("keeps_prologued", false),
+    opt_bool("deterministic", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+/// A merge's: the sinks and carried state it folds in, and the gate of its output.
+const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
+    opt_str_none("sinks", &["head", "query"]),
+    opt_str_none("initial", &["carried", "carried_values"]),
+    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+    opt_f64_none("output_scale"),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const QSA_ATTENTION_ATTRS: &[AttrSpec] = &[
+    req_str("mask", MASK_NAMES),
+    opt_u32_inferred("window_size"),
+    req_f64("scale"),
+    opt_bool("softcap", false),
+    opt_f64_none("softcap_val"),
+    opt_bool("has_sinks", false),
+    opt_bool("has_doc_ids", false),
+    opt_u32("requested_block_kv", 0),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const GEMM_DENSE_ATTRS: &[AttrSpec] = &[
+    opt_str_none("hook", &[]),
+    opt_str_none("prologue_a", &[]),
+    opt_str_none("prologue_b", &[]),
+    opt_bool("first", false),
+    opt_bool("scatter", false),
+    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
+    opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
+    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+    opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_str("gather_mode", "none", GEMM_GATHER_MODES),
+    opt_bool_inferred("accumulate"),
+    opt_bool("tiled_scales", false),
+    opt_bool("persistent", true),
+    opt_bool("uses_clc", false),
+    opt_u32("requested_tile_m", 0),
+    opt_u32("requested_tile_n", 0),
+    opt_u32("requested_tile_k", 0),
+    opt_u32("requested_stages", 0),
+    opt_u32("requested_splits", 0),
+    opt_str("b_layout", "nk", &["nk", "kn"]),
+    opt_bool("has_a_tensor_scale", false),
+    opt_bool("has_b_tensor_scale", false),
+    opt_bool("has_b_column_scales", false),
+    opt_bool("has_out_tensor_scale_buf", false),
+    opt_f64_none("out_tensor_scale"),
+    opt_bool("round_pre_act", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = &[
+    opt_str_none("hook", &[]),
+    opt_str_none("prologue_a", &[]),
+    opt_str_none("prologue_b", &[]),
+    opt_bool("first", false),
+    opt_bool("scatter", false),
+    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
+    opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
+    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+    opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_str("gather_mode", "none", GEMM_GATHER_MODES),
+    opt_bool_inferred("accumulate"),
+    opt_bool("tiled_scales", false),
+    opt_bool("persistent", true),
+    opt_bool("uses_clc", false),
+    opt_u32("requested_tile_m", 0),
+    opt_u32("requested_tile_n", 0),
+    opt_u32("requested_tile_k", 0),
+    opt_u32("requested_stages", 0),
+    opt_str("b_layout", "nk", &["nk", "kn"]),
+    opt_bool("has_a_tensor_scale", false),
+    opt_bool("has_b_tensor_scale", false),
+    opt_bool("has_b_column_scales", false),
+    opt_bool("has_out_tensor_scale_buf", false),
+    opt_bool("round_pre_act", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = &[
+    opt_str_none("hook", &[]),
+    opt_str_none("prologue_a", &[]),
+    opt_str_none("prologue_b", &[]),
+    opt_bool("first", false),
+    opt_bool("scatter", false),
+    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
+    opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
+    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+    opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_str("gather_mode", "none", GEMM_GATHER_MODES),
+    opt_bool_inferred("accumulate"),
+    opt_bool("tiled_scales", false),
+    opt_bool("persistent", true),
+    opt_bool("uses_clc", false),
+    opt_u32("requested_tile_m", 0),
+    opt_u32("requested_tile_n", 0),
+    opt_u32("requested_tile_k", 0),
+    opt_u32("requested_stages", 0),
+    opt_u32("requested_splits", 0),
+    opt_str("b_layout", "nk", &["nk", "kn"]),
+    opt_bool("has_a_tensor_scale", false),
+    opt_bool("has_b_tensor_scale", false),
+    opt_bool("has_b_column_scales", false),
+    opt_bool("has_out_tensor_scale_buf", false),
+    opt_bool("round_pre_act", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const SPLITK_GEMV_ATTRS: &[AttrSpec] = &[
+    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
+    opt_f64_none("w_tensor_scale"),
+    opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+    opt_str_none("gather_mode", GEMM_GATHER_MODES),
+    opt_bool_inferred("routed"),
+    opt_bool_inferred("accumulate"),
+    opt_bool("round_pre_act", false),
+    opt_u32("requested_splits", 0),
+    opt_u32("requested_tile_k", 0),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const SPLITK_GEMV_MERGE_ATTRS: &[AttrSpec] = &[
+    opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_u32("requested_splits", 0),
+    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+    opt_str_none("io_dtype", IO_DTYPE_NAMES),
+    opt_str_none("gather_mode", GEMM_GATHER_MODES),
+    opt_bool_inferred("routed"),
+    opt_u32("groups", 0),
+    opt_bool_inferred("accumulate"),
+    opt_bool("round_pre_act", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const LINEAR_CE_ATTRS: &[AttrSpec] = &[
+    opt_bool_inferred("has_bias"),
+    opt_bool("round_logits", false),
+    opt_bool_inferred("emit_best"),
+    opt_u32("requested_tile_m", 0),
+    opt_u32("requested_tile_n", 0),
+    opt_u32("requested_tile_k", 0),
+    opt_u32("requested_stages", 0),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const LINEAR_CE_MERGE_ATTRS: &[AttrSpec] = &[
+    req_u32("vocab_size"),
+    opt_bool_inferred("emit_best"),
+    opt_bool("keep_oob_logsumexp", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const SYRK_ATTRS: &[AttrSpec] = &[
+    opt_str_none("output_dtype", IO_DTYPE_NAMES),
+    opt_bool_inferred("accumulate"),
+    opt_u32("requested_tile", 0),
+    opt_bool("uses_pdl", false),
+];
+
+const CHAINED_GEMM_ATTRS: &[AttrSpec] = &[
+    opt_str_none("output_dtype", IO_DTYPE_NAMES),
+    opt_bool_inferred("has_bias"),
+    opt_bool("uses_pdl", false),
+];
+
+const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
+    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+    opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_bool_inferred("accumulate"),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_CHUNKED_ATTRS: &[AttrSpec] = &[
+    req_str("stage", &["intra_chunk_solve", "inter_chunk_state", "chunk_output"]),
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_u32("chunk_size", 0),
+    opt_u32("key_dim", 0),
+    opt_u32("value_block", 0),
+    opt_u32("stages", 0),
+    opt_str_none("swizzle", SWIZZLE_NAMES),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_STEP_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_bool("has_skip", false),
+    opt_bool("has_active", false),
+    opt_bool("has_state_in", true),
+    opt_bool_inferred("has_state_out"),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_STEP_POOL_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_bool("has_skip", false),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_STEP_STAGED_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_u32("conv_width", 0),
+    opt_bool("has_bias", false),
+    opt_bool("has_silu", false),
+    opt_bool("has_skip", false),
+    opt_bool("has_active", false),
+    opt_bool("qk_l2norm", false),
+    opt_f64("q_scale", 1.0),
+    opt_bool("has_gated_rmsnorm", false),
+    opt_bool("gate_first", false),
+    opt_f64("norm_eps", 1e-6),
+    opt_bool("norm_round_in", false),
+    opt_bool("stochastic_bf16_state", false),
+    opt_bool("last_only", false),
+    opt_bool("has_output", true),
+    opt_bool("has_write_gate", false),
+    opt_bool("has_own", false),
+    opt_bool("norm_rounded", false),
+    opt_str("readout", "after", STAGED_READOUT_NAMES),
+    opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
+    opt_str("conv_order", "vqk", CONV_ORDER_NAMES),
+    opt_u32("key_heads", 0),
+    opt_str("gates", "given", STEP_GATES_NAMES),
+    opt_f64_none("gate_bound"),
+    opt_f64_none("gate_limit_lo"),
+    opt_f64_none("gate_limit_hi"),
+    opt_bool("write_step", false),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_bool("has_skip", false),
+    opt_bool("has_state_in", true),
+    opt_bool("has_state_out", false),
+    opt_u32("num_heads", 0),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_bool("has_state_out", false),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    req_bool("delta_rule"),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const DEPTHWISE_CONV1D_FWD_ATTRS: &[AttrSpec] = &[
+    opt_bool("has_bias", false),
+    opt_bool("has_silu", false),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_bool("has_valid", false),
+    opt_bool("has_documents", false),
+    opt_f64("norm_eps", 1e-6),
+    opt_i64_list("piece_heads"),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
+    opt_bool("has_bias", false),
+    opt_bool("has_silu", false),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_bool("inplace", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+/// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
+pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
+    // --- Stage 4 rows ---
+    CompositeSchema {
+        name: COMPOSITE_ROW_NORM_FWD,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: ROW_NORM_ATTRS,
+        operands: &[
+            req_slot("x"),
+            opt_slot("weight", "has_weight"),
+            opt_slot("bias", "has_bias"),
+            opt_slot("branch", "residual != none"),
+            opt_slot("inject", "residual == injected"),
+            opt_slot("gate", "gate_form != none"),
+        ],
+        results: &[
+            req_slot("out"),
+            opt_slot("stream_out", "residual != none"),
+            req_slot("stat0"),
+            opt_slot("stat1", "kind == layernorm"),
+            opt_slot("scale_out", "epilogue == fp8_e4m3 || epilogue == row_quantize_fp8_e4m3"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ROW_NORM_BWD,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: ROW_NORM_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("dy"),
+            req_slot("stat0"),
+            opt_slot("stat1", "kind == layernorm"),
+            opt_slot("weight", "has_weight"),
+            opt_slot("gate", "gate_form != none"),
+            opt_slot("d_stream", "has_stream_cotangent"),
+            opt_slot("branch", "residual == injected"),
+        ],
+        results: &[
+            req_slot("dx"),
+            opt_slot("dgate", "gate_form != none"),
+            opt_slot("dinject", "residual == injected"),
+            opt_slot("dw_partials", "has_weight"),
+            opt_slot("db_partials", "has_bias"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SWIGLU,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: SWIGLU_ATTRS,
+        operands: &[
+            req_slot("gate_or_packed"),
+            opt_slot("up", "layout == apart"),
+            opt_slot("dy", "backward"),
+        ],
+        results: &[
+            req_slot("out_or_dgate"),
+            opt_slot("dup", "backward && layout == apart"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_MHC_COLLAPSED_NORM,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: MHC_COLLAPSED_ATTRS,
+        operands: &[
+            req_slot("streams"),
+            req_slot("pre"),
+            opt_slot("dy", "backward"),
+            opt_slot("msq", "backward"),
+            opt_slot("weight", "has_weight"),
+            opt_slot("dread", "backward && has_read_cotangent"),
+        ],
+        results: &[
+            req_slot("y_or_dstreams"),
+            req_slot("read_or_dpre"),
+            opt_slot("msq_or_dw_partials", "!backward || has_weight"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_MHC_STREAM_MIX,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: MHC_STREAM_MIX_ATTRS,
+        operands: &[
+            req_slot("lanes_or_dout"),
+            req_slot("mix"),
+            req_slot("rate"),
+            opt_slot("branch", "!backward"),
+        ],
+        results: &[
+            req_slot("out_or_dlanes"),
+            opt_slot("dbranch", "backward"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SINKHORN,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: SINKHORN_ATTRS,
+        operands: &[req_slot("logits"), opt_slot("cotangent", "backward")],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_MIXED_SOURCES,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: MIXED_SOURCES_ATTRS,
+        operands: &[
+            req_slot("sources"),
+            req_slot("query"),
+            req_slot("starts"),
+            opt_slot("bias", "kind == anchored"),
+            opt_slot("known", "has_known"),
+            opt_slot("valid", "has_valid"),
+            opt_slot("state", "shifted"),
+        ],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_BLOCK_QUANTIZE,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: BLOCK_QUANTIZE_ATTRS,
+        operands: &[
+            req_slot("x"),
+            opt_slot("live", "has_live"),
+            opt_slot("tensor_scale_buf", "dynamic_tensor_scale"),
+        ],
+        results: &[
+            req_slot("codes"),
+            req_slot("scales"),
+            opt_slot("codes_col", "dual_orientation"),
+            opt_slot("scales_col", "dual_orientation"),
+            opt_slot("activation", "fused_gated_swiglu && keep_activation"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ROUTER,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: ROUTER_ATTRS,
+        operands: &[req_slot("logits")],
+        results: &[
+            req_slot("weights"),
+            req_slot("indices"),
+            req_slot("scores"),
+            opt_slot("counts", "emit_counts"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_GATHER_ROW,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: GATHER_ROW_ATTRS,
+        operands: &[
+            req_slot("rows"),
+            req_slot("table"),
+            opt_slot("against", "kind == gather_dot"),
+            opt_slot("weights", "kind == gather_sum && has_weights"),
+            opt_slot("initial", "kind == gather_sum && has_initial"),
+        ],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_TOP_K_MASK,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: TOP_K_MASK_ATTRS,
+        operands: &[req_slot("values"), opt_slot("keep", "has_keep")],
+        results: &[
+            req_slot("masked_or_mask"),
+            opt_slot("indices", "emit_indices"),
+            opt_slot("top_values", "emit_values"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_CHUNKED_PREFIX_SCAN,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: CHUNKED_PREFIX_SCAN_ATTRS,
+        operands: &[
+            opt_slot("a", "op == affine"),
+            req_slot("b"),
+            opt_slot("carry_a_in", "has_carry_in && op == affine"),
+            opt_slot("carry_b_in", "has_carry_in"),
+        ],
+        results: &[
+            opt_slot("out_a", "op == affine"),
+            req_slot("out_b"),
+            opt_slot("chunk_totals_a", "emit_chunk_totals && op == affine"),
+            opt_slot("chunk_totals_b", "emit_chunk_totals"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ROW_CHAIN,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: ROW_CHAIN_ATTRS,
+        operands: &[
+            req_slot("x"),
+            opt_slot("sides", "num_sides > 0"),
+            opt_slot("weight", "has_weight && (reduce == rmsnorm || reduce == layernorm)"),
+            opt_slot("bias", "has_bias && reduce == layernorm"),
+        ],
+        results: &[req_slot("out"), opt_slot("aux_outs", "num_aux_outs > 0")],
+    },
+    // --- Stage 4 reduction / prefill attention / chunked recurrence ---
+    CompositeSchema {
+        name: COMPOSITE_REDUCTION,
+        family: CompositeFamily::Reduction,
+        version: COMPOSITE_VERSION,
+        attrs: REDUCTION_ATTRS,
+        operands: &[
+            req_slot("x"),
+            opt_slot("weight", "has_weight"),
+            opt_slot("bias", "has_bias"),
+            opt_slot("residual", "has_residual"),
+            opt_slot("gate", "epilogue == silu_gate"),
+        ],
+        results: &[
+            req_slot("out"),
+            opt_slot("scales", "epilogue == fp8_e4m3 || epilogue == row_quantize_fp8_e4m3"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ATTENTION,
+        family: CompositeFamily::AttentionPrefill,
+        version: COMPOSITE_VERSION,
+        attrs: ATTENTION_PREFILL_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            opt_slot("v", "values != key"),
+            opt_slot("dout", "direction == backward"),
+            opt_slot("lse", "direction == backward"),
+            opt_slot("lse_tail", "direction == backward && fill != none"),
+            opt_slot("d_scratch", "direction == backward"),
+            opt_slot("dq_init", "direction == backward"),
+            opt_slot("span_starts", "spans"),
+            opt_slot("span_ends", "spans"),
+            opt_slot("span_q_ids", "spans && ids"),
+            opt_slot("span_k_ids", "spans && ids"),
+            opt_slot("span_bits", "spans && bits"),
+            opt_slot("bias", "bias != none"),
+            opt_slot("bias_k", "bias == separable"),
+            opt_slot("band_origin", "bias == band"),
+            opt_slot("dropout_seed", "dropout != none"),
+            opt_slot("dropout_rows", "dropout != none"),
+            opt_slot("dropout_heads", "dropout != none"),
+            opt_slot("dropout_queries", "dropout != none && drop_queries"),
+            opt_slot("dropout_keys", "dropout != none && drop_keys"),
+            opt_slot("query_scales", "query_scales"),
+            opt_slot("key_scales", "key_scales"),
+            opt_slot("sinks", "direction == forward && sinks != none"),
+            opt_slot("initial_m", "direction == forward && initial != none"),
+            opt_slot("initial_l", "direction == forward && initial != none"),
+            opt_slot("initial_o", "direction == forward && initial == carried_values"),
+            opt_slot("dbias_init", "direction == backward && bias_grads"),
+            opt_slot("dbias_k_init", "direction == backward && bias_grads && bias == separable"),
+        ],
+        results: &[
+            req_slot("out_or_dq"),
+            opt_slot("lse_or_dk", "direction == forward || grads != dq"),
+            opt_slot("dv_or_lse_tail", "(direction == forward && fill != none) || (direction == backward && grads != dq)"),
+            opt_slot("dbias", "direction == backward && bias_grads"),
+            opt_slot("dbias_k", "direction == backward && bias_grads && bias == separable"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE,
+        family: CompositeFamily::RecurrenceChunked,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNKED_ATTRS,
+        operands: &[
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("g"),
+            opt_slot("beta", "delta_rule"),
+        ],
+        results: &[req_slot("out")],
+    },
+    // --- Stage 4 FlashDecoding / QSA attention ---
+    CompositeSchema {
+        name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
+        family: CompositeFamily::AttentionDecodeQsa,
+        version: COMPOSITE_VERSION,
+        attrs: ATTENTION_DECODE_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("kv_lens"),
+            opt_slot("page_table", "page_size > 0"),
+            opt_slot("sinks", "has_sinks"),
+        ],
+        results: &[req_slot("partial_o"), req_slot("partial_lse")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ATTENTION_DECODE_MERGE,
+        family: CompositeFamily::AttentionDecodeQsa,
+        version: COMPOSITE_VERSION,
+        attrs: ATTENTION_DECODE_MERGE_ATTRS,
+        operands: &[req_slot("partial_o"), req_slot("partial_lse")],
+        results: &[req_slot("out"), req_slot("lse")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ATTENTION_DECODE_DIRECT,
+        family: CompositeFamily::AttentionDecodeQsa,
+        version: COMPOSITE_VERSION,
+        attrs: ATTENTION_DECODE_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("kv_lens"),
+            opt_slot("page_table", "page_size > 0"),
+            opt_slot("sinks", "has_sinks"),
+        ],
+        results: &[req_slot("out"), req_slot("lse")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_QSA_ATTENTION_FWD,
+        family: CompositeFamily::AttentionDecodeQsa,
+        version: COMPOSITE_VERSION,
+        attrs: QSA_ATTENTION_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            opt_slot("sinks", "has_sinks"),
+            opt_slot("q_doc_ids", "has_doc_ids"),
+            opt_slot("k_doc_ids", "has_doc_ids"),
+        ],
+        results: &[req_slot("out"), req_slot("lse")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_QSA_ATTENTION_BWD,
+        family: CompositeFamily::AttentionDecodeQsa,
+        version: COMPOSITE_VERSION,
+        attrs: QSA_ATTENTION_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("o"),
+            req_slot("dout"),
+            req_slot("lse"),
+            opt_slot("sinks", "has_sinks"),
+            opt_slot("q_doc_ids", "has_doc_ids"),
+            opt_slot("k_doc_ids", "has_doc_ids"),
+            req_slot("dk_init"),
+            req_slot("dv_init"),
+            opt_slot("ds_init", "has_sinks"),
+        ],
+        results: &[
+            req_slot("dq"),
+            req_slot("dk"),
+            req_slot("dv"),
+            opt_slot("ds", "has_sinks"),
+        ],
+    },
+    // --- Stage 4 GEMM / grouped GEMM / Split-K GEMV / Linear-CE ---
+    CompositeSchema {
+        name: COMPOSITE_STAGE4_GEMM,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: GEMM_DENSE_ATTRS,
+        operands: &[
+            req_slot("a"),
+            req_slot("b"),
+            opt_slot("scales_and_epilogue", "scale_mode / epilogue / accumulate"),
+        ],
+        results: &[req_slot("out"), opt_slot("out_scales", "output_dtype in {mxfp8, nvfp4}")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_GROUPED_GMM,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: GEMM_GROUPED_GMM_ATTRS,
+        operands: &[
+            req_slot("a"),
+            req_slot("b"),
+            req_slot("offsets"),
+            opt_slot("scales_gather_epilogue", "scale_mode / gather_mode / epilogue / accumulate"),
+        ],
+        results: &[req_slot("out"), opt_slot("out_scales", "output_dtype in {mxfp8, nvfp4}")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_GROUPED_TGMM,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: GEMM_GROUPED_TGMM_ATTRS,
+        operands: &[
+            req_slot("lhs"),
+            req_slot("rhs"),
+            req_slot("offsets"),
+            opt_slot("scales_epilogue", "scale_mode / epilogue / accumulate"),
+        ],
+        results: &[req_slot("out"), opt_slot("out_scales", "output_dtype in {mxfp8, nvfp4}")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SPLITK_GEMV,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: SPLITK_GEMV_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("w"),
+            opt_slot("routes_scales_epilogue", "gather_mode / scale_mode / epilogue / accumulate"),
+        ],
+        results: &[req_slot("out_or_partials")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SPLITK_GEMV_MERGE,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: SPLITK_GEMV_MERGE_ATTRS,
+        operands: &[
+            req_slot("partials"),
+            opt_slot("routes_epilogue", "gather_mode / epilogue / accumulate"),
+        ],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_LINEAR_CE,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: LINEAR_CE_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("w"),
+            req_slot("targets"),
+            opt_slot("bias", "has_bias"),
+        ],
+        results: &[
+            req_slot("tile_max"),
+            req_slot("tile_sum_exp"),
+            req_slot("tile_target_logit"),
+            req_slot("tile_rest"),
+            opt_slot("tile_best_idx", "emit_best"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_LINEAR_CE_MERGE,
+        family: CompositeFamily::Gemm,
+        version: COMPOSITE_VERSION,
+        attrs: LINEAR_CE_MERGE_ATTRS,
+        operands: &[
+            req_slot("tile_max"),
+            req_slot("tile_sum_exp"),
+            req_slot("tile_target_logit"),
+            req_slot("tile_rest"),
+            opt_slot("tile_best_idx", "emit_best"),
+            req_slot("targets"),
+        ],
+        results: &[
+            req_slot("loss"),
+            req_slot("peak"),
+            req_slot("mass"),
+            req_slot("rest"),
+            opt_slot("best_idx", "emit_best"),
+        ],
+    },
+    // --- Stage 4 specialized GEMM ---
+    CompositeSchema {
+        name: COMPOSITE_SYRK,
+        family: CompositeFamily::GemmExt,
+        version: COMPOSITE_VERSION,
+        attrs: SYRK_ATTRS,
+        operands: &[req_slot("a"), opt_slot("acc", "accumulate")],
+        results: &[req_slot("c")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_CHAINED_GEMM,
+        family: CompositeFamily::GemmExt,
+        version: COMPOSITE_VERSION,
+        attrs: CHAINED_GEMM_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("w0"),
+            req_slot("w1"),
+            opt_slot("w2", "num_outputs == 3"),
+            opt_slot("biases", "has_bias"),
+        ],
+        results: &[req_slot("y0"), req_slot("y1"), opt_slot("y2", "num_outputs == 3")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_BATCHED_GEMM,
+        family: CompositeFamily::GemmExt,
+        version: COMPOSITE_VERSION,
+        attrs: BATCHED_GEMM_ATTRS,
+        operands: &[
+            req_slot("a"),
+            req_slot("b"),
+            opt_slot("epilogue_and_acc", "epilogue / accumulate"),
+        ],
+        results: &[req_slot("c")],
+    },
+    // --- Stage 4 recurrence step / backward / depthwise conv1d ---
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_STEP,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_STEP_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            opt_slot("state_in", "has_state_in"),
+            opt_slot("decay", "decay != none"),
+            opt_slot("beta", "delta_rule"),
+            opt_slot("skip", "has_skip"),
+            opt_slot("active", "has_active"),
+        ],
+        results: &[req_slot("out"), opt_slot("state_out", "has_state_out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_STEP_POOL,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_STEP_POOL_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("state_pool"),
+            req_slot("src_slots"),
+            req_slot("dst_slots"),
+            opt_slot("decay", "decay != none"),
+            opt_slot("beta", "delta_rule"),
+            opt_slot("skip", "has_skip"),
+        ],
+        results: &[req_slot("out"), req_slot("state_pool_out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_STEP_STAGED,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_STEP_STAGED_ATTRS,
+        operands: &[
+            req_slot("x_or_q"),
+            req_slot("held_or_k"),
+            req_slot("taps_or_v"),
+            opt_slot("conv_bias", "conv_width >= 2 && has_bias"),
+            req_slot("state_in"),
+            opt_slot("decay", "decay != none && gates == given"),
+            opt_slot("gate_preact", "decay != none && gates == law"),
+            opt_slot("log_a", "decay != none && gates == law"),
+            opt_slot("gate_bias", "decay != none && gates == law"),
+            opt_slot("rate", "decay != none && gates == rated"),
+            opt_slot("beta", "(delta_rule || has_write_gate) && !write_step"),
+            opt_slot("skip", "has_skip"),
+            opt_slot("own", "has_own"),
+            opt_slot("active", "has_active"),
+            opt_slot("gate", "has_gated_rmsnorm"),
+            opt_slot("out_weight", "has_gated_rmsnorm"),
+        ],
+        results: &[
+            opt_slot("out", "has_output"),
+            req_slot("state_out"),
+            opt_slot("held_out", "conv_width >= 2"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_BWD,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_BWD_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("do"),
+            req_slot("h_states"),
+            opt_slot("dh_final", "has_state_out"),
+            opt_slot("decay", "decay != none"),
+            opt_slot("beta", "delta_rule"),
+            opt_slot("skip", "has_skip"),
+        ],
+        results: &[
+            req_slot("dq"),
+            req_slot("dk"),
+            req_slot("dv"),
+            req_slot("dh_init"),
+            opt_slot("ddecay", "decay != none"),
+            opt_slot("dbeta", "delta_rule"),
+            opt_slot("dskip", "has_skip"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("do"),
+            opt_slot("w_wy", "delta_rule"),
+            opt_slot("decay", "decay != none"),
+            opt_slot("dh_final", "has_state_out"),
+        ],
+        results: &[req_slot("dh_chunks"), req_slot("dh0"), req_slot("dv_new")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v_new"),
+            req_slot("do"),
+            req_slot("h_chunks"),
+            req_slot("dh_chunks"),
+            opt_slot("dv_new", "delta_rule"),
+            opt_slot("decay", "decay != none"),
+        ],
+        results: &[
+            req_slot("dq"),
+            req_slot("dk"),
+            opt_slot("dw", "delta_rule"),
+            opt_slot("ddecay", "decay != none"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_DEPTHWISE_CONV1D_FWD,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: DEPTHWISE_CONV1D_FWD_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("weight"),
+            opt_slot("bias", "has_bias"),
+            opt_slot("state_in", "has_state_in"),
+            opt_slot("valid", "has_valid"),
+            opt_slot("documents", "has_documents"),
+        ],
+        results: &[req_slot("out_or_pieces"), opt_slot("state_out", "has_state_out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_DEPTHWISE_CONV1D_BWD,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: DEPTHWISE_CONV1D_BWD_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("weight"),
+            req_slot("dy"),
+            opt_slot("bias", "has_bias"),
+            opt_slot("state_in", "has_state_in"),
+            opt_slot("dstate_out", "has_state_out"),
+        ],
+        results: &[
+            req_slot("dx"),
+            req_slot("dweight"),
+            opt_slot("dbias", "has_bias"),
+            opt_slot("dstate_in", "has_state_in"),
+        ],
+    },
+];
+
+/// Looks up the canonical schema of `composite_name`, or `None` if unregistered.
+pub fn schema_for(composite_name: &str) -> Option<&'static CompositeSchema> {
+    COMPOSITE_SCHEMAS.iter().find(|s| s.name == composite_name)
+}
+
+/// Canonical wire dtype tags accepted by `Dtype::from_tag` and exported to Python.
+pub const WIRE_DTYPE_TAGS: &[(&str, Dtype)] = &[
+    ("bf16", Dtype::Bf16),
+    ("f16", Dtype::F16),
+    ("f32", Dtype::F32),
+    ("f64", Dtype::F64),
+    ("f8e4m3fn", Dtype::F8E4M3Fn),
+    ("f8e5m2", Dtype::F8E5M2),
+    ("s32", Dtype::S32),
+    ("u32", Dtype::U32),
+    ("s64", Dtype::S64),
+    ("u64", Dtype::U64),
+    ("pred", Dtype::Pred),
+    ("u8", Dtype::U8),
+];
+
+/// Canonical floating IO dtype tags supported by Stage 4 rows/attention/recurrence kernels.
+pub const IO_DTYPE_TAGS: &[&str] = &["f32", "bf16", "f16"];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn composite_schemas_are_unique_well_typed_and_consistent() {
+        let mut names = BTreeSet::new();
+        for schema in COMPOSITE_SCHEMAS {
+            assert!(
+                names.insert(schema.name),
+                "duplicate composite schema {:?}",
+                schema.name
+            );
+            assert_eq!(schema.version, COMPOSITE_VERSION);
+            assert_eq!(schema_for(schema.name).map(|s| s.name), Some(schema.name));
+            assert!(!schema.operands.is_empty(), "{} has no operands", schema.name);
+            assert!(!schema.results.is_empty(), "{} has no results", schema.name);
+
+            let mut attr_names = BTreeSet::new();
+            for attr in schema.attrs {
+                assert!(
+                    attr_names.insert(attr.name),
+                    "duplicate attr {:?} in {}",
+                    attr.name,
+                    schema.name
+                );
+                if attr.required {
+                    assert!(
+                        attr.default.is_none(),
+                        "required attr {:?} in {} must not declare a default",
+                        attr.name,
+                        schema.name
+                    );
+                }
+                if let Some(def) = attr.default {
+                    match (attr.kind, def) {
+                        (AttrKind::Bool, AttrDefault::Bool(_))
+                        | (AttrKind::I64, AttrDefault::I64(_))
+                        | (AttrKind::F64, AttrDefault::F64(_)) => {}
+                        (AttrKind::Str, AttrDefault::Str(s)) => {
+                            if !attr.allowed_values.is_empty() {
+                                assert!(
+                                    attr.allowed_values.contains(&s),
+                                    "default {:?} of {:?} in {} not in allowed_values",
+                                    s,
+                                    attr.name,
+                                    schema.name
+                                );
+                            }
+                        }
+                        _ => panic!(
+                            "mismatched kind {:?} vs default {:?} for {:?} in {}",
+                            attr.kind, def, attr.name, schema.name
+                        ),
+                    }
+                }
+            }
+        }
+        assert_eq!(COMPOSITE_SCHEMAS.len(), 39);
+    }
+
+    #[test]
+    fn wire_dtype_tags_round_trip_canonical_names() {
+        for &(tag, dt) in WIRE_DTYPE_TAGS {
+            assert_eq!(dt.wire_tag(), tag);
+            assert_eq!(Dtype::from_tag(tag), Some(dt));
+        }
+        for &tag in IO_DTYPE_TAGS {
+            assert!(Dtype::from_tag(tag).is_some());
+        }
+    }
+
+    #[test]
+    fn corrected_composite_slots_match_planner_contracts() {
+        use std::collections::BTreeMap;
+        use crate::plan::{PlanOutcome, plan_region};
+        use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, RegionPlanRequest, TensorDesc};
+
+        let eval_atom = |atom: &str, vals: &BTreeMap<String, Option<AttrValue>>| -> bool {
+            let atom = atom.trim();
+            if let Some(rest) = atom.strip_prefix('!') {
+                return match vals.get(rest.trim()).and_then(|v| v.as_ref()) {
+                    Some(AttrValue::Bool(b)) => !*b,
+                    other => panic!("unexpected !{rest}: {other:?}"),
+                };
+            }
+            if let Some((lhs, rhs)) = atom.split_once("==") {
+                let (k, want) = (lhs.trim(), rhs.trim());
+                return match vals.get(k).and_then(|v| v.as_ref()) {
+                    None => want == "none",
+                    Some(AttrValue::Str(s)) => s == want,
+                    Some(AttrValue::Bool(b)) => (*b && want == "true") || (!*b && want == "false"),
+                    Some(AttrValue::I64(n)) => n.to_string() == want,
+                    other => panic!("unexpected == {atom}: {other:?}"),
+                };
+            }
+            if let Some((lhs, rhs)) = atom.split_once("!=") {
+                let (k, want) = (lhs.trim(), rhs.trim());
+                return match vals.get(k).and_then(|v| v.as_ref()) {
+                    None => want != "none",
+                    Some(AttrValue::Str(s)) => s != want,
+                    Some(AttrValue::F64(_)) => want == "none",
+                    other => panic!("unexpected != {atom}: {other:?}"),
+                };
+            }
+            if let Some((lhs, rhs)) = atom.split_once(">=") {
+                let (k, want) = (lhs.trim(), rhs.trim().parse::<i64>().unwrap());
+                return matches!(vals.get(k).and_then(|v| v.as_ref()), Some(AttrValue::I64(n)) if *n >= want);
+            }
+            if let Some((lhs, rhs)) = atom.split_once('>') {
+                let (k, want) = (lhs.trim(), rhs.trim().parse::<i64>().unwrap());
+                return matches!(vals.get(k).and_then(|v| v.as_ref()), Some(AttrValue::I64(n)) if *n > want);
+            }
+            match vals.get(atom).and_then(|v| v.as_ref()) {
+                Some(AttrValue::Bool(b)) => *b,
+                other => panic!("unexpected bool atom {atom:?}: {other:?}"),
+            }
+        };
+        let eval_guard = |guard: &str, vals: &BTreeMap<String, Option<AttrValue>>| -> bool {
+            let eval_conj = |expr: &str| -> bool {
+                expr.split("&&").all(|part| {
+                    let p = part.trim().trim_start_matches('(').trim_end_matches(')');
+                    if p.contains("||") {
+                        p.split("||").any(|a| eval_atom(a, vals))
+                    } else {
+                        eval_atom(p, vals)
+                    }
+                })
+            };
+            // Top-level OR split outside parentheses.
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            let bytes = guard.as_bytes();
+            let mut branches = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b'|' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                        branches.push(&guard[start..i]);
+                        i += 2;
+                        start = i;
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            branches.push(&guard[start..]);
+            branches.into_iter().any(|b| {
+                let b = b.trim().trim_start_matches('(').trim_end_matches(')');
+                eval_conj(b)
+            })
+        };
+        let resolve_arities = |name: &str, attrs: &[(String, AttrValue)]| -> (usize, usize) {
+            let schema = schema_for(name).unwrap();
+            let mut vals: BTreeMap<String, Option<AttrValue>> = BTreeMap::new();
+            for a in schema.attrs {
+                let d = a.default.map(|def| match def {
+                    AttrDefault::Bool(v) => AttrValue::Bool(v),
+                    AttrDefault::I64(v) => AttrValue::I64(v),
+                    AttrDefault::F64(v) => AttrValue::F64(v),
+                    AttrDefault::Str(v) => AttrValue::Str(v.to_string()),
+                });
+                vals.insert(a.name.to_string(), d);
+            }
+            for (k, v) in attrs {
+                vals.insert(k.clone(), Some(v.clone()));
+            }
+            let count = |slots: &[SlotSpec]| {
+                slots
+                    .iter()
+                    .filter(|s| !s.optional || s.guard.is_some_and(|g| eval_guard(g, &vals)))
+                    .count()
+            };
+            (count(schema.operands), count(schema.results))
+        };
+
+        let b300 = DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 160,
+            clock_mhz: 1965,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 96 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        };
+        let td = |dtype: Dtype, dims: &[u64]| TensorDesc {
+            dtype,
+            dims: dims.to_vec(),
+            minor_to_major: Vec::new(),
+        };
+        let check_admitted = |name: &str, attrs: Vec<(String, AttrValue)>, operands: Vec<TensorDesc>, results: Vec<TensorDesc>| {
+            let (s_ops, s_rets) = resolve_arities(name, &attrs);
+            assert_eq!(
+                (s_ops, s_rets),
+                (operands.len(), results.len()),
+                "{name} schema slot arity ({s_ops}, {s_rets}) != call ({}, {})",
+                operands.len(),
+                results.len()
+            );
+            let req = RegionPlanRequest {
+                composite_name: name.to_string(),
+                composite_version: 1,
+                target: b300,
+                operands,
+                results,
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            assert!(
+                matches!(plan_region(&req).unwrap(), PlanOutcome::Accepted(_)),
+                "{name} call expected Accepted"
+            );
+        };
+
+        // 1. chunked_prefix_scan takes/returns affine `a` before `b` on every slot pair.
+        let scan = schema_for(COMPOSITE_CHUNKED_PREFIX_SCAN).unwrap();
+        assert_eq!(
+            scan.operands.iter().map(|s| s.name).collect::<Vec<_>>(),
+            vec!["a", "b", "carry_a_in", "carry_b_in"]
+        );
+        assert_eq!(
+            scan.results.iter().map(|s| s.name).collect::<Vec<_>>(),
+            vec!["out_a", "out_b", "chunk_totals_a", "chunk_totals_b"]
+        );
+        check_admitted(
+            COMPOSITE_CHUNKED_PREFIX_SCAN,
+            vec![
+                ("op".into(), AttrValue::Str("affine".into())),
+                ("has_carry_in".into(), AttrValue::Bool(true)),
+                ("emit_chunk_totals".into(), AttrValue::Bool(true)),
+            ],
+            vec![
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 1]),
+                td(Dtype::F32, &[4, 1]),
+            ],
+            vec![
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 1]),
+                td(Dtype::F32, &[4, 1]),
+            ],
+        );
+
+        // 2. row_chain default reduce=none takes no weight; row_norm_fwd & reduction accept
+        // row_quantize_fp8_e4m3; linear_ce result 3 is tile_rest matching linear_ce_merge.
+        check_admitted(
+            COMPOSITE_ROW_CHAIN,
+            vec![
+                ("reduce".into(), AttrValue::Str("none".into())),
+                ("pre_ops".into(), AttrValue::Str("silu".into())),
+            ],
+            vec![td(Dtype::Bf16, &[4, 128])],
+            vec![td(Dtype::Bf16, &[4, 128])],
+        );
+        check_admitted(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("epilogue".into(), AttrValue::Str("row_quantize_fp8_e4m3".into())),
+            ],
+            vec![td(Dtype::Bf16, &[4, 128]), td(Dtype::Bf16, &[128])],
+            vec![
+                td(Dtype::F8E4M3Fn, &[4, 128]),
+                td(Dtype::F32, &[4]),
+                td(Dtype::F32, &[4]),
+            ],
+        );
+        check_admitted(
+            COMPOSITE_REDUCTION,
+            vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("epilogue".into(), AttrValue::Str("row_quantize_fp8_e4m3".into())),
+                ("has_weight".into(), AttrValue::Bool(true)),
+                ("eps".into(), AttrValue::F64(1e-6)),
+            ],
+            vec![td(Dtype::Bf16, &[4, 128]), td(Dtype::Bf16, &[128])],
+            vec![td(Dtype::F8E4M3Fn, &[4, 128]), td(Dtype::F32, &[4])],
+        );
+        let lce = schema_for(COMPOSITE_LINEAR_CE).unwrap();
+        let lce_m = schema_for(COMPOSITE_LINEAR_CE_MERGE).unwrap();
+        assert_eq!(lce.results[3].name, "tile_rest");
+        assert_eq!(lce_m.operands[3].name, "tile_rest");
+
+        // 3. rime.recurrence mandatory (k, v, g) + optional beta, 1 output;
+        // recurrence_bwd mandatory dh_init with has_state_out=false;
+        // recurrence_step_staged has no rng_keys with stochastic_bf16_state=true.
+        check_admitted(
+            COMPOSITE_RECURRENCE,
+            vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+            ],
+            vec![
+                td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::F32, &[4, 2, 64]),
+            ],
+            vec![td(Dtype::F32, &[4, 2, 64, 64])],
+        );
+        check_admitted(
+            COMPOSITE_RECURRENCE_BWD,
+            vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+                ("has_state_out".into(), AttrValue::Bool(false)),
+            ],
+            vec![
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::F32, &[8, 32, 4096]),
+                td(Dtype::F32, &[8, 32]),
+            ],
+            vec![
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::Bf16, &[8, 32, 64]),
+                td(Dtype::F32, &[8, 4096]),
+                td(Dtype::F32, &[8, 32]),
+            ],
+        );
+        let staged = schema_for(COMPOSITE_RECURRENCE_STEP_STAGED).unwrap();
+        assert!(!staged.operands.iter().any(|s| s.name == "rng_keys"));
+
+        // 4. rime.attention fwd + bwd(grads=dq) + bwd(separable bias_grads) arities match planner.
+        check_admitted(
+            COMPOSITE_ATTENTION,
+            vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("heads".into(), AttrValue::I64(4)),
+                ("grads".into(), AttrValue::Str("dq".into())),
+                ("bias".into(), AttrValue::Str("separable".into())),
+                ("bias_grads".into(), AttrValue::Bool(true)),
+            ],
+            vec![
+                td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128, 64]),
+                td(Dtype::F32, &[1, 4, 128]),
+                td(Dtype::F32, &[1, 4, 128]),
+                td(Dtype::F32, &[1, 4, 128]),
+                td(Dtype::F32, &[1, 4, 128]),
+            ],
+            vec![
+                td(Dtype::F32, &[4, 128, 64]),
+                td(Dtype::F32, &[1, 4, 128]),
+                td(Dtype::F32, &[1, 4, 128]),
+            ],
+        );
+    }
+}

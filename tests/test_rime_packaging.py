@@ -1208,3 +1208,78 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
         )
         a_kv = dict(line.split("=", 1) for line in a_res.stdout.splitlines() if "=" in line)
         assert Path(a_kv["archive"]).is_file() and a_kv["sri"].startswith("sha256-")
+
+
+def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothing_else(tmp_path: Path) -> None:
+    """The digest an extraction is kept by (`tools/rust_inputs.py crate-digest`) moves with the crate, a workspace crate
+    it depends on or takes a file of, the lock, a file named beside them, the caller's compiler flags and Cargo's
+    configuration; not with any other crate, nor with a test no library names."""
+    def written(name: str, text: str) -> None:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+
+    def digest(**flags: str) -> str:
+        return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "crate-digest", "top", "args"], cwd=tmp_path,
+                              check=True, stdout=subprocess.PIPE, text=True, env={**os.environ, **flags}).stdout
+
+    for name, needs in (("top", 'base = { path = "../base" }\nserde = "1"'), ("base", ""), ("other", ""), ("apart", "")):
+        written(f"rust/crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n[dependencies]\n{needs}\n')
+    moved = {"rust/crates/top/src/lib.rs": True, "rust/crates/base/src/lib.rs": True, "rust/Cargo.lock": True, "args": True,
+             "rust/crates/other/src/shared.rs": True, "rust/crates/other/src/lib.rs": True, "rust/.cargo/config.toml": True,
+             "rust/crates/top/tests/named.rs": True, "rust/crates/apart/src/lib.rs": False, "rust/crates/top/tests/t.rs": False}
+    for name in moved:
+        written(name, "first")
+    written("rust/crates/top/src/taken.rs", '#[path = "../../other/src/shared.rs"]\nmod shared;\n'
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/named.rs"));\n')
+    for name, moves in moved.items():
+        before = digest()
+        written(name, "second")
+        assert (digest() != before) == moves, name
+    assert digest(RUSTFLAGS="-Copt-level=1") != digest() == digest(CARGO_TERM_COLOR="never")
+
+
+def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) -> None:
+    """`rime/parts.json`: bumping the workspace's version, where a release does (its manifest, locks and MODULE.bazel),
+    moves the digests of what reads its version, and no other."""
+    sys.path.insert(0, str(ROOT / "rust" / "packaging"))
+    import parts
+
+    copied = tmp_path / "repo"
+    for rel in ("rust-toolchain.toml", "src/_rime.pyi", "rust/Cargo.toml", "rust/Cargo.lock", "rust/packaging/rime/__init__.py"):
+        (copied / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, copied / rel)
+    shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))
+    before = parts.table(copied, library=True)
+    manifest = copied / "rust" / "Cargo.toml"
+    version = re.search(r'^\[workspace\.package\][^\[]*?^version = "([^"]+)"', manifest.read_text(encoding="utf-8"), re.M | re.S).group(1)
+    bumped = [manifest, copied / "rust" / "crates" / "rime-xla" / "bzlmod" / "MODULE.bazel", *(copied / "rust").rglob("Cargo.lock")]
+    for path in bumped:
+        path.write_text(path.read_text(encoding="utf-8").replace(f'"{version}"', '"99.0.0"'), encoding="utf-8")
+    after = parts.table(copied, library=True)
+    moved = {name for name, digest in before["names"].items() if after["names"][name] != digest}
+    assert set(after["names"]) == set(before["names"])
+    assert "RIME_CORE_VERSION" in moved
+    assert "ResidualCalibrator" not in moved and after["files"] == before["files"], sorted(moved)
+
+
+def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
+    """`rime/parts.json`: a change to what a name's file imports through `crate::`, moves that name's digest, and not
+    the library's, which reaches none of it."""
+    sys.path.insert(0, str(ROOT / "rust" / "packaging"))
+    import parts
+
+    copied = tmp_path / "repo"
+    for rel in ("rust-toolchain.toml", "src/_rime.pyi", "rust/Cargo.toml", "rust/Cargo.lock", "rust/packaging/rime/__init__.py"):
+        (copied / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, copied / rel)
+    shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))
+    before = parts.table(copied, library=True)
+    root = copied / "rust" / "crates" / "rime-py" / "src" / "digests.rs"
+    # derive_config_key parses its hashes by parse_hash32, which canon_py.rs takes from `crate::digests`.
+    text = root.read_text(encoding="utf-8")
+    assert "fn parse_hash32(hex: &str)" in text
+    root.write_text(text.replace("fn parse_hash32(hex: &str)", "fn parse_hash32(hex: &str) /* another */", 1), encoding="utf-8")
+    after = parts.table(copied, library=True)
+    assert after["names"]["derive_config_key"] != before["names"]["derive_config_key"]
+    assert after["files"] == before["files"]
+

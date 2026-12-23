@@ -1,9 +1,8 @@
 """Deterministic standalone repository exporter for `AshishKumar4/rime`.
 
-Materializes a self-contained, Apache-2.0 licensed `AshishKumar4/rime` tree from a Dew checkout
-(or from another standalone Rime checkout), keeping all required build, verification, packaging,
-and license inputs (`rust/LICENSE` -> `LICENSE`, `rust/packaging/README.standalone.md` ->
-`README.md`, `rust/packaging/assets/banner-{light,dark}.svg` -> `docs/assets/`,
+Materializes a self-contained, Apache-2.0 licensed `AshishKumar4/rime` tree from a Rime checkout,
+keeping all required build, verification, packaging, and license inputs (`rust/LICENSE` ->
+`LICENSE`, `README.md`, `rust/packaging/assets/banner-{light,dark}.svg` -> `docs/assets/`,
 `licenses/highs-LICENSE`, `rust-toolchain.toml`, `src/_rime.pyi`, tracked `rust/` sources,
 Rime's `tools/` scripts, and `tests/test_rime_packaging.py`).
 
@@ -34,7 +33,7 @@ _EXCLUDED_SUFFIXES = frozenset((".pyc", ".pyo", ".whl"))
 
 _SINGLE_FILE_MAP: tuple[tuple[str, str], ...] = (
     ("rust/LICENSE", "LICENSE"),
-    ("rust/packaging/README.standalone.md", "README.md"),
+    ("README.md", "README.md"),
     ("rust/packaging/assets/banner-light.svg", "docs/assets/banner-light.svg"),
     ("rust/packaging/assets/banner-dark.svg", "docs/assets/banner-dark.svg"),
     ("licenses/highs-LICENSE", "licenses/highs-LICENSE"),
@@ -79,6 +78,7 @@ _REQUIRED_EXPORTED_PATHS: tuple[str, ...] = (
     "rust/Cargo.lock",
     "rust/verus/TRUST_SURFACE.json",
     "rust/packaging/release.py",
+    "rust/packaging/parts.py",
     "rust/packaging/rime/__init__.py",
     "rust/crates/rime-xla/bzlmod/MODULE.bazel",
     "rust/crates/rime-xla/bzlmod/BUILD.bazel",

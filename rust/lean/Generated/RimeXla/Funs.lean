@@ -29,7 +29,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_xla::plan::driver_ptx_supports_target]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 43:0-59:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 103:0-119:1
     Visibility: public -/
 def plan.driver_ptx_supports_target
   (target : rime_facts.TargetSm) (driver_ptx_major : Std.U16)
@@ -190,7 +190,7 @@ def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   | wire.Dtype.U8 => ok 1#usize
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 153:4-167:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 190:4-204:1
     Visibility: public -/
 @[rust_loop_body]
 def wire.is_valid_minor_to_major_loop.body
@@ -217,7 +217,7 @@ def wire.is_valid_minor_to_major_loop.body
   else ok (done true)
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 153:4-167:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 190:4-204:1
     Visibility: public -/
 @[rust_loop]
 def wire.is_valid_minor_to_major_loop
@@ -231,7 +231,7 @@ def wire.is_valid_minor_to_major_loop
     (seen, i)
 
 /-- [rime_xla::wire::is_valid_minor_to_major]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 147:0-167:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 184:0-204:1
     Visibility: public -/
 def wire.is_valid_minor_to_major
   (rank : Std.Usize) (minor_to_major : Slice Std.U32) : Result Bool := do

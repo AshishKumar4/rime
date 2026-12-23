@@ -4,26 +4,35 @@
 //! - Pure-safe TMA 2D tiled descriptor derivation & validation (never exporting pointer-bound maps)
 //! - Pure-safe NVIDIA ISA request legalizer
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString};
 
 use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
-use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::plan::{
+    OutputDims as XlaOutputDims, PlanOutcome, plan_composite_output_dims,
+    plan_region_with_output_dims,
+};
+use rime_xla::schema::{
+    AttrDefault as XlaAttrDefault, COMPOSITE_SCHEMAS, COMPOSITE_VERSION, IO_DTYPE_TAGS,
+    WIRE_DTYPE_TAGS,
+};
 use rime_xla::wire::{
     ArchSuffix as XlaArchSuffix, AttrValue as XlaAttrValue, DeviceTarget as XlaDeviceTarget,
     Dtype as XlaDtype, RegionPlanRequest as XlaRegionPlanRequest, TensorDesc as XlaTensorDesc,
 };
+use rime_xla::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET};
 use rime_ptx::codegen::abi::{
     compute_ptx_blake3, decode_formal_abi, encode_formal_abi, validate_stage4_launch_against_abi,
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
+    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest,
+    AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
-    emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
+    DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -41,7 +50,7 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
 };
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
@@ -71,10 +80,7 @@ use rime_ptx::codegen::tma::{
     TmaOobFill, TmaSwizzle, TmaTiledSpec, derive_tma_2d_plan_with_swizzle,
     derive_tma_3d_plan_with_swizzle, encode_buffer_contracts, encode_param_bindings,
 };
-
-fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
+use crate::errors::val_err;
 
 /// A request the planner rejects is the caller's `ValueError`; a kernel Rime's own audit rejects is a
 /// defect in Rime, raised as `RuntimeError` so no caller falls back over it.
@@ -233,6 +239,7 @@ fn codegen_emit_gemm_ptx<'py>(
     spans=None,
     span_ids=false,
     span_bits=false,
+    sinks=None,
     initial=None,
     values_in_key=false,
     accurate=false,
@@ -251,6 +258,27 @@ fn codegen_emit_gemm_ptx<'py>(
     query_scales=false,
     key_scales=false,
     rounds=None,
+    page_size=0,
+    head_major_pages=false,
+    sources=false,
+    cache=false,
+    partials=false,
+    kv_splits=1,
+    packed_heads=1,
+    gate=None,
+    gate_per_head=false,
+    output_scale=1.0,
+    keeps_ungated=false,
+    query_norm_eps=None,
+    rope=None,
+    rotary_dim=0,
+    rope_span="leading",
+    rope_rows=false,
+    prologue_order="norm_rope",
+    query_rope=false,
+    key_rope=false,
+    keeps_prologued=false,
+    deterministic=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -278,6 +306,7 @@ fn codegen_emit_attention_ptx<'py>(
     spans: Option<u32>,
     span_ids: bool,
     span_bits: bool,
+    sinks: Option<&str>,
     initial: Option<&str>,
     values_in_key: bool,
     accurate: bool,
@@ -296,7 +325,31 @@ fn codegen_emit_attention_ptx<'py>(
     query_scales: bool,
     key_scales: bool,
     rounds: Option<f64>,
+    page_size: u32,
+    head_major_pages: bool,
+    sources: bool,
+    cache: bool,
+    partials: bool,
+    kv_splits: u32,
+    packed_heads: u32,
+    gate: Option<&str>,
+    gate_per_head: bool,
+    output_scale: f32,
+    keeps_ungated: bool,
+    query_norm_eps: Option<f32>,
+    rope: Option<&str>,
+    rotary_dim: u32,
+    rope_span: &str,
+    rope_rows: bool,
+    prologue_order: &str,
+    query_rope: bool,
+    key_rope: bool,
+    keeps_prologued: bool,
+    deterministic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if !cache && (page_size > 0 || head_major_pages || sources || partials) {
+        return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
+    }
     if spans.is_none() && (span_ids || span_bits) {
         return Err(val_err("span_ids and span_bits describe spans: set spans"));
     }
@@ -323,14 +376,23 @@ fn codegen_emit_attention_ptx<'py>(
         },
         heads,
         spans: spans.map(|runs| KeySpans { runs, ids: span_ids, bits: span_bits }),
-        initial: match initial {
+        sinks: match sinks {
             None => None,
-            Some("sinks_head") => Some(InitialState::Sinks { per_query: false }),
-            Some("sinks_query") => Some(InitialState::Sinks { per_query: true }),
-            Some("carried") => Some(InitialState::Carried { values: false }),
-            Some("carried_values") => Some(InitialState::Carried { values: true }),
+            Some("head") => Some(Sinks::Head),
+            Some("query") => Some(Sinks::Query),
+            Some(other) => return Err(val_err(format!("unknown attention sinks {other:?}"))),
+        },
+        carried: match initial {
+            None => None,
+            Some("carried") => Some(Carried { values: false }),
+            Some("carried_values") => Some(Carried { values: true }),
             Some(other) => return Err(val_err(format!("unknown attention initial state {other:?}"))),
         },
+        cache: cache.then_some(KeyCache {
+            pages: (page_size > 0).then_some(Pages { size: page_size, head_major: head_major_pages }),
+            sources,
+            partials,
+        }),
         values_in_key,
         accurate,
         dq_only,
@@ -354,12 +416,74 @@ fn codegen_emit_attention_ptx<'py>(
         query_scales,
         key_scales,
         rounds: rounds.map(Rounds::of),
+        delta: false,
+        gate: match gate {
+            None => None,
+            Some(act) => Some(Gate {
+                act: match act {
+                    "sigmoid" => GateAct::Sigmoid,
+                    "silu" => GateAct::Silu,
+                    "softplus" => GateAct::Softplus,
+                    "softplus2" => GateAct::Softplus2,
+                    other => return Err(val_err(format!("unknown attention gate {other:?}"))),
+                },
+                per_head: gate_per_head,
+                scale: output_scale.to_bits(),
+                keeps_ungated,
+            }),
+        },
+        query_prologue: None,
+        rope_pullback: None,
+        deterministic,
     };
-    let dir = match direction {
-        "forward" | "fwd" => AttentionDirection::Forward,
-        "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
+    // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
+    let rotation = match rope {
+        None => None,
+        Some(pairing) => Some(Rope {
+            rotary_dim: if rotary_dim == 0 { head_dim } else { rotary_dim },
+            interleaved: match pairing {
+                "interleaved" => true,
+                "half" => false,
+                other => return Err(val_err(format!("unknown attention rope {other:?}"))),
+            },
+            trailing: match rope_span {
+                "leading" => false,
+                "trailing" => true,
+                other => return Err(val_err(format!("unknown attention rope_span {other:?}"))),
+            },
+            rows: rope_rows,
+        }),
+    };
+    let rope_first = match prologue_order {
+        "norm_rope" => false,
+        "rope_norm" => true,
+        other => return Err(val_err(format!("unknown attention prologue_order {other:?}"))),
+    };
+    let surface = if direction == "forward" || direction == "fwd" {
+        let query = query_norm_eps.is_some() || query_rope;
+        AttentionSurface {
+            query_prologue: query.then_some(QueryPrologue {
+                norm_eps: query_norm_eps.map(f32::to_bits),
+                rope: rotation.filter(|_| query_rope),
+                rope_first,
+                keeps: keeps_prologued,
+            }),
+            ..surface
+        }
+    } else {
+        AttentionSurface {
+            rope_pullback: rotation.filter(|_| query_rope || key_rope).map(|rope| RopePullback { rope, query: query_rope, key: key_rope }),
+            ..surface
+        }
+    };
+    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`).
+    let (dir, delta) = match direction {
+        "forward" | "fwd" => (AttentionDirection::Forward, false),
+        "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
+        "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
+
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
     if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
         return Err(val_err("sliding_window mask requires window_size >= 1"));
@@ -382,7 +506,9 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface,
+        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
+        kv_splits,
+        packed_heads,
     };
     let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
     kernel_to_py(py, &generated)
@@ -1162,6 +1288,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=4096,
+    up_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_swiglu_ptx<'py>(
@@ -1174,10 +1301,17 @@ fn codegen_emit_swiglu_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    up_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let gate_dtype = parse_io_dtype(io_dtype)?;
+    let up_dtype = match up_dtype {
+        Some(dt) => parse_io_dtype(dt)?,
+        None => gate_dtype,
+    };
     let spec = SwigluSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: gate_dtype,
+        up_dtype,
         layout: if packed {
             SwigluLayout::Packed
         } else {
@@ -1254,6 +1388,7 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    branch_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1266,15 +1401,22 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    branch_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "memory_blend" => StreamMixKind::MemoryBlend,
         "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
         other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
     };
+    let io_dt = parse_io_dtype(io_dtype)?;
+    let branch_dt = match branch_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io_dt,
+    };
     let spec = MhcStreamMixSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: io_dt,
+        branch_dtype: branch_dt,
         kind: mk,
         streams,
         backward,
@@ -2345,8 +2487,8 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
     };
-    let plan = derive_attention_plan(req, facts)
-        .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
+    let plan =
+        derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
     d.set_item("block_q", plan.block_q)?;
@@ -2456,12 +2598,55 @@ fn codegen_emit_flash_decode_ptx<'py>(
         },
         kv_head_major_pages,
     };
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let generated = if merge {
-        emit_flash_decode_merge_ptx(spec)
-    } else if direct {
-        emit_flash_decode_direct_ptx(spec)
+        // The merge of the split this request plans, its splits' and the sinks' that a split leaves to it.
+        let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..spec.req };
+        let splits = derive_attention_plan(split, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
+        emit_decode_merge_ptx(DecodeMergeSpec {
+            target_sm: spec.target_sm,
+            io_dtype: io,
+            splits,
+            value_dim: spec.req.value_dim,
+            heads: num_q_heads,
+            sinks: has_sinks.then_some(Sinks::Head),
+            carried: None,
+            gate: None,
+            accurate,
+            uses_pdl,
+        })
     } else {
-        emit_flash_decode_split_kv_ptx(spec)
+        let plan = derive_attention_plan(spec.req, facts).map_err(|e| val_err(format!("{e:?}")))?;
+        if plan.uses_tensor_core {
+            // On the forward over the cache, as the bridge decodes it; a split's sinks are its merge's.
+            if has_sinks && !direct {
+                return Err(val_err("a split decode leaves its sinks to its merge: set has_sinks on the merge"));
+            }
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: num_q_heads,
+                sinks: has_sinks.then_some(Sinks::Head),
+                cache: Some(KeyCache {
+                    pages: (page_size > 0).then_some(Pages { size: page_size, head_major: kv_head_major_pages }),
+                    sources: false,
+                    partials: !direct,
+                }),
+                accurate,
+                ..AttentionSurface::default()
+            };
+            let symbol = format!(
+                "rime_attn_decode_{}_fwd_{io_dtype}_h{num_q_heads}_hkv{num_kv_heads}_d{head_dim}_dv{}_pg{page_size}{}_{}",
+                if direct { "direct" } else { "split" },
+                spec.req.value_dim,
+                if kv_head_major_pages { "_hm" } else { "" },
+                spec.target_sm.ptx_arch_name().unwrap_or("sm_80"),
+            );
+            emit_attention_ptx(&AttentionCodegenSpec::decoding(symbol, spec.target_sm, &spec.req, &plan, surface))
+        } else if direct {
+            emit_flash_decode_direct_ptx(spec)
+        } else {
+            emit_flash_decode_split_kv_ptx(spec)
+        }
     }
     .map_err(|err| emit_err("flash decode", err))?;
     kernel_to_py(py, &generated)
@@ -2813,6 +2998,12 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     has_own=false,
     gate_activation="silu",
     norm_rounded=false,
+    gates="given",
+    gate_bound=None,
+    gate_limit_lo=None,
+    gate_limit_hi=None,
+    write_step=false,
+    gate_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -2855,9 +3046,25 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     has_own: bool,
     gate_activation: &str,
     norm_rounded: bool,
+    gates: &str,
+    gate_bound: Option<f32>,
+    gate_limit_lo: Option<f32>,
+    gate_limit_hi: Option<f32>,
+    write_step: bool,
+    gate_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
+    let gates = StepGates::from_options(
+        gates,
+        gate_bound,
+        gate_limit_lo,
+        gate_limit_hi,
+        write_step,
+        gate_dtype.map(parse_io_dtype).transpose()?,
+        io,
+    )
+    .map_err(val_err)?;
     let out = match out_dtype {
         Some(s) => parse_io_dtype(s)?,
         None => io,
@@ -2924,6 +3131,7 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         has_own,
         gate_activation,
         norm_rounded,
+        gates,
     };
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;
@@ -3453,21 +3661,87 @@ fn codegen_emit_chunked_prefix_scan_ptx<'py>(
 }
 
 fn parse_xla_dtype(tag: &str) -> PyResult<XlaDtype> {
-    match tag.trim().to_ascii_lowercase().as_str() {
-        "bf16" | "bfloat16" => Ok(XlaDtype::Bf16),
-        "f16" | "float16" => Ok(XlaDtype::F16),
-        "f32" | "float32" => Ok(XlaDtype::F32),
-        "f64" | "float64" => Ok(XlaDtype::F64),
-        "f8e4m3" | "f8e4m3fn" | "float8_e4m3fn" => Ok(XlaDtype::F8E4M3Fn),
-        "f8e5m2" | "float8_e5m2" => Ok(XlaDtype::F8E5M2),
-        "s32" | "i32" | "int32" => Ok(XlaDtype::S32),
-        "u32" | "uint32" => Ok(XlaDtype::U32),
-        "s64" | "i64" | "int64" => Ok(XlaDtype::S64),
-        "u64" | "uint64" => Ok(XlaDtype::U64),
-        "pred" | "bool" => Ok(XlaDtype::Pred),
-        "u8" | "uint8" | "f8e8m0fnu" | "float8_e8m0fnu" => Ok(XlaDtype::U8),
-        other => Err(val_err(format!("unknown XLA composite dtype {other:?}"))),
+    XlaDtype::from_tag(tag)
+        .ok_or_else(|| val_err(format!("unknown XLA composite dtype {tag:?}")))
+}
+
+fn parse_xla_tensor_desc(item: &Bound<'_, PyAny>) -> PyResult<XlaTensorDesc> {
+    if let Ok((dt, dims)) = item.extract::<(String, Vec<u64>)>() {
+        return Ok(XlaTensorDesc {
+            dtype: parse_xla_dtype(&dt)?,
+            dims,
+            minor_to_major: Vec::new(),
+        });
     }
+    if item.hasattr("dtype")? && item.hasattr("shape")? {
+        let dt_str = item.getattr("dtype")?.str()?.to_string_lossy().into_owned();
+        let dims = item.getattr("shape")?.extract::<Vec<u64>>()?;
+        return Ok(XlaTensorDesc {
+            dtype: parse_xla_dtype(&dt_str)?,
+            dims,
+            minor_to_major: Vec::new(),
+        });
+    }
+    Err(val_err(
+        "XLA composite tensor descriptor must be a (dtype, shape) tuple or an object with .dtype and .shape",
+    ))
+}
+
+/// Returns the single Rust-owned typed schema of every `stablehlo.composite` lowered by `rime-xla`
+/// (composite names, version, owning family, typed attribute defaults/enums, dtype tags, and
+/// operand/result slot metadata).
+#[pyfunction]
+fn xla_composite_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let root = PyDict::new(py);
+    root.set_item("version", COMPOSITE_VERSION)?;
+    root.set_item("abi_version", RIME_XLA_ABI_VERSION)?;
+    root.set_item("custom_call_target", RIME_XLA_CUSTOM_CALL_TARGET)?;
+    let dtype_tags: Vec<&str> = WIRE_DTYPE_TAGS.iter().map(|&(t, _)| t).collect();
+    root.set_item("dtype_tags", dtype_tags)?;
+    root.set_item("io_dtype_tags", IO_DTYPE_TAGS)?;
+    let composites = PyDict::new(py);
+    for schema in COMPOSITE_SCHEMAS {
+        let entry = PyDict::new(py);
+        entry.set_item("name", schema.name)?;
+        entry.set_item("family", schema.family.as_str())?;
+        entry.set_item("version", schema.version)?;
+        let attrs = PyList::empty(py);
+        for attr in schema.attrs {
+            let ad = PyDict::new(py);
+            ad.set_item("name", attr.name)?;
+            ad.set_item("kind", attr.kind.as_str())?;
+            ad.set_item("required", attr.required)?;
+            match attr.default {
+                None => ad.set_item("default", py.None())?,
+                Some(XlaAttrDefault::Bool(v)) => ad.set_item("default", v)?,
+                Some(XlaAttrDefault::I64(v)) => ad.set_item("default", v)?,
+                Some(XlaAttrDefault::F64(v)) => ad.set_item("default", v)?,
+                Some(XlaAttrDefault::Str(v)) => ad.set_item("default", v)?,
+            }
+            ad.set_item("allowed_values", attr.allowed_values)?;
+            attrs.append(ad)?;
+        }
+        entry.set_item("attrs", attrs)?;
+        let to_slots = |slots: &[rime_xla::schema::SlotSpec]| -> PyResult<Bound<'py, PyList>> {
+            let list = PyList::empty(py);
+            for slot in slots {
+                let sd = PyDict::new(py);
+                sd.set_item("name", slot.name)?;
+                sd.set_item("optional", slot.optional)?;
+                match slot.guard {
+                    Some(g) => sd.set_item("guard", g)?,
+                    None => sd.set_item("guard", py.None())?,
+                }
+                list.append(sd)?;
+            }
+            Ok(list)
+        };
+        entry.set_item("operands", to_slots(schema.operands)?)?;
+        entry.set_item("results", to_slots(schema.results)?)?;
+        composites.set_item(schema.name, entry)?;
+    }
+    root.set_item("composites", composites)?;
+    Ok(root)
 }
 
 fn parse_xla_attr_value(key: &str, val: &Bound<'_, PyAny>) -> PyResult<XlaAttrValue> {
@@ -3507,43 +3781,20 @@ fn parse_xla_attr_value(key: &str, val: &Bound<'_, PyAny>) -> PyResult<XlaAttrVa
     )))
 }
 
-/// XLA composite admission query backed directly by `rime_xla::plan::plan_region` (the exact
-/// single source of truth called by XLA's `RimeCompositeRewriter`, including kernel emission,
-/// ABI launch validation, and protocol audit).
-///
-/// Returns `admitted=True` on `PlanOutcome::Accepted`, `admitted=False` strictly on
-/// `PlanOutcome::Declined`, and raises `ValueError`/`RuntimeError` on contract or internal
-/// emission/verification failures so internal defects never disguise themselves as declines.
-#[pyfunction]
-#[pyo3(signature = (
-    target_sm,
-    composite_name,
-    operands,
-    results,
-    attrs=None,
-    *,
-    composite_version=1,
-    has_inplace_accumulator=false,
-    sm_count=0,
-    smem_per_block_optin=0,
-    driver_ptx_major=0,
-    driver_ptx_minor=0,
-))]
 #[allow(clippy::too_many_arguments)]
-fn codegen_plan_xla_composite<'py>(
-    py: Python<'py>,
+fn build_xla_plan_request(
     target_sm: &str,
     composite_name: &str,
-    operands: Vec<(String, Vec<u64>)>,
-    results: Vec<(String, Vec<u64>)>,
-    attrs: Option<&Bound<'py, PyDict>>,
+    operands: &[Bound<'_, PyAny>],
+    results: &[Bound<'_, PyAny>],
+    attrs: Option<&Bound<'_, PyDict>>,
     composite_version: u32,
     has_inplace_accumulator: bool,
     sm_count: u32,
     smem_per_block_optin: u32,
     driver_ptx_major: u16,
     driver_ptx_minor: u16,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<XlaRegionPlanRequest> {
     let sm = parse_target_sm(target_sm)?;
     let (sm_major, sm_minor) = sm
         .compute_capability()
@@ -3573,20 +3824,12 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     };
     let mut parsed_operands = Vec::with_capacity(operands.len());
-    for (dt, dims) in operands {
-        parsed_operands.push(XlaTensorDesc {
-            dtype: parse_xla_dtype(&dt)?,
-            dims,
-            minor_to_major: Vec::new(),
-        });
+    for item in operands {
+        parsed_operands.push(parse_xla_tensor_desc(item)?);
     }
     let mut parsed_results = Vec::with_capacity(results.len());
-    for (dt, dims) in results {
-        parsed_results.push(XlaTensorDesc {
-            dtype: parse_xla_dtype(&dt)?,
-            dims,
-            minor_to_major: Vec::new(),
-        });
+    for item in results {
+        parsed_results.push(parse_xla_tensor_desc(item)?);
     }
     let mut parsed_attrs = Vec::new();
     if let Some(dict) = attrs {
@@ -3599,7 +3842,7 @@ fn codegen_plan_xla_composite<'py>(
             parsed_attrs.push((key, val));
         }
     }
-    let req = XlaRegionPlanRequest {
+    Ok(XlaRegionPlanRequest {
         composite_name: composite_name.to_string(),
         composite_version,
         target,
@@ -3607,51 +3850,195 @@ fn codegen_plan_xla_composite<'py>(
         results: parsed_results,
         attrs: parsed_attrs,
         has_inplace_accumulator,
-    };
-    let out = PyDict::new(py);
-    match plan_region(&req) {
-        Ok(PlanOutcome::Accepted(resp)) => {
-            out.set_item("admitted", true)?;
-            out.set_item("reason", py.None())?;
-            out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
-            out.set_item("custom_call_target", resp.custom_call_target)?;
-            out.set_item("operand_layouts", resp.operand_layouts)?;
-            out.set_item("result_layouts", resp.result_layouts)?;
-            let aliases: Vec<(u32, u32)> = resp
-                .output_aliases
-                .iter()
-                .map(|a| (a.result_index, a.operand_index))
-                .collect();
-            out.set_item("output_aliases", aliases)?;
+    })
+}
+
+fn map_xla_plan_error(err: rime_xla::XlaError) -> PyErr {
+    match err {
+        rime_xla::XlaError::InvalidContract { .. }
+        | rime_xla::XlaError::Wire(_)
+        | rime_xla::XlaError::UnsupportedLayout(_) => val_err(err.to_string()),
+        rime_xla::XlaError::Verification(_)
+        | rime_xla::XlaError::Ptx(_)
+        | rime_xla::XlaError::UnsupportedLoops(_) => {
+            pyo3::exceptions::PyRuntimeError::new_err(err.to_string())
         }
-        Ok(PlanOutcome::Declined(reason)) => {
-            out.set_item("admitted", false)?;
-            out.set_item("reason", reason)?;
-            out.set_item("plan_digest", py.None())?;
-            out.set_item("custom_call_target", py.None())?;
-            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
-            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
-            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
-        }
-        Err(
-            err @ (rime_xla::XlaError::InvalidContract { .. }
-            | rime_xla::XlaError::Wire(_)
-            | rime_xla::XlaError::UnsupportedLayout(_)),
-        ) => {
-            return Err(val_err(err.to_string()));
-        }
-        Err(
-            err @ (rime_xla::XlaError::Verification(_)
-            | rime_xla::XlaError::Ptx(_)
-            | rime_xla::XlaError::UnsupportedLoops(_)),
-        ) => {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(err.to_string()));
+    }
+}
+
+fn output_dims_to_py<'py>(py: Python<'py>, dims: &XlaOutputDims) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for entry in dims {
+        match entry {
+            None => out.append(py.None())?,
+            Some(axes) => {
+                let ax_list = PyList::empty(py);
+                for dim in axes {
+                    match dim {
+                        None => ax_list.append(py.None())?,
+                        Some(pairs) => {
+                            let pair_list = PyList::empty(py);
+                            for &(op, ax) in pairs {
+                                pair_list.append(PyList::new(py, [op, ax])?)?;
+                            }
+                            ax_list.append(pair_list)?;
+                        }
+                    }
+                }
+                out.append(ax_list)?;
+            }
         }
     }
     Ok(out)
 }
 
+/// Emission-free trace-time query deriving Dew's `OUTPUT_DIMS` provenance directly from each
+/// composite's planned `FormalKernelAbi::ret_specs` (local kernel arg/ret indices mapped back to
+/// composite operand/result indices). Returns `None` if the composite declines on `target_sm` and
+/// raises `ValueError` on malformed contracts.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    composite_name,
+    operands,
+    attrs=None,
+    *,
+    results=None,
+    composite_version=1,
+    has_inplace_accumulator=false,
+    sm_count=0,
+    smem_per_block_optin=0,
+    driver_ptx_major=0,
+    driver_ptx_minor=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn xla_composite_output_dims<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    composite_name: &str,
+    operands: Vec<Bound<'py, PyAny>>,
+    attrs: Option<&Bound<'py, PyDict>>,
+    results: Option<Vec<Bound<'py, PyAny>>>,
+    composite_version: u32,
+    has_inplace_accumulator: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
+    driver_ptx_major: u16,
+    driver_ptx_minor: u16,
+) -> PyResult<Py<PyAny>> {
+    let results_slice = results.unwrap_or_default();
+    let req = build_xla_plan_request(
+        target_sm,
+        composite_name,
+        &operands,
+        &results_slice,
+        attrs,
+        composite_version,
+        has_inplace_accumulator,
+        sm_count,
+        smem_per_block_optin,
+        driver_ptx_major,
+        driver_ptx_minor,
+    )?;
+    match plan_composite_output_dims(&req) {
+        Ok(Some(dims)) => Ok(output_dims_to_py(py, &dims)?.into_any().unbind()),
+        Ok(None) => Ok(py.None()),
+        Err(err) => Err(map_xla_plan_error(err)),
+    }
+}
+
+/// Emission-free XLA composite admission query backed directly by `rime_xla::plan::plan_region`
+/// (the exact single source of truth called by XLA's `RimeCompositeRewriter`, validating target
+/// hardware, composite contract, and launch ABI without emitting PTX on Stage 4 families).
+///
+/// Accepts concrete shape descriptors either as `(dtype, dims)` tuples or objects with `.dtype`
+/// and `.shape` attributes (such as `jax.ShapeDtypeStruct` or array values). Returns
+/// `admitted=True` on `PlanOutcome::Accepted`, `admitted=False` strictly on
+/// `PlanOutcome::Declined`, and raises `ValueError`/`RuntimeError` on contract or internal
+/// failures so defects never disguise themselves as declines.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    composite_name,
+    operands,
+    results,
+    attrs=None,
+    *,
+    composite_version=1,
+    has_inplace_accumulator=false,
+    sm_count=0,
+    smem_per_block_optin=0,
+    driver_ptx_major=0,
+    driver_ptx_minor=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_xla_composite<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    composite_name: &str,
+    operands: Vec<Bound<'py, PyAny>>,
+    results: Vec<Bound<'py, PyAny>>,
+    attrs: Option<&Bound<'py, PyDict>>,
+    composite_version: u32,
+    has_inplace_accumulator: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
+    driver_ptx_major: u16,
+    driver_ptx_minor: u16,
+) -> PyResult<Bound<'py, PyDict>> {
+    let req = build_xla_plan_request(
+        target_sm,
+        composite_name,
+        &operands,
+        &results,
+        attrs,
+        composite_version,
+        has_inplace_accumulator,
+        sm_count,
+        smem_per_block_optin,
+        driver_ptx_major,
+        driver_ptx_minor,
+    )?;
+    let out = PyDict::new(py);
+    match plan_region_with_output_dims(&req) {
+        Ok(res) => match res.outcome {
+            PlanOutcome::Accepted(resp) => {
+                out.set_item("admitted", true)?;
+                out.set_item("reason", py.None())?;
+                out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
+                out.set_item("custom_call_target", resp.custom_call_target)?;
+                out.set_item("operand_layouts", resp.operand_layouts)?;
+                out.set_item("result_layouts", resp.result_layouts)?;
+                let aliases: Vec<(u32, u32)> = resp
+                    .output_aliases
+                    .iter()
+                    .map(|a| (a.result_index, a.operand_index))
+                    .collect();
+                out.set_item("output_aliases", aliases)?;
+                match res.output_dims {
+                    Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
+                    None => out.set_item("output_dims", py.None())?,
+                }
+            }
+            PlanOutcome::Declined(reason) => {
+                out.set_item("admitted", false)?;
+                out.set_item("reason", reason)?;
+                out.set_item("plan_digest", py.None())?;
+                out.set_item("custom_call_target", py.None())?;
+                out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
+                out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
+                out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+                out.set_item("output_dims", py.None())?;
+            }
+        },
+        Err(err) => return Err(map_xla_plan_error(err)),
+    }
+    Ok(out)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(xla_composite_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(xla_composite_output_dims, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_xla_composite, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;

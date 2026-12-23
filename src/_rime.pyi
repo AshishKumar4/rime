@@ -2289,6 +2289,7 @@ def codegen_emit_attention_ptx(
     spans: int | None = None,
     span_ids: bool = False,
     span_bits: bool = False,
+    sinks: str | None = None,
     initial: str | None = None,
     values_in_key: bool = False,
     accurate: bool = False,
@@ -2307,6 +2308,27 @@ def codegen_emit_attention_ptx(
     query_scales: bool = False,
     key_scales: bool = False,
     rounds: float | None = None,
+    page_size: int = 0,
+    head_major_pages: bool = False,
+    sources: bool = False,
+    cache: bool = False,
+    partials: bool = False,
+    kv_splits: int = 1,
+    packed_heads: int = 1,
+    gate: Literal["sigmoid", "silu", "softplus", "softplus2"] | None = None,
+    gate_per_head: bool = False,
+    output_scale: float = 1.0,
+    keeps_ungated: bool = False,
+    query_norm_eps: float | None = None,
+    rope: Literal["interleaved", "half"] | None = None,
+    rotary_dim: int = 0,
+    rope_span: Literal["leading", "trailing"] = "leading",
+    rope_rows: bool = False,
+    prologue_order: Literal["norm_rope", "rope_norm"] = "norm_rope",
+    query_rope: bool = False,
+    key_rope: bool = False,
+    keeps_prologued: bool = False,
+    deterministic: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2388,6 +2410,7 @@ def codegen_emit_swiglu_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 4096,
+    up_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mhc_collapsed_norm_ptx(
     target_sm: str,
@@ -2412,6 +2435,7 @@ def codegen_emit_mhc_stream_mix_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    branch_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,
@@ -2476,6 +2500,51 @@ def codegen_emit_gather_row_ptx(
     row_width_hint: int = 2560,
     out_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
+class XlaAttrSchemaDict(TypedDict):
+    name: str
+    kind: str
+    required: bool
+    default: bool | int | float | str | None
+    allowed_values: list[str]
+
+class XlaSlotSchemaDict(TypedDict):
+    name: str
+    optional: bool
+    guard: str | None
+
+class XlaCompositeEntrySchemaDict(TypedDict):
+    name: str
+    family: str
+    version: int
+    attrs: list[XlaAttrSchemaDict]
+    operands: list[XlaSlotSchemaDict]
+    results: list[XlaSlotSchemaDict]
+
+class XlaCompositeSchemaDict(TypedDict):
+    version: int
+    abi_version: int
+    custom_call_target: str
+    dtype_tags: list[str]
+    io_dtype_tags: list[str]
+    composites: dict[str, XlaCompositeEntrySchemaDict]
+
+def xla_composite_schema() -> XlaCompositeSchemaDict: ...
+
+def xla_composite_output_dims(
+    target_sm: str,
+    composite_name: str,
+    operands: Sequence[tuple[str, Sequence[int]] | object],
+    attrs: dict[str, object] | None = None,
+    *,
+    results: Sequence[tuple[str, Sequence[int]] | object] | None = None,
+    composite_version: int = 1,
+    has_inplace_accumulator: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
+    driver_ptx_major: int = 0,
+    driver_ptx_minor: int = 0,
+) -> list[list[list[list[int]] | None] | None] | None: ...
+
 class XlaCompositePlanDict(TypedDict):
     admitted: bool
     reason: str | None
@@ -2484,12 +2553,13 @@ class XlaCompositePlanDict(TypedDict):
     operand_layouts: list[list[int]]
     result_layouts: list[list[int]]
     output_aliases: list[tuple[int, int]]
+    output_dims: list[list[list[list[int]] | None] | None] | None
 
 def codegen_plan_xla_composite(
     target_sm: str,
     composite_name: str,
-    operands: Sequence[tuple[str, Sequence[int]]],
-    results: Sequence[tuple[str, Sequence[int]]],
+    operands: Sequence[tuple[str, Sequence[int]] | object],
+    results: Sequence[tuple[str, Sequence[int]] | object],
     attrs: dict[str, object] | None = None,
     *,
     composite_version: int = 1,
@@ -2639,6 +2709,24 @@ def codegen_emit_linear_ce_ptx(
     requested_tile_n: int = 0,
     requested_tile_k: int = 0,
 ) -> GeneratedKernelDict: ...
+class AttentionLaunchPlanDict(TypedDict):
+    family: str
+    block_q: int
+    block_kv: int
+    head_dim: int
+    value_dim: int
+    gqa_ratio: int
+    gqa_packed_q: bool
+    gqa_group_tile: int
+    uses_tensor_core: bool
+    stages: int
+    threads_per_block: int
+    smem_bytes: int
+    tmem_columns: int
+    kv_splits: int
+    page_size: int
+    swizzle: str
+
 def codegen_plan_attention_launch(
     target_sm: str,
     batch: int,
@@ -2664,7 +2752,7 @@ def codegen_plan_attention_launch(
     requested_stages: int = 0,
     requested_splits: int = 0,
     keeps_probabilities: bool = False,
-) -> dict[str, object]: ...
+) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
     batch: int,
@@ -2793,6 +2881,12 @@ def codegen_emit_recurrence_step_staged_ptx(
     has_own: bool = False,
     gate_activation: str = "silu",
     norm_rounded: bool = False,
+    gates: str = "given",
+    gate_bound: float | None = None,
+    gate_limit_lo: float | None = None,
+    gate_limit_hi: float | None = None,
+    write_step: bool = False,
+    gate_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
     target_sm: str,

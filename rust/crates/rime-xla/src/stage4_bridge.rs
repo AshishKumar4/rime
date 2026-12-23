@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::FormalKernelAbi;
+use rime_ptx::codegen::abi::{
+    DimConstraint, FormalKernelAbi, check_operands_and_grid_against_abi,
+};
 use rime_ptx::codegen::attention::AttentionMask;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
@@ -24,7 +26,8 @@ use rime_ptx::codegen::tma::{
 };
 
 use crate::compile::{CompiledKernel, EmittedKernel, assemble_or_wrap_ptx, compute_kernel_digest};
-use crate::plan::{PlanOutcome, driver_ptx_supports_target};
+use crate::plan::{OutputDims, PlanOutcome, PlanResult, driver_ptx_supports_target};
+use crate::schema::{AttrDefault, COMPOSITE_VERSION, CompositeSchema, schema_for};
 use crate::wire::{
     AttrValue, CompileKernelRequest, CompileKernelResponse, Dtype, KernelArgBinding,
     KernelLaunchSpec, OutputAlias, RegionPlanRequest, RegionPlanResponse, ScratchBufferSpec,
@@ -320,6 +323,7 @@ pub(crate) fn tensor_to_buffer_contract(
 
 pub(crate) struct AttrMap<'a> {
     composite: &'a str,
+    schema: Option<&'static CompositeSchema>,
     entries: BTreeMap<&'a str, &'a AttrValue>,
 }
 
@@ -334,10 +338,46 @@ impl<'a> AttrMap<'a> {
                 });
             }
         }
-        Ok(Self { composite, entries })
+        Ok(Self {
+            composite,
+            schema: schema_for(composite),
+            entries,
+        })
+    }
+
+    fn debug_assert_declared(&self, key: &str, static_default: Option<AttrDefault>) {
+        if let Some(schema) = self.schema {
+            let spec = schema.attr(key);
+            debug_assert!(
+                spec.is_some(),
+                "composite {} consumed undeclared attribute {:?}",
+                self.composite,
+                key
+            );
+            if let (Some(spec), Some(given)) = (spec, static_default)
+                && let Some(declared) = spec.default
+            {
+                let matches = match (declared, given) {
+                    (AttrDefault::Bool(a), AttrDefault::Bool(b)) => a == b,
+                    (AttrDefault::I64(a), AttrDefault::I64(b)) => a == b,
+                    (AttrDefault::F64(a), AttrDefault::F64(b)) => (a as f32).to_bits() == (b as f32).to_bits(),
+                    (AttrDefault::Str(a), AttrDefault::Str(b)) => a == b,
+                    _ => false,
+                };
+                debug_assert!(
+                    matches,
+                    "composite {} attr {:?} default {:?} disagrees with schema default {:?}",
+                    self.composite,
+                    key,
+                    given,
+                    declared
+                );
+            }
+        }
     }
 
     pub(crate) fn take_opt_bool(&mut self, key: &str) -> Result<Option<bool>, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             None => Ok(None),
             Some(AttrValue::Bool(v)) => Ok(Some(*v)),
@@ -349,10 +389,19 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_bool(&mut self, key: &str, default: bool) -> Result<bool, XlaError> {
-        Ok(self.take_opt_bool(key)?.unwrap_or(default))
+        self.debug_assert_declared(key, Some(AttrDefault::Bool(default)));
+        match self.entries.remove(key) {
+            None => Ok(default),
+            Some(AttrValue::Bool(v)) => Ok(*v),
+            Some(_) => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be boolean"),
+            }),
+        }
     }
 
     pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
+        self.debug_assert_declared(key, Some(AttrDefault::I64(i64::from(default))));
         match self.entries.remove(key) {
             None => Ok(default),
             Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
@@ -367,6 +416,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
+        self.debug_assert_declared(key, Some(AttrDefault::F64(f64::from(default))));
         Ok(self.take_opt_f32(key)?.unwrap_or(default))
     }
 
@@ -381,6 +431,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_opt_f64(&mut self, key: &str) -> Result<Option<f64>, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             None => Ok(None),
             Some(AttrValue::F64(v)) if v.is_finite() => Ok(Some(*v)),
@@ -393,6 +444,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_req_f64(&mut self, key: &str) -> Result<f64, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             Some(AttrValue::F64(v)) if v.is_finite() => Ok(*v),
             Some(AttrValue::I64(v)) => Ok(*v as f64),
@@ -420,6 +472,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_req_bool(&mut self, key: &str) -> Result<bool, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             Some(AttrValue::Bool(v)) => Ok(*v),
             None => Err(XlaError::InvalidContract {
@@ -434,6 +487,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_req_u32(&mut self, key: &str) -> Result<u32, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
                 composite: self.composite.into(),
@@ -451,6 +505,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_req_str(&mut self, key: &str) -> Result<&'a str, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             Some(AttrValue::Str(s)) => Ok(s.as_str()),
             None => Err(XlaError::InvalidContract {
@@ -465,6 +520,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_u32_list(&mut self, key: &str) -> Result<Option<Vec<u32>>, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             None => Ok(None),
             Some(AttrValue::I64List(values)) => values
@@ -485,6 +541,7 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_str(&mut self, key: &str) -> Result<Option<&'a str>, XlaError> {
+        self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
             None => Ok(None),
             Some(AttrValue::Str(s)) => Ok(Some(s.as_str())),
@@ -495,8 +552,8 @@ impl<'a> AttrMap<'a> {
         }
     }
 
-    pub(crate) fn ensure_empty(self) -> Result<(), String> {
-        if let Some((unknown, _)) = self.entries.into_iter().next() {
+    pub(crate) fn ensure_empty(&self) -> Result<(), String> {
+        if let Some(unknown) = self.entries.keys().next() {
             return Err(format!("unrecognized attribute {unknown:?}"));
         }
         Ok(())
@@ -954,21 +1011,6 @@ pub(crate) fn emit_reason<P: std::fmt::Debug>(err: EmitError<P>) -> EmitError<St
     }
 }
 
-/// Splits an emission at plan time: a request the planner rejects declines, so XLA falls back to its
-/// own lowering, while a kernel its own audit rejects fails the compile instead of hiding as one.
-pub(crate) fn planned_emission(
-    emission: Result<GeneratedKernel, EmitError<String>>,
-    composite_name: &str,
-) -> Result<Result<GeneratedKernel, String>, XlaError> {
-    match emission {
-        Ok(kernel) => Ok(Ok(kernel)),
-        Err(EmitError::Plan(reason)) => Ok(Err(format!(
-            "Stage 4 {composite_name} kernel rejected: {reason}"
-        ))),
-        Err(internal) => Err(emission_failure(composite_name, internal)),
-    }
-}
-
 /// Any emission failure after a plan was accepted, or an internal one at plan time, fails the compile.
 pub(crate) fn emission_failure(composite_name: &str, err: EmitError<String>) -> XlaError {
     XlaError::Verification(format!("Stage 4 {composite_name} PTX emission failed: {err}"))
@@ -1152,7 +1194,7 @@ pub(crate) fn device_facts(
 
 /// Validates composite version, target SM mapping, and driver minimum PTX ISA at plan time.
 pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, String> {
-    if req.composite_version != 1 {
+    if req.composite_version != COMPOSITE_VERSION {
         return Err(format!(
             "unsupported {} version {}",
             req.composite_name, req.composite_version
@@ -1383,6 +1425,159 @@ fn validate_stage4_launch_sequence(
     Ok(evaluated_all)
 }
 
+/// Resolves one result dimension's provenance directly from `FormalKernelAbi::ret_specs`,
+/// mapping local kernel operand indices back to composite operand indices.
+fn resolve_ret_dim_provenance(
+    abi: &FormalKernelAbi,
+    operand_indices: &[u32],
+    composite_operands: &[TensorDesc],
+    ret_idx: usize,
+    dim_idx: usize,
+    visiting: &mut Vec<(usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    if visiting.contains(&(ret_idx, dim_idx)) {
+        return None;
+    }
+    let spec = abi.ret_specs.get(ret_idx)?;
+    let rank = usize::from(spec.rank?);
+    if dim_idx >= rank || dim_idx >= spec.dims.len() {
+        return None;
+    }
+    match spec.dims[dim_idx] {
+        DimConstraint::EqArgDim { arg, dim }
+        | DimConstraint::DivArgDim { arg, dim, .. }
+        | DimConstraint::MulDivArgDim { arg, dim, .. }
+        | DimConstraint::AddArgDim { arg, dim, .. }
+        | DimConstraint::LogicalDivArgDim { arg, dim, .. }
+        | DimConstraint::SubMulArgDim { arg, dim, .. }
+        | DimConstraint::CeilDivArgDim { arg, dim, .. }
+        | DimConstraint::CeilDivMulArgDim { arg, dim, .. }
+        | DimConstraint::MultipleOfArgDim { arg, dim }
+        | DimConstraint::LogicalCeilDivArgDim { arg, dim, .. } => {
+            let comp_op = *operand_indices.get(usize::from(arg))? as usize;
+            let op_desc = composite_operands.get(comp_op)?;
+            let axis = usize::from(dim);
+            if axis >= op_desc.dims.len() {
+                return None;
+            }
+            Some(vec![(comp_op, axis)])
+        }
+        DimConstraint::Fixed(_) | DimConstraint::LogicalFixed(_) => Some(Vec::new()),
+        DimConstraint::EqRetDim { ret, dim } => {
+            visiting.push((ret_idx, dim_idx));
+            let resolved = resolve_ret_dim_provenance(
+                abi,
+                operand_indices,
+                composite_operands,
+                usize::from(ret),
+                usize::from(dim),
+                visiting,
+            );
+            visiting.pop();
+            resolved
+        }
+        DimConstraint::AnyPos
+        | DimConstraint::MultipleOf(_)
+        | DimConstraint::LogicalMultipleOf(_)
+        | DimConstraint::AtLeast(_) => None,
+    }
+}
+
+/// Derives Dew's `OUTPUT_DIMS` provenance directly from each planned launch's
+/// `FormalKernelAbi::ret_specs`. Aliased results keep their own `ret_spec`; outputs without a
+/// kernel `ret_spec` or with `rank == None` read as `None` (unknown).
+pub(crate) fn derive_output_dims_from_launches(
+    launch_plans: &[Stage4LaunchPlan<'_>],
+    num_results: usize,
+    composite_operands: &[TensorDesc],
+) -> OutputDims {
+    let mut out: OutputDims = vec![None; num_results];
+    let mut visiting = Vec::new();
+    for stage in launch_plans {
+        for (local_ret, &comp_res) in stage.result_indices.iter().enumerate() {
+            let comp_res = comp_res as usize;
+            if comp_res >= num_results {
+                continue;
+            }
+            let Some(spec) = stage.formal_abi.ret_specs.get(local_ret) else {
+                continue;
+            };
+            let Some(rank) = spec.rank else {
+                out[comp_res] = None;
+                continue;
+            };
+            let rank = usize::from(rank).min(spec.dims.len());
+            let mut dims = Vec::with_capacity(rank);
+            for d in 0..rank {
+                visiting.clear();
+                dims.push(resolve_ret_dim_provenance(
+                    stage.formal_abi,
+                    stage.operand_indices,
+                    composite_operands,
+                    local_ret,
+                    d,
+                    &mut visiting,
+                ));
+            }
+            out[comp_res] = Some(dims);
+        }
+    }
+    out
+}
+
+/// Validates target SMEM/PTX ceilings, operand contracts, and operand-determined grid/cluster
+/// rules when `results` are omitted at trace time (for `plan_composite_output_dims`), reusing
+/// `abi::check_operands_and_grid_against_abi` without fabricating synthetic results.
+fn validate_stage4_operands_only(
+    smem_limit: u32,
+    check_driver_ptx: Option<(u16, u16)>,
+    composite_operands: &[TensorDesc],
+    launches: &[Stage4LaunchPlan<'_>],
+    composite_name: &str,
+) -> Result<(), XlaError> {
+    if launches.is_empty() {
+        return Err(XlaError::Verification(format!(
+            "Stage 4 {composite_name} planned zero launches"
+        )));
+    }
+    for (li, stage) in launches.iter().enumerate() {
+        let abi = stage.formal_abi;
+        if smem_limit > 0 && abi.smem_bytes > smem_limit {
+            return Err(XlaError::Verification(format!(
+                "Stage 4 {composite_name} launch {li} SMEM {} B exceeds target smem_per_block_optin {} B",
+                abi.smem_bytes, smem_limit
+            )));
+        }
+        if let Some((dmaj, dmin)) = check_driver_ptx
+            && (dmaj != 0 || dmin != 0)
+        {
+            let (emaj, emin) = stage.ptx_version;
+            if emaj > u32::from(dmaj) || (emaj == u32::from(dmaj) && emin > u32::from(dmin)) {
+                return Err(XlaError::Verification(format!(
+                    "Stage 4 {composite_name} launch {li} requires PTX ISA {emaj}.{emin}, exceeding driver {dmaj}.{dmin}"
+                )));
+            }
+        }
+        abi.validate_wire_counts().map_err(XlaError::Verification)?;
+        let mut arg_contracts = Vec::with_capacity(stage.operand_indices.len());
+        for &op_idx in stage.operand_indices {
+            let Some(t) = composite_operands.get(op_idx as usize) else {
+                return Err(XlaError::Verification(format!(
+                    "Stage 4 {composite_name} operand index {op_idx} out of range ({} operands)",
+                    composite_operands.len()
+                )));
+            };
+            arg_contracts.push(tensor_to_buffer_contract(t, false, composite_name)?);
+        }
+        check_operands_and_grid_against_abi(abi, &arg_contracts).map_err(|err| {
+            XlaError::Verification(format!(
+                "Stage 4 {composite_name} launch {li} operand/grid ABI check failed: {err:?}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Shared Stage 4 plan finalizer operating directly on a planned [`FormalKernelAbi`] and PTX ISA
 /// version without requiring PTX text emission or protocol auditing at plan time.
 #[allow(clippy::too_many_arguments)]
@@ -1396,9 +1591,14 @@ pub(crate) fn finalize_stage4_plan_abi(
     backend_config: Vec<u8>,
     digest_domain: &[u8],
     composite_name: &str,
-) -> Result<PlanOutcome, XlaError> {
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let operand_indices: Vec<u32> = (0..req.operands.len() as u32).collect();
-    let result_indices: Vec<u32> = (0..req.results.len() as u32).collect();
+    let result_indices: Vec<u32> = if results_optional && req.results.is_empty() {
+        (0..formal_abi.ret_specs.len() as u32).collect()
+    } else {
+        (0..req.results.len() as u32).collect()
+    };
     let free_scalars: Vec<KernelParamBinding> = scalar_f32_bits
         .iter()
         .map(|&bits| KernelParamBinding::ScalarF32Bits(bits))
@@ -1421,6 +1621,7 @@ pub(crate) fn finalize_stage4_plan_abi(
         backend_config,
         digest_domain,
         composite_name,
+        results_optional,
     )
 }
 
@@ -1436,7 +1637,41 @@ pub(crate) fn finalize_stage4_plan_launches(
     backend_config: Vec<u8>,
     digest_domain: &[u8],
     composite_name: &str,
-) -> Result<PlanOutcome, XlaError> {
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    if results_optional && req.results.is_empty() {
+        if let Err(err) = validate_stage4_operands_only(
+            req.target.smem_per_block_optin,
+            Some((req.target.driver_ptx_major, req.target.driver_ptx_minor)),
+            &req.operands,
+            launch_plans,
+            composite_name,
+        ) {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {composite_name} plan check declined: {err}"
+            )));
+        }
+        let num_results = launch_plans
+            .iter()
+            .flat_map(|s| s.result_indices.iter().copied())
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        let output_dims =
+            derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
+        return Ok(PlanResult {
+            outcome: PlanOutcome::Accepted(RegionPlanResponse {
+                plan_digest: [0u8; 32],
+                custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
+                operand_layouts: Vec::new(),
+                result_layouts: Vec::new(),
+                output_aliases: Vec::new(),
+                scratch_buffers: Vec::new(),
+                backend_config: Vec::new(),
+            }),
+            output_dims: Some(output_dims),
+        });
+    }
+
     if let Err(err) = validate_stage4_launch_sequence(
         target_sm,
         req.target.smem_per_block_optin,
@@ -1449,10 +1684,13 @@ pub(crate) fn finalize_stage4_plan_launches(
         false,
         composite_name,
     ) {
-        return Ok(PlanOutcome::Declined(format!(
+        return Ok(PlanResult::declined(format!(
             "Stage 4 {composite_name} plan check declined: {err}"
         )));
     }
+
+    let output_dims =
+        derive_output_dims_from_launches(launch_plans, req.results.len(), &req.operands);
 
     let backend_config = if scratch_buffers.is_empty() {
         backend_config
@@ -1499,15 +1737,18 @@ pub(crate) fn finalize_stage4_plan_launches(
         dw.write_u32(s.align_bytes);
     }
 
-    Ok(PlanOutcome::Accepted(RegionPlanResponse {
-        plan_digest: dw.finalize().0,
-        custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
-        operand_layouts,
-        result_layouts,
-        output_aliases,
-        scratch_buffers,
-        backend_config,
-    }))
+    Ok(PlanResult {
+        outcome: PlanOutcome::Accepted(RegionPlanResponse {
+            plan_digest: dw.finalize().0,
+            custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
+            operand_layouts,
+            result_layouts,
+            output_aliases,
+            scratch_buffers,
+            backend_config,
+        }),
+        output_dims: Some(output_dims),
+    })
 }
 
 /// The aliases a kernel's formal ABI requires, as XLA states them: each result that its operand of zeros holds.
@@ -1517,32 +1758,6 @@ pub(crate) fn required_output_aliases(abi: &FormalKernelAbi) -> Vec<OutputAlias>
         .filter(|alias| alias.required)
         .map(|alias| OutputAlias { result_index: u32::from(alias.ret_index), operand_index: u32::from(alias.arg_index) })
         .collect()
-}
-
-/// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,
-/// FormalKernelAbi + TMA certification, row-major layout assignment, and canonical plan digest.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_stage4_plan(
-    req: &RegionPlanRequest,
-    target_sm: TargetSm,
-    emitted: &GeneratedKernel,
-    output_aliases: Vec<OutputAlias>,
-    scalar_f32_bits: &[u32],
-    backend_config: Vec<u8>,
-    digest_domain: &[u8],
-    composite_name: &str,
-) -> Result<PlanOutcome, XlaError> {
-    finalize_stage4_plan_abi(
-        req,
-        target_sm,
-        &emitted.formal_abi,
-        emitted.module.ptx_version,
-        output_aliases,
-        scalar_f32_bits,
-        backend_config,
-        digest_domain,
-        composite_name,
-    )
 }
 
 /// Validates target SM mapping, plan/request SM agreement, and driver minimum PTX ISA at compile time.
@@ -1953,8 +2168,10 @@ mod tests {
                 b"TEST_PLAN".to_vec(),
                 b"rime.xla.test.multi.v4",
                 "rime.test_multi_scratch",
+                false,
             )
-            .unwrap(),
+            .unwrap()
+            .outcome,
             PlanOutcome::Declined(_)
         ));
         // Plan-time admission validates offset + span (1008 + 512 > 1024 must decline at plan time).
@@ -1972,8 +2189,10 @@ mod tests {
                 b"TEST_PLAN".to_vec(),
                 b"rime.xla.test.multi.v4",
                 "rime.test_multi_scratch",
+                false,
             )
-            .unwrap(),
+            .unwrap()
+            .outcome,
             PlanOutcome::Declined(_)
         ));
         // Plan-time admission rejects consumer running before producer without a zero region.
@@ -1991,8 +2210,10 @@ mod tests {
                 b"TEST_PLAN".to_vec(),
                 b"rime.xla.test.multi.v4",
                 "rime.test_multi_scratch",
+                false,
             )
-            .unwrap(),
+            .unwrap()
+            .outcome,
             PlanOutcome::Declined(_)
         ));
 
@@ -2006,8 +2227,10 @@ mod tests {
             b"TEST_PLAN".to_vec(),
             b"rime.xla.test.multi.v4",
             "rime.test_multi_scratch",
+            false,
         )
         .expect("plan with scratch")
+        .outcome
         else {
             panic!("expected accepted plan");
         };
@@ -2542,5 +2765,91 @@ mod tests {
             );
             assert_eq!(res.is_ok(), expect_ok, "batch={batch}: {res:?}");
         }
+    }
+
+    #[test]
+    fn derive_output_dims_maps_local_indices_handles_cycles_and_keeps_unmapped_unknown() {
+        use rime_ptx::codegen::abi::{AliasRule, FormalBufferSpec, GridDimRule};
+        let d_any = DimConstraint::AnyPos;
+        let abi = FormalKernelAbi {
+            param_roles: Vec::new(),
+            scalar_rules: Vec::new(),
+            tma_expectations: Vec::new(),
+            arg_specs: vec![
+                FormalBufferSpec {
+                    dtype_mask: dtype_bit(BufferDType::F32),
+                    rank: Some(2),
+                    dims: [d_any; 5],
+                    same_dtype_as_arg: None,
+                },
+                FormalBufferSpec {
+                    dtype_mask: dtype_bit(BufferDType::F32),
+                    rank: Some(3),
+                    dims: [d_any; 5],
+                    same_dtype_as_arg: None,
+                },
+            ],
+            ret_specs: vec![
+                // ret 0: dim 0 -> local arg 0 dim 1, dim 1 -> cycle with ret 1 dim 0, dim 2 -> Fixed
+                FormalBufferSpec {
+                    dtype_mask: dtype_bit(BufferDType::F32),
+                    rank: Some(3),
+                    dims: [
+                        DimConstraint::EqArgDim { arg: 0, dim: 1 },
+                        DimConstraint::EqRetDim { ret: 1, dim: 0 },
+                        DimConstraint::Fixed(16),
+                        d_any,
+                        d_any,
+                    ],
+                    same_dtype_as_arg: None,
+                },
+                // ret 1: dim 0 -> cycle back to ret 0 dim 1, dim 1 -> local arg 1 dim 2
+                FormalBufferSpec {
+                    dtype_mask: dtype_bit(BufferDType::F32),
+                    rank: Some(2),
+                    dims: [
+                        DimConstraint::EqRetDim { ret: 0, dim: 1 },
+                        DimConstraint::CeilDivArgDim { arg: 1, dim: 2, div: 4 },
+                        d_any,
+                        d_any,
+                        d_any,
+                    ],
+                    same_dtype_as_arg: None,
+                },
+            ],
+            scratch_specs: Vec::new(),
+            allowed_aliases: vec![AliasRule { arg_index: 0, ret_index: 0, required: true }],
+            zeroed_ret_indices: Vec::new(),
+            required_block: [32, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [GridDimRule::Fixed(1); 3],
+            smem_bytes: 0,
+            subbyte_fp4: false,
+            starts: Default::default(),
+            ptx_blake3: [1u8; 32],
+        };
+        let stage = Stage4LaunchPlan {
+            formal_abi: &abi,
+            ptx_version: (8, 0),
+            operand_indices: &[2, 0],
+            result_indices: &[1, 2],
+            scratch_bindings: &[],
+            free_scalars: &[],
+            zeroed_scratch_regions: &[],
+        };
+        let operands = vec![
+            TensorDesc { dtype: Dtype::F32, dims: vec![4, 8, 16], minor_to_major: Vec::new() },
+            TensorDesc { dtype: Dtype::F32, dims: vec![4], minor_to_major: Vec::new() },
+            TensorDesc { dtype: Dtype::F32, dims: vec![8, 32], minor_to_major: Vec::new() },
+        ];
+        let derived = derive_output_dims_from_launches(&[stage], 3, &operands);
+        assert_eq!(
+            derived,
+            vec![
+                None, // composite result 0 is not written by this launch -> unknown
+                Some(vec![Some(vec![(2, 1)]), None, Some(vec![])]), // local arg 0 -> comp op 2; cycle -> None
+                Some(vec![None, Some(vec![(0, 2)])]), // local arg 1 -> comp op 0
+            ]
+        );
     }
 }

@@ -618,12 +618,16 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
+        rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=False, row_width_hint=5120),
+        rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=True, row_width_hint=5120),
         rime.codegen_emit_mhc_collapsed_norm_ptx("sm_103a", streams=4, backward=False),
         rime.codegen_emit_mhc_collapsed_norm_ptx("sm_103a", streams=4, backward=True, has_read_cotangent=True),
         rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="memory_blend", streams=4, backward=False),
+        rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="memory_blend", streams=4, backward=False, branch_dtype="f32"),
+        rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="memory_blend", streams=4, backward=True, branch_dtype="f32"),
         rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="mhc_residual_mix", streams=4, backward=True),
         rime.codegen_emit_sinkhorn_ptx("sm_100a", dim=4, iters=20, backward=False),
-        rime.codegen_emit_sinkhorn_ptx("sm_100a", dim=4, iters=20, backward=True),
+        rime.codegen_emit_sinkhorn_ptx("sm_100a", dim=12, iters=20, backward=True),
         rime.codegen_emit_mixed_sources_ptx("sm_103a", kind="anchored", sources=4, has_known=True, has_valid=True, shifted=True),
         rime.codegen_emit_block_quantize_ptx("sm_100a", format="mxfp8", tiled_scales=True, fused_gated_swiglu=True, keep_activation=True),
         rime.codegen_emit_block_quantize_ptx("sm_100a", format="nvfp4", transpose=True, tiled_scales=True),
@@ -635,9 +639,11 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
             == gen["ptx_blake3"]
         )
 
-    # NVFP4 block quantize MUST reject Hopper sm_90a cleanly.
+    # NVFP4 block quantize MUST reject Hopper sm_90a cleanly; packed SwiGLU rejects mixed dtypes.
     with pytest.raises(ValueError):
         rime.codegen_emit_block_quantize_ptx("sm_90a", format="nvfp4")
+    with pytest.raises(ValueError):
+        rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=True)
 
 
 def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
@@ -1054,11 +1060,17 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
     )
     assert plan_mrg["kv_splits"] == plan_dec["kv_splits"]
-    assert plan_mrg["smem_bytes"] == 4 * plan_mrg["kv_splits"]
+    # A weight a part and the carried values', in 16-byte units.
+    assert plan_mrg["smem_bytes"] == (4 * (plan_mrg["kv_splits"] + 1) + 15) // 16 * 16
 
+    # The split decodes on the forward and leaves its sinks to the merge.
+    with pytest.raises(ValueError):
+        rime.codegen_emit_flash_decode_ptx(
+            "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16, has_sinks=True,
+        )
     split_gen = rime.codegen_emit_flash_decode_ptx(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
-        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
     )
     merge_gen = rime.codegen_emit_flash_decode_ptx(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, merge=True, page_size=16,
@@ -1214,7 +1226,11 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     with pytest.raises(ValueError):
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False)
     with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
+        rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra", requested_chunk_size=100
+        )
+    tail_plan = rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
+    assert tail_plan["chunk_size"] == 64
 
     conv31_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True
@@ -1336,16 +1352,57 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             == gen["ptx_blake3"]
         )
 
-    # XLA composite admission returns admitted=True/False for Accepted/Declined and propagates
-    # contract errors as ValueError (never silently returning admitted=False).
+    # Rust-owned composite schema is bound once into Python and agrees with plan_region admission,
+    # accepting both (dtype, shape) tuples and shape-descriptor objects (.dtype, .shape).
+    schema = rime.xla_composite_schema()
+    assert schema["version"] == 1
+    assert schema["custom_call_target"] == "__rime$kernel"
+    assert set(schema["io_dtype_tags"]) == {"f32", "bf16", "f16"}
+    assert "rime.row_norm_fwd" in schema["composites"]
+    assert "rime.swiglu" in schema["composites"]
+    assert "rime.gemm" in schema["composites"]
+    assert "rime.attention" in schema["composites"]
+    assert "rime.recurrence_step_staged" in schema["composites"]
+    assert len(schema["composites"]) == 39
+
+    class _ShapeDesc:
+        def __init__(self, dtype: str, shape: tuple[int, ...]) -> None:
+            self.dtype = dtype
+            self.shape = shape
+
     plan_ok = rime.codegen_plan_xla_composite(
         "sm_103a",
         "rime.row_norm_fwd",
-        [("bf16", [64, 128]), ("bf16", [128])],
-        [("bf16", [64, 128]), ("f32", [64])],
+        [_ShapeDesc("bfloat16", (64, 128)), _ShapeDesc("bfloat16", (128,))],
+        [_ShapeDesc("bfloat16", (64, 128)), _ShapeDesc("float32", (64,))],
         {"kind": "rmsnorm", "eps": 1e-6},
     )
     assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None
+    assert plan_ok["output_dims"] == [[[[0, 0]], [[0, 1]]], [[[0, 0]]]]
+
+    # Trace-time emission-free output_dims derived directly from FormalKernelAbi::ret_specs:
+    # SwiGLU scales with rows, while RMSNorm backward weight partials keep an opaque group axis
+    # (never falsely reading as row-scaled).
+    swiglu_dims = rime.xla_composite_output_dims(
+        "sm_103a",
+        "rime.swiglu",
+        [_ShapeDesc("bfloat16", (64, 256)), _ShapeDesc("bfloat16", (64, 256))],
+        {"layout": "apart", "backward": False},
+    )
+    assert swiglu_dims == [[[[0, 0]], [[0, 1]]]]
+    norm_bwd_dims = rime.xla_composite_output_dims(
+        "sm_103a",
+        "rime.row_norm_bwd",
+        [
+            _ShapeDesc("bfloat16", (256, 512)),
+            _ShapeDesc("bfloat16", (256, 512)),
+            _ShapeDesc("float32", (256,)),
+            _ShapeDesc("bfloat16", (512,)),
+        ],
+        {"kind": "rmsnorm", "has_weight": True, "eps": 1e-6},
+    )
+    assert norm_bwd_dims == [[[[0, 0]], [[0, 1]]], [None, [[0, 1]]]]
+    assert rime.xla_composite_output_dims("sm_103a", "rime.unknown_composite", []) is None
     plan_no = rime.codegen_plan_xla_composite(
         "sm_103a",
         "rime.sinkhorn",

@@ -10,7 +10,8 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx_with_facts,
+    ConvChannelOrder, GateLaw, RecurrenceStagedStepSpec, StagedReadout, StepGates,
+    emit_recurrence_step_staged_ptx_with_facts,
     plan_recurrence_step_staged_with_facts,
 };
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
@@ -29,7 +30,7 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::plan::GateActivation;
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
@@ -43,28 +44,16 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for encoded Stage 4 recurrence step/backward/conv1d plans (`"RXR4"`).
 pub const MAGIC_STAGE4_RECURRENCE_PLAN: &[u8; 4] = b"RXR4";
 
-pub const COMPOSITE_RECURRENCE_STEP: &str = "rime.recurrence_step";
-pub const COMPOSITE_RECURRENCE_STEP_POOL: &str = "rime.recurrence_step_pool";
-pub const COMPOSITE_RECURRENCE_STEP_STAGED: &str = "rime.recurrence_step_staged";
-pub const COMPOSITE_RECURRENCE_BWD: &str = "rime.recurrence_bwd";
-pub const COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH: &str = "rime.recurrence_chunk_bwd_dq_dh";
-pub const COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY: &str = "rime.recurrence_chunk_bwd_wy_key";
-pub const COMPOSITE_DEPTHWISE_CONV1D_FWD: &str = "rime.depthwise_conv1d_fwd";
-pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
+pub use crate::schema::{
+    COMPOSITE_DEPTHWISE_CONV1D_BWD, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_BWD,
+    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+    COMPOSITE_RECURRENCE_STEP, COMPOSITE_RECURRENCE_STEP_POOL, COMPOSITE_RECURRENCE_STEP_STAGED,
+};
 
 /// Returns whether `composite_name` belongs to the Stage 4 recurrence step/backward/conv1d family.
 pub fn is_stage4_recurrence_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_RECURRENCE_STEP
-            | COMPOSITE_RECURRENCE_STEP_POOL
-            | COMPOSITE_RECURRENCE_STEP_STAGED
-            | COMPOSITE_RECURRENCE_BWD
-            | COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH
-            | COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY
-            | COMPOSITE_DEPTHWISE_CONV1D_FWD
-            | COMPOSITE_DEPTHWISE_CONV1D_BWD
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::RecurrenceStep)
 }
 
 /// Canonical schedule kinds carried by `RXR4` (`Stage4RecurrencePlan`).
@@ -168,12 +157,14 @@ pub struct StagedStepExtra {
     pub has_own: bool,
     pub gate_activation: GateActivation,
     pub norm_rounded: bool,
+    /// Where the decay and the write gate come from (`RecurrenceStagedStepSpec::gates`).
+    pub gates: StepGates,
 }
 
 impl StagedStepExtra {
     /// The trailer byte of the options past the flags byte (`encode`'s, zero where every one is its default):
     /// bit 0 the write gate, bit 1 the own weight, bit 2 a sigmoid gate, bit 3 the rounded norm, bits 4-5 the
-    /// readout.
+    /// readout, bit 6 a gates trailer (`encode_gates`) after the output's dtype.
     fn options(&self) -> u8 {
         let readout = match self.readout {
             StagedReadout::After => 0u8,
@@ -185,6 +176,48 @@ impl StagedStepExtra {
             | (u8::from(self.gate_activation == GateActivation::Sigmoid) << 2)
             | (u8::from(self.norm_rounded) << 3)
             | (readout << 4)
+            | (u8::from(self.gates != StepGates::Given) << 6)
+    }
+
+    /// The gates trailer: its form (1 a law, 2 rated) and a law's flags (bit 0 a bound, bit 1 a lower limit, bit 2
+    /// its step the write gate, bit 3 an upper limit), its pre-activations' dtype and those bits in turn.
+    fn encode_gates(&self, out: &mut Vec<u8>) {
+        match self.gates {
+            StepGates::Given => {}
+            StepGates::Rated => out.push(2),
+            StepGates::Law(law) => {
+                out.push(1);
+                out.push(
+                    u8::from(law.bound_bits.is_some())
+                        | (u8::from(law.lower_bits.is_some()) << 1)
+                        | (u8::from(law.write_step) << 2)
+                        | (u8::from(law.upper_bits.is_some()) << 3),
+                );
+                out.push(io_dtype_to_u8(law.dtype));
+                for bits in [law.bound_bits, law.lower_bits, law.upper_bits].into_iter().flatten() {
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn decode_gates(cur: &mut PlanCursor<'_>) -> Result<StepGates, XlaError> {
+        match cur.read_u8()? {
+            2 => Ok(StepGates::Rated),
+            1 => {
+                let flags = cur.read_u8()?;
+                if flags & !15 != 0 {
+                    return Err(XlaError::Wire(format!("unknown RecurrentStepStaged gate-law flags {flags:#x}")));
+                }
+                let dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let mut read = |bit: u8| -> Result<Option<u32>, XlaError> {
+                    if flags & bit != 0 { cur.read_u32().map(Some) } else { Ok(None) }
+                };
+                let (bound_bits, lower_bits, upper_bits) = (read(1)?, read(2)?, read(8)?);
+                Ok(StepGates::Law(GateLaw { bound_bits, lower_bits, upper_bits, write_step: flags & 4 != 0, dtype }))
+            }
+            other => Err(XlaError::Wire(format!("unknown RecurrentStepStaged gates form {other}"))),
+        }
     }
 }
 
@@ -468,6 +501,7 @@ impl Stage4RecurrencePlan {
                     has_own: st.has_own,
                     gate_activation: st.gate_activation,
                     norm_rounded: st.norm_rounded,
+                    gates: st.gates,
                 })
             }
             Stage4RecurrenceKind::RecurrentBackward => {
@@ -613,6 +647,7 @@ impl Stage4RecurrencePlan {
             if st.options() != 0 || st.out_dtype != self.io_dtype {
                 out.push(st.options());
                 out.push(io_dtype_to_u8(st.out_dtype));
+                st.encode_gates(&mut out);
             }
         } else if let Some(conv) = &self.conv {
             // A conv forward's options, a trailer where it has any (a plain conv's plan ends as before).
@@ -698,11 +733,12 @@ impl Stage4RecurrencePlan {
             } else {
                 (0, io_dtype)
             };
-            if options & 0xC0 != 0 {
+            if options & 0x80 != 0 {
                 return Err(XlaError::Wire(format!(
                     "unknown RecurrentStepStaged option bits {options:#x}"
                 )));
             }
+            let gates = if options & 0x40 != 0 { StagedStepExtra::decode_gates(&mut cur)? } else { StepGates::Given };
             let readout = match (options >> 4) & 3 {
                 0 => StagedReadout::After,
                 1 => StagedReadout::Before,
@@ -743,6 +779,7 @@ impl Stage4RecurrencePlan {
                         GateActivation::Silu
                     },
                     norm_rounded: (options & 8) != 0,
+                    gates,
                 }),
             )
         } else {
@@ -807,6 +844,7 @@ impl Stage4RecurrencePlan {
 fn build_recurrence_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
+    results_optional: bool,
 ) -> Result<Result<(Stage4RecurrencePlan, bool), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let kind = match req.composite_name.as_str() {
@@ -943,6 +981,14 @@ fn build_recurrence_plan(
             let has_write_gate = attrs.take_bool("has_write_gate", false)?;
             let has_own = attrs.take_bool("has_own", false)?;
             let norm_rounded = attrs.take_bool("norm_rounded", false)?;
+            // The decay and write gate: given, rated, or formed in the launch by the gate law from their
+            // pre-activations (`gate_bound`, `gate_limit_lo` and `_hi` each where its end is closed, `write_step`),
+            // read in the first gate operand's dtype (`StepGates::from_options`, past the state below).
+            let gates_form = attrs.take_str("gates")?.unwrap_or("given").to_owned();
+            let gate_bound = attrs.take_opt_f32("gate_bound")?;
+            let gate_lower = attrs.take_opt_f32("gate_limit_lo")?;
+            let gate_upper = attrs.take_opt_f32("gate_limit_hi")?;
+            let write_step = attrs.take_bool("write_step", false)?;
             let readout = match StagedReadout::from_str_name(attrs.take_str("readout")?.unwrap_or("after")) {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -991,6 +1037,22 @@ fn build_recurrence_plan(
             let Some(state_dtype) = wire_dtype_to_io_dtype(st_op.dtype) else {
                 return Ok(Err("unsupported state_in dtype for rime.recurrence_step_staged".into()));
             };
+            // A law's pre-activations, the first operand past the state (its decay's, else its write gate's).
+            let preact = (gates_form == "law")
+                .then(|| req.operands.get(state_idx + 1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)))
+                .flatten();
+            let gates = match StepGates::from_options(
+                &gates_form,
+                gate_bound,
+                gate_lower,
+                gate_upper,
+                write_step,
+                preact,
+                io_dtype,
+            ) {
+                Ok(gates) => gates,
+                Err(reason) => return Ok(Err(format!("rime.recurrence_step_staged: {reason}"))),
+            };
             let hist_dtype = if has_conv {
                 let Some(hd) = req.operands.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype))
                 else {
@@ -1030,8 +1092,7 @@ fn build_recurrence_plan(
             };
             let ow_idx = state_idx
                 + 1
-                + usize::from(!matches!(decay, DecayKind::None))
-                + usize::from(delta_rule || has_write_gate)
+                + gates.operands(!matches!(decay, DecayKind::None), delta_rule || has_write_gate)
                 + usize::from(has_skip)
                 + usize::from(has_own)
                 + usize::from(has_active)
@@ -1053,10 +1114,14 @@ fn build_recurrence_plan(
                 });
             }
             let out_dtype = if has_output {
-                let Some(dt) = req.results.first().and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
-                    return Ok(Err("unsupported out dtype for rime.recurrence_step_staged".into()));
-                };
-                dt
+                if results_optional && req.results.is_empty() {
+                    io_dtype
+                } else {
+                    let Some(dt) = req.results.first().and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
+                        return Ok(Err("unsupported out dtype for rime.recurrence_step_staged".into()));
+                    };
+                    dt
+                }
             } else {
                 io_dtype
             };
@@ -1130,6 +1195,7 @@ fn build_recurrence_plan(
                     has_own,
                     gate_activation,
                     norm_rounded,
+                    gates,
                 }),
                 conv: None,
             }
@@ -1353,27 +1419,42 @@ fn build_recurrence_plan(
                 )));
             };
             let pieces = if forward {
-                let count = req.results.len().saturating_sub(usize::from(has_state_out));
-                let heads = heads.unwrap_or_else(|| vec![0; count]);
-                if count == 0 || heads.len() != count {
-                    return Err(XlaError::InvalidContract {
-                        composite: req.composite_name.clone(),
-                        detail: format!("{count} pieces of {} piece_heads", heads.len()),
-                    });
+                if results_optional && req.results.is_empty() {
+                    match heads {
+                        None => vec![ConvPiece { width: channels, head: 0, out_dtype: io_dtype }],
+                        Some(hs) if hs.len() == 1 => {
+                            vec![ConvPiece { width: channels, head: hs[0], out_dtype: io_dtype }]
+                        }
+                        Some(hs) => {
+                            return Ok(Err(format!(
+                                "rime.depthwise_conv1d_fwd with {} piece_heads requires explicit results",
+                                hs.len()
+                            )));
+                        }
+                    }
+                } else {
+                    let count = req.results.len().saturating_sub(usize::from(has_state_out));
+                    let heads = heads.unwrap_or_else(|| vec![0; count]);
+                    if count == 0 || heads.len() != count {
+                        return Err(XlaError::InvalidContract {
+                            composite: req.composite_name.clone(),
+                            detail: format!("{count} pieces of {} piece_heads", heads.len()),
+                        });
+                    }
+                    let mut pieces = Vec::with_capacity(count);
+                    for (result, head) in req.results.iter().zip(heads) {
+                        let (Some(&width), Some(out_dtype)) =
+                            (result.dims.get(2), wire_dtype_to_io_dtype(result.dtype))
+                        else {
+                            return Ok(Err(format!("{} piece {result:?} is no [B, T, width] output", req.composite_name)));
+                        };
+                        let Ok(width) = positive_u32_dim(width, "piece width") else {
+                            return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
+                        };
+                        pieces.push(ConvPiece { width, head, out_dtype });
+                    }
+                    pieces
                 }
-                let mut pieces = Vec::with_capacity(count);
-                for (result, head) in req.results.iter().zip(heads) {
-                    let (Some(&width), Some(out_dtype)) =
-                        (result.dims.get(2), wire_dtype_to_io_dtype(result.dtype))
-                    else {
-                        return Ok(Err(format!("{} piece {result:?} is no [B, T, width] output", req.composite_name)));
-                    };
-                    let Ok(width) = positive_u32_dim(width, "piece width") else {
-                        return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
-                    };
-                    pieces.push(ConvPiece { width, head, out_dtype });
-                }
-                pieces
             } else {
                 Vec::new()
             };
@@ -1433,18 +1514,25 @@ enum Stage4RecurrenceSpec {
 /// Plans one Stage 4 recurrence step, reverse backward, or causal depthwise conv1d composite
 /// inside XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_recurrence_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_stage4_recurrence_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let (plan, inplace) = match build_recurrence_plan(req, target_sm)? {
+    let (plan, inplace) = match build_recurrence_plan(req, target_sm, results_optional)? {
         Ok(planned) => planned,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason}",
                 plan.composite_name()
             )));
@@ -1461,7 +1549,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         }
     }
     if req.has_inplace_accumulator && output_aliases.is_empty() {
-        return Ok(PlanOutcome::Declined(format!(
+        return Ok(PlanResult::declined(format!(
             "in-place state aliasing unsupported for {} with current launch plan",
             plan.composite_name()
         )));
@@ -1477,6 +1565,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         backend_config,
         b"rime.xla.plan.stage4_recurrence.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
@@ -1987,6 +2076,44 @@ mod tests {
         assert_eq!(wy_compiled.grid_dims, [4, 4, 1]);
         assert!(wy_compiled.use_pdl);
 
+        // Both phases over 101 tokens, a chunk of 64 and a tail of 37: two chunks of states and of their
+        // adjoints, planned and compiled through the ABI (row 19716).
+        let tailed = |tensors: &[TensorDesc]| -> Vec<TensorDesc> {
+            tensors
+                .iter()
+                .map(|each| {
+                    let dims = match each.dims.as_slice() {
+                        [bh, 256, rest @ ..] => [&[*bh, 101][..], rest].concat(),
+                        [bh, 4, rest @ ..] => [&[*bh, 2][..], rest].concat(),
+                        dims => dims.to_vec(),
+                    };
+                    tensor(each.dtype, &dims)
+                })
+                .collect()
+        };
+        let dqdh_tail = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
+            composite_version: 1,
+            target: b300,
+            operands: tailed(&dqdh_vb64_req.operands),
+            results: tailed(&dqdh_vb64_req.results),
+            attrs: dqdh_vb64_req.attrs[..4].to_vec(),
+            has_inplace_accumulator: true,
+        };
+        let wy_tail = RegionPlanRequest {
+            operands: tailed(&wy_req.operands),
+            results: tailed(&wy_req.results),
+            ..wy_req.clone()
+        };
+        // The dq/dh walk a program a sequence (its chunks in turn); the WY/key backward a program a chunk (x) of a
+        // sequence (y): 101 tokens two chunks.
+        for (req, grid) in [(&dqdh_tail, [4, 1, 1]), (&wy_tail, [2, 4, 1])] {
+            let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+                panic!("expected {} over a tail accepted", req.composite_name);
+            };
+            assert_eq!(compile_planned(req, &plan).grid_dims, grid, "{}", req.composite_name);
+        }
+
         // 3. Reject dead attrs (`has_state_in` on step_pool, `has_state_out` on chunk_bwd_wy_key),
         //    invalid typed encodes (including non-zero chunk/value_block on non-chunk kinds),
         //    and malformed raw RXR4 wire bytes independently.
@@ -2128,6 +2255,17 @@ mod tests {
             ("has_write_gate".into(), AttrValue::Bool(true)),
             ("gate_first".into(), AttrValue::Bool(true)),
             ("norm_rounded".into(), AttrValue::Bool(true)),
+            // Its gates formed in the launch: the softplus step of `dt + dt_bias` held above its lower limit (its
+            // upper open, Mamba-2's default), its write gate.
+            ("gates".into(), AttrValue::Str("law".into())),
+            ("gate_limit_lo".into(), AttrValue::F64(0.001)),
+            ("write_step".into(), AttrValue::Bool(true)),
+        ]);
+        // `dt`'s pre-activation in the tokens' dtype, `A_log` and `dt_bias` a head's, no write gate apart.
+        mamba2_req.operands.splice(5..7, [
+            tensor(Dtype::Bf16, &[2, 4, 4]),
+            tensor(Dtype::F32, &[4]),
+            tensor(Dtype::F32, &[4]),
         ]);
         mamba2_req.results[0] = tensor(Dtype::F32, &[2, 4, 4, 128]);
         let rwkv6_req = RegionPlanRequest {
@@ -2155,7 +2293,7 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        for (req, tags) in [(&mamba2_req, &["_c4_vkq", "_wg", "_gfn", "_rnd", "_of32"][..]),
+        for (req, tags) in [(&mamba2_req, &["_c4_vkq", "_wg", "_gl", "ws", "_gfn", "_rnd", "_of32"][..]),
                             (&rwkv6_req, &["_before", "_own", "_last", "_of32"][..])] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
                 panic!("rime.recurrence_step_staged {tags:?} must be accepted");
@@ -2167,6 +2305,17 @@ mod tests {
                 assert!(compiled.entry_symbol.contains(tag), "{tag} not in {}", compiled.entry_symbol);
             }
         }
+        // A given decay stating a law's options at their defaults is accepted, and one stating a law's bound
+        // refused, as every entry reads them (`StepGates::from_options`).
+        let mut stated = staged_req.clone();
+        stated.attrs.extend([
+            ("gates".into(), AttrValue::Str("given".into())),
+            ("write_step".into(), AttrValue::Bool(false)),
+        ]);
+        assert!(matches!(plan_region(&stated).unwrap(), PlanOutcome::Accepted(_)));
+        let mut lawless = stated.clone();
+        lawless.attrs.push(("gate_bound".into(), AttrValue::F64(-5.0)));
+        assert!(matches!(plan_region(&lawless).unwrap(), PlanOutcome::Declined(_)));
         // A plan whose options are all their defaults ends at the flags' trailer, as one before them did.
         assert_eq!(decoded_staged.staged.unwrap().out_dtype, decoded_staged.io_dtype);
         let mut defaulted = staged_plan.backend_config.clone();

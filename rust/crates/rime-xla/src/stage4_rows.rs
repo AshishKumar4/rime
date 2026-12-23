@@ -35,7 +35,7 @@ use rime_ptx::codegen::rows::{
     validate_row_chain_spec,
 };
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
@@ -48,38 +48,17 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for encoded Stage 4 `rows` kernel plans in `HloCustomCallInstruction`.
 pub const MAGIC_STAGE4_ROWS_PLAN: &[u8; 4] = b"RXS4";
 
-pub const COMPOSITE_ROW_NORM_FWD: &str = "rime.row_norm_fwd";
-pub const COMPOSITE_ROW_NORM_BWD: &str = "rime.row_norm_bwd";
-pub const COMPOSITE_SWIGLU: &str = "rime.swiglu";
-pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
-pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
-pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
-pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
-pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
-pub const COMPOSITE_ROUTER: &str = "rime.router";
-pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
-pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
-pub const COMPOSITE_CHUNKED_PREFIX_SCAN: &str = "rime.chunked_prefix_scan";
-pub const COMPOSITE_ROW_CHAIN: &str = "rime.row_chain";
+pub use crate::schema::{
+    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATHER_ROW,
+    COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX, COMPOSITE_MIXED_SOURCES,
+    COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD,
+    COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
+};
 
 /// Returns whether `composite_name` belongs to the Stage 4 `rows` XLA composite family.
 pub fn is_rows_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_ROW_NORM_FWD
-            | COMPOSITE_ROW_NORM_BWD
-            | COMPOSITE_SWIGLU
-            | COMPOSITE_MHC_COLLAPSED_NORM
-            | COMPOSITE_MHC_STREAM_MIX
-            | COMPOSITE_SINKHORN
-            | COMPOSITE_MIXED_SOURCES
-            | COMPOSITE_BLOCK_QUANTIZE
-            | COMPOSITE_ROUTER
-            | COMPOSITE_GATHER_ROW
-            | COMPOSITE_TOP_K_MASK
-            | COMPOSITE_CHUNKED_PREFIX_SCAN
-            | COMPOSITE_ROW_CHAIN
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::Rows)
 }
 
 fn parse_io_dtype_attr(s: &str) -> Result<ReductionIoDType, String> {
@@ -607,12 +586,17 @@ impl Stage4RowsPlan {
                     SwigluLayout::Apart => 0,
                     SwigluLayout::Packed => 1,
                 });
+                let mixed = spec.is_mixed();
                 let flags: u8 = u8::from(spec.backward)
                     | (u8::from(spec.accurate) << 1)
-                    | (u8::from(spec.uses_pdl) << 2);
+                    | (u8::from(spec.uses_pdl) << 2)
+                    | (u8::from(mixed) << 3);
                 out.push(flags);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+                if mixed {
+                    out.push(io_dtype_to_u8(spec.up_dtype));
+                }
             }
             Self::MhcCollapsedNorm { spec, eps_bits } => {
                 out.push(3);
@@ -637,11 +621,17 @@ impl Stage4RowsPlan {
                     StreamMixKind::MemoryBlend => 0,
                     StreamMixKind::MhcResidualMix => 1,
                 });
-                let flags: u8 = u8::from(spec.backward) | (u8::from(spec.uses_pdl) << 1);
+                let mixed_br = spec.branch_dtype != spec.io_dtype;
+                let flags: u8 = u8::from(spec.backward)
+                    | (u8::from(spec.uses_pdl) << 1)
+                    | (u8::from(mixed_br) << 2);
                 out.push(flags);
                 push_u32(&mut out, spec.streams);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+                if mixed_br {
+                    out.push(io_dtype_to_u8(spec.branch_dtype));
+                }
             }
             Self::Sinkhorn { spec, eps_bits } => {
                 out.push(5);
@@ -900,15 +890,33 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown SwigluLayout {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 3) != 0 {
+                if (flags >> 4) != 0 {
                     return Err(XlaError::Wire(format!("unknown Swiglu flags {flags:#x}")));
                 }
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
+                let has_mixed_up = (flags & (1 << 3)) != 0;
+                let up_dtype = if has_mixed_up {
+                    let dt = io_dtype_from_u8(cur.read_u8()?)?;
+                    if dt == io_dtype {
+                        return Err(XlaError::Wire(
+                            "non-canonical Swiglu mixed flag with equal up_dtype".into(),
+                        ));
+                    }
+                    if matches!(layout, SwigluLayout::Packed) {
+                        return Err(XlaError::Wire(
+                            "Swiglu packed layout cannot carry mixed up_dtype".into(),
+                        ));
+                    }
+                    dt
+                } else {
+                    io_dtype
+                };
                 Self::Swiglu {
                     spec: SwigluSpec {
                         target_sm,
                         io_dtype,
+                        up_dtype,
                         layout,
                         backward: (flags & 1) != 0,
                         accurate: (flags & (1 << 1)) != 0,
@@ -954,16 +962,29 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown StreamMixKind {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 2) != 0 {
+                if (flags >> 3) != 0 {
                     return Err(XlaError::Wire(format!("unknown MhcStreamMix flags {flags:#x}")));
                 }
                 let streams = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
+                let branch_dtype = if (flags & (1 << 2)) != 0 {
+                    let dt = io_dtype_from_u8(cur.read_u8()?)?;
+                    if dt == io_dtype {
+                        return Err(XlaError::Wire(
+                            "non-canonical MhcStreamMix mixed branch flag with equal branch_dtype"
+                                .into(),
+                        ));
+                    }
+                    dt
+                } else {
+                    io_dtype
+                };
                 Self::MhcStreamMix {
                     spec: MhcStreamMixSpec {
                         target_sm,
                         io_dtype,
+                        branch_dtype,
                         kind,
                         streams,
                         backward: (flags & 1) != 0,
@@ -1420,6 +1441,13 @@ fn build_rows_plan(
                 "packed" => SwigluLayout::Packed,
                 other => return Ok(Err(format!("unsupported swiglu layout {other:?}"))),
             };
+            let up_dtype = match layout {
+                SwigluLayout::Packed => io_dtype,
+                SwigluLayout::Apart => match req.operands.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported operand 1 dtype for swiglu".into())),
+                },
+            };
             let backward = attrs.take_req_bool("backward")?;
             let div = if matches!(layout, SwigluLayout::Packed) { 2 } else { 1 };
             let hint = width_hint_from(&req.operands, div, attrs.take_u32("row_width_hint", 0)?);
@@ -1427,6 +1455,7 @@ fn build_rows_plan(
                 spec: SwigluSpec {
                     target_sm,
                     io_dtype,
+                    up_dtype,
                     layout,
                     backward,
                     accurate: attrs.take_bool("accurate", false)?,
@@ -1478,6 +1507,17 @@ fn build_rows_plan(
             };
             let streams = attrs.take_req_u32("streams")?;
             let backward = attrs.take_req_bool("backward")?;
+            let branch_dtype = if backward {
+                match req.results.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported result 1 dtype for mhc_stream_mix".into())),
+                }
+            } else {
+                match req.operands.get(3).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported operand 3 dtype for mhc_stream_mix".into())),
+                }
+            };
             let hint = width_hint_from(
                 &req.operands,
                 u64::from(streams.max(1)),
@@ -1487,6 +1527,7 @@ fn build_rows_plan(
                 spec: MhcStreamMixSpec {
                     target_sm,
                     io_dtype,
+                    branch_dtype,
                     kind,
                     streams,
                     backward,
@@ -1769,9 +1810,6 @@ fn build_rows_plan(
             };
             let fixed_ops = 1usize + usize::from(has_weight) + usize::from(has_bias);
             let inferred_sides = req.operands.len().saturating_sub(fixed_ops) as u32;
-            let inferred_aux = req.results.len().saturating_sub(1) as u32;
-            let num_sides = attrs.take_u32("num_sides", inferred_sides)?;
-            let num_aux_outs = attrs.take_u32("num_aux_outs", inferred_aux)?;
             let pre_ops = match attrs.take_str("pre_ops")? {
                 Some(s) => match parse_row_chain_ops_str(s) {
                     Ok(ops) => ops,
@@ -1786,6 +1824,21 @@ fn build_rows_plan(
                 },
                 None => Vec::new(),
             };
+            let inferred_aux = if req.results.is_empty() {
+                pre_ops
+                    .iter()
+                    .chain(&post_ops)
+                    .filter_map(|op| match *op {
+                        RowChainOp::TeeAuxOut(idx) => Some(u32::from(idx) + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                req.results.len().saturating_sub(1) as u32
+            };
+            let num_sides = attrs.take_u32("num_sides", inferred_sides)?;
+            let num_aux_outs = attrs.take_u32("num_aux_outs", inferred_aux)?;
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
             Stage4RowsPlan::RowChain {
                 spec: RowChainSpec {
@@ -1815,14 +1868,21 @@ fn build_rows_plan(
 
 /// Plans one Stage 4 `rows` `stablehlo.composite` request inside XLA:GPU's HLO pass.
 pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_rows_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_rows_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     if req.has_inplace_accumulator {
-        return Ok(PlanOutcome::Declined(
+        return Ok(PlanResult::declined(
             "Stage 4 rows composites do not accept an external in-place accumulator".into(),
         ));
     }
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let facts = match device_facts(
         target_sm,
@@ -1830,17 +1890,17 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         req.target.sm_count,
     ) {
         Ok(facts) => facts,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
 
     let plan = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let planned = match plan.plan_kernel_with_facts(facts) {
         Ok(planned) => planned,
         Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason:?}",
                 plan.composite_name()
             )));
@@ -1862,6 +1922,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         backend_config,
         b"rime.xla.plan.stage4_rows.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
@@ -2028,7 +2089,107 @@ mod tests {
             ]
         );
 
-        // 3. Sinkhorn forward (F32 [64, 16] -> [64, 16], dim=4, iters=20)
+        // 2b. Mixed-dtype apart SwiGLU forward & backward (F32 gate + BF16 up -> F32 out;
+        //     F32 dy -> F32 dgate, BF16 dup).
+        let swiglu_mixed_fwd = plan_and_compile(
+            COMPOSITE_SWIGLU,
+            vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            vec![tensor(Dtype::F32, &[128, 1024], false)],
+            vec![("layout", AttrValue::Str("apart".into())), ("backward", AttrValue::Bool(false))],
+        );
+        assert!(swiglu_mixed_fwd.entry_symbol.starts_with("rime_rows_swiglu_apart_fwd_f32_bf16"));
+        assert_eq!(
+            swiglu_mixed_fwd.arg_bindings,
+            vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Operand(1),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::ScalarU32(128),
+                KernelArgBinding::ScalarU32(1024),
+            ]
+        );
+
+        let swiglu_mixed_bwd = plan_and_compile(
+            COMPOSITE_SWIGLU,
+            vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::F32, &[128, 1024], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            vec![("layout", AttrValue::Str("apart".into())), ("backward", AttrValue::Bool(true))],
+        );
+        assert!(swiglu_mixed_bwd.entry_symbol.starts_with("rime_rows_swiglu_apart_bwd_f32_bf16"));
+        assert_eq!(
+            swiglu_mixed_bwd.arg_bindings,
+            vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Operand(1),
+                KernelArgBinding::Operand(2),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::Result(1),
+                KernelArgBinding::ScalarU32(128),
+                KernelArgBinding::ScalarU32(1024),
+            ]
+        );
+        // Mixed-dtype apart SwiGLU declines a non-promoted BF16 output or mismatched dup dtype.
+        let bad_mixed_out = RegionPlanRequest {
+            composite_name: COMPOSITE_SWIGLU.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[128, 1024], false)],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("apart".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_mixed_out), Ok(PlanOutcome::Declined(_))));
+        // Wire compatibility: same-dtype SwiGLU RXS4 tag 2 keeps its exact legacy byte layout
+        // (no mixed flag bit, no trailing up_dtype byte), while mixed sets bit 3 + trailing byte.
+        let same_plan = Stage4RowsPlan::Swiglu {
+            spec: SwigluSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: ReductionIoDType::Bf16,
+                layout: SwigluLayout::Apart,
+                backward: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 1024,
+            },
+        };
+        let mixed_plan = Stage4RowsPlan::Swiglu {
+            spec: SwigluSpec {
+                io_dtype: ReductionIoDType::F32,
+                up_dtype: ReductionIoDType::Bf16,
+                ..match same_plan {
+                    Stage4RowsPlan::Swiglu { spec } => spec,
+                    _ => unreachable!(),
+                }
+            },
+        };
+        let same_bytes = same_plan.encode(232_448, 160).unwrap();
+        let mixed_bytes = mixed_plan.encode(232_448, 160).unwrap();
+        assert_eq!(mixed_bytes.len(), same_bytes.len() + 1);
+        assert_eq!(Stage4RowsPlan::decode(&same_bytes).unwrap(), (same_plan, 232_448, 160));
+        assert_eq!(Stage4RowsPlan::decode(&mixed_bytes).unwrap(), (mixed_plan, 232_448, 160));
+        let mut bad_noncanon = mixed_bytes;
+        *bad_noncanon.last_mut().unwrap() = io_dtype_to_u8(ReductionIoDType::F32);
+        assert!(Stage4RowsPlan::decode(&bad_noncanon).is_err());
+
+        // 3. Sinkhorn forward (F32 [64, 16] -> [64, 16], dim=4, iters=20) & hc12 backward (dim=12)
         let sinkhorn = plan_and_compile(
             COMPOSITE_SINKHORN,
             vec![tensor(Dtype::F32, &[64, 16], false)],
@@ -2043,6 +2204,77 @@ mod tests {
         assert!(sinkhorn.entry_symbol.contains("sinkhorn"));
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarU32(64)));
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarF32Bits(1e-5f32.to_bits())));
+
+        let sinkhorn12 = plan_and_compile(
+            COMPOSITE_SINKHORN,
+            vec![
+                tensor(Dtype::Bf16, &[32, 144], false),
+                tensor(Dtype::Bf16, &[32, 144], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[32, 144], false)],
+            vec![
+                ("dim", AttrValue::I64(12)),
+                ("iters", AttrValue::I64(20)),
+                ("backward", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(sinkhorn12.entry_symbol.contains("sinkhorn_bwd_bf16_h12"));
+
+        // 3b. Mixed-dtype memory_blend (bf16 lanes + f32 total) fwd & bwd, and gather_sum with
+        //     f32 initial & output over bf16 rows.
+        let mb_fwd = plan_and_compile(
+            COMPOSITE_MHC_STREAM_MIX,
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 16], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            vec![
+                ("kind", AttrValue::Str("memory_blend".into())),
+                ("streams", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(false)),
+            ],
+        );
+        assert!(mb_fwd.entry_symbol.contains("memblend_fwd_bf16_br_f32"));
+
+        let mb_bwd = plan_and_compile(
+            COMPOSITE_MHC_STREAM_MIX,
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 16], false),
+                tensor(Dtype::F32, &[16, 4], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("memory_blend".into())),
+                ("streams", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(mb_bwd.entry_symbol.contains("memblend_bwd_bf16_br_f32"));
+
+        let gs_wide = plan_and_compile(
+            COMPOSITE_GATHER_ROW,
+            vec![
+                tensor(Dtype::Bf16, &[32, 64], false),
+                tensor(Dtype::S32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            vec![tensor(Dtype::F32, &[16, 64], false)],
+            vec![
+                ("kind", AttrValue::Str("gather_sum".into())),
+                ("routes", AttrValue::I64(4)),
+                ("has_weights", AttrValue::Bool(true)),
+                ("has_initial", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(gs_wide.entry_symbol.contains("gather_sum_bf16_to_f32"));
 
         // 4. MoE TopKRouter (F32 [128, 64] -> weights [128, 8], indices [128, 8], scores [128, 64])
         let router = plan_and_compile(
@@ -3120,6 +3352,7 @@ mod tests {
                 spec: SwigluSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    up_dtype: ReductionIoDType::Bf16,
                     layout: SwigluLayout::Apart,
                     backward: false,
                     accurate: false,
@@ -3131,7 +3364,21 @@ mod tests {
             Stage4RowsPlan::Swiglu {
                 spec: SwigluSpec {
                     target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    up_dtype: ReductionIoDType::Bf16,
+                    layout: SwigluLayout::Apart,
+                    backward: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+            },
+            Stage4RowsPlan::Swiglu {
+                spec: SwigluSpec {
+                    target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    up_dtype: ReductionIoDType::Bf16,
                     layout: SwigluLayout::Packed,
                     backward: true,
                     accurate: false,
@@ -3178,6 +3425,7 @@ mod tests {
                 spec: MhcStreamMixSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::F32,
                     kind: StreamMixKind::MemoryBlend,
                     streams: 4,
                     backward: false,
@@ -3190,6 +3438,7 @@ mod tests {
                 spec: MhcStreamMixSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
                     kind: StreamMixKind::MhcResidualMix,
                     streams: 4,
                     backward: true,

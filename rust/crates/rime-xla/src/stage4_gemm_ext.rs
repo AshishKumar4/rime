@@ -17,7 +17,7 @@ use rime_ptx::codegen::gemm::{
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
@@ -33,17 +33,11 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for Stage 5.4 specialized GEMM plans (`"RXE4"`).
 pub const MAGIC_STAGE4_GEMM_EXT_PLAN: &[u8; 4] = b"RXE4";
 
-pub const COMPOSITE_SYRK: &str = "rime.syrk";
-pub const COMPOSITE_CHAINED_GEMM: &str = "rime.chained_gemm";
-pub const COMPOSITE_BATCHED_GEMM: &str = "rime.batched_gemm";
+pub use crate::schema::{COMPOSITE_BATCHED_GEMM, COMPOSITE_CHAINED_GEMM, COMPOSITE_SYRK};
 
 pub fn is_stage4_gemm_ext_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_SYRK
-            | COMPOSITE_CHAINED_GEMM
-            | COMPOSITE_BATCHED_GEMM
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::GemmExt)
 }
 
 fn wire_dtype_to_output_dtype(dt: Dtype) -> Option<GemmOutputDType> {
@@ -428,12 +422,16 @@ impl Stage4GemmExtPlan {
 fn build_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
+    results_optional: bool,
 ) -> Result<Result<Stage4GemmExtPlan, String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_SYRK => {
-            if req.operands.is_empty() || req.results.len() != 1 || req.operands[0].dims.len() != 2 {
+            if req.operands.is_empty()
+                || (!results_optional && req.results.len() != 1)
+                || req.operands[0].dims.len() != 2
+            {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: "rime.syrk requires rank-2 A[M, K] and 1 result C[M, M]".into(),
@@ -450,6 +448,9 @@ fn build_plan(
                     Ok(dt) => dt,
                     Err(reason) => return Ok(Err(reason)),
                 },
+                None if results_optional && req.results.is_empty() => {
+                    wire_dtype_to_output_dtype(req.operands[0].dtype).unwrap_or(GemmOutputDType::F32)
+                }
                 None => match wire_dtype_to_output_dtype(req.results[0].dtype) {
                     Some(dt) => dt,
                     None => {
@@ -484,7 +485,30 @@ fn build_plan(
             }
         }
         COMPOSITE_CHAINED_GEMM => {
-            let p_cnt = req.results.len();
+            let (p_cnt, has_bias) = if results_optional && req.results.is_empty() {
+                let extra = req.operands.len().saturating_sub(1);
+                // For P in {2, 3}, unbiased operand counts {3, 4} and biased counts {5, 7} are disjoint.
+                let hb = attrs.take_bool("has_bias", matches!(req.operands.len(), 5 | 7))?;
+                let p = if hb {
+                    if !extra.is_multiple_of(2) {
+                        return Err(XlaError::InvalidContract {
+                            composite: req.composite_name.clone(),
+                            detail: format!(
+                                "rime.chained_gemm has_bias=true requires 1 + 2*P operands, got {}",
+                                req.operands.len()
+                            ),
+                        });
+                    }
+                    extra / 2
+                } else {
+                    extra
+                };
+                (p, hb)
+            } else {
+                let p = req.results.len();
+                let hb = attrs.take_bool("has_bias", req.operands.len() == 1 + 2 * p)?;
+                (p, hb)
+            };
             if !(2..=3).contains(&p_cnt) || req.operands.len() < 1 + p_cnt {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
@@ -512,6 +536,9 @@ fn build_plan(
                     Ok(dt) => dt,
                     Err(reason) => return Ok(Err(reason)),
                 },
+                None if results_optional && req.results.is_empty() => {
+                    wire_dtype_to_output_dtype(req.operands[0].dtype).unwrap_or(GemmOutputDType::F32)
+                }
                 None => match wire_dtype_to_output_dtype(req.results[0].dtype) {
                     Some(dt) => dt,
                     None => {
@@ -522,7 +549,6 @@ fn build_plan(
                     }
                 },
             };
-            let has_bias = attrs.take_bool("has_bias", req.operands.len() == 1 + 2 * p_cnt)?;
             let (Ok(m), Ok(k)) = (
                 positive_u32_dim(req.operands[0].dims[0], "M"),
                 positive_u32_dim(req.operands[0].dims[1], "K"),
@@ -554,7 +580,7 @@ fn build_plan(
         }
         COMPOSITE_BATCHED_GEMM => {
             if req.operands.len() < 2
-                || req.results.len() != 1
+                || (!results_optional && req.results.len() != 1)
                 || req.operands[0].dims.len() != 3
                 || req.operands[1].dims.len() != 3
             {
@@ -575,6 +601,9 @@ fn build_plan(
                     Ok(dt) => dt,
                     Err(reason) => return Ok(Err(reason)),
                 },
+                None if results_optional && req.results.is_empty() => {
+                    wire_dtype_to_output_dtype(req.operands[0].dtype).unwrap_or(GemmOutputDType::F32)
+                }
                 None => match wire_dtype_to_output_dtype(req.results[0].dtype) {
                     Some(dt) => dt,
                     None => {
@@ -643,18 +672,25 @@ enum Stage4GemmExtSpec {
 }
 
 pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_gemm_ext_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_plan(req, target_sm)? {
+    let plan = match build_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason}",
                 plan.composite_name()
             )));
@@ -668,7 +704,7 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
             .iter()
             .find(|a| a.ret_index == 0)
         else {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "in-place accumulator aliasing unsupported for {}",
                 plan.composite_name()
             )));
@@ -691,6 +727,7 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
         backend_config,
         b"rime.xla.plan.stage4_gemm_ext.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
@@ -826,5 +863,54 @@ mod tests {
         let pos = raw.len() - 5;
         raw[pos..pos + 4].copy_from_slice(&64u32.to_le_bytes());
         assert!(Stage4GemmExtPlan::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn chained_gemm_output_dims_infers_implicit_bias_for_five_and_seven_operands() {
+        let b300 = b300_target();
+        let make_req = |operands: Vec<TensorDesc>| RegionPlanRequest {
+            composite_name: COMPOSITE_CHAINED_GEMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands,
+            results: Vec::new(),
+            has_inplace_accumulator: false,
+            attrs: Vec::new(),
+        };
+        let dims_2 = crate::plan::plan_composite_output_dims(&make_req(vec![
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::Bf16, &[128, 64], true),
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::F32, &[128], true),
+            tensor(Dtype::F32, &[64], true),
+        ]))
+        .unwrap()
+        .expect("5-operand biased chained_gemm should be accepted");
+        assert_eq!(
+            dims_2,
+            vec![
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(1, 0)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(2, 0)])]),
+            ]
+        );
+        let dims_3 = crate::plan::plan_composite_output_dims(&make_req(vec![
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::Bf16, &[128, 64], true),
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::F32, &[128], true),
+            tensor(Dtype::F32, &[64], true),
+            tensor(Dtype::F32, &[64], true),
+        ]))
+        .unwrap()
+        .expect("7-operand biased chained_gemm should be accepted");
+        assert_eq!(
+            dims_3,
+            vec![
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(1, 0)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(2, 0)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(3, 0)])]),
+            ]
+        );
     }
 }
