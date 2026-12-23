@@ -100,7 +100,9 @@ pub struct AttentionSurface {
     /// Backward only: the bias's gradient (`f32`, its operands' layouts, added into results that start at zero).
     pub bias_grads: bool,
     /// The logit of every key that the static mask or the spans hide, an `f32` scalar after the cap's (Dew's `Filled`): every
-    /// key is then walked, and only keys past the sequences stay out.
+    /// key is then walked, and only keys past the sequences stay out. A forward then returns, after the LSE, what of
+    /// `log2(l)` its rounding lost (`lse_tail`, `log2(l) - (lse - m)`, all of it in a row of fills so large that
+    /// `m + log2(l)` rounds to `m`), and a backward takes it after the LSE: `P = 2^((s - lse) - lse_tail)`.
     pub fill: bool,
     pub dropout: Option<Dropout>,
 }
