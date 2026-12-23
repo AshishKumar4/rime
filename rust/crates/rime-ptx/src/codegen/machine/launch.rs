@@ -1,0 +1,203 @@
+//! What tests launch kernels with: buffers of numbers, and [`numbers::run`] on the text a kernel is printed as
+//! (`#[cfg(test)]` only, `#![forbid(unsafe_code)]`).
+
+use std::collections::BTreeMap;
+
+use crate::codegen::inst::parse_ptx_body;
+use crate::codegen::numbers::{self, Argument, Shape, TensorMap};
+use crate::codegen::semantics::{self, BF16, E4M3, F16, F32, Format, Rounding, Swizzle};
+use crate::codegen::tma::TmaSwizzle;
+
+fn single(of: Format, bits: u64) -> f32 {
+    f32::from_bits(semantics::convert(of, F32, Rounding::Nearest, false, bits) as u32)
+}
+
+fn narrow(to: Format, saturates: bool, val: f32) -> u64 {
+    semantics::convert(F32, to, Rounding::Nearest, saturates, val.to_bits().into())
+}
+
+pub fn f32_to_bf16(x: f32) -> u16 {
+    narrow(BF16, false, x) as u16
+}
+
+pub fn bf16_to_f32(h: u16) -> f32 {
+    single(BF16, h.into())
+}
+
+pub fn e4m3fn_to_f32(code: u8) -> f32 {
+    single(E4M3, code.into())
+}
+
+pub fn f32_to_e4m3fn_satfinite(x: f32) -> u8 {
+    narrow(E4M3, true, x) as u8
+}
+
+pub fn f32_to_f16(x: f32) -> u16 {
+    narrow(F16, false, x) as u16
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    single(F16, h.into())
+}
+
+#[derive(Debug, Clone)]
+pub enum ParamVal {
+    Buf(usize),
+    /// A buffer without its first bytes, this many, which are not the kernel's to touch.
+    BufFrom(usize, usize),
+    U32(u32),
+    F32(f32),
+    Tma2d {
+        buf: usize,
+        rows: u32,
+        cols: u32,
+        box_rows: u32,
+        box_cols: u32,
+        elem_bytes: u32,
+    },
+    Tma3d {
+        buf: usize,
+        batches: u32,
+        rows: u32,
+        cols: u32,
+        box_rows: u32,
+        box_cols: u32,
+        elem_bytes: u32,
+    },
+    /// A tensor map with another swizzle than one as wide as its rows, which the others have.
+    Swizzled(Box<ParamVal>, TmaSwizzle),
+}
+
+pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn read_f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+pub fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+    }
+    out
+}
+
+pub fn read_bf16s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+        .collect()
+}
+
+pub fn s32_bytes(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn read_u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
+}
+
+pub struct EvalResult {
+    pub buffers: Vec<Vec<u8>>,
+    pub label_hits: BTreeMap<String, usize>,
+    /// For each barrier, by its byte of shared memory, the threads that ever polled it, in order.
+    pub mbar_wait_tids: BTreeMap<u32, Vec<usize>>,
+}
+
+fn argument(val: &ParamVal) -> Argument {
+    let map = |buffer, sizes, box_sizes: [u32; 2], element_bytes| {
+        let swizzle = match box_sizes[1] * element_bytes {
+            128 => Swizzle::B128,
+            64 => Swizzle::B64,
+            32 => Swizzle::B32,
+            _ => Swizzle::None,
+        };
+        Argument::Map(TensorMap { buffer, sizes, box_sizes, element_bytes, swizzle })
+    };
+    match *val {
+        ParamVal::Buf(buffer) => Argument::Buffer { buffer, first: 0 },
+        ParamVal::BufFrom(buffer, first) => Argument::Buffer { buffer, first },
+        ParamVal::U32(val) => Argument::Word(val.into()),
+        ParamVal::F32(val) => Argument::Word(val.to_bits().into()),
+        ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes } => {
+            map(buf, [1, rows, cols], [box_rows, box_cols], elem_bytes)
+        }
+        ParamVal::Tma3d { buf, batches, rows, cols, box_rows, box_cols, elem_bytes } => {
+            map(buf, [batches, rows, cols], [box_rows, box_cols], elem_bytes)
+        }
+        ParamVal::Swizzled(ref of, swizzle) => match argument(of) {
+            Argument::Map(map) => {
+                let swizzle = match swizzle {
+                    TmaSwizzle::None => Swizzle::None,
+                    TmaSwizzle::B32 => Swizzle::B32,
+                    TmaSwizzle::B64 => Swizzle::B64,
+                    TmaSwizzle::B128 => Swizzle::B128,
+                    other => panic!("{other:?} is not modelled"),
+                };
+                Argument::Map(TensorMap { swizzle, ..map })
+            }
+            other => panic!("{other:?} has no swizzle"),
+        },
+    }
+}
+
+/// Runs `ptx_text` across `grid = [gx, gy, 1]` CTAs of `threads` threads with `smem_bytes` of shared memory. Whatever the
+/// audit has against it panics, whichever order threads would have to run in for it to go wrong.
+pub fn run_ptx_grid(
+    ptx_text: &str,
+    grid: [u32; 2],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
+    run_ptx_grid_3d(ptx_text, [grid[0], grid[1], 1], threads, smem_bytes, params, buffers)
+}
+
+/// Runs `ptx_text` across a 3D `grid = [gx, gy, gz]` of CTAs (`threads` threads, `smem_bytes`).
+pub fn run_ptx_grid_3d(
+    ptx_text: &str,
+    grid: [u32; 3],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
+    let lines = || ptx_text.lines().map(str::trim);
+    // `.extern .shared .align 128 .b8 name[];`
+    let shared = lines().find(|line| line.starts_with('.') && line.contains(".shared "));
+    let shared = shared.and_then(|line| line.split_once('[')?.0.split_whitespace().last());
+    let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
+    let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
+    let body = parse_ptx_body(&body).unwrap_or_else(|why| panic!("{why}"));
+    let shape = Shape { grid, block: [threads, 1, 1], cluster: [1; 3], shared_bytes: smem_bytes };
+    let arguments: Vec<(&str, Argument)> = params.iter().map(|(name, val)| (*name, argument(val))).collect();
+    let run = numbers::run(&body, shared, shape, &arguments, buffers).unwrap_or_else(|why| panic!("{why}"));
+    EvalResult {
+        buffers: run.buffers,
+        label_hits: run.label_hits,
+        mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
+    }
+}

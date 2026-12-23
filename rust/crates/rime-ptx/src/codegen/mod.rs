@@ -18,6 +18,7 @@ pub mod ratchet;
 pub mod recurrence;
 pub mod reduction;
 pub mod rows;
+pub mod semantics;
 pub mod tma;
 
 /// Emits murmur3's 32-bit finaliser of `word` in place (Dew's `dew._hashing.fmix32`), through `scratch`: every bit of the
@@ -30,3 +31,4 @@ pub(crate) fn emit_fmix32(body: &mut Vec<String>, word: &str, scratch: &str) {
         }
     }
 }
+pub use machine::numbers;

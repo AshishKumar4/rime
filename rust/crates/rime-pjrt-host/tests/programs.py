@@ -3,6 +3,7 @@ those with windows. A client compares what they come to with XLA's own.
 """
 
 import jax
+import jax.scipy.linalg
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
@@ -57,6 +58,59 @@ def windows(x):
     return [*pools, jnp.cumsum(x, 1), jnp.cumsum(x, 2)[:, ::-1], lax.cummax(x, 2), lax.cumsum(x, 0, reverse=True)]
 
 
+def pooled(x):
+    """What the largest of each window, or the smallest, is worth to the elements it could have been."""
+    def pool(x, start, by, size, stride, edges):
+        return (lax.reduce_window(x, start, by, size, stride, edges) * jnp.pi).var()
+
+    ways = [(-jnp.inf, lax.max, (1, 2, 2), (1, 2, 2), "VALID"), (-jnp.inf, lax.max, (1, 3, 2), (1, 1, 3), "SAME")]
+    ways += [(jnp.inf, lax.min, (2, 3, 1), (1, 2, 2), ((1, 0), (2, 2), (0, 0)))]
+    return [jax.grad(pool)(x, *way) for way in ways]
+
+
+def narrowed(x):
+    """Floats of fewer digits, and what is kept for the way back, which JAX says has no more than its type."""
+    cut = [lax.reduce_precision(x, *bits) for bits in ((5, 10), (8, 7), (4, 3), (11, 52), (3, 0), (8, 2), (5, 23))]
+    cut = [jnp.where(jnp.isnan(cut), 0, cut.view(f"u{x.dtype.itemsize}")) for cut in cut]
+
+    def layer(x, w):
+        return jnp.tanh(x @ w) + x
+
+    saved = jax.checkpoint_policies.dots_with_no_batch_dims_saveable
+    kept = jax.checkpoint(lambda x, w: layer(layer(x, w), w.T), policy=saved)
+    x = jnp.tanh(jnp.nan_to_num(x, posinf=1, neginf=-1).astype(jnp.float32)) / 2
+    looped = lambda x: lax.scan(lambda x, w: (kept(x, w), None), x, jnp.stack([x.T @ x, x.T @ x * 2]))[0]
+    return cut, jax.grad(lambda x: (kept(x, x.T @ x) ** 2).mean())(x), jax.grad(lambda x: jax.remat(looped)(x).var())(x)
+
+
+def factored(x, b):
+    """Matrices that are positive definite, their factors, and what solves with them, from either side and turned over."""
+    eye = jnp.eye(x.shape[-1], dtype=x.dtype)
+    a = x @ jnp.swapaxes(x, -1, -2) + x.shape[-1] * eye
+    low = jnp.linalg.cholesky(a)
+    solve = jax.scipy.linalg.solve_triangular
+    up = jnp.swapaxes(low, -1, -2)
+    return [
+        low,
+        lax.linalg.cholesky(a, symmetrize_input=False),
+        solve(low, b, lower=True),
+        solve(low, b, lower=True, trans=1),
+        solve(up, b, lower=False, unit_diagonal=True),
+        jax.scipy.linalg.cho_solve((low, True), b),
+        lax.linalg.triangular_solve(low, jnp.swapaxes(b, -1, -2), left_side=False, lower=True),
+        jax.grad(lambda x: jnp.linalg.cholesky(x @ jnp.swapaxes(x, -1, -2) + 5 * eye).sum())(x),
+        # What lies on the other side of the diagonal, or on it where it is all ones, is not read, though no number.
+        lax.linalg.cholesky(jnp.where(jnp.triu(eye + 1, 1) > 0, jnp.nan, a), symmetrize_input=False),
+        solve(jnp.where(jnp.tril(eye + 1, -1) > 0, low, jnp.nan), b, lower=True, unit_diagonal=True),
+        solve(jnp.where(jnp.tril(eye + 1, -1) > 0, jnp.nan, up), b, lower=False),
+    ]
+
+
+def anchored(x):
+    """What JAX keeps for the way back of floats of eight bits: as many bits as they have, which is the floats themselves."""
+    return lax.reduce_precision(x, jnp.finfo(x.dtype).nexp, jnp.finfo(x.dtype).nmant)
+
+
 def convolved(x, w):
     """Images `x` of 4 features, and a kernel of 3 by 3 for 4 that go in and 8 that come out."""
     names = lax.conv_dimension_numbers(x.shape, w.shape, ("NHWC", "HWIO", "NHWC"))
@@ -83,6 +137,9 @@ def drawn(seed):
 
 ends = normal(60, 5, 13)
 ends[0, :6] = np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0
+# Down to what is too small to be normal, and up to the ends of each type.
+tails = (normal(74, 6, 8) * 2.0 ** np.random.default_rng(75).integers(-28, 18, (6, 8))).astype(np.float32)
+tails[0] = np.nan, np.inf, -np.inf, 0.0, -0.0, 65519.0, 65520.0, 6e-5
 alike = np.random.default_rng(61).integers(-4, 5, (6, 33))
 places = np.array([[2, 0, 2, 5], [1, 9, -1, 1]])
 
@@ -96,6 +153,11 @@ PROGRAMS = [
     *[(divided, normal(70, 5, 4, dtype=dtype) * 9, normal(71, 5, 4, dtype=dtype)) for dtype in (np.float32, np.float16)],
     (counted, places, normal(64, 6, 7)),
     (windows, normal(65, 3, 7, 9)),
+    (pooled, normal(72, 3, 7, 9)),
+    (pooled, np.random.default_rng(73).integers(-2, 3, (3, 7, 9)).astype(np.float32)),
+    *[(narrowed, tails.astype(dtype)) for dtype in (np.float32, np.float16, jnp.bfloat16)],
+    *[(anchored, tails.astype(dtype)) for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3fnuz, jnp.float8_e5m2fnuz)],
+    (factored, normal(76, 3, 5, 5), normal(77, 3, 5, 4)),
     (convolved, normal(66, 2, 7, 6, 4), normal(67, 3, 3, 4, 8)),
     (drawn, np.uint32(7)),
 ]

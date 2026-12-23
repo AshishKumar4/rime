@@ -204,6 +204,41 @@ impl Meshes {
     }
 }
 
+/// The axes by which `devices` devices lie as they do along `axes`, where these are of the numbers that the first of `orders`
+/// gives them, and those of the second. A mesh that is another with its axes changed about, or made of parts of them, has
+/// such axes; one that has devices in no such order has none.
+pub(crate) fn moved(axes: &[Axis], (from, to): (&[u32], &[u32]), devices: u32) -> Option<Vec<Axis>> {
+    if from == to {
+        return Some(axes.to_vec());
+    }
+    let mut numbers = vec![0; devices as usize];
+    for number in 0..u64::from(devices) {
+        numbers[device(to, number) as usize] = number;
+    }
+    // One where every device is at the place that it has along `axis`.
+    let alike = |axis: Axis| {
+        let strides = (1..=u64::from(devices) / axis.size).filter(|stride| u64::from(devices).is_multiple_of(stride * axis.size));
+        let same = |other: &Axis| {
+            (0..u64::from(devices)).all(|number| axis.place(number) == other.place(numbers[device(from, number) as usize]))
+        };
+        strides.map(|stride| Axis { stride, size: axis.size }).find(same)
+    };
+    let mut found = Vec::with_capacity(axes.len());
+    for axis in axes {
+        // What is left of it, and the parts of it that are found, the last of them first.
+        let (mut left, mut parts) = (*axis, Vec::new());
+        while left.size > 1 {
+            let sizes = (2..=left.size).rev().filter(|size| left.size.is_multiple_of(*size));
+            let last = sizes.map(|size| Axis { size, ..left }).find_map(|part| Some((part, alike(part)?)));
+            let (part, own) = last?;
+            parts.push(own);
+            left = Axis { stride: part.end(), size: left.size / part.size };
+        }
+        found.extend(parts.into_iter().rev());
+    }
+    Some(found)
+}
+
 /// The groups of `devices` devices that differ only along `axes`, those along the last of them next to each other.
 /// `order` has the device of each number, if that is not the number itself.
 pub(crate) fn groups(axes: &[Axis], order: &[u32], devices: u32) -> Vec<Vec<u32>> {
@@ -294,6 +329,13 @@ impl Sharding {
         self.dims.iter().flat_map(|dim| &dim.axes).chain(&self.replicated).copied()
     }
 
+    /// The same by axes of the numbers that `order` gives the devices, where there are such.
+    pub(crate) fn in_order(&self, order: &[u32], devices: u32) -> Option<Self> {
+        let moved = |axes: &[Axis]| moved(axes, (&self.devices, order), devices);
+        let dims = self.dims.iter().map(|dim| Some(Dim { axes: moved(&dim.axes)?, open: dim.open }));
+        Some(Self { devices: order.to_vec(), dims: dims.collect::<Option<_>>()?, replicated: moved(&self.replicated)? })
+    }
+
     /// The shape of the part of a tensor of `shape` that each device has by those of its axes that are along `over`.
     pub(crate) fn part(&self, shape: &Shape, over: &[Axis]) -> Result<Shape, Error> {
         let misfit = || Error::invalid(format!("a tensor of {:?} is not split into equal parts", shape.dims));
@@ -321,22 +363,17 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    /// One for `devices` devices in which `shardings` can be said, and all of the axes `more`.
+    /// One for `devices` devices in which `shardings`, all of which have them in one order, can be said, and all of the axes
+    /// `more`.
     pub(crate) fn new<'s>(
         devices: u32,
         shardings: impl IntoIterator<Item = &'s Sharding>,
         more: impl IntoIterator<Item = Axis>,
     ) -> Result<Self, Error> {
-        let mut order: Option<&[u32]> = None;
+        let mut order: &[u32] = &[];
         let mut ends = BTreeSet::from([1, u64::from(devices)]);
         for sharding in shardings {
-            // One that names no axes is for devices in any order.
-            if sharding.axes().next().is_none() {
-                continue;
-            }
-            if *order.get_or_insert(&sharding.devices) != sharding.devices {
-                return Err(Error::unimplemented("shardings over meshes that have the same devices in another order"));
-            }
+            order = &sharding.devices;
             ends.extend(sharding.axes().flat_map(|axis| [axis.stride, axis.end()]));
         }
         ends.extend(more.into_iter().flat_map(|axis| [axis.stride, axis.end()]));
@@ -347,7 +384,7 @@ impl Grid {
         let mut axes: Vec<Axis> =
             ends.windows(2).map(|pair| Axis { stride: pair[0], size: pair[1] / pair[0] }).collect();
         axes.reverse();
-        Ok(Self { axes, order: order.unwrap_or_default().to_vec(), devices })
+        Ok(Self { axes, order: order.to_vec(), devices })
     }
 
     /// Has the axis `nth` as two, the first of which is of `size`.

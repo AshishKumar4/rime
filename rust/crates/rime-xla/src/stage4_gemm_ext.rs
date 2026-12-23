@@ -12,21 +12,24 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmGateActivation,
-    GemmHookKernelSpec, GemmHookOp, GemmOutputDType, SyrkSpec, emit_batched_gemm_ptx_with_facts,
-    emit_chained_gemm_ptx_with_facts, emit_gemm_hook_epilogue_ptx,
-    emit_gemm_hook_epilogue_vjp_ptx, emit_syrk_ptx_with_facts,
+    GemmHookKernelSpec, GemmHookOp, GemmOutputDType, PlannedGemmKernel, SyrkSpec,
+    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx_with_facts,
+    emit_gemm_hook_epilogue_ptx_with_facts, emit_gemm_hook_epilogue_vjp_ptx_with_facts,
+    emit_syrk_ptx_with_facts, plan_batched_gemm_with_facts, plan_chained_gemm_with_facts,
+    plan_gemm_hook_epilogue_vjp_with_facts, plan_gemm_hook_epilogue_with_facts,
+    plan_syrk_with_facts,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
-    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, planned_emission,
-    positive_u32_dim, wire_dtype_to_io_dtype,
-    wire_dtype_to_mma_dtype,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi,
+    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::stage4_gemm::{
     epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8, output_dtype_to_u8,
@@ -337,16 +340,18 @@ impl Stage4GemmExtPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+    fn to_spec_and_facts(
+        &self,
+    ) -> Result<(Stage4GemmExtSpec, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
-        let generated = match &self.kind {
+        let spec = match &self.kind {
             Stage4GemmExtKind::HookEpilogue {
                 ops,
                 out_dtype,
                 cotangent_dtype,
                 num_sides,
                 accurate,
-            } => emit_gemm_hook_epilogue_ptx(&GemmHookKernelSpec {
+            } => Stage4GemmExtSpec::HookEpilogue(GemmHookKernelSpec {
                 target_sm: self.target_sm,
                 ops: ops.clone(),
                 out_dtype: *out_dtype,
@@ -354,16 +359,14 @@ impl Stage4GemmExtPlan {
                 num_sides: *num_sides,
                 accurate: *accurate,
                 uses_pdl: self.uses_pdl,
-            })
-            .map(|(k, _)| k)
-            .map_err(emit_reason)?,
+            }),
             Stage4GemmExtKind::HookEpilogueVjp {
                 ops,
                 out_dtype,
                 cotangent_dtype,
                 num_sides,
                 accurate,
-            } => emit_gemm_hook_epilogue_vjp_ptx(&GemmHookKernelSpec {
+            } => Stage4GemmExtSpec::HookEpilogueVjp(GemmHookKernelSpec {
                 target_sm: self.target_sm,
                 ops: ops.clone(),
                 out_dtype: *out_dtype,
@@ -371,9 +374,7 @@ impl Stage4GemmExtPlan {
                 num_sides: *num_sides,
                 accurate: *accurate,
                 uses_pdl: self.uses_pdl,
-            })
-            .map(|(k, _)| k)
-            .map_err(emit_reason)?,
+            }),
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
@@ -381,20 +382,16 @@ impl Stage4GemmExtPlan {
                 k,
                 accumulate,
                 requested_tile,
-            } => emit_syrk_ptx_with_facts(
-                SyrkSpec {
-                    target_sm: self.target_sm,
-                    dtype: *dtype,
-                    output_dtype: *output_dtype,
-                    m: *m,
-                    k: *k,
-                    accumulate: *accumulate,
-                    uses_pdl: self.uses_pdl,
-                    requested_tile: *requested_tile,
-                },
-                facts,
-            )
-            .map_err(emit_reason)?,
+            } => Stage4GemmExtSpec::Syrk(SyrkSpec {
+                target_sm: self.target_sm,
+                dtype: *dtype,
+                output_dtype: *output_dtype,
+                m: *m,
+                k: *k,
+                accumulate: *accumulate,
+                uses_pdl: self.uses_pdl,
+                requested_tile: *requested_tile,
+            }),
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
                 output_dtype,
@@ -403,21 +400,17 @@ impl Stage4GemmExtPlan {
                 k,
                 n_dims,
                 has_bias,
-            } => emit_chained_gemm_ptx_with_facts(
-                ChainedGemmSpec {
-                    target_sm: self.target_sm,
-                    dtype: *dtype,
-                    output_dtype: *output_dtype,
-                    num_outputs: *num_outputs,
-                    m: *m,
-                    k: *k,
-                    n_dims: *n_dims,
-                    has_bias: *has_bias,
-                    uses_pdl: self.uses_pdl,
-                },
-                facts,
-            )
-            .map_err(emit_reason)?,
+            } => Stage4GemmExtSpec::ChainedGemm(ChainedGemmSpec {
+                target_sm: self.target_sm,
+                dtype: *dtype,
+                output_dtype: *output_dtype,
+                num_outputs: *num_outputs,
+                m: *m,
+                k: *k,
+                n_dims: *n_dims,
+                has_bias: *has_bias,
+                uses_pdl: self.uses_pdl,
+            }),
             Stage4GemmExtKind::BatchedGemm {
                 dtype,
                 output_dtype,
@@ -428,23 +421,61 @@ impl Stage4GemmExtPlan {
                 k,
                 accumulate,
                 accurate,
-            } => emit_batched_gemm_ptx_with_facts(
-                BatchedGemmSpec {
-                    target_sm: self.target_sm,
-                    dtype: *dtype,
-                    output_dtype: *output_dtype,
-                    epilogue: *epilogue,
-                    batch: *batch,
-                    m: *m,
-                    n: *n,
-                    k: *k,
-                    accumulate: *accumulate,
-                    uses_pdl: self.uses_pdl,
-                    accurate: *accurate,
-                },
-                facts,
-            )
-            .map_err(emit_reason)?,
+            } => Stage4GemmExtSpec::BatchedGemm(BatchedGemmSpec {
+                target_sm: self.target_sm,
+                dtype: *dtype,
+                output_dtype: *output_dtype,
+                epilogue: *epilogue,
+                batch: *batch,
+                m: *m,
+                n: *n,
+                k: *k,
+                accumulate: *accumulate,
+                uses_pdl: self.uses_pdl,
+                accurate: *accurate,
+            }),
+        };
+        Ok((spec, facts))
+    }
+
+    fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match &spec {
+            Stage4GemmExtSpec::HookEpilogue(s) => plan_gemm_hook_epilogue_with_facts(s, facts)
+                .map(|(p, _)| p)
+                .map_err(EmitError::Plan),
+            Stage4GemmExtSpec::HookEpilogueVjp(s) => {
+                plan_gemm_hook_epilogue_vjp_with_facts(s, facts)
+                    .map(|(p, _)| p)
+                    .map_err(EmitError::Plan)
+            }
+            Stage4GemmExtSpec::Syrk(s) => plan_syrk_with_facts(*s, facts),
+            Stage4GemmExtSpec::ChainedGemm(s) => plan_chained_gemm_with_facts(*s, facts),
+            Stage4GemmExtSpec::BatchedGemm(s) => plan_batched_gemm_with_facts(*s, facts),
+        };
+        res.map_err(emit_reason)
+    }
+
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let generated = match &spec {
+            Stage4GemmExtSpec::HookEpilogue(s) => emit_gemm_hook_epilogue_ptx_with_facts(s, facts)
+                .map(|(k, _)| k)
+                .map_err(emit_reason)?,
+            Stage4GemmExtSpec::HookEpilogueVjp(s) => {
+                emit_gemm_hook_epilogue_vjp_ptx_with_facts(s, facts)
+                    .map(|(k, _)| k)
+                    .map_err(emit_reason)?
+            }
+            Stage4GemmExtSpec::Syrk(s) => {
+                emit_syrk_ptx_with_facts(*s, facts).map_err(emit_reason)?
+            }
+            Stage4GemmExtSpec::ChainedGemm(s) => {
+                emit_chained_gemm_ptx_with_facts(*s, facts).map_err(emit_reason)?
+            }
+            Stage4GemmExtSpec::BatchedGemm(s) => {
+                emit_batched_gemm_ptx_with_facts(*s, facts).map_err(emit_reason)?
+            }
         };
         Ok(generated)
     }
@@ -1007,6 +1038,14 @@ fn build_plan(
     }))
 }
 
+enum Stage4GemmExtSpec {
+    HookEpilogue(GemmHookKernelSpec),
+    HookEpilogueVjp(GemmHookKernelSpec),
+    Syrk(SyrkSpec),
+    ChainedGemm(ChainedGemmSpec),
+    BatchedGemm(BatchedGemmSpec),
+}
+
 pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
@@ -1016,12 +1055,18 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+    let planned = match plan.plan_kernel() {
+        Ok(p) => p,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanOutcome::Declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
     let output_aliases = if req.has_inplace_accumulator {
-        let Some(rule) = emitted
+        let Some(rule) = planned
             .formal_abi
             .allowed_aliases
             .iter()
@@ -1040,10 +1085,11 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
         Vec::new()
     };
     let backend_config = plan.encode()?;
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
+        &planned.formal_abi,
+        planned.isa_plan.ptx_version,
         output_aliases,
         &[],
         backend_config,

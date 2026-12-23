@@ -33,11 +33,12 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run, Watch,
+    BoxShape, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run, Watch,
 };
+use crate::codegen::semantics::Swizzle;
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
-    BufferContract, BufferDType, KernelParamBinding, target_reduces_vectors,
+    BufferContract, BufferDType, KernelParamBinding, TmaSwizzle, target_reduces_vectors,
 };
 
 /// Tiles assumed along a looped dimension whose tile the ABI does not state.
@@ -649,7 +650,7 @@ impl<'r, 'l> Queue<'r, 'l> {
             };
             coverage.pipelines.start(self.before + first);
             let watch = Watch { left: &let_go, needless: &self.done[first] };
-            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage) {
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, None) {
                 Ok(Some(same)) => {
                     let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
                     same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));
@@ -1106,8 +1107,8 @@ impl Audit<'_> {
         let mut params = Vec::with_capacity(abi.param_roles.len());
         for (param, binding) in self.kernel.params.iter().zip(certified.bindings()) {
             let value = match *binding {
-                KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer(arg.into()),
-                KernelParamBinding::DeviceRet(ret) => ParamValue::Buffer(self.storage(ret.into())),
+                KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer { buffer: arg.into(), offset: 0 },
+                KernelParamBinding::DeviceRet(ret) => ParamValue::Buffer { buffer: self.storage(ret.into()), offset: 0 },
                 KernelParamBinding::ScalarU32(v) | KernelParamBinding::ScalarF32Bits(v) => {
                     ParamValue::Word(v.into())
                 }
@@ -1121,7 +1122,14 @@ impl Audit<'_> {
                         .inner_box_bytes(spec.box_dim[0])
                         .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
                     let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
-                    ParamValue::TensorMap { box_bytes: row as u32 * rows }
+                    let swizzle = match spec.swizzle {
+                        TmaSwizzle::None => Swizzle::None,
+                        TmaSwizzle::B32 => Swizzle::B32,
+                        TmaSwizzle::B64 => Swizzle::B64,
+                        TmaSwizzle::B128 => Swizzle::B128,
+                        other => return Err(format!("tensor map of `{}`: {other:?} is not modelled", param.name)),
+                    };
+                    ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle })
                 }
             };
             params.push((param.name.clone(), value));

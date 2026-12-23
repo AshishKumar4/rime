@@ -46,7 +46,8 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
-    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
+    legalize_nvidia_request_with_facts,
 };
 use crate::codegen::prefetch::{
     Copies, StepRing, Turn, TurnBarriers, emit_overlapped_ring, emit_shared_ring, insert_tmem_free,
@@ -161,6 +162,46 @@ pub fn emit_flash_decode_split_kv_ptx(
     emit_flash_decode_split_kv_ptx_with_facts(spec, facts)
 }
 
+/// Emission-free ISA plan, launch geometry, and formal launch ABI shared by Stage 4 FlashDecoding
+/// and QSA attention plan-only admission and compile-time PTX emission.
+#[derive(Debug, Clone)]
+pub struct PlannedAttentionKernel {
+    pub target_sm: TargetSm,
+    pub isa_plan: LegalizedIsaPlan,
+    pub launch_plan: AttentionLaunchPlan,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub formal_abi: FormalKernelAbi,
+    pub(crate) kernel_name: String,
+    pub(crate) params: Vec<PtxParam>,
+}
+
+/// Legalizes a Stage 4 attention ISA request against caller-supplied `facts`, enforcing
+/// `facts.target_sm == req.target_sm`.
+pub(crate) fn legalize_attention_request(
+    req: IsaRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<LegalizedIsaPlan, AttentionPlanError> {
+    if facts.target_sm != req.target_sm {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)
+}
+
+/// Plans GQA-packed FlashDecoding Split-KV kernel using caller-supplied hardware facts without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_flash_decode_split_kv_with_facts(
+    spec: FlashDecodeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv)
+        || facts.target_sm != spec.target_sm
+    {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    plan_flash_decode_core(spec, facts, false)
+}
+
 /// Emits GQA-packed FlashDecoding Split-KV kernel using caller-supplied hardware facts.
 pub fn emit_flash_decode_split_kv_ptx_with_facts(
     spec: FlashDecodeSpec,
@@ -185,6 +226,20 @@ pub fn emit_flash_decode_direct_ptx(
     emit_flash_decode_direct_ptx_with_facts(spec, facts)
 }
 
+/// Plans fused single-launch direct FlashDecoding kernel using caller-supplied hardware facts
+/// without emitting PTX or running `audit_protocol`.
+pub fn plan_flash_decode_direct_with_facts(
+    spec: FlashDecodeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    if !matches!(spec.req.kind, AttentionScheduleKind::DecodeDirect)
+        || facts.target_sm != spec.target_sm
+    {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    plan_flash_decode_core(spec, facts, true)
+}
+
 /// Emits fused single-launch direct FlashDecoding kernel using caller-supplied hardware facts.
 pub fn emit_flash_decode_direct_ptx_with_facts(
     spec: FlashDecodeSpec,
@@ -198,15 +253,15 @@ pub fn emit_flash_decode_direct_ptx_with_facts(
     emit_flash_decode_core(spec, facts, true)
 }
 
-/// Shared ABI + kernel dispatcher for both `DecodeSplitKv` (`is_direct = false`) and
+/// Shared emission-free planner for both `DecodeSplitKv` (`is_direct = false`) and
 /// `DecodeDirect` (`is_direct = true`).
-fn emit_flash_decode_core(
+fn plan_flash_decode_core(
     spec: FlashDecodeSpec,
     facts: NvidiaTargetFacts,
     is_direct: bool,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -222,7 +277,7 @@ fn emit_flash_decode_core(
     let threads = plan.threads_per_block;
     let is_paged = plan.page_size > 0;
     if spec.kv_head_major_pages && !is_paged {
-        return Err(AttentionPlanError::InvalidPageAlignment.into());
+        return Err(AttentionPlanError::InvalidPageAlignment);
     }
     let mask_tag = attention_mask_tag(req.mask);
     let mode_tag = if is_direct { "direct" } else { "split" };
@@ -466,12 +521,6 @@ fn emit_flash_decode_core(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let kernel = if plan.uses_tensor_core {
-        build_tc_gqa_decode_kernel(spec, plan, kernel_name, params, is_direct)
-    } else {
-        build_vec_gqa_decode_kernel(spec, plan, kernel_name, params, is_direct)
-    };
-
     let legalize_req = IsaRequest {
         target_sm: spec.target_sm,
         mma_dtype: spec.io_dtype.to_mma_dtype(),
@@ -490,8 +539,39 @@ fn emit_flash_decode_core(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    certify_kernel(Emitter::Decode, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    let isa_plan = legalize_attention_request(legalize_req, facts)?;
+    Ok(PlannedAttentionKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: plan,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+fn emit_flash_decode_core(
+    spec: FlashDecodeSpec,
+    facts: NvidiaTargetFacts,
+    is_direct: bool,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_flash_decode_core(spec, facts, is_direct)?;
+    let plan = planned.launch_plan;
+    let kernel = if plan.uses_tensor_core {
+        build_tc_gqa_decode_kernel(spec, plan, planned.kernel_name, planned.params, is_direct)
+    } else {
+        build_vec_gqa_decode_kernel(spec, plan, planned.kernel_name, planned.params, is_direct)
+    };
+    certify_kernel(
+        Emitter::Decode,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 /// Emits shared decode prologue: loads parameters, derives `(b, hkv, sp, qi)`, clamps `kv_len`,
@@ -2098,29 +2178,27 @@ pub fn emit_flash_decode_merge_ptx(
     emit_flash_decode_merge_ptx_with_facts(spec, facts)
 }
 
-/// Emits deterministic FlashDecoding Split-KV Merge kernel using caller-supplied hardware facts.
-pub fn emit_flash_decode_merge_ptx_with_facts(
+/// Plans deterministic FlashDecoding Split-KV Merge kernel using caller-supplied hardware facts
+/// without emitting PTX or running `audit_protocol`.
+pub fn plan_flash_decode_merge_with_facts(
     spec: FlashDecodeSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeMerge)
         || facts.target_sm != spec.target_sm
         || spec.kv_head_major_pages
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let splits = plan.kv_splits;
     let dv = req.value_dim;
-    let vec4 = dv.is_multiple_of(4);
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let kernel_name = format!(
         "rime_attn_decode_merge_{}_sp{}_dv{}{}{}_{}",
@@ -2207,6 +2285,52 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: plan.smem_bytes,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_attention_request(legalize_req, facts)?;
+    Ok(PlannedAttentionKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: plan,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits deterministic FlashDecoding Split-KV Merge kernel using caller-supplied hardware facts.
+pub fn emit_flash_decode_merge_ptx_with_facts(
+    spec: FlashDecodeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_flash_decode_merge_with_facts(spec, facts)?;
+    let plan = planned.launch_plan;
+    let req = spec.req;
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let splits = plan.kv_splits;
+    let dv = req.value_dim;
+    let vec4 = dv.is_multiple_of(4);
+    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 deterministic LDG.E.128 FlashDecoding Split-KV LSE merge".into());
@@ -2409,28 +2533,9 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         },
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
     let kernel = PtxKernel {
-        name: kernel_name,
-        params,
+        name: planned.kernel_name,
+        params: planned.params,
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
@@ -2441,5 +2546,164 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(Emitter::DecodeMerge, facts, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(
+        Emitter::DecodeMerge,
+        facts,
+        planned.isa_plan,
+        0,
+        kernel,
+        planned.formal_abi,
+    )
+}
+
+#[cfg(test)]
+mod plan_only_tests {
+    use super::*;
+    use crate::codegen::attention::qsa::{
+        QsaAttentionSpec, emit_qsa_attention_bwd_ptx_with_facts,
+        emit_qsa_attention_fwd_ptx_with_facts, plan_qsa_attention_bwd_with_facts,
+        plan_qsa_attention_fwd_with_facts,
+    };
+
+    fn assert_planned_attention_matches_emitted(
+        label: &str,
+        planned: &PlannedAttentionKernel,
+        emitted: &GeneratedKernel,
+    ) {
+        assert_eq!(planned.isa_plan, emitted.plan, "{label} isa_plan mismatch");
+        assert_eq!(
+            planned.threads_per_block, emitted.threads_per_block,
+            "{label} threads_per_block mismatch"
+        );
+        assert_eq!(
+            planned.tmem_columns, emitted.tmem_columns,
+            "{label} tmem_columns mismatch"
+        );
+        let mut norm_abi = emitted.formal_abi.clone();
+        norm_abi.ptx_blake3 = [0u8; 32];
+        norm_abi.starts = Default::default();
+        assert_eq!(
+            planned.formal_abi, norm_abi,
+            "{label} formal_abi mismatch between emission-free plan and emitted kernel"
+        );
+    }
+
+    #[test]
+    fn planned_decode_and_qsa_match_emitted_and_honor_facts() {
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let other_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+
+        let base_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 1,
+            seq_kv: 256,
+            num_q_heads: 8,
+            num_kv_heads: 1,
+            head_dim: 64,
+            value_dim: 64,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: true,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 2,
+            keeps_probabilities: false,
+        };
+        let split_spec = FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: base_req,
+            kv_head_major_pages: false,
+        };
+        let split_plan = plan_flash_decode_split_kv_with_facts(split_spec, facts).unwrap();
+        let split_emit = emit_flash_decode_split_kv_ptx_with_facts(split_spec, facts).unwrap();
+        assert_planned_attention_matches_emitted("decode_split_kv", &split_plan, &split_emit);
+        assert!(plan_flash_decode_split_kv_with_facts(split_spec, other_facts).is_err());
+
+        let direct_spec = FlashDecodeSpec {
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                requested_splits: 1,
+                ..base_req
+            },
+            ..split_spec
+        };
+        assert_planned_attention_matches_emitted(
+            "decode_direct",
+            &plan_flash_decode_direct_with_facts(direct_spec, facts).unwrap(),
+            &emit_flash_decode_direct_ptx_with_facts(direct_spec, facts).unwrap(),
+        );
+
+        let merge_spec = FlashDecodeSpec {
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeMerge,
+                seq_kv: 1,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                mask: AttentionMask::Full,
+                has_sinks: false,
+                requested_splits: 4,
+                ..base_req
+            },
+            ..split_spec
+        };
+        assert_planned_attention_matches_emitted(
+            "decode_merge",
+            &plan_flash_decode_merge_with_facts(merge_spec, facts).unwrap(),
+            &emit_flash_decode_merge_ptx_with_facts(merge_spec, facts).unwrap(),
+        );
+
+        let qsa_fwd_spec = QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaForward,
+                seq_q: 64,
+                seq_kv: 64,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                has_doc_ids: true,
+                requested_splits: 0,
+                ..base_req
+            },
+        };
+        let qsa_fwd_plan = plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, facts).unwrap();
+        let qsa_fwd_emit = emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, facts).unwrap();
+        assert_planned_attention_matches_emitted("qsa_fwd", &qsa_fwd_plan, &qsa_fwd_emit);
+        assert!(plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, other_facts).is_err());
+
+        let qsa_bwd_spec = QsaAttentionSpec {
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                ..qsa_fwd_spec.req
+            },
+            ..qsa_fwd_spec
+        };
+        let qsa_bwd_plan = plan_qsa_attention_bwd_with_facts(qsa_bwd_spec, facts).unwrap();
+        let qsa_bwd_emit = emit_qsa_attention_bwd_ptx_with_facts(qsa_bwd_spec, facts).unwrap();
+        assert_planned_attention_matches_emitted("qsa_bwd", &qsa_bwd_plan, &qsa_bwd_emit);
+        assert!(plan_qsa_attention_bwd_with_facts(qsa_bwd_spec, other_facts).is_err());
+
+        let mut narrow_facts = facts;
+        narrow_facts.max_smem_bytes = qsa_fwd_plan.formal_abi.smem_bytes.saturating_sub(16);
+        if let Ok(narrow_plan) = plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, narrow_facts) {
+            let narrow_emit =
+                emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, narrow_facts).unwrap();
+            assert!(narrow_plan.formal_abi.smem_bytes <= narrow_facts.max_smem_bytes);
+            assert_planned_attention_matches_emitted("qsa_fwd_narrow", &narrow_plan, &narrow_emit);
+        }
+
+        let mut tiny_facts = facts;
+        tiny_facts.max_smem_bytes = 256;
+        assert!(plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, tiny_facts).is_err());
+        assert!(emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, tiny_facts).is_err());
+    }
 }
