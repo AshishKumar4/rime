@@ -3950,12 +3950,16 @@ mod staged_tests {
                     let mut conv = vec![0.0f32; total_c];
                     if active && kw >= 2 {
                         for c in 0..total_c {
-                            let mut acc = if req.has_bias { self.cbias[c] } else { 0.0 };
+                            // The taps from the oldest, then the bias (the kernel's order, `short_conv`'s).
+                            let mut acc = 0.0f32;
                             for j in 0..hist {
                                 acc += held[(r * hist + j) * total_c + c] * self.taps[c * kw + j];
                             }
                             let cur = self.stream[0][rt * total_c + c];
                             acc += cur * self.taps[c * kw + hist];
+                            if req.has_bias {
+                                acc += self.cbias[c];
+                            }
                             conv[c] = if req.has_silu { silu(acc) } else { acc };
                             for j in 0..hist {
                                 let next = if j + 1 < hist { held[(r * hist + j + 1) * total_c + c] } else { cur };
