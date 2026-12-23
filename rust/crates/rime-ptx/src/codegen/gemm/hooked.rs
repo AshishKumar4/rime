@@ -88,7 +88,7 @@ const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
         Dtype::Bf16 => Some(GemmOutputDType::Bf16),
         Dtype::F16 => Some(GemmOutputDType::F16),
         Dtype::F8E4M3 => Some(GemmOutputDType::F8E4M3),
-        Dtype::F8E5M2 | Dtype::Pred => None,
+        Dtype::F8E5M2 | Dtype::Pred | Dtype::U8 | Dtype::U16 | Dtype::U32 => None,
     }
 }
 
@@ -465,6 +465,8 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
             body.push("mov.b32 %hkw0, {%hkh0, %hkh0};".into());
             body.push("st.global.u8 [%hkd0], %hkw0;".into());
         }
+        // An output's type is a floating one (`Builder::output`).
+        Dtype::U8 | Dtype::U16 | Dtype::U32 => defect(body, "a GEMM program's output stored as an unsigned type"),
     }
 }
 

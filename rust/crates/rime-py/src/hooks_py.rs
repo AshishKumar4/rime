@@ -6,7 +6,8 @@
 use pyo3::prelude::*;
 
 use rime_ptx::codegen::hooks::{
-    Axis, Binary, Builder, Compare, Coordinate, Dtype, HookError, Index, Logic, Unary, Value,
+    Axis, Binary, Bits, Builder, Compare, Convert, Coordinate, Dtype, HookError, Index, Kind, Logic, Unary,
+    Value,
 };
 
 use crate::val_err;
@@ -48,13 +49,19 @@ impl HookBuilder {
 
 #[pymethods]
 impl HookBuilder {
-    /// A program of `lanes` lanes (an epilogue's accumulators, an operand's element).
+    /// A program of `lanes` lanes (an epilogue's accumulators, an operand's element), those `unsigned` names
+    /// unsigned values (a packed operand's codes), the rest FP32.
     #[new]
-    fn new(lanes: u8) -> Self {
-        Self {
-            builder: Some(Builder::new(lanes)),
-            values: Vec::new(),
+    #[pyo3(signature = (lanes, unsigned = Vec::new()))]
+    fn new(lanes: u8, unsigned: Vec<u8>) -> PyResult<Self> {
+        let mut kinds = vec![Kind::F32; usize::from(lanes)];
+        for lane in unsigned {
+            *kinds.get_mut(usize::from(lane)).ok_or_else(|| hook_err(HookError::NoSuchLane))? = Kind::U32;
         }
+        Ok(Self {
+            builder: Some(Builder::with_lanes(&kinds).map_err(hook_err)?),
+            values: Vec::new(),
+        })
     }
 
     fn lane(&mut self, lane: u8) -> PyResult<usize> {
@@ -75,20 +82,36 @@ impl HookBuilder {
         self.made(made)
     }
 
-    /// The element's `"row"`, `"col"` or `"group"`.
-    fn coordinate(&mut self, name: &str) -> PyResult<usize> {
+    /// The element's `"row"`, `"col"` or `"group"`, an FP32 value, or an unsigned one where `unsigned`.
+    #[pyo3(signature = (name, unsigned = false))]
+    fn coordinate(&mut self, name: &str, unsigned: bool) -> PyResult<usize> {
         let coordinate = match name {
             "row" => Coordinate::Row,
             "col" => Coordinate::Col,
             "group" => Coordinate::Group,
             other => return Err(val_err(format!("unknown hook coordinate {other:?}"))),
         };
-        let made = self.building()?.coordinate(coordinate);
+        let builder = self.building()?;
+        let made = if unsigned { builder.index(coordinate) } else { builder.coordinate(coordinate) };
         self.made(made)
     }
 
     fn constant(&mut self, value: f32) -> PyResult<usize> {
         let made = self.building()?.constant(value);
+        self.made(made)
+    }
+
+    /// An unsigned constant.
+    fn integer(&mut self, value: u32) -> PyResult<usize> {
+        let made = self.building()?.integer(value);
+        self.made(made)
+    }
+
+    /// A conversion (`to_f32`, `to_u32`, `from_bits`, `to_bits`) of one value.
+    fn convert(&mut self, op: &str, a: usize) -> PyResult<usize> {
+        let op = Convert::named(op).ok_or_else(|| val_err(format!("unknown hook conversion {op:?}")))?;
+        let a = self.value(a)?;
+        let made = self.building()?.convert(op, a);
         self.made(made)
     }
 
@@ -99,13 +122,15 @@ impl HookBuilder {
         self.made(made)
     }
 
-    /// A binary operation (`add` ... `max`), a comparison (`lt` ... `ne`, a predicate) or a logic one (`and`,
-    /// `or`) of two values, by the name its canonical text gives it.
+    /// A binary operation (`add` ... `max`), an unsigned one (`band` ... `imul`), a comparison (`lt` ... `ne`,
+    /// a predicate) or a logic one (`and`, `or`) of two values, by the name its canonical text gives it.
     fn binary(&mut self, op: &str, a: usize, b: usize) -> PyResult<usize> {
         let (a, b) = (self.value(a)?, self.value(b)?);
         let builder = self.building()?;
         let made = if let Some(op) = Binary::named(op) {
             builder.binary(op, a, b)
+        } else if let Some(op) = Bits::named(op) {
+            builder.bits(op, a, b)
         } else if let Some(op) = Compare::named(op) {
             builder.compare(op, a, b)
         } else if let Some(op) = Logic::named(op) {

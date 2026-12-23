@@ -7411,8 +7411,8 @@ mod tests {
             ],
         );
         let out = read_f32s(&scattered.buffers[4]);
-        for r in 0..m_out as usize {
-            check_row(&out, r, scatter[r] as usize);
+        for (r, &at) in scatter.iter().enumerate() {
+            check_row(&out, r, at as usize);
         }
 
         // 2. `BiasResidualAdd` with all-empty groups (`offsets = [0, 0, 0]`): every row equals

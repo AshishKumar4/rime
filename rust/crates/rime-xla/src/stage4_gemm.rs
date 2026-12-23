@@ -349,7 +349,7 @@ fn multiplied_as(program: &Program) -> Option<MmaDType> {
         Some(HookDtype::F32) => Some(MmaDType::Tf32),
         Some(HookDtype::F8E4M3) => Some(MmaDType::F8E4M3),
         Some(HookDtype::F8E5M2) => Some(MmaDType::F8E5M2),
-        Some(HookDtype::Pred) | None => None,
+        Some(HookDtype::Pred | HookDtype::U8 | HookDtype::U16 | HookDtype::U32) | None => None,
     }
 }
 
@@ -870,7 +870,7 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 || (flags & !0x7f) != 0 {
+                if flags == 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
