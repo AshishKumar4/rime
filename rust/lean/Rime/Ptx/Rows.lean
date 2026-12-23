@@ -498,149 +498,119 @@ private theorem bool_ite_false {α : Type} {b : Bool} {a c : α} (h : ¬ b = tru
     (if b = true then a else c) = c := by cases b <;> simp_all
 
 private theorem sinkhorn_choose_checkpoints_spec
-    (iters threads hh base_smem : Std.U32) (backward : Bool)
+    (rounds per_ckpt_smem base_smem : Std.U32)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (hit_pos : iters.val > 0) (hth_pos : 1 ≤ threads.val)
-    (hhh_lo : 1 ≤ hh.val) (hckpt_fit : threads.val * hh.val * 4 ≤ U32.max)
+    (hr_pos : 1 ≤ rounds.val) (hpc_pos : 0 < per_ckpt_smem.val)
     (hbs_le : base_smem.val ≤ facts.max_smem_bytes.val) :
-    (if backward = true then
-      if iters = 1#u32 then ok (0#u32, 1#u32)
+    (do
+      let avail_ckpt_smem ← facts.max_smem_bytes - base_smem
+      let max_kept ← avail_ckpt_smem / per_ckpt_smem
+      let used_kept ← if max_kept < rounds then ok max_kept else ok rounds
+      if used_kept = 0#u32 then ok (0#u32, rounds)
       else do
-        let rounds ← iters - 1#u32
-        let i1 ← threads * hh
-        let per_ckpt_smem ← i1 * 4#u32
-        let avail_ckpt_smem ← facts.max_smem_bytes - base_smem
-        let max_kept ← avail_ckpt_smem / per_ckpt_smem
-        let used_kept ← if max_kept < rounds then ok max_kept else ok rounds
-        if used_kept = 0#u32 then ok (0#u32, rounds)
-        else do
-          let i2 ← lift (UScalar.cast .U64 rounds)
-          let i3 ← i2 - 1#u64
-          let i4 ← lift (UScalar.cast .U64 used_kept)
-          let i5 ← i3 / i4
-          let stride ← i5 + 1#u64
-          let i6 ← lift (UScalar.cast .U64 rounds)
-          let i7 ← i6 - 1#u64
-          let i8 ← i7 / stride
-          let actual_kept ← i8 + 1#u64
-          let i9 ← lift (UScalar.cast .U32 actual_kept)
-          let i10 ← lift (UScalar.cast .U32 stride)
-          ok (i9, i10)
-    else ok (0#u32, 1#u32)) ⦃ p =>
-      p.1.val * (threads.val * hh.val * 4) ≤ facts.max_smem_bytes.val - base_smem.val ∧
+        let i2 ← lift (UScalar.cast .U64 rounds)
+        let i3 ← i2 - 1#u64
+        let i4 ← lift (UScalar.cast .U64 used_kept)
+        let i5 ← i3 / i4
+        let stride ← i5 + 1#u64
+        let i6 ← lift (UScalar.cast .U64 rounds)
+        let i7 ← i6 - 1#u64
+        let i8 ← i7 / stride
+        let actual_kept ← i8 + 1#u64
+        let i9 ← lift (UScalar.cast .U32 actual_kept)
+        let i10 ← lift (UScalar.cast .U32 stride)
+        ok (i9, i10)) ⦃ p =>
+      p.1.val * per_ckpt_smem.val ≤ facts.max_smem_bytes.val - base_smem.val ∧
       1 ≤ p.2.val ∧
-      (backward = false → p.1.val = 0 ∧ p.2.val = 1) ∧
-      (backward = true → iters.val > 1 → p.1.val > 0 →
-        (p.1.val - 1) * p.2.val < iters.val - 1 ∧
-        iters.val - 1 ≤ p.1.val * p.2.val) ⦄ := by
-  cases backward
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    exact ⟨by simp, by decide, fun _ => ⟨rfl, rfl⟩, by simp⟩
-  · simp only [↓reduceIte]
-    by_cases hi1 : iters = 1#u32
-    · simp only [hi1, ↓reduceIte, WP.spec_ok]
-      exact ⟨by simp, by decide, by simp, fun hgt _ => by scalar_tac⟩
-    · simp only [hi1, ↓reduceIte]
-      step as ⟨rounds, hrounds⟩
-      have hr_pos : 1 ≤ rounds.val := by scalar_tac
-      have hth_hh_fit : threads.val * hh.val ≤ U32.max := by
-        have h1 : (threads.val * hh.val) * 1 ≤ (threads.val * hh.val) * 4 :=
-          Nat.mul_le_mul_left _ (by decide)
-        omega
-      step as ⟨i1, hi1_eq⟩
-      have hpc_fit : i1.val * 4 ≤ U32.max := by rw [hi1_eq]; exact hckpt_fit
-      step as ⟨per_ckpt_smem, hpc⟩
-      have hpc_pos : 0 < per_ckpt_smem.val := by
-        have h1 : 1 ≤ threads.val * hh.val := Nat.mul_pos hth_pos hhh_lo
-        omega
-      step as ⟨avail_ckpt_smem, havail⟩
-      step as ⟨max_kept, hmk⟩
-      have huk_spec : (if max_kept < rounds then ok max_kept else ok rounds) ⦃ uk =>
-          uk.val ≤ max_kept.val ∧ uk.val ≤ rounds.val ⦄ := by
-        by_cases hlt : max_kept < rounds
-        · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨le_refl _, by scalar_tac⟩
-        · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, le_refl _⟩
-      apply WP.spec_bind huk_spec
-      intro used_kept ⟨huk_mk, huk_r⟩
-      by_cases huk0 : used_kept = 0#u32
-      · simp only [huk0, ↓reduceIte, WP.spec_ok]
-        exact ⟨by simp, hr_pos, by simp, fun _ hpos => by scalar_tac⟩
-      · simp only [huk0, ↓reduceIte, lift, bind_ok]
-        have huk_pos : 1 ≤ used_kept.val := by scalar_tac
-        have hr_c : (UScalar.cast .U64 rounds).val = rounds.val := by scalar_tac
-        have huk_c : (UScalar.cast .U64 used_kept).val = used_kept.val := by scalar_tac
-        step as ⟨i3, hi3⟩
-        step as ⟨i5, hi5⟩
-        have hst_fit : i5.val + 1 ≤ U64.max := by
-          have : rounds.val ≤ U32.max := by scalar_tac
-          have : i5.val ≤ i3.val := by rw [hi5]; exact Nat.div_le_self _ _
-          rw [U32.max_eq, U64.max_eq] at *; omega
-        step as ⟨stride, hst⟩
-        have hst_pos : 1 ≤ stride.val := by omega
-        have hst_le_r : stride.val ≤ rounds.val := by
-          have : i5.val ≤ i3.val := by rw [hi5]; exact Nat.div_le_self _ _
-          omega
-        step as ⟨i7, hi7⟩
-        step as ⟨i8, hi8⟩
-        have hak_fit : i8.val + 1 ≤ U64.max := by
-          have : rounds.val ≤ U32.max := by scalar_tac
-          have : i8.val ≤ i7.val := by rw [hi8]; exact Nat.div_le_self _ _
-          rw [U32.max_eq, U64.max_eq] at *; omega
-        step as ⟨actual_kept, hak⟩
-        have hmul_cov : rounds.val ≤ stride.val * used_kept.val := by
-          have hdm := Nat.div_add_mod (rounds.val - 1) used_kept.val
-          have hml := Nat.mod_lt (rounds.val - 1) (by omega : 0 < used_kept.val)
-          have hs_eq : stride.val * used_kept.val =
-              ((rounds.val - 1) / used_kept.val) * used_kept.val + used_kept.val := by
-            have : stride.val = (rounds.val - 1) / used_kept.val + 1 := by
-              rw [hst, hi5, hi3, hr_c, huk_c]
-            rw [this, Nat.add_mul, Nat.one_mul]
-          rw [Nat.mul_comm] at hdm
-          omega
-        have hak_le_uk : actual_kept.val ≤ used_kept.val := by
-          have hlt : rounds.val - 1 < stride.val * used_kept.val := by omega
-          have hdiv_lt : (rounds.val - 1) / stride.val < used_kept.val :=
-            Nat.div_lt_of_lt_mul hlt
-          have : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by
-            rw [hak, hi8, hi7, hr_c]
-          omega
-        have hak_u32 : actual_kept.val ≤ U32.max := by
-          have : used_kept.val ≤ U32.max := by scalar_tac
-          omega
-        have hst_u32 : stride.val ≤ U32.max := by
-          have : rounds.val ≤ U32.max := by scalar_tac
-          omega
-        have hc_ak : (UScalar.cast .U32 actual_kept).val = actual_kept.val := by scalar_tac
-        have hc_st : (UScalar.cast .U32 stride).val = stride.val := by scalar_tac
-        have hbound : actual_kept.val * (threads.val * hh.val * 4) ≤ facts.max_smem_bytes.val - base_smem.val := by
-          have h1 : actual_kept.val * per_ckpt_smem.val ≤ max_kept.val * per_ckpt_smem.val :=
-            Nat.mul_le_mul_right per_ckpt_smem.val (le_trans hak_le_uk huk_mk)
-          have h2 : max_kept.val * per_ckpt_smem.val ≤ avail_ckpt_smem.val := by
-            rw [hmk]; exact Nat.div_mul_le_self avail_ckpt_smem.val per_ckpt_smem.val
-          have h3 : per_ckpt_smem.val = threads.val * hh.val * 4 := by rw [hpc, hi1_eq]
-          rw [h3] at h1 h2
-          omega
-        have hcov_lo : (actual_kept.val - 1) * stride.val < iters.val - 1 := by
-          have h1 : actual_kept.val - 1 = (rounds.val - 1) / stride.val := by
-            rw [hak, hi8, hi7, hr_c]; exact Nat.add_sub_cancel _ 1
-          have h2 : ((rounds.val - 1) / stride.val) * stride.val ≤ rounds.val - 1 :=
-            Nat.div_mul_le_self (rounds.val - 1) stride.val
-          rw [h1]
-          exact Nat.lt_of_le_of_lt h2 (by omega)
-        have hcov_hi : iters.val - 1 ≤ actual_kept.val * stride.val := by
-          have hdm := Nat.div_add_mod (rounds.val - 1) stride.val
-          have hml := Nat.mod_lt (rounds.val - 1) (by omega : 0 < stride.val)
-          have h1 : actual_kept.val * stride.val =
-              ((rounds.val - 1) / stride.val) * stride.val + stride.val := by
-            have : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by
-              rw [hak, hi8, hi7, hr_c]
-            rw [this, Nat.add_mul, Nat.one_mul]
-          rw [Nat.mul_comm] at hdm
-          omega
-        refine ⟨by rw [hc_ak]; exact hbound, by rw [hc_st]; omega, by simp, ?_⟩
-        intro _ _
-        rw [hc_ak, hc_st]
-        exact ⟨hcov_lo, hcov_hi⟩
+      (p.1.val > 0 →
+        (p.1.val - 1) * p.2.val < rounds.val ∧
+        rounds.val ≤ p.1.val * p.2.val) ⦄ := by
+  step as ⟨avail_ckpt_smem, havail⟩
+  step as ⟨max_kept, hmk⟩
+  have huk_spec : (if max_kept < rounds then ok max_kept else ok rounds) ⦃ uk =>
+      uk.val ≤ max_kept.val ∧ uk.val ≤ rounds.val ⦄ := by
+    by_cases hlt : max_kept < rounds
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨le_refl _, by scalar_tac⟩
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, le_refl _⟩
+  apply WP.spec_bind huk_spec
+  intro used_kept ⟨huk_mk, huk_r⟩
+  by_cases huk0 : used_kept = 0#u32
+  · simp only [huk0, ↓reduceIte, WP.spec_ok]
+    exact ⟨by simp, hr_pos, fun hpos => by scalar_tac⟩
+  · simp only [huk0, ↓reduceIte, lift, bind_ok]
+    have huk_pos : 1 ≤ used_kept.val := by scalar_tac
+    have hr_c : (UScalar.cast .U64 rounds).val = rounds.val := by scalar_tac
+    have huk_c : (UScalar.cast .U64 used_kept).val = used_kept.val := by scalar_tac
+    step as ⟨i3, hi3⟩
+    step as ⟨i5, hi5⟩
+    have hst_fit : i5.val + 1 ≤ U64.max := by
+      have : rounds.val ≤ U32.max := by scalar_tac
+      have : i5.val ≤ i3.val := by rw [hi5]; exact Nat.div_le_self _ _
+      rw [U32.max_eq, U64.max_eq] at *; omega
+    step as ⟨stride, hst⟩
+    have hst_pos : 1 ≤ stride.val := by omega
+    have hst_le_r : stride.val ≤ rounds.val := by
+      have : i5.val ≤ i3.val := by rw [hi5]; exact Nat.div_le_self _ _
+      omega
+    step as ⟨i7, hi7⟩
+    step as ⟨i8, hi8⟩
+    have hak_fit : i8.val + 1 ≤ U64.max := by
+      have : rounds.val ≤ U32.max := by scalar_tac
+      have : i8.val ≤ i7.val := by rw [hi8]; exact Nat.div_le_self _ _
+      rw [U32.max_eq, U64.max_eq] at *; omega
+    step as ⟨actual_kept, hak⟩
+    have hmul_cov : rounds.val ≤ stride.val * used_kept.val := by
+      have hdm := Nat.div_add_mod (rounds.val - 1) used_kept.val
+      have hml := Nat.mod_lt (rounds.val - 1) (by omega : 0 < used_kept.val)
+      have hs_eq : stride.val * used_kept.val =
+          ((rounds.val - 1) / used_kept.val) * used_kept.val + used_kept.val := by
+        have : stride.val = (rounds.val - 1) / used_kept.val + 1 := by
+          rw [hst, hi5, hi3, hr_c, huk_c]
+        rw [this, Nat.add_mul, Nat.one_mul]
+      rw [Nat.mul_comm] at hdm
+      omega
+    have hak_le_uk : actual_kept.val ≤ used_kept.val := by
+      have hlt : rounds.val - 1 < stride.val * used_kept.val := by omega
+      have hdiv_lt : (rounds.val - 1) / stride.val < used_kept.val :=
+        Nat.div_lt_of_lt_mul hlt
+      have : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by
+        rw [hak, hi8, hi7, hr_c]
+      omega
+    have hak_u32 : actual_kept.val ≤ U32.max := by
+      have : used_kept.val ≤ U32.max := by scalar_tac
+      omega
+    have hst_u32 : stride.val ≤ U32.max := by
+      have : rounds.val ≤ U32.max := by scalar_tac
+      omega
+    have hc_ak : (UScalar.cast .U32 actual_kept).val = actual_kept.val := by scalar_tac
+    have hc_st : (UScalar.cast .U32 stride).val = stride.val := by scalar_tac
+    have hbound : actual_kept.val * per_ckpt_smem.val ≤ facts.max_smem_bytes.val - base_smem.val := by
+      have h1 : actual_kept.val * per_ckpt_smem.val ≤ max_kept.val * per_ckpt_smem.val :=
+        Nat.mul_le_mul_right per_ckpt_smem.val (le_trans hak_le_uk huk_mk)
+      have h2 : max_kept.val * per_ckpt_smem.val ≤ avail_ckpt_smem.val := by
+        rw [hmk]; exact Nat.div_mul_le_self avail_ckpt_smem.val per_ckpt_smem.val
+      omega
+    have hcov_lo : (actual_kept.val - 1) * stride.val < rounds.val := by
+      have h1 : actual_kept.val - 1 = (rounds.val - 1) / stride.val := by
+        rw [hak, hi8, hi7, hr_c]; exact Nat.add_sub_cancel _ 1
+      have h2 : ((rounds.val - 1) / stride.val) * stride.val ≤ rounds.val - 1 :=
+        Nat.div_mul_le_self (rounds.val - 1) stride.val
+      rw [h1]
+      exact Nat.lt_of_le_of_lt h2 (by omega)
+    have hcov_hi : rounds.val ≤ actual_kept.val * stride.val := by
+      have hdm := Nat.div_add_mod (rounds.val - 1) stride.val
+      have hml := Nat.mod_lt (rounds.val - 1) (by omega : 0 < stride.val)
+      have h1 : actual_kept.val * stride.val =
+          ((rounds.val - 1) / stride.val) * stride.val + stride.val := by
+        have : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by
+          rw [hak, hi8, hi7, hr_c]
+        rw [this, Nat.add_mul, Nat.one_mul]
+      rw [Nat.mul_comm] at hdm
+      omega
+    refine ⟨by rw [hc_ak]; exact hbound, by rw [hc_st]; omega, ?_⟩
+    intro _
+    rw [hc_ak, hc_st]
+    exact ⟨hcov_lo, hcov_hi⟩
 
 @[step]
 theorem derive_sinkhorn_plan_spec
@@ -696,6 +666,15 @@ theorem derive_sinkhorn_plan_spec
                   have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
                     simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
                   omega
+                have h48_le_pt : codegen.rows.plan.ROW_CONTROL_REGISTERS.val ≤ per_thread_regs.val := by
+                  have h1 : ¬ (per_thread_regs.val < codegen.rows.plan.ROW_CONTROL_REGISTERS.val) := by scalar_tac
+                  omega
+                step as ⟨avail_work_regs, havail_eq⟩
+                have havail_val : avail_work_regs.val =
+                    min facts.thread_registers.val (facts.block_registers.val / threads.val) - 48 := by
+                  have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
+                    simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
+                  omega
                 rw [lift, bind_ok]
                 cases hhh_m : U32.checked_mul dim dim with
                 | none => dsimp only; simp only [WP.spec_ok]
@@ -703,180 +682,152 @@ theorem derive_sinkhorn_plan_spec
                   dsimp only
                   have hhh : hh.val = dim.val * dim.val := u32_checked_mul_some_rows hhh_m
                   have hhh_lo : 1 ≤ hh.val := by rw [hhh]; exact Nat.mul_pos (by omega) (by omega)
-                  have hbf_tail :
-                      ∀ (base_floats : Std.U32),
-                        base_floats.val =
+                  have h_finish :
+                      ∀ (work_floats base_floats base_smem kept_checkpoints checkpoint_every : Std.U32),
+                        work_floats.val =
                           (if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val else dim.val * dim.val) →
+                        base_floats.val = (if decide (work_floats ≤ avail_work_regs) = true then 0 else work_floats.val) →
+                        base_smem.val = threads.val * base_floats.val * 4 →
+                        base_smem.val ≤ facts.max_smem_bytes.val →
+                        kept_checkpoints.val * (threads.val * hh.val * 4) ≤ facts.max_smem_bytes.val - base_smem.val →
+                        1 ≤ checkpoint_every.val →
+                        (backward = false → kept_checkpoints.val = 0 ∧ checkpoint_every.val = 1) →
+                        (backward = true → iters.val > 1 → kept_checkpoints.val > 0 →
+                          (kept_checkpoints.val - 1) * checkpoint_every.val < iters.val - 1 ∧
+                          iters.val - 1 ≤ kept_checkpoints.val * checkpoint_every.val) →
                         (do
-                          let o4 ← lift (U32.checked_mul threads base_floats)
-                          match o4 with
-                          | none => ok (core.result.Result.Err codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
-                          | some thread_floats =>
-                            let o5 ← lift (U32.checked_mul thread_floats 4#u32)
-                            match o5 with
-                            | none => ok (core.result.Result.Err codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
-                            | some base_smem =>
-                              if base_smem > facts.max_smem_bytes then
-                                ok (core.result.Result.Err codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
-                              else do
-                                let (kept_checkpoints, checkpoint_every) ←
-                                  if backward then
-                                    if iters = 1#u32 then ok (0#u32, 1#u32)
-                                    else do
-                                      let rounds ← iters - 1#u32
-                                      let i ← threads * hh
-                                      let per_ckpt_smem ← i * 4#u32
-                                      let avail_ckpt_smem ← facts.max_smem_bytes - base_smem
-                                      let max_kept ← avail_ckpt_smem / per_ckpt_smem
-                                      let used_kept ← if max_kept < rounds then ok max_kept else ok rounds
-                                      if used_kept = 0#u32 then ok (0#u32, rounds)
-                                      else do
-                                        let i1 ← lift (UScalar.cast .U64 rounds)
-                                        let i2 ← i1 - 1#u64
-                                        let i3 ← lift (UScalar.cast .U64 used_kept)
-                                        let i4 ← i2 / i3
-                                        let stride ← i4 + 1#u64
-                                        let i5 ← lift (UScalar.cast .U64 rounds)
-                                        let i6 ← i5 - 1#u64
-                                        let i7 ← i6 / stride
-                                        let actual_kept ← i7 + 1#u64
-                                        let i8 ← lift (UScalar.cast .U32 actual_kept)
-                                        let i9 ← lift (UScalar.cast .U32 stride)
-                                        ok (i8, i9)
-                                  else ok (0#u32, 1#u32)
-                                let i ← kept_checkpoints * hh
-                                let per_thread_floats ← base_floats + i
-                                let i1 ← threads * per_thread_floats
-                                let smem_bytes ← i1 * 4#u32
-                                let i2 ← facts.max_smem_bytes / 2#u32
-                                let fits_two ←
-                                  if smem_bytes ≤ i2 then
-                                    if threads ≤ 512#u32 then do
-                                      let i3 ← threads * 2#u32
-                                      ok (decide (i3 ≤ facts.resident_threads))
-                                    else ok false
-                                  else ok false
-                                if fits_two = true then
-                                  ok (core.result.Result.Ok
-                                    ({ threads_per_block := threads, warps_per_block := warps,
-                                       kept_checkpoints := kept_checkpoints, checkpoint_every := checkpoint_every,
-                                       per_thread_floats := per_thread_floats, smem_bytes := smem_bytes,
-                                       min_cta_per_sm := 2#u32 } : codegen.rows.plan.SinkhornPlan))
-                                else
-                                  ok (core.result.Result.Ok
-                                    ({ threads_per_block := threads, warps_per_block := warps,
-                                       kept_checkpoints := kept_checkpoints, checkpoint_every := checkpoint_every,
-                                       per_thread_floats := per_thread_floats, smem_bytes := smem_bytes,
-                                       min_cta_per_sm := 1#u32 } : codegen.rows.plan.SinkhornPlan))) ⦃ r =>
+                          let i ← kept_checkpoints * hh
+                          let per_thread_floats ← base_floats + i
+                          let i1 ← threads * per_thread_floats
+                          let smem_bytes ← i1 * 4#u32
+                          let i2 ← facts.max_smem_bytes / 2#u32
+                          let fits_two ←
+                            if smem_bytes ≤ i2 then
+                              if threads ≤ 512#u32 then do
+                                let i3 ← threads * 2#u32
+                                ok (decide (i3 ≤ facts.resident_threads))
+                              else ok false
+                            else ok false
+                          if fits_two = true then
+                            ok (core.result.Result.Ok
+                              ({ threads_per_block := threads, warps_per_block := warps,
+                                 working_in_regs := decide (work_floats ≤ avail_work_regs),
+                                 kept_checkpoints := kept_checkpoints, checkpoint_every := checkpoint_every,
+                                 per_thread_floats := per_thread_floats, smem_bytes := smem_bytes,
+                                 min_cta_per_sm := 2#u32 } : codegen.rows.plan.SinkhornPlan))
+                          else
+                            ok (core.result.Result.Ok
+                              ({ threads_per_block := threads, warps_per_block := warps,
+                                 working_in_regs := decide (work_floats ≤ avail_work_regs),
+                                 kept_checkpoints := kept_checkpoints, checkpoint_every := checkpoint_every,
+                                 per_thread_floats := per_thread_floats, smem_bytes := smem_bytes,
+                                 min_cta_per_sm := 1#u32 } : codegen.rows.plan.SinkhornPlan))) ⦃ r =>
                           match r with
                           | .Err _ => True
                           | .Ok p => SinkhornPlanOk p dim iters backward facts ⦄ := by
-                    intro base_floats hbf_eq
+                    intro work_floats base_floats base_smem kept_checkpoints checkpoint_every
+                      hwf_eq hbf_val hbs_val hbs_le hkept_bound hce_pos hfwd_eq hcov
+                    have hmax_u32 : facts.max_smem_bytes.val ≤ U32.max := by scalar_tac
+                    have hkhh_scale : (kept_checkpoints.val * hh.val) * (threads.val * 4) ≤ facts.max_smem_bytes.val - base_smem.val := by
+                      have hassoc : (kept_checkpoints.val * hh.val) * (threads.val * 4) =
+                          kept_checkpoints.val * (threads.val * hh.val * 4) := by
+                        rw [Nat.mul_assoc, ← Nat.mul_assoc hh.val, Nat.mul_comm hh.val threads.val]
+                      rw [hassoc]; exact hkept_bound
+                    have hkhh_fit : kept_checkpoints.val * hh.val ≤ U32.max := by
+                      have h1 : (kept_checkpoints.val * hh.val) * 1 ≤ (kept_checkpoints.val * hh.val) * (threads.val * 4) :=
+                        Nat.mul_le_mul_left _ (by omega)
+                      omega
+                    step as ⟨i1, hi1⟩
+                    have htot_smem_le : (base_floats.val + i1.val) * (threads.val * 4) ≤ facts.max_smem_bytes.val := by
+                      rw [Nat.add_mul]
+                      have hbs_eq : base_floats.val * (threads.val * 4) = base_smem.val := by
+                        rw [hbs_val, ← Nat.mul_assoc, Nat.mul_comm base_floats.val threads.val]
+                      rw [hbs_eq, hi1]; omega
+                    have hptf_fit : base_floats.val + i1.val ≤ U32.max := by
+                      have h1 : (base_floats.val + i1.val) * 1 ≤ (base_floats.val + i1.val) * (threads.val * 4) :=
+                        Nat.mul_le_mul_left _ (by omega)
+                      omega
+                    step as ⟨per_thread_floats, hptf⟩
+                    have hi2_fit : threads.val * per_thread_floats.val ≤ U32.max := by
+                      have h1 : (threads.val * per_thread_floats.val) * 1 ≤ (threads.val * per_thread_floats.val) * 4 :=
+                        Nat.mul_le_mul_left _ (by decide)
+                      have h2 : (threads.val * per_thread_floats.val) * 4 = (base_floats.val + i1.val) * (threads.val * 4) := by
+                        rw [hptf, Nat.mul_comm threads.val (base_floats.val + i1.val), Nat.mul_assoc]
+                      omega
+                    step as ⟨i2, hi2⟩
+                    have hsmem_fit : i2.val * 4 ≤ U32.max := by
+                      have h2 : i2.val * 4 = (base_floats.val + i1.val) * (threads.val * 4) := by
+                        rw [hi2, hptf, Nat.mul_comm threads.val (base_floats.val + i1.val), Nat.mul_assoc]
+                      omega
+                    step as ⟨smem_bytes, hsmem⟩
+                    have hsmem_le : smem_bytes.val ≤ facts.max_smem_bytes.val := by
+                      have h2 : smem_bytes.val = (base_floats.val + i1.val) * (threads.val * 4) := by
+                        rw [hsmem, hi2, hptf, Nat.mul_comm threads.val (base_floats.val + i1.val), Nat.mul_assoc]
+                      omega
+                    have hsmem_mod : smem_bytes.val % 128 = 0 := by
+                      have h128 : smem_bytes.val = (warps.val * per_thread_floats.val) * 128 := by
+                        calc smem_bytes.val
+                            = (threads.val * per_thread_floats.val) * 4 := by rw [hsmem, hi2]
+                          _ = ((warps.val * 32) * per_thread_floats.val) * 4 := by rw [hthreads]
+                          _ = (warps.val * (32 * per_thread_floats.val)) * 4 := by rw [Nat.mul_assoc warps.val 32 _]
+                          _ = (warps.val * (per_thread_floats.val * 32)) * 4 := by rw [Nat.mul_comm 32 per_thread_floats.val]
+                          _ = ((warps.val * per_thread_floats.val) * 32) * 4 := by rw [← Nat.mul_assoc warps.val per_thread_floats.val 32]
+                          _ = (warps.val * per_thread_floats.val) * 128 := by rw [Nat.mul_assoc]
+                      rw [h128, Nat.mul_mod_left]
+                    have hwir_spec : decide (work_floats ≤ avail_work_regs) = true →
+                        (if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val else dim.val * dim.val) ≤
+                          min facts.thread_registers.val (facts.block_registers.val / threads.val) - 48 := by
+                      intro hdec
+                      have hle : work_floats.val ≤ avail_work_regs.val := by
+                        have := of_decide_eq_true hdec; scalar_tac
+                      omega
+                    have hptf_spec : per_thread_floats.val =
+                        (if decide (work_floats ≤ avail_work_regs) = true then 0
+                         else if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val
+                         else dim.val * dim.val) + kept_checkpoints.val * (dim.val * dim.val) := by
+                      rw [hptf, hbf_val, hwf_eq, hi1, hhh]
+                    step as ⟨i3, _⟩
+                    apply WP.spec_bind (row_fits_two_spec smem_bytes i3 threads facts.resident_threads)
+                    intro fits_two _
+                    cases fits_two
+                    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, SinkhornPlanOk]
+                      exact ⟨hd_lo, hit_pos, hw_lo, hw_hi, hthreads, by omega, by omega, hth_hw,
+                        by omega, hreg_ge, hwir_spec, hptf_spec, by rw [hsmem, hi2], hsmem_le, hsmem_mod,
+                        hce_pos, hfwd_eq, hcov, Or.inl rfl⟩
+                    · simp only [↓reduceIte, WP.spec_ok, SinkhornPlanOk]
+                      exact ⟨hd_lo, hit_pos, hw_lo, hw_hi, hthreads, by omega, by omega, hth_hw,
+                        by omega, hreg_ge, hwir_spec, hptf_spec, by rw [hsmem, hi2], hsmem_le, hsmem_mod,
+                        hce_pos, hfwd_eq, hcov, Or.inr rfl⟩
+                  have h_base_step :
+                      ∀ (work_floats : Std.U32),
+                        (if work_floats ≤ avail_work_regs then ok 0#u32 else ok work_floats) ⦃ bf =>
+                          bf.val = (if decide (work_floats ≤ avail_work_regs) = true then 0 else work_floats.val) ⦄ := by
+                    intro wf
+                    by_cases hle : wf ≤ avail_work_regs <;> simp [hle]
+                  cases backward
+                  · simp only [Bool.false_eq_true, ↓reduceIte]
+                    apply WP.spec_bind (h_base_step hh)
+                    intro base_floats hbf_val
                     rw [lift, bind_ok]
                     cases htf_m : U32.checked_mul threads base_floats with
                     | none => dsimp only; simp only [WP.spec_ok]
                     | some thread_floats =>
                       dsimp only
-                      have hi : thread_floats.val = threads.val * base_floats.val :=
-                        u32_checked_mul_some_rows htf_m
+                      have hi : thread_floats.val = threads.val * base_floats.val := u32_checked_mul_some_rows htf_m
                       rw [lift, bind_ok]
                       cases hbs_m : U32.checked_mul thread_floats 4#u32 with
                       | none => dsimp only; simp only [WP.spec_ok]
                       | some base_smem =>
                         dsimp only
-                        have hbs : base_smem.val = thread_floats.val * 4 := by
+                        have hbs : base_smem.val = threads.val * base_floats.val * 4 := by
                           have h4v : (4#u32).val = 4 := rfl
-                          rw [u32_checked_mul_some_rows hbs_m, h4v]
+                          rw [u32_checked_mul_some_rows hbs_m, hi, h4v]
                         by_cases hbs_gt : base_smem > facts.max_smem_bytes
                         · simp only [hbs_gt, ↓reduceIte, WP.spec_ok]
-                        · simp only [hbs_gt, ↓reduceIte]
-                          have hbs_le : base_smem.val ≤ facts.max_smem_bytes.val := by scalar_tac
-                          have hhh_le_bf : hh.val ≤ base_floats.val := by
-                            cases backward <;> simp only [Bool.false_eq_true, ↓reduceIte] at hbf_eq <;> omega
-                          have hckpt_fit : threads.val * hh.val * 4 ≤ U32.max := by
-                            have h1 : threads.val * hh.val ≤ threads.val * base_floats.val :=
-                              Nat.mul_le_mul_left _ hhh_le_bf
-                            have h2 : threads.val * hh.val * 4 ≤ base_smem.val := by
-                              rw [hbs, hi]; exact Nat.mul_le_mul_right 4 h1
-                            have h3 : base_smem.val ≤ U32.max := by scalar_tac
-                            omega
-                          apply WP.spec_bind
-                            (sinkhorn_choose_checkpoints_spec iters threads hh base_smem backward facts
-                              hit_pos (by omega) hhh_lo hckpt_fit hbs_le)
-                          rintro ⟨kept_checkpoints, checkpoint_every⟩ ⟨hkept_bound, hce_pos, hfwd_eq, hcov⟩
-                          dsimp only at hkept_bound hce_pos hfwd_eq hcov ⊢
-                          have hmax_u32 : facts.max_smem_bytes.val ≤ U32.max := by scalar_tac
-                          have hkhh_scale : (kept_checkpoints.val * hh.val) * (threads.val * 4) ≤ facts.max_smem_bytes.val - base_smem.val := by
-                            have hassoc : (kept_checkpoints.val * hh.val) * (threads.val * 4) =
-                                kept_checkpoints.val * (threads.val * hh.val * 4) := by
-                              rw [Nat.mul_assoc, ← Nat.mul_assoc hh.val, Nat.mul_comm hh.val threads.val]
-                            rw [hassoc]; exact hkept_bound
-                          have hkhh_fit : kept_checkpoints.val * hh.val ≤ U32.max := by
-                            have h1 : (kept_checkpoints.val * hh.val) * 1 ≤ (kept_checkpoints.val * hh.val) * (threads.val * 4) :=
-                              Nat.mul_le_mul_left _ (by omega)
-                            omega
-                          step as ⟨i1, hi1⟩
-                          have htot_smem_le : (base_floats.val + i1.val) * (threads.val * 4) ≤ facts.max_smem_bytes.val := by
-                            rw [Nat.add_mul]
-                            have hbs_eq : base_floats.val * (threads.val * 4) = base_smem.val := by
-                              rw [hbs, hi, ← Nat.mul_assoc, Nat.mul_comm base_floats.val threads.val]
-                            rw [hbs_eq, hi1]; omega
-                          have hptf_fit : base_floats.val + i1.val ≤ U32.max := by
-                            have h1 : (base_floats.val + i1.val) * 1 ≤ (base_floats.val + i1.val) * (threads.val * 4) :=
-                              Nat.mul_le_mul_left _ (by omega)
-                            omega
-                          step as ⟨per_thread_floats, hptf⟩
-                          have hi2_fit : threads.val * per_thread_floats.val ≤ U32.max := by
-                            have h1 : (threads.val * per_thread_floats.val) * 1 ≤ (threads.val * per_thread_floats.val) * 4 :=
-                              Nat.mul_le_mul_left _ (by decide)
-                            have h2 : (threads.val * per_thread_floats.val) * 4 = (base_floats.val + i1.val) * (threads.val * 4) := by
-                              rw [hptf, Nat.mul_comm threads.val (base_floats.val + i1.val), Nat.mul_assoc]
-                            omega
-                          step as ⟨i2, hi2⟩
-                          have hsmem_fit : i2.val * 4 ≤ U32.max := by
-                            have h2 : i2.val * 4 = (base_floats.val + i1.val) * (threads.val * 4) := by
-                              rw [hi2, hptf, Nat.mul_comm threads.val (base_floats.val + i1.val), Nat.mul_assoc]
-                            omega
-                          step as ⟨smem_bytes, hsmem⟩
-                          have hsmem_le : smem_bytes.val ≤ facts.max_smem_bytes.val := by
-                            have h2 : smem_bytes.val = (base_floats.val + i1.val) * (threads.val * 4) := by
-                              rw [hsmem, hi2, hptf, Nat.mul_comm threads.val (base_floats.val + i1.val), Nat.mul_assoc]
-                            omega
-                          have hsmem_mod : smem_bytes.val % 128 = 0 := by
-                            have h128 : smem_bytes.val = (warps.val * per_thread_floats.val) * 128 := by
-                              calc smem_bytes.val
-                                  = (threads.val * per_thread_floats.val) * 4 := by rw [hsmem, hi2]
-                                _ = ((warps.val * 32) * per_thread_floats.val) * 4 := by rw [hthreads]
-                                _ = (warps.val * (32 * per_thread_floats.val)) * 4 := by rw [Nat.mul_assoc warps.val 32 _]
-                                _ = (warps.val * (per_thread_floats.val * 32)) * 4 := by rw [Nat.mul_comm 32 per_thread_floats.val]
-                                _ = ((warps.val * per_thread_floats.val) * 32) * 4 := by rw [← Nat.mul_assoc warps.val per_thread_floats.val 32]
-                                _ = (warps.val * per_thread_floats.val) * 128 := by rw [Nat.mul_assoc]
-                            rw [h128, Nat.mul_mod_left]
-                          have hptf_spec : per_thread_floats.val =
-                              (if backward = true then
-                                5 * (dim.val * dim.val) + 2 * dim.val + kept_checkpoints.val * (dim.val * dim.val)
-                              else dim.val * dim.val) := by
-                            cases backward
-                            · simp only [Bool.false_eq_true, ↓reduceIte] at hbf_eq ⊢
-                              have hkc0 : kept_checkpoints.val = 0 := (hfwd_eq rfl).1
-                              rw [hptf, hbf_eq, hi1, hkc0]; simp
-                            · simp only [↓reduceIte] at hbf_eq ⊢
-                              rw [hptf, hbf_eq, hi1, hhh]
-                          step as ⟨i3, _⟩
-                          apply WP.spec_bind (row_fits_two_spec smem_bytes i3 threads facts.resident_threads)
-                          intro fits_two _
-                          cases fits_two
-                          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, SinkhornPlanOk]
-                            exact ⟨hd_lo, hit_pos, hw_lo, hw_hi, hthreads, by omega, by omega, hth_hw,
-                              by omega, hreg_ge, hptf_spec, by rw [hsmem, hi2], hsmem_le, hsmem_mod,
-                              hce_pos, hfwd_eq, hcov, Or.inl rfl⟩
-                          · simp only [↓reduceIte, WP.spec_ok, SinkhornPlanOk]
-                            exact ⟨hd_lo, hit_pos, hw_lo, hw_hi, hthreads, by omega, by omega, hth_hw,
-                              by omega, hreg_ge, hptf_spec, by rw [hsmem, hi2], hsmem_le, hsmem_mod,
-                              hce_pos, hfwd_eq, hcov, Or.inr rfl⟩
-                  cases backward
-                  · simp only [Bool.false_eq_true, ↓reduceIte]
-                    exact hbf_tail hh (by simp [hhh])
+                        · simp only [hbs_gt, ↓reduceIte, Bool.false_eq_true]
+                          exact h_finish hh base_floats base_smem 0#u32 1#u32
+                            (by simp [hhh]) hbf_val hbs (by scalar_tac)
+                            (by simp) (by decide) (fun _ => ⟨rfl, rfl⟩) (by simp)
                   · simp only [↓reduceIte]
                     rw [lift, bind_ok]
                     cases hw_m : U32.checked_mul codegen.rows.plan.SINKHORN_WORKING_MATRICES hh with
@@ -885,23 +836,76 @@ theorem derive_sinkhorn_plan_spec
                       dsimp only
                       have hwm : codegen.rows.plan.SINKHORN_WORKING_MATRICES.val = 5 := by
                         simp [codegen.rows.plan.SINKHORN_WORKING_MATRICES]
-                      have hwork : work.val = 5 * hh.val := by
-                        rw [u32_checked_mul_some_rows hw_m, hwm]
+                      have hwork : work.val = 5 * (dim.val * dim.val) := by
+                        rw [u32_checked_mul_some_rows hw_m, hwm, hhh]
                       rw [lift, bind_ok]
                       cases hl_m : U32.checked_mul dim 2#u32 with
                       | none => dsimp only; simp only [WP.spec_ok]
                       | some lines =>
                         dsimp only
-                        have hlines : lines.val = dim.val * 2 := by
+                        have hlines : lines.val = 2 * dim.val := by
                           have h2v : (2#u32).val = 2 := rfl
-                          rw [u32_checked_mul_some_rows hl_m, h2v]
+                          rw [u32_checked_mul_some_rows hl_m, h2v]; omega
                         rw [lift, bind_ok]
                         cases hbf_a : U32.checked_add work lines with
                         | none => dsimp only; simp only [WP.spec_ok]
-                        | some bf =>
+                        | some work_floats =>
                           dsimp only
-                          have hbf_v := u32_checked_add_some_rows hbf_a
-                          exact hbf_tail bf (by simp only [↓reduceIte]; omega)
+                          have hwf_val : work_floats.val = 5 * (dim.val * dim.val) + 2 * dim.val := by
+                            rw [u32_checked_add_some_rows hbf_a, hwork, hlines]
+                          apply WP.spec_bind (h_base_step work_floats)
+                          intro base_floats hbf_val
+                          rw [lift, bind_ok]
+                          cases htf_m : U32.checked_mul threads base_floats with
+                          | none => dsimp only; simp only [WP.spec_ok]
+                          | some thread_floats =>
+                            dsimp only
+                            have hi : thread_floats.val = threads.val * base_floats.val := u32_checked_mul_some_rows htf_m
+                            rw [lift, bind_ok]
+                            cases hbs_m : U32.checked_mul thread_floats 4#u32 with
+                            | none => dsimp only; simp only [WP.spec_ok]
+                            | some base_smem =>
+                              dsimp only
+                              have hbs : base_smem.val = threads.val * base_floats.val * 4 := by
+                                have h4v : (4#u32).val = 4 := rfl
+                                rw [u32_checked_mul_some_rows hbs_m, hi, h4v]
+                              by_cases hbs_gt : base_smem > facts.max_smem_bytes
+                              · simp only [hbs_gt, ↓reduceIte, WP.spec_ok]
+                              · simp only [hbs_gt, ↓reduceIte]
+                                have hbs_le : base_smem.val ≤ facts.max_smem_bytes.val := by scalar_tac
+                                by_cases hi1 : iters = 1#u32
+                                · simp only [hi1, ↓reduceIte]
+                                  exact h_finish work_floats base_floats base_smem 0#u32 1#u32
+                                    (by simp [hwf_val]) hbf_val hbs hbs_le
+                                    (by simp) (by decide) (by simp) (fun _ hgt _ => by scalar_tac)
+                                · simp only [hi1, ↓reduceIte]
+                                  step as ⟨rounds, hrounds⟩
+                                  have hr_pos : 1 ≤ rounds.val := by scalar_tac
+                                  rw [lift, bind_ok]
+                                  cases hcf_m : U32.checked_mul threads hh with
+                                  | none => dsimp only; simp only [WP.spec_ok]
+                                  | some ckpt_floats =>
+                                    dsimp only
+                                    have hcf : ckpt_floats.val = threads.val * hh.val := u32_checked_mul_some_rows hcf_m
+                                    rw [lift, bind_ok]
+                                    cases hpc_m : U32.checked_mul ckpt_floats 4#u32 with
+                                    | none => dsimp only; simp only [WP.spec_ok]
+                                    | some per_ckpt_smem =>
+                                      dsimp only
+                                      have hpc : per_ckpt_smem.val = threads.val * hh.val * 4 := by
+                                        have h4v : (4#u32).val = 4 := rfl
+                                        rw [u32_checked_mul_some_rows hpc_m, hcf, h4v]
+                                      have hpc_pos : 0 < per_ckpt_smem.val := by
+                                        have h1 : 1 ≤ threads.val * hh.val := Nat.mul_pos (by omega) hhh_lo
+                                        omega
+                                      apply WP.spec_bind
+                                        (sinkhorn_choose_checkpoints_spec rounds per_ckpt_smem base_smem facts hr_pos hpc_pos hbs_le)
+                                      rintro ⟨kept_checkpoints, checkpoint_every⟩ ⟨hkept_bound, hce_pos, hcov⟩
+                                      dsimp only at hkept_bound hce_pos hcov ⊢
+                                      rw [hpc] at hkept_bound
+                                      exact h_finish work_floats base_floats base_smem kept_checkpoints checkpoint_every
+                                        (by simp [hwf_val]) hbf_val hbs hbs_le hkept_bound hce_pos (by simp)
+                                        (fun _ _ hkpos => by have := hcov hkpos; omega)
 
 /-- `validate_row_norm_spec` never panics and certifies all PDL, period, bias, gate, injected-group,
 FP8 epilogue, and `RowPlanOk` launch invariants. -/

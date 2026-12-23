@@ -26490,7 +26490,7 @@ def codegen.rows.plan.GateForm.is_gate_first
   | codegen.rows.plan.GateForm.GateFirstRounded => ok true
 
 /-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::SwigluSpec}::is_mixed]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 240:4-247:5
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 249:4-256:5
     Visibility: public -/
 def codegen.rows.plan.SwigluSpec.is_mixed
   (self : codegen.rows.plan.SwigluSpec) : Result Bool := do
@@ -26514,7 +26514,7 @@ def codegen.rows.plan.SwigluSpec.is_mixed
   ok (¬ b)
 
 /-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::SwigluSpec}::out_dtype]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 251:4-257:5
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 260:4-266:5
     Visibility: public -/
 def codegen.rows.plan.SwigluSpec.out_dtype
   (self : codegen.rows.plan.SwigluSpec) :
@@ -26526,19 +26526,19 @@ def codegen.rows.plan.SwigluSpec.out_dtype
   else ok self.io_dtype
 
 /-- [rime_ptx::codegen::rows::plan::BLOCK_QUANT_DUAL_SMEM_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 348:0-348:50
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 357:0-357:50
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES : Std.U32 := 4352#u32
 
 /-- [rime_ptx::codegen::rows::plan::TOPK_RADIX_WORKSPACE_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 351:0-351:49
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 360:0-360:49
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 8448#u32
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_warps]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 423:0-462:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 432:0-471:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_warps
   (width_hint : Std.U32) (gated : Bool) (requested_threads : Std.U32)
@@ -26603,7 +26603,7 @@ def codegen.rows.plan.derive_row_warps
       else ok (core.result.Result.Ok max_warps)
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_launch_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 472:0-525:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 481:0-534:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_launch_plan
   (io_dtype : codegen.reduction.ReductionIoDType) (width_hint : Std.U32)
@@ -26717,7 +26717,7 @@ def codegen.rows.plan.derive_row_launch_plan
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::derive_persistent_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 529:0-564:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 538:0-573:1
     Visibility: public -/
 def codegen.rows.plan.derive_persistent_ctas
   (rows : Std.U32) (warps : Std.U32) (period : Std.U32)
@@ -26783,7 +26783,7 @@ def codegen.rows.plan.derive_persistent_ctas
                 codegen.rows.plan.RowSpecError.ZeroRows)
 
 /-- [rime_ptx::codegen::rows::plan::derive_sinkhorn_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 588:0-679:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 602:0-704:1
     Visibility: public -/
 def codegen.rows.plan.derive_sinkhorn_plan
   (dim : Std.U32) (iters : Std.U32) (backward : Bool) (warps : Std.U32)
@@ -26832,6 +26832,8 @@ def codegen.rows.plan.derive_sinkhorn_plan
                 ok (core.result.Result.Err
                   codegen.rows.plan.RowSpecError.SinkhornRegistersExceeded)
               else
+                let avail_work_regs ←
+                  per_thread_regs - codegen.rows.plan.ROW_CONTROL_REGISTERS
                 let o ← lift (U32.checked_mul dim dim)
                 match o with
                 | none =>
@@ -26860,7 +26862,11 @@ def codegen.rows.plan.derive_sinkhorn_plan
                           ok (core.result.Result.Err
                             codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
                         | some v3 =>
-                          let o4 ← lift (U32.checked_mul threads v3)
+                          let base_floats ←
+                            if v3 <= avail_work_regs
+                            then ok 0#u32
+                            else ok v3
+                          let o4 ← lift (U32.checked_mul threads base_floats)
                           match o4 with
                           | none =>
                             ok (core.result.Result.Err
@@ -26877,85 +26883,191 @@ def codegen.rows.plan.derive_sinkhorn_plan
                                 ok (core.result.Result.Err
                                   codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
                               else
-                                let (kept_checkpoints, checkpoint_every) ←
-                                  if backward
-                                  then
-                                    if iters = 1#u32
-                                    then ok (0#u32, 1#u32)
-                                    else
-                                      do
-                                      let rounds ← iters - 1#u32
-                                      let i ← threads * v
-                                      let per_ckpt_smem ← i * 4#u32
-                                      let avail_ckpt_smem ←
-                                        facts.max_smem_bytes - v5
-                                      let max_kept ←
-                                        avail_ckpt_smem / per_ckpt_smem
-                                      let used_kept ←
-                                        if max_kept < rounds
-                                        then ok max_kept
-                                        else ok rounds
-                                      if used_kept = 0#u32
-                                      then ok (0#u32, rounds)
-                                      else
-                                        let i1 ←
-                                          lift (UScalar.cast .U64 rounds)
-                                        let i2 ← i1 - 1#u64
-                                        let i3 ←
-                                          lift (UScalar.cast .U64 used_kept)
-                                        let i4 ← i2 / i3
-                                        let stride ← i4 + 1#u64
-                                        let i5 ←
-                                          lift (UScalar.cast .U64 rounds)
-                                        let i6 ← i5 - 1#u64
-                                        let i7 ← i6 / stride
-                                        let actual_kept ← i7 + 1#u64
-                                        let i8 ←
-                                          lift (UScalar.cast .U32 actual_kept)
-                                        let i9 ←
-                                          lift (UScalar.cast .U32 stride)
-                                        ok (i8, i9)
-                                  else ok (0#u32, 1#u32)
-                                let i ← kept_checkpoints * v
-                                let per_thread_floats ← v3 + i
-                                let i1 ← threads * per_thread_floats
-                                let smem_bytes ← i1 * 4#u32
-                                let i2 ← facts.max_smem_bytes / 2#u32
-                                let fits_two ←
-                                  if smem_bytes <= i2
-                                  then
-                                    if threads <= 512#u32
-                                    then
-                                      do
-                                      let i3 ← threads * 2#u32
-                                      ok (i3 <= facts.resident_threads)
-                                    else ok false
-                                  else ok false
-                                if fits_two
+                                if backward
                                 then
-                                  ok (core.result.Result.Ok
-                                    {
-                                      threads_per_block := threads,
-                                      warps_per_block := warps,
-                                      kept_checkpoints,
-                                      checkpoint_every,
-                                      per_thread_floats,
-                                      smem_bytes,
-                                      min_cta_per_sm := 2#u32
-                                    })
+                                  if iters = 1#u32
+                                  then
+                                    let i ← 0#u32 * v
+                                    let per_thread_floats ← base_floats + i
+                                    let i1 ← threads * per_thread_floats
+                                    let smem_bytes ← i1 * 4#u32
+                                    let i2 ← facts.max_smem_bytes / 2#u32
+                                    let fits_two ←
+                                      if smem_bytes <= i2
+                                      then
+                                        if threads <= 512#u32
+                                        then
+                                          do
+                                          let i3 ← threads * 2#u32
+                                          ok (i3 <= facts.resident_threads)
+                                        else ok false
+                                      else ok false
+                                    if fits_two
+                                    then
+                                      ok (core.result.Result.Ok
+                                        {
+                                          threads_per_block := threads,
+                                          warps_per_block := warps,
+                                          working_in_regs :=
+                                            (v3 <= avail_work_regs),
+                                          kept_checkpoints := 0#u32,
+                                          checkpoint_every := 1#u32,
+                                          per_thread_floats,
+                                          smem_bytes,
+                                          min_cta_per_sm := 2#u32
+                                        })
+                                    else
+                                      ok (core.result.Result.Ok
+                                        {
+                                          threads_per_block := threads,
+                                          warps_per_block := warps,
+                                          working_in_regs :=
+                                            (v3 <= avail_work_regs),
+                                          kept_checkpoints := 0#u32,
+                                          checkpoint_every := 1#u32,
+                                          per_thread_floats,
+                                          smem_bytes,
+                                          min_cta_per_sm := 1#u32
+                                        })
+                                  else
+                                    let rounds ← iters - 1#u32
+                                    let o6 ← lift (U32.checked_mul threads v)
+                                    match o6 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                                    | some v6 =>
+                                      let o7 ←
+                                        lift (U32.checked_mul v6 4#u32)
+                                      match o7 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                                      | some v7 =>
+                                        let avail_ckpt_smem ←
+                                          facts.max_smem_bytes - v5
+                                        let max_kept ← avail_ckpt_smem / v7
+                                        let used_kept ←
+                                          if max_kept < rounds
+                                          then ok max_kept
+                                          else ok rounds
+                                        let (kept_checkpoints,
+                                          checkpoint_every) ←
+                                          if used_kept = 0#u32
+                                          then ok (0#u32, rounds)
+                                          else
+                                            do
+                                            let i ←
+                                              lift (UScalar.cast .U64 rounds)
+                                            let i1 ← i - 1#u64
+                                            let i2 ←
+                                              lift (UScalar.cast .U64
+                                                used_kept)
+                                            let i3 ← i1 / i2
+                                            let stride ← i3 + 1#u64
+                                            let i4 ←
+                                              lift (UScalar.cast .U64 rounds)
+                                            let i5 ← i4 - 1#u64
+                                            let i6 ← i5 / stride
+                                            let actual_kept ← i6 + 1#u64
+                                            let i7 ←
+                                              lift (UScalar.cast .U32
+                                                actual_kept)
+                                            let i8 ←
+                                              lift (UScalar.cast .U32 stride)
+                                            ok (i7, i8)
+                                        let i ← kept_checkpoints * v
+                                        let per_thread_floats ←
+                                          base_floats + i
+                                        let i1 ← threads * per_thread_floats
+                                        let smem_bytes ← i1 * 4#u32
+                                        let i2 ← facts.max_smem_bytes / 2#u32
+                                        let fits_two ←
+                                          if smem_bytes <= i2
+                                          then
+                                            if threads <= 512#u32
+                                            then
+                                              do
+                                              let i3 ← threads * 2#u32
+                                              ok (i3 <= facts.resident_threads)
+                                            else ok false
+                                          else ok false
+                                        if fits_two
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              threads_per_block := threads,
+                                              warps_per_block := warps,
+                                              working_in_regs :=
+                                                (v3 <= avail_work_regs),
+                                              kept_checkpoints,
+                                              checkpoint_every,
+                                              per_thread_floats,
+                                              smem_bytes,
+                                              min_cta_per_sm := 2#u32
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              threads_per_block := threads,
+                                              warps_per_block := warps,
+                                              working_in_regs :=
+                                                (v3 <= avail_work_regs),
+                                              kept_checkpoints,
+                                              checkpoint_every,
+                                              per_thread_floats,
+                                              smem_bytes,
+                                              min_cta_per_sm := 1#u32
+                                            })
                                 else
-                                  ok (core.result.Result.Ok
-                                    {
-                                      threads_per_block := threads,
-                                      warps_per_block := warps,
-                                      kept_checkpoints,
-                                      checkpoint_every,
-                                      per_thread_floats,
-                                      smem_bytes,
-                                      min_cta_per_sm := 1#u32
-                                    })
+                                  let i ← 0#u32 * v
+                                  let per_thread_floats ← base_floats + i
+                                  let i1 ← threads * per_thread_floats
+                                  let smem_bytes ← i1 * 4#u32
+                                  let i2 ← facts.max_smem_bytes / 2#u32
+                                  let fits_two ←
+                                    if smem_bytes <= i2
+                                    then
+                                      if threads <= 512#u32
+                                      then
+                                        do
+                                        let i3 ← threads * 2#u32
+                                        ok (i3 <= facts.resident_threads)
+                                      else ok false
+                                    else ok false
+                                  if fits_two
+                                  then
+                                    ok (core.result.Result.Ok
+                                      {
+                                        threads_per_block := threads,
+                                        warps_per_block := warps,
+                                        working_in_regs :=
+                                          (v3 <= avail_work_regs),
+                                        kept_checkpoints := 0#u32,
+                                        checkpoint_every := 1#u32,
+                                        per_thread_floats,
+                                        smem_bytes,
+                                        min_cta_per_sm := 2#u32
+                                      })
+                                  else
+                                    ok (core.result.Result.Ok
+                                      {
+                                        threads_per_block := threads,
+                                        warps_per_block := warps,
+                                        working_in_regs :=
+                                          (v3 <= avail_work_regs),
+                                        kept_checkpoints := 0#u32,
+                                        checkpoint_every := 1#u32,
+                                        per_thread_floats,
+                                        smem_bytes,
+                                        min_cta_per_sm := 1#u32
+                                      })
                   else
-                    let o1 ← lift (U32.checked_mul threads v)
+                    let base_floats ←
+                      if v <= avail_work_regs
+                      then ok 0#u32
+                      else ok v
+                    let o1 ← lift (U32.checked_mul threads base_floats)
                     match o1 with
                     | none =>
                       ok (core.result.Result.Err
@@ -26972,82 +27084,178 @@ def codegen.rows.plan.derive_sinkhorn_plan
                           ok (core.result.Result.Err
                             codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
                         else
-                          let (kept_checkpoints, checkpoint_every) ←
-                            if backward
-                            then
-                              if iters = 1#u32
-                              then ok (0#u32, 1#u32)
-                              else
-                                do
-                                let rounds ← iters - 1#u32
-                                let i ← threads * v
-                                let per_ckpt_smem ← i * 4#u32
-                                let avail_ckpt_smem ←
-                                  facts.max_smem_bytes - v2
-                                let max_kept ←
-                                  avail_ckpt_smem / per_ckpt_smem
-                                let used_kept ←
-                                  if max_kept < rounds
-                                  then ok max_kept
-                                  else ok rounds
-                                if used_kept = 0#u32
-                                then ok (0#u32, rounds)
-                                else
-                                  let i1 ← lift (UScalar.cast .U64 rounds)
-                                  let i2 ← i1 - 1#u64
-                                  let i3 ← lift (UScalar.cast .U64 used_kept)
-                                  let i4 ← i2 / i3
-                                  let stride ← i4 + 1#u64
-                                  let i5 ← lift (UScalar.cast .U64 rounds)
-                                  let i6 ← i5 - 1#u64
-                                  let i7 ← i6 / stride
-                                  let actual_kept ← i7 + 1#u64
-                                  let i8 ←
-                                    lift (UScalar.cast .U32 actual_kept)
-                                  let i9 ← lift (UScalar.cast .U32 stride)
-                                  ok (i8, i9)
-                            else ok (0#u32, 1#u32)
-                          let i ← kept_checkpoints * v
-                          let per_thread_floats ← v + i
-                          let i1 ← threads * per_thread_floats
-                          let smem_bytes ← i1 * 4#u32
-                          let i2 ← facts.max_smem_bytes / 2#u32
-                          let fits_two ←
-                            if smem_bytes <= i2
-                            then
-                              if threads <= 512#u32
-                              then
-                                do
-                                let i3 ← threads * 2#u32
-                                ok (i3 <= facts.resident_threads)
-                              else ok false
-                            else ok false
-                          if fits_two
+                          if backward
                           then
-                            ok (core.result.Result.Ok
-                              {
-                                threads_per_block := threads,
-                                warps_per_block := warps,
-                                kept_checkpoints,
-                                checkpoint_every,
-                                per_thread_floats,
-                                smem_bytes,
-                                min_cta_per_sm := 2#u32
-                              })
+                            if iters = 1#u32
+                            then
+                              let i ← 0#u32 * v
+                              let per_thread_floats ← base_floats + i
+                              let i1 ← threads * per_thread_floats
+                              let smem_bytes ← i1 * 4#u32
+                              let i2 ← facts.max_smem_bytes / 2#u32
+                              let fits_two ←
+                                if smem_bytes <= i2
+                                then
+                                  if threads <= 512#u32
+                                  then
+                                    do
+                                    let i3 ← threads * 2#u32
+                                    ok (i3 <= facts.resident_threads)
+                                  else ok false
+                                else ok false
+                              if fits_two
+                              then
+                                ok (core.result.Result.Ok
+                                  {
+                                    threads_per_block := threads,
+                                    warps_per_block := warps,
+                                    working_in_regs := (v <= avail_work_regs),
+                                    kept_checkpoints := 0#u32,
+                                    checkpoint_every := 1#u32,
+                                    per_thread_floats,
+                                    smem_bytes,
+                                    min_cta_per_sm := 2#u32
+                                  })
+                              else
+                                ok (core.result.Result.Ok
+                                  {
+                                    threads_per_block := threads,
+                                    warps_per_block := warps,
+                                    working_in_regs := (v <= avail_work_regs),
+                                    kept_checkpoints := 0#u32,
+                                    checkpoint_every := 1#u32,
+                                    per_thread_floats,
+                                    smem_bytes,
+                                    min_cta_per_sm := 1#u32
+                                  })
+                            else
+                              let rounds ← iters - 1#u32
+                              let o3 ← lift (U32.checked_mul threads v)
+                              match o3 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                              | some v3 =>
+                                let o4 ← lift (U32.checked_mul v3 4#u32)
+                                match o4 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                                | some v4 =>
+                                  let avail_ckpt_smem ←
+                                    facts.max_smem_bytes - v2
+                                  let max_kept ← avail_ckpt_smem / v4
+                                  let used_kept ←
+                                    if max_kept < rounds
+                                    then ok max_kept
+                                    else ok rounds
+                                  let (kept_checkpoints, checkpoint_every) ←
+                                    if used_kept = 0#u32
+                                    then ok (0#u32, rounds)
+                                    else
+                                      do
+                                      let i ← lift (UScalar.cast .U64 rounds)
+                                      let i1 ← i - 1#u64
+                                      let i2 ←
+                                        lift (UScalar.cast .U64 used_kept)
+                                      let i3 ← i1 / i2
+                                      let stride ← i3 + 1#u64
+                                      let i4 ←
+                                        lift (UScalar.cast .U64 rounds)
+                                      let i5 ← i4 - 1#u64
+                                      let i6 ← i5 / stride
+                                      let actual_kept ← i6 + 1#u64
+                                      let i7 ←
+                                        lift (UScalar.cast .U32 actual_kept)
+                                      let i8 ←
+                                        lift (UScalar.cast .U32 stride)
+                                      ok (i7, i8)
+                                  let i ← kept_checkpoints * v
+                                  let per_thread_floats ← base_floats + i
+                                  let i1 ← threads * per_thread_floats
+                                  let smem_bytes ← i1 * 4#u32
+                                  let i2 ← facts.max_smem_bytes / 2#u32
+                                  let fits_two ←
+                                    if smem_bytes <= i2
+                                    then
+                                      if threads <= 512#u32
+                                      then
+                                        do
+                                        let i3 ← threads * 2#u32
+                                        ok (i3 <= facts.resident_threads)
+                                      else ok false
+                                    else ok false
+                                  if fits_two
+                                  then
+                                    ok (core.result.Result.Ok
+                                      {
+                                        threads_per_block := threads,
+                                        warps_per_block := warps,
+                                        working_in_regs :=
+                                          (v <= avail_work_regs),
+                                        kept_checkpoints,
+                                        checkpoint_every,
+                                        per_thread_floats,
+                                        smem_bytes,
+                                        min_cta_per_sm := 2#u32
+                                      })
+                                  else
+                                    ok (core.result.Result.Ok
+                                      {
+                                        threads_per_block := threads,
+                                        warps_per_block := warps,
+                                        working_in_regs :=
+                                          (v <= avail_work_regs),
+                                        kept_checkpoints,
+                                        checkpoint_every,
+                                        per_thread_floats,
+                                        smem_bytes,
+                                        min_cta_per_sm := 1#u32
+                                      })
                           else
-                            ok (core.result.Result.Ok
-                              {
-                                threads_per_block := threads,
-                                warps_per_block := warps,
-                                kept_checkpoints,
-                                checkpoint_every,
-                                per_thread_floats,
-                                smem_bytes,
-                                min_cta_per_sm := 1#u32
-                              })
+                            let i ← 0#u32 * v
+                            let per_thread_floats ← base_floats + i
+                            let i1 ← threads * per_thread_floats
+                            let smem_bytes ← i1 * 4#u32
+                            let i2 ← facts.max_smem_bytes / 2#u32
+                            let fits_two ←
+                              if smem_bytes <= i2
+                              then
+                                if threads <= 512#u32
+                                then
+                                  do
+                                  let i3 ← threads * 2#u32
+                                  ok (i3 <= facts.resident_threads)
+                                else ok false
+                              else ok false
+                            if fits_two
+                            then
+                              ok (core.result.Result.Ok
+                                {
+                                  threads_per_block := threads,
+                                  warps_per_block := warps,
+                                  working_in_regs := (v <= avail_work_regs),
+                                  kept_checkpoints := 0#u32,
+                                  checkpoint_every := 1#u32,
+                                  per_thread_floats,
+                                  smem_bytes,
+                                  min_cta_per_sm := 2#u32
+                                })
+                            else
+                              ok (core.result.Result.Ok
+                                {
+                                  threads_per_block := threads,
+                                  warps_per_block := warps,
+                                  working_in_regs := (v <= avail_work_regs),
+                                  kept_checkpoints := 0#u32,
+                                  checkpoint_every := 1#u32,
+                                  per_thread_floats,
+                                  smem_bytes,
+                                  min_cta_per_sm := 1#u32
+                                })
 
 /-- [rime_ptx::codegen::rows::plan::norm_stage_rows_count]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 681:0-687:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 706:0-712:1 -/
 def codegen.rows.plan.norm_stage_rows_count
   (gate_form : codegen.rows.plan.GateForm)
   (io_dtype : codegen.reduction.ReductionIoDType) :
@@ -27067,7 +27275,7 @@ def codegen.rows.plan.norm_stage_rows_count
   else ok 1#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_norm_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 690:0-719:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 715:0-744:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_norm_spec
   (spec : codegen.rows.plan.RowNormSpec)
@@ -27674,7 +27882,7 @@ def codegen.rows.plan.validate_row_norm_spec
                 spec.row_width_hint staged_rows b spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_swiglu_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 722:0-738:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 747:0-763:1
     Visibility: public -/
 def codegen.rows.plan.validate_swiglu_spec
   (spec : codegen.rows.plan.SwigluSpec)
@@ -27756,7 +27964,7 @@ def codegen.rows.plan.validate_swiglu_spec
         false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_collapsed_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 742:0-800:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 767:0-825:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_collapsed_spec
   (spec : codegen.rows.plan.MhcCollapsedNormSpec)
@@ -27950,7 +28158,7 @@ def codegen.rows.plan.validate_mhc_collapsed_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_stream_mix_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 804:0-863:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 829:0-888:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_stream_mix_spec
   (spec : codegen.rows.plan.MhcStreamMixSpec)
@@ -28140,7 +28348,7 @@ def codegen.rows.plan.validate_mhc_stream_mix_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_sinkhorn_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 866:0-892:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 891:0-917:1
     Visibility: public -/
 def codegen.rows.plan.validate_sinkhorn_spec
   (spec : codegen.rows.plan.SinkhornSpec)
@@ -28228,7 +28436,7 @@ def codegen.rows.plan.validate_sinkhorn_spec
                 spec.backward 1#u32 facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mixed_sources_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 896:0-943:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 921:0-968:1
     Visibility: public -/
 def codegen.rows.plan.validate_mixed_sources_spec
   (spec : codegen.rows.plan.MixedSourcesSpec)
@@ -28386,7 +28594,7 @@ def codegen.rows.plan.validate_mixed_sources_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_hw]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 945:0-966:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 970:0-991:1 -/
 def codegen.rows.plan.check_block_quant_hw
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28416,7 +28624,7 @@ def codegen.rows.plan.check_block_quant_hw
           codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_config]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 968:0-992:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 993:0-1017:1 -/
 def codegen.rows.plan.check_block_quant_config
   (spec : codegen.rows.plan.BlockQuantizeSpec) :
   Result (core.result.Result Unit codegen.rows.plan.RowSpecError)
@@ -28485,7 +28693,7 @@ def codegen.rows.plan.check_block_quant_config
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_threads]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 994:0-1021:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1019:0-1046:1 -/
 def codegen.rows.plan.validate_block_quant_threads
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28525,7 +28733,7 @@ def codegen.rows.plan.validate_block_quant_threads
     | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1024:0-1035:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1049:0-1060:1
     Visibility: public -/
 def codegen.rows.plan.validate_block_quant_spec
   (spec : codegen.rows.plan.BlockQuantizeSpec)
@@ -28543,7 +28751,7 @@ def codegen.rows.plan.validate_block_quant_spec
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_workspace_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1040:0-1112:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1065:0-1137:1 -/
 def codegen.rows.plan.validate_topk_workspace_plan
   (top_k : Std.U32) (needs_chosen_table : Bool) (uses_pdl : Bool)
   (requested_threads : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28844,7 +29052,7 @@ def codegen.rows.plan.validate_topk_workspace_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_router_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1115:0-1120:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1140:0-1145:1
     Visibility: public -/
 def codegen.rows.plan.validate_router_spec
   (spec : codegen.rows.plan.RouterSpec)
@@ -28856,7 +29064,7 @@ def codegen.rows.plan.validate_router_spec
     spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_gather_row_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1124:0-1187:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1149:0-1212:1
     Visibility: public -/
 def codegen.rows.plan.validate_gather_row_spec
   (spec : codegen.rows.plan.GatherRowSpec)
@@ -29233,13 +29441,13 @@ def codegen.rows.plan.validate_gather_row_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::ROW_CHAIN_MAX_ABI_PARAMS]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1190:0-1190:46
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1215:0-1215:46
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS : Std.U32 := 255#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_chain_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1299:0-1355:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1324:0-1380:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_chain_spec
   (spec : codegen.rows.plan.RowChainSpec)
@@ -29448,7 +29656,7 @@ def codegen.rows.plan.validate_row_chain_spec
                 staged_rows false spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_radix_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1358:0-1404:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1383:0-1429:1 -/
 def codegen.rows.plan.validate_topk_radix_plan
   (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -29584,7 +29792,7 @@ def codegen.rows.plan.validate_topk_radix_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_top_k_mask_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1409:0-1418:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1434:0-1443:1
     Visibility: public -/
 def codegen.rows.plan.validate_top_k_mask_spec
   (spec : codegen.rows.plan.TopKMaskSpec)
@@ -29606,7 +29814,7 @@ def codegen.rows.plan.validate_top_k_mask_spec
         spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1421:0-1461:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1446:0-1486:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)
