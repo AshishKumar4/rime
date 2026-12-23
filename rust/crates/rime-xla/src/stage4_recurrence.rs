@@ -11,14 +11,20 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::recurrence::step::{
     ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx_with_facts,
+    plan_recurrence_step_staged_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
-    RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx_with_facts,
-    emit_depthwise_conv1d_fwd_ptx_with_facts, emit_recurrence_bwd_ptx_with_facts,
-    emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx_with_facts,
-    emit_recurrence_step_pool_ptx_with_facts, emit_recurrence_step_ptx_with_facts,
+    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
+    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
+    emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
+    emit_recurrence_bwd_ptx_with_facts, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
+    emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, emit_recurrence_step_pool_ptx_with_facts,
+    emit_recurrence_step_ptx_with_facts, plan_depthwise_conv1d_bwd_with_facts,
+    plan_depthwise_conv1d_fwd_with_facts, plan_recurrence_bwd_with_facts,
+    plan_recurrence_chunk_bwd_dq_dh_with_facts, plan_recurrence_chunk_bwd_wy_key_with_facts,
+    plan_recurrence_step_pool_with_facts, plan_recurrence_step_with_facts,
 };
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
@@ -26,8 +32,8 @@ use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
     decay_kind_from_u8, decay_kind_to_u8, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
-    parse_recurrence_decay_attr, planned_emission, positive_u32_dim, wire_dtype_to_io_dtype,
+    finalize_stage4_compile, finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8,
+    parse_recurrence_decay_attr, positive_u32_dim, wire_dtype_to_io_dtype,
 };
 use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -333,98 +339,125 @@ impl Stage4RecurrencePlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
-        let facts =
-            device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+    fn to_spec_and_facts(&self) -> Result<(Stage4RecurrenceSpec, NvidiaTargetFacts), EmitError<String>> {
+        let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let req = self.to_plan_request();
-        let res = match self.kind {
-            Stage4RecurrenceKind::RecurrentStep => emit_recurrence_step_ptx_with_facts(
-                RecurrenceStepSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req,
-                    has_active: self.has_active,
-                },
-                facts,
-            ),
-            Stage4RecurrenceKind::RecurrentStepPool => emit_recurrence_step_pool_ptx_with_facts(
-                RecurrenceStepSpec {
+        let spec = match self.kind {
+            Stage4RecurrenceKind::RecurrentStep => Stage4RecurrenceSpec::Step(RecurrenceStepSpec {
+                target_sm: self.target_sm,
+                io_dtype: self.io_dtype,
+                req,
+                has_active: self.has_active,
+            }),
+            Stage4RecurrenceKind::RecurrentStepPool => {
+                Stage4RecurrenceSpec::StepPool(RecurrenceStepSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
                     has_active: false,
-                },
-                facts,
-            ),
+                })
+            }
             Stage4RecurrenceKind::RecurrentStepStaged => {
                 let st = self.staged.ok_or_else(|| {
                     EmitError::Internal("RecurrentStepStaged plan missing staged metadata".into())
                 })?;
-                emit_recurrence_step_staged_ptx_with_facts(
-                    RecurrenceStagedStepSpec {
-                        target_sm: self.target_sm,
-                        io_dtype: self.io_dtype,
-                        state_dtype: st.state_dtype,
-                        hist_dtype: st.hist_dtype,
-                        taps_dtype: st.taps_dtype,
-                        cbias_dtype: st.cbias_dtype,
-                        out_weight_dtype: st.out_weight_dtype,
-                        req,
-                        key_heads: st.key_heads,
-                        conv_order: st.conv_order,
-                        has_active: st.has_active,
-                        qk_l2norm: st.qk_l2norm,
-                        q_scale_bits: st.q_scale_bits,
-                        has_gated_rmsnorm: st.has_gated_rmsnorm,
-                        gate_first: st.gate_first,
-                        norm_eps_bits: st.norm_eps_bits,
-                        norm_round_in: st.norm_round_in,
-                        stochastic_bf16_state: st.stochastic_bf16_state,
-                    },
-                    facts,
-                )
+                Stage4RecurrenceSpec::StepStaged(RecurrenceStagedStepSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    state_dtype: st.state_dtype,
+                    hist_dtype: st.hist_dtype,
+                    taps_dtype: st.taps_dtype,
+                    cbias_dtype: st.cbias_dtype,
+                    out_weight_dtype: st.out_weight_dtype,
+                    req,
+                    key_heads: st.key_heads,
+                    conv_order: st.conv_order,
+                    has_active: st.has_active,
+                    qk_l2norm: st.qk_l2norm,
+                    q_scale_bits: st.q_scale_bits,
+                    has_gated_rmsnorm: st.has_gated_rmsnorm,
+                    gate_first: st.gate_first,
+                    norm_eps_bits: st.norm_eps_bits,
+                    norm_round_in: st.norm_round_in,
+                    stochastic_bf16_state: st.stochastic_bf16_state,
+                })
             }
-            Stage4RecurrenceKind::RecurrentBackward => emit_recurrence_bwd_ptx_with_facts(
-                RecurrenceStepSpec {
+            Stage4RecurrenceKind::RecurrentBackward => {
+                Stage4RecurrenceSpec::Backward(RecurrenceStepSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
                     has_active: false,
-                },
-                facts,
-            ),
-            Stage4RecurrenceKind::ChunkBwdDqDh => emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
-                ChunkRecurrenceBwdSpec {
+                })
+            }
+            Stage4RecurrenceKind::ChunkBwdDqDh => {
+                Stage4RecurrenceSpec::ChunkBwdDqDh(ChunkRecurrenceBwdSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
-                },
-                facts,
-            ),
-            Stage4RecurrenceKind::ChunkBwdWyKey => emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
-                ChunkRecurrenceBwdSpec {
+                })
+            }
+            Stage4RecurrenceKind::ChunkBwdWyKey => {
+                Stage4RecurrenceSpec::ChunkBwdWyKey(ChunkRecurrenceBwdSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
-                },
-                facts,
-            ),
-            Stage4RecurrenceKind::DepthwiseConv1dFwd => emit_depthwise_conv1d_fwd_ptx_with_facts(
-                DepthwiseConv1dSpec {
+                })
+            }
+            Stage4RecurrenceKind::DepthwiseConv1dFwd => {
+                Stage4RecurrenceSpec::Conv1dFwd(DepthwiseConv1dSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
-                },
-                facts,
-            ),
-            Stage4RecurrenceKind::DepthwiseConv1dBwd => emit_depthwise_conv1d_bwd_ptx_with_facts(
-                DepthwiseConv1dSpec {
+                })
+            }
+            Stage4RecurrenceKind::DepthwiseConv1dBwd => {
+                Stage4RecurrenceSpec::Conv1dBwd(DepthwiseConv1dSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
-                },
-                facts,
-            ),
+                })
+            }
+        };
+        Ok((spec, facts))
+    }
+
+    fn plan_kernel(&self) -> Result<PlannedRecurrenceKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match spec {
+            Stage4RecurrenceSpec::Step(s) => plan_recurrence_step_with_facts(s, facts),
+            Stage4RecurrenceSpec::StepPool(s) => plan_recurrence_step_pool_with_facts(s, facts),
+            Stage4RecurrenceSpec::StepStaged(s) => plan_recurrence_step_staged_with_facts(s, facts),
+            Stage4RecurrenceSpec::Backward(s) => plan_recurrence_bwd_with_facts(s, facts),
+            Stage4RecurrenceSpec::ChunkBwdDqDh(s) => {
+                plan_recurrence_chunk_bwd_dq_dh_with_facts(s, facts)
+            }
+            Stage4RecurrenceSpec::ChunkBwdWyKey(s) => {
+                plan_recurrence_chunk_bwd_wy_key_with_facts(s, facts)
+            }
+            Stage4RecurrenceSpec::Conv1dFwd(s) => plan_depthwise_conv1d_fwd_with_facts(s, facts),
+            Stage4RecurrenceSpec::Conv1dBwd(s) => plan_depthwise_conv1d_bwd_with_facts(s, facts),
+        };
+        res.map_err(|reason| EmitError::Plan(format!("{reason:?}")))
+    }
+
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match spec {
+            Stage4RecurrenceSpec::Step(s) => emit_recurrence_step_ptx_with_facts(s, facts),
+            Stage4RecurrenceSpec::StepPool(s) => emit_recurrence_step_pool_ptx_with_facts(s, facts),
+            Stage4RecurrenceSpec::StepStaged(s) => {
+                emit_recurrence_step_staged_ptx_with_facts(s, facts)
+            }
+            Stage4RecurrenceSpec::Backward(s) => emit_recurrence_bwd_ptx_with_facts(s, facts),
+            Stage4RecurrenceSpec::ChunkBwdDqDh(s) => {
+                emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(s, facts)
+            }
+            Stage4RecurrenceSpec::ChunkBwdWyKey(s) => {
+                emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(s, facts)
+            }
+            Stage4RecurrenceSpec::Conv1dFwd(s) => emit_depthwise_conv1d_fwd_ptx_with_facts(s, facts),
+            Stage4RecurrenceSpec::Conv1dBwd(s) => emit_depthwise_conv1d_bwd_ptx_with_facts(s, facts),
         };
         res.map_err(emit_reason)
     }
@@ -1127,8 +1160,19 @@ fn build_recurrence_plan(
     Ok(Ok(plan))
 }
 
+enum Stage4RecurrenceSpec {
+    Step(RecurrenceStepSpec),
+    StepPool(RecurrenceStepSpec),
+    StepStaged(RecurrenceStagedStepSpec),
+    Backward(RecurrenceStepSpec),
+    ChunkBwdDqDh(ChunkRecurrenceBwdSpec),
+    ChunkBwdWyKey(ChunkRecurrenceBwdSpec),
+    Conv1dFwd(DepthwiseConv1dSpec),
+    Conv1dBwd(DepthwiseConv1dSpec),
+}
+
 /// Plans one Stage 4 recurrence step, reverse backward, or causal depthwise conv1d composite
-/// inside XLA:GPU's HLO pass.
+/// inside XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
@@ -1138,12 +1182,18 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+    let planned = match plan.plan_kernel() {
+        Ok(p) => p,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanOutcome::Declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
     let mut output_aliases = Vec::new();
-    for rule in &emitted.formal_abi.allowed_aliases {
+    for rule in &planned.formal_abi.allowed_aliases {
         if rule.required || req.has_inplace_accumulator {
             output_aliases.push(OutputAlias {
                 result_index: u32::from(rule.ret_index),
@@ -1158,10 +1208,11 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         )));
     }
     let backend_config = plan.encode()?;
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
+        &planned.formal_abi,
+        planned.isa_plan.ptx_version,
         output_aliases,
         &[],
         backend_config,

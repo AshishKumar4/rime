@@ -15,12 +15,13 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::gemm::plan::GemmPlanError;
+use crate::codegen::gemm::epilogue::{PlannedGemmKernel, legalize_gemm_aux_request};
+use crate::codegen::gemm::plan::{GemmOutputDType, GemmPlanError};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
@@ -760,11 +761,12 @@ fn hook_chain_tag(ops: &[GemmHookOp]) -> String {
     format!("{h:016x}")
 }
 
-/// Emits a direct PTX kernel evaluating a composable [`GemmHookOp`] forward chain over
-/// `acc0[M, N]` (and optional `acc1[M, N]` for `GatedMul`) + `num_sides` side buffers -> `out[M, N]`.
-pub fn emit_gemm_hook_epilogue_ptx(
+/// Plans a composable [`GemmHookOp`] forward kernel under explicit [`NvidiaTargetFacts`] without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_gemm_hook_epilogue_with_facts(
     spec: &GemmHookKernelSpec,
-) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
+    facts: NvidiaTargetFacts,
+) -> Result<(PlannedGemmKernel, DerivedEpilogueVjp), GemmPlanError> {
     let side_specs = derive_hook_side_specs(&spec.ops, spec.num_sides)?;
     let vjp = derive_epilogue_vjp(&spec.ops, spec.out_dtype, spec.cotangent_dtype)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -787,8 +789,12 @@ pub fn emit_gemm_hook_epilogue_ptx(
         uses_clc: false,
         uses_pdl: spec.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    let isa_plan = legalize_gemm_aux_request(
+        legalize_req,
+        facts,
+        spec.out_dtype.to_mma_dtype(),
+        GemmOutputDType::F32,
+    )?;
 
     let f32_mask = dtype_bit(BufferDType::F32);
     let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype));
@@ -812,13 +818,11 @@ pub fn emit_gemm_hook_epilogue_ptx(
         arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
-    let mut side_ptr_names: Vec<String> = Vec::with_capacity(side_specs.len());
     for (s, side_spec) in side_specs.into_iter().enumerate() {
         params.push(PtxParam { name: format!("p_side{s}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(side_spec);
         scalar_rules.push(ScalarParamRule::Any);
-        side_ptr_names.push(format!("%rd_side{s}"));
     }
     let ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
@@ -856,6 +860,54 @@ pub fn emit_gemm_hook_epilogue_ptx(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+    formal_abi
+        .validate_wire_counts()
+        .map_err(|_| GemmPlanError::InvalidDimensions)?;
+
+    let chain_tag = hook_chain_tag(&spec.ops);
+    let kernel_name = format!(
+        "rime_gemm_hook_fwd_{}_{}_s{}{}{}_{}",
+        spec.out_dtype.tag(),
+        chain_tag,
+        spec.num_sides,
+        if spec.accurate { "_acc" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
+    let planned = PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: None,
+        exec_family: facts.family,
+        b_kn_swz: None,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    Ok((planned, vjp))
+}
+
+/// Emits a direct PTX kernel evaluating a composable [`GemmHookOp`] forward chain over
+/// `acc0[M, N]` (and optional `acc1[M, N]` for `GatedMul`) + `num_sides` side buffers -> `out[M, N]`.
+pub fn emit_gemm_hook_epilogue_ptx(
+    spec: &GemmHookKernelSpec,
+) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_gemm_hook_epilogue_ptx_with_facts(spec, facts)
+}
+
+/// Emits a composable [`GemmHookOp`] forward kernel under explicit [`NvidiaTargetFacts`].
+pub fn emit_gemm_hook_epilogue_ptx_with_facts(
+    spec: &GemmHookKernelSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
+    let (planned, vjp) = plan_gemm_hook_epilogue_with_facts(spec, facts)?;
+    let threads = planned.threads_per_block;
+    let side_ptr_names: Vec<String> = (0..usize::from(spec.num_sides))
+        .map(|s| format!("%rd_side{s}"))
+        .collect();
 
     let mut body = Vec::with_capacity(128);
     if spec.uses_pdl {
@@ -954,19 +1006,9 @@ pub fn emit_gemm_hook_epilogue_ptx(
         ),
     ];
 
-    let chain_tag = hook_chain_tag(&spec.ops);
-    let kernel_name = format!(
-        "rime_gemm_hook_fwd_{}_{}_s{}{}{}_{}",
-        spec.out_dtype.tag(),
-        chain_tag,
-        spec.num_sides,
-        if spec.accurate { "_acc" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
     let kernel = PtxKernel {
-        name: kernel_name,
-        params,
+        name: planned.kernel_name,
+        params: planned.params,
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
@@ -977,17 +1019,23 @@ pub fn emit_gemm_hook_epilogue_ptx(
         reg_decls,
         body: body.into(),
     };
-    let generated =
-        certify_kernel::<GemmPlanError>(Emitter::HookEpilogue, facts, isa_plan, 0, kernel, formal_abi)?;
+    let generated = certify_kernel::<GemmPlanError>(
+        Emitter::HookEpilogue,
+        facts,
+        planned.isa_plan,
+        0,
+        kernel,
+        planned.formal_abi,
+    )?;
     Ok((generated, vjp))
 }
 
-/// Emits the symbolically derived reverse-mode VJP kernel for any [`GemmHookKernelSpec`], taking
-/// `acc0[M, N]` (optional `acc1[M, N]`), `d_out[M, N]`, and `num_sides` side inputs and producing
-/// `d_acc0[M, N]` (and `d_acc1[M, N]` for `GatedMul`).
-pub fn emit_gemm_hook_epilogue_vjp_ptx(
+/// Plans the symbolically derived reverse-mode VJP kernel for any [`GemmHookKernelSpec`] under
+/// explicit [`NvidiaTargetFacts`] without emitting PTX or running `audit_protocol`.
+pub fn plan_gemm_hook_epilogue_vjp_with_facts(
     spec: &GemmHookKernelSpec,
-) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
+    facts: NvidiaTargetFacts,
+) -> Result<(PlannedGemmKernel, DerivedEpilogueVjp), GemmPlanError> {
     let side_specs = derive_hook_side_specs(&spec.ops, spec.num_sides)?;
     let vjp = derive_epilogue_vjp(&spec.ops, spec.out_dtype, spec.cotangent_dtype)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -1010,8 +1058,12 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         uses_clc: false,
         uses_pdl: spec.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    let isa_plan = legalize_gemm_aux_request(
+        legalize_req,
+        facts,
+        spec.cotangent_dtype.to_mma_dtype(),
+        GemmOutputDType::F32,
+    )?;
 
     let f32_mask = dtype_bit(BufferDType::F32);
     let cot_mask = dtype_bit(io_to_buffer_dtype(spec.cotangent_dtype));
@@ -1040,13 +1092,11 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     arg_specs.push(FormalBufferSpec { dtype_mask: cot_mask, rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     scalar_rules.push(ScalarParamRule::Any);
 
-    let mut side_ptr_names: Vec<String> = Vec::with_capacity(side_specs.len());
     for (s, side_spec) in side_specs.into_iter().enumerate() {
         params.push(PtxParam { name: format!("p_side{s}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(side_spec);
         scalar_rules.push(ScalarParamRule::Any);
-        side_ptr_names.push(format!("%rd_side{s}"));
     }
 
     let mut ret_specs = vec![FormalBufferSpec {
@@ -1088,6 +1138,55 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+    formal_abi
+        .validate_wire_counts()
+        .map_err(|_| GemmPlanError::InvalidDimensions)?;
+
+    let chain_tag = hook_chain_tag(&spec.ops);
+    let kernel_name = format!(
+        "rime_gemm_hook_vjp_{}_{}_s{}{}{}_{}",
+        spec.cotangent_dtype.tag(),
+        chain_tag,
+        spec.num_sides,
+        if spec.accurate { "_acc" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
+    let planned = PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: None,
+        exec_family: facts.family,
+        b_kn_swz: None,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    Ok((planned, vjp))
+}
+
+/// Emits the symbolically derived reverse-mode VJP kernel for any [`GemmHookKernelSpec`], taking
+/// `acc0[M, N]` (optional `acc1[M, N]`), `d_out[M, N]`, and `num_sides` side inputs and producing
+/// `d_acc0[M, N]` (and `d_acc1[M, N]` for `GatedMul`).
+pub fn emit_gemm_hook_epilogue_vjp_ptx(
+    spec: &GemmHookKernelSpec,
+) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_gemm_hook_epilogue_vjp_ptx_with_facts(spec, facts)
+}
+
+/// Emits the symbolically derived reverse-mode VJP kernel under explicit [`NvidiaTargetFacts`].
+pub fn emit_gemm_hook_epilogue_vjp_ptx_with_facts(
+    spec: &GemmHookKernelSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
+    let (planned, vjp) = plan_gemm_hook_epilogue_vjp_with_facts(spec, facts)?;
+    let threads = planned.threads_per_block;
+    let side_ptr_names: Vec<String> = (0..usize::from(spec.num_sides))
+        .map(|s| format!("%rd_side{s}"))
+        .collect();
 
     let mut body = Vec::with_capacity(192);
     if spec.uses_pdl {
@@ -1225,19 +1324,9 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
 
-    let chain_tag = hook_chain_tag(&spec.ops);
-    let kernel_name = format!(
-        "rime_gemm_hook_vjp_{}_{}_s{}{}{}_{}",
-        spec.cotangent_dtype.tag(),
-        chain_tag,
-        spec.num_sides,
-        if spec.accurate { "_acc" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
     let kernel = PtxKernel {
-        name: kernel_name,
-        params,
+        name: planned.kernel_name,
+        params: planned.params,
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
@@ -1248,7 +1337,13 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         reg_decls,
         body: body.into(),
     };
-    let generated =
-        certify_kernel::<GemmPlanError>(Emitter::HookEpilogueVjp, facts, isa_plan, 0, kernel, formal_abi)?;
+    let generated = certify_kernel::<GemmPlanError>(
+        Emitter::HookEpilogueVjp,
+        facts,
+        planned.isa_plan,
+        0,
+        kernel,
+        planned.formal_abi,
+    )?;
     Ok((generated, vjp))
 }
