@@ -2485,6 +2485,51 @@ def codegen_emit_gather_row_ptx(
     row_width_hint: int = 2560,
     out_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
+class XlaAttrSchemaDict(TypedDict):
+    name: str
+    kind: str
+    required: bool
+    default: bool | int | float | str | None
+    allowed_values: list[str]
+
+class XlaSlotSchemaDict(TypedDict):
+    name: str
+    optional: bool
+    guard: str | None
+
+class XlaCompositeEntrySchemaDict(TypedDict):
+    name: str
+    family: str
+    version: int
+    attrs: list[XlaAttrSchemaDict]
+    operands: list[XlaSlotSchemaDict]
+    results: list[XlaSlotSchemaDict]
+
+class XlaCompositeSchemaDict(TypedDict):
+    version: int
+    abi_version: int
+    custom_call_target: str
+    dtype_tags: list[str]
+    io_dtype_tags: list[str]
+    composites: dict[str, XlaCompositeEntrySchemaDict]
+
+def xla_composite_schema() -> XlaCompositeSchemaDict: ...
+
+def xla_composite_output_dims(
+    target_sm: str,
+    composite_name: str,
+    operands: Sequence[tuple[str, Sequence[int]] | object],
+    attrs: dict[str, object] | None = None,
+    *,
+    results: Sequence[tuple[str, Sequence[int]] | object] | None = None,
+    composite_version: int = 1,
+    has_inplace_accumulator: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
+    driver_ptx_major: int = 0,
+    driver_ptx_minor: int = 0,
+) -> list[list[list[list[int]] | None] | None] | None: ...
+
 class XlaCompositePlanDict(TypedDict):
     admitted: bool
     reason: str | None
@@ -2493,12 +2538,13 @@ class XlaCompositePlanDict(TypedDict):
     operand_layouts: list[list[int]]
     result_layouts: list[list[int]]
     output_aliases: list[tuple[int, int]]
+    output_dims: list[list[list[list[int]] | None] | None] | None
 
 def codegen_plan_xla_composite(
     target_sm: str,
     composite_name: str,
-    operands: Sequence[tuple[str, Sequence[int]]],
-    results: Sequence[tuple[str, Sequence[int]]],
+    operands: Sequence[tuple[str, Sequence[int]] | object],
+    results: Sequence[tuple[str, Sequence[int]] | object],
     attrs: dict[str, object] | None = None,
     *,
     composite_version: int = 1,

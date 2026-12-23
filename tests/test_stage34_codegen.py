@@ -1338,16 +1338,57 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             == gen["ptx_blake3"]
         )
 
-    # XLA composite admission returns admitted=True/False for Accepted/Declined and propagates
-    # contract errors as ValueError (never silently returning admitted=False).
+    # Rust-owned composite schema is bound once into Python and agrees with plan_region admission,
+    # accepting both (dtype, shape) tuples and shape-descriptor objects (.dtype, .shape).
+    schema = rime.xla_composite_schema()
+    assert schema["version"] == 1
+    assert schema["custom_call_target"] == "__rime$kernel"
+    assert set(schema["io_dtype_tags"]) == {"f32", "bf16", "f16"}
+    assert "rime.row_norm_fwd" in schema["composites"]
+    assert "rime.swiglu" in schema["composites"]
+    assert "rime.gemm" in schema["composites"]
+    assert "rime.attention" in schema["composites"]
+    assert "rime.recurrence_step_staged" in schema["composites"]
+    assert len(schema["composites"]) == 39
+
+    class _ShapeDesc:
+        def __init__(self, dtype: str, shape: tuple[int, ...]) -> None:
+            self.dtype = dtype
+            self.shape = shape
+
     plan_ok = rime.codegen_plan_xla_composite(
         "sm_103a",
         "rime.row_norm_fwd",
-        [("bf16", [64, 128]), ("bf16", [128])],
-        [("bf16", [64, 128]), ("f32", [64])],
+        [_ShapeDesc("bfloat16", (64, 128)), _ShapeDesc("bfloat16", (128,))],
+        [_ShapeDesc("bfloat16", (64, 128)), _ShapeDesc("float32", (64,))],
         {"kind": "rmsnorm", "eps": 1e-6},
     )
     assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None
+    assert plan_ok["output_dims"] == [[[[0, 0]], [[0, 1]]], [[[0, 0]]]]
+
+    # Trace-time emission-free output_dims derived directly from FormalKernelAbi::ret_specs:
+    # SwiGLU scales with rows, while RMSNorm backward weight partials keep an opaque group axis
+    # (never falsely reading as row-scaled).
+    swiglu_dims = rime.xla_composite_output_dims(
+        "sm_103a",
+        "rime.swiglu",
+        [_ShapeDesc("bfloat16", (64, 256)), _ShapeDesc("bfloat16", (64, 256))],
+        {"layout": "apart", "backward": False},
+    )
+    assert swiglu_dims == [[[[0, 0]], [[0, 1]]]]
+    norm_bwd_dims = rime.xla_composite_output_dims(
+        "sm_103a",
+        "rime.row_norm_bwd",
+        [
+            _ShapeDesc("bfloat16", (256, 512)),
+            _ShapeDesc("bfloat16", (256, 512)),
+            _ShapeDesc("float32", (256,)),
+            _ShapeDesc("bfloat16", (512,)),
+        ],
+        {"kind": "rmsnorm", "has_weight": True, "eps": 1e-6},
+    )
+    assert norm_bwd_dims == [[[[0, 0]], [[0, 1]]], [None, [[0, 1]]]]
+    assert rime.xla_composite_output_dims("sm_103a", "rime.unknown_composite", []) is None
     plan_no = rime.codegen_plan_xla_composite(
         "sm_103a",
         "rime.sinkhorn",
