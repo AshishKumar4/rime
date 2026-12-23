@@ -420,6 +420,7 @@ fn codegen_emit_attention_ptx<'py>(
         key_scales,
         rounds: rounds.map(Rounds::of),
         delta: false,
+        delta_products: false,
         gate: match gate {
             None => None,
             Some(act) => Some(Gate {
