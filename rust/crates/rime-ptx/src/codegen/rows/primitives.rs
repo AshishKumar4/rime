@@ -498,21 +498,16 @@ pub fn emit_subwarp_max_u32(
 
 /// Emits warp-butterfly + shared-memory cross-warp reduction of `val_reg` into `out_reg`
 /// (broadcast to every thread in the CTA via `smem_base + slot_offset`), with WAR-safe barrier.
-/// Emits a warp-level butterfly reduction followed by cross-warp reduction across all warps
-/// using shared memory at `slot_offset` (`warps * 4` bytes). When `trailing_barrier` is true,
-/// ends with a second `bar.sync 0` so callers may immediately reuse `slot_offset`; pass false
-/// when the next shared-memory write targets a disjoint slot (cutting block reduction from 3
-/// barriers to 1).
-pub fn emit_block_reduce_f32_with_barrier(
+fn emit_block_reduce_f32_inner(
     body: &mut Vec<String>,
-    val_reg: &str,
-    out_reg: &str,
+    regs: (&str, &str),
     op: ReduceOp,
     warps: u32,
     slot_offset: u32,
     tag: &str,
     trailing_barrier: bool,
 ) {
+    let (val_reg, out_reg) = regs;
     let op_inst = op.inst();
     let identity_hex = op.identity_hex();
     emit_warp_reduce_f32(body, val_reg, out_reg, op);
@@ -571,7 +566,7 @@ pub fn emit_block_reduce_f32(
     slot_offset: u32,
     tag: &str,
 ) {
-    emit_block_reduce_f32_with_barrier(body, val_reg, out_reg, op, warps, slot_offset, tag, true);
+    emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, true);
 }
 
 /// One-barrier variant of `emit_block_reduce_f32` when the caller's next shared-memory write
@@ -585,7 +580,7 @@ pub fn emit_block_reduce_f32_disjoint(
     slot_offset: u32,
     tag: &str,
 ) {
-    emit_block_reduce_f32_with_barrier(body, val_reg, out_reg, op, warps, slot_offset, tag, false);
+    emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, false);
 }
 
 /// Emits Blackwell 128×4 block-scale tile byte offset (`mosaic_sm100.scale_tile_place`):
@@ -759,15 +754,13 @@ pub fn emit_warp_argmax_key_idx(
 /// 0's winning triple to all 32 lanes via `shfl.sync.idx.b32`.
 pub fn emit_warp_argmax_key_idx_val(
     body: &mut Vec<String>,
-    key_reg: &str,
-    idx_reg: &str,
-    val_reg: &str,
-    peer_key_reg: &str,
-    peer_idx_reg: &str,
-    peer_val_reg: &str,
+    cur: (&str, &str, &str),
+    peer: (&str, &str, &str),
     deltas: &[u32],
     broadcast_lane0: bool,
 ) {
+    let (key_reg, idx_reg, val_reg) = cur;
+    let (peer_key_reg, peer_idx_reg, peer_val_reg) = peer;
     for &delta in deltas {
         body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
         body.push(format!(

@@ -1164,12 +1164,8 @@ pub fn emit_router_ptx_with_facts(
     // Warp-butterfly argmax over `(%r_bk, %r_bi, %f_bv)`.
     emit_warp_argmax_key_idx_val(
         &mut body,
-        "%r_bk",
-        "%r_bi",
-        "%f_bv",
-        "%r_ok",
-        "%r_oi",
-        "%f_ov",
+        ("%r_bk", "%r_bi", "%f_bv"),
+        ("%r_ok", "%r_oi", "%f_ov"),
         &[16, 8, 4, 2, 1],
         false,
     );
@@ -1202,12 +1198,8 @@ pub fn emit_router_ptx_with_facts(
             .collect();
         emit_warp_argmax_key_idx_val(
             &mut body,
-            "%r_bk",
-            "%r_bi",
-            "%f_bv",
-            "%r_ok",
-            "%r_oi",
-            "%f_ov",
+            ("%r_bk", "%r_bi", "%f_bv"),
+            ("%r_ok", "%r_oi", "%f_ov"),
             &warp_deltas,
             warp_pow2 < 32,
         );
