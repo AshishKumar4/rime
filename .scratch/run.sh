@@ -10,7 +10,7 @@ status=0
 step() { echo "::group::$1"; shift; "$@" || { echo "STEP FAILED: $*"; status=1; }; echo "::endgroup::"; }
 sh tools/rust_toolchain.sh rustup component add clippy
 FILTER=a_grouped_gemm_runs_its_element_program_at_every_element
-true
+export RIME_WAIT_DEBUG=1
 if [ -n "$FILTER" ]; then
   step "focused" timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib --no-fail-fast -- "$FILTER" --nocapture
   exit $status

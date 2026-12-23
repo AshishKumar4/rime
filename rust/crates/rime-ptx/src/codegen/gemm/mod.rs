@@ -7635,6 +7635,7 @@ mod tests {
             let offsets: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
             let sm80 = sm80_2cta;
             for format in ["e4m3", "ternary", "nvfp4"] {
+                eprintln!("FORMAT {format} k={k} groups={groups}");
                 let (stored, program) = match format {
                     "e4m3" => (Stored::Elements(MmaDType::F8E4M3), &read),
                     "ternary" => (Stored::Packed(packing), &ternary),
