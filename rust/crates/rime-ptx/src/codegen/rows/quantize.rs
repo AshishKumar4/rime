@@ -16,12 +16,12 @@ use crate::codegen::rows::plan::{
     validate_block_quant_spec, validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_f32_order_key_u32,
-    emit_gate_act_f32, emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak, emit_results_store,
-    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_scale_tile_byte_offset, emit_subwarp_max_u32, emit_warp_argmax_key_idx,
-    emit_warp_reduce_f32, finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel,
-    results_per_store,
+    PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
+    emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
+    emit_nvfp4_scale_from_peak, emit_results_store, emit_round_to_io_f32,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
+    emit_subwarp_max_u32, emit_warp_argmax_key_idx_val, emit_warp_reduce_f32,
+    finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel, results_per_store,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -975,10 +975,18 @@ pub fn emit_router_ptx_with_facts(
     let stride = plan.threads_per_block;
     let warps = plan.warps_per_block;
     let top_k = spec.top_k;
-    let wkey_off = plan.reduce_scratch_bytes;
-    let widx_off = wkey_off + warps * 4;
-    let fr_off = widx_off + warps * 4;
-    let cval_off = fr_off + 8;
+    let use_warp0_regs = top_k <= 32;
+    let cval_bytes = if use_warp0_regs { 0 } else { top_k * 4 };
+    let cval_off = plan.total_smem_bytes - cval_bytes;
+    let bank_bytes = warps * 12;
+    // Two ping-pong banks (`bank0` past Pass 1/2 scratch, `bank1` reusing `[0..bank_bytes)`
+    // after iteration 0's barrier) cut each top-k iteration from 2 barriers to 1 without
+    // growing the planned SMEM footprint.
+    let ping_pong = warps > 1
+        && plan.reduce_scratch_bytes >= bank_bytes
+        && plan.reduce_scratch_bytes + bank_bytes <= cval_off;
+    let bank0_off = if ping_pong { plan.reduce_scratch_bytes } else { 0 };
+    let bank1_off = 0u32;
 
     let kernel_name = format!(
         "rime_rows_router_k{}_rn{}_cnt{}_{}{}_{}",
@@ -1008,10 +1016,11 @@ pub fn emit_router_ptx_with_facts(
     body.push(format!("setp.lt.u32 %p_oob, %r_E, {top_k}; @%p_oob bra L_exit;"));
     body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("mov.u64 %rd_smem_tmp, smem_rt; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
-    body.push(format!("add.u32 %r_wk_base, %r_smem_base, {wkey_off};"));
-    body.push(format!("add.u32 %r_wi_base, %r_smem_base, {widx_off};"));
-    body.push(format!("add.u32 %r_fr_base, %r_smem_base, {fr_off};"));
-    body.push(format!("add.u32 %r_cv_base, %r_smem_base, {cval_off};"));
+    body.push(format!("add.u32 %r_bank0, %r_smem_base, {bank0_off};"));
+    body.push(format!("add.u32 %r_bank1, %r_smem_base, {bank1_off};"));
+    if !use_warp0_regs {
+        body.push(format!("add.u32 %r_cv_base, %r_smem_base, {cval_off};"));
+    }
 
     body.push("mul.wide.u32 %rd_row_off, %r_row, %r_E; shl.b64 %rd_row_off, %rd_row_off, 2;".into());
     body.push("add.u64 %rd_log_row, %rd_log, %rd_row_off; add.u64 %rd_sc_row, %rd_sc, %rd_row_off;".into());
@@ -1019,8 +1028,10 @@ pub fn emit_router_ptx_with_facts(
     body.push("add.u64 %rd_w_row, %rd_w, %rd_k_off; add.u64 %rd_idx_row, %rd_idx, %rd_k_off;".into());
 
     // Register-resident fast path when `E <= 8 * stride` (up to 1024 experts at 128 threads):
-    // reads `logits` from global ONCE, eliminates global re-reads across softmax passes and all
-    // `top_k` selection iterations, and caches order-preserving keys in `%r_ck0..%r_ck7`.
+    // reads `logits` from global ONCE, exits early past the active slots, holds the winner
+    // payload (`logit` when renormalizing, `score` otherwise) in `%f_c0..7` alongside
+    // order-preserving keys in `%r_ck0..7`, and zeros picked slots in place (every valid IEEE
+    // f32 order key is >= 0x007fffff > 0).
     const REG_CACHE: u32 = 8;
     body.push(format!("setp.le.u32 %p_cached, %r_E, {};", REG_CACHE * stride));
 
@@ -1030,16 +1041,13 @@ pub fn emit_router_ptx_with_facts(
     for i in 0..REG_CACHE {
         let base = i * stride;
         body.push(format!("add.u32 %r_e, %r_tid, {base};"));
-        body.push("setp.lt.u32 %p_d, %r_e, %r_E;".into());
-        body.push(format!("mov.f32 %f_c{i}, 0fff800000;"));
-        body.push(format!("@!%p_d bra L_rc1_{i};"));
+        body.push("setp.lt.u32 %p_d, %r_e, %r_E; @!%p_d bra L_rmaxe;".into());
         body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_log_row, %rd_off;".into());
         body.push(format!("ld.global.f32 %f_c{i}, [%rd_ptr];"));
         body.push(format!("max.f32 %f_acc, %f_acc, %f_c{i};"));
         if spec.emit_counts {
             body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
         }
-        body.push(format!("L_rc1_{i}:"));
     }
     body.push("bra L_rmaxe;".into());
     body.push("L_rmax_g: mov.u32 %r_e, %r_tid;".into());
@@ -1050,19 +1058,17 @@ pub fn emit_router_ptx_with_facts(
         body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
     }
     body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rmax; L_rmaxe:"));
-    emit_block_reduce_f32(&mut body, "%f_acc", "%f_rmax", ReduceOp::Max, warps, 0, "rt_max");
+    emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rmax", ReduceOp::Max, warps, 0, "rt_max");
 
-    // Pass 2: exp sum.
+    // Pass 2: exp sum (keeps raw logits intact in `%f_c{i}` when renormalizing).
     body.push("mov.f32 %f_acc, 0f00000000;".into());
     body.push("@!%p_cached bra L_rsum_g;".into());
     for i in 0..REG_CACHE {
         let base = i * stride;
         body.push(format!("add.u32 %r_e, %r_tid, {base};"));
-        body.push("setp.lt.u32 %p_d, %r_e, %r_E;".into());
-        body.push(format!("@!%p_d bra L_rc2_{i};"));
-        body.push(format!("sub.f32 %f_v, %f_c{i}, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_c{i}, %f_v;"));
-        body.push(format!("add.f32 %f_acc, %f_acc, %f_c{i};"));
-        body.push(format!("L_rc2_{i}:"));
+        body.push("setp.lt.u32 %p_d, %r_e, %r_E; @!%p_d bra L_rsume;".into());
+        body.push(format!("sub.f32 %f_v, %f_c{i}, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_e{i}, %f_v;"));
+        body.push(format!("add.f32 %f_acc, %f_acc, %f_e{i};"));
     }
     body.push("bra L_rsume;".into());
     body.push("L_rsum_g: mov.u32 %r_e, %r_tid;".into());
@@ -1071,27 +1077,28 @@ pub fn emit_router_ptx_with_facts(
     body.push(format!("sub.f32 %f_v, %f_v, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_v, %f_v;"));
     body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
     body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rsum; L_rsume:"));
-    emit_block_reduce_f32(&mut body, "%f_acc", "%f_rsum", ReduceOp::Sum, warps, warps * 4, "rt_sum");
+    emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rsum", ReduceOp::Sum, warps, warps * 4, "rt_sum");
     if !spec.accurate {
         body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum;".into());
     }
 
-    // Pass 3: write normalized scores[t, e] (and cache order keys `%r_ck0..7` when `%p_cached`).
+    // Pass 3: write normalized scores[t, e] and cache order keys `%r_ck0..7` (and `score` in
+    // `%f_c0..7` when not renormalizing so `%f_c{i}` always carries the exact output payload).
     body.push("@!%p_cached bra L_rsc_g;".into());
     for i in 0..REG_CACHE {
         let base = i * stride;
         body.push(format!("add.u32 %r_e, %r_tid, {base};"));
-        body.push("setp.lt.u32 %p_d, %r_e, %r_E;".into());
-        body.push(format!("mov.u32 %r_ck{i}, 0;"));
-        body.push(format!("@!%p_d bra L_rc3_{i};"));
+        body.push("setp.lt.u32 %p_d, %r_e, %r_E; @!%p_d bra L_rsce;".into());
         if spec.accurate {
-            body.push(format!("div.rn.f32 %f_v, %f_c{i}, %f_rsum;"));
+            body.push(format!("div.rn.f32 %f_v, %f_e{i}, %f_rsum;"));
         } else {
-            body.push(format!("mul.f32 %f_v, %f_c{i}, %f_inv;"));
+            body.push(format!("mul.f32 %f_v, %f_e{i}, %f_inv;"));
         }
         body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_sc_row, %rd_off; st.global.f32 [%rd_ptr], %f_v;".into());
+        if !spec.renormalize {
+            body.push(format!("mov.f32 %f_c{i}, %f_v;"));
+        }
         emit_f32_order_key_u32(&mut body, &format!("%r_ck{i}"), "%f_v");
-        body.push(format!("L_rc3_{i}:"));
     }
     body.push("bra L_rsce;".into());
     body.push("L_rsc_g: mov.u32 %r_e, %r_tid;".into());
@@ -1104,34 +1111,44 @@ pub fn emit_router_ptx_with_facts(
         body.push("mul.f32 %f_v, %f_v, %f_inv;".into());
     }
     body.push("add.u64 %rd_ptr, %rd_sc_row, %rd_off; st.global.f32 [%rd_ptr], %f_v;".into());
-    body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rsc; L_rsce: bar.sync 0;"));
+    body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rsc; L_rsce:"));
+    if !ping_pong && warps > 1 {
+        // Without ping-pong, bank 0 reuses Pass 1/2 scratch at offset 0.
+        body.push("bar.sync 0;".into());
+    }
 
-    // O(E*K) deterministic top-K selection sharing the exact IEEE-754 order-preserving `u32`
-    // rank key (`NaN > +inf > finite > -inf`, `-0.0 == +0.0`, lowest-index tie break) and
-    // previous-winner `(prev_key, prev_idx)` frontier with `top_k_mask`.
+    // Pass 4: O(E*K) deterministic top-K selection carrying `(key, idx, payload)` across
+    // all warps in parallel with single-barrier ping-pong reduction.
+    if use_warp0_regs {
+        body.push(format!(
+            "mov.u32 %r_my_idx, 0; mov.f32 %f_my_val, {};",
+            if spec.renormalize { "0fff800000" } else { "0f00000000" }
+        ));
+    }
     body.push("mov.u32 %r_prev_key, 0xffffffff; mov.u32 %r_prev_idx, 0xffffffff;".into());
     body.push("mov.u32 %r_k, 0;".into());
     body.push(format!("L_tk: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_tke;"));
-    body.push("setp.gt.u32 %p_has_prev, %r_k, 0;".into());
-    body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff;".into());
+    body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff; mov.f32 %f_bv, 0f00000000;".into());
     body.push("@!%p_cached bra L_scan_g;".into());
     for i in 0..REG_CACHE {
         let base = i * stride;
-        body.push(format!("add.u32 %r_e, %r_tid, {base};"));
-        body.push("setp.lt.u32 %p_d, %r_e, %r_E;".into());
-        body.push(format!("@!%p_d bra L_rc4_{i};"));
-        body.push(format!("mov.u32 %r_key, %r_ck{i};"));
-        body.push(format!("@!%p_has_prev bra L_elig_c_{i};"));
-        body.push("setp.lt.u32 %p_elig, %r_key, %r_prev_key; setp.eq.u32 %p_eq, %r_key, %r_prev_key; setp.gt.u32 %p_lti, %r_e, %r_prev_idx;".into());
-        body.push(format!("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_elig, %p_elig, %p_eq; @!%p_elig bra L_rc4_{i};"));
-        body.push(format!("L_elig_c_{i}:"));
-        body.push("setp.gt.u32 %p_gt, %r_key, %r_bk; setp.eq.u32 %p_eq, %r_key, %r_bk; setp.lt.u32 %p_lti, %r_e, %r_bi;".into());
-        body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
-        body.push("selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt;".into());
-        body.push(format!("L_rc4_{i}:"));
+        if i == 0 {
+            body.push("setp.lt.u32 %p_d, %r_tid, %r_E; @!%p_d bra L_scane;".into());
+            body.push("mov.u32 %r_bk, %r_ck0; mov.u32 %r_bi, %r_tid; mov.f32 %f_bv, %f_c0;".into());
+        } else {
+            body.push(format!("add.u32 %r_e, %r_tid, {base};"));
+            body.push("setp.lt.u32 %p_d, %r_e, %r_E; @!%p_d bra L_scane;".into());
+            body.push(format!(
+                "setp.gt.u32 %p_gt, %r_ck{i}, %r_bk; setp.eq.u32 %p_eq, %r_ck{i}, %r_bk; setp.lt.u32 %p_lti, %r_e, %r_bi;"
+            ));
+            body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
+            body.push(format!(
+                "selp.u32 %r_bk, %r_ck{i}, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt; selp.f32 %f_bv, %f_c{i}, %f_bv, %p_gt;"
+            ));
+        }
     }
     body.push("bra L_scane;".into());
-    body.push("L_scan_g: mov.u32 %r_e, %r_tid;".into());
+    body.push("L_scan_g: setp.gt.u32 %p_has_prev, %r_k, 0; mov.u32 %r_e, %r_tid;".into());
     body.push("L_scan: setp.ge.u32 %p_d, %r_e, %r_E; @%p_d bra L_scane;".into());
     body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_sc_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
     emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
@@ -1141,72 +1158,173 @@ pub fn emit_router_ptx_with_facts(
     body.push("L_elig_ok:".into());
     body.push("setp.gt.u32 %p_gt, %r_key, %r_bk; setp.eq.u32 %p_eq, %r_key, %r_bk; setp.lt.u32 %p_lti, %r_e, %r_bi;".into());
     body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
-    body.push("selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt;".into());
+    body.push("selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt; selp.f32 %f_bv, %f_v, %f_bv, %p_gt;".into());
     body.push(format!("L_scann: add.u32 %r_e, %r_e, {stride}; bra L_scan; L_scane:"));
 
-    // Shared warp-butterfly argmax over `(r_bk, r_bi)`.
-    emit_warp_argmax_key_idx(&mut body, "%r_bk", "%r_bi", "%r_ok", "%r_oi");
-    body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_w0r;".into());
-    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_wk_base, %r_soff; st.shared.u32 [%r_saddr], %r_bk;".into());
-    body.push("add.u32 %r_saddr, %r_wi_base, %r_soff; st.shared.u32 [%r_saddr], %r_bi;".into());
-    body.push("L_w0r: bar.sync 0; setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_tkn;".into());
-    body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff; mov.u32 %r_p, 0;".into());
-    body.push(format!("L_wr: setp.ge.u32 %p_pd, %r_p, {warps}; @%p_pd bra L_wre;"));
-    body.push("shl.b32 %r_soff, %r_p, 2; add.u32 %r_saddr, %r_wk_base, %r_soff; ld.shared.u32 %r_ok, [%r_saddr];".into());
-    body.push("add.u32 %r_saddr, %r_wi_base, %r_soff; ld.shared.u32 %r_oi, [%r_saddr];".into());
-    body.push("setp.gt.u32 %p_gt, %r_ok, %r_bk; setp.eq.u32 %p_eq, %r_ok, %r_bk; setp.lt.u32 %p_lti, %r_oi, %r_bi;".into());
-    body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
-    body.push("selp.u32 %r_bk, %r_ok, %r_bk, %p_gt; selp.u32 %r_bi, %r_oi, %r_bi, %p_gt;".into());
-    body.push("add.u32 %r_p, %r_p, 1; bra L_wr; L_wre:".into());
+    // Warp-butterfly argmax over `(%r_bk, %r_bi, %f_bv)`.
+    emit_warp_argmax_key_idx_val(
+        &mut body,
+        ("%r_bk", "%r_bi", "%f_bv"),
+        ("%r_ok", "%r_oi", "%f_ov"),
+        &[16, 8, 4, 2, 1],
+        false,
+    );
+    if warps > 1 {
+        if ping_pong {
+            body.push("and.b32 %r_p, %r_k, 1; setp.eq.u32 %p_eq, %r_p, 0; selp.u32 %r_bank, %r_bank0, %r_bank1, %p_eq;".into());
+        } else {
+            body.push("mov.u32 %r_bank, %r_bank0;".into());
+        }
+        body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_w0r;".into());
+        body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_bank, %r_soff;".into());
+        body.push("st.shared.u32 [%r_saddr], %r_bk;".into());
+        body.push(format!("st.shared.u32 [%r_saddr + {}], %r_bi;", warps * 4));
+        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_bv;", warps * 8));
+        body.push("L_w0r: bar.sync 0;".into());
 
-    // Publish frontier + record chosen expert index & original value (logit if renormalizing, else score).
-    body.push("st.shared.u32 [%r_fr_base], %r_bk; st.shared.u32 [%r_fr_base + 4], %r_bi;".into());
-    body.push("shl.b32 %r_soff, %r_k, 2;".into());
-    body.push("mul.wide.u32 %rd_off, %r_k, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off; st.global.u32 [%rd_ptr], %r_bi;".into());
-    body.push("mov.f32 %f_v, 0f00000000; setp.lt.u32 %p_lti, %r_bi, %r_E; @!%p_lti bra L_tkn_store;".into());
-    body.push("mul.wide.u32 %rd_off, %r_bi, 4;".into());
+        // All warps reduce the `warps` entries in parallel -> every thread gets `(r_bk, r_bi, f_bv)`.
+        body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
+        body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff; mov.f32 %f_bv, 0f00000000;".into());
+        body.push("@!%p_inw bra L_wld;".into());
+        body.push("shl.b32 %r_soff, %r_lane, 2; add.u32 %r_saddr, %r_bank, %r_soff;".into());
+        body.push("ld.shared.u32 %r_bk, [%r_saddr];".into());
+        body.push(format!("ld.shared.u32 %r_bi, [%r_saddr + {}];", warps * 4));
+        body.push(format!("ld.shared.f32 %f_bv, [%r_saddr + {}];", warps * 8));
+        body.push("L_wld:".into());
+        let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
+        let warp_deltas: Vec<u32> = [16u32, 8, 4, 2, 1]
+            .into_iter()
+            .filter(|&d| d < warp_pow2)
+            .collect();
+        emit_warp_argmax_key_idx_val(
+            &mut body,
+            ("%r_bk", "%r_bi", "%f_bv"),
+            ("%r_ok", "%r_oi", "%f_ov"),
+            &warp_deltas,
+            warp_pow2 < 32,
+        );
+    }
+
+    // On the uncached global path (`E > 8 * stride`) with `renormalize`, reload the raw logit for
+    // the single winning expert on the thread recording slot `k` (zero work on cached path).
     if spec.renormalize {
-        body.push("add.u64 %rd_ptr, %rd_log_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
+        body.push("@%p_cached bra L_have_val;".into());
+        if use_warp0_regs {
+            body.push("setp.eq.u32 %p_eq, %r_tid, %r_k; @!%p_eq bra L_have_val;".into());
+        } else {
+            body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_have_val;".into());
+        }
+        body.push("setp.lt.u32 %p_lti, %r_bi, %r_E; @!%p_lti bra L_have_val;".into());
+        body.push("mul.wide.u32 %rd_off, %r_bi, 4; add.u64 %rd_ptr, %rd_log_row, %rd_off; ld.global.f32 %f_bv, [%rd_ptr];".into());
+        body.push("L_have_val:".into());
+    }
+
+    // Record chosen slot (Warp-0 registers when `top_k <= 32`, else Thread-0 SMEM + index store).
+    if use_warp0_regs {
+        body.push("setp.eq.u32 %p_eq, %r_tid, %r_k;".into());
+        body.push("selp.u32 %r_my_idx, %r_bi, %r_my_idx, %p_eq;".into());
+        body.push("selp.f32 %f_my_val, %f_bv, %f_my_val, %p_eq;".into());
     } else {
-        body.push("add.u64 %rd_ptr, %rd_sc_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_rec_done;".into());
+        body.push("mul.wide.u32 %rd_off, %r_k, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off; st.global.u32 [%rd_ptr], %r_bi;".into());
+        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff; st.shared.f32 [%r_saddr], %f_bv;".into());
+        body.push("L_rec_done:".into());
     }
     if spec.emit_counts {
-        body.push("add.u64 %rd_ptr, %rd_cnt, %rd_off; ld.global.u32 %r_oi, [%rd_ptr]; add.u32 %r_oi, %r_oi, 1; st.global.u32 [%rd_ptr], %r_oi;".into());
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cnt_done;".into());
+        body.push("setp.lt.u32 %p_lti, %r_bi, %r_E; @!%p_lti bra L_cnt_done;".into());
+        body.push("mul.wide.u32 %rd_off, %r_bi, 4; add.u64 %rd_ptr, %rd_cnt, %rd_off; ld.global.u32 %r_oi, [%rd_ptr]; add.u32 %r_oi, %r_oi, 1; st.global.u32 [%rd_ptr], %r_oi;".into());
+        body.push("L_cnt_done:".into());
     }
-    body.push("L_tkn_store: add.u32 %r_saddr, %r_cv_base, %r_soff; st.shared.f32 [%r_saddr], %f_v;".into());
-    body.push("L_tkn: bar.sync 0; ld.shared.u32 %r_prev_key, [%r_fr_base]; ld.shared.u32 %r_prev_idx, [%r_fr_base + 4]; add.u32 %r_k, %r_k, 1; bra L_tk; L_tke:".into());
 
-    // Thread 0 writes chosen weights (renormalizing softmax over chosen logits when requested).
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
-    if spec.renormalize {
-        body.push("mov.f32 %f_rmax, 0fff800000; mov.u32 %r_k, 0;".into());
-        body.push(format!("L_km: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_kme;"));
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff; ld.shared.f32 %f_v, [%r_saddr];".into());
-        body.push("max.f32 %f_rmax, %f_rmax, %f_v; add.u32 %r_k, %r_k, 1; bra L_km; L_kme:".into());
-        body.push("mov.f32 %f_rsum, 0f00000000; mov.u32 %r_k, 0;".into());
-        body.push(format!("L_ke: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_kee;"));
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff; ld.shared.f32 %f_v, [%r_saddr];".into());
-        body.push(format!("sub.f32 %f_v, %f_v, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_v, %f_v;"));
-        body.push("st.shared.f32 [%r_saddr], %f_v; add.f32 %f_rsum, %f_rsum, %f_v; add.u32 %r_k, %r_k, 1; bra L_ke; L_kee:".into());
-        if !spec.accurate {
-            body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum;".into());
-        }
+    // Mark winner closed (cached: branchless zero of matching slot's key; uncached: advance frontier).
+    body.push("@!%p_cached bra L_mark_g;".into());
+    for i in 0..REG_CACHE {
+        let base = i * stride;
+        body.push(format!("add.u32 %r_e, %r_tid, {base};"));
+        body.push("setp.lt.u32 %p_d, %r_e, %r_E; @!%p_d bra L_mark_done;".into());
+        body.push(format!("setp.eq.u32 %p_eq, %r_e, %r_bi; selp.u32 %r_ck{i}, 0, %r_ck{i}, %p_eq;"));
     }
-    let lanes = results_per_store(top_k, ReductionIoDType::F32);
-    body.push("mov.u32 %r_k, 0;".into());
-    body.push(format!("L_kw: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_exit;"));
-    body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff;".into());
-    for i in 0..lanes {
-        body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", 4 * i));
-        if spec.renormalize && spec.accurate {
-            body.push(format!("div.rn.f32 %f_w{i}, %f_w{i}, %f_rsum;"));
-        } else if spec.renormalize {
-            body.push(format!("mul.f32 %f_w{i}, %f_w{i}, %f_inv;"));
-        }
+    body.push("bra L_mark_done;".into());
+    body.push("L_mark_g: mov.u32 %r_prev_key, %r_bk; mov.u32 %r_prev_idx, %r_bi;".into());
+    body.push("L_mark_done:".into());
+    if !ping_pong && warps > 1 {
+        body.push("bar.sync 0;".into());
     }
-    body.push("mul.wide.u32 %rd_off, %r_k, 4; add.u64 %rd_ptr, %rd_w_row, %rd_off;".into());
-    emit_results_store(&mut body, "%rd_ptr", lanes, ReductionIoDType::F32);
-    body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_kw;"));
+    body.push("add.u32 %r_k, %r_k, 1; bra L_tk; L_tke:".into());
+
+    // Pass 5: write chosen indices & weights (Warp-0 parallel softmax + coalesced stores for `top_k <= 32`).
+    if use_warp0_regs {
+        body.push("setp.ge.u32 %p_oob, %r_tid, 32; @%p_oob bra L_exit;".into());
+        body.push(format!("setp.lt.u32 %p_inw, %r_tid, {top_k};"));
+        body.push("mul.wide.u32 %rd_off, %r_tid, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off;".into());
+        body.push("@%p_inw st.global.u32 [%rd_ptr], %r_my_idx;".into());
+        if spec.renormalize {
+            let k_pow2 = top_k.checked_next_power_of_two().unwrap_or(32).min(32);
+            body.push("selp.f32 %f_rmax, %f_my_val, 0fff800000, %p_inw;".into());
+            for delta in [16u32, 8, 4, 2, 1] {
+                if delta < k_pow2 {
+                    body.push("mov.b32 %b_shfl_in, %f_rmax;".into());
+                    body.push(format!(
+                        "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+                    ));
+                    body.push("mov.b32 %f_shfl, %b_shfl_out; max.f32 %f_rmax, %f_rmax, %f_shfl;".into());
+                }
+            }
+            body.push(format!(
+                "sub.f32 %f_v, %f_my_val, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_v, %f_v;"
+            ));
+            body.push("selp.f32 %f_rsum, %f_v, 0f00000000, %p_inw;".into());
+            for delta in [16u32, 8, 4, 2, 1] {
+                if delta < k_pow2 {
+                    body.push("mov.b32 %b_shfl_in, %f_rsum;".into());
+                    body.push(format!(
+                        "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+                    ));
+                    body.push("mov.b32 %f_shfl, %b_shfl_out; add.f32 %f_rsum, %f_rsum, %f_shfl;".into());
+                }
+            }
+            if spec.accurate {
+                body.push("div.rn.f32 %f_w0, %f_v, %f_rsum;".into());
+            } else {
+                body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum; mul.f32 %f_w0, %f_v, %f_inv;".into());
+            }
+        } else {
+            body.push("mov.f32 %f_w0, %f_my_val;".into());
+        }
+        body.push("add.u64 %rd_ptr, %rd_w_row, %rd_off; @%p_inw st.global.f32 [%rd_ptr], %f_w0;".into());
+    } else {
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
+        if spec.renormalize {
+            body.push("mov.f32 %f_rmax, 0fff800000; mov.u32 %r_k, 0;".into());
+            body.push(format!("L_km: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_kme;"));
+            body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff; ld.shared.f32 %f_v, [%r_saddr];".into());
+            body.push("max.f32 %f_rmax, %f_rmax, %f_v; add.u32 %r_k, %r_k, 1; bra L_km; L_kme:".into());
+            body.push("mov.f32 %f_rsum, 0f00000000; mov.u32 %r_k, 0;".into());
+            body.push(format!("L_ke: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_kee;"));
+            body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff; ld.shared.f32 %f_v, [%r_saddr];".into());
+            body.push(format!("sub.f32 %f_v, %f_v, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_v, %f_v;"));
+            body.push("st.shared.f32 [%r_saddr], %f_v; add.f32 %f_rsum, %f_rsum, %f_v; add.u32 %r_k, %r_k, 1; bra L_ke; L_kee:".into());
+            if !spec.accurate {
+                body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum;".into());
+            }
+        }
+        let lanes = results_per_store(top_k, ReductionIoDType::F32);
+        body.push("mov.u32 %r_k, 0;".into());
+        body.push(format!("L_kw: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_exit;"));
+        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff;".into());
+        for i in 0..lanes {
+            body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", 4 * i));
+            if spec.renormalize && spec.accurate {
+                body.push(format!("div.rn.f32 %f_w{i}, %f_w{i}, %f_rsum;"));
+            } else if spec.renormalize {
+                body.push(format!("mul.f32 %f_w{i}, %f_w{i}, %f_inv;"));
+            }
+        }
+        body.push("mul.wide.u32 %rd_off, %r_k, 4; add.u64 %rd_ptr, %rd_w_row, %rd_off;".into());
+        emit_results_store(&mut body, "%rd_ptr", lanes, ReductionIoDType::F32);
+        body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_kw;"));
+    }
 
     body.push("L_exit:".into());
     if spec.uses_pdl {
@@ -1216,14 +1334,15 @@ pub fn emit_router_ptx_with_facts(
     body.push("ret;".into());
 
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_ok_c", "%f_rmax", "%f_rsum", "%f_inv", "%f_shfl", "%f_wacc"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_ok_c", "%f_rmax", "%f_rsum", "%f_inv", "%f_shfl", "%f_wacc", "%f_bv", "%f_ov", "%f_my_val"]),
         PtxRegDecl::bank(PtxType::F32, "%f_c", REG_CACHE),
+        PtxRegDecl::bank(PtxType::F32, "%f_e", REG_CACHE),
         PtxRegDecl::named(PtxType::F32, &RESULTS[..4]),
-        PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_E", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_wk_base", "%r_wi_base", "%r_fr_base", "%r_cv_base", "%r_e", "%r_k", "%r_p", "%r_prev_key", "%r_prev_idx", "%r_key", "%r_bk", "%r_bi", "%r_ok", "%r_oi", "%r_ok_pos", "%r_ok_neg", "%r_soff", "%r_saddr"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_E", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_bank0", "%r_bank1", "%r_bank", "%r_cv_base", "%r_e", "%r_k", "%r_p", "%r_prev_key", "%r_prev_idx", "%r_key", "%r_bk", "%r_bi", "%r_ok", "%r_oi", "%r_ok_pos", "%r_ok_neg", "%r_soff", "%r_saddr", "%r_my_idx"]),
         PtxRegDecl::bank(PtxType::U32, "%r_ck", REG_CACHE),
         PtxRegDecl::named(PtxType::U64, &["%rd_log", "%rd_w", "%rd_idx", "%rd_sc", "%rd_cnt", "%rd_smem_tmp", "%rd_row_off", "%rd_k_off", "%rd_log_row", "%rd_sc_row", "%rd_w_row", "%rd_idx_row", "%rd_off", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d", "%p_pd", "%p_has_prev", "%p_elig", "%p_ok_nan", "%p_ok_sign", "%p_gt", "%p_eq", "%p_lti", "%p_lane0", "%p_w0", "%p_inw", "%p_t0", "%p_cached"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d", "%p_pd", "%p_has_prev", "%p_elig", "%p_ok_nan", "%p_ok_sign", "%p_gt", "%p_eq", "%p_lti", "%p_lane0", "%p_inw", "%p_t0", "%p_cached"]),
     ];
 
     finalize_planned_row_kernel(
