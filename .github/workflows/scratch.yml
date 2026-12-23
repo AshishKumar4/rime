@@ -57,13 +57,14 @@ jobs:
             rime-lean-
 
       # A lane's own last build, which only its branch can read, over main's: the Rust it built, the crates Charon
-      # extracted and the proofs Lake built, so a run rebuilds what the lane changed since its last.
-      - name: Restore the lane's Rust toolchain and builds
+      # extracted and the proofs Lake built, so a run rebuilds what the lane changed since its last. No toolchain, which
+      # the scripts install in half a minute: every lane's entries share the repository's 10 GB with main's.
+      - name: Restore the lane's builds
         uses: actions/cache/restore@v4
         with:
           path: &kept |
-            ~/.cache/dew/rust
-            ~/.rustup/toolchains
+            ~/.cache/dew/rust/target
+            ~/.cache/dew/verify/extracted
             ~/.cache/dew/verify/charon-target
             rust/lean/.lake/build
           key: scratch-${{ github.run_id }}
@@ -77,7 +78,7 @@ jobs:
         run: bash .scratch/run.sh
 
       # A red run's too, as most of a proof's are.
-      - name: Keep the lane's Rust toolchain and builds
+      - name: Keep the lane's builds
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v4
         with:

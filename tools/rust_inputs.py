@@ -5,14 +5,18 @@ Provides the single source of truth for:
   `rust/target` and `rust/lean` before descent).
 - `sync-except`: top-level subdirectories under `rust/` excluded when syncing sources into the
   build cache via `tools/sync_tree.py`.
+- `crate-digest`: SHA-256 digest over every file of one crate's own build, which its Lean extraction
+  (`tools/aeneas_lean.sh`) is kept by.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import sys
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -62,10 +66,38 @@ def iter_files(root: Path, paths: tuple[str, ...], *, exclude_rust_subdirs: bool
                     yield candidate
 
 
-def extension_digest(root: Path = Path(".")) -> bytes:
-    """Stream-hash every file in `EXTENSION_BUILD` under `root`."""
+def crate_build(root: Path, crate: str) -> tuple[str, ...]:
+    """What the library of workspace crate `crate` is built of: its files and those of every workspace crate it
+    depends on (`UNBUILT` aside), any file elsewhere one of them takes as a module (`#[path]`), the workspace's
+    manifest and lock, and the toolchain."""
+    held = {tomllib.loads(path.read_text())["package"]["name"]: path.parent
+            for path in sorted((root / RUST_ROOT / "crates").glob("*/Cargo.toml"))}
+    built, left = set(), [crate]
+    while left:
+        if (name := left.pop()) in built:
+            continue
+        built.add(name)
+        manifest = tomllib.loads((held[name] / "Cargo.toml").read_text())
+        for table in (manifest, *manifest.get("target", {}).values()):
+            for kind in ("dependencies", "build-dependencies"):
+                left += [each.get("package", key) if isinstance(each, dict) else key
+                         for key, each in table.get(kind, {}).items()
+                         if (each.get("package", key) if isinstance(each, dict) else key) in held]
+    parts = [path.relative_to(root).as_posix() for name in sorted(built) for path in sorted(held[name].iterdir())
+             if path.name not in UNBUILT]
+    taken = {os.path.relpath(path.parent / module, root) for part in parts for path in iter_files(root, (part,))
+             if path.suffix == ".rs" for module in re.findall(r'#\[path\s*=\s*"([^"]+)"\]', path.read_text())}
+    return (*parts, *sorted(taken), f"{RUST_ROOT}/Cargo.toml", f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
+
+
+UNBUILT = ("tests", "benches", "examples", "target")
+"""A crate's directories that no build of its library reads."""
+
+
+def digest_of(root: Path, paths: tuple[str, ...]) -> bytes:
+    """Stream-hash every file of `paths` under `root`."""
     digest = hashlib.sha256()
-    for path in iter_files(root, EXTENSION_BUILD, exclude_rust_subdirs=True):
+    for path in iter_files(root, paths, exclude_rust_subdirs=True):
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")
         with path.open("rb") as fh:
             while chunk := fh.read(_CHUNK_BYTES):
@@ -74,11 +106,18 @@ def extension_digest(root: Path = Path(".")) -> bytes:
     return digest.digest()
 
 
+def extension_digest(root: Path = Path(".")) -> bytes:
+    """Stream-hash every file in `EXTENSION_BUILD` under `root`."""
+    return digest_of(root, EXTENSION_BUILD)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "extension-digest":
         print(extension_digest(Path(".")).hex())
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
+    elif cmd == "crate-digest" and len(sys.argv) > 2:
+        print(digest_of(Path("."), (*crate_build(Path("."), sys.argv[2]), *sys.argv[3:])).hex())
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except>")
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...>")
