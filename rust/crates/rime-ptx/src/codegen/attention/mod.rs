@@ -618,7 +618,7 @@ pub fn plan_attention_with_facts(
     spec.tile_family().map_err(AttentionPlanError::Legalize)?;
     let cta_div = if spec.uses_cta_group_2 && forward { 2 } else { 1 };
     let swizzle = if surface.values_in_key {
-        effective_local_swizzle(spec.dtype, spec.value_dim / cta_div, spec.swizzle)
+        effective_local_swizzle(spec.dtype, spec.value_part() / cta_div, spec.swizzle)
     } else {
         spec.swizzle
     };
@@ -641,8 +641,9 @@ pub fn plan_attention_with_facts(
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
         normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
-    // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
-    // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
+    // Legalize PV (`[block_q, part, pv_k]`, a forward's part of the values `value_parts`) and backward dV/dK
+    // (`[block_kv, head_dim, block_q]`) separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is
+    // never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(normalized_spec.direction, AttentionDirection::Forward)
     {
@@ -651,7 +652,7 @@ pub fn plan_attention_with_facts(
         normalized_spec.block_kv
     };
     let pv_req = IsaRequest {
-        tile_n: normalized_spec.value_dim,
+        tile_n: normalized_spec.value_part(),
         tile_k: pv_k,
         ..req
     };
