@@ -1949,7 +1949,7 @@ mod tests {
         operands: Vec<TensorDesc>,
         results: Vec<TensorDesc>,
         attrs: Vec<(&str, AttrValue)>,
-    ) -> CompileKernelResponse {
+    ) -> crate::wire::KernelLaunchSpec {
         let target = b300_target();
         let req = RegionPlanRequest {
             composite_name: name.into(),
@@ -1989,7 +1989,9 @@ mod tests {
             ptxas_path: None,
             scratch_dir: None,
         };
-        compile_kernel(&creq).expect("compile_kernel ok")
+        let mut resp = compile_kernel(&creq).expect("compile_kernel ok");
+        assert_eq!(resp.launches.len(), 1);
+        resp.launches.remove(0)
     }
 
     #[test]
@@ -2188,8 +2190,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(tight_sink_ok.block_dims, [64, 1, 1]);
-        assert_eq!(tight_sink_ok.shared_memory_bytes, 151_552);
+        assert_eq!(tight_sink_ok.launches.len(), 1);
+        assert_eq!(tight_sink_ok.launches[0].block_dims, [64, 1, 1]);
+        assert_eq!(tight_sink_ok.launches[0].shared_memory_bytes, 151_552);
 
         let PlanOutcome::Accepted(full_sink_plan) = plan_region(&sink_req(b300_target())).unwrap() else {
             panic!("expected full B300 sinkhorn backward to be accepted");
@@ -2234,7 +2237,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert!(norm_compiled.shared_memory_bytes <= 8192);
+        assert_eq!(norm_compiled.launches.len(), 1);
+        assert!(norm_compiled.launches[0].shared_memory_bytes <= 8192);
 
         // 3. P0 witness: grid_x = 2^31 exceeds CUDA_MAX_GRID_X (2^31 - 1) and is declined.
         let huge_grid_req = RegionPlanRequest {
@@ -2306,7 +2310,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_ne!(k_blend.entry_symbol, k_res.entry_symbol);
+        assert_ne!(k_blend.launches[0].entry_symbol, k_res.launches[0].entry_symbol);
     }
 
     #[test]
@@ -2341,9 +2345,10 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(mx_compiled.arg_bindings.len(), 5);
-        assert_eq!(mx_compiled.arg_bindings[3], KernelArgBinding::ScalarU32(128));
-        assert_eq!(mx_compiled.arg_bindings[4], KernelArgBinding::ScalarU32(256));
+        assert_eq!(mx_compiled.launches.len(), 1);
+        assert_eq!(mx_compiled.launches[0].arg_bindings.len(), 5);
+        assert_eq!(mx_compiled.launches[0].arg_bindings[3], KernelArgBinding::ScalarU32(128));
+        assert_eq!(mx_compiled.launches[0].arg_bindings[4], KernelArgBinding::ScalarU32(256));
 
         // 2. MXFP8 fused gated SwiGLU + kept activation + Blackwell 128×4 tiled scales.
         let fused_req = RegionPlanRequest {
@@ -2381,9 +2386,10 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(fused_compiled.arg_bindings.len(), 6);
-        assert_eq!(fused_compiled.arg_bindings[4], KernelArgBinding::ScalarU32(128));
-        assert_eq!(fused_compiled.arg_bindings[5], KernelArgBinding::ScalarU32(256));
+        assert_eq!(fused_compiled.launches.len(), 1);
+        assert_eq!(fused_compiled.launches[0].arg_bindings.len(), 6);
+        assert_eq!(fused_compiled.launches[0].arg_bindings[4], KernelArgBinding::ScalarU32(128));
+        assert_eq!(fused_compiled.launches[0].arg_bindings[5], KernelArgBinding::ScalarU32(256));
 
         // 3. NVFP4 Blackwell sm_103a with explicit tensor_scale bound as ScalarF32Bits.
         let tscale: f32 = 0.25;
@@ -2418,9 +2424,10 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(fp4_compiled.arg_bindings.len(), 6);
+        assert_eq!(fp4_compiled.launches.len(), 1);
+        assert_eq!(fp4_compiled.launches[0].arg_bindings.len(), 6);
         assert_eq!(
-            fp4_compiled.arg_bindings[5],
+            fp4_compiled.launches[0].arg_bindings[5],
             KernelArgBinding::ScalarF32Bits(tscale.to_bits())
         );
 
@@ -2598,9 +2605,10 @@ mod tests {
         )
         .unwrap()
         .ptx_text;
-        assert_eq!(chain_compiled.payload, CompiledKernelPayload::Ptx(expected_ptx));
-        assert!(chain_compiled.use_pdl);
-        assert_eq!(chain_compiled.grid_dims, [64, 1, 1]);
+        assert_eq!(chain_compiled.launches.len(), 1);
+        assert_eq!(chain_compiled.launches[0].payload, CompiledKernelPayload::Ptx(expected_ptx));
+        assert!(chain_compiled.launches[0].use_pdl);
+        assert_eq!(chain_compiled.launches[0].grid_dims, [64, 1, 1]);
 
         // 4. Rejections: unused `eps` on `reduce="none"`, inverted clamp bounds, invalid typed
         //    RXS4 encodes, AND malformed raw RXS4 wire bytes independently.
@@ -2870,8 +2878,9 @@ mod tests {
         )
         .unwrap()
         .ptx_text;
+        assert_eq!(centered_compiled.launches.len(), 1);
         assert_eq!(
-            centered_compiled.payload,
+            centered_compiled.launches[0].payload,
             CompiledKernelPayload::Ptx(expected_c_ptx)
         );
 
@@ -2928,7 +2937,8 @@ mod tests {
         )
         .unwrap()
         .ptx_text;
-        assert_eq!(div_compiled.payload, CompiledKernelPayload::Ptx(expected_d_ptx));
+        assert_eq!(div_compiled.launches.len(), 1);
+        assert_eq!(div_compiled.launches[0].payload, CompiledKernelPayload::Ptx(expected_d_ptx));
 
         // 5. Dual-orientation MXFP8 batched+live+rounded+tiled & radix Top-K keep+u8 wire round-trips.
         let dual_req = RegionPlanRequest {

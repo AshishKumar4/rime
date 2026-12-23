@@ -1,5 +1,5 @@
-//! Prices a GEMM launch plan with `rime_facts::work`, at the target's catalogued rates and latencies
-//! (`#![forbid(unsafe_code)]`).
+//! Prices GEMM and prefill attention launch plans with `rime_facts::work`, at the target's catalogued rates and
+//! latencies (`#![forbid(unsafe_code)]`).
 //!
 //! The planner decides in integers, and Lean proves it. Its default tiles come from measured policies, and
 //! no run of these kernels has calibrated the prices here yet, so a price informs a caller comparing
@@ -12,18 +12,34 @@ use rime_facts::work::{
     Chain, PricedTarget, Work, launch_seconds, mode_work_field, multiplied, nvfp4_product,
 };
 
+use crate::codegen::attention::AttentionMask;
+use crate::codegen::attention::plan::{
+    ATTENTION_MAX_STAGES, AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
+    blackwell_prefill_consumers, derive_attention_plan,
+};
 use crate::codegen::gemm::plan::{
-    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
+    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, derive_gemm_plan,
 };
 use crate::codegen::ir::MmaDType;
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
-fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, GemmPlanError> {
-    let unavailable = |_| GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable);
+fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityError> {
+    let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
     let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
     spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
     PricedTarget::new(spec).map_err(unavailable)
+}
+
+/// The tensor-core work of `flops` products of `dtype`.
+fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
+    let mode = match dtype {
+        MmaDType::Bf16 | MmaDType::F16 => "16bit",
+        MmaDType::Tf32 => "tf32",
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 => "8bit",
+        MmaDType::NvFp4 | MmaDType::MxFp4 => return None,
+    };
+    multiplied(mode_work_field(mode), flops).ok()
 }
 
 /// What one program waits for in turn: each step's products, which add to the last step's, the barrier
@@ -73,12 +89,9 @@ fn gemm_work(
     let (rows, columns) =
         (tiles_m * i64::from(plan.tile_m), tiles_n * i64::from(plan.tile_n));
     let area = rows.checked_mul(columns)?;
-    let products = |mode| multiplied(mode_work_field(mode), 2.0 * area as f64 * depth as f64);
     let tensor = match req.dtype {
-        MmaDType::Bf16 | MmaDType::F16 => products("16bit").ok()?,
-        MmaDType::Tf32 => products("tf32").ok()?,
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => products("8bit").ok()?,
         MmaDType::NvFp4 | MmaDType::MxFp4 => nvfp4_product(area, depth, false),
+        dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let operands = (f64::from(req.m) + f64::from(req.n)) * f64::from(req.k) * element;
@@ -109,7 +122,7 @@ pub fn gemm_plan_seconds(
     if req.kind != GemmKernelKind::Dense {
         return Ok(None);
     }
-    let target = priced_target(facts)?;
+    let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
     let Some(work) = gemm_work(req, plan, facts.family) else {
         return Ok(None);
     };
@@ -124,12 +137,203 @@ pub fn gemm_plan_seconds(
     Ok(Some(launch_seconds(&work, programs, &target, resident, warps, None)))
 }
 
+/// `req` with the tile whose plan has the lowest price, of those the planner allows. Sides that `req` states stay, and at
+/// the same price so does the planner's own tile, which is also the answer for kinds that have no price. The planner's
+/// error stands only where no tile is legal.
+pub fn cheapest_gemm_request(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Result<GemmPlanRequest, GemmPlanError> {
+    let own = derive_gemm_plan(req, *facts);
+    let mut least = match &own {
+        Ok(plan) => match gemm_plan_seconds(&req, plan, facts)? {
+            Some(price) => price,
+            None => return Ok(req),
+        },
+        Err(_) => f64::INFINITY,
+    };
+    // Every side the planner could take: a multiple of the finest step an instruction takes along it (8 rows or columns,
+    // and along K the dtype's least step of K on any family), with an accumulator no larger than a CTA's registers (tensor
+    // memory holds as many words) and a stage within its shared memory. A CTA stages at least half of each side: a pair
+    // splits both, and Hopper's ping-pong stages the rows of one warpgroup.
+    let dtype = req.dtype;
+    let step_k = dtype.tcgen05_k().min(dtype.wgmma_k()).min(dtype.mma_sync_k());
+    let sides = |asked: u32, step: u32, most: u64| {
+        let (from, to, step) = if asked > 0 { (asked, asked, 1) } else { (step, most.min(u32::MAX.into()) as u32, step) };
+        (from..=to).step_by(step as usize)
+    };
+    let registers = u64::from(facts.block_registers);
+    let deepest = |tile_m: u32, tile_n: u32| {
+        u64::from(facts.max_smem_bytes) * 16 / ((u64::from(tile_m) + u64::from(tile_n)) * u64::from(dtype.element_bits()))
+    };
+    let mut best = own.map(|_| req);
+    for tile_m in sides(req.requested_tile_m, 8, registers / 8) {
+        for tile_n in sides(req.requested_tile_n, 8, registers / u64::from(tile_m)) {
+            for tile_k in sides(req.requested_tile_k, step_k, deepest(tile_m, tile_n)) {
+                let asked = GemmPlanRequest {
+                    requested_tile_m: tile_m,
+                    requested_tile_n: tile_n,
+                    requested_tile_k: tile_k,
+                    ..req
+                };
+                let Ok(plan) = derive_gemm_plan(asked, *facts) else { continue };
+                let price = gemm_plan_seconds(&asked, &plan, facts)?;
+                if let Some(price) = price.filter(|price| *price < least) {
+                    (least, best) = (price, Ok(asked));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The tiles of keys each tile of `block_q` queries of a prefill forward walks, as its kernel bounds them: all keys, those
+/// up to its last query, or those of its window.
+fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) -> Vec<u64> {
+    let (seq_q, seq_kv, block_q, block_kv) =
+        (u64::from(req.seq_q), u64::from(req.seq_kv), u64::from(block_q), u64::from(block_kv));
+    (0..seq_q.div_ceil(block_q))
+        .map(|tile| {
+            let first = tile * block_q;
+            let (start, end) = match req.mask {
+                AttentionMask::Full => (0, seq_kv),
+                AttentionMask::Causal => (0, seq_kv.min(first + block_q)),
+                AttentionMask::SlidingWindow { window_size } => {
+                    let start = (first + 1).saturating_sub(u64::from(window_size)) / block_kv * block_kv;
+                    (start, seq_kv.min(first + block_q))
+                }
+            };
+            end.saturating_sub(start).div_ceil(block_kv)
+        })
+        .collect()
+}
+
+/// What a prefill forward of `plan` makes the device do: per tile of keys, both products of every softmax warpgroup, a
+/// probability for each score (masked ones on the tiles a mask cuts), its stage of keys and values, and per tile of
+/// queries its queries, outputs and sums. The program that walks the most tiles is the longest chain.
+fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
+    let tiles = prefill_key_tiles(req, plan.block_q, plan.block_kv);
+    let walked = tiles.iter().sum::<u64>() as f64;
+    let longest = tiles.iter().copied().max().unwrap_or(0) as f64;
+    let heads = f64::from(req.batch) * f64::from(req.num_q_heads);
+    let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads);
+    let (block_q, block_kv, head_dim) = (f64::from(plan.block_q), f64::from(plan.block_kv), f64::from(plan.head_dim));
+    let element = f64::from(req.dtype.element_bits()) / 8.0;
+    // Blackwell multiplies `P` by `V` a whole `tcgen05` step of keys at a time.
+    let pv_k = f64::from(match plan.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => plan.block_kv.next_multiple_of(req.dtype.tcgen05_k()),
+        _ => plan.block_kv,
+    });
+    let scores = walked * block_q * block_kv * heads;
+    // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
+    let cut = match req.mask {
+        AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
+        _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
+    }
+    .min(walked);
+    let mut work = products_of(req.dtype, 2.0 * walked * block_q * (block_kv + pv_k) * head_dim * heads)?;
+    let stage_bytes = (block_kv + pv_k) * head_dim * element;
+    let queries = f64::from(req.seq_q) * head_dim * heads;
+    let staged = walked * stage_bytes * heads + queries * element;
+    let consumers = f64::from(match plan.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
+        }
+        NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
+        _ => 1,
+    });
+    work.exponentials = scores + walked * block_q * heads;
+    work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads;
+    work.conversions = scores / 2.0;
+    work.device_bytes = queries * element
+        + 2.0 * f64::from(req.seq_kv) * head_dim * element * kv_heads
+        + queries * 4.0
+        + f64::from(req.seq_q) * heads * 4.0;
+    work.l2_bytes = staged + queries * 4.0;
+    // Each warpgroup's products read its queries, the keys and the values of a tile.
+    work.shared_bytes = staged + walked * (block_q + consumers * 2.0 * block_kv) * head_dim * element * heads;
+    work.kernels = 1.0;
+    let steps = longest * consumers;
+    work.chains = vec![Chain {
+        products: 2.0 * steps,
+        columns: steps * (block_kv + head_dim),
+        barriers: steps,
+        copies: longest,
+        copy_bytes: longest * stage_bytes,
+        stages: NonZeroU32::new(plan.stages)?,
+        ..Chain::default()
+    }];
+    Some(work)
+}
+
+/// Predicted seconds of a prefill forward launch of `plan`, which `facts`' planner derived for `req`. `None` for the other
+/// kinds, which `attention_work` does not describe.
+pub fn attention_plan_seconds(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    if req.kind != AttentionScheduleKind::PrefillForward {
+        return Ok(None);
+    }
+    let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
+    let Some(work) = attention_work(req, plan) else {
+        return Ok(None);
+    };
+    let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
+        * i64::from(req.batch)
+        * i64::from(req.num_q_heads)
+        * i64::from(plan.cluster_ctas.max(1));
+    let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
+    let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
+    let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
+    let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
+    let warps = f64::from(plan.threads_per_block) / 32.0;
+    Ok(Some(launch_seconds(&work, programs, &target, resident, warps, None)))
+}
+
+/// `req` with the prefill forward tile whose plan has the lowest price, of those the planner allows. What `req` states
+/// stays, and at the same price so does the planner's own tile, which is also the answer for the kinds that have no price.
+/// The planner's error stands only where no tile is legal.
+pub fn cheapest_attention_request(
+    req: AttentionPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Result<AttentionPlanRequest, AttentionPlanError> {
+    let own = derive_attention_plan(req, *facts);
+    let mut least = match &own {
+        Ok(plan) => match attention_plan_seconds(&req, plan, facts)? {
+            Some(price) => price,
+            None => return Ok(req),
+        },
+        Err(_) => f64::INFINITY,
+    };
+    let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
+    let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
+    let stages: Vec<u32> = (1..=ATTENTION_MAX_STAGES).collect();
+    let mut best = own.map(|_| req);
+    for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
+        for block_kv in asked(req.requested_block_kv, &block_kvs) {
+            for stages in asked(req.requested_stages, &stages) {
+                let tile = AttentionPlanRequest {
+                    requested_block_q: block_q,
+                    requested_block_kv: block_kv,
+                    requested_stages: stages,
+                    ..req
+                };
+                let Ok(plan) = derive_attention_plan(tile, *facts) else { continue };
+                if let Some(price) = attention_plan_seconds(&tile, &plan, facts)?.filter(|price| *price < least) {
+                    (least, best) = (price, Ok(tile));
+                }
+            }
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::gemm::plan::{
-        GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode, derive_gemm_plan,
-    };
+    use crate::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode};
     use rime_facts::TargetSm;
 
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
@@ -171,6 +375,121 @@ mod tests {
             let large = price(4096, 4096, 4096);
             assert!(small.is_finite() && small > 0.0, "{sm:?}: {small}");
             assert!(large.is_finite() && large > small, "{sm:?}: {small} {large}");
+        }
+    }
+
+    #[test]
+    fn no_legal_tile_is_cheaper_than_the_cheapest() {
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let price = |req| {
+                let plan = derive_gemm_plan(req, facts).ok()?;
+                gemm_plan_seconds(&req, &plan, &facts).unwrap()
+            };
+            for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {
+                let least = price(cheapest_gemm_request(request(m, n, k), &facts).unwrap()).unwrap();
+                for requested_tile_m in [0, 64, 128, 256] {
+                    for requested_tile_n in [0, 64, 128, 192, 256] {
+                        for requested_tile_k in [0, 32, 64, 128] {
+                            let req = GemmPlanRequest {
+                                requested_tile_m,
+                                requested_tile_n,
+                                requested_tile_k,
+                                ..request(m, n, k)
+                            };
+                            assert!(price(req).is_none_or(|other| other >= least), "{sm:?} {req:?}");
+                        }
+                    }
+                }
+            }
+            // What is asked for stays.
+            let asked = GemmPlanRequest { requested_tile_n: 64, ..request(1024, 1024, 256) };
+            assert_eq!(cheapest_gemm_request(asked, &facts).unwrap().requested_tile_n, 64);
+        }
+    }
+
+    /// Sides the planner would not pick itself, and asked sides its own choice of the others does not fit, are searched.
+    #[test]
+    fn the_search_takes_every_legal_side() {
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let price = |req, facts| {
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            gemm_plan_seconds(&req, &plan, &facts).unwrap().unwrap()
+        };
+        let tf32 = GemmPlanRequest {
+            dtype: MmaDType::Tf32,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_stages: 1,
+            requested_splits: 1,
+            ..request(64, 64, 8)
+        };
+        let shallow = GemmPlanRequest { requested_tile_k: 8, ..tf32 };
+        assert!(price(cheapest_gemm_request(tf32, &b200).unwrap(), b200) <= price(shallow, b200));
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let wide =
+            GemmPlanRequest { requested_tile_m: 128, requested_tile_n: 256, requested_stages: 5, ..request(4096, 4096, 4096) };
+        assert!(derive_gemm_plan(wide, h100).is_err());
+        let found = cheapest_gemm_request(wide, &h100).unwrap();
+        assert!(price(found, h100).is_finite());
+        assert_eq!((found.requested_tile_m, found.requested_tile_n, found.requested_stages), (128, 256, 5));
+        // Only a pair of CTAs, each staging half the tile, holds these sides.
+        let paired = GemmPlanRequest {
+            requested_tile_n: 256,
+            requested_tile_k: 384,
+            requested_stages: 1,
+            ..request(128, 256, 384)
+        };
+        assert!(derive_gemm_plan(paired, b200).is_err());
+        assert!(price(cheapest_gemm_request(paired, &b200).unwrap(), b200).is_finite());
+    }
+
+    fn prefill(seq: u32, head_dim: u32, mask: AttentionMask) -> AttentionPlanRequest {
+        AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: seq,
+            seq_kv: seq,
+            num_q_heads: 16,
+            num_kv_heads: 16,
+            head_dim,
+            value_dim: head_dim,
+            page_size: 0,
+            mask,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        }
+    }
+
+    #[test]
+    fn no_legal_attention_tile_is_cheaper_than_the_cheapest() {
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let price = |req| {
+                let plan = derive_attention_plan(req, facts).ok()?;
+                attention_plan_seconds(&req, &plan, &facts).unwrap()
+            };
+            for (seq, head_dim, mask) in [(4096, 128, AttentionMask::Causal), (1000, 64, AttentionMask::Full)] {
+                let req = prefill(seq, head_dim, mask);
+                let least = price(cheapest_attention_request(req, &facts).unwrap()).unwrap();
+                for requested_block_q in [0, 64, 128, 256] {
+                    for requested_block_kv in [0, 32, 64, 128, 256] {
+                        let tile = AttentionPlanRequest { requested_block_q, requested_block_kv, ..req };
+                        assert!(price(tile).is_none_or(|other| other >= least), "{sm:?} {tile:?}");
+                    }
+                }
+                // What is asked for stays.
+                let asked = AttentionPlanRequest { requested_block_kv: 32, ..req };
+                assert_eq!(cheapest_attention_request(asked, &facts).unwrap().requested_block_kv, 32);
+            }
         }
     }
 

@@ -445,7 +445,7 @@ fn emit_flash_decode_core(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim {
@@ -2192,6 +2192,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
                 same_dtype_as_arg: None,
             },
         ],
+        scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
         required_block: [threads, 1, 1],

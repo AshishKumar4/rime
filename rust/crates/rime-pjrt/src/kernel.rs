@@ -166,6 +166,9 @@ impl Kernel {
         if !as_they_are(&plan.operand_layouts, &operands) || !as_they_are(&plan.result_layouts, &results) {
             return because("not stored by rows");
         }
+        if !plan.scratch_buffers.is_empty() {
+            return because("requires scratch buffers");
+        }
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {
@@ -178,7 +181,11 @@ impl Kernel {
             ptxas_path: None,
             scratch_dir: None,
         };
-        let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        Ok(Found::Kernel(Box::new(Self { name, code: compiled.emitted, updates, loops: None })))
+        let mut compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
+        if compiled.emitted.len() != 1 {
+            return because("requires multiple ordered launches");
+        }
+        let code = compiled.emitted.remove(0);
+        Ok(Found::Kernel(Box::new(Self { name, code, updates, loops: None })))
     }
 }

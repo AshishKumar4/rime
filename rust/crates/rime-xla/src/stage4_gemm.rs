@@ -1880,7 +1880,7 @@ mod tests {
         results: Vec<TensorDesc>,
         attrs: Vec<(String, AttrValue)>,
         has_inplace_accumulator: bool,
-    ) -> (RegionPlanResponse, CompileKernelResponse) {
+    ) -> (RegionPlanResponse, crate::wire::KernelLaunchSpec) {
         let plan_req = RegionPlanRequest {
             composite_name: composite.into(),
             composite_version: 1,
@@ -1909,7 +1909,7 @@ mod tests {
                 t
             })
             .collect();
-        let compiled = compile_kernel(&CompileKernelRequest {
+        let mut compiled = compile_kernel(&CompileKernelRequest {
             target: tgt,
             backend_config: plan.backend_config.clone(),
             operands: comp_operands,
@@ -1919,7 +1919,8 @@ mod tests {
             scratch_dir: None,
         })
         .expect("compile_kernel");
-        (plan, compiled)
+        assert_eq!(compiled.launches.len(), 1);
+        (plan, compiled.launches.remove(0))
     }
 
     #[test]
@@ -1943,7 +1944,7 @@ mod tests {
         assert!(b300_plan.output_aliases.is_empty());
         assert!(b300_res.entry_symbol.contains("rime_gemm_s4_bf16"));
         assert_eq!(b300_res.tma_descriptors.len(), 2);
-        assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && !t.is_result));
+        assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && t.buffer_kind == crate::wire::TmaBufferKind::Operand));
         assert!(b300_res.use_pdl);
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
 

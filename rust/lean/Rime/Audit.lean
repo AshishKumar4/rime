@@ -947,7 +947,7 @@ def guarantees : List Guarantee := [
     runs := [`rime_ptx.codegen.tma.encode_param_bindings] },
   { entry := `rime_ptx.codegen.tma.decode_param_bindings,
     proof := `Rime.Ptx.decode_param_bindings_rejects_invalid_first_tag
-    domain := "every non-empty binding frame whose first binding tag is >= 8: decode_param_bindings returns Err (UnknownBindingTag tag)" },
+    domain := "every non-empty binding frame whose first binding tag is >= 9: decode_param_bindings returns Err (UnknownBindingTag tag)" },
   -- Stage 3 schedule planning, static verifier, and unbounded Rule 4 GPU async protocol LTS (`rime-schedule`).
   { entry := `rime_schedule.plan.checked_tmem_alloc_ncols,
     proof := `Rime.Schedule.checked_tmem_alloc_ncols_spec

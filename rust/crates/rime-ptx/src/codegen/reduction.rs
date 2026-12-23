@@ -867,7 +867,7 @@ fn build_reduction_formal_abi(
     scalar_rules,
     tma_expectations: Vec::new(),
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [layout.threads_per_block, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [layout.threads_per_block, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::EqArgDim { arg: 0, dim: 0 },

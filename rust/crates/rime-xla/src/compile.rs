@@ -20,17 +20,17 @@ use crate::stage4_gemm_ext::{MAGIC_STAGE4_GEMM_EXT_PLAN, compile_stage4_gemm_ext
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload, KernelArgBinding,
-    KernelMetrics, TmaDescriptorBinding,
+    KernelLaunchSpec, KernelMetrics, ScratchBufferSpec,
 };
 use crate::XlaError;
 
-/// A kernel compiled for finalized tensors.
+/// A composite compiled for finalized tensors (one or more ordered kernel launches).
 #[derive(Debug, Clone)]
 pub struct CompiledKernel {
     /// Its code and how XLA launches it on those tensors.
     pub response: CompileKernelResponse,
-    /// What a runtime of Rime's own launches.
-    pub emitted: EmittedKernel,
+    /// What a runtime of Rime's own launches (one entry per launch in `response.launches`).
+    pub emitted: Vec<EmittedKernel>,
 }
 
 /// A kernel with the ABI its launches follow, on any tensors that ABI accepts.
@@ -143,101 +143,112 @@ pub(crate) fn assemble_or_wrap_ptx(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_kernel_digest(
     target_sm: TargetSm,
-    entry_symbol: &str,
-    payload: &CompiledKernelPayload,
-    grid_dims: [u32; 3],
-    block_dims: [u32; 3],
-    cluster_dims: [u32; 3],
-    shared_memory_bytes: u32,
-    arg_bindings: &[KernelArgBinding],
-    tma_descriptors: &[TmaDescriptorBinding],
-    zeroed_output_indices: &[u32],
-    use_pdl: bool,
+    scratch_buffers: &[ScratchBufferSpec],
+    launches: &[KernelLaunchSpec],
 ) -> [u8; 32] {
-    let mut dw = DigestWriter::new(b"rime.xla.kernel.v2");
+    let mut dw = DigestWriter::new(b"rime.xla.kernel.v4");
     dw.write_u16(target_sm.as_u16());
-    dw.write_str(entry_symbol);
-    match payload {
-        CompiledKernelPayload::Ptx(ptx) => {
-            dw.write_u8(0);
-            dw.write_bytes(ptx.as_bytes());
-        }
-        CompiledKernelPayload::Cubin(cubin) => {
-            dw.write_u8(1);
-            dw.write_bytes(cubin);
-        }
+    dw.write_u32(scratch_buffers.len() as u32);
+    for s in scratch_buffers {
+        dw.write_u64(s.size_bytes);
+        dw.write_u32(s.align_bytes);
     }
-    for d in grid_dims {
-        dw.write_u32(d);
-    }
-    for d in block_dims {
-        dw.write_u32(d);
-    }
-    for d in cluster_dims {
-        dw.write_u32(d);
-    }
-    dw.write_u32(shared_memory_bytes);
-    dw.write_u32(arg_bindings.len() as u32);
-    for b in arg_bindings {
-        match *b {
-            KernelArgBinding::Operand(i) => {
+    dw.write_u32(launches.len() as u32);
+    for launch in launches {
+        dw.write_str(&launch.entry_symbol);
+        match &launch.payload {
+            CompiledKernelPayload::Ptx(ptx) => {
                 dw.write_u8(0);
-                dw.write_u32(i);
+                dw.write_bytes(ptx.as_bytes());
             }
-            KernelArgBinding::Result(i) => {
+            CompiledKernelPayload::Cubin(cubin) => {
                 dw.write_u8(1);
-                dw.write_u32(i);
-            }
-            KernelArgBinding::ScalarU32(v) => {
-                dw.write_u8(2);
-                dw.write_u32(v);
-            }
-            KernelArgBinding::ScalarU64(v) => {
-                dw.write_u8(3);
-                dw.write_u64(v);
-            }
-            KernelArgBinding::ScalarF32Bits(v) => {
-                dw.write_u8(4);
-                dw.write_u32(v);
-            }
-            KernelArgBinding::ScalarF64Bits(v) => {
-                dw.write_u8(5);
-                dw.write_u64(v);
+                dw.write_bytes(cubin);
             }
         }
+        for d in launch.grid_dims {
+            dw.write_u32(d);
+        }
+        for d in launch.block_dims {
+            dw.write_u32(d);
+        }
+        for d in launch.cluster_dims {
+            dw.write_u32(d);
+        }
+        dw.write_u32(launch.shared_memory_bytes);
+        dw.write_u32(launch.arg_bindings.len() as u32);
+        for b in &launch.arg_bindings {
+            match *b {
+                KernelArgBinding::Operand(i) => {
+                    dw.write_u8(0);
+                    dw.write_u32(i);
+                }
+                KernelArgBinding::Result(i) => {
+                    dw.write_u8(1);
+                    dw.write_u32(i);
+                }
+                KernelArgBinding::ScalarU32(v) => {
+                    dw.write_u8(2);
+                    dw.write_u32(v);
+                }
+                KernelArgBinding::ScalarU64(v) => {
+                    dw.write_u8(3);
+                    dw.write_u64(v);
+                }
+                KernelArgBinding::ScalarF32Bits(v) => {
+                    dw.write_u8(4);
+                    dw.write_u32(v);
+                }
+                KernelArgBinding::ScalarF64Bits(v) => {
+                    dw.write_u8(5);
+                    dw.write_u64(v);
+                }
+                KernelArgBinding::Scratch { index, byte_offset } => {
+                    dw.write_u8(6);
+                    dw.write_u32(index);
+                    dw.write_u64(byte_offset);
+                }
+            }
+        }
+        dw.write_u32(launch.tma_descriptors.len() as u32);
+        for tma in &launch.tma_descriptors {
+            let rank = usize::from(tma.rank).min(5);
+            dw.write_u8(tma.buffer_kind as u8);
+            dw.write_u32(tma.buffer_index);
+            dw.write_u64(tma.byte_offset);
+            dw.write_u8(tma.rank);
+            dw.write_u8(tma.element_byte_width);
+            for &d in &tma.global_dims[..rank] {
+                dw.write_u64(d);
+            }
+            for &s in &tma.global_strides[..rank.saturating_sub(1)] {
+                dw.write_u64(s);
+            }
+            for &b in &tma.box_dims[..rank] {
+                dw.write_u32(b);
+            }
+            for &es in &tma.element_strides[..rank] {
+                dw.write_u32(es);
+            }
+            dw.write_u8(tma.interleave);
+            dw.write_u8(tma.swizzle);
+            dw.write_u8(tma.l2_promotion);
+            dw.write_u8(tma.float_oob_fill);
+        }
+        dw.write_u32(launch.zeroed_output_indices.len() as u32);
+        for &idx in &launch.zeroed_output_indices {
+            dw.write_u32(idx);
+        }
+        dw.write_u32(launch.zeroed_scratch_regions.len() as u32);
+        for zr in &launch.zeroed_scratch_regions {
+            dw.write_u32(zr.scratch_index);
+            dw.write_u64(zr.offset_bytes);
+            dw.write_u64(zr.size_bytes);
+        }
+        dw.write_bool(launch.use_pdl);
     }
-    dw.write_u32(tma_descriptors.len() as u32);
-    for tma in tma_descriptors {
-        let rank = usize::from(tma.rank).min(5);
-        dw.write_u8(u8::from(tma.is_result));
-        dw.write_u32(tma.buffer_index);
-        dw.write_u8(tma.rank);
-        dw.write_u8(tma.element_byte_width);
-        for &d in &tma.global_dims[..rank] {
-            dw.write_u64(d);
-        }
-        for &s in &tma.global_strides[..rank.saturating_sub(1)] {
-            dw.write_u64(s);
-        }
-        for &b in &tma.box_dims[..rank] {
-            dw.write_u32(b);
-        }
-        for &es in &tma.element_strides[..rank] {
-            dw.write_u32(es);
-        }
-        dw.write_u8(tma.interleave);
-        dw.write_u8(tma.swizzle);
-        dw.write_u8(tma.l2_promotion);
-        dw.write_u8(tma.float_oob_fill);
-    }
-    dw.write_u32(zeroed_output_indices.len() as u32);
-    for &idx in zeroed_output_indices {
-        dw.write_u32(idx);
-    }
-    dw.write_bool(use_pdl);
     dw.finalize().0
 }
 

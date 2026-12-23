@@ -207,6 +207,11 @@ impl Kernel {
                 KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => {
                     Param::U64(bits)
                 }
+                KernelParamBinding::Scratch(index) => {
+                    return Err(RuntimeError::Buffers(format!(
+                        "scratch buffer binding Scratch({index}) is not yet supported in rime-runtime"
+                    )));
+                }
             })
         });
         // Whoever loaded the kernel promised its code honours `abi`. `eval_launch` derived the grid and

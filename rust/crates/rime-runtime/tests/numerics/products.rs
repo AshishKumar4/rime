@@ -2,7 +2,7 @@
 
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind,
-    GemmOutputDType, GemmPlanRequest, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, SyrkSpec,
+    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, SyrkSpec,
     emit_batched_gemm_ptx, emit_chained_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
     emit_syrk_ptx,
@@ -44,7 +44,7 @@ fn a_product_of_any_type_is_exact_where_threads_load_its_rows() {
         };
         let (a, b) = (upload(m, &left), upload(n, &right));
         let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
-        let kernel = load(&gpu, &gemm_of(target, dtype, [m, n, k]));
+        let kernel = load(&gpu, &gemm_of(target, dense(dtype, STAGED)));
         stream
             .run(kernel.launch(&[&a, &b], &[&y], &[]).unwrap())
             .unwrap();
@@ -52,6 +52,63 @@ fn a_product_of_any_type_is_exact_where_threads_load_its_rows() {
             y.to_host::<f32>(&mut stream).unwrap() == product(&left, &right, k as usize),
             "{dtype:?}"
         );
+    }
+}
+
+/// Products of codes with a power of two for each block of a row, by the units that multiply such codes.
+#[test]
+fn products_of_scaled_blocks_are_exact() {
+    let (gpu, mut stream, target) = device();
+    if !dtype_supported_on(target, MmaDType::NvFp4) {
+        return;
+    }
+    // From which integer power of two a block's scale is, up to eight times that.
+    const LEAST: i32 = -1;
+    for [m, n, k] in [[256u64, 128, 512], [200, 100, 192]] {
+        for (dtype, scale_mode, block) in [
+            (MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 32),
+            (MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16),
+        ] {
+            let fp4 = dtype == MmaDType::NvFp4;
+            // The power of block `at` of a row of operand `salt`: no run of four blocks along K, nor of four rows, repeats
+            // the one before, so a scale read for the wrong block of keys or rows shows.
+            let power = |salt: usize, row: usize, at: usize| ((row * 5 + row / 4 + at * 3 + at / 4 + salt) % 4) as i32;
+            let mut upload = |salt: usize, rows: u64, values: &[i32]| {
+                // How FP4 and FP8 write 0, 1, 2 and 3.
+                let code = |value: &i32| {
+                    let (magnitudes, sign) = if fp4 { ([0, 2, 4, 5], 8) } else { ([0, 0x38, 0x40, 0x44], 0x80) };
+                    magnitudes[value.unsigned_abs() as usize] | if *value < 0 { sign } else { 0u8 }
+                };
+                let codes: Vec<u8> = values.iter().map(code).collect();
+                let (stored, codes) = if fp4 {
+                    (BufferDType::U8, codes.chunks(2).map(|pair| pair[0] | pair[1] << 4).collect())
+                } else {
+                    (BufferDType::F8E4M3Fn, codes)
+                };
+                let columns = codes.len() as u64 / rows;
+                let codes = gpu.from_host(&mut stream, stored, &[rows, columns], &codes).unwrap();
+                let blocks = k as usize / block;
+                // FP4's scales are of E4M3, and FP8's only an exponent.
+                let scale = |at| {
+                    let exponent = LEAST + power(salt, at / blocks, at % blocks);
+                    if fp4 { (exponent + 7) << 3 } else { exponent + 127 }
+                };
+                let scales: Vec<u8> = (0..rows as usize * blocks).map(|at| scale(at) as u8).collect();
+                let scales = gpu.from_host(&mut stream, BufferDType::U8, &[rows, blocks as u64], &scales).unwrap();
+                [codes, scales]
+            };
+            let (left, right) = (matrix(m, k as usize, 1), matrix(n, k as usize, 2));
+            let ([a, of_a], [b, of_b]) = (upload(1, m, &left), upload(2, n, &right));
+            let kernel = gemm_of(target, GemmPlanRequest { scale_mode, ..dense(dtype, [m, n, k]) });
+            let [y] = run(&gpu, &mut stream, &kernel, &[&a, &b, &of_a, &of_b], [&[m, n]]);
+            let scaled = |salt: usize, values: &[i32]| -> Vec<i32> {
+                let scaled = |(at, value): (usize, &i32)| value << power(salt, at / k as usize, at % k as usize / block);
+                values.iter().enumerate().map(scaled).collect()
+            };
+            let mut expected = product(&scaled(1, &left), &scaled(2, &right), k as usize);
+            expected.iter_mut().for_each(|sum| *sum *= 2f32.powi(2 * LEAST));
+            assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "{dtype:?}, {m} x {n} x {k}");
+        }
     }
 }
 
