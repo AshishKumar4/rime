@@ -122,9 +122,11 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     FIssue: FnMut(&mut Vec<String>, &str, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
+    // A ring as deep as the launch's steps where they are known (`steps`, a depth its ABI pins): slots past them would
+    // only hold the empty groups the waits count, so each wait drains more than the step it reads.
+    let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
     let prefetch_depth = stages.saturating_sub(1);
-    // Whether the loop issues the steps past those its prologue issued: never where the launch's steps are known
-    // (`steps`, a depth its ABI pins) and the prologue's reach them all.
+    // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
     let refills = |issued: u32| steps.is_none_or(|kt| kt > issued);
 
     if uses_cp_async && !uses_tma && prefetch_depth > 0 {
