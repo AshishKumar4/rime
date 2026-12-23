@@ -987,27 +987,22 @@ theorem validate_swiglu_spec_sound
         | .Err _ => True
         | .Ok p => P ∧ RowPlanOk p facts ⦄ := by
     intro sl dt P hp hdt
+    simp only [hdt]
     by_cases h0 : spec.threads_per_block = 0#u32
     · simp only [h0, ↓reduceIte, bind_ok]
-      rw [hdt, bind_ok]
       apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
       intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hp, hr⟩
     · simp only [h0, ↓reduceIte, bind_ok]
-      rw [hdt, bind_ok]
       apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
       intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hp, hr⟩
   cases hlay : spec.layout with
   | Apart =>
-    simp only [bind_ok]
-    dsimp only
-    simp only [Bool.false_eq_true, ↓reduceIte]
+    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype <;>
       exact htail .Apart _ _ (fun h => nomatch h)
         (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup]; rfl)
   | Packed =>
-    simp only [bind_ok]
-    dsimp only
-    simp only [↓reduceIte]
+    simp only [bind_ok, ↓reduceIte]
     rw [swiglu_is_mixed_eq]
     dsimp only
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype
