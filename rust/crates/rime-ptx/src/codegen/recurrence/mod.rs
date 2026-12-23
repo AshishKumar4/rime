@@ -1928,6 +1928,11 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         _ => "1, 1, 1;".into(),
     };
 
+    // The consumer warpgroups past the producer's: a chunk's state holds one m64 product of its key rows each
+    // (`derive_chunked_recurrence_resources`), every other stage one; each reads the ring's stages.
+    let cons_threads = threads_per_block - 128;
+    let cons_bar = format!("bar.sync 1, {cons_threads};");
+    let row_tiles = cons_threads / 128;
     let mut body: Vec<String> = Vec::new();
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -1937,7 +1942,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "mov.u32 %r_bh, %ctaid.y;".into(),
         format!("mov.u32 %r_csize, {};", spec.chunk_size),
         "shr.u32 %r_wg, %r_tid, 7;".into(),
-        "and.b32 %r_cons_tid, %r_tid, 127;".into(),
+        "sub.u32 %r_cons_tid, %r_tid, 128;".into(),
         "shr.u32 %r_cons_warp, %r_cons_tid, 5;".into(),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "shr.u32 %r_group, %r_lane, 2;".into(),
@@ -1986,7 +1991,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         ));
         if !grid_parallel {
             body.push(format!(
-                "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {empty_off}], 128;"
+                "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {empty_off}], {cons_threads};"
             ));
         }
     }
@@ -2124,12 +2129,12 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             true,
             smem_tri_off,
             "%r_cons_tid",
-            128,
+            cons_threads,
             "H",
         );
         body.extend([
             "fence.proxy.async.shared::cta;".into(),
-            "bar.sync 1, 128;".into(),
+            cons_bar.clone(),
         ]);
         if !grid_parallel {
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
@@ -2140,8 +2145,8 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             spec,
             smem_g_off,
             "%r_cons_tid",
-            128,
-            "bar.sync 1, 128;",
+            cons_threads,
+            &cons_bar,
             "H",
         );
         emit_apply_chunk_smem_decay(
@@ -2150,10 +2155,18 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             true,
             true,
             "%r_cons_tid",
-            128,
-            "bar.sync 1, 128;",
+            cons_threads,
+            &cons_bar,
             "H",
         );
+        if row_tiles > 1 {
+            // This warpgroup's key rows, 64 from its index's: their K columns' TMA atoms, each `C` rows deep.
+            let tile_bytes = spec.dtype.checked_tile_bytes(64).unwrap_or(128) * spec.chunk_size;
+            body.extend([
+                "shr.u32 %r_a_rows, %r_cons_tid, 7;".into(),
+                format!("mul.lo.u32 %r_a_rows, %r_a_rows, {tile_bytes};"),
+            ]);
+        }
         body.push("wgmma.fence.sync.aligned;".into());
         let b_base_reg = if loads_b { "%r_v_addr" } else { "%r_k_addr" };
         let wk_bytes = spec.dtype.checked_tile_bytes(wk).unwrap_or(16);
@@ -2183,6 +2196,9 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                 format!("add.u32 %r_step_a, %r_k_addr, {a_off};"),
                 format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
             ]);
+            if row_tiles > 1 {
+                body.push("add.u32 %r_step_a, %r_step_a, %r_a_rows;".into());
+            }
             emit_smem_desc_addr(&mut body, "%rd_da", &format!("{desc_a_base}"), "%r_step_a", "%rd_tmp");
             emit_smem_desc_addr(&mut body, "%rd_db", &format!("{desc_b_base}"), "%r_step_b", "%rd_tmp");
             body.push(format!(
@@ -2205,8 +2221,8 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             spec,
             smem_tri_off,
             "%r_cons_tid",
-            128,
-            "bar.sync 1, 128;",
+            cons_threads,
+            &cons_bar,
             "H",
         );
     }
@@ -2217,7 +2233,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "L_H_CHUNK_EXIT:".into(),
     ]);
     if spec.uses_pdl {
-        body.push("bar.sync 1, 128;".into());
+        body.push(cons_bar.clone());
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
@@ -2287,6 +2303,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                     "%r_v_addr",
                     "%r_step_a",
                     "%r_step_b",
+                    "%r_a_rows",
                     "%r_local_row",
                     "%r_local_col",
                     "%r_g_tok",
@@ -5496,6 +5513,80 @@ mod tests {
             "upper-half FP4 3D TMA Gram term missing: got L[5,3]={}",
             out[5 * 128 + 3]
         );
+    }
+
+    #[test]
+    fn chunk_state_holds_key_rows_past_one_product_on_every_family() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_f32s, run_ptx_grid};
+
+        // A chunk's state of 128 key rows: two m64 products on Hopper, a consumer warpgroup's each, and
+        // eight m16 warps under `mma.sync`, where one m64 product refused them. Over two chunks of 64
+        // tokens each chunk's stored state is `H_{c+1} = H_c + K_c^T V_c`, exact: every operand a
+        // multiple of 1/8 that bf16 holds and every partial sum float32's.
+        let (c, dk, dv, chunks) = (64usize, 128usize, 64usize, 2usize);
+        let t = c * chunks;
+        let k: Vec<f32> = (0..t * dk).map(|i| ((i / dk * 31 + i % dk * 17) % 9) as f32 / 8.0 - 0.5).collect();
+        let v: Vec<f32> = (0..t * dv).map(|i| ((i / dv * 13 + i % dv * 7) % 7) as f32 / 4.0 - 0.75).collect();
+        let mut want = vec![0.0f64; chunks * dk * dv];
+        for ch in 0..chunks {
+            for d in 0..dk {
+                for e in 0..dv {
+                    want[(ch * dk + d) * dv + e] =
+                        (0..(ch + 1) * c).map(|s| f64::from(k[s * dk + d]) * f64::from(v[s * dv + e])).sum();
+                }
+            }
+        }
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm120a] {
+            let tma = !matches!(sm, TargetSm::Sm80);
+            let kern = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                symbol: format!("rec_state_dk128_{}", sm.ptx_arch_name().unwrap()),
+                target_sm: sm,
+                stage: RecurrenceStage::InterChunkState,
+                decay: DecayKind::None,
+                delta_rule: false,
+                dtype: MmaDType::Bf16,
+                chunk_size: c as u32,
+                key_dim: dk as u32,
+                value_block: dv as u32,
+                stages: 2,
+                uses_pdl: false,
+                swizzle: if tma { SwizzleMode::B128 } else { SwizzleMode::None },
+            })
+            .unwrap_or_else(|err| panic!("{sm:?}: a chunk's state of 128 key rows must emit: {err:?}"));
+            let map = |buf: usize, cols: usize| ParamVal::Tma3d {
+                buf,
+                batches: 1,
+                rows: t as u32,
+                cols: cols as u32,
+                box_rows: c as u32,
+                box_cols: 64,
+                elem_bytes: 2,
+            };
+            let (keys, values) = if tma {
+                (("tmap_k", map(0, dk)), ("tmap_v", map(1, dv)))
+            } else {
+                (("ptr_k", ParamVal::Buf(0)), ("ptr_v", ParamVal::Buf(1)))
+            };
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [1, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    keys,
+                    values,
+                    ("ptr_g", ParamVal::Buf(2)),
+                    ("ptr_out", ParamVal::Buf(3)),
+                    ("num_chunks", ParamVal::U32(chunks as u32)),
+                ],
+                vec![bf16_bytes(&k), bf16_bytes(&v), vec![0u8; t * dk * 4], vec![0u8; chunks * dk * dv * 4]],
+            );
+            let got = read_f32s(&res.buffers[3]);
+            for (index, (&held, &exact)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(f64::from(held), exact, "{sm:?}: H[{index}] (chunk {}, key {}, value {})",
+                           index / (dk * dv), index / dv % dk, index % dv);
+            }
+        }
     }
 
     fn assert_planned_matches_emitted(
