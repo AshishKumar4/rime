@@ -44,7 +44,7 @@ use crate::codegen::gemm::plan::{
     GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{
-    build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
+    SettleStage, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::gemm::staging::{
     Coords, FETCH_LANES, ReadTile, SETTLE_THREADS, Staging, emit_issue_read_tile, emit_settle_read_tile,
@@ -1881,8 +1881,7 @@ fn build_gmm_mma_sync(
             );
         }
     };
-    let settle_ahead = (a_read.is_some() || b_read.is_some())
-        .then_some(&mut settle as &mut dyn FnMut(&mut Vec<String>, &str, &str));
+    let settle_ahead = (a_read.is_some() || b_read.is_some()).then_some(&mut settle as SettleStage<'_>);
 
     if w_uses_tma {
         body.push("mov.u32 %r_kidx, 0;".into());

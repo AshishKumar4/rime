@@ -96,6 +96,9 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
     derive_drain_chunk_cols_capped(tile_n, 32)
 }
 
+/// A stage's settle (`emit_pipelined_mma_sync_k_loop`'s `settle_ahead`): its placed tiles made at `(k, its base)`.
+pub(crate) type SettleStage<'a> = &'a mut dyn FnMut(&mut Vec<String>, &str, &str);
+
 /// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage ring K-loop shared by Ampere/Ada
 /// `cp.async`, SM120 TMA, and hybrid `cp.async` A + TMA W `mma.sync` dense and grouped kernels.
 ///
@@ -108,10 +111,10 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
 /// `%p_wait`, `%p_wrap`.
 ///
 /// `settle_ahead`, where operands are read through programs (`staging::emit_settle_read_tile`), makes a stage's
-/// placed tiles from its copies one stage ahead of its products, at `(k, its stage's base)`: the first stage's once
-/// it lands, ahead of the loop, then each next stage's while this one's run, so a stage's settle (its programs' loads
-/// among them) overlaps the products of the one before, `stages - 2` stages' copies still in flight; a ring of one
-/// stage, or a TMA one, makes them in turn before its products.
+/// placed tiles from its copies one stage ahead of its products, at `(k, its stage's base)`: step `j` of a pure
+/// `cp.async` ring settles stage `j` while the products of stage `j - 1` run, so a settle (its programs' loads among
+/// them) overlaps the products of the stage before, `stages - 2` stages' copies still in flight; a ring of one stage,
+/// or a TMA one, makes them in turn before its products.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body: &mut Vec<String>,
@@ -124,7 +127,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     tag: &str,
     mut emit_issue_stage: FIssue,
     mut emit_compute_stage: FCompute,
-    mut settle_ahead: Option<&mut dyn FnMut(&mut Vec<String>, &str, &str)>,
+    mut settle_ahead: Option<SettleStage<'_>>,
 ) where
     FIssue: FnMut(&mut Vec<String>, &str, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
@@ -155,36 +158,55 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
 
         body.push("mov.u32 %r_kidx, 0;".into());
         if let Some(settle) = settle_ahead.as_mut() {
-            // The first stage's placed tiles, once its copies land.
-            body.push(format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"));
+            // Step `j` settles stage `j` and runs the products of stage `j - 1`, settled the step before: one site
+            // settles every stage in turn, and a settle overlaps the products of the stage before. The first step
+            // waits for stage 0 alone, each after for the next stage's copies (`stages - 2` still in flight).
+            body.push(format!("L_K_LOOP_{tag}:"));
+            body.push(format!("setp.gt.u32 %p_kdone, %r_kidx, {kt_reg};"));
             body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
+            body.push("setp.eq.u32 %p_wait, %r_kidx, 0;".into());
+            body.push(format!("@!%p_wait bra L_WAIT_NEXT_{tag};"));
             body.push(format!("cp.async.wait_group {prefetch_depth};"));
+            body.push(format!("bra L_WAITED_{tag};"));
+            body.push(format!("L_WAIT_NEXT_{tag}:"));
+            body.push(format!("cp.async.wait_group {};", prefetch_depth - 1));
+            body.push(format!("L_WAITED_{tag}:"));
             body.push("bar.sync 0;".into());
             body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+            body.push(format!("setp.lt.u32 %p_pref, %r_kidx, {kt_reg};"));
+            body.push(format!("@!%p_pref bra L_SETTLED_{tag};"));
             settle(body, "%r_kidx", "%r_sbase");
+            body.push(format!("L_SETTLED_{tag}:"));
+            body.push(format!("@%p_wait bra L_STEPPED_{tag};"));
+            // Stage `j - 1`: its products, then its slot refilled with step `j - 1 + stages`.
+            body.push("setp.eq.u32 %p_wrap, %r_stage, 0;".into());
+            body.push("sub.u32 %r_pstage, %r_stage, 1;".into());
+            body.push(format!("@%p_wrap mov.u32 %r_pstage, {};", stages - 1));
+            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+            body.push("sub.u32 %r_pk, %r_kidx, 1;".into());
+            emit_compute_stage(body, "%r_pk", "%r_psbase");
+            emit_slot_release(body, false);
+            body.push(format!("add.u32 %r_pk, %r_kidx, {};", stages - 1));
+            body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
+            body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
+            emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
+            body.push(format!("L_REF_COM_{tag}:"));
+            body.push("cp.async.commit_group;".into());
+            body.push(format!("L_STEPPED_{tag}:"));
+            body.push("add.u32 %r_stage, %r_stage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+            body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+            body.push(format!("bra L_K_LOOP_{tag};"));
+            body.push(format!("L_K_DONE_{tag}:"));
+            return;
         }
         body.push(format!("L_K_LOOP_{tag}:"));
         body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {kt_reg};"));
         body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        if let Some(settle) = settle_ahead.as_mut() {
-            // The next stage's copies landed, and this one's placed tiles, made a stage ago, shown to every thread
-            // by this barrier; the next stage's placed tiles made while this one's products run.
-            body.push(format!("cp.async.wait_group {};", prefetch_depth - 1));
-            body.push("bar.sync 0;".into());
-            body.push("add.u32 %r_pk, %r_kidx, 1;".into());
-            body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
-            body.push(format!("@!%p_pref bra L_SETTLED_{tag};"));
-            body.push("add.u32 %r_pstage, %r_stage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
-            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
-            settle(body, "%r_pk", "%r_psbase");
-            body.push(format!("L_SETTLED_{tag}:"));
-        } else {
-            body.push(format!("cp.async.wait_group {prefetch_depth};"));
-            body.push("bar.sync 0;".into());
-        }
+        body.push(format!("cp.async.wait_group {prefetch_depth};"));
+        body.push("bar.sync 0;".into());
         emit_compute_stage(body, "%r_kidx", "%r_sbase");
         emit_slot_release(body, false);
         body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));

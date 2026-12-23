@@ -21,9 +21,10 @@ if [ -f .scratch/lean ]; then
   if ! compgen -G "$HOME/.cache/dew/verify/aeneas-build-*/aeneas" >/dev/null; then
     sudo apt-get update && sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
   fi
-  step "lean" sh tools/aeneas_lean.sh
   sh tools/aeneas_lean.sh --write > /dev/null 2>&1 || true
   git diff -- rust/lean/Generated > .scratch/out/extracted.patch
   git diff --stat -- rust/lean/Generated
+  sed 's/^/EXTRACTED /' .scratch/out/extracted.patch
+  step "lean" sh tools/aeneas_lean.sh
 fi
 exit $status

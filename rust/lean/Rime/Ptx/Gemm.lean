@@ -4696,6 +4696,13 @@ private theorem stages_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     step as ⟨t, ht⟩
     cases t <;> simp_all
 
+/-- `packed_bytes` never panics: its groups' words and bytes are counted in checked arithmetic. -/
+@[step]
+private theorem packed_bytes_spec (groups words : Std.U32) :
+    codegen.gemm.plan.packed_bytes groups words ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.packed_bytes
+  step*
+
 /-- `RawOperand.row_bytes` never panics: a packed row's groups and words are counted in checked arithmetic, a
 group of no depths holding none. -/
 @[step]
@@ -4770,6 +4777,11 @@ private theorem raw_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
         simp only [try_branch_ok, bind_ok, lift]
         split <;> simp only [WP.spec_ok]
     · simp only [↓reduceIte, WP.spec_ok]
+
+@[step]
+private theorem mma_dtype_eq_spec (a b : codegen.ir.MmaDType) :
+    codegen.ir.MmaDType.Insts.CoreCmpPartialEqMmaDType.eq a b ⦃ _ => True ⦄ := by
+  simp [codegen.ir.MmaDType.Insts.CoreCmpPartialEqMmaDType.eq, WP.spec_ok]
 
 @[step]
 private theorem gemm_raw_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
