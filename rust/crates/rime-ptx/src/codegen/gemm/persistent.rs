@@ -1426,6 +1426,7 @@ fn build_stage4_mma_sync(
     );
 
     let mut body = Vec::with_capacity(448);
+    let mut rings = Vec::new();
     body.push("// Stage 4 Ampere/Ada/SM120 persistent planar-snake mma.sync GEMM".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -1877,7 +1878,7 @@ fn build_stage4_mma_sync(
         body.push("bra L_WS_CK;".into());
         body.push("L_WS_CK_DONE:".into());
     } else {
-        emit_pipelined_mma_sync_k_loop(
+        rings.push(emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
             true,
@@ -1956,7 +1957,7 @@ fn build_stage4_mma_sync(
                 }
             },
             emit_compute_stage,
-        );
+        ));
     }
 
     // Bounds-checked fused epilogue for `mma.sync.m16n8`.
@@ -2305,7 +2306,7 @@ fn build_stage4_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 

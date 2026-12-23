@@ -96,6 +96,18 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
     derive_drain_chunk_cols_capped(tile_n, 32)
 }
 
+/// What a Mode B ring printed, which its kernel's body checks its sync ops against (`sync_check::check_ring`): the
+/// labels its `tag` names, its depth (`stages`, once the launch's steps cap it), whether its stages arrive as
+/// `cp.async` groups, as TMA transactions on the 8-byte mbarriers from `bars`, or both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RingSkeleton {
+    pub tag: String,
+    pub stages: u32,
+    pub cp_async: bool,
+    pub tma: bool,
+    pub bars: String,
+}
+
 /// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage ring K-loop shared by Ampere/Ada
 /// `cp.async`, SM120 TMA, and hybrid `cp.async` A + TMA W `mma.sync` dense and grouped kernels.
 ///
@@ -118,7 +130,8 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     tag: &str,
     mut emit_issue_stage: FIssue,
     mut emit_compute_stage: FCompute,
-) where
+) -> RingSkeleton
+where
     FIssue: FnMut(&mut Vec<String>, &str, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
@@ -126,6 +139,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     // only hold the empty groups the waits count, so each wait drains more than the step it reads.
     let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
     let prefetch_depth = stages.saturating_sub(1);
+    let ring = RingSkeleton { tag: tag.into(), stages, cp_async: uses_cp_async, tma: uses_tma, bars: bars_reg.into() };
     // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
     let refills = |issued: u32| steps.is_none_or(|kt| kt > issued);
 
@@ -174,7 +188,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push(format!("bra L_K_LOOP_{tag};"));
         body.push(format!("L_K_DONE_{tag}:"));
-        return;
+        return ring;
     }
 
     if prefetch_depth > 0 {
@@ -274,6 +288,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
     body.push(format!("bra L_K_LOOP_{tag};"));
     body.push(format!("L_K_DONE_{tag}:"));
+    ring
 }
 
 /// Emits coalesced 16-byte `st.global.v4` stores (or 8-byte `st.global.v2.b32` for 8-col `F8E4M3`,

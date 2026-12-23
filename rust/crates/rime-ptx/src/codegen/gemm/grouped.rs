@@ -1630,6 +1630,7 @@ fn build_gmm_mma_sync(
     let warp_n_bytes = warp_n * atom_bytes_w;
 
     let mut body = Vec::with_capacity(440);
+    let mut rings = Vec::new();
     body.push("// Stage 4 Ampere/Ada/SM120 MoE ragged grouped GEMM (gmm)".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -2132,7 +2133,7 @@ fn build_gmm_mma_sync(
         body.push("bra L_WS_CK;".into());
         body.push("L_WS_CK_DONE:".into());
     } else {
-        emit_pipelined_mma_sync_k_loop(
+        rings.push(emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
             true,
@@ -2143,7 +2144,7 @@ fn build_gmm_mma_sync(
             "GM",
             &mut issue_stage,
             emit_compute_stage,
-        );
+        ));
     }
 
     // Ragged-bounded epilogue (`row < gend && col < ldo`).
@@ -2611,7 +2612,7 @@ fn build_gmm_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
@@ -2731,6 +2732,7 @@ fn build_gmm_weight_only_mxfp8(
     };
 
     let mut body = Vec::with_capacity(512);
+    let mut rings = Vec::new();
     body.push("// Stage 4 Skinny BLOCK_M=16 W8A16 OCP MXFP8 grouped GEMM (mxfp8_w)".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -2861,7 +2863,7 @@ fn build_gmm_weight_only_mxfp8(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
-    emit_pipelined_mma_sync_k_loop(
+    rings.push(emit_pipelined_mma_sync_k_loop(
         &mut body,
         stages,
         true,
@@ -3017,7 +3019,7 @@ fn build_gmm_weight_only_mxfp8(
                 }
             }
         },
-    );
+    ));
 
     // Ragged-bounded epilogue (`row < gend && col < ldo`).
     body.push("add.u32 %r_gr0, %r_arow, %r_grp;".into());
@@ -3166,7 +3168,7 @@ fn build_gmm_weight_only_mxfp8(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
