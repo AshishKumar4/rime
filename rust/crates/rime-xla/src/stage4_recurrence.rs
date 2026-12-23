@@ -32,7 +32,7 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::plan::GateActivation;
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
@@ -47,28 +47,16 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for encoded Stage 4 recurrence step/backward/conv1d plans (`"RXR4"`).
 pub const MAGIC_STAGE4_RECURRENCE_PLAN: &[u8; 4] = b"RXR4";
 
-pub const COMPOSITE_RECURRENCE_STEP: &str = "rime.recurrence_step";
-pub const COMPOSITE_RECURRENCE_STEP_POOL: &str = "rime.recurrence_step_pool";
-pub const COMPOSITE_RECURRENCE_STEP_STAGED: &str = "rime.recurrence_step_staged";
-pub const COMPOSITE_RECURRENCE_BWD: &str = "rime.recurrence_bwd";
-pub const COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH: &str = "rime.recurrence_chunk_bwd_dq_dh";
-pub const COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY: &str = "rime.recurrence_chunk_bwd_wy_key";
-pub const COMPOSITE_DEPTHWISE_CONV1D_FWD: &str = "rime.depthwise_conv1d_fwd";
-pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
+pub use crate::schema::{
+    COMPOSITE_DEPTHWISE_CONV1D_BWD, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_BWD,
+    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+    COMPOSITE_RECURRENCE_STEP, COMPOSITE_RECURRENCE_STEP_POOL, COMPOSITE_RECURRENCE_STEP_STAGED,
+};
 
 /// Returns whether `composite_name` belongs to the Stage 4 recurrence step/backward/conv1d family.
 pub fn is_stage4_recurrence_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_RECURRENCE_STEP
-            | COMPOSITE_RECURRENCE_STEP_POOL
-            | COMPOSITE_RECURRENCE_STEP_STAGED
-            | COMPOSITE_RECURRENCE_BWD
-            | COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH
-            | COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY
-            | COMPOSITE_DEPTHWISE_CONV1D_FWD
-            | COMPOSITE_DEPTHWISE_CONV1D_BWD
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::RecurrenceStep)
 }
 
 /// Canonical schedule kinds carried by `RXR4` (`Stage4RecurrencePlan`).
@@ -964,6 +952,7 @@ impl Stage4RecurrencePlan {
 fn build_recurrence_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
+    results_optional: bool,
 ) -> Result<Result<(Stage4RecurrencePlan, bool), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let kind = match req.composite_name.as_str() {
@@ -1210,10 +1199,14 @@ fn build_recurrence_plan(
                 });
             }
             let out_dtype = if has_output {
-                let Some(dt) = req.results.first().and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
-                    return Ok(Err("unsupported out dtype for rime.recurrence_step_staged".into()));
-                };
-                dt
+                if results_optional && req.results.is_empty() {
+                    io_dtype
+                } else {
+                    let Some(dt) = req.results.first().and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
+                        return Ok(Err("unsupported out dtype for rime.recurrence_step_staged".into()));
+                    };
+                    dt
+                }
             } else {
                 io_dtype
             };
@@ -1491,33 +1484,50 @@ fn build_recurrence_plan(
                     req.composite_name
                 )));
             };
-            // A backward's output gradients are every operand between the taps and its options (bias, `state_in`,
-            // the `state_out` cotangent, `valid`, `documents`), however many pieces it names.
-            let options = [has_bias, has_state_in, has_state_out, has_valid, has_documents];
-            let options = options.into_iter().filter(|on| *on).count();
-            let outputs = if forward {
-                req.results.get(..req.results.len().saturating_sub(usize::from(has_state_out)))
+            // A forward stating no results (their dims inferred, `results_optional`) is one piece of every channel,
+            // normalized over its one `piece_heads` where it names one. Else a conv's pieces are its forward's
+            // results before `state_out`, or its backward's output gradients after the taps (every operand between
+            // the taps and its options: bias, `state_in`, the `state_out` cotangent, `valid`, `documents`), each
+            // its width and dtype, however many it names.
+            let pieces = if forward && results_optional && req.results.is_empty() {
+                match heads.as_deref() {
+                    None => vec![ConvPiece { width: channels, head: 0, out_dtype: io_dtype }],
+                    Some(&[head]) => vec![ConvPiece { width: channels, head, out_dtype: io_dtype }],
+                    Some(heads) => {
+                        return Ok(Err(format!(
+                            "rime.depthwise_conv1d_fwd with {} piece_heads requires explicit results",
+                            heads.len()
+                        )));
+                    }
+                }
             } else {
-                req.operands.len().checked_sub(2 + options).and_then(|count| req.operands.get(2..2 + count))
+                let options = [has_bias, has_state_in, has_state_out, has_valid, has_documents];
+                let options = options.into_iter().filter(|on| *on).count();
+                let outputs = if forward {
+                    req.results.get(..req.results.len().saturating_sub(usize::from(has_state_out)))
+                } else {
+                    req.operands.len().checked_sub(2 + options).and_then(|count| req.operands.get(2..2 + count))
+                };
+                let outputs = outputs.unwrap_or_default();
+                let heads = heads.unwrap_or_else(|| vec![0; outputs.len()]);
+                if outputs.is_empty() || heads.len() != outputs.len() {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: format!("{} pieces of {} piece_heads", outputs.len(), heads.len()),
+                    });
+                }
+                let mut pieces = Vec::with_capacity(outputs.len());
+                for (output, head) in outputs.iter().zip(heads) {
+                    let (3, Some(out_dtype)) = (output.dims.len(), wire_dtype_to_io_dtype(output.dtype)) else {
+                        return Ok(Err(format!("{} piece {output:?} is no [B, T, width] tensor", req.composite_name)));
+                    };
+                    let Ok(width) = positive_u32_dim(output.dims[2], "piece width") else {
+                        return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
+                    };
+                    pieces.push(ConvPiece { width, head, out_dtype });
+                }
+                pieces
             };
-            let outputs = outputs.unwrap_or_default();
-            let heads = heads.unwrap_or_else(|| vec![0; outputs.len()]);
-            if outputs.is_empty() || heads.len() != outputs.len() {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: format!("{} pieces of {} piece_heads", outputs.len(), heads.len()),
-                });
-            }
-            let mut pieces = Vec::with_capacity(outputs.len());
-            for (output, head) in outputs.iter().zip(heads) {
-                let (3, Some(out_dtype)) = (output.dims.len(), wire_dtype_to_io_dtype(output.dtype)) else {
-                    return Ok(Err(format!("{} piece {output:?} is no [B, T, width] tensor", req.composite_name)));
-                };
-                let Ok(width) = positive_u32_dim(output.dims[2], "piece width") else {
-                    return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
-                };
-                pieces.push(ConvPiece { width, head, out_dtype });
-            }
             // The taps and bias as they are held, widened in the launch: the taps the second operand, the bias the
             // first after a backward's output gradients.
             let dtype_at = |at: usize| req.operands.get(at).and_then(|tensor| wire_dtype_to_io_dtype(tensor.dtype));
@@ -1582,19 +1592,26 @@ enum Stage4RecurrenceSpec {
 /// Plans one Stage 4 recurrence step, reverse backward, or causal depthwise conv1d composite
 /// inside XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_recurrence_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_stage4_recurrence_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let (plan, inplace) = match build_recurrence_plan(req, target_sm)? {
+    let (plan, inplace) = match build_recurrence_plan(req, target_sm, results_optional)? {
         Ok(planned) => planned,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     if matches!(plan.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd) {
         let planned = match plan.plan_conv_backward() {
             Ok(planned) => planned,
             Err(EmitError::Plan(reason)) => {
-                return Ok(PlanOutcome::Declined(format!(
+                return Ok(PlanResult::declined(format!(
                     "Stage 4 {} kernel rejected: {reason}",
                     plan.composite_name()
                 )));
@@ -1625,12 +1642,13 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
             plan.encode()?,
             b"rime.xla.plan.stage4_recurrence.v1",
             plan.composite_name(),
+            results_optional,
         );
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason}",
                 plan.composite_name()
             )));
@@ -1647,7 +1665,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         }
     }
     if req.has_inplace_accumulator && output_aliases.is_empty() {
-        return Ok(PlanOutcome::Declined(format!(
+        return Ok(PlanResult::declined(format!(
             "in-place state aliasing unsupported for {} with current launch plan",
             plan.composite_name()
         )));
@@ -1663,6 +1681,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         backend_config,
         b"rime.xla.plan.stage4_recurrence.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
