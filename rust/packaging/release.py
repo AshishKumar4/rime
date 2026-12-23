@@ -116,7 +116,8 @@ int main(int argc, char** argv) {
   creq.results = req.results;
   rime::xla_wire::CompileKernelResponse kresp;
   assert(rime::xla_wire::CompileKernel(api, creq, kresp, err) == RIME_XLA_STATUS_OK);
-  assert(!kresp.entry_symbol.empty() && !kresp.payload_bytes.empty());
+  assert(kresp.launches.size() == 1);
+  assert(!kresp.launches[0].entry_symbol.empty() && !kresp.launches[0].payload_bytes.empty());
 
   rime::xla_wire::RegionPlanRequest rows_req;
   rows_req.composite_name = "rime.swiglu";
@@ -134,9 +135,10 @@ int main(int argc, char** argv) {
   rows_creq.results = rows_req.results;
   rime::xla_wire::CompileKernelResponse rows_kresp;
   assert(rime::xla_wire::CompileKernel(api, rows_creq, rows_kresp, err) == RIME_XLA_STATUS_OK);
-  assert(rows_kresp.arg_bindings.size() == 4);
+  assert(rows_kresp.launches.size() == 1);
+  assert(rows_kresp.launches[0].arg_bindings.size() == 4);
 
-  std::cout << "RIME_XLA_DLOPEN_OK:" << kresp.entry_symbol << "\n";
+  std::cout << "RIME_XLA_DLOPEN_OK:" << kresp.launches[0].entry_symbol << "\n";
   return 0;
 }
 """
@@ -175,7 +177,8 @@ int main() {
   creq.results = req.results;
   rime::xla_wire::CompileKernelResponse kresp;
   assert(rime::xla_wire::CompileKernel(creq, kresp, err) == RIME_XLA_STATUS_OK);
-  assert(!kresp.entry_symbol.empty() && !kresp.payload_bytes.empty());
+  assert(kresp.launches.size() == 1);
+  assert(!kresp.launches[0].entry_symbol.empty() && !kresp.launches[0].payload_bytes.empty());
 
   rime::xla_wire::RegionPlanRequest rows_req;
   rows_req.composite_name = "rime.swiglu";
@@ -193,11 +196,12 @@ int main() {
   rows_creq.results = rows_req.results;
   rime::xla_wire::CompileKernelResponse rows_kresp;
   assert(rime::xla_wire::CompileKernel(rows_creq, rows_kresp, err) == RIME_XLA_STATUS_OK);
-  assert(rows_kresp.arg_bindings.size() == 4);
-  assert(rows_kresp.arg_bindings[2].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
-  assert(rows_kresp.arg_bindings[2].value == 64);
-  assert(rows_kresp.arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
-  assert(rows_kresp.arg_bindings[3].value == 128);
+  assert(rows_kresp.launches.size() == 1);
+  assert(rows_kresp.launches[0].arg_bindings.size() == 4);
+  assert(rows_kresp.launches[0].arg_bindings[2].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(rows_kresp.launches[0].arg_bindings[2].value == 64);
+  assert(rows_kresp.launches[0].arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(rows_kresp.launches[0].arg_bindings[3].value == 128);
 
   rime::xla_wire::RegionPlanRequest bq_req;
   bq_req.composite_name = "rime.block_quantize";
@@ -218,11 +222,12 @@ int main() {
   bq_creq.results = bq_req.results;
   rime::xla_wire::CompileKernelResponse bq_kresp;
   assert(rime::xla_wire::CompileKernel(bq_creq, bq_kresp, err) == RIME_XLA_STATUS_OK);
-  assert(bq_kresp.arg_bindings.size() == 5);
-  assert(bq_kresp.arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
-  assert(bq_kresp.arg_bindings[3].value == 128);
-  assert(bq_kresp.arg_bindings[4].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
-  assert(bq_kresp.arg_bindings[4].value == 256);
+  assert(bq_kresp.launches.size() == 1);
+  assert(bq_kresp.launches[0].arg_bindings.size() == 5);
+  assert(bq_kresp.launches[0].arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(bq_kresp.launches[0].arg_bindings[3].value == 128);
+  assert(bq_kresp.launches[0].arg_bindings[4].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(bq_kresp.launches[0].arg_bindings[4].value == 256);
 
   rime::xla_wire::RegionPlanRequest attn_req;
   attn_req.composite_name = "rime.attention";
@@ -254,13 +259,14 @@ int main() {
   attn_creq.results = attn_req.results;
   rime::xla_wire::CompileKernelResponse attn_kresp;
   assert(rime::xla_wire::CompileKernel(attn_creq, attn_kresp, err) == RIME_XLA_STATUS_OK);
-  assert(attn_kresp.tma_descriptors.size() == 3);
-  assert(attn_kresp.tma_descriptors[0].rank == 3);
-  assert(attn_kresp.tma_descriptors[0].element_byte_width == 2);
-  assert(attn_kresp.tma_descriptors[0].global_dims[0] == 64);
-  assert(attn_kresp.tma_descriptors[0].global_dims[1] == 256);
-  assert(attn_kresp.tma_descriptors[0].global_dims[2] == 4);
-  std::cout << "RIME_XLA_SMOKE_OK:" << kresp.entry_symbol << "\n";
+  assert(attn_kresp.launches.size() == 1);
+  assert(attn_kresp.launches[0].tma_descriptors.size() == 3);
+  assert(attn_kresp.launches[0].tma_descriptors[0].rank == 3);
+  assert(attn_kresp.launches[0].tma_descriptors[0].element_byte_width == 2);
+  assert(attn_kresp.launches[0].tma_descriptors[0].global_dims[0] == 64);
+  assert(attn_kresp.launches[0].tma_descriptors[0].global_dims[1] == 256);
+  assert(attn_kresp.launches[0].tma_descriptors[0].global_dims[2] == 4);
+  std::cout << "RIME_XLA_SMOKE_OK:" << kresp.launches[0].entry_symbol << "\n";
   return 0;
 }
 """

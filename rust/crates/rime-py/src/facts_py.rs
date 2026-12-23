@@ -2171,6 +2171,12 @@ impl PyResidualCalibrator {
         Ok(Self { inner })
     }
 
+    /// The calibration Rime ships, which its planners quote launch plans by.
+    #[staticmethod]
+    fn shipped() -> Self {
+        Self { inner: rime_facts::quote::shipped().clone() }
+    }
+
     #[staticmethod]
     fn pure_physics() -> Self {
         Self {
