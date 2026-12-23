@@ -397,10 +397,24 @@ pub fn emit_attention_ptx(
 }
 
 /// Emits FlashAttention PTX planned for the device `facts` describe.
-pub fn emit_attention_ptx_with_facts(
+/// Emission-free Stage 4 prefill attention plan carrying legalized ISA metadata and formal ABI.
+#[derive(Debug, Clone)]
+pub struct PlannedAttentionKernel {
+    pub isa_plan: LegalizedIsaPlan,
+    pub formal_abi: crate::codegen::abi::FormalKernelAbi,
+    pub smem_bytes: u32,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub uses_tma: bool,
+    pub normalized_spec: AttentionCodegenSpec,
+}
+
+/// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
+/// without generating or verifying PTX text.
+pub fn plan_attention_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, EmitError<AttentionPlanError>> {
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
@@ -440,45 +454,80 @@ pub fn emit_attention_ptx_with_facts(
     } else {
         spec.swizzle
     };
-    let spec = &AttentionCodegenSpec { stages: spec.stages.min(spec.most_tiles()), swizzle, ..spec.clone() };
-    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
+    let normalized_spec = AttentionCodegenSpec {
+        stages: spec.stages.min(spec.most_tiles()),
+        swizzle,
+        ..spec.clone()
+    };
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq)
+        && normalized_spec.cluster_ctas > 1
+    {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
-                ctas: spec.cluster_ctas,
+                ctas: normalized_spec.cluster_ctas,
                 max: 1,
             },
         )
         .into());
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
-        spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
+        normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
     // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
     // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(spec.direction, AttentionDirection::Forward)
+        && matches!(normalized_spec.direction, AttentionDirection::Forward)
     {
-        align_up(spec.block_kv, spec.dtype.tcgen05_k())
+        align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
     } else {
-        spec.block_kv
+        normalized_spec.block_kv
     };
     let pv_req = IsaRequest {
-        tile_n: spec.value_dim,
+        tile_n: normalized_spec.value_dim,
         tile_k: pv_k,
         ..req
     };
     legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
-    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) {
-        for width in [spec.head_dim, spec.value_dim] {
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
+        for width in [normalized_spec.head_dim, normalized_spec.value_dim] {
             let dk_dv_req = IsaRequest {
-                tile_m: spec.block_kv,
+                tile_m: normalized_spec.block_kv,
                 tile_n: width,
-                tile_k: spec.block_q,
+                tile_k: normalized_spec.block_q,
                 ..req
             };
-            legalize_nvidia_request_with_facts(dk_dv_req, facts).map_err(AttentionPlanError::Legalize)?;
+            legalize_nvidia_request_with_facts(dk_dv_req, facts)
+                .map_err(AttentionPlanError::Legalize)?;
         }
     }
+    let formal_abi = build_attention_formal_abi(
+        &normalized_spec,
+        &plan,
+        smem_bytes,
+        threads_per_block,
+        uses_tma,
+    )
+    .map_err(EmitError::<AttentionPlanError>::Internal)?;
+    Ok(PlannedAttentionKernel {
+        isa_plan: plan,
+        formal_abi,
+        smem_bytes,
+        tmem_columns,
+        threads_per_block,
+        uses_tma,
+        normalized_spec,
+    })
+}
+
+pub fn emit_attention_ptx_with_facts(
+    spec: &AttentionCodegenSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_attention_with_facts(spec, facts)?;
+    let spec = &planned.normalized_spec;
+    let plan = planned.isa_plan;
+    let tmem_columns = planned.tmem_columns;
+    let threads_per_block = planned.threads_per_block;
 
     let kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
@@ -507,19 +556,11 @@ pub fn emit_attention_ptx_with_facts(
         }
     };
 
-    let formal_abi = build_attention_formal_abi(
-        spec,
-        &plan,
-        smem_bytes,
-        threads_per_block,
-        uses_tma,
-    )
-    .map_err(EmitError::<AttentionPlanError>::Internal)?;
     let emitter = match spec.direction {
         AttentionDirection::Forward => Emitter::AttentionForward,
         AttentionDirection::BackwardDkvDq => Emitter::AttentionBackward,
     };
-    certify_kernel(emitter, facts, plan, tmem_columns, kernel, formal_abi)
+    certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
 fn build_attention_formal_abi(
