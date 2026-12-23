@@ -20,8 +20,8 @@ use rime_ptx::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask,
-    AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface,
+    InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -228,6 +228,16 @@ fn codegen_emit_gemm_ptx<'py>(
     softcap=false,
     gqa_ratio=1,
     swizzle="b128",
+    value_dim=None,
+    layout="bhsd",
+    heads=1,
+    spans=None,
+    span_ids=false,
+    span_bits=false,
+    initial=None,
+    values_in_key=false,
+    accurate=false,
+    dq_only=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -249,7 +259,40 @@ fn codegen_emit_attention_ptx<'py>(
     softcap: bool,
     gqa_ratio: u32,
     swizzle: &str,
+    value_dim: Option<u32>,
+    layout: &str,
+    heads: u32,
+    spans: Option<u32>,
+    span_ids: bool,
+    span_bits: bool,
+    initial: Option<&str>,
+    values_in_key: bool,
+    accurate: bool,
+    dq_only: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if spans.is_none() && (span_ids || span_bits) {
+        return Err(val_err("span_ids and span_bits describe spans: set spans"));
+    }
+    let surface = AttentionSurface {
+        layout: match layout {
+            "bhsd" => AttentionLayout::Bhsd,
+            "bshd" => AttentionLayout::Bshd,
+            other => return Err(val_err(format!("unknown attention layout {other:?}"))),
+        },
+        heads,
+        spans: spans.map(|runs| KeySpans { runs, ids: span_ids, bits: span_bits }),
+        initial: match initial {
+            None => None,
+            Some("sinks_head") => Some(InitialState::Sinks { per_query: false }),
+            Some("sinks_query") => Some(InitialState::Sinks { per_query: true }),
+            Some("carried") => Some(InitialState::Carried { values: false }),
+            Some("carried_values") => Some(InitialState::Carried { values: true }),
+            Some(other) => return Err(val_err(format!("unknown attention initial state {other:?}"))),
+        },
+        values_in_key,
+        accurate,
+        dq_only,
+    };
     let dir = match direction {
         "forward" | "fwd" => AttentionDirection::Forward,
         "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
@@ -267,6 +310,7 @@ fn codegen_emit_attention_ptx<'py>(
         block_q,
         block_kv,
         head_dim,
+        value_dim: value_dim.unwrap_or(head_dim),
         stages,
         cluster_ctas,
         allow_nonportable_cluster,
@@ -276,6 +320,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
+        surface,
     };
     let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
     kernel_to_py(py, &generated)
