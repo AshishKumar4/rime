@@ -297,6 +297,13 @@ jobs:
           assert type(target).__module__ == "rime._rime"
           assert pickle.loads(pickle.dumps(target)) == target
           assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx_text"]
+          # Every public name has its sources' digest, and nothing else has one.
+          import importlib.resources, json
+          parts = json.loads((importlib.resources.files("rime") / "parts.json").read_text())
+          public = {name for module in (rime, rime._rime) for name in dir(module) if not name.startswith("_")}
+          bundled = (Path(rime.__file__).parent / "librime_xla.so").is_file()
+          assert parts["format"] == 1 and set(parts["files"]) == ({"librime_xla.so"} if bundled else set())
+          assert set(parts["names"]) == public, sorted(set(parts["names"]) ^ public)
           plan_ok = rime.codegen_plan_xla_composite(
               "sm_103a", "rime.row_norm_fwd",
               [("bf16", [64, 128]), ("bf16", [128])], [("bf16", [64, 128]), ("f32", [64])],

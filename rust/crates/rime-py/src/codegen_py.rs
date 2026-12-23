@@ -4,7 +4,7 @@
 //! - Pure-safe TMA 2D tiled descriptor derivation & validation (never exporting pointer-bound maps)
 //! - Pure-safe NVIDIA ISA request legalizer
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString};
 
@@ -79,10 +79,7 @@ use rime_ptx::codegen::tma::{
     TmaOobFill, TmaSwizzle, TmaTiledSpec, derive_tma_2d_plan_with_swizzle,
     derive_tma_3d_plan_with_swizzle, encode_buffer_contracts, encode_param_bindings,
 };
-
-fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
+use crate::errors::val_err;
 
 /// A request the planner rejects is the caller's `ValueError`; a kernel Rime's own audit rejects is a
 /// defect in Rime, raised as `RuntimeError` so no caller falls back over it.
