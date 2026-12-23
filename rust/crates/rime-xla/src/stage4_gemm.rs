@@ -3152,6 +3152,7 @@ mod tests {
                 has_inplace_accumulator: false,
             },
             TargetSm::Sm103a,
+            false,
         )
         .unwrap();
         assert!(bad_layout.is_err());
