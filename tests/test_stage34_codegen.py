@@ -1054,11 +1054,17 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
     )
     assert plan_mrg["kv_splits"] == plan_dec["kv_splits"]
-    assert plan_mrg["smem_bytes"] == 4 * plan_mrg["kv_splits"]
+    # A weight a part and the carried values', in 16-byte units.
+    assert plan_mrg["smem_bytes"] == (4 * (plan_mrg["kv_splits"] + 1) + 15) // 16 * 16
 
+    # The split decodes on the forward and leaves its sinks to the merge.
+    with pytest.raises(ValueError):
+        rime.codegen_emit_flash_decode_ptx(
+            "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16, has_sinks=True,
+        )
     split_gen = rime.codegen_emit_flash_decode_ptx(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
-        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
     )
     merge_gen = rime.codegen_emit_flash_decode_ptx(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, merge=True, page_size=16,

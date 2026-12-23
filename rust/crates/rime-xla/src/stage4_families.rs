@@ -8,14 +8,14 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Dropout, InitialState, KeySpans, PrefillTileConfig,
-    Rounds, derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
+    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, KeyCache, KeySpans, Pages, PrefillTileConfig, Sinks,
+    Rounds, decode_runs_on_forward, derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::NvidiaIsaFamily;
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, isa_family_for};
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
@@ -39,7 +39,7 @@ use crate::stage4_bridge::{
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -123,17 +123,17 @@ fn parse_attention_surface(
     if !spans && (runs != 1 || ids || bits) {
         return Ok(Err("rime.attention runs, ids and bits describe spans: set spans".into()));
     }
-    let sinks = attrs.take_str("sinks")?;
-    let carried = attrs.take_str("initial")?;
-    let initial = match (sinks, carried) {
-        (None, None) => None,
-        (Some("head"), None) => Some(InitialState::Sinks { per_query: false }),
-        (Some("query"), None) => Some(InitialState::Sinks { per_query: true }),
-        (None, Some("carried")) => Some(InitialState::Carried { values: false }),
-        (None, Some("carried_values")) => Some(InitialState::Carried { values: true }),
-        (sinks, carried) => {
-            return Ok(Err(format!("unsupported attention initial state: sinks {sinks:?}, initial {carried:?}")));
-        }
+    let sinks = match attrs.take_str("sinks")? {
+        None => None,
+        Some("head") => Some(Sinks::Head),
+        Some("query") => Some(Sinks::Query),
+        Some(other) => return Ok(Err(format!("unsupported attention sinks {other:?}"))),
+    };
+    let carried = match attrs.take_str("initial")? {
+        None => None,
+        Some("carried") => Some(Carried { values: false }),
+        Some("carried_values") => Some(Carried { values: true }),
+        Some(other) => return Ok(Err(format!("unsupported attention initial state {other:?}"))),
     };
     let values_in_key = match attrs.take_str("values")? {
         None | Some("value") => false,
@@ -146,7 +146,7 @@ fn parse_attention_surface(
         Some("dq") if !forward => true,
         Some(other) => return Ok(Err(format!("unsupported attention grads {other:?} for {direction:?}"))),
     };
-    if !forward && initial.is_some() {
+    if !forward && (sinks.is_some() || carried.is_some()) {
         return Ok(Err("a backward takes no initial state: its LSE holds it".into()));
     }
     let bias = match attrs.take_str("bias")? {
@@ -174,7 +174,9 @@ fn parse_attention_surface(
         layout,
         heads,
         spans: spans.then_some(KeySpans { runs, ids, bits }),
-        initial,
+        sinks,
+        carried,
+        cache: None,
         values_in_key,
         accurate,
         dq_only,
@@ -264,6 +266,10 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     if direction == AttentionDirection::BackwardDkvDq {
         count += 4 + usize::from(surface.fill);
     }
+    // A cache's lengths, before the spans, and its table or sources after them.
+    if let Some(cache) = surface.cache {
+        count += 1 + usize::from(cache.pages.is_some() || cache.sources);
+    }
     if let Some(spans) = surface.spans {
         count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
     }
@@ -273,11 +279,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
         count += 3 + usize::from(dropout.queries) + usize::from(dropout.keys);
     }
     count += usize::from(surface.query_scales) + usize::from(surface.key_scales);
-    count += match surface.initial {
-        None => 0,
-        Some(InitialState::Sinks { .. }) => 1,
-        Some(InitialState::Carried { values }) => 2 + usize::from(values),
-    };
+    count += usize::from(surface.sinks.is_some()) + surface.carried.map_or(0, |carried| 2 + usize::from(carried.values));
     if surface.bias_grads {
         count += terms;
     }
@@ -341,7 +343,10 @@ fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv
 }
 
 /// `surface` on the wire, after the plan's fixed fields.
-fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
+/// Encodes `surface` as a v4 plan holds it: its starting state in one byte (none, sinks of each head or query, a carried
+/// state with or without values, then those of sinks beside a carried state), whose high bit says that the plan's
+/// extensions follow it (`encode_attention_extensions`), which the cache is one of.
+fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extended: bool) {
     out.push(match surface.layout {
         AttentionLayout::Bhsd => 0,
         AttentionLayout::Bshd => 1,
@@ -354,13 +359,16 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
             out.extend_from_slice(&spans.runs.to_le_bytes());
         }
     }
-    out.push(match surface.initial {
-        None => 0,
-        Some(InitialState::Sinks { per_query: false }) => 1,
-        Some(InitialState::Sinks { per_query: true }) => 2,
-        Some(InitialState::Carried { values: false }) => 3,
-        Some(InitialState::Carried { values: true }) => 4,
-    });
+    let start: u8 = match (surface.sinks, surface.carried) {
+        (None, None) => 0,
+        (Some(Sinks::Head), None) => 1,
+        (Some(Sinks::Query), None) => 2,
+        (None, Some(Carried { values: false })) => 3,
+        (None, Some(Carried { values: true })) => 4,
+        (Some(Sinks::Head), Some(Carried { values })) => 5 + u8::from(values),
+        (Some(Sinks::Query), Some(Carried { values })) => 7 + u8::from(values),
+    };
+    out.push(start | (u8::from(extended) << 7));
     out.push(
         u8::from(surface.values_in_key)
             | (u8::from(surface.accurate) << 1)
@@ -395,7 +403,71 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
     out.extend_from_slice(&surface.rounds.map_or(0, |rounds| rounds.bound).to_le_bytes());
 }
 
-fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface, XlaError> {
+/// Whether an attention plan carries extensions past a v4 plan's last field: a cache, or splits or packed heads.
+fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
+    surface.cache.is_some() || kv_splits != 1 || packed_heads != 1
+}
+
+/// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: a byte of which follow (bit 0
+/// the cache, bit 1 the splits and packed heads), then the cache (whether the batch rows choose its rows, its pages'
+/// size and order, whether it writes partials) and the splits and packed heads.
+fn encode_attention_extensions(out: &mut Vec<u8>, cache: Option<KeyCache>, kv_splits: u32, packed_heads: u32) {
+    let tiles = kv_splits != 1 || packed_heads != 1;
+    out.push(u8::from(cache.is_some()) | (u8::from(tiles) << 1));
+    if let Some(cache) = cache {
+        let pages = cache.pages;
+        out.push(
+            u8::from(cache.sources)
+                | (u8::from(pages.is_some()) << 1)
+                | (u8::from(pages.is_some_and(|p| p.head_major)) << 2)
+                | (u8::from(cache.partials) << 3),
+        );
+        if let Some(pages) = pages {
+            out.extend_from_slice(&pages.size.to_le_bytes());
+        }
+    }
+    if tiles {
+        out.extend_from_slice(&kv_splits.to_le_bytes());
+        out.extend_from_slice(&packed_heads.to_le_bytes());
+    }
+}
+
+/// Decodes what `encode_attention_extensions` encodes, as `(cache, kv_splits, packed_heads)`: each present only where it
+/// differs from a v4 plan's.
+fn decode_attention_extensions(cur: &mut PlanCursor<'_>) -> Result<(Option<KeyCache>, u32, u32), XlaError> {
+    let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
+    let present = cur.read_u8()?;
+    if present == 0 || present >> 2 != 0 {
+        return Err(wire("extensions", present));
+    }
+    let cache = if present & 1 != 0 {
+        let v = cur.read_u8()?;
+        if v >> 4 != 0 {
+            return Err(wire("cache", v));
+        }
+        Some(KeyCache {
+            sources: v & 1 != 0,
+            pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
+            partials: v & 8 != 0,
+        })
+    } else {
+        None
+    };
+    let (kv_splits, packed_heads) = if present & 2 != 0 {
+        let (kv_splits, packed_heads) = (cur.read_u32()?, cur.read_u32()?);
+        if kv_splits == 1 && packed_heads == 1 {
+            return Err(XlaError::Wire("non-canonical attention plan: splits and packed heads of a v4 plan".into()));
+        }
+        (kv_splits, packed_heads)
+    } else {
+        (1, 1)
+    };
+    Ok((cache, kv_splits, packed_heads))
+}
+
+/// Decodes what `encode_attention_surface` encodes, and whether the plan's extensions follow it; its cache is the
+/// extensions'.
+fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurface, bool), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let layout = match cur.read_u8()? {
         0 => AttentionLayout::Bhsd,
@@ -408,13 +480,19 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         v if v & 1 == 1 && v >> 3 == 0 => Some(KeySpans { runs: cur.read_u32()?, ids: v & 2 != 0, bits: v & 4 != 0 }),
         v => return Err(wire("spans", v)),
     };
-    let initial = match cur.read_u8()? {
-        0 => None,
-        1 => Some(InitialState::Sinks { per_query: false }),
-        2 => Some(InitialState::Sinks { per_query: true }),
-        3 => Some(InitialState::Carried { values: false }),
-        4 => Some(InitialState::Carried { values: true }),
-        v => return Err(wire("initial state", v)),
+    let start = cur.read_u8()?;
+    let extended = start & 0x80 != 0;
+    let (sinks, carried) = match start & 0x7f {
+        0 => (None, None),
+        1 => (Some(Sinks::Head), None),
+        2 => (Some(Sinks::Query), None),
+        3 => (None, Some(Carried { values: false })),
+        4 => (None, Some(Carried { values: true })),
+        v @ 5..=8 => (
+            Some(if v < 7 { Sinks::Head } else { Sinks::Query }),
+            Some(Carried { values: (v - 5) % 2 == 1 }),
+        ),
+        v => return Err(wire("starting state", v)),
     };
     let flags = cur.read_u8()?;
     let form = cur.read_u8()?;
@@ -448,11 +526,13 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         0 => None,
         bound => Some(Rounds { bound }),
     };
-    Ok(AttentionSurface {
+    Ok((AttentionSurface {
         layout,
         heads,
         spans,
-        initial,
+        sinks,
+        carried,
+        cache: None,
         values_in_key: flags & 1 != 0,
         accurate: flags & 2 != 0,
         dq_only: flags & 4 != 0,
@@ -464,7 +544,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         key_scales: flags & 128 != 0,
         rounds,
         delta: false,
-    })
+    }, extended))
 }
 
 pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
@@ -518,6 +598,10 @@ pub enum Stage4FamilyPlan {
         softcap_val_bits: Option<u32>,
         /// The hidden keys' logit where `surface.fill`.
         fill_bits: Option<u32>,
+        /// The parts a forward splits its keys into (`AttentionCodegenSpec::kv_splits`).
+        kv_splits: u32,
+        /// The query heads a tile packs (`AttentionCodegenSpec::packed_heads`).
+        packed_heads: u32,
     },
     Recurrence {
         target_sm: TargetSm,
@@ -630,6 +714,8 @@ impl Stage4FamilyPlan {
                 softcap,
                 gqa_ratio,
                 swizzle,
+                kv_splits,
+                packed_heads,
                 ..
             } => {
                 let spec = AttentionCodegenSpec {
@@ -651,6 +737,8 @@ impl Stage4FamilyPlan {
                     gqa_ratio,
                     swizzle,
                     surface,
+                    kv_splits,
+                    packed_heads,
                 };
                 emit_attention_ptx_with_facts(&spec, facts).map_err(emit_reason)
             }
@@ -795,6 +883,8 @@ impl Stage4FamilyPlan {
                 fill_bits,
                 value_dim,
                 surface,
+                kv_splits,
+                packed_heads,
                 ..
             } => {
                 out.push(2);
@@ -823,9 +913,13 @@ impl Stage4FamilyPlan {
                     push_u32(&mut out, sc);
                 }
                 push_u32(&mut out, value_dim);
-                encode_attention_surface(&mut out, surface);
+                let extended = attention_extended(&surface, kv_splits, packed_heads);
+                encode_attention_surface(&mut out, surface, extended);
                 if let Some(fill) = fill_bits {
                     push_u32(&mut out, fill);
+                }
+                if extended {
+                    encode_attention_extensions(&mut out, surface.cache, kv_splits, packed_heads);
                 }
             }
             Self::Recurrence {
@@ -939,11 +1033,19 @@ impl Stage4FamilyPlan {
                 let softcap_val_bits = if softcap { Some(cur.read_u32()?) } else { None };
                 validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
                 let value_dim = cur.read_u32()?;
-                let surface = AttentionSurface { delta, ..decode_attention_surface(&mut cur)? };
+                let (mut surface, extended) = decode_attention_surface(&mut cur)?;
+                surface.delta = delta;
                 let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
                 if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
                 }
+                let (kv_splits, packed_heads) = if extended {
+                    let (cache, kv_splits, packed_heads) = decode_attention_extensions(&mut cur)?;
+                    surface.cache = cache;
+                    (kv_splits, packed_heads)
+                } else {
+                    (1, 1)
+                };
                 Self::Attention {
                     target_sm,
                     direction,
@@ -965,6 +1067,8 @@ impl Stage4FamilyPlan {
                     scale_log2e_bits,
                     softcap_val_bits,
                     fill_bits,
+                    kv_splits,
+                    packed_heads,
                 }
             }
             3 => {
@@ -1367,7 +1471,13 @@ fn build_family_plan(
                 scale_log2e_bits,
                 softcap_val_bits,
                 fill_bits,
+                kv_splits: 1,
+                packed_heads: 1,
             }));
+        }
+        name @ (crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
+        | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV) => {
+            return decode_on_forward(req, target_sm, &mut attrs, (name == crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT, uses_pdl));
         }
         COMPOSITE_RECURRENCE => {
             let Some(dtype) = req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype))
@@ -1563,9 +1673,186 @@ fn build_family_plan(
     Ok(Ok(plan))
 }
 
+/// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward: where tensor
+/// cores take its queries' type (`decode_runs_on_forward`, as `derive_attention_plan` routes it); the vector kernels take
+/// the rest.
+pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
+    let decode = matches!(
+        req.composite_name.as_str(),
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
+    );
+    let head = |at: usize| req.operands.get(at).and_then(|t| t.dims.get(3)).and_then(|&d| u32::try_from(d).ok());
+    // Values in the keys are their leading columns, no wider than the keys.
+    let values_in_key = req.attrs.iter().any(|(key, value)| key == "values" && matches!(value, AttrValue::Str(s) if s == "key"));
+    let (Some(dtype), Some(head_dim), Some(value_dim), Some(family)) = (
+        req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)),
+        head(0),
+        if values_in_key { head(0) } else { head(2) },
+        check_plan_target(req).ok().and_then(|sm| isa_family_for(sm).ok()),
+    ) else {
+        return false;
+    };
+    decode && decode_runs_on_forward(family, dtype, head_dim, value_dim)
+}
+
+/// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
+/// cache's keys (a pool of pages `[P, page, Hkv, D]` or head-major `[Hkv, P, page, D]` with `page_size` and
+/// `kv_head_major_pages`, else rows `[R, S, Hkv, D]`, `sources` choosing them), its values unless `values` is `"key"`
+/// (`value_dim` of the keys' columns), the spans (`spans`, `runs`, `ids`, `bits`), `kv_lens` (`i32 [B]`), the table or
+/// sources and, direct, the sinks (`sinks`) and the carried state (`initial`), as `rime.attention` takes them;
+/// `requested_splits` on a split (`0` derives them), `requested_block_kv`, the scale, cap, mask, `accurate` and
+/// `uses_pdl`. Direct, the output in the queries' type `[B, T, Hq, Dv]` and the LSE `[B, Hq, T]`; split, partials
+/// `[B * Hq, T, splits, Dv]` and their LSEs `[B * Hq, T, splits]`, which `rime.attention_decode_merge` folds with the
+/// sinks and carried state.
+fn decode_on_forward(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    attrs: &mut AttrMap<'_>,
+    (direct, uses_pdl): (bool, bool),
+) -> Result<Result<Stage4FamilyPlan, String>, XlaError> {
+    let name = req.composite_name.as_str();
+    let Some(dtype) = req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)) else {
+        return Ok(Err(format!("unsupported operand 0 dtype for {name}")));
+    };
+    let mask = match parse_attention_mask_attr(attrs, name)? {
+        Ok(m) => m,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let (softcap, scale_log2e_bits, softcap_val_bits) = parse_attention_scale_softcap_attrs(attrs, name)?;
+    let page_size = attrs.take_u32("page_size", 0)?;
+    let head_major = attrs.take_bool("kv_head_major_pages", false)?;
+    let sources = attrs.take_bool("sources", false)?;
+    let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
+    let requested_splits = if direct { 1 } else { attrs.take_u32("requested_splits", 0)? };
+    if let Some(form) = attrs.take_str("kv_scales")? {
+        return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
+    }
+    let value_dim_attr = attrs.take_u32("value_dim", 0)?;
+    // `has_sinks` spells `sinks="head"` as the vector kernels took it.
+    let has_sinks = attrs.take_bool("has_sinks", false)?;
+    let ParsedSurface { mut surface, bias, fill } = match parse_attention_surface(attrs, AttentionDirection::Forward)? {
+        Ok(parsed) => parsed,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    match (has_sinks, surface.sinks) {
+        (false, _) => {}
+        (true, None) => surface.sinks = Some(Sinks::Head),
+        (true, Some(_)) => return Ok(Err(format!("{name} takes has_sinks or sinks, not both"))),
+    }
+    if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
+        return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
+    }
+    if !direct && surface.starts_with_state() {
+        return Ok(Err(format!("{name}: a split call's sinks and carried state go to its merge")));
+    }
+    let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
+    let cache = KeyCache { pages, sources, partials: !direct };
+    let dims = |at: usize| -> Option<&[u64]> { req.operands.get(at).map(|t| t.dims.as_slice()) };
+    let (Some(q), Some(k)) = (dims(0), dims(1)) else {
+        return Ok(Err(format!("{name} takes the queries and the cache's keys")));
+    };
+    if q.len() != 4 || k.len() != 4 {
+        return Ok(Err(format!("{name} takes rank-4 queries and keys")));
+    }
+    let after_values = if surface.values_in_key { 2 } else { 3 };
+    let spans_count = surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits));
+    let table_at = after_values + 1 + spans_count;
+    let u32_of = |v: u64| u32::try_from(v).ok().filter(|&v| v > 0);
+    let kv_heads_raw = if head_major { k[0] } else { k[2] };
+    let capacity_raw = match pages {
+        Some(pages) => match dims(table_at) {
+            Some([_, max_pages]) => max_pages.checked_mul(u64::from(pages.size)),
+            _ => return Ok(Err(format!("{name} takes a page table [B, pages] after the spans"))),
+        },
+        None => Some(k[1]),
+    };
+    let value_dim_raw = if surface.values_in_key {
+        u64::from(value_dim_attr)
+    } else {
+        match dims(2) {
+            Some(v) if v.len() == 4 => v[3],
+            _ => return Ok(Err(format!("{name} takes rank-4 values"))),
+        }
+    };
+    let (Some(batch), Some(seq_q), Some(heads), Some(head_dim), Some(kv_heads), Some(seq_kv), Some(value_dim)) = (
+        u32_of(q[0]),
+        u32_of(q[1]),
+        u32_of(q[2]),
+        u32_of(q[3]),
+        u32_of(kv_heads_raw),
+        capacity_raw.and_then(u32_of),
+        u32_of(value_dim_raw),
+    ) else {
+        return Ok(Err(format!("{name} dimensions exceed u32 or are zero")));
+    };
+    if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
+        return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
+    }
+    let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), ..surface };
+    let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
+        Ok(f) => f,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let plan_req = AttentionPlanRequest {
+        kind: if direct { AttentionScheduleKind::DecodeDirect } else { AttentionScheduleKind::DecodeSplitKv },
+        dtype,
+        batch,
+        seq_q,
+        seq_kv,
+        num_q_heads: heads,
+        num_kv_heads: kv_heads,
+        head_dim,
+        value_dim,
+        page_size,
+        mask,
+        softcap,
+        has_sinks: surface.sinks.is_some(),
+        has_doc_ids: false,
+        accurate: surface.accurate,
+        uses_pdl,
+        requested_block_q: 0,
+        requested_block_kv,
+        requested_stages: 0,
+        requested_splits,
+        keeps_probabilities: false,
+    };
+    if let Err(reason) = attrs.ensure_empty() {
+        return Ok(Err(reason));
+    }
+    let plan = match derive_attention_plan(plan_req, facts) {
+        Ok(plan) if plan.uses_tensor_core => plan,
+        Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
+        Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
+    };
+    Ok(Ok(Stage4FamilyPlan::Attention {
+        target_sm,
+        direction: AttentionDirection::Forward,
+        dtype,
+        block_q: plan.block_q,
+        block_kv: plan.block_kv,
+        head_dim,
+        value_dim,
+        surface,
+        stages: plan.stages,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: plan_req.uses_pdl,
+        mask,
+        softcap,
+        gqa_ratio: plan.gqa_ratio,
+        swizzle: plan.swizzle,
+        scale_log2e_bits,
+        softcap_val_bits,
+        fill_bits: None,
+        kv_splits: plan.kv_splits,
+        packed_heads: plan.gqa_group_tile,
+    }))
+}
+
 /// Plans one Stage 4 `reduction` / `attention` / `recurrence` `stablehlo.composite` request.
 pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
-    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) {
+    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) && !decodes_on_forward(req) {
         return crate::stage4_attention::plan_stage4_attention_composite(req);
     }
     if crate::stage4_recurrence::is_stage4_recurrence_composite(&req.composite_name) {

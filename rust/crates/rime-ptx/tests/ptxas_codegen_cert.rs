@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec,
+    AttentionScheduleKind, AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
+    QsaAttentionSpec, Sinks,
     Rounds, emit_attention_ptx,
-    emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
+    emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
@@ -629,6 +630,8 @@ ptxas: &Path, version: Version) -> Report {
             gqa_ratio: 4,
             swizzle: swz,
             surface: Default::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
@@ -649,7 +652,7 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
                     spans: Some(KeySpans { runs: 2, ids: true, bits: true }),
-                    initial: Some(InitialState::Sinks { per_query: true }),
+                    sinks: Some(Sinks::Query),
                     accurate: true,
                     ..AttentionSurface::default()
                 },
@@ -659,7 +662,7 @@ ptxas: &Path, version: Version) -> Report {
                 AttentionSurface {
                     heads: 8,
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
-                    initial: Some(InitialState::Carried { values: true }),
+                    carried: Some(Carried { values: true }),
                     values_in_key: true,
                     ..AttentionSurface::default()
                 },
@@ -691,7 +694,7 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
                     spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                    initial: Some(InitialState::Sinks { per_query: false }),
+                    sinks: Some(Sinks::Head),
                     bias: Some(Bias::Key { rows: false, heads: true }),
                     query_scales: true,
                     key_scales: true,
@@ -702,6 +705,48 @@ ptxas: &Path, version: Version) -> Report {
         ] {
             let label = format!("{label}_{form}");
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // Decoding on the forward over a cache, its tiles packing a key head's 8 query heads (`[B, T, H, D]`): rows that the
+        // batch rows choose with spans, sinks of each query and a carried state, split; pages of 64 keys head-major that
+        // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys.
+        if g2 {
+            continue;
+        }
+        let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
+        for (form, surface, splits) in [
+            (
+                "decode_sources_split",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: None, sources: true, partials: true }),
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    ..decoding
+                },
+                4,
+            ),
+            (
+                "decode_pages64",
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false }), sinks: Some(Sinks::Head), ..decoding },
+                1,
+            ),
+            (
+                "decode_pages1_in_key",
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true }), values_in_key: true, ..decoding },
+                2,
+            ),
+        ] {
+            let label = format!("{label}_{form}");
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                block_q: 64,
+                value_dim: hd / 2,
+                gqa_ratio: 8,
+                surface,
+                kv_splits: splits,
+                packed_heads: 8,
+                ..spec.clone()
+            };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
@@ -727,6 +772,8 @@ ptxas: &Path, version: Version) -> Report {
             gqa_ratio: 1,
             swizzle: SwizzleMode::B128,
             surface: Default::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         };
         let generated = emit_attention_ptx(&fp8_bkv16)
             .unwrap_or_else(|e| panic!("emit attn_fwd_fp8_bkv16_sm100a: {e}"));
@@ -771,6 +818,8 @@ ptxas: &Path, version: Version) -> Report {
             gqa_ratio: 4,
             swizzle: swz,
             surface: Default::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
@@ -908,6 +957,8 @@ ptxas: &Path, version: Version) -> Report {
                 spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
                 ..AttentionSurface::default()
             },
+            kv_splits: 1,
+            packed_heads: 1,
         };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
@@ -2761,14 +2812,20 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let mg = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+        // The merge of those partials, with the rows' sinks of each query and carried values.
+        let mg = emit_decode_merge_ptx(DecodeMergeSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeMerge,
-                ..base_req
+            splits: match sp.formal_abi.ret_specs[0].dims[2] {
+                rime_ptx::codegen::abi::DimConstraint::Fixed(splits) => splits,
+                other => panic!("the split's partials have their splits fixed, not {other:?}"),
             },
-            kv_head_major_pages: false,
+            value_dim: 128,
+            heads: 32,
+            sinks: Some(Sinks::Query),
+            carried: Some(Carried { values: true }),
+            accurate: false,
+            uses_pdl: pdl,
         })
         .unwrap();
         check_clean_cubin(
@@ -2997,6 +3054,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             gqa_ratio: l4_plan.gqa_ratio,
             swizzle: l4_plan.swizzle,
             surface: Default::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         })
         .unwrap();
         check_clean_cubin(
@@ -3010,8 +3069,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
         );
     }
 
-    // Theme #7: Tensor-core GQA-packed DecodeDirect + DecodeSplitKv, LDG.E.128 MLA 576/512
-    // DecodeDirect, and Tensor-core QSA Forward + Q-Stationary Backward across ALL 6 NVIDIA SMs.
+    // Theme #7: LDG.E.128 MLA 576/512 DecodeDirect, and tensor-core QSA Forward + Q-Stationary Backward across ALL 6
+    // NVIDIA SMs (decoding on tensor cores runs on the forward, above).
     for sm in [
         TargetSm::Sm80,
         TargetSm::Sm89,
@@ -3024,64 +3083,6 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             continue;
         }
         let pdl = matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a);
-        let tc_dec_req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::DecodeDirect,
-            dtype: MmaDType::Bf16,
-            batch: 1,
-            seq_q: 1,
-            seq_kv: 65536,
-            num_q_heads: 32,
-            num_kv_heads: 4,
-            head_dim: 128,
-            value_dim: 128,
-            page_size: 16,
-            mask: AttentionMask::SlidingWindow { window_size: 8192 },
-            softcap: true,
-            has_sinks: true,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: pdl,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-        };
-        let dec_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: tc_dec_req,
-            kv_head_major_pages: false,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_t7_tc_decode_direct",
-            &dec_dir,
-            sm,
-            &dec_dir.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let dec_sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeSplitKv,
-                ..tc_dec_req
-            },
-            kv_head_major_pages: false,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_t7_tc_decode_split",
-            &dec_sp,
-            sm,
-            &dec_sp.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
         let tc_qsa_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::QsaForward,
             dtype: MmaDType::Bf16,

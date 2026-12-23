@@ -495,8 +495,8 @@ impl<'a> AttrMap<'a> {
         }
     }
 
-    pub(crate) fn ensure_empty(self) -> Result<(), String> {
-        if let Some((unknown, _)) = self.entries.into_iter().next() {
+    pub(crate) fn ensure_empty(&self) -> Result<(), String> {
+        if let Some(unknown) = self.entries.keys().next() {
             return Err(format!("unrecognized attribute {unknown:?}"));
         }
         Ok(())
