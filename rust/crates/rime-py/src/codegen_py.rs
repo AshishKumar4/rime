@@ -53,6 +53,10 @@ use rime_ptx::codegen::recurrence::gates::StepGates;
 use rime_ptx::codegen::recurrence::step::{
     ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
+use rime_ptx::codegen::recurrence::chunk_fwd::{
+    emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx, emit_recurrence_chunk_fwd_wu_ptx,
+    emit_recurrence_chunk_wu_bwd_ptx,
+};
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
@@ -3377,6 +3381,88 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+/// Emits a delta rule's chunked launch (`stage="wu"` the WY form, `"h"` the states with `V_new`, `"o"` the output,
+/// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    stage="wu",
+    io_dtype="bf16",
+    decay="per_head",
+    has_state_in=false,
+    has_state_out=false,
+    accurate=false,
+    uses_pdl=false,
+    requested_chunk_size=0,
+    requested_value_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    stage: &str,
+    io_dtype: &str,
+    decay: &str,
+    has_state_in: bool,
+    has_state_out: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_chunk_size: u32,
+    requested_value_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let kind = match stage {
+        "wu" | "wu_bwd" => RecurrenceKernelKind::ChunkIntra,
+        "h" => RecurrenceKernelKind::ChunkState,
+        "o" => RecurrenceKernelKind::ChunkOutput,
+        other => return Err(val_err(format!("unknown chunked forward stage {other:?}"))),
+    };
+    let spec = ChunkRecurrenceBwdSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: RecurrencePlanRequest {
+            kind,
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule: true,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in,
+            has_state_out,
+            has_silu: false,
+            has_bias: false,
+            accurate,
+            uses_pdl,
+            requested_chunk_size,
+            requested_value_block,
+        },
+    };
+    let generated = match stage {
+        "h" => emit_recurrence_chunk_fwd_h_ptx(spec),
+        "o" => emit_recurrence_chunk_fwd_o_ptx(spec),
+        "wu_bwd" => emit_recurrence_chunk_wu_bwd_ptx(spec),
+        _ => emit_recurrence_chunk_fwd_wu_ptx(spec),
+    }
+    .map_err(|err| emit_err("recurrence chunk_fwd", err))?;
+    kernel_to_py(py, &generated)
+}
+
 fn parse_row_chain_op(item: &Bound<'_, PyAny>) -> PyResult<RowChainOp> {
     if let Ok(s) = item.extract::<String>() {
         return match s.as_str() {
@@ -4058,6 +4144,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_staged_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_pool_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_bwd_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_fwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
