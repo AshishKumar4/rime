@@ -1958,26 +1958,29 @@ impl RawOperand {
                 // The words a step of `inner` depths reads from wherever it starts: its own whole groups' where it
                 // holds whole groups, one group's where it lies within one, else as many groups' as its depths reach
                 // from a start as late as a group's last depth, `ceil((group - 1 + inner) / group)`.
-                let (past_whole, past_one) = (inner % group, group % inner);
-                let words_read = if past_whole == 0 {
-                    (inner / group).checked_mul(words)
-                } else if past_one == 0 {
-                    Some(words)
-                } else {
-                    match (group - 1).checked_mul(2) {
-                        Some(slack) => match inner.checked_add(slack) {
-                            Some(v) => (v / group).checked_mul(words),
-                            None => None,
-                        },
+                if inner % group == 0 {
+                    return packed_bytes(inner / group, words);
+                }
+                if group % inner == 0 {
+                    return packed_bytes(1, words);
+                }
+                match (group - 1).checked_mul(2) {
+                    Some(slack) => match inner.checked_add(slack) {
+                        Some(reach) => packed_bytes(reach / group, words),
                         None => None,
-                    }
-                };
-                match words_read {
-                    Some(w) => w.checked_mul(4),
+                    },
                     None => None,
                 }
             }
         }
+    }
+}
+
+/// Bytes of `groups` groups of `words` words each, or None past `u32`.
+const fn packed_bytes(groups: u32, words: u32) -> Option<u32> {
+    match groups.checked_mul(words) {
+        Some(w) => w.checked_mul(4),
+        None => None,
     }
 }
 
