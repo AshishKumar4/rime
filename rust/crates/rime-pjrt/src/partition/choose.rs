@@ -6,9 +6,13 @@
 //! multiplies, and its exchanges, by what each device sends. Axes are placed one after the other, each at the least cost
 //! given the others ([`pbqp`](super::pbqp)), until none has a better place.
 //!
+//! An axis can also be one along which devices have shares of a tensor's elements, whose sums they are, as those have that
+//! each multiply a part of two matrices. Shares can be added up later, at once with all that was added to them before:
+//! after a loop that sums gradients, and not in each of its turns.
+//!
 //! Any choice is right, since what has to be exchanged for it is ([`lower`](super::lower)). Only the time depends on it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rime_facts::TargetSm;
 use rime_facts::catalog::{TargetSpec, target_for_sm};
@@ -17,23 +21,61 @@ use rime_xla::wire::DeviceTarget;
 use super::pbqp::Choices;
 use super::rules::{Dims, Role, Rule, rule};
 use crate::Error;
+use crate::exchange::reduced_as;
 use crate::flat::{constants, turns};
-use crate::program::{Body, Dot, Node, Op, Program, Shape, Value};
+use crate::number::Element;
+use crate::program::{Binary, Body, Dot, Node, Op, Program, Shape, Value};
 use crate::sharding::{Axis, Grid, Sharding};
 
 /// The axes, by their numbers in the grid, over which each dimension of a tensor is split. Neighbouring parts are next
 /// to each other along the last.
 pub(super) type Spec = Vec<Vec<usize>>;
 
+/// What devices have of a tensor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Held {
+    pub(super) dims: Spec,
+    /// The axes along which each has only a share of every element of its part, and what makes the element of them. Only
+    /// sums are ever left so.
+    pub(super) shares: BTreeMap<usize, Binary>,
+}
+
+/// Where an axis is in a tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum At {
+    /// The dimension is split over it.
+    Dim(usize),
+    /// Devices along it have shares to be added up.
+    Shares,
+}
+
+/// How devices divide an operation.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Division {
+    /// The axes over which they split each factor of its rule.
+    pub(super) along: Vec<Vec<usize>>,
+    /// The axes along which each does all of it for its shares of some operands, by which choice of these the rule has.
+    shares: BTreeMap<usize, usize>,
+}
+
+/// What an axis is for an operation: one over which a factor is split, or one along which operands are shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Over {
+    Factor(usize),
+    Shares(usize),
+}
+
 /// Values that are split alike, such as the state of a loop in all its turns.
 #[derive(Clone, Debug)]
 pub(super) struct Class {
     pub(super) shape: Shape,
-    pub(super) spec: Spec,
+    pub(super) held: Held,
     /// How many of the axes of each dimension are given, which are its first.
     given: Vec<usize>,
     /// The dimensions that may be split further.
     open: Vec<bool>,
+    /// Whether devices may have shares of it.
+    may_share: bool,
     /// Axes that it is not split over.
     barred: BTreeSet<usize>,
     /// How often it is another. As often, at most, it is exchanged.
@@ -48,8 +90,7 @@ pub(super) struct Site {
     pub(super) rule: Rule,
     /// The classes of its operands, then of its results.
     tensors: Vec<usize>,
-    /// The axes over which devices split each factor of the rule.
-    pub(super) along: Vec<Vec<usize>>,
+    pub(super) division: Division,
     barred: BTreeSet<usize>,
     times: f64,
     /// What all devices together multiply and add.
@@ -64,6 +105,19 @@ pub(super) struct Site {
 struct Flow {
     from: (usize, Spec),
     to: (usize, Spec),
+}
+
+impl Held {
+    /// The same of a tensor of which that one is the part that a device has along the axes `own`.
+    pub(super) fn inside(&self, own: &Spec) -> Self {
+        let dims = own.iter().zip(&self.dims).map(|(first, then)| [&first[..], then].concat()).collect();
+        Self { dims, shares: self.shares.clone() }
+    }
+
+    /// Those of its shares that are the same in `to`.
+    pub(super) fn kept(&self, to: &Self) -> BTreeMap<usize, Binary> {
+        self.shares.iter().filter(|(axis, by)| to.shares.get(axis) == Some(by)).map(|(axis, by)| (*axis, *by)).collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -151,6 +205,7 @@ impl Layout {
         let body = &program.bodies[main.body];
         for (nth, (param, value)) in main.params.iter().zip(&body.args).enumerate() {
             let class = layout.class(program, *value, &BTreeSet::new(), 1.0);
+            layout.classes[class].may_share = false;
             match &param.sharding {
                 Some(sharding) => layout.give(class, sharding, grid, &[])?,
                 None if !(open.inputs)(nth) => layout.classes[class].open.fill(false),
@@ -160,19 +215,14 @@ impl Layout {
         let reader = Reader { program, grid, fixed: constants(program) };
         reader.body(&mut layout, main.body, &BTreeSet::new(), 1.0)?;
         for (nth, (sharding, value)) in main.results.iter().zip(&body.results).enumerate() {
-            let from = layout.of[value];
-            let to = match sharding {
-                None if (open.outputs)(nth) => from,
-                _ => {
-                    let class = layout.another(program.values[*value].clone(), &BTreeSet::new(), 1.0);
-                    match sharding {
-                        Some(sharding) => layout.give(class, sharding, grid, &[])?,
-                        None => layout.classes[class].open.fill(false),
-                    }
-                    layout.flow(from, class);
-                    class
-                }
-            };
+            let to = layout.another(program.values[*value].clone(), &BTreeSet::new(), 1.0);
+            layout.classes[to].may_share = false;
+            match sharding {
+                Some(sharding) => layout.give(to, sharding, grid, &[])?,
+                None if !(open.outputs)(nth) => layout.classes[to].open.fill(false),
+                None => {}
+            }
+            layout.flow(layout.of[value], to);
             layout.results.push(to);
         }
         Ok(layout)
@@ -180,11 +230,13 @@ impl Layout {
 
     fn another(&mut self, shape: Shape, barred: &BTreeSet<usize>, times: f64) -> usize {
         let rank = shape.dims.len();
+        let may_share = shape.element != Element::Pred && reduced_as(shape.element, Binary::Add).is_some();
         self.classes.push(Class {
             shape,
-            spec: vec![Vec::new(); rank],
+            held: Held { dims: vec![Vec::new(); rank], ..Held::default() },
             given: vec![0; rank],
             open: vec![true; rank],
+            may_share,
             barred: barred.clone(),
             times,
         });
@@ -212,10 +264,11 @@ impl Layout {
         for (nth, dim) in sharding.dims.iter().enumerate() {
             let axes: Vec<usize> = dim.axes.iter().filter(is_free).flat_map(|axis| grid.along(*axis)).collect();
             let fits = (0..=axes.len()).rev().find(|count| class.shape.dims[nth].is_multiple_of(grid.count(&axes[..*count])));
-            class.spec[nth] = axes[..fits.unwrap_or(0)].to_vec();
-            class.given[nth] = class.spec[nth].len();
+            class.held.dims[nth] = axes[..fits.unwrap_or(0)].to_vec();
+            class.given[nth] = class.held.dims[nth].len();
             class.open[nth] = dim.open;
         }
+        class.may_share = false;
         class.barred.extend(sharding.replicated.iter().filter(is_free).flat_map(|axis| grid.along(*axis)));
         Ok(())
     }
@@ -225,10 +278,9 @@ impl Layout {
         self.flows.push(Flow { from: (from, none.clone()), to: (to, none) });
     }
 
-    /// Where the axes that are given can get to: by class and dimension.
-    fn reach(&self, grid: &Grid) -> Result<Vec<Vec<BTreeSet<usize>>>, Again> {
-        let mut reach: Vec<Vec<BTreeSet<usize>>> =
-            self.classes.iter().map(|class| vec![BTreeSet::new(); class.spec.len()]).collect();
+    /// Where the axes that are given can get to, by class.
+    fn reach(&self, grid: &Grid) -> Result<Vec<HashSet<(At, usize)>>, Again> {
+        let mut reach: Vec<HashSet<(At, usize)>> = vec![HashSet::new(); self.classes.len()];
         let mut near: Vec<(Vec<usize>, Vec<usize>)> = vec![Default::default(); self.classes.len()];
         for (nth, site) in self.sites.iter().enumerate() {
             site.tensors.iter().for_each(|class| near[*class].0.push(nth));
@@ -240,35 +292,40 @@ impl Layout {
         let mut apart = BTreeSet::new();
         let mut open = Vec::new();
         for (class, of) in self.classes.iter().enumerate() {
-            for (dim, axes) in of.spec.iter().enumerate() {
-                open.extend(axes[..of.given[dim]].iter().map(|axis| (class, dim, *axis)));
+            for (dim, axes) in of.held.dims.iter().enumerate() {
+                open.extend(axes[..of.given[dim]].iter().map(|axis| (class, At::Dim(dim), *axis)));
             }
         }
         // What a device has of its own on one side is a part of the tensor on the other.
         for Flow { from: (from, before), to: (to, after) } in &self.flows {
             for (class, own) in [(*to, before), (*from, after)] {
-                open.extend(own.iter().enumerate().flat_map(|(dim, axes)| axes.iter().map(move |axis| (class, dim, *axis))));
+                let dims = own.iter().enumerate();
+                open.extend(dims.flat_map(|(dim, axes)| axes.iter().map(move |axis| (class, At::Dim(dim), *axis))));
             }
         }
-        while let Some((class, dim, axis)) = open.pop() {
-            let of = &self.classes[class];
-            let size = grid.axes[axis].size;
-            let given = |dim: usize| of.spec[dim][..of.given[dim]].contains(&axis);
-            let elsewhere = (0..of.spec.len()).any(|other| other != dim && given(other));
-            let may = given(dim) || of.open[dim] && !of.barred.contains(&axis) && !elsewhere;
-            if !may || !of.shape.dims[dim].is_multiple_of(size) || !reach[class][dim].insert(axis) {
+        while let Some((class, at, axis)) = open.pop() {
+            if !self.may(class, at, axis, grid) || !reach[class].insert((at, axis)) {
                 continue;
             }
             for nth in &near[class].1 {
                 let flow = &self.flows[*nth];
                 let other = if flow.from.0 == class { flow.to.0 } else { flow.from.0 };
-                open.push((other, dim, axis));
+                open.push((other, at, axis));
             }
+            let size = grid.axes[axis].size;
             for nth in &near[class].0 {
                 let site = &self.sites[*nth];
                 if site.barred.contains(&axis) {
                     continue;
                 }
+                let dim = match at {
+                    At::Dim(dim) => dim,
+                    At::Shares => {
+                        let with = (0..site.rule.shares.len()).filter(|nth| site.sharing(*nth).any(|own| own == class));
+                        open.extend(with.flat_map(|nth| site.sharing(nth)).map(|other| (other, at, axis)));
+                        continue;
+                    }
+                };
                 for (of, dims) in site.tensors.iter().zip(site.rule.tensors()).filter(|(of, _)| **of == class) {
                     let sizes = dims[dim].iter().map(|factor| site.rule.factors[*factor].size);
                     // One that would be along several is one axis along each.
@@ -286,7 +343,12 @@ impl Layout {
                     for factor in dims[dim].iter().filter(|factor| site.rule.factors[**factor].size.is_multiple_of(size)) {
                         for (other, dims) in site.tensors.iter().zip(site.rule.tensors()) {
                             let with = dims.iter().enumerate().filter(|(_, factors)| factors.contains(factor));
-                            open.extend(with.map(|(dim, _)| (*other, dim, axis)));
+                            open.extend(with.map(|(dim, _)| (*other, At::Dim(dim), axis)));
+                        }
+                        if site.rule.factors[*factor].role == Role::Fold {
+                            let results = site.tensors[site.rule.operands.len()..].iter().zip(&site.rule.by);
+                            let sums = results.filter(|(_, by)| **by == Binary::Add);
+                            open.extend(sums.map(|(result, _)| (*result, At::Shares, axis)));
                         }
                     }
                 }
@@ -295,10 +357,21 @@ impl Layout {
         if apart.is_empty() { Ok(reach) } else { Err(Again::Composites(apart)) }
     }
 
+    /// Whether `class` may have `axis` there, as far as itself goes.
+    fn may(&self, class: usize, at: At, axis: usize, grid: &Grid) -> bool {
+        let of = &self.classes[class];
+        let given = |dim: usize| of.held.dims[dim][..of.given[dim]].contains(&axis);
+        let is_free = !of.barred.contains(&axis) && !(0..of.given.len()).any(given);
+        match at {
+            At::Dim(dim) => (given(dim) || of.open[dim] && is_free) && of.shape.dims[dim].is_multiple_of(grid.axes[axis].size),
+            At::Shares => is_free && of.may_share,
+        }
+    }
+
     /// Splits everything that is open at the least cost.
     pub(super) fn settle(&mut self, grid: &Grid, speeds: &Speeds) -> Result<(), Again> {
         let reach = self.reach(grid)?;
-        let used: BTreeSet<usize> = reach.iter().flatten().flatten().copied().collect();
+        let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
         let costs = Costs { grid, speeds };
         loop {
             let mut better = false;
@@ -312,97 +385,124 @@ impl Layout {
     }
 
     /// The places that `class` has for `axis`, first those where it splits something.
-    fn places(&self, class: usize, axis: usize, reach: &[Vec<BTreeSet<usize>>], grid: &Grid) -> Vec<Option<usize>> {
+    fn places(&self, class: usize, axis: usize, reach: &[HashSet<(At, usize)>], grid: &Grid) -> Vec<Option<At>> {
         let of = &self.classes[class];
-        if let Some(dim) = (0..of.spec.len()).find(|dim| of.spec[*dim][..of.given[*dim]].contains(&axis)) {
-            return vec![Some(dim)];
+        if let Some(dim) = (0..of.given.len()).find(|dim| of.held.dims[*dim][..of.given[*dim]].contains(&axis)) {
+            return vec![Some(At::Dim(dim))];
         }
-        let fits = |dim: &usize| {
-            let others = of.spec[*dim].iter().copied().filter(|other| *other != axis);
-            let all: Vec<usize> = others.chain([axis]).collect();
-            reach[class][*dim].contains(&axis) && of.shape.dims[*dim].is_multiple_of(grid.count(&all))
+        let fits = |at: &At| {
+            reach[class].contains(&(*at, axis))
+                && match at {
+                    At::Dim(dim) => {
+                        let others = of.held.dims[*dim].iter().copied().filter(|other| *other != axis);
+                        let all: Vec<usize> = others.chain([axis]).collect();
+                        of.shape.dims[*dim].is_multiple_of(grid.count(&all))
+                    }
+                    At::Shares => true,
+                }
         };
-        (0..of.spec.len()).filter(fits).map(Some).chain([None]).collect()
+        let all = (0..of.given.len()).map(At::Dim).chain([At::Shares]);
+        all.filter(fits).map(Some).chain([None]).collect()
     }
 
-    /// `class` with `axis` in dimension `at` and in no other.
-    fn placed(&self, class: usize, axis: usize, at: Option<usize>) -> Spec {
+    /// What devices have of `class` with `axis` there and nowhere else.
+    fn placed(&self, class: usize, axis: usize, at: Option<At>) -> Held {
         let of = &self.classes[class];
-        let mut spec = of.spec.clone();
-        spec.iter_mut().for_each(|axes| axes.retain(|other| *other != axis));
-        if let Some(dim) = at {
-            let fixed = &of.spec[dim][..of.given[dim]];
-            if fixed.contains(&axis) {
-                return of.spec.clone();
+        let mut held = of.held.clone();
+        held.dims.iter_mut().for_each(|axes| axes.retain(|other| *other != axis));
+        held.shares.remove(&axis);
+        match at {
+            Some(At::Dim(dim)) => {
+                let fixed = &of.held.dims[dim][..of.given[dim]];
+                if fixed.contains(&axis) {
+                    return of.held.clone();
+                }
+                held.dims[dim].push(axis);
+                held.dims[dim][fixed.len()..].sort_by_key(|axis| self.order[*axis]);
             }
-            spec[dim].push(axis);
-            spec[dim][fixed.len()..].sort_by_key(|axis| self.order[*axis]);
+            Some(At::Shares) => {
+                held.shares.insert(axis, Binary::Add);
+            }
+            None => {}
         }
-        spec
+        held
     }
 
-    /// The axes of each factor of `site` with `axis` along the factor `at` and no other.
-    fn along(&self, site: &Site, axis: usize, at: Option<usize>) -> Vec<Vec<usize>> {
-        let mut along = site.along.clone();
+    /// The division of `site` with `axis` over that and nothing else.
+    fn divided(&self, site: &Site, axis: usize, over: Option<Over>) -> Division {
+        let Division { mut along, mut shares } = site.division.clone();
         along.iter_mut().for_each(|axes| axes.retain(|other| *other != axis));
-        if let Some(factor) = at {
-            along[factor].push(axis);
-            along[factor].sort_by_key(|axis| self.order[*axis]);
+        shares.remove(&axis);
+        match over {
+            Some(Over::Factor(factor)) => {
+                along[factor].push(axis);
+                along[factor].sort_by_key(|axis| self.order[*axis]);
+            }
+            Some(Over::Shares(nth)) => {
+                shares.insert(axis, nth);
+            }
+            None => {}
         }
-        along
+        Division { along, shares }
     }
 
     /// Puts `axis` where it costs the least, and says whether that is less than before.
-    fn place(&mut self, axis: usize, reach: &[Vec<BTreeSet<usize>>], costs: &Costs<'_>) -> bool {
+    fn place(&mut self, axis: usize, reach: &[HashSet<(At, usize)>], costs: &Costs<'_>) -> bool {
         let mut choices = Choices::default();
         let mut now = Vec::new();
-        let places: Vec<Vec<Option<usize>>> =
+        let places: Vec<Vec<Option<At>>> =
             (0..self.classes.len()).map(|class| self.places(class, axis, reach, costs.grid)).collect();
-        let specs: Vec<Vec<Spec>> = places
+        let held: Vec<Vec<Held>> = places
             .iter()
             .enumerate()
             .map(|(class, places)| places.iter().map(|at| self.placed(class, axis, *at)).collect())
             .collect();
-        for (class, places) in places.iter().enumerate() {
-            choices.add(vec![0.0; places.len()]);
-            let at = self.classes[class].spec.iter().position(|axes| axes.contains(&axis));
-            now.push(places.iter().position(|place| *place == at).unwrap_or_default());
+        for (class, held) in held.iter().enumerate() {
+            choices.add(vec![0.0; held.len()]);
+            now.push(held.iter().position(|held| *held == self.classes[class].held).unwrap_or_default());
         }
-        let mut factors = Vec::with_capacity(self.sites.len());
+        let mut overs = Vec::with_capacity(self.sites.len());
         for site in &self.sites {
             let can = |factor: &usize| {
                 let has = |(class, dims): (&usize, &Dims)| {
                     let with = dims.iter().enumerate().filter(|(_, factors)| factors.contains(factor));
-                    with.into_iter().any(|(dim, _)| reach[*class][dim].contains(&axis))
+                    with.into_iter().any(|(dim, _)| reach[*class].contains(&(At::Dim(dim), axis)))
                 };
                 !site.barred.contains(&axis) && site.tensors.iter().zip(site.rule.tensors()).any(has)
             };
-            let all: Vec<Option<usize>> = (0..site.rule.factors.len()).filter(can).map(Some).chain([None]).collect();
-            let along: Vec<Vec<Vec<usize>>> = all.iter().map(|at| self.along(site, axis, *at)).collect();
-            let own = along.iter().map(|along| site.times * costs.work(site, along)).collect();
+            let shares = |nth: &usize| {
+                !site.barred.contains(&axis) && site.sharing(*nth).any(|class| reach[class].contains(&(At::Shares, axis)))
+            };
+            let factors = (0..site.rule.factors.len()).filter(can).map(Over::Factor);
+            let shares = (0..site.rule.shares.len()).filter(shares).map(Over::Shares);
+            let all: Vec<Option<Over>> = factors.chain(shares).map(Some).chain([None]).collect();
+            let divisions: Vec<Division> = all.iter().map(|over| self.divided(site, axis, *over)).collect();
+            let own = divisions.iter().map(|division| site.times * costs.work(site, &division.along)).collect();
             let one = choices.add(own);
-            let at = site.along.iter().position(|axes| axes.contains(&axis));
-            now.push(all.iter().position(|factor| *factor == at).unwrap_or_default());
+            let at = site.division.along.iter().position(|axes| axes.contains(&axis)).map(Over::Factor);
+            let at = at.or_else(|| site.division.shares.get(&axis).copied().map(Over::Shares));
+            now.push(all.iter().position(|over| *over == at).unwrap_or_default());
             let inputs = site.rule.operands.len();
-            for (nth, (class, dims)) in site.tensors.iter().zip(site.rule.tensors()).enumerate() {
+            for (nth, class) in site.tensors.iter().enumerate() {
                 let bytes = self.classes[*class].shape.bytes() as f64;
-                let folded: Vec<Vec<usize>> = along.iter().map(|along| if nth < inputs { Vec::new() } else { site.folded(along) }).collect();
-                let own: Vec<Spec> = along.iter().map(|along| spec(dims, along)).collect();
+                let own: Vec<Held> = divisions
+                    .iter()
+                    .map(|division| if nth < inputs { site.needs(nth, division) } else { site.makes(nth - inputs, division) })
+                    .collect();
                 choices.pair(one, *class, |by, to| {
-                    let theirs = &specs[*class][to];
+                    let theirs = &held[*class][to];
                     let (from, to) = if nth < inputs { (theirs, &own[by]) } else { (&own[by], theirs) };
                     let times = if nth < inputs { self.classes[*class].times.min(site.times) } else { site.times };
-                    times * costs.exchange(bytes, from, to, &folded[by])
+                    times * costs.exchange(bytes, from, to)
                 });
             }
-            factors.push(all);
+            overs.push(all);
         }
         for Flow { from: (from, before), to: (to, after) } in &self.flows {
-            let times = self.classes[*from].times;
+            let times = self.classes[*from].times.min(self.classes[*to].times);
             let bytes = self.classes[*from].shape.bytes() as f64 * costs.grid.count(&before.concat()) as f64;
             let cost = |a: usize, b: usize| {
-                let (a, b) = (joined(before, &specs[*from][a]), joined(after, &specs[*to][b]));
-                times * costs.exchange(bytes, &a, &b, &[])
+                times * costs.exchange(bytes, &held[*from][a].inside(before), &held[*to][b].inside(after))
             };
             if from != to {
                 choices.pair(*from, *to, cost);
@@ -415,11 +515,11 @@ impl Layout {
             return false;
         }
         let (of_classes, of_sites) = taken.split_at(self.classes.len());
-        for ((class, choice), specs) in self.classes.iter_mut().zip(of_classes).zip(specs) {
-            class.spec.clone_from(&specs[*choice]);
+        for ((class, choice), held) in self.classes.iter_mut().zip(of_classes).zip(held) {
+            class.held.clone_from(&held[*choice]);
         }
         for nth in 0..self.sites.len() {
-            self.sites[nth].along = self.along(&self.sites[nth], axis, factors[nth][of_sites[nth]]);
+            self.sites[nth].division = self.divided(&self.sites[nth], axis, overs[nth][of_sites[nth]]);
         }
         true
     }
@@ -432,21 +532,42 @@ const fn common(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// The axes of `first`, then those of `then`, along each dimension.
-pub(super) fn joined(first: &Spec, then: &Spec) -> Spec {
-    first.iter().zip(then).map(|(first, then)| [&first[..], then].concat()).collect()
-}
-
 /// How a tensor whose dimensions are the factors `dims` is split where each of those is along `along`.
 pub(super) fn spec(dims: &Dims, along: &[Vec<usize>]) -> Spec {
     dims.iter().map(|factors| factors.iter().flat_map(|factor| along[*factor].iter().copied()).collect()).collect()
 }
 
 impl Site {
-    /// The axes over which devices have only a part of each result's elements.
-    pub(super) fn folded(&self, along: &[Vec<usize>]) -> Vec<usize> {
-        let folds = self.rule.factors.iter().zip(along).filter(|(factor, _)| matches!(factor.role, Role::Fold | Role::Look));
-        folds.flat_map(|(_, axes)| axes.iter().copied()).collect()
+    /// What a device needs of the operand `nth` in `division`.
+    pub(super) fn needs(&self, nth: usize, division: &Division) -> Held {
+        let own = division.shares.iter().filter(|(_, of)| self.rule.shares[**of].contains(&nth));
+        let shares = own.map(|(axis, _)| (*axis, Binary::Add)).collect();
+        Held { dims: spec(&self.rule.operands[nth], &division.along), shares }
+    }
+
+    /// The axes over which devices have only a part of each result's elements to fold or to look up.
+    fn folded(&self, division: &Division) -> impl Iterator<Item = usize> {
+        let folds = self.rule.factors.iter().zip(&division.along);
+        let folds = folds.filter(|(factor, _)| matches!(factor.role, Role::Fold | Role::Look));
+        folds.flat_map(|(_, axes)| axes).copied()
+    }
+
+    /// Whether there are such axes.
+    pub(super) fn folds(&self, division: &Division) -> bool {
+        self.folded(division).next().is_some()
+    }
+
+    /// What a device makes of the result `nth` in `division`.
+    pub(super) fn makes(&self, nth: usize, division: &Division) -> Held {
+        let folded = self.folded(division).map(|axis| (axis, self.rule.by[nth]));
+        let given = division.shares.keys().map(|axis| (*axis, Binary::Add));
+        Held { dims: spec(&self.rule.results[nth], &division.along), shares: folded.chain(given).collect() }
+    }
+
+    /// The classes of the operands that are shares together by the choice `nth` of the rule, and those of all results.
+    fn sharing(&self, nth: usize) -> impl Iterator<Item = usize> {
+        let operands = self.rule.shares[nth].iter().copied();
+        operands.chain(self.rule.operands.len()..self.tensors.len()).map(|nth| self.tensors[nth])
     }
 }
 
@@ -580,10 +701,10 @@ impl Reader<'_> {
             Op::Dot(dot) => products(dot, &program.values[node.operands[0]], &program.values[node.results[0]]),
             _ => 0.0,
         };
-        let along = vec![Vec::new(); rule.factors.len()];
+        let division = Division { along: vec![Vec::new(); rule.factors.len()], shares: BTreeMap::new() };
         let bytes = node.operands.iter().chain(&node.results).map(|value| program.values[*value].bytes() as f64).collect();
         layout.site.insert(place, layout.sites.len());
-        layout.sites.push(Site { place, rule, tensors, along, barred: barred.clone(), times, products, bytes });
+        layout.sites.push(Site { place, rule, tensors, division, barred: barred.clone(), times, products, bytes });
     }
 }
 
@@ -627,14 +748,16 @@ impl Costs<'_> {
         (bytes / self.speeds.memory).max(products / self.speeds.products)
     }
 
-    /// The seconds it takes to have a tensor of `bytes` that is split as `from` as `to` says, where devices along the axes
-    /// `folded` each have something of every element.
-    fn exchange(&self, bytes: f64, from: &Spec, to: &Spec, folded: &[usize]) -> f64 {
-        if from == to && folded.is_empty() {
+    /// The seconds it takes to have a tensor of `bytes` as `to` says of what devices have of it as `from` says.
+    fn exchange(&self, bytes: f64, from: &Held, to: &Held) -> f64 {
+        if from == to {
             return 0.0;
         }
+        let kept = from.kept(to);
+        let folded: Vec<usize> = from.shares.keys().copied().filter(|axis| !kept.contains_key(axis)).collect();
+        let folded = &folded[..];
         let (mut gone, mut new) = (Vec::new(), Vec::new());
-        for (from, to) in from.iter().zip(to) {
+        for (from, to) in from.dims.iter().zip(&to.dims) {
             let same = from.iter().zip(to).take_while(|(a, b)| a == b).count();
             gone.extend(&from[same..]);
             new.extend(&to[same..]);
@@ -646,7 +769,7 @@ impl Costs<'_> {
         let Speeds { link, start, memory, .. } = *self.speeds;
         // Taking a part of what is there costs nothing, and first.
         let known = [&gone[..], folded].concat();
-        let mut held = bytes / count(from.concat()) / count(among(&new, &known, false));
+        let mut held = bytes / count(from.dims.concat()) / count(among(&new, &known, false));
         let mut seconds = 0.0;
         let mut send = |axes: Vec<usize>, share: fn(f64) -> f64, held: f64| {
             let devices = self.grid.count(&axes) as f64;

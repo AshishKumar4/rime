@@ -62,7 +62,7 @@ pub(crate) fn partition(program: &Program, options: &Options, device: Option<&De
             Err(Again::Composites(places)) => take_apart(&mut program, &places),
         }
     };
-    let split = |class: &usize| grid.split(&layout.classes[*class].spec);
+    let split = |class: &usize| grid.split(&layout.classes[*class].held.dims);
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
     let (inputs, outputs) = (args.map(|class| split(&class)).collect(), layout.results.iter().map(split).collect());
     let (program, shared) = lower::lower(&program, &layout, &grid)?;
