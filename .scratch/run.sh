@@ -9,22 +9,14 @@ export DEW_REQUIRE_PTXAS=1 PYO3_PYTHON="$RUNNER_TEMP/venv/bin/python"
 status=0
 step() { echo "::group::$1"; shift; "$@" || { echo "STEP FAILED: $*"; status=1; }; echo "::endgroup::"; }
 sh tools/rust_toolchain.sh rustup component add clippy
-FILTER=${FILTER:-}
+FILTER=a_grouped_gemm_runs_its_element_program_at_every_element
+export RIME_WAIT_DEBUG=1
 if [ -n "$FILTER" ]; then
   step "focused" timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib --no-fail-fast -- "$FILTER" --nocapture
-  fi
+  exit $status
+fi
 step clippy sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml -p rime-ptx -p rime-xla -p rime-py --all-targets --locked -- -D warnings
 step "rime-ptx gemm+hooks" timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib --no-fail-fast -- codegen::gemm codegen::hooks
 step "rime-xla gemm" timeout --signal=KILL 900 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-xla --release --locked --lib --no-fail-fast -- stage4_gemm
 step "ptxas cert" timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --test ptxas_codegen_cert -- --nocapture
-if [ -f .scratch/lean ]; then
-  if ! compgen -G "$HOME/.cache/dew/verify/aeneas-build-*/aeneas" >/dev/null; then
-    sudo apt-get update && sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
-  fi
-  sh tools/aeneas_lean.sh --write > /dev/null 2>&1 || true
-  git diff -- rust/lean/Generated > .scratch/out/extracted.patch
-  git diff --stat -- rust/lean/Generated
-  sed 's/^/EXTRACTED /' .scratch/out/extracted.patch
-  step "lean" sh tools/aeneas_lean.sh
-fi
 exit $status
