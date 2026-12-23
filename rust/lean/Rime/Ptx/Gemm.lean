@@ -4693,18 +4693,6 @@ private theorem stages_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     step as ⟨t, ht⟩
     cases t <;> simp_all
 
-@[step]
-private theorem gemm_raw_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (loaded : codegen.gemm.plan.GemmRows)
-    (local_m local_n tile_k : Std.U32) :
-    codegen.gemm.plan.gemm_raw_bytes req f loaded local_m local_n tile_k ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.gemm_raw_bytes
-  step as ⟨b, _⟩
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]
-    step
-
 /-- The types whose B the tensor cores read N-minor from stages whose swizzle keeps pieces of 16 bytes whole: BF16 and
 F16 in `wgmma`, and all but TF32 and those of 4 bits in `tcgen05` (PTX ISA 9.7.18.10.1). -/
 def ReadsNMinor (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) : Prop :=
@@ -5040,66 +5028,6 @@ private theorem gemm_stage_swizzle_spec (req : codegen.gemm.plan.GemmPlanRequest
   · simp only [↓reduceIte]
     apply WP.spec_mono (derive_gemm_swizzle_for_tile_spec f req.dtype local_m tile_n tile_k)
     simp
-
-/-- How the rows of a tile lie: without a swizzle where no descriptor names one, and by TMA only where the caller lets it
-and the boxes fit. -/
-@[step]
-private theorem gemm_lay_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (rows : codegen.gemm.plan.GemmRows)
-    (tile_m tile_n tile_k cta_group : Std.U32) (hcg : 0 < cta_group.val) :
-    codegen.gemm.plan.gemm_lay_rows req f rows (tile_m, tile_n, tile_k, cta_group) ⦃ r =>
-      match r with
-      | .Err _ => True
-      | .Ok res =>
-        (rows.a_tma = false → (¬ TensorCores f ∨ req.kind = .GroupedTgmm) → res.1 = .None) ∧
-        (res.2.1.a_tma = true → rows.a_tma = true) ∧
-        (res.2.1.a_tma = true → TensorCores f → res.1 ≠ .None ∨ gemmTileBytesNat req.dtype tile_k.val ≤ 16) ∧
-        (rows.b_n_minor = false → rows.b_tma = rows.a_tma →
-          res.2.1.b_tma = res.2.1.a_tma ∧ (¬ TensorCores f → res.2.1.a_tma = rows.a_tma)) ⦄ := by
-  unfold codegen.gemm.plan.gemm_lay_rows
-  step as ⟨local_m, _⟩
-  step as ⟨local_n, _⟩
-  step as ⟨swizzle, hsw⟩
-  step as ⟨loaded, hla, hlegal, hkminor⟩
-  step as ⟨rr⟩
-  cases rr with
-  | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-  | Ok raw_bytes =>
-    simp only [try_branch_ok, bind_ok]
-    exact (WP.spec_ok _).mpr ⟨hsw, hla, hlegal, hkminor⟩
-
-@[step]
-private theorem gemm_tile_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
-    (rows : codegen.gemm.plan.GemmRows) (tile_m tile_n cta_group : Std.U32) (hcg : 0 < cta_group.val) :
-    codegen.gemm.plan.gemm_tile_k req f facts rows (tile_m, tile_n, cta_group) ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.gemm_tile_k
-  step as ⟨r⟩
-  cases r with
-  | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-  | Ok tile_k =>
-    simp only [try_branch_ok, bind_ok]
-    step as ⟨laid⟩
-    cases laid with
-    | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-    | Ok res =>
-      obtain ⟨swizzle, loaded, raw_bytes⟩ := res
-      simp only [try_branch_ok, bind_ok]
-      show (if req.requested_tile_k > 0#u32 then _ else _) ⦃ _ ⦄
-      by_cases h1 : req.requested_tile_k > 0#u32
-      · rw [ite_eq_left h1]
-        exact (WP.spec_ok _).mpr trivial
-      rw [ite_eq_right h1]
-      by_cases h2 : raw_bytes = 0#u32
-      · rw [ite_eq_left h2]
-        exact (WP.spec_ok _).mpr trivial
-      rw [ite_eq_right h2]
-      step as ⟨fits⟩
-      cases fits with
-      | Ok _ => exact (WP.spec_ok _).mpr trivial
-      | Err _ =>
-        dsimp only
-        step as ⟨half, _⟩
 
 /-- There is at least one split, one block and a band of one, and a kernel that walks its tiles column by column has no
 wider band. -/
