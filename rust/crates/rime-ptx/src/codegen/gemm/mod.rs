@@ -7922,6 +7922,124 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_gemm_absorbs_an_rms_seam_in_its_a_program_on_hopper_and_ampere_behavioral_ptx_eval() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+
+        // Row 19640 on a routed product: each group's rows scaled per depth by their stream's inverse RMS (a
+        // [rows, 4] side in 64-deep blocks) times the norm's weight, through the A program, on the wgmma staging
+        // (sm90) and the mma.sync fragments (sm80).
+        let streams = 4usize;
+        let rms = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let inv = b.side(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Block(64) }).unwrap();
+            let weight = b.side(Dtype::F32, Index::COL).unwrap();
+            let scaled = b.binary(Binary::Mul, x, inv).unwrap();
+            let made = b.binary(Binary::Mul, scaled, weight).unwrap();
+            b.output(made, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let base = base_stage4_req();
+        let (m_out, n, k, groups) = (24u32, 16u32, 64 * streams as u32, 2u32);
+        let x: Vec<f32> = (0..(m_out * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
+            .collect();
+        let w: Vec<f32> = (0..(groups * n * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 9) as f32 - 4.0) * 0.25)))
+            .collect();
+        let inv_rms: Vec<f32> = (0..m_out as usize * streams).map(|i| 0.5 + (i % 5) as f32 * 0.125).collect();
+        let weight: Vec<f32> = (0..k as usize).map(|i| 0.75 + (i % 3) as f32 * 0.25).collect();
+        let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm80] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let kernel = emit_grouped_gmm_ptx_called(
+                GroupedGemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        m: m_out,
+                        n,
+                        k,
+                        groups,
+                        uses_pdl: false,
+                        accurate: true,
+                        ..base
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                GroupedCall {
+                    hooks: Hooks {
+                        a: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &rms }),
+                        ..Hooks::default()
+                    },
+                    ..GroupedCall::default()
+                },
+            )
+            .unwrap();
+            let grid_x = match kernel.formal_abi.grid_rules[0] {
+                GridDimRule::Fixed(count) => count,
+                _ => 1,
+            };
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid_x, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups)),
+                    ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)),
+                    ("p_m_src", ParamVal::U32(m_out)),
+                    ("p_m_out", ParamVal::U32(m_out)),
+                    ("p_hook_a0", ParamVal::Buf(4)),
+                    ("p_hook_a1", ParamVal::Buf(5)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    bf16_bytes(&w),
+                    offsets.clone(),
+                    f32_bytes(&vec![999.0; (m_out * n) as usize]),
+                    f32_bytes(&inv_rms),
+                    f32_bytes(&weight),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for r in 0..m_out as usize {
+                let g = usize::from(r >= 10);
+                for c in 0..n as usize {
+                    let want: f64 = (0..k as usize)
+                        .map(|depth| {
+                            let made = x[r * k as usize + depth] * inv_rms[r * streams + depth / 64] * weight[depth];
+                            let a = bf16_to_f32(f32_to_bf16(made));
+                            f64::from(a) * f64::from(w[(g * n as usize + c) * k as usize + depth])
+                        })
+                        .sum();
+                    let got = f64::from(out[r * n as usize + c]);
+                    assert!(
+                        (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                        "{target_sm:?} ({r}, {c}): {got} != {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_grouped_gemm_multiplies_a_banks_matrices_from_its_first_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
