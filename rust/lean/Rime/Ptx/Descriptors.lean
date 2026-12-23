@@ -278,29 +278,24 @@ theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
       have hi' : i.val = 2 ^ 24 := by rw [hi, u32size', Nat.shiftLeft_eq]; decide
       step as ⟨i1, hi1⟩
       step as ⟨i2, hi2⟩
-      have hk : (32#u32 : Std.U32).val = 32 := by decide
-      have hlt : i2.val < 32 := by rw [hi2, hk]; exact Nat.mod_lt _ (by decide)
+      have hlt : i2.val < 32 := by rw [hi2]; exact Nat.mod_lt _ (by decide)
       step as ⟨m, hmv⟩
-      have hu : (16#u32 : Std.U32).val = 16 := by decide
-      rw [hmv, hi2, hi1, hi', hk, hu]
+      rw [hmv, hi2, hi1, hi']
     · simp only [↓reduceIte]
       step as ⟨i, hi⟩
       have hi' : i.val = 2 ^ 27 := by rw [hi, u32size', Nat.shiftLeft_eq]; decide
       step as ⟨i1, hi1⟩
       step as ⟨i2, hi2⟩
-      have hk : (4#u32 : Std.U32).val = 4 := by decide
-      have hlt : i2.val < 4 := by rw [hi2, hk]; exact Nat.mod_lt _ (by decide)
+      have hlt : i2.val < 4 := by rw [hi2]; exact Nat.mod_lt _ (by decide)
       step as ⟨m, hmv⟩
-      have hu : (128#u32 : Std.U32).val = 128 := by decide
-      rw [hmv, hi2, hi1, hi', hk, hu]
+      rw [hmv, hi2, hi1, hi']
   apply WP.spec_bind hm
   intro m hmv
   step as ⟨i, hi⟩
   have hi' : i.val = 2 ^ 17 := by rw [hi, u32size', Nat.shiftLeft_eq]; decide
   step as ⟨i1, hi1⟩
   step as ⟨i2, hi2⟩
-  have h64 : (64#u32 : Std.U32).val = 64 := by decide
-  have hlt : i2.val < 64 := by rw [hi2, h64]; exact Nat.mod_lt _ (by decide)
+  have hlt : i2.val < 64 := by rw [hi2]; exact Nat.mod_lt _ (by decide)
   step as ⟨n, hn⟩
   step as ⟨i4, hi4⟩
   have hi4' : i4.val = 2 ^ 15 := by rw [hi4, u32size', Nat.shiftLeft_eq]; decide
@@ -310,18 +305,16 @@ theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
   have hi7' : i7.val = 2 ^ 16 := by rw [hi7, u32size', Nat.shiftLeft_eq]; decide
   step as ⟨i8, hi8⟩
   step as ⟨b, hb⟩
-  have h2 : (2#u32 : Std.U32).val = 2 := by decide
-  have h8 : (8#u32 : Std.U32).val = 8 := by decide
   have hone : ∀ x : Std.U32, (x = 1#u32) ↔ x.val = 1 := fun x => by
     constructor
     · intro h; rw [h]; decide
     · intro h; scalar_tac
-  simp only [WP.spec_ok, NV.Async.Tcgen05.IDesc.decode, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
+  simp only [NV.Async.Tcgen05.IDesc.decode, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
   refine ⟨?_, ?_, ?_, ?_⟩
-  · rw [hmv]; cases scaled <;> simp
-  · rw [hn, hi2, hi1, hi', h64, h8]
-  · simp [hone, ha, hi5, hi4', h2]
-  · simp [hone, hb, hi8, hi7', h2]
+  · rw [hmv]
+  · rw [hn, hi2, hi1, hi']; norm_num
+  · simp [hone, ha, hi5, hi4', Bool.eq_iff_iff]
+  · simp [hone, hb, hi8, hi7', Bool.eq_iff_iff]
 
 /-- The swizzle nvgpu-lean's `wgmma` decoder names for each value of bits 62 and 63. -/
 def nvOfCode : Nat → NV.Async.Swizzle
@@ -336,6 +329,7 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).start = r.start.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).lbo = r.lbo.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).sbo = r.sbo.val ∧
+      (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).baseOffset = r.base_offset.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).swizzle = nvSwizzle r.swizzle ⦄ := by
   have hlt : d.val < 2 ^ 64 := by scalar_tac
   have f := fun lo w (h : lo < 64) => field_ofNat d.val lo w hlt h
@@ -388,14 +382,22 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
   step as ⟨i13, hi13⟩
   step as ⟨i14, hi14⟩
   have hi14v : i14.val = i13.val := by scalar_tac
+  step as ⟨i15, hi15⟩
+  have hi15' : i15.val = 2 ^ 49 := by rw [hi15, u64size', Nat.shiftLeft_eq]; decide
+  step as ⟨i16, hi16⟩
+  step as ⟨i17, hi17⟩
+  have hi17lt : i17.val < 8 := by rw [hi17]; exact Nat.mod_lt _ (by decide)
+  step as ⟨i18, hi18⟩
+  have hi18v : i18.val = i17.val := by scalar_tac
   simp only [WP.spec_ok]
   unfold NV.Async.Wgmma.Desc.decode
-  rw [f 0 14 (by decide), f 16 14 (by decide), f 32 14 (by decide), f 62 2 (by decide)]
+  rw [f 0 14 (by decide), f 16 14 (by decide), f 32 14 (by decide), f 49 3 (by decide), f 62 2 (by decide)]
   have hcode : d.val / 2 ^ 62 % 2 ^ 2 = code.val := by rw [hc]; omega
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · simp only [Nat.shiftLeft_eq]; rw [hi4v, hi3, hi2, hi1', h16]; omega
   · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1', h16]; omega
   · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1', h16]; omega
+  · rw [hi18v, hi17, hi16, hi15']; omega
   · rw [hcode, hswv]
     rcases (show code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 by omega) with h | h | h | h <;>
       rw [h] <;> rfl
