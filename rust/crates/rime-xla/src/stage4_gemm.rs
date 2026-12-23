@@ -8,24 +8,27 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
-    GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
+    GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
+    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts,
+    plan_grouped_gmm_with_facts, plan_grouped_tgmm_with_facts, plan_linear_ce_fwd_with_facts,
+    plan_linear_ce_merge_with_facts, plan_splitk_gemv_merge_with_facts,
+    plan_splitk_gemv_with_facts, plan_stage4_gemm_with_facts, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
-    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, planned_emission,
-    positive_u32_dim, wire_dtype_to_io_dtype,
-    wire_dtype_to_mma_dtype,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi,
+    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest,
@@ -545,80 +548,97 @@ impl Stage4GemmPlan {
         Ok(())
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+    fn to_spec_and_facts(&self) -> Result<(Stage4GemmKernelSpec, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
-        let res = match self.req.kind {
-            GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts(
-                Stage4GemmSpec {
-                    target_sm: self.target_sm,
-                    req: self.req,
-                    b_kn: self.b_kn,
-                    epilogue_scales: self.epilogue_scales,
-                    input_tiled_scales: self.input_tiled_scales,
-                    round_pre_act: self.round_pre_act,
-                },
-                facts,
-            ),
-            GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_with_facts(
-                GroupedGemmSpec {
-                    target_sm: self.target_sm,
-                    req: self.req,
-                    b_kn: self.b_kn,
-                    epilogue_scales: self.epilogue_scales,
-                    input_tiled_scales: self.input_tiled_scales,
-                    round_pre_act: self.round_pre_act,
-                },
-                facts,
-            ),
-            GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts(
-                GroupedGemmSpec {
-                    target_sm: self.target_sm,
-                    req: self.req,
-                    b_kn: false,
-                    epilogue_scales: self.epilogue_scales,
-                    input_tiled_scales: self.input_tiled_scales,
-                    round_pre_act: false,
-                },
-                facts,
-            ),
-            GemmKernelKind::SplitKGemv => emit_splitk_gemv_ptx_with_facts(
-                SplitKGemvSpec {
+        let spec = match self.req.kind {
+            GemmKernelKind::Dense => Stage4GemmKernelSpec::Dense(Stage4GemmSpec {
+                target_sm: self.target_sm,
+                req: self.req,
+                b_kn: self.b_kn,
+                epilogue_scales: self.epilogue_scales,
+                input_tiled_scales: self.input_tiled_scales,
+                round_pre_act: self.round_pre_act,
+            }),
+            GemmKernelKind::GroupedGmm => Stage4GemmKernelSpec::GroupedGmm(GroupedGemmSpec {
+                target_sm: self.target_sm,
+                req: self.req,
+                b_kn: self.b_kn,
+                epilogue_scales: self.epilogue_scales,
+                input_tiled_scales: self.input_tiled_scales,
+                round_pre_act: self.round_pre_act,
+            }),
+            GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(GroupedGemmSpec {
+                target_sm: self.target_sm,
+                req: self.req,
+                b_kn: false,
+                epilogue_scales: self.epilogue_scales,
+                input_tiled_scales: self.input_tiled_scales,
+                round_pre_act: false,
+            }),
+            GemmKernelKind::SplitKGemv => Stage4GemmKernelSpec::SplitKGemv(SplitKGemvSpec {
+                target_sm: self.target_sm,
+                io_dtype: self.io_dtype,
+                req: self.req,
+                round_pre_act: self.round_pre_act,
+            }),
+            GemmKernelKind::SplitKGemvMerge => {
+                Stage4GemmKernelSpec::SplitKGemvMerge(SplitKGemvSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: self.req,
                     round_pre_act: self.round_pre_act,
-                },
-                facts,
-            ),
-            GemmKernelKind::SplitKGemvMerge => emit_splitk_gemv_merge_ptx_with_facts(
-                SplitKGemvSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: self.req,
-                    round_pre_act: self.round_pre_act,
-                },
-                facts,
-            ),
-            GemmKernelKind::LinearCe => emit_linear_ce_fwd_ptx_with_facts(
-                LinearCeSpec {
-                    target_sm: self.target_sm,
-                    req: self.req,
-                    round_logits: self.round_logits,
-                    emit_best: self.emit_best,
-                    keep_oob_logsumexp: false,
-                },
-                facts,
-            ),
-            GemmKernelKind::LinearCeMerge => emit_linear_ce_merge_ptx_with_facts(
-                LinearCeSpec {
-                    target_sm: self.target_sm,
-                    req: self.req,
-                    round_logits: false,
-                    emit_best: self.emit_best,
-                    keep_oob_logsumexp: self.keep_oob_logsumexp,
-                },
-                facts,
-            ),
+                })
+            }
+            GemmKernelKind::LinearCe => Stage4GemmKernelSpec::LinearCe(LinearCeSpec {
+                target_sm: self.target_sm,
+                req: self.req,
+                round_logits: self.round_logits,
+                emit_best: self.emit_best,
+                keep_oob_logsumexp: false,
+            }),
+            GemmKernelKind::LinearCeMerge => Stage4GemmKernelSpec::LinearCeMerge(LinearCeSpec {
+                target_sm: self.target_sm,
+                req: self.req,
+                round_logits: false,
+                emit_best: self.emit_best,
+                keep_oob_logsumexp: self.keep_oob_logsumexp,
+            }),
+        };
+        Ok((spec, facts))
+    }
+
+    fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match spec {
+            Stage4GemmKernelSpec::Dense(s) => plan_stage4_gemm_with_facts(s, facts),
+            Stage4GemmKernelSpec::GroupedGmm(s) => plan_grouped_gmm_with_facts(s, facts),
+            Stage4GemmKernelSpec::GroupedTgmm(s) => plan_grouped_tgmm_with_facts(s, facts),
+            Stage4GemmKernelSpec::SplitKGemv(s) => {
+                plan_splitk_gemv_with_facts(s, facts).map_err(EmitError::Plan)
+            }
+            Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
+                plan_splitk_gemv_merge_with_facts(s, facts).map_err(EmitError::Plan)
+            }
+            Stage4GemmKernelSpec::LinearCe(s) => plan_linear_ce_fwd_with_facts(s, facts),
+            Stage4GemmKernelSpec::LinearCeMerge(s) => {
+                plan_linear_ce_merge_with_facts(s, facts).map_err(EmitError::Plan)
+            }
+        };
+        res.map_err(emit_reason)
+    }
+
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match spec {
+            Stage4GemmKernelSpec::Dense(s) => emit_stage4_gemm_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::GroupedGmm(s) => emit_grouped_gmm_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::GroupedTgmm(s) => emit_grouped_tgmm_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::SplitKGemv(s) => emit_splitk_gemv_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
+                emit_splitk_gemv_merge_ptx_with_facts(s, facts)
+            }
+            Stage4GemmKernelSpec::LinearCe(s) => emit_linear_ce_fwd_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::LinearCeMerge(s) => emit_linear_ce_merge_ptx_with_facts(s, facts),
         };
         res.map_err(emit_reason)
     }
@@ -1739,8 +1759,18 @@ fn build_gemm_plan(
     Ok(Ok(plan))
 }
 
+enum Stage4GemmKernelSpec {
+    Dense(Stage4GemmSpec),
+    GroupedGmm(GroupedGemmSpec),
+    GroupedTgmm(GroupedGemmSpec),
+    SplitKGemv(SplitKGemvSpec),
+    SplitKGemvMerge(SplitKGemvSpec),
+    LinearCe(LinearCeSpec),
+    LinearCeMerge(LinearCeSpec),
+}
+
 /// Plans one Stage 4 GEMM (`rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`) composite inside
-/// XLA:GPU's HLO pass.
+/// XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
@@ -1750,11 +1780,17 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+    let planned = match plan.plan_kernel() {
+        Ok(p) => p,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanOutcome::Declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let mut output_aliases: Vec<OutputAlias> = emitted
+    let mut output_aliases: Vec<OutputAlias> = planned
         .formal_abi
         .allowed_aliases
         .iter()
@@ -1765,7 +1801,7 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         })
         .collect();
     if req.has_inplace_accumulator && !output_aliases.iter().any(|a| a.result_index == 0) {
-        let Some(rule) = emitted
+        let Some(rule) = planned
             .formal_abi
             .allowed_aliases
             .iter()
@@ -1786,10 +1822,11 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         None => &[],
     };
     let backend_config = plan.encode()?;
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
+        &planned.formal_abi,
+        planned.isa_plan.ptx_version,
         output_aliases,
         f32_slice,
         backend_config,
