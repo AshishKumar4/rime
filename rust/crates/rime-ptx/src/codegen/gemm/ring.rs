@@ -471,10 +471,10 @@ pub(crate) fn emit_coalesced_row_stores(
 /// (`emit_coalesced_row_stores`) at `row` from `%r_gcol` on, `tag` the row's.
 fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, row: &str, width: u32, tag: &str) {
     if let Some(hooked) = hooked {
-        hooked.store_kept(body, width, |body, row, dtype, base| {
+        hooked.store_kept(body, width, |body, regs, dtype, base| {
             emit_coalesced_row_stores(
                 body,
-                row,
+                regs,
                 dtype,
                 false,
                 false,
