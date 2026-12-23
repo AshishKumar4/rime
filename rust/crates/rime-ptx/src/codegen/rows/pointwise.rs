@@ -9,6 +9,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
     GateActivation, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec,
     RowLaunchPlan, RowSpecError, SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout,

@@ -2587,6 +2587,7 @@ mod tests {
                                 KernelParamBinding::ScalarU32(3),
                                 KernelParamBinding::ScalarU32(13),
                             ],
+                            sm,
                             &[
                                 buf2(to_buf_dt(gate_dt), 3, 13),
                                 buf2(to_buf_dt(up_dt), 3, 13),
@@ -2597,9 +2598,10 @@ mod tests {
                                 buf2(to_buf_dt(up_dt), 3, 13),
                             ],
                             [3, 1, 1],
-                            [g.threads_per_block, 1, 1],
-                            [1, 1, 1],
-                            0,
+                            g.formal_abi.required_block,
+                            g.formal_abi.required_cluster,
+                            g.smem_bytes,
+                            Some(&[]),
                         )
                         .unwrap();
                     } else {
@@ -2612,15 +2614,17 @@ mod tests {
                                 KernelParamBinding::ScalarU32(3),
                                 KernelParamBinding::ScalarU32(13),
                             ],
+                            sm,
                             &[
                                 buf2(to_buf_dt(gate_dt), 3, 13),
                                 buf2(to_buf_dt(up_dt), 3, 13),
                             ],
                             &[buf2(BufferDType::F32, 3, 13)],
                             [3, 1, 1],
-                            [g.threads_per_block, 1, 1],
-                            [1, 1, 1],
-                            0,
+                            g.formal_abi.required_block,
+                            g.formal_abi.required_cluster,
+                            g.smem_bytes,
+                            Some(&[]),
                         )
                         .unwrap();
                     }
@@ -2655,8 +2659,8 @@ mod tests {
                     })
                     .unwrap();
                     let fwd_res = run_ptx_grid(
-                        &fwd.module.kernels[0],
-                        [rows as u32, 1, 1],
+                        &fwd.ptx_text,
+                        [rows as u32, 1],
                         fwd.threads_per_block,
                         0,
                         &[
@@ -2699,8 +2703,8 @@ mod tests {
                     })
                     .unwrap();
                     let bwd_res = run_ptx_grid(
-                        &bwd.module.kernels[0],
-                        [rows as u32, 1, 1],
+                        &bwd.ptx_text,
+                        [rows as u32, 1],
                         bwd.threads_per_block,
                         0,
                         &[
@@ -2777,8 +2781,8 @@ mod tests {
         })
         .unwrap();
         let m_res = run_ptx_grid(
-            &mixed_bwd.module.kernels[0],
-            [1, 1, 1],
+            &mixed_bwd.ptx_text,
+            [1, 1],
             mixed_bwd.threads_per_block,
             0,
             &[
@@ -2815,8 +2819,8 @@ mod tests {
         })
         .unwrap();
         let s_res = run_ptx_grid(
-            &same_bwd.module.kernels[0],
-            [1, 1, 1],
+            &same_bwd.ptx_text,
+            [1, 1],
             same_bwd.threads_per_block,
             0,
             &[
