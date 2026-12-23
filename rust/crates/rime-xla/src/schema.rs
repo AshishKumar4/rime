@@ -543,6 +543,8 @@ const GEMM_DENSE_ATTRS: &[AttrSpec] = &[
     opt_str_none("hook", &[]),
     opt_str_none("prologue_a", &[]),
     opt_str_none("prologue_b", &[]),
+    opt_str_none("prologue_a_packing", &[]),
+    opt_str_none("prologue_b_packing", &[]),
     opt_bool("first", false),
     opt_bool("scatter", false),
     opt_str("scale_mode", "none", GEMM_SCALE_MODES),
@@ -574,6 +576,8 @@ const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = &[
     opt_str_none("hook", &[]),
     opt_str_none("prologue_a", &[]),
     opt_str_none("prologue_b", &[]),
+    opt_str_none("prologue_a_packing", &[]),
+    opt_str_none("prologue_b_packing", &[]),
     opt_bool("first", false),
     opt_bool("scatter", false),
     opt_str("scale_mode", "none", GEMM_SCALE_MODES),
@@ -603,6 +607,8 @@ const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = &[
     opt_str_none("hook", &[]),
     opt_str_none("prologue_a", &[]),
     opt_str_none("prologue_b", &[]),
+    opt_str_none("prologue_a_packing", &[]),
+    opt_str_none("prologue_b_packing", &[]),
     opt_bool("first", false),
     opt_bool("scatter", false),
     opt_str("scale_mode", "none", GEMM_SCALE_MODES),
@@ -630,6 +636,8 @@ const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = &[
 ];
 
 const SPLITK_GEMV_ATTRS: &[AttrSpec] = &[
+    opt_str_none("prologue_b", &[]),
+    opt_str_none("prologue_b_packing", &[]),
     opt_str("scale_mode", "none", GEMM_SCALE_MODES),
     opt_f64_none("w_tensor_scale"),
     opt_str("epilogue", "plain", GEMM_EPILOGUES),

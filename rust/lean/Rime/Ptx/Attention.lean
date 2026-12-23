@@ -841,13 +841,18 @@ private theorem check_decode_caps_spec (req : codegen.attention.plan.AttentionPl
         -- A split call's sinks: its merge's.
         have hspl :
             (match req.kind with
-             | .PrefillForward => ok false | .PrefillBackward => ok false
-             | .DecodeSplitKv => ok true | .DecodeMerge => ok false
-             | .DecodeDirect => ok false | .QsaForward => ok false
-             | .QsaBackward => ok false) ⦃ _ => True ⦄ := by
-          cases req.kind <;> simp only [WP.spec_ok]
-        apply WP.spec_bind hspl
-        intro b0 _
+             | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
+             | .PrefillBackward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward, false)
+             | .DecodeSplitKv => ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv, true)
+             | .DecodeMerge => ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge, false)
+             | .DecodeDirect => ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect, false)
+             | .QsaForward => ok (codegen.attention.plan.AttentionScheduleKind.QsaForward, false)
+             | .QsaBackward => ok (codegen.attention.plan.AttentionScheduleKind.QsaBackward, false)) ⦃ p => p.1 = req.kind ⦄ := by
+          cases req.kind <;> simp
+        apply attn_spec_bind_prod2 hspl
+        intro ask b0 hask
+        have hask' : ask = req.kind := hask
+        subst hask'
         apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
         · split <;> simp only [WP.spec_ok]
         intro sinks_of_split _
@@ -3770,7 +3775,7 @@ private theorem plan_decode_merge_spec
       (show 1 ≤ (1#u32 : Std.U32).val by decide), by scalar_tac, by scalar_tac, htp_le,
       hsm_le, Nat.zero_le _, (show (0#u32 : Std.U32).val ≤ 512 by decide), hs1, hs_hi,
       fun _ hpos => hasked hpos,
-      fun _ => ⟨rfl, fun _ => Or.inl (by simp)⟩, hpdl_ok,
+      fun _ => ⟨rfl, fun _ => Or.inl (by simp; scalar_tac)⟩, hpdl_ok,
       fun h => by simp [hkind] at h,
       fun _ => ⟨hdoc_f, rfl, hsq_le, hbh_le, ho⟩,
       fun h => by simp [hkind] at h,
@@ -3806,9 +3811,22 @@ private theorem plan_decode_forward_spec
   have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
   have hnot_qf : req.kind ≠ .QsaForward := by rcases hkind with h | h <;> simp [h]
   have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
-  apply WP.spec_bind (Pₘ := fun (d : Bool) => d = true ↔ req.kind = .DecodeDirect)
-  · cases req.kind <;> simp
-  intro direct hdirect
+  have hk :
+      (match req.kind with
+       | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
+       | .PrefillBackward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward, false)
+       | .DecodeSplitKv => ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv, false)
+       | .DecodeMerge => ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge, false)
+       | .DecodeDirect => ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect, true)
+       | .QsaForward => ok (codegen.attention.plan.AttentionScheduleKind.QsaForward, false)
+       | .QsaBackward => ok (codegen.attention.plan.AttentionScheduleKind.QsaBackward, false)) ⦃ p =>
+        p.1 = req.kind ∧ (p.2 = true ↔ req.kind = .DecodeDirect) ⦄ := by
+    cases req.kind <;> simp
+  apply attn_spec_bind_prod2 hk
+  intro ask direct ⟨hask, hdirect⟩
+  have hreq_eq : ({ req with kind := ask } : codegen.attention.plan.AttentionPlanRequest) = req := by
+    cases req; cases hask; rfl
+  rw [hreq_eq]
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
   · split <;> simp only [WP.spec_ok]
   intro parts_of_direct _
