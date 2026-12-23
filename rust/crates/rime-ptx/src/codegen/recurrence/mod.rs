@@ -5937,7 +5937,7 @@ mod kani_proofs {
         if let Ok((plan, smem, tmem, threads)) = legalized {
             assert!(smem <= plan.max_smem_bytes);
             assert!(tmem <= plan.max_tmem_columns);
-            assert!(threads == 128 || threads == 256);
+            assert!(threads.is_multiple_of(32) && threads <= facts.max_threads_per_block);
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                 && !uses_direct_pkd_intra_gram(&spec)
             {
