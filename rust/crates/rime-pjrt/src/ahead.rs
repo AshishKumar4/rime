@@ -1,9 +1,12 @@
-//! Memory for what a program makes of its arguments alone, as weights that are gathered from other devices or become
-//! another type.
+//! Memory for what a program makes of its arguments long before it needs it, as weights that are gathered from other
+//! devices or become another type.
 //!
 //! Such work waits for nothing, so all of it starts at once, and what it makes is held until it is used: every layer's
-//! weights, where a model is written out layer by layer. Here tensors of as many bytes that are not needed at the same
-//! time become one. What is put there next then waits for all that used what was there, as the plan sees by itself.
+//! weights, where a model is written out layer by layer. All a program does is made of its arguments in the end. This is
+//! what could as well begin much later, as the layers' own work, each of which waits for the last, could not.
+//!
+//! Here tensors of as many bytes that are not needed at the same time become one. What is put there next then waits for
+//! all that used what was there, as the plan sees by itself.
 //!
 //! What is used again long after, as weights are on the way back, is held until then, unless the program does not fit the
 //! device's memory so. Then it is made again.
@@ -73,7 +76,7 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
     }
 }
 
-/// Has `steps` make again what they make of arguments alone, where it would else be held for longer than it takes to make.
+/// Has `steps` make again what they make ahead, where it would else be held for longer than it takes to make.
 /// That takes less memory, and more exchanges. Whether there is any such thing.
 pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, speeds: &Speeds) -> bool {
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
@@ -149,7 +152,7 @@ type End = (f64, usize);
 
 /// When steps are done, if each takes as long as it is thought to.
 struct Times {
-    /// Whether a step is of what was there before all steps alone, and makes only what the program sees.
+    /// Whether a step is of what was there before all steps alone, makes only what the program sees, and could wait.
     early: Vec<bool>,
     begins: Vec<f64>,
     ends: Vec<f64>,
@@ -171,16 +174,28 @@ impl Times {
             let made = steps[nth].reads.iter().chain(&steps[nth].writes).flat_map(wrote);
             made.chain(steps[nth].writes.iter().flat_map(read)).filter(before(nth))
         };
+        // How much later each could begin than what it waits for lets it, if all that waits for nothing went on at once, and
+        // still hold nothing up. Of the steps that take the longest one after the other, that is none.
+        let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
+        let mut soonest = vec![0.0f64; steps.len()];
+        for nth in 0..steps.len() {
+            soonest[nth] = after(nth).map(|by| soonest[*by] + takes[*by]).fold(0.0, f64::max);
+        }
+        let all = soonest.iter().zip(&takes).map(|(begin, takes)| begin + takes).fold(0.0, f64::max);
+        let mut latest: Vec<f64> = takes.iter().map(|takes| all - takes).collect();
+        for nth in (0..steps.len()).rev() {
+            after(nth).for_each(|by| latest[*by] = latest[*by].min(latest[nth] - takes[*by]));
+        }
         let mut early = vec![false; steps.len()];
         for (nth, step) in steps.iter().enumerate() {
             let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !step.reads.contains(tensor);
             early[nth] = !matches!(step.action, Action::Loop { .. })
+                && latest[nth] - soonest[nth] > 2.0 * takes[nth]
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(before(nth)).all(|by| early[*by]));
         }
 
         // Each as soon as it can be, both kinds one after the other.
-        let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
         let (mut begins, mut ends) = (vec![0.0f64; steps.len()], vec![0.0f64; steps.len()]);
         let mut clocks = [0.0f64; 2];
         for nth in 0..steps.len() {

@@ -283,9 +283,9 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     assert!(gathers == LAYERS && tensors <= 4, "{tensors} tensors of {gathers}");
     let (gathers, tensors, all) = compiled(true, Some(1 << 40));
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
-    let (gathers, _, less) = compiled(true, Some(1 << 30));
-    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers), "{gathers}");
-    assert!(less < all / 2 && less < 2 * few, "{less} bytes of {all}, and {few} on the way there");
+    let (gathers, tensors, less) = compiled(true, Some(1 << 30));
+    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= 6, "{tensors} tensors of {gathers}");
+    assert!(few < less && less < all, "{less} bytes of {all}, and {few} on the way there");
 }
 
 /// What devices do by themselves along one axis is split along the others as anything is, and what is around it as it says.

@@ -4,7 +4,7 @@
 //! ([`frames`]). On a device that runs Rime's kernels,
 //! composites Rime knows and plain matrix products become kernels of their own, and all else loops that are as few as
 //! there need to be ([`fuse`](crate::fuse)). A value that updates another is computed where that is, if nothing needs
-//! the other any more, and what is made of arguments alone is held only as long as it takes ([`ahead`]). [`rime_graph`]
+//! the other any more, and what is made long before it is needed is held only as long as it takes ([`ahead`]). [`rime_graph`]
 //! then finds which operations need their order and packs what only they see, and
 //! its checker accepts the plan before anything runs by it.
 
@@ -506,7 +506,7 @@ impl Placer<'_> {
         Ok((graph, plan))
     }
 
-    /// `steps` with what they make of arguments alone held no longer than it takes, and made again for later uses where
+    /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
     /// the program has more than `most` bytes on the device otherwise; and their plan.
     fn held(&mut self, mut steps: Vec<Step>, most: Option<u64>) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
         let speeds = Speeds::of(self.device);
