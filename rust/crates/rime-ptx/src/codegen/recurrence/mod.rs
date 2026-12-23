@@ -24,6 +24,7 @@
 //! - Every variant passes `legalize_nvidia_request` with derived SMEM, TMEM, and thread budgets.
 
 pub mod chunk_bwd;
+pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
 pub mod plan;

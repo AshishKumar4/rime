@@ -31,6 +31,7 @@ pub enum Emitter {
     Recurrence,
     RecurrenceStep,
     RecurrenceStepBackward,
+    ChunkForwardWeighted,
     ChunkBackwardDqDh,
     ChunkBackwardWyKey,
     Conv1d,
