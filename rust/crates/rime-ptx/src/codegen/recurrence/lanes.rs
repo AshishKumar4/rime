@@ -49,7 +49,7 @@ pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: Re
 
 /// The fp32 values of a word of two 16-bit `dtype` elements, the low into `low` and the high into `high`
 /// where given.
-fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: Option<&String>, dtype: ReductionIoDType) {
+pub(super) fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: Option<&String>, dtype: ReductionIoDType) {
     if dtype == ReductionIoDType::Bf16 {
         body.push(format!("shl.b32 %b_t, {word}, 16;"));
         body.push(format!("mov.b32 {low}, %b_t;"));

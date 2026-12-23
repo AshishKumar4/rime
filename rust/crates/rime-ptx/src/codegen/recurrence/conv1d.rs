@@ -31,7 +31,7 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
     LaneLaunch, at, emit_lanes_load, emit_lanes_store, emit_mask_ptr, emit_scratch_lanes, emit_token_ptr,
-    lane_names, lane_registers, plan_lane_kernel,
+    emit_widened, lane_names, lane_registers, plan_lane_kernel,
 };
 use crate::codegen::recurrence::{PlannedRecurrenceKernel, finalize_planned_recurrence_kernel};
 use crate::codegen::recurrence::plan::{
