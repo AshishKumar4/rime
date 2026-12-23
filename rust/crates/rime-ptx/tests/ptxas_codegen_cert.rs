@@ -1038,15 +1038,18 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        // 2. SwiGLU packed Fwd + Bwd (fast & accurate).
-        for (tag, backward, accurate) in [
-            ("rows_swiglu_packed_fwd", false, false),
-            ("rows_swiglu_packed_bwd_acc", true, true),
+        // 2. SwiGLU packed Fwd + Bwd (fast & accurate) and mixed-dtype apart (f32 gate / bf16 up).
+        for (tag, io_dtype, up_dtype, layout, backward, accurate) in [
+            ("rows_swiglu_packed_fwd", ReductionIoDType::Bf16, ReductionIoDType::Bf16, SwigluLayout::Packed, false, false),
+            ("rows_swiglu_packed_bwd_acc", ReductionIoDType::Bf16, ReductionIoDType::Bf16, SwigluLayout::Packed, true, true),
+            ("rows_swiglu_mixed_f32_bf16_fwd", ReductionIoDType::F32, ReductionIoDType::Bf16, SwigluLayout::Apart, false, false),
+            ("rows_swiglu_mixed_f32_bf16_bwd", ReductionIoDType::F32, ReductionIoDType::Bf16, SwigluLayout::Apart, true, false),
         ] {
             let g = emit_swiglu_ptx(SwigluSpec {
                 target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                layout: SwigluLayout::Packed,
+                io_dtype,
+                up_dtype,
+                layout,
                 backward,
                 accurate,
                 uses_pdl: pdl,

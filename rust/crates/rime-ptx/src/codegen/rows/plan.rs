@@ -74,6 +74,7 @@ pub enum RowSpecError {
     InvalidRouteCount,
     InvalidBlockQuantConfig,
     InvalidChainConfig,
+    MixedPackedSwiglu,
     Legalize(IsaLegalityError),
 }
 
@@ -227,12 +228,35 @@ pub enum SwigluLayout {
 pub struct SwigluSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
+    pub up_dtype: ReductionIoDType,
     pub layout: SwigluLayout,
     pub backward: bool,
     pub accurate: bool,
     pub uses_pdl: bool,
     pub threads_per_block: u32,
     pub row_width_hint: u32,
+}
+
+impl SwigluSpec {
+    /// Whether `gate` (`io_dtype`) and `up` (`up_dtype`) have distinct storage dtypes.
+    pub const fn is_mixed(self) -> bool {
+        !matches!(
+            (self.io_dtype, self.up_dtype),
+            (ReductionIoDType::F32, ReductionIoDType::F32)
+                | (ReductionIoDType::Bf16, ReductionIoDType::Bf16)
+                | (ReductionIoDType::F16, ReductionIoDType::F16)
+        )
+    }
+
+    /// Output (and backward `dy`) storage dtype: `F32` when `gate` and `up` dtypes differ
+    /// (matching JAX promotion across `f32`/`bf16`/`f16`), otherwise `io_dtype`.
+    pub const fn out_dtype(self) -> ReductionIoDType {
+        if self.is_mixed() {
+            ReductionIoDType::F32
+        } else {
+            self.io_dtype
+        }
+    }
 }
 
 /// Complete specification for LoopRes+/mHC collapsed-stream RMSNorm (forward or backward).
@@ -681,13 +705,15 @@ pub const fn validate_swiglu_spec(
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if matches!(spec.layout, SwigluLayout::Packed) && spec.is_mixed() {
+        Err(RowSpecError::MixedPackedSwiglu)
     } else {
         let requested = if spec.threads_per_block == 0 {
             128
         } else {
             spec.threads_per_block
         };
-        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+        derive_row_launch_plan(spec.out_dtype(), spec.row_width_hint, 0, false, requested, facts)
     }
 }
 

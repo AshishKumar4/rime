@@ -18,9 +18,9 @@ use crate::codegen::rows::plan::{
 use crate::codegen::rows::primitives::{
     PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32,
     emit_results_store, emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v4_global_load_to_f32,
-    emit_v4_global_store_from_f32, finalize_planned_row_kernel, io_to_buffer_dtype,
-    plan_row_kernel, results_per_store,
+    emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
+    emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
+    finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel, results_per_store,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -71,7 +71,11 @@ fn plan_swiglu_inner(
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_swiglu_spec(spec, facts)?;
     let packed = matches!(spec.layout, SwigluLayout::Packed);
-    let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let mixed = spec.is_mixed();
+    let gate_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let up_mask = dtype_bit(io_to_buffer_dtype(spec.up_dtype));
+    let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype()));
+    let same_as_gate = (!mixed).then_some(0);
     let d_any = DimConstraint::AnyPos;
     let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_c = DimConstraint::EqArgDim { arg: 0, dim: 1 };
@@ -87,10 +91,10 @@ fn plan_swiglu_inner(
                 PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
             ],
             vec![
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: up_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate },
             ],
-            vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
+            vec![FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate }],
             vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceRet(0), FormalParamRole::ScalarU32, FormalParamRole::ScalarU32],
             vec![ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDim { arg: 0, dim: 1 }],
         ),
@@ -101,8 +105,8 @@ fn plan_swiglu_inner(
                 PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
                 PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
             ],
-            vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(2), d_any, d_any, d_any], same_dtype_as_arg: None }],
-            vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, half_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
+            vec![FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(2), d_any, d_any, d_any], same_dtype_as_arg: None }],
+            vec![FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, half_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
             vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0), FormalParamRole::ScalarU32, FormalParamRole::ScalarU32],
             vec![ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: 2 }],
         ),
@@ -117,13 +121,13 @@ fn plan_swiglu_inner(
                 PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
             ],
             vec![
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: up_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate },
+                FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate },
             ],
             vec![
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: up_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(1) },
             ],
             vec![
                 FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceArg(2),
@@ -145,10 +149,10 @@ fn plan_swiglu_inner(
                 PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
             ],
             vec![
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(2), d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, half_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(2), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, half_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
             ],
-            vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
+            vec![FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
             vec![
                 FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceRet(0),
                 FormalParamRole::ScalarU32, FormalParamRole::ScalarU32,
@@ -176,9 +180,16 @@ fn plan_swiglu_inner(
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
+    let legalize_dtype = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
+        || matches!(spec.up_dtype, ReductionIoDType::Bf16)
+    {
+        ReductionIoDType::Bf16
+    } else {
+        spec.io_dtype
+    };
     let planned = plan_row_kernel(
         spec.target_sm,
-        spec.io_dtype,
+        legalize_dtype,
         plan.threads_per_block,
         plan.min_cta_per_sm,
         spec.uses_pdl,
@@ -204,23 +215,43 @@ pub fn emit_swiglu_ptx_with_facts(
     let (plan, planned) = plan_swiglu_inner(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let packed = matches!(spec.layout, SwigluLayout::Packed);
-    let elem_bytes = spec.io_dtype.element_bytes();
+    let gate_dtype = spec.io_dtype;
+    let up_dtype = spec.up_dtype;
+    let out_dtype = spec.out_dtype();
+    let mixed = spec.is_mixed();
     let vlen = plan.vec_elems as usize;
     let stride = plan.threads_per_block;
-    let vstride_bytes = stride * 16;
+    let vstep = stride * plan.vec_elems;
+    let uses_4b = gate_dtype.element_bytes() == 4
+        || up_dtype.element_bytes() == 4
+        || out_dtype.element_bytes() == 4;
+    let uses_2b = gate_dtype.element_bytes() == 2
+        || up_dtype.element_bytes() == 2
+        || out_dtype.element_bytes() == 2;
+    let row_off = |dt: ReductionIoDType| {
+        if dt.element_bytes() == 4 { "%rd_row_off4" } else { "%rd_row_off2" }
+    };
+    let col_off = |dt: ReductionIoDType| {
+        if dt.element_bytes() == 4 { "%rd_coff4" } else { "%rd_coff2" }
+    };
 
+    let dtype_tag = if mixed {
+        format!("{}_{}", gate_dtype.tag(), up_dtype.tag())
+    } else {
+        gate_dtype.tag().to_string()
+    };
     let kernel_name = format!(
         "rime_rows_swiglu_{}_{}_{}_{}{}_{}",
         if packed { "packed" } else { "apart" },
         if spec.backward { "bwd" } else { "fwd" },
-        spec.io_dtype.tag(),
+        dtype_tag,
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
 
     let mut body = Vec::with_capacity(256);
-    body.push("// Stage 4 vectorized SwiGLU kernel (128-bit v4 bulk + non-power-of-2 tail)".into());
+    body.push("// Stage 4 vectorized SwiGLU kernel (128-bit/64-bit bulk + non-power-of-2 tail)".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -249,78 +280,125 @@ pub fn emit_swiglu_ptx_with_facts(
     body.push("mov.u32 %r_tid, %tid.x;".into());
 
     body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
-    body.push(format!("mul.lo.u64 %rd_row_off, %rd_row_el, {elem_bytes};"));
-    body.push(format!("mul.wide.u32 %rd_col_bytes, %r_cols, {elem_bytes};"));
+    if uses_4b {
+        body.push("mul.lo.u64 %rd_row_off4, %rd_row_el, 4;".into());
+    }
+    if uses_2b {
+        body.push("mul.lo.u64 %rd_row_off2, %rd_row_el, 2;".into());
+    }
     if packed {
-        body.push("shl.b64 %rd_row2_off, %rd_row_off, 1;".into());
+        let elem_bytes = gate_dtype.element_bytes();
+        let ro = row_off(gate_dtype);
+        body.push(format!("mul.wide.u32 %rd_col_bytes, %r_cols, {elem_bytes};"));
+        body.push(format!("shl.b64 %rd_row2_off, {ro}, 1;"));
         body.push("add.u64 %rd_g_row, %rd_g, %rd_row2_off;".into());
         body.push("add.u64 %rd_u_row, %rd_g_row, %rd_col_bytes;".into());
         if spec.backward {
-            body.push("add.u64 %rd_dy_row, %rd_dy, %rd_row_off;".into());
+            body.push(format!("add.u64 %rd_dy_row, %rd_dy, {ro};"));
             body.push("add.u64 %rd_dg_row, %rd_dg, %rd_row2_off;".into());
             body.push("add.u64 %rd_du_row, %rd_dg_row, %rd_col_bytes;".into());
         } else {
-            body.push("add.u64 %rd_out_row, %rd_out, %rd_row_off;".into());
+            body.push(format!("add.u64 %rd_out_row, %rd_out, {ro};"));
         }
     } else {
-        body.push("add.u64 %rd_g_row, %rd_g, %rd_row_off;".into());
-        body.push("add.u64 %rd_u_row, %rd_u, %rd_row_off;".into());
+        body.push(format!("add.u64 %rd_g_row, %rd_g, {};", row_off(gate_dtype)));
+        body.push(format!("add.u64 %rd_u_row, %rd_u, {};", row_off(up_dtype)));
         if spec.backward {
-            body.push("add.u64 %rd_dy_row, %rd_dy, %rd_row_off;".into());
-            body.push("add.u64 %rd_dg_row, %rd_dg, %rd_row_off;".into());
-            body.push("add.u64 %rd_du_row, %rd_du, %rd_row_off;".into());
+            body.push(format!("add.u64 %rd_dy_row, %rd_dy, {};", row_off(out_dtype)));
+            body.push(format!("add.u64 %rd_dg_row, %rd_dg, {};", row_off(gate_dtype)));
+            body.push(format!("add.u64 %rd_du_row, %rd_du, {};", row_off(up_dtype)));
         } else {
-            body.push("add.u64 %rd_out_row, %rd_out, %rd_row_off;".into());
+            body.push(format!("add.u64 %rd_out_row, %rd_out, {};", row_off(out_dtype)));
         }
     }
 
-    // 16B alignment check across active row pointers.
-    body.push("or.b64 %rd_or, %rd_g_row, %rd_u_row;".into());
+    // Per-pointer vector alignment check (16 B for v4 accesses, 8 B for 4x16-bit v2 accesses).
+    let mut ptrs16: Vec<&str> = Vec::new();
+    let mut ptrs8: Vec<&str> = Vec::new();
+    let mut push_ptr = |ptr: &'static str, dt: ReductionIoDType| {
+        if vlen * dt.element_bytes() as usize == 16 {
+            ptrs16.push(ptr);
+        } else {
+            ptrs8.push(ptr);
+        }
+    };
+    push_ptr("%rd_g_row", gate_dtype);
+    push_ptr("%rd_u_row", up_dtype);
     if spec.backward {
-        body.push("or.b64 %rd_or, %rd_or, %rd_dy_row;".into());
-        body.push("or.b64 %rd_or, %rd_or, %rd_dg_row;".into());
-        body.push("or.b64 %rd_or, %rd_or, %rd_du_row;".into());
+        push_ptr("%rd_dy_row", out_dtype);
+        push_ptr("%rd_dg_row", gate_dtype);
+        push_ptr("%rd_du_row", up_dtype);
     } else {
-        body.push("or.b64 %rd_or, %rd_or, %rd_out_row;".into());
+        push_ptr("%rd_out_row", out_dtype);
     }
-    body.push("cvt.u32.u64 %r_align, %rd_or; and.b32 %r_align, %r_align, 15;".into());
-    body.push("setp.eq.u32 %p_vec, %r_align, 0;".into());
-    body.push(format!("mul.lo.u32 %r_row_bytes, %r_cols, {elem_bytes};"));
-    body.push("and.b32 %r_vbytes, %r_row_bytes, 0xfffffff0;".into());
-    body.push("selp.u32 %r_vbytes, %r_vbytes, 0, %p_vec;".into());
-    body.push(format!("shr.u32 %r_vcol, %r_vbytes, {};", if elem_bytes == 4 { 2 } else { 1 }));
+    let emit_align_pred = |body: &mut Vec<String>, ptrs: &[&str], or_reg: &str, al_reg: &str, pred: &str, mask: u32| {
+        body.push(format!("mov.b64 {or_reg}, {};", ptrs[0]));
+        for &p in &ptrs[1..] {
+            body.push(format!("or.b64 {or_reg}, {or_reg}, {p};"));
+        }
+        body.push(format!("cvt.u32.u64 {al_reg}, {or_reg}; and.b32 {al_reg}, {al_reg}, {mask};"));
+        body.push(format!("setp.eq.u32 {pred}, {al_reg}, 0;"));
+    };
+    emit_align_pred(&mut body, &ptrs16, "%rd_or", "%r_align", "%p_vec", 15);
+    if !ptrs8.is_empty() {
+        emit_align_pred(&mut body, &ptrs8, "%rd_or8", "%r_align8", "%p_vec8", 7);
+        body.push("and.pred %p_vec, %p_vec, %p_vec8;".into());
+    }
+    let vcol_mask = !(plan.vec_elems - 1);
+    body.push(format!("and.b32 %r_vcol, %r_cols, {vcol_mask:#x};"));
+    body.push("selp.u32 %r_vcol, %r_vcol, 0, %p_vec;".into());
 
-    // Vectorized v4 bulk loop.
-    body.push("shl.b32 %r_soff, %r_tid, 4;".into());
+    let emit_vec_load = |body: &mut Vec<String>, dsts: &[&str], row_ptr: &str, dt: ReductionIoDType| {
+        body.push(format!("add.u64 %rd_ptr, {row_ptr}, {};", col_off(dt)));
+        if dsts.len() == 4 && dt.element_bytes() == 2 {
+            emit_v2_global_load_to_f32(body, dsts, "%rd_ptr", dt);
+        } else {
+            emit_v4_global_load_to_f32(body, dsts, "%rd_ptr", dt);
+        }
+    };
+    let emit_vec_store = |body: &mut Vec<String>, row_ptr: &str, srcs: &[&str], dt: ReductionIoDType| {
+        body.push(format!("add.u64 %rd_ptr, {row_ptr}, {};", col_off(dt)));
+        if srcs.len() == 4 && dt.element_bytes() == 2 {
+            emit_v2_global_store_from_f32(body, "%rd_ptr", srcs, dt);
+        } else {
+            emit_v4_global_store_from_f32(body, "%rd_ptr", srcs, dt);
+        }
+    };
+
+    // Vectorized bulk loop (`vlen = 8` for same-dtype 16-bit, `vlen = 4` for F32 / mixed).
+    let vshift = if vlen == 8 { 3 } else { 2 };
+    body.push(format!("shl.b32 %r_col, %r_tid, {vshift};"));
     body.push("L_vec:".into());
-    body.push("setp.ge.u32 %p_done, %r_soff, %r_vbytes; @%p_done bra L_vec_end;".into());
-    body.push("cvt.u64.u32 %rd_coff, %r_soff;".into());
-    body.push("add.u64 %rd_ptr, %rd_g_row, %rd_coff;".into());
-    emit_v4_global_load_to_f32(&mut body, &G_REGS[..vlen], "%rd_ptr", spec.io_dtype);
-    body.push("add.u64 %rd_ptr, %rd_u_row, %rd_coff;".into());
-    emit_v4_global_load_to_f32(&mut body, &U_REGS[..vlen], "%rd_ptr", spec.io_dtype);
+    body.push("setp.ge.u32 %p_done, %r_col, %r_vcol; @%p_done bra L_vec_end;".into());
+    if uses_4b {
+        body.push("mul.wide.u32 %rd_coff4, %r_col, 4;".into());
+    }
+    if uses_2b {
+        body.push("mul.wide.u32 %rd_coff2, %r_col, 2;".into());
+    }
+    emit_vec_load(&mut body, &G_REGS[..vlen], "%rd_g_row", gate_dtype);
+    emit_vec_load(&mut body, &U_REGS[..vlen], "%rd_u_row", up_dtype);
     if spec.backward {
-        body.push("add.u64 %rd_ptr, %rd_dy_row, %rd_coff;".into());
-        emit_v4_global_load_to_f32(&mut body, &D_REGS[..vlen], "%rd_ptr", spec.io_dtype);
+        emit_vec_load(&mut body, &D_REGS[..vlen], "%rd_dy_row", out_dtype);
         for i in 0..vlen {
             emit_gate_act_f32(&mut body, G_REGS[i], "%f_act", Some("%f_slope"), GateActivation::Silu, spec.accurate);
             emit_swiglu_dgate(&mut body, G_REGS[i], D_REGS[i], U_REGS[i], "%f_slope", spec.accurate);
+            if mixed {
+                emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
+            }
             body.push(format!("mul.f32 {}, {}, %f_act;", U_REGS[i], D_REGS[i]));
         }
-        body.push("add.u64 %rd_ptr, %rd_dg_row, %rd_coff;".into());
-        emit_v4_global_store_from_f32(&mut body, "%rd_ptr", &G_REGS[..vlen], spec.io_dtype);
-        body.push("add.u64 %rd_ptr, %rd_du_row, %rd_coff;".into());
-        emit_v4_global_store_from_f32(&mut body, "%rd_ptr", &U_REGS[..vlen], spec.io_dtype);
+        emit_vec_store(&mut body, "%rd_dg_row", &G_REGS[..vlen], gate_dtype);
+        emit_vec_store(&mut body, "%rd_du_row", &U_REGS[..vlen], up_dtype);
     } else {
         for i in 0..vlen {
             emit_gate_act_f32(&mut body, G_REGS[i], "%f_act", None, GateActivation::Silu, spec.accurate);
-            emit_round_to_io_f32(&mut body, "%f_act", spec.io_dtype);
+            emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
             body.push(format!("mul.f32 {}, %f_act, {};", G_REGS[i], U_REGS[i]));
         }
-        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_coff;".into());
-        emit_v4_global_store_from_f32(&mut body, "%rd_ptr", &G_REGS[..vlen], spec.io_dtype);
+        emit_vec_store(&mut body, "%rd_out_row", &G_REGS[..vlen], out_dtype);
     }
-    body.push(format!("add.u32 %r_soff, %r_soff, {vstride_bytes};"));
+    body.push(format!("add.u32 %r_col, %r_col, {vstep};"));
     body.push("bra L_vec;".into());
     body.push("L_vec_end:".into());
 
@@ -328,27 +406,35 @@ pub fn emit_swiglu_ptx_with_facts(
     body.push("add.u32 %r_col, %r_vcol, %r_tid;".into());
     body.push("L_tail:".into());
     body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
-    body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-    body.push("add.u64 %rd_ptr, %rd_g_row, %rd_coff;".into());
-    emit_scalar_load_to_f32(&mut body, "%f_g0", "%rd_ptr", spec.io_dtype);
-    body.push("add.u64 %rd_ptr, %rd_u_row, %rd_coff;".into());
-    emit_scalar_load_to_f32(&mut body, "%f_u0", "%rd_ptr", spec.io_dtype);
+    if uses_4b {
+        body.push("mul.wide.u32 %rd_coff4, %r_col, 4;".into());
+    }
+    if uses_2b {
+        body.push("mul.wide.u32 %rd_coff2, %r_col, 2;".into());
+    }
+    body.push(format!("add.u64 %rd_ptr, %rd_g_row, {};", col_off(gate_dtype)));
+    emit_scalar_load_to_f32(&mut body, "%f_g0", "%rd_ptr", gate_dtype);
+    body.push(format!("add.u64 %rd_ptr, %rd_u_row, {};", col_off(up_dtype)));
+    emit_scalar_load_to_f32(&mut body, "%f_u0", "%rd_ptr", up_dtype);
     if spec.backward {
-        body.push("add.u64 %rd_ptr, %rd_dy_row, %rd_coff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_d0", "%rd_ptr", spec.io_dtype);
+        body.push(format!("add.u64 %rd_ptr, %rd_dy_row, {};", col_off(out_dtype)));
+        emit_scalar_load_to_f32(&mut body, "%f_d0", "%rd_ptr", out_dtype);
         emit_gate_act_f32(&mut body, "%f_g0", "%f_act", Some("%f_slope"), GateActivation::Silu, spec.accurate);
         emit_swiglu_dgate(&mut body, "%f_g0", "%f_d0", "%f_u0", "%f_slope", spec.accurate);
+        if mixed {
+            emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
+        }
         body.push("mul.f32 %f_u0, %f_d0, %f_act;".into());
-        body.push("add.u64 %rd_ptr, %rd_dg_row, %rd_coff;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", spec.io_dtype);
-        body.push("add.u64 %rd_ptr, %rd_du_row, %rd_coff;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_u0", spec.io_dtype);
+        body.push(format!("add.u64 %rd_ptr, %rd_dg_row, {};", col_off(gate_dtype)));
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", gate_dtype);
+        body.push(format!("add.u64 %rd_ptr, %rd_du_row, {};", col_off(up_dtype)));
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_u0", up_dtype);
     } else {
         emit_gate_act_f32(&mut body, "%f_g0", "%f_act", None, GateActivation::Silu, spec.accurate);
-        emit_round_to_io_f32(&mut body, "%f_act", spec.io_dtype);
+        emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
         body.push("mul.f32 %f_g0, %f_act, %f_u0;".into());
-        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_coff;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", spec.io_dtype);
+        body.push(format!("add.u64 %rd_ptr, %rd_out_row, {};", col_off(out_dtype)));
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", out_dtype);
     }
     body.push(format!("add.u32 %r_col, %r_col, {stride};"));
     body.push("bra L_tail;".into());
@@ -372,20 +458,21 @@ pub fn emit_swiglu_ptx_with_facts(
         ),
         PtxRegDecl::named(
             PtxType::U32,
-            &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_vcol", "%r_vbytes", "%r_row_bytes", "%r_soff", "%r_align", "%r_cvt"],
+            &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_vcol", "%r_align", "%r_align8", "%r_cvt"],
         ),
         PtxRegDecl::named(
             PtxType::U64,
             &[
                 "%rd_g", "%rd_u", "%rd_dy", "%rd_out", "%rd_dg", "%rd_du", "%rd_row_el",
-                "%rd_row_off", "%rd_row2_off", "%rd_col_bytes", "%rd_g_row", "%rd_u_row",
-                "%rd_dy_row", "%rd_out_row", "%rd_dg_row", "%rd_du_row", "%rd_or", "%rd_coff", "%rd_ptr",
+                "%rd_row_off4", "%rd_row_off2", "%rd_row2_off", "%rd_col_bytes", "%rd_g_row",
+                "%rd_u_row", "%rd_dy_row", "%rd_out_row", "%rd_dg_row", "%rd_du_row", "%rd_or",
+                "%rd_or8", "%rd_coff4", "%rd_coff2", "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3", "%b_cvt"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_vec", "%p_sig_zero", "%p_swap"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_vec", "%p_vec8", "%p_sig_zero", "%p_swap"]),
     ];
 
     finalize_planned_row_kernel(

@@ -603,6 +603,7 @@ impl Stage4RowsPlan {
             Self::Swiglu { spec } => {
                 out.push(2);
                 out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(io_dtype_to_u8(spec.up_dtype));
                 out.push(match spec.layout {
                     SwigluLayout::Apart => 0,
                     SwigluLayout::Packed => 1,
@@ -894,6 +895,7 @@ impl Stage4RowsPlan {
             }
             2 => {
                 let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let up_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let layout = match cur.read_u8()? {
                     0 => SwigluLayout::Apart,
                     1 => SwigluLayout::Packed,
@@ -909,6 +911,7 @@ impl Stage4RowsPlan {
                     spec: SwigluSpec {
                         target_sm,
                         io_dtype,
+                        up_dtype,
                         layout,
                         backward: (flags & 1) != 0,
                         accurate: (flags & (1 << 1)) != 0,
@@ -1420,6 +1423,13 @@ fn build_rows_plan(
                 "packed" => SwigluLayout::Packed,
                 other => return Ok(Err(format!("unsupported swiglu layout {other:?}"))),
             };
+            let up_dtype = match layout {
+                SwigluLayout::Packed => io_dtype,
+                SwigluLayout::Apart => match req.operands.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported operand 1 dtype for swiglu".into())),
+                },
+            };
             let backward = attrs.take_req_bool("backward")?;
             let div = if matches!(layout, SwigluLayout::Packed) { 2 } else { 1 };
             let hint = width_hint_from(&req.operands, div, attrs.take_u32("row_width_hint", 0)?);
@@ -1427,6 +1437,7 @@ fn build_rows_plan(
                 spec: SwigluSpec {
                     target_sm,
                     io_dtype,
+                    up_dtype,
                     layout,
                     backward,
                     accurate: attrs.take_bool("accurate", false)?,
@@ -2025,6 +2036,73 @@ mod tests {
                 KernelArgBinding::ScalarU32(2048),
             ]
         );
+
+        // 2b. Mixed-dtype apart SwiGLU forward & backward (F32 gate + BF16 up -> F32 out;
+        //     F32 dy -> F32 dgate, BF16 dup).
+        let swiglu_mixed_fwd = plan_and_compile(
+            COMPOSITE_SWIGLU,
+            vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            vec![tensor(Dtype::F32, &[128, 1024], false)],
+            vec![("layout", AttrValue::Str("apart".into())), ("backward", AttrValue::Bool(false))],
+        );
+        assert!(swiglu_mixed_fwd.entry_symbol.starts_with("rime_rows_swiglu_apart_fwd_f32_bf16"));
+        assert_eq!(
+            swiglu_mixed_fwd.arg_bindings,
+            vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Operand(1),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::ScalarU32(128),
+                KernelArgBinding::ScalarU32(1024),
+            ]
+        );
+
+        let swiglu_mixed_bwd = plan_and_compile(
+            COMPOSITE_SWIGLU,
+            vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::F32, &[128, 1024], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            vec![("layout", AttrValue::Str("apart".into())), ("backward", AttrValue::Bool(true))],
+        );
+        assert!(swiglu_mixed_bwd.entry_symbol.starts_with("rime_rows_swiglu_apart_bwd_f32_bf16"));
+        assert_eq!(
+            swiglu_mixed_bwd.arg_bindings,
+            vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Operand(1),
+                KernelArgBinding::Operand(2),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::Result(1),
+                KernelArgBinding::ScalarU32(128),
+                KernelArgBinding::ScalarU32(1024),
+            ]
+        );
+        // Mixed-dtype apart SwiGLU declines a non-promoted BF16 output or mismatched dup dtype.
+        let bad_mixed_out = RegionPlanRequest {
+            composite_name: COMPOSITE_SWIGLU.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: vec![
+                tensor(Dtype::F32, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[128, 1024], false)],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("apart".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_mixed_out), Ok(PlanOutcome::Declined(_))));
 
         // 3. Sinkhorn forward (F32 [64, 16] -> [64, 16], dim=4, iters=20)
         let sinkhorn = plan_and_compile(
@@ -3105,6 +3183,7 @@ mod tests {
                 spec: SwigluSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    up_dtype: ReductionIoDType::Bf16,
                     layout: SwigluLayout::Apart,
                     backward: false,
                     accurate: false,
@@ -3116,7 +3195,21 @@ mod tests {
             Stage4RowsPlan::Swiglu {
                 spec: SwigluSpec {
                     target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    up_dtype: ReductionIoDType::Bf16,
+                    layout: SwigluLayout::Apart,
+                    backward: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+            },
+            Stage4RowsPlan::Swiglu {
+                spec: SwigluSpec {
+                    target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    up_dtype: ReductionIoDType::Bf16,
                     layout: SwigluLayout::Packed,
                     backward: true,
                     accurate: false,

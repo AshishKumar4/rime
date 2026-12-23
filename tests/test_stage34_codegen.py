@@ -618,6 +618,8 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
+        rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=False, row_width_hint=5120),
+        rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=True, row_width_hint=5120),
         rime.codegen_emit_mhc_collapsed_norm_ptx("sm_103a", streams=4, backward=False),
         rime.codegen_emit_mhc_collapsed_norm_ptx("sm_103a", streams=4, backward=True, has_read_cotangent=True),
         rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="memory_blend", streams=4, backward=False),
@@ -635,9 +637,11 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
             == gen["ptx_blake3"]
         )
 
-    # NVFP4 block quantize MUST reject Hopper sm_90a cleanly.
+    # NVFP4 block quantize MUST reject Hopper sm_90a cleanly; packed SwiGLU rejects mixed dtypes.
     with pytest.raises(ValueError):
         rime.codegen_emit_block_quantize_ptx("sm_90a", format="nvfp4")
+    with pytest.raises(ValueError):
+        rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=True)
 
 
 def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:

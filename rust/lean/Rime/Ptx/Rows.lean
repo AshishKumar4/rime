@@ -943,21 +943,61 @@ theorem validate_row_norm_spec_sound
         | Err _ => trivial
         | Ok p => exact ⟨hwp_pos, by simp, by simp, hr.1, hr.2.1, hr.2.2⟩
 
-/-- `validate_swiglu_spec` never panics and certifies PDL + `RowPlanOk`. -/
+private theorem swiglu_is_mixed_eq (spec : codegen.rows.plan.SwigluSpec) :
+    codegen.rows.plan.SwigluSpec.is_mixed spec =
+      ok (decide (spec.io_dtype ≠ spec.up_dtype)) := by
+  unfold codegen.rows.plan.SwigluSpec.is_mixed
+  cases spec.io_dtype <;> cases spec.up_dtype <;> rfl
+
+private theorem swiglu_out_dtype_ok (spec : codegen.rows.plan.SwigluSpec) :
+    ∃ dt, codegen.rows.plan.SwigluSpec.out_dtype spec = ok dt := by
+  unfold codegen.rows.plan.SwigluSpec.out_dtype
+  rw [swiglu_is_mixed_eq]
+  cases decide (spec.io_dtype ≠ spec.up_dtype) <;> exact ⟨_, rfl⟩
+
+/-- `validate_swiglu_spec` certifies PDL, packed same-dtype invariant, and `RowPlanOk`. -/
 theorem validate_swiglu_spec_sound
     (spec : codegen.rows.plan.SwigluSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_swiglu_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => (spec.uses_pdl = true → facts.supports_pdl = true) ∧ RowPlanOk p facts ⦄ := by
+      | .Ok p =>
+        (spec.uses_pdl = true → facts.supports_pdl = true) ∧
+        (spec.layout = .Packed → spec.io_dtype = spec.up_dtype) ∧
+        RowPlanOk p facts ⦄ := by
   unfold codegen.rows.plan.validate_swiglu_spec
   by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
   · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
   simp only [pdl_imp_true hfail, true_and]
-  by_cases h0 : spec.threads_per_block = 0#u32
-  · simp only [h0, ↓reduceIte, bind_ok]; exact derive_row_launch_plan_spec _ _ _ _ _ _
-  · simp only [h0, ↓reduceIte, bind_ok]; exact derive_row_launch_plan_spec _ _ _ _ _ _
+  have htail : ∀ (hpack : spec.layout = .Packed → spec.io_dtype = spec.up_dtype),
+      (do
+        let requested ←
+          if spec.threads_per_block = 0#u32 then ok 128#u32 else ok spec.threads_per_block
+        let dt ← codegen.rows.plan.SwigluSpec.out_dtype spec
+        codegen.rows.plan.derive_row_launch_plan dt spec.row_width_hint 0#u32 false requested facts) ⦃ r =>
+        match r with
+        | .Err _ => True
+        | .Ok p => (spec.layout = .Packed → spec.io_dtype = spec.up_dtype) ∧ RowPlanOk p facts ⦄ := by
+    intro hpack
+    obtain ⟨dt, hdt⟩ := swiglu_out_dtype_ok spec
+    by_cases h0 : spec.threads_per_block = 0#u32
+    · simp only [h0, ↓reduceIte, bind_ok, hdt]
+      apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
+      intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hpack, hr⟩
+    · simp only [h0, ↓reduceIte, bind_ok, hdt]
+      apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
+      intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hpack, hr⟩
+  cases hlay : spec.layout with
+  | Apart =>
+    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+    exact htail (by simp [hlay])
+  | Packed =>
+    simp only [bind_ok, ↓reduceIte, swiglu_is_mixed_eq]
+    by_cases hmix : spec.io_dtype = spec.up_dtype
+    · simp only [hmix, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact htail (fun _ => hmix)
+    · simp only [hmix, ne_eq, not_false_eq_true, decide_true, ↓reduceIte, WP.spec_ok]
 
 /-- `validate_mhc_collapsed_spec` never panics and certifies PDL, `streams ∈ [1, 16]`, and `RowPlanOk`. -/
 theorem validate_mhc_collapsed_spec_sound

@@ -77,8 +77,8 @@ mod tests {
     use crate::codegen::ir::audit_kernel_ir;
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::machine::launch::{
-        ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, read_bf16s, read_f32s, read_u32s,
-        run_ptx_grid, s32_bytes,
+        ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
+        read_bf16s, read_f32s, read_u32s, run_ptx_grid, s32_bytes,
     };
     use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
@@ -1155,6 +1155,7 @@ mod tests {
                     let g = emit_swiglu_ptx(SwigluSpec {
                         target_sm: TargetSm::Sm100a,
                         io_dtype: ReductionIoDType::Bf16,
+                        up_dtype: ReductionIoDType::Bf16,
                         layout,
                         backward,
                         accurate,
@@ -2436,6 +2437,7 @@ mod tests {
         let swiglu_sm80 = SwigluSpec {
             target_sm: TargetSm::Sm80,
             io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
             layout: SwigluLayout::Apart,
             backward: false,
             accurate: false,
@@ -2489,5 +2491,353 @@ mod tests {
         tiny_sm103.max_smem_bytes = 64;
         assert!(plan_row_norm_fwd_with_facts(norm_sm103, tiny_sm103).is_err());
         assert!(emit_row_norm_fwd_ptx_with_facts(norm_sm103, tiny_sm103).is_err());
+    }
+
+    #[test]
+    fn swiglu_mixed_dtype_matches_contract_forward_and_backward_across_all_pairs_and_sms() {
+        let round_io = |v: f32, dt: ReductionIoDType| -> f32 {
+            match dt {
+                ReductionIoDType::F32 => v,
+                ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
+                ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
+            }
+        };
+        let encode_io = |vals: &[f32], dt: ReductionIoDType| -> Vec<u8> {
+            match dt {
+                ReductionIoDType::F32 => f32_bytes(vals),
+                ReductionIoDType::Bf16 => bf16_bytes(vals),
+                ReductionIoDType::F16 => vals
+                    .iter()
+                    .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                    .collect(),
+            }
+        };
+        let decode_io = |bytes: &[u8], dt: ReductionIoDType| -> Vec<f32> {
+            match dt {
+                ReductionIoDType::F32 => read_f32s(bytes),
+                ReductionIoDType::Bf16 => read_bf16s(bytes),
+                ReductionIoDType::F16 => bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                    .collect(),
+            }
+        };
+        let to_buf_dt = |dt: ReductionIoDType| match dt {
+            ReductionIoDType::F32 => BufferDType::F32,
+            ReductionIoDType::Bf16 => BufferDType::Bf16,
+            ReductionIoDType::F16 => BufferDType::F16,
+        };
+
+        assert_eq!(
+            emit_swiglu_ptx(SwigluSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                up_dtype: ReductionIoDType::Bf16,
+                layout: SwigluLayout::Packed,
+                backward: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 128,
+            })
+            .unwrap_err(),
+            crate::codegen::certify::EmitError::Plan(RowSpecError::MixedPackedSwiglu)
+        );
+
+        let mixed_pairs = [
+            (ReductionIoDType::F32, ReductionIoDType::Bf16),
+            (ReductionIoDType::Bf16, ReductionIoDType::F32),
+            (ReductionIoDType::F32, ReductionIoDType::F16),
+            (ReductionIoDType::F16, ReductionIoDType::F32),
+            (ReductionIoDType::Bf16, ReductionIoDType::F16),
+            (ReductionIoDType::F16, ReductionIoDType::Bf16),
+        ];
+
+        for sm in ALL_SMS {
+            let pdl = matches!(
+                sm,
+                TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+            );
+            for (gate_dt, up_dt) in mixed_pairs {
+                for backward in [false, true] {
+                    let g = emit_swiglu_ptx(SwigluSpec {
+                        target_sm: sm,
+                        io_dtype: gate_dt,
+                        up_dtype: up_dt,
+                        layout: SwigluLayout::Apart,
+                        backward,
+                        accurate: false,
+                        uses_pdl: pdl,
+                        threads_per_block: 0,
+                        row_width_hint: 256,
+                    })
+                    .unwrap();
+                    audit_kernel_ir(&g.module.kernels[0]).unwrap();
+                    if backward {
+                        validate_stage4_launch_against_abi(
+                            &g.formal_abi,
+                            &[
+                                KernelParamBinding::DeviceArg(0),
+                                KernelParamBinding::DeviceArg(1),
+                                KernelParamBinding::DeviceArg(2),
+                                KernelParamBinding::DeviceRet(0),
+                                KernelParamBinding::DeviceRet(1),
+                                KernelParamBinding::ScalarU32(3),
+                                KernelParamBinding::ScalarU32(13),
+                            ],
+                            &[
+                                buf2(to_buf_dt(gate_dt), 3, 13),
+                                buf2(to_buf_dt(up_dt), 3, 13),
+                                buf2(BufferDType::F32, 3, 13),
+                            ],
+                            &[
+                                buf2(to_buf_dt(gate_dt), 3, 13),
+                                buf2(to_buf_dt(up_dt), 3, 13),
+                            ],
+                            [3, 1, 1],
+                            [g.threads_per_block, 1, 1],
+                            [1, 1, 1],
+                            0,
+                        )
+                        .unwrap();
+                    } else {
+                        validate_stage4_launch_against_abi(
+                            &g.formal_abi,
+                            &[
+                                KernelParamBinding::DeviceArg(0),
+                                KernelParamBinding::DeviceArg(1),
+                                KernelParamBinding::DeviceRet(0),
+                                KernelParamBinding::ScalarU32(3),
+                                KernelParamBinding::ScalarU32(13),
+                            ],
+                            &[
+                                buf2(to_buf_dt(gate_dt), 3, 13),
+                                buf2(to_buf_dt(up_dt), 3, 13),
+                            ],
+                            &[buf2(BufferDType::F32, 3, 13)],
+                            [3, 1, 1],
+                            [g.threads_per_block, 1, 1],
+                            [1, 1, 1],
+                            0,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+
+        for (gate_dt, up_dt) in mixed_pairs {
+            for &(rows, cols) in &[(2usize, 12usize), (3usize, 13usize)] {
+                let n = rows * cols;
+                let gate: Vec<f32> = (0..n)
+                    .map(|i| round_io(-2.1 + 0.137 * (i as f32), gate_dt))
+                    .collect();
+                let up: Vec<f32> = (0..n)
+                    .map(|i| round_io(1.4 - 0.083 * (i as f32), up_dt))
+                    .collect();
+                let dy: Vec<f32> = (0..n)
+                    .map(|i| 0.35 + 0.041 * ((i % 11) as f32) - 0.2)
+                    .collect();
+
+                for accurate in [false, true] {
+                    let fwd = emit_swiglu_ptx(SwigluSpec {
+                        target_sm: TargetSm::Sm100a,
+                        io_dtype: gate_dt,
+                        up_dtype: up_dt,
+                        layout: SwigluLayout::Apart,
+                        backward: false,
+                        accurate,
+                        uses_pdl: false,
+                        threads_per_block: 128,
+                        row_width_hint: cols as u32,
+                    })
+                    .unwrap();
+                    let fwd_res = run_ptx_grid(
+                        &fwd.module.kernels[0],
+                        [rows as u32, 1, 1],
+                        fwd.threads_per_block,
+                        0,
+                        &[
+                            ("p_gate", ParamVal::Buf(0)),
+                            ("p_up", ParamVal::Buf(1)),
+                            ("p_out", ParamVal::Buf(2)),
+                            ("p_rows", ParamVal::U32(rows as u32)),
+                            ("p_cols", ParamVal::U32(cols as u32)),
+                        ],
+                        vec![
+                            encode_io(&gate, gate_dt),
+                            encode_io(&up, up_dt),
+                            vec![0u8; n * 4],
+                        ],
+                    );
+                    let got_out = read_f32s(&fwd_res.buffers[2]);
+                    for i in 0..n {
+                        let g64 = gate[i] as f64;
+                        let sig = 1.0 / (1.0 + (-g64).exp());
+                        let act = round_io((g64 * sig) as f32, gate_dt);
+                        let exp_out = act * up[i];
+                        let tol = if accurate { 1e-5 } else { 2e-3 } * exp_out.abs().max(1.0);
+                        assert!(
+                            (got_out[i] - exp_out).abs() <= tol,
+                            "fwd ({gate_dt:?},{up_dt:?}) acc={accurate} {rows}x{cols} [{i}]: got {} exp {exp_out}",
+                            got_out[i]
+                        );
+                    }
+
+                    let bwd = emit_swiglu_ptx(SwigluSpec {
+                        target_sm: TargetSm::Sm100a,
+                        io_dtype: gate_dt,
+                        up_dtype: up_dt,
+                        layout: SwigluLayout::Apart,
+                        backward: true,
+                        accurate,
+                        uses_pdl: false,
+                        threads_per_block: 128,
+                        row_width_hint: cols as u32,
+                    })
+                    .unwrap();
+                    let bwd_res = run_ptx_grid(
+                        &bwd.module.kernels[0],
+                        [rows as u32, 1, 1],
+                        bwd.threads_per_block,
+                        0,
+                        &[
+                            ("p_gate", ParamVal::Buf(0)),
+                            ("p_up", ParamVal::Buf(1)),
+                            ("p_dy", ParamVal::Buf(2)),
+                            ("p_dgate", ParamVal::Buf(3)),
+                            ("p_dup", ParamVal::Buf(4)),
+                            ("p_rows", ParamVal::U32(rows as u32)),
+                            ("p_cols", ParamVal::U32(cols as u32)),
+                        ],
+                        vec![
+                            encode_io(&gate, gate_dt),
+                            encode_io(&up, up_dt),
+                            f32_bytes(&dy),
+                            vec![0u8; n * gate_dt.element_bytes() as usize],
+                            vec![0u8; n * up_dt.element_bytes() as usize],
+                        ],
+                    );
+                    let got_dg = decode_io(&bwd_res.buffers[3], gate_dt);
+                    let got_du = decode_io(&bwd_res.buffers[4], up_dt);
+                    for i in 0..n {
+                        let g64 = gate[i] as f64;
+                        let sig = 1.0 / (1.0 + (-g64).exp());
+                        let slope = (sig * (1.0 + g64 * (1.0 - sig))) as f32;
+                        let exp_dg = round_io((dy[i] * up[i]) * slope, gate_dt);
+                        let act_c = round_io((g64 * sig) as f32, gate_dt);
+                        let exp_du = round_io(dy[i] * act_c, up_dt);
+                        let dg_tol = match gate_dt {
+                            ReductionIoDType::F32 => if accurate { 1e-5 } else { 2e-3 },
+                            ReductionIoDType::F16 => 3e-3,
+                            ReductionIoDType::Bf16 => 2e-2,
+                        } * exp_dg.abs().max(1.0);
+                        let du_tol = match up_dt {
+                            ReductionIoDType::F32 => if accurate { 1e-5 } else { 2e-3 },
+                            ReductionIoDType::F16 => 3e-3,
+                            ReductionIoDType::Bf16 => 2e-2,
+                        } * exp_du.abs().max(1.0);
+                        assert!(
+                            (got_dg[i] - exp_dg).abs() <= dg_tol,
+                            "bwd dg ({gate_dt:?},{up_dt:?}) acc={accurate} {rows}x{cols} [{i}]: got {} exp {exp_dg}",
+                            got_dg[i]
+                        );
+                        assert!(
+                            (got_du[i] - exp_du).abs() <= du_tol,
+                            "bwd du ({gate_dt:?},{up_dt:?}) acc={accurate} {rows}x{cols} [{i}]: got {} exp {exp_du}",
+                            got_du[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pin exact backward du rounding split: mixed (bf16 gate, f32 up) rounds silu to bf16
+        // before multiplying by dy, while same-dtype (bf16, bf16) keeps f32 silu (Liger contract).
+        let g_val = 2.0f32;
+        let silu_exact = g_val / (1.0 + (-g_val).exp());
+        let silu_bf16 = bf16_to_f32(f32_to_bf16(silu_exact));
+        let dy_split = 1.125f32;
+        let exp_unrounded = bf16_to_f32(f32_to_bf16(dy_split * silu_exact));
+        let exp_rounded = bf16_to_f32(f32_to_bf16(dy_split * silu_bf16));
+        assert_ne!(exp_unrounded, exp_rounded);
+
+        let mixed_bwd = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::F32,
+            layout: SwigluLayout::Apart,
+            backward: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let m_res = run_ptx_grid(
+            &mixed_bwd.module.kernels[0],
+            [1, 1, 1],
+            mixed_bwd.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_dgate", ParamVal::Buf(3)),
+                ("p_dup", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[g_val; 4]),
+                f32_bytes(&[1.0; 4]),
+                f32_bytes(&[1.0; 4]),
+                vec![0u8; 8],
+                vec![0u8; 16],
+            ],
+        );
+        for &v in &read_f32s(&m_res.buffers[4]) {
+            assert_eq!(v, silu_bf16, "mixed (bf16,f32) du must use bf16-rounded silu");
+        }
+
+        let same_bwd = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
+            layout: SwigluLayout::Apart,
+            backward: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let s_res = run_ptx_grid(
+            &same_bwd.module.kernels[0],
+            [1, 1, 1],
+            same_bwd.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_dgate", ParamVal::Buf(3)),
+                ("p_dup", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[g_val; 4]),
+                bf16_bytes(&[1.0; 4]),
+                bf16_bytes(&[dy_split; 4]),
+                vec![0u8; 8],
+                vec![0u8; 8],
+            ],
+        );
+        for &v in &read_bf16s(&s_res.buffers[4]) {
+            assert_eq!(v, exp_unrounded, "same-dtype (bf16,bf16) du must keep f32 silu");
+        }
     }
 }

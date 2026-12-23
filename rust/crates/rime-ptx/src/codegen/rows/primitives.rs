@@ -127,12 +127,12 @@ pub fn emit_smem_scalar_store_from_f32(
     }
 }
 
-fn emit_unpack_4xb32_to_8xf32(
+fn emit_unpack_b32s_to_f32s(
     body: &mut Vec<String>,
+    words: &[&str],
     dsts: &[&str],
     io_dtype: ReductionIoDType,
 ) {
-    let words = ["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"];
     for (i, &w) in words.iter().enumerate() {
         let lo = dsts[i * 2];
         let hi = dsts[i * 2 + 1];
@@ -153,8 +153,12 @@ fn emit_unpack_4xb32_to_8xf32(
     }
 }
 
-fn emit_pack_8xf32_to_4xb32(body: &mut Vec<String>, srcs: &[&str], io_dtype: ReductionIoDType) {
-    let words = ["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"];
+fn emit_pack_f32s_to_b32s(
+    body: &mut Vec<String>,
+    words: &[&str],
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
     for (i, &w) in words.iter().enumerate() {
         let lo = srcs[i * 2];
         let hi = srcs[i * 2 + 1];
@@ -193,7 +197,7 @@ pub fn emit_v4_global_load_to_f32(
             body.push(format!(
                 "ld.global.v4.b32 {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}}, [{ptr_u64}];"
             ));
-            emit_unpack_4xb32_to_8xf32(body, dsts, io_dtype);
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], dsts, io_dtype);
         }
     }
 }
@@ -214,12 +218,38 @@ pub fn emit_v4_global_store_from_f32(
             ));
         }
         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            emit_pack_8xf32_to_4xb32(body, srcs, io_dtype);
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], srcs, io_dtype);
             body.push(format!(
                 "st.global.v4.b32 [{ptr_u64}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
             ));
         }
     }
+}
+
+/// 64-bit coalesced global load of `4` BF16/FP16 elements into `4` f32 registers.
+/// Caller must ensure `ptr_u64` is 8-byte aligned.
+pub fn emit_v2_global_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    ptr_u64: &str,
+    io_dtype: ReductionIoDType,
+) {
+    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
+    body.push(format!("ld.global.v2.b32 {{%b_vp0, %b_vp1}}, [{ptr_u64}];"));
+    emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+}
+
+/// 64-bit coalesced global store of `4` BF16/FP16 elements from `4` f32 registers.
+/// Caller must ensure `ptr_u64` is 8-byte aligned.
+pub fn emit_v2_global_store_from_f32(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
+    emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
+    body.push(format!("st.global.v2.b32 [{ptr_u64}], {{%b_vp0, %b_vp1}};"));
 }
 
 /// Registers of the results a store loop writes together.
@@ -265,7 +295,7 @@ pub fn emit_v4_smem_load_to_f32(
             body.push(format!(
                 "ld.shared.v4.b32 {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}}, [{saddr_u32}];"
             ));
-            emit_unpack_4xb32_to_8xf32(body, dsts, io_dtype);
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], dsts, io_dtype);
         }
     }
 }
@@ -285,7 +315,7 @@ pub fn emit_v4_smem_store_from_f32(
             ));
         }
         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            emit_pack_8xf32_to_4xb32(body, srcs, io_dtype);
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], srcs, io_dtype);
             body.push(format!(
                 "st.shared.v4.b32 [{saddr_u32}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
             ));
