@@ -61,6 +61,8 @@ pub(super) fn code_registers() -> Vec<PtxRegDecl> {
         PtxRegDecl::named(PtxType::U32, &["%r_cc_smem", "%r_cc_area", "%r_cc_pend_area", "%r_cc_pend_k", "%r_cc_pend_v", "%r_cc_pend_bar", "%r_cc_pend_ebar", "%r_cc_pend_epar"]),
         PtxRegDecl::bank(PtxType::B32, "%r_cv", 4),
         PtxRegDecl::bank(PtxType::B32, "%r_co", 8),
+        // An `f16x2` pair, which `cvt` takes in a `.b32` register.
+        PtxRegDecl::named(PtxType::B32, &["%b_cc_h2"]),
         PtxRegDecl::named(PtxType::B16, &["%h_cc0", "%h_cc1", "%h_cc2", "%h_cc3"]),
         PtxRegDecl::named(PtxType::F32, &["%f_cc0", "%f_cc1", "%f_cc2", "%f_cc_s"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_cc", "%rd_cc_scales"]),
@@ -271,8 +273,8 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
         CodeKind::E4m3 if e4m3_converts(spec.target_sm) => {
             body.extend([
                 format!("mov.b32 {{%h_cc0, %h_cc1}}, {src};"),
-                format!("cvt.rn.f16x2.e4m3x2 %r_cc_x, %h_cc{pair};"),
-                "mov.b32 {%h_cc2, %h_cc3}, %r_cc_x;".into(),
+                format!("cvt.rn.f16x2.e4m3x2 %b_cc_h2, %h_cc{pair};"),
+                "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
                 "cvt.f32.f16 %f_cc0, %h_cc2;".into(),
                 "cvt.f32.f16 %f_cc1, %h_cc3;".into(),
             ]);
