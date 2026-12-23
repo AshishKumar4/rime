@@ -1,8 +1,9 @@
-//! Programs compiled for a device compute what their operations are defined as. Kernels are worked out here from the
-//! loops they were made of; that their code does the same is tested where it is written.
+//! Programs compiled for a device compute what their operations are defined as, by the code that a device would run.
 
 use std::rc::Rc;
 
+use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::numbers::{self, Argument};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use super::*;
@@ -12,7 +13,7 @@ use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::eval;
 use crate::exchange::{Exchange, Kind, Peers, Room, together};
 use crate::kernel::Plain;
-use crate::number::{Number, fused};
+use crate::number::Number;
 use crate::options::Options;
 use crate::program::{Along, Body, Function, Param};
 use crate::sharding::{Axis, Dim, Sharding};
@@ -32,166 +33,25 @@ pub(crate) const B200: DeviceTarget = DeviceTarget {
 
 // --- running a compiled program -----------------------------------------------------------------
 
-type Typed = (Element, Number);
-
-fn element(ty: Ty) -> Element {
-    use Element::{Bf16, F16, F32, F64, Pred, S8, S16, S32, S64, U8, U16, U32, U64};
-    let all = [Pred, S8, S16, S32, S64, U8, U16, U32, U64, F16, Bf16, F32, F64];
-    all.into_iter().find(|element| super::ty(*element) == Some(ty)).expect("a type of tensors")
-}
-
-/// `val` as tensors hold it.
-fn held(element: Element, val: Number) -> Typed {
-    let mut bytes = [0; 16];
-    val.write(element, &mut bytes);
-    (element, Number::read(element, &bytes))
-}
-
-/// The operation that a loop's is.
-fn own(op: loops::Binary) -> Binary {
-    const BINARY: [Binary; 15] = [
-        Binary::Add, Binary::And, Binary::Atan2, Binary::Divide, Binary::Maximum, Binary::Minimum, Binary::Multiply,
-        Binary::Or, Binary::Power, Binary::Remainder, Binary::ShiftLeft, Binary::ShiftRightArithmetic,
-        Binary::ShiftRightLogical, Binary::Subtract, Binary::Xor,
-    ];
-    BINARY.into_iter().find(|own| binary(*own) == Some(op)).expect("an operation")
-}
-
-struct Turn<'a> {
-    part: &'a Part,
-    loops: &'a Loops,
-    inputs: &'a [Vec<u8>],
-    counters: Vec<u64>,
-    held: Vec<Typed>,
-}
-
-impl Turn<'_> {
-    fn at(&self, index: &Index) -> usize {
-        let start = |node: usize| self.node(node).1.int();
-        usize::try_from(index.value(&self.counters, &start)).expect("an index that is not below zero")
-    }
-
-    fn node(&self, nth: usize) -> Typed {
-        const UNARY: [Unary; 23] = [
-            Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::ExpMinusOne, Unary::Floor,
-            Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
-            Unary::Not, Unary::Popcnt, Unary::RoundAwayFromZero, Unary::RoundEven, Unary::Rsqrt, Unary::Sign,
-            Unary::Sine, Unary::Sqrt, Unary::Tan, Unary::Tanh,
-        ];
-        const COMPARE: [Compare; 6] =
-            [Compare::Eq, Compare::Ne, Compare::Ge, Compare::Gt, Compare::Le, Compare::Lt];
-        match &self.part.nodes[nth] {
-            loops::Node::Const(ty, bits) => (element(*ty), Number::read(element(*ty), &bits.to_le_bytes())),
-            loops::Node::Count(at) => (Element::S64, Number::Int(self.at(at) as i64)),
-            loops::Node::Start { of, most } => {
-                let (of, val) = self.node(*of);
-                (Element::U64, Number::Int(val.integer(of).clamp(0, i128::from(*most)) as i64))
-            }
-            loops::Node::Load { input, at } => {
-                let of = element(self.loops.inputs[*input].ty);
-                (of, Number::read(of, &self.inputs[*input][self.at(at) * of.bytes()..]))
-            }
-            loops::Node::Held(nth) => self.held[*nth],
-            loops::Node::Unary(op, a) => {
-                let own = UNARY.into_iter().find(|own| unary(*own) == Some(*op)).expect("an operation");
-                let (of, a) = self.node(*a);
-                held(if own == Unary::IsFinite { Element::Pred } else { of }, eval::unary(own, of, a))
-            }
-            loops::Node::Binary(op, a, b) => {
-                let ((of, a), (_, b)) = (self.node(*a), self.node(*b));
-                held(of, eval::binary(own(*op), of, a, b))
-            }
-            loops::Node::Compare(op, a, b) => {
-                let own = COMPARE.into_iter().find(|own| compare(*own) == *op).expect("an operation");
-                let ((of, a), (_, b)) = (self.node(*a), self.node(*b));
-                (Element::Pred, Number::Int(eval::compare(own, of, a, b).into()))
-            }
-            loops::Node::Select(p, a, b) => self.node(if self.node(*p).1.int() != 0 { *a } else { *b }),
-            loops::Node::Fma(a, b, c) => {
-                let of = self.node(*a).0;
-                held(of, fused(of, [a, b, c].map(|node| self.node(*node).1)))
-            }
-            loops::Node::Convert(ty, a) => {
-                let (of, a) = self.node(*a);
-                held(element(*ty), a.convert(of, element(*ty)))
-            }
-            loops::Node::Bitcast(ty, a) => (element(*ty), Number::read(element(*ty), &self.bits(*a))),
-        }
-    }
-
-    /// The bits of a number, which are those it was loaded with where it is only moved, as in a kernel.
-    fn bits(&self, nth: usize) -> [u8; 8] {
-        let mut bytes = [0; 8];
-        match &self.part.nodes[nth] {
-            loops::Node::Const(_, bits) => bytes = bits.to_le_bytes(),
-            loops::Node::Load { input, at } => {
-                let size = self.loops.inputs[*input].ty.bytes() as usize;
-                bytes[..size].copy_from_slice(&self.inputs[*input][self.at(at) * size..][..size]);
-            }
-            loops::Node::Select(p, a, b) => return self.bits(if self.node(*p).1.int() != 0 { *a } else { *b }),
-            loops::Node::Bitcast(_, a) => return self.bits(*a),
-            _ => {
-                let (of, val) = self.node(nth);
-                val.write(of, &mut bytes);
-            }
-        }
-        bytes
-    }
-}
-
-fn launch(loops: &Loops, inputs: &[Vec<u8>], outputs: &mut [Vec<u8>]) {
-    for part in &loops.parts {
-        eval::indices(&part.dims, |at| {
-            let counters = at.to_vec();
-            let mut turn = Turn { part, loops, inputs, counters, held: Vec::new() };
-            if let Some(Fold { dims, inits, next }) = &part.fold {
-                turn.held = inits.iter().map(|init| turn.node(*init)).collect();
-                eval::indices(dims, |over| {
-                    turn.counters.truncate(at.len());
-                    turn.counters.extend(over);
-                    turn.held = next.iter().map(|next| turn.node(*next)).collect();
-                });
-            }
-            for Store { output, at, of, when, by } in &part.stores {
-                if when.is_some_and(|when| turn.node(when).1.int() == 0) {
-                    continue;
-                }
-                let element = element(loops.outputs[*output].ty);
-                let place = &mut outputs[*output][turn.at(at) * element.bytes()..][..element.bytes()];
-                match by {
-                    None => place.copy_from_slice(&turn.bits(*of)[..element.bytes()]),
-                    Some(by) => {
-                        let (old, new) = (Number::read(element, place), turn.node(*of).1);
-                        eval::binary(own(*by), element, old, new).write(element, place);
-                    }
-                }
-            }
-        });
-    }
-}
-
-/// What a pass of a sort leaves of `inputs`, whose runs have to be in order already.
-fn sorted(sort: &Sort, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let sizes: Vec<usize> = sort.of.iter().map(|ty| ty.bytes() as usize).collect();
-    let element = |tensor: usize, at: usize| &inputs[tensor][at * sizes[tensor]..][..sizes[tensor]];
-    let part = &sort.before.parts[0];
-    let before = |a: usize, b: usize| {
-        let pairs: Vec<Vec<u8>> = (0..sizes.len()).flat_map(|nth| [element(nth, a).to_vec(), element(nth, b).to_vec()]).collect();
-        let turn = Turn { part, loops: &sort.before, inputs: &pairs, counters: Vec::new(), held: Vec::new() };
-        turn.node(part.stores[0].of).1.int() != 0
+/// What `kernel` leaves in what it `writes`, of `memory`, each tensor at some address of its own.
+fn launch(kernel: &GeneratedKernel, reads: &[usize], writes: &[usize], memory: &mut [Vec<u8>]) {
+    let mut tensors: Vec<usize> = reads.iter().chain(writes).copied().collect();
+    tensors.sort_unstable();
+    tensors.dedup();
+    let named = |what: &str, all: &[usize]| -> Vec<(String, usize)> {
+        all.iter().enumerate().map(|(nth, tensor)| (format!("{what}{nth}"), *tensor)).collect()
     };
-    let mut outputs = vec![Vec::new(); sizes.len()];
-    let all: Vec<usize> = (0..(sort.lines * sort.length) as usize).collect();
-    for run in all.chunks_exact(sort.length as usize).flat_map(|line| line.chunks(sort.pass.to as usize)) {
-        let in_order = |run: &[usize]| run.is_sorted_by(|a, b| !before(*b, *a));
-        assert!(run.chunks(sort.pass.from as usize).all(in_order), "{:?} of what is in no order", sort.pass);
-        let mut run = run.to_vec();
-        run.sort_by(|a, b| before(*b, *a).cmp(&before(*a, *b)));
-        for at in run.into_iter().take(sort.pass.keep as usize) {
-            outputs.iter_mut().enumerate().for_each(|(tensor, bytes)| bytes.extend(element(tensor, at)));
-        }
+    let names = [named("in", reads), named("out", writes)].concat();
+    let buffer = |tensor: &usize| tensors.binary_search(tensor).expect("one of them");
+    let arguments: Vec<(&str, Argument)> = names.iter().map(|(name, tensor)| {
+        (name.as_str(), Argument::Buffer { buffer: buffer(tensor), first: 0 })
+    }).collect();
+    let buffers = tensors.iter().map(|tensor| memory[*tensor].clone()).collect();
+    let after = numbers::launch(kernel, &arguments, buffers).unwrap_or_else(|why| panic!("{}: {why}", kernel.symbol));
+    for (tensor, bytes) in tensors.iter().zip(after.buffers) {
+        assert!(writes.contains(tensor) || memory[*tensor] == bytes, "{} writes what it reads", kernel.symbol);
+        memory[*tensor] = bytes;
     }
-    outputs
 }
 
 /// What a device gets of `mine` by an exchange of rows of elements.
@@ -246,21 +106,14 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 }
             }
             Action::Launch(kernel) => {
-                let loops = match kernel.plain.as_ref().expect("a kernel for the program alone") {
-                    Plain::Loops(loops) => loops,
-                    Plain::Sort(sort) => {
-                        writes.iter().zip(sorted(sort, &ins)).for_each(|(to, bytes)| memory[*to] = bytes);
-                        continue;
+                if let Some(Plain::Loops(loops)) = &kernel.plain {
+                    for (nth, from) in reads.iter().enumerate() {
+                        let to = writes.iter().position(|to| to == from);
+                        assert!(to.is_none_or(|to| loops.in_place.contains(&(to, nth))), "a kernel writes what it reads");
                     }
-                };
-                for (nth, from) in reads.iter().enumerate() {
-                    let to = writes.iter().position(|to| to == from);
-                    assert!(to.is_none_or(|to| loops.in_place.contains(&(to, nth))), "a kernel writes what it reads");
+                    assert!(loops.in_place.iter().all(|(to, from)| writes[*to] == reads[*from]));
                 }
-                assert!(loops.in_place.iter().all(|(to, from)| writes[*to] == reads[*from]));
-                let mut outs: Vec<Vec<u8>> = writes.iter().map(|tensor| memory[*tensor].clone()).collect();
-                launch(loops, &ins, &mut outs);
-                writes.iter().zip(outs).for_each(|(to, bytes)| memory[*to] = bytes);
+                launch(&kernel.code.kernel, reads, writes, memory);
             }
             Action::Loop { until, own, steps: turn } => {
                 let mut taken = 0;
