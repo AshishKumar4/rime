@@ -1,6 +1,6 @@
-//! A cache of codes (`surface::Codes`): its keys' and values' bytes land in a staging area past each stage's tiles,
-//! with each token's scales, and the loader takes them into the stage's tiles in the queries' type, as a gather would
-//! have laid them: each code times its scale in `f32`, rounded once (Dew's `KVFormat.decode`). The products, the
+//! A cache of codes (`surface::Codes`): its keys' and values' bytes land in a staging area of each stage past every
+//! stage's tiles, with their scales, and the loader takes them into a stage's tiles in the queries' type, as a gather
+//! would have laid them: each code times its scale in `f32`, rounded once (Dew's `KVFormat.decode`). The products, the
 //! softmax and everything past them read the tiles as ever.
 
 use super::surface::{self, CodeKind, CodeScales, Codes};
@@ -8,13 +8,17 @@ use super::{AttentionCodegenSpec, AttentionLayout, TileLayout};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
 use rime_facts::TargetSm;
 
-/// Where one stage of a cache of codes lands, past the stage's tiles (`tiles` bytes on from its start): each key's row of
-/// codes, its value's unless the keys hold the values, then the keys' scales and the values'. Its bytes are
-/// `block_kv * AttentionSurface::staged_key_bytes`, which the planner counts in every stage.
+/// Where one stage of a cache of codes lands in its staging area: each key's row of codes, its value's unless the keys
+/// hold the values, then the keys' scales and the values'. An area is `stride` bytes, `block_kv *
+/// AttentionSurface::staged_key_bytes` aligned to 1024, and the stages' areas lie one after another from `start`, past
+/// the `key_tile_sets` sets of tiles, as the planner counts them.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CodeStage {
     pub codes: Codes,
-    /// Bytes from the stage's start to the keys' codes, the values' (`None` in the keys), and the two scales.
+    /// Bytes from the shared memory's start to stage 0's area, and from one stage's to the next's.
+    pub start: u32,
+    pub stride: u32,
+    /// Bytes from an area's start to the keys' codes, the values' (`None` in the keys), and the two scales.
     pub keys: u32,
     pub values: Option<u32>,
     pub key_scales: u32,
@@ -25,17 +29,24 @@ pub(super) struct CodeStage {
 }
 
 impl CodeStage {
-    /// The staging of `spec`'s cache of codes, past `tiles` bytes of each stage; `None` without codes.
-    pub(super) fn of(spec: &AttentionCodegenSpec, tiles: u32) -> Option<Self> {
+    /// The staging of `spec`'s cache of codes, its areas from `start`; `None` without codes.
+    pub(super) fn of(spec: &AttentionCodegenSpec, start: u32) -> Option<Self> {
         let codes = spec.surface.codes()?;
         let (rows, hd, dv) = (spec.block_kv, spec.head_dim, spec.value_dim);
-        let values = (!spec.surface.values_in_key).then_some(tiles + rows * hd);
-        let key_scales = tiles + rows * hd + values.map_or(0, |_| rows * dv);
+        let values = (!spec.surface.values_in_key).then_some(rows * hd);
+        let key_scales = rows * hd + values.map_or(0, |_| rows * dv);
         let (key_scale_bytes, value_scale_bytes) = match codes.scales {
             CodeScales::Token => (4, 4),
             CodeScales::Block32 => (hd / 32, dv / 32),
         };
-        Some(Self { codes, keys: tiles, values, key_scales, value_scales: key_scales + rows * key_scale_bytes, key_scale_bytes, value_scale_bytes })
+        let stride = (rows * spec.surface.staged_key_bytes(hd, dv)).next_multiple_of(1024);
+        let value_scales = key_scales + rows * key_scale_bytes;
+        Some(Self { codes, start, stride, keys: 0, values, key_scales, value_scales, key_scale_bytes, value_scale_bytes })
+    }
+
+    /// Emits `dst =` the shared address of the area of stage `stage` (a register), from the shared memory's `smem`.
+    pub(super) fn emit_area(&self, body: &mut Vec<String>, dst: &str, stage: &str, smem: &str) {
+        body.extend([format!("mad.lo.u32 {dst}, {stage}, {}, {smem};", self.stride), format!("add.u32 {dst}, {dst}, {};", self.start)]);
     }
 }
 
@@ -47,7 +58,7 @@ pub(super) fn code_registers() -> Vec<PtxRegDecl> {
             PtxType::U32,
             &["%r_cc", "%r_cc_row", "%r_cc_col", "%r_cc_tmp", "%r_cc_dst", "%r_cc_e", "%r_cc_b", "%r_cc_x", "%r_cc_stage"],
         ),
-        PtxRegDecl::named(PtxType::U32, &["%r_cc_pend_k", "%r_cc_pend_v", "%r_cc_pend_stage", "%r_cc_pend_bar"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_cc_smem", "%r_cc_area", "%r_cc_pend_area", "%r_cc_pend_k", "%r_cc_pend_v", "%r_cc_pend_bar"]),
         PtxRegDecl::bank(PtxType::B32, "%r_cv", 4),
         PtxRegDecl::bank(PtxType::B32, "%r_co", 8),
         PtxRegDecl::named(PtxType::B16, &["%h_cc0", "%h_cc1", "%h_cc2", "%h_cc3"]),

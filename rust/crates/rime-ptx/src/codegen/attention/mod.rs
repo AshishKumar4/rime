@@ -2038,7 +2038,7 @@ fn emit_key_gather(
 }
 
 /// Emits the end of a stage of codes whose copies the loading warp has waited for (`cp.async.wait_group`): its lanes
-/// meet, take the stage the `%r_cc_pend_*` registers name into its tiles (`codes::emit_code_convert`, `rows` keys), hand
+/// meet, take the stage the `%r_cc_pend_*` registers name (its area, tiles and barrier) into its tiles (`codes::emit_code_convert`, `rows` keys), hand
 /// what they wrote to the async proxy the products read through, and each arrives at the stage's barrier.
 fn emit_code_stage_end(
     body: &mut Vec<String>,
@@ -2049,7 +2049,7 @@ fn emit_code_stage_end(
     tag: &str,
 ) {
     body.push("bar.warp.sync 0xffffffff;".into());
-    codes::emit_code_convert(body, spec, codes, "%r_cc_pend_k", ("%r_cc_pend_k", keys), ("%r_cc_pend_v", values), rows, ("%r_lane", 32), tag);
+    codes::emit_code_convert(body, spec, codes, "%r_cc_pend_area", ("%r_cc_pend_k", keys), ("%r_cc_pend_v", values), rows, ("%r_lane", 32), tag);
     body.extend(["fence.proxy.async.shared::cta;".into(), "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_cc_pend_bar];".into()]);
 }
 
@@ -2097,10 +2097,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let v_tile_bytes = spec.dtype.checked_tile_bytes(spec.block_kv * local_dv).unwrap_or(0);
     let v_stage_bytes = spec.dtype.checked_tile_bytes(pv_k * local_dv).unwrap_or(0);
     let kv_tx_bytes = k_tile_bytes + v_tile_bytes;
-    // A cache of codes lands each stage's codes past its tiles (`codes`), which the load warp takes into them.
-    let codes = codes::CodeStage::of(spec, k_tile_bytes + v_stage_bytes);
-    let staged = spec.block_kv * spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim);
-    let kv_stage_stride = align_up(k_tile_bytes + v_stage_bytes + staged, 1024);
+    let kv_stage_stride = align_up(k_tile_bytes + v_stage_bytes, 1024);
     // Barriers: the queries; each stage full and empty; each slot of scores full and its `P` full; each output full.
     let slots = consumers * lookahead;
     let kv_full_off = 8;
@@ -2117,6 +2114,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     let slots_off = align_up(tmem_slot_off + 4, 8);
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
     let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
+    let codes = codes::CodeStage::of(spec, kv_base + spec.stages * kv_stage_stride);
     // `P` packs `32 / bits` elements a column of tensor memory, low element first; a product takes `tc_k` of them.
     let per_col = 32 / bits;
     let p_cols = pv_k / per_col;
@@ -2648,12 +2647,14 @@ fn build_blackwell_tcgen05_attn_kernel(
     if let Some(codes) = &codes {
         // This stage's codes as a group of copies, then the stage before's, landed, into its tiles: its products wait on
         // its barrier, at which every lane arrives once its part is in.
-        codes::emit_code_gather(&mut body, spec, codes, "%r_load_k", ("%r_k_kv_row", local_kv), ("%r_lane", 32), "LOAD");
+        codes.emit_area(&mut body, "%r_cc_area", "%r_stage", "%r_smem32");
+        codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_k_kv_row", local_kv), ("%r_lane", 32), "LOAD");
         body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_LOAD_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
         emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, "LOAD");
         body.extend([
             "L_LOAD_CONVERTED:".into(),
             "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
+            "mov.u32 %r_cc_pend_area, %r_cc_area;".into(),
             "mov.u32 %r_cc_pend_k, %r_load_k;".into(),
             "mov.u32 %r_cc_pend_v, %r_load_v;".into(),
             "mov.u32 %r_cc_pend_bar, %r_load_bar;".into(),
@@ -3331,14 +3332,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .checked_tile_bytes(spec.block_kv * spec.head_dim)
         .unwrap_or(0);
     let v_tile_bytes = spec.dtype.checked_tile_bytes(spec.block_kv * spec.value_dim).unwrap_or(0);
-    // A cache of codes lands each stage's codes past its tiles (`codes`), which the producer's first warp takes into them.
-    let codes = codes::CodeStage::of(spec, kv_tile_bytes + v_tile_bytes);
-    let staged = spec.block_kv * spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim);
-    let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes + staged, 1024);
+    let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
     // Barriers, then 8 bytes a warp for the spans' reach.
     let slots_off = 8 + spec.stages * 16;
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
     let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the producer's first warp takes
+    // into them.
+    let codes = codes::CodeStage::of(spec, kv_base + spec.stages * kv_stage_stride);
     let (lbo, sbo) = swizzle_lbo_sbo(spec.swizzle);
     let desc_base = encode_smem_matrix_desc(0, lbo, sbo, 0, spec.swizzle);
     // `V` is loaded `[block_kv, value_dim]` (MN-major: `N = value_dim` contiguous, `K = block_kv`
@@ -3499,12 +3500,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let v_layout = TileLayout::of(spec, (spec.value_dim, v_swz, spec.block_kv, true));
     if let Some(codes) = &codes {
         // This stage's codes as a group of copies, then the stage before's, landed, into its tiles (`emit_code_stage_end`).
-        codes::emit_code_gather(&mut body, spec, codes, "%r_k_addr", ("%r_kv", spec.block_kv), ("%r_lane", 32), "H");
+        codes.emit_area(&mut body, "%r_cc_area", "%r_stage", "%r_smem32");
+        codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_kv", spec.block_kv), ("%r_lane", 32), "H");
         body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_H_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
         emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, "H");
         body.extend([
             "L_H_CONVERTED:".into(),
             "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
+            "mov.u32 %r_cc_pend_area, %r_cc_area;".into(),
             "mov.u32 %r_cc_pend_k, %r_k_addr;".into(),
             "mov.u32 %r_cc_pend_v, %r_v_addr;".into(),
             "mov.u32 %r_cc_pend_bar, %r_kv_bar;".into(),
@@ -3919,14 +3922,14 @@ fn build_mma_sync_attn_kernel(
         .checked_tile_bytes(spec.block_kv * spec.head_dim)
         .unwrap_or(0);
     let v_tile_bytes = spec.dtype.checked_tile_bytes(spec.block_kv * spec.value_dim).unwrap_or(0);
-    // A cache of codes lands each stage's codes past its tiles (`codes`).
-    let codes = codes::CodeStage::of(spec, kv_tile_bytes + v_tile_bytes);
-    let staged = spec.block_kv * spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim);
-    let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes + staged, 1024);
+    let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
     // Barriers, then 8 bytes a warp for the spans' reach.
     let slots_off = 8 + spec.stages * 16;
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
     let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes in its area, the ring's stage, which every thread takes into the one set
+    // of tiles right before it multiplies them (`plan::key_tile_sets` of an `mma.sync` family).
+    let codes = codes::CodeStage::of(spec, kv_base + kv_stage_stride);
     let q_row_bytes = spec.dtype.checked_tile_bytes(spec.head_dim).unwrap_or(0);
     let v_row_bytes = spec.dtype.checked_tile_bytes(spec.value_dim).unwrap_or(0);
     // The values' rows in memory: the keys' where the values are their leading columns.
@@ -4067,6 +4070,9 @@ fn build_mma_sync_attn_kernel(
         format!("div.u32 %r_kv_tiles, %r_kv_tiles, {block_kv};"),
         format!("add.u32 %r_kv_smem, %r_smem32, {kv_base};"),
     ]);
+    if let Some(codes) = &codes {
+        body.push(format!("add.u32 %r_cc_smem, %r_smem32, {};", codes.start));
+    }
     if keys_by_tma {
         body.push("mov.pred %p_t0, %p_w0;".into());
         body.push("add.u32 %r_kv_bars, %r_smem32, 8;".into());
@@ -4091,9 +4097,9 @@ fn build_mma_sync_attn_kernel(
     };
     let ring = StepRing {
         stages: spec.stages,
-        stage_stride: kv_stage_stride,
+        stage_stride: codes.as_ref().map_or(kv_stage_stride, |codes| codes.stride),
         steps: if rounds { "%r_kv_steps" } else { "%r_kv_tiles" },
-        smem: "%r_kv_smem",
+        smem: if codes.is_some() { "%r_cc_smem" } else { "%r_kv_smem" },
         refills: spec.walked_tiles() > spec.stages,
     };
     let copies = if keys_by_tma {
@@ -4206,9 +4212,11 @@ fn build_mma_sync_attn_kernel(
             body.push("L_QUERIES_HERE:".into());
         }
         position(body, "%r_kidx", "%r_kv");
+        // The stage's tiles, or with codes the one set.
+        let tiles = if codes.is_some() { "%r_kv_smem" } else { "%r_sbase" };
         body.extend([
-            "mov.u32 %r_k_addr, %r_sbase;".into(),
-            format!("add.u32 %r_v_addr, %r_sbase, {kv_tile_bytes};"),
+            format!("mov.u32 %r_k_addr, {tiles};"),
+            format!("add.u32 %r_v_addr, {tiles}, {kv_tile_bytes};"),
         ]);
         // The stage's codes, landed and seen by every thread, into its tiles, before any product reads them.
         if let Some(codes) = &codes {

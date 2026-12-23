@@ -1330,6 +1330,17 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
     }
 }
 
+/// The sets of key and value tiles a forward keeps: one a stage, but one for all where the threads that multiply a stage
+/// take a cache of codes (`staged` bytes a key) into the tiles right before (`mma.sync`), which then serve every stage;
+/// a loader of its own (Hopper's, Blackwell's) takes one stage's while the products read another's.
+pub(crate) fn key_tile_sets(family: NvidiaIsaFamily, stages: u32, staged: u32) -> u32 {
+    let converts_in_step = match family {
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => true,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => false,
+    };
+    if converts_in_step && staged > 0 { 1 } else { stages }
+}
+
 fn compute_prefill_smem_for_cfg(
     cfg: PrefillTileConfig,
     local_q: u32,
@@ -1425,16 +1436,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let kv_tiles = match k_bytes.checked_add(v_bytes) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        // A stage lands its keys' codes past its tiles, and the loader takes them into the tiles.
-        let staged = match local_kv.checked_mul(cfg.staged_key_bytes) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let kv_raw = match kv_tiles.checked_add(staged) {
+        let kv_raw = match k_bytes.checked_add(v_bytes) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1443,7 +1445,24 @@ fn compute_prefill_smem_for_cfg(
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         // `P` stays in registers on Hopper and earlier, and in tensor memory over the scores on Blackwell.
-        let kv_total = match kv_stage.checked_mul(cfg.stages) {
+        let kv_tiles = match kv_stage.checked_mul(key_tile_sets(cfg.family, cfg.stages, cfg.staged_key_bytes)) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        // A cache of codes lands each stage's keys past every stage's tiles (`codes::CodeStage`).
+        let staged_raw = match local_kv.checked_mul(cfg.staged_key_bytes) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let staged_stage = match checked_align_up(staged_raw, 1024) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let staged = match staged_stage.checked_mul(cfg.stages) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let kv_total = match kv_tiles.checked_add(staged) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };

@@ -71,9 +71,16 @@ def prefillPvK (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     if is_bwd = true then block_kv else alignUp block_kv (tcgen05K dtype)
   | _ => block_kv
 
+/-- The sets of key and value tiles a forward keeps (`key_tile_sets`): one a stage, but one for all where the threads that
+multiply a stage take a cache of codes (`staged` bytes a key) into the tiles right before (`mma.sync`). -/
+def keyTileSets (family : codegen.legalize.NvidiaIsaFamily) (stages staged : Nat) : Nat :=
+  match family with
+  | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => if 0 < staged then 1 else stages
+  | _ => stages
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
-aligned Q, KV stages with exact aligned PV K extent for V and the `staged` bytes each key lands past them, and trailer for
-forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward, with a third P where the CTA holds one
+aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), each stage's area of the `staged` bytes
+a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward, with a third P where the CTA holds one
 (`owns`, `ownsProbTile`)). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages staged : Nat) (owns : Bool) : Nat :=
@@ -84,8 +91,8 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat dtype (local_q * dv)) +
     (if owns = true then 3 else 2) * alignedTileBytesNat dtype (local_q * block_kv)
   else
-    stages * alignUp1024 (tileBytesNat dtype (local_kv * hd) +
-                          tileBytesNat dtype (pv_k * dv) + local_kv * staged) +
+    keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
+    stages * alignUp1024 (local_kv * staged) +
     alignedTileBytesNat dtype (local_q * hd) +
     alignUp1024 (stages * 16 + 128)
 
