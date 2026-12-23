@@ -293,7 +293,7 @@ same(deep, *layered, by=1e-3)
 
 # What nothing computes is said by name, and leaves the device usable.
 try:
-    jax.jit(lax.linalg.cholesky)(np.eye(3, dtype=np.float32))
+    jax.jit(lax.linalg.cholesky)(np.eye(3, dtype=np.complex64))
 except jax.errors.JaxRuntimeError as error:
     assert "UNIMPLEMENTED" in str(error) and "stablehlo.cholesky" in str(error), error
 else:

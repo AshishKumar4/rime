@@ -3613,7 +3613,7 @@ mod tests {
     use crate::codegen::ir::audit_kernel_ir;
 
     /// How often the threads of `run` skipped a tile whose documents do not meet the queries'.
-    fn skipped_documents(run: &crate::codegen::rows::ptx_eval::EvalResult) -> usize {
+    fn skipped_documents(run: &crate::codegen::machine::launch::EvalResult) -> usize {
         let hits = run.label_hits.iter();
         hits.filter(|(label, _)| label.starts_with("L_QSA_DOC_SKIP")).map(|(_, hits)| hits).sum()
     }
@@ -4467,7 +4467,7 @@ mod tests {
     #[test]
     fn behavioral_witness_flash_decode_paged_split_merge_and_qsa_fwd_bwd_vs_f64() {
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::ptx_eval::{
+        use crate::codegen::machine::launch::{
             ParamVal, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes,
         };
 
@@ -5174,7 +5174,7 @@ mod tests {
     #[test]
     fn behavioral_witness_stage4_theme7_tc_gqa_decode_direct_and_qsa_doc_skip_vs_f64() {
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::ptx_eval::{
+        use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
             run_ptx_grid, run_ptx_grid_3d, s32_bytes,
         };
@@ -6345,7 +6345,7 @@ mod tests {
     #[test]
     fn behavioral_witness_kv_head_major_paged_decode_matches_page_major_bit_for_bit() {
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::ptx_eval::{
+        use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, read_bf16s, read_f32s, run_ptx_grid_3d, s32_bytes,
         };
 
@@ -6560,6 +6560,7 @@ mod kani_proofs {
             && spec.block_q == 256
             && spec.block_kv == 64
             && spec.head_dim == 128
+            && spec.value_dim == 128
             && spec.stages == 2
             && spec.cluster_ctas == 2
             && !spec.allow_nonportable_cluster
@@ -6574,6 +6575,7 @@ mod kani_proofs {
             && spec.block_q == 128
             && spec.block_kv == 64
             && spec.head_dim == 128
+            && spec.value_dim == 128
             && spec.stages == 2
             && spec.cluster_ctas == 1
             && !spec.allow_nonportable_cluster

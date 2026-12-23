@@ -32,7 +32,8 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::attention::decode::{
-    emit_core_matrix_k_major_addr, emit_unpack_ldg128_to_f32, tiles_in_window, within_window,
+    PlannedAttentionKernel, emit_core_matrix_k_major_addr, emit_unpack_ldg128_to_f32,
+    legalize_attention_request, tiles_in_window, within_window,
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
@@ -48,9 +49,7 @@ use crate::codegen::ir::{
     PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
-use crate::codegen::legalize::{
-    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
-};
+use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{
     Copies, StepRing, Turn, TurnBarriers, emit_overlapped_ring, emit_shared_ring, insert_tmem_free,
     with_ring_registers,
@@ -79,18 +78,19 @@ pub fn emit_qsa_attention_fwd_ptx(
     emit_qsa_attention_fwd_ptx_with_facts(spec, facts)
 }
 
-/// Emits QSA Forward Attention PTX using caller-supplied hardware facts.
-pub fn emit_qsa_attention_fwd_ptx_with_facts(
+/// Plans QSA Forward Attention PTX using caller-supplied hardware facts without emitting PTX or
+/// running `audit_protocol`.
+pub fn plan_qsa_attention_fwd_with_facts(
     spec: QsaAttentionSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::QsaForward)
         || facts.target_sm != spec.target_sm
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -246,12 +246,6 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let kernel = if plan.uses_tensor_core {
-        build_tc_qsa_fwd_kernel(spec, plan, kernel_name, params)
-    } else {
-        build_vec_qsa_fwd_kernel(spec, plan, kernel_name, params)
-    };
-
     let legalize_req = IsaRequest {
         target_sm: spec.target_sm,
         mma_dtype: spec.io_dtype.to_mma_dtype(),
@@ -270,8 +264,39 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    certify_kernel(Emitter::QsaForward, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    let isa_plan = legalize_attention_request(legalize_req, facts)?;
+    Ok(PlannedAttentionKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: plan,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits QSA Forward Attention PTX using caller-supplied hardware facts.
+pub fn emit_qsa_attention_fwd_ptx_with_facts(
+    spec: QsaAttentionSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_qsa_attention_fwd_with_facts(spec, facts)?;
+    let plan = planned.launch_plan;
+    let kernel = if plan.uses_tensor_core {
+        build_tc_qsa_fwd_kernel(spec, plan, planned.kernel_name, planned.params)
+    } else {
+        build_vec_qsa_fwd_kernel(spec, plan, planned.kernel_name, planned.params)
+    };
+    certify_kernel(
+        Emitter::QsaForward,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 /// Emits QSA / sink-augmented / packed-doc / asymmetric-dim Backward Attention PTX (`dQ`, `dK`,
@@ -284,18 +309,19 @@ pub fn emit_qsa_attention_bwd_ptx(
     emit_qsa_attention_bwd_ptx_with_facts(spec, facts)
 }
 
-/// Emits QSA Backward Attention PTX using caller-supplied hardware facts.
-pub fn emit_qsa_attention_bwd_ptx_with_facts(
+/// Plans QSA Backward Attention PTX using caller-supplied hardware facts without emitting PTX or
+/// running `audit_protocol`.
+pub fn plan_qsa_attention_bwd_with_facts(
     spec: QsaAttentionSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::QsaBackward)
         || facts.target_sm != spec.target_sm
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -469,12 +495,6 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let kernel = if plan.uses_tensor_core {
-        build_tc_qsa_bwd_kernel(spec, plan, kernel_name, params)
-    } else {
-        build_vec_qsa_bwd_kernel(spec, plan, kernel_name, params)
-    };
-
     let legalize_req = IsaRequest {
         target_sm: spec.target_sm,
         mma_dtype: spec.io_dtype.to_mma_dtype(),
@@ -493,8 +513,39 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    certify_kernel(Emitter::QsaBackward, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    let isa_plan = legalize_attention_request(legalize_req, facts)?;
+    Ok(PlannedAttentionKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: plan,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits QSA Backward Attention PTX using caller-supplied hardware facts.
+pub fn emit_qsa_attention_bwd_ptx_with_facts(
+    spec: QsaAttentionSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_qsa_attention_bwd_with_facts(spec, facts)?;
+    let plan = planned.launch_plan;
+    let kernel = if plan.uses_tensor_core {
+        build_tc_qsa_bwd_kernel(spec, plan, planned.kernel_name, planned.params)
+    } else {
+        build_vec_qsa_bwd_kernel(spec, plan, planned.kernel_name, planned.params)
+    };
+    certify_kernel(
+        Emitter::QsaBackward,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 /// Emits `ld.param.u64` + `cvta.to.global.u64` for a pointer parameter.

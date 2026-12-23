@@ -15,7 +15,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
+    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
@@ -2239,12 +2239,12 @@ pub fn emit_stage4_gemm_ptx_overwrite(
     emit_stage4_gemm_ptx_with_facts(Stage4GemmSpec { req, ..spec }, facts)
 }
 
-/// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
-/// (e.g., tighter device `max_smem_bytes` or exact `multiprocessors` reported by XLA).
-pub fn emit_stage4_gemm_ptx_with_facts(
+/// Plans a Stage 4 dense/persistent GEMM kernel under explicit [`NvidiaTargetFacts`] without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_stage4_gemm_with_facts(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -2265,6 +2265,15 @@ pub fn emit_stage4_gemm_ptx_with_facts(
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
+    let exec_family = plan.exec_family();
+    if matches!(
+        exec_family,
+        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
+    ) && spec.req.dtype.is_block_scaled_fp4()
+        && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
@@ -2294,24 +2303,57 @@ pub fn emit_stage4_gemm_ptx_with_facts(
         arch,
     );
 
-    let exec_family = plan.exec_family();
-    let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family)?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
     let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz)?;
-    let kernel = match exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params)
-        }
-        NvidiaIsaFamily::HopperWgmmaTma => {
-            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, kernel_name, params)
-        }
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
+/// (e.g., tighter device `max_smem_bytes` or exact `multiprocessors` reported by XLA).
+pub fn emit_stage4_gemm_ptx_with_facts(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_stage4_gemm_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kernel = match planned.exec_family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_stage4_blackwell_tcgen05(
+            spec,
+            plan,
+            planned.b_kn_swz,
+            planned.kernel_name,
+            planned.params,
+        ),
+        NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
+            spec,
+            plan,
+            planned.b_kn_swz,
+            planned.kernel_name,
+            planned.params,
+        ),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            if spec.req.dtype.is_block_scaled_fp4()
-                && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
-            {
-                return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-            }
-            build_stage4_mma_sync(spec, plan, kernel_name, params)
+            build_stage4_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };
-    certify_kernel(Emitter::PersistentGemm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::PersistentGemm,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }

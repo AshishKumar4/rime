@@ -320,9 +320,9 @@ impl FormalKernelAbi {
             .collect()
     }
 
-    /// Structural well-formedness check on the ABI itself (no out-of-range arg/ret refs, all
-    /// outputs written, valid block/cluster dims).
-    pub fn validate_self(&self) -> Result<(), String> {
+    /// Validates that ABI table lengths fit the canonical `u8` wire counts (usable before PTX
+    /// emission binds `starts` and `ptx_blake3`).
+    pub fn validate_wire_counts(&self) -> Result<(), String> {
         if self.param_roles.len() != self.scalar_rules.len() {
             return Err("FormalKernelAbi param_roles/scalar_rules length mismatch".into());
         }
@@ -336,6 +336,13 @@ impl FormalKernelAbi {
         {
             return Err("FormalKernelAbi table length out of range".into());
         }
+        Ok(())
+    }
+
+    /// Structural well-formedness check on the ABI itself (no out-of-range arg/ret refs, all
+    /// outputs written, valid block/cluster dims).
+    pub fn validate_self(&self) -> Result<(), String> {
+        self.validate_wire_counts()?;
         for (i, &ret_idx) in self.zeroed_ret_indices.iter().enumerate() {
             if usize::from(ret_idx) >= self.ret_specs.len() {
                 return Err(format!(

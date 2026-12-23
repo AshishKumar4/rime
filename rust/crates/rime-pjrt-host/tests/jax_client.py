@@ -103,7 +103,7 @@ for a, b in zip(jax.tree.leaves(state[RIME]), jax.tree.leaves(state[CPU]), stric
 
 # What Rime does not have is said by name, and leaves the client usable.
 try:
-    jax.jit(lax.linalg.cholesky)(jax.device_put(jnp.eye(3), RIME))
+    jax.jit(lax.linalg.cholesky)(jax.device_put(np.eye(3, dtype=np.complex64), RIME))
 except jax.errors.JaxRuntimeError as error:
     assert "UNIMPLEMENTED" in str(error) and "stablehlo.cholesky" in str(error), error
 else:

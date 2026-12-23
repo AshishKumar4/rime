@@ -27,13 +27,14 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout, emit_apply_epilogue_input_scales_f32,
-    emit_apply_gated_input_scales_f32, emit_epilogue_elem_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
-    emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
-    emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
-    emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
-    format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
+    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
+    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
+    emit_gmm_unrouted_tail_fill, emit_load_block_scale_word, emit_load_epilogue_scales,
+    emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
+    format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
+    validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
 use crate::codegen::gemm::plan::{
@@ -2593,11 +2594,12 @@ pub fn emit_grouped_gmm_ptx(spec: GroupedGemmSpec) -> Result<GeneratedKernel, Em
     emit_grouped_gmm_ptx_with_facts(spec, facts)
 }
 
-/// Emits a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel under explicit [`NvidiaTargetFacts`].
-pub fn emit_grouped_gmm_ptx_with_facts(
+/// Plans a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel under explicit [`NvidiaTargetFacts`]
+/// without emitting PTX or running `audit_protocol`.
+pub fn plan_grouped_gmm_with_facts(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || facts.target_sm != spec.target_sm
@@ -2624,7 +2626,7 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     } else {
         plan.exec_family()
     };
-    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family)?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if is_block_scaled_in || is_weight_only_mxfp8 {
         format!("_{}", req.scale_mode.tag())
@@ -2656,22 +2658,67 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     );
 
     let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz)?;
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel under explicit [`NvidiaTargetFacts`].
+pub fn emit_grouped_gmm_ptx_with_facts(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_grouped_gmm_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let is_weight_only_mxfp8 = matches!(spec.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
     let kernel = if is_weight_only_mxfp8 {
-        build_gmm_weight_only_mxfp8(spec, plan, facts.supports_fp8, kernel_name, params)
+        build_gmm_weight_only_mxfp8(
+            spec,
+            plan,
+            facts.supports_fp8,
+            planned.kernel_name,
+            planned.params,
+        )
     } else {
-        match exec_family {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                build_gmm_blackwell(spec, plan, b_kn_swz, kernel_name, params)
-            }
-            NvidiaIsaFamily::HopperWgmmaTma => {
-                build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params)
-            }
+        match planned.exec_family {
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => build_gmm_blackwell(
+                spec,
+                plan,
+                planned.b_kn_swz,
+                planned.kernel_name,
+                planned.params,
+            ),
+            NvidiaIsaFamily::HopperWgmmaTma => build_gmm_hopper(
+                spec,
+                plan,
+                planned.b_kn_swz,
+                planned.kernel_name,
+                planned.params,
+            ),
             NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-                build_gmm_mma_sync(spec, plan, kernel_name, params)
+                build_gmm_mma_sync(spec, plan, planned.kernel_name, planned.params)
             }
         }
     };
-    certify_kernel(Emitter::GroupedGmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::GroupedGmm,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 /// Emits cooperative on-the-fly transpose staging of `dY^T[tile_m, tile_k]` and `X^T[tile_n, tile_k]`
@@ -3481,12 +3528,12 @@ pub fn emit_grouped_tgmm_ptx_overwrite(
     emit_grouped_tgmm_ptx_with_facts(GroupedGemmSpec { req, ..spec }, facts)
 }
 
-/// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
-/// [`NvidiaTargetFacts`]. Its parts of the rows, where it has several, are added up by `red.global.add.f32`.
-pub fn emit_grouped_tgmm_ptx_with_facts(
+/// Plans a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
+/// [`NvidiaTargetFacts`] without emitting PTX or running `audit_protocol`.
+pub fn plan_grouped_tgmm_with_facts(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let is_block_scaled_in = matches!(
         spec.req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
@@ -3513,7 +3560,7 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
     }
 
     let isa_plan =
-        legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family)?;
+        legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family, facts)?;
 
     let bs_tag = if is_block_scaled_in {
         format!("_{}", req.scale_mode.tag())
@@ -3823,14 +3870,52 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
         ptx_blake3: [0u8; 32],
     };
 
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family: plan.family,
+        b_kn_swz: None,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
+/// [`NvidiaTargetFacts`]. Its parts of the rows, where it has several, are added up by `red.global.add.f32`.
+pub fn emit_grouped_tgmm_ptx_with_facts(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_grouped_tgmm_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let is_block_scaled_in = matches!(
+        spec.req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    let uses_tma = is_block_scaled_in && plan.uses_tma;
     let kernel = match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_tgmm_blackwell(spec, plan, uses_tma, kernel_name, params)
+            build_tgmm_blackwell(spec, plan, uses_tma, planned.kernel_name, planned.params)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => build_tgmm_hopper(spec, plan, kernel_name, params),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_tgmm_hopper(spec, plan, planned.kernel_name, planned.params)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_tgmm_mma_sync(spec, plan, kernel_name, params)
+            build_tgmm_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };
-    certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::GroupedTgmm,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
