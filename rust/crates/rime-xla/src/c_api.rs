@@ -121,6 +121,17 @@ pub unsafe extern "C" fn rime_xla_compile_kernel(
     }
 }
 
+fn cubin_cache_err_outcome(err: CubinCacheError) -> DispatchOutcome {
+    match err {
+        CubinCacheError::InvalidInput(msg) => {
+            DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, msg)
+        }
+        CubinCacheError::Corrupt(_) | CubinCacheError::Io(_) => {
+            DispatchOutcome::Error(RimeXlaErrorStatus::CompileFailed, err.to_string())
+        }
+    }
+}
+
 /// Looks up a compiled CUBIN in Rime's persistent on-disk cache by opaque key bytes.
 ///
 /// Returns `RIME_XLA_STATUS_OK` with CUBIN bytes in `out_cubin` on a verified hit,
@@ -149,12 +160,7 @@ pub unsafe extern "C" fn rime_xla_cubin_cache_get(
             |key_bytes| match cubin_cache::get(key_bytes) {
                 Ok(Some(cubin)) => DispatchOutcome::Ok(cubin),
                 Ok(None) => DispatchOutcome::Declined(String::new()),
-                Err(CubinCacheError::InvalidInput(msg)) => {
-                    DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, msg)
-                }
-                Err(err @ (CubinCacheError::Corrupt(_) | CubinCacheError::Io(_))) => {
-                    DispatchOutcome::Error(RimeXlaErrorStatus::CompileFailed, err.to_string())
-                }
+                Err(err) => cubin_cache_err_outcome(err),
             },
         )
     }
@@ -188,12 +194,7 @@ pub unsafe extern "C" fn rime_xla_cubin_cache_put(
             |req_bytes| match cubin_cache::put_request(req_bytes) {
                 Ok(true) => DispatchOutcome::Ok(Vec::new()),
                 Ok(false) => DispatchOutcome::Declined(String::new()),
-                Err(CubinCacheError::InvalidInput(msg)) => {
-                    DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, msg)
-                }
-                Err(err @ (CubinCacheError::Corrupt(_) | CubinCacheError::Io(_))) => {
-                    DispatchOutcome::Error(RimeXlaErrorStatus::CompileFailed, err.to_string())
-                }
+                Err(err) => cubin_cache_err_outcome(err),
             },
         )
     }

@@ -14,7 +14,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use rime_canon::framing::blake3_domain;
+use rime_canon::framing::{blake3_domain, to_hex};
 use rime_fs::{FsError, ensure_regular_durable_under, read_regular_under};
 
 use crate::wire::MAX_WIRE_BYTES;
@@ -85,19 +85,18 @@ pub fn resolve_cache_root() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".cache").join("dew").join("rime-cubins"))
 }
 
-fn to_hex(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn entry_rel_path(key_digest: &[u8; 32]) -> PathBuf {
     let hex = to_hex(key_digest);
     PathBuf::from(&hex[..2]).join(format!("{hex}.rimecubin"))
+}
+
+fn validate_key(key: &[u8]) -> Result<(), CubinCacheError> {
+    if key.is_empty() {
+        return Err(CubinCacheError::InvalidInput(
+            "cubin cache key must be non-empty".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates and splits a `rime_xla_cubin_cache_put` wire payload `[u32_le key_len][key][cubin]`.
@@ -108,20 +107,23 @@ pub fn parse_put_request(req: &[u8]) -> Result<(&[u8], &[u8]), CubinCacheError> 
         ));
     }
     let key_len = u32::from_le_bytes([req[0], req[1], req[2], req[3]]) as usize;
-    if key_len == 0 {
-        return Err(CubinCacheError::InvalidInput(
-            "cubin cache key must be non-empty".into(),
-        ));
-    }
     let cubin_start = 4usize.checked_add(key_len).ok_or_else(|| {
         CubinCacheError::InvalidInput("cubin cache key length overflow".into())
     })?;
-    if cubin_start >= req.len() {
+    if cubin_start > req.len() {
         return Err(CubinCacheError::InvalidInput(
-            "cubin cache put request has empty or truncated cubin payload".into(),
+            "cubin cache put request key length exceeds request buffer".into(),
         ));
     }
-    Ok((&req[4..cubin_start], &req[cubin_start..]))
+    let key = &req[4..cubin_start];
+    let cubin = &req[cubin_start..];
+    validate_key(key)?;
+    if cubin.is_empty() {
+        return Err(CubinCacheError::InvalidInput(
+            "cubin cache payload must be non-empty".into(),
+        ));
+    }
+    Ok((key, cubin))
 }
 
 fn encode_envelope(key_digest: &[u8; 32], cubin: &[u8]) -> Vec<u8> {
@@ -164,11 +166,7 @@ fn decode_envelope<'a>(
 /// Looks up `key` in `root`, returning `Ok(Some(cubin))` on verified hit, `Ok(None)` on clean
 /// miss, or `Err` on invalid key, corrupt entry, symlink/refusal, or I/O error.
 pub fn get_in(root: &Path, key: &[u8]) -> Result<Option<Vec<u8>>, CubinCacheError> {
-    if key.is_empty() {
-        return Err(CubinCacheError::InvalidInput(
-            "cubin cache key must be non-empty".into(),
-        ));
-    }
+    validate_key(key)?;
     let key_digest = blake3_domain(KEY_DOMAIN, key);
     let rel = entry_rel_path(&key_digest);
     match read_regular_under(root, &rel, Some(MAX_CACHE_ENTRY_BYTES)) {
@@ -180,17 +178,19 @@ pub fn get_in(root: &Path, key: &[u8]) -> Result<Option<Vec<u8>>, CubinCacheErro
 }
 
 /// Atomically stores `cubin` under `key` inside `root` (skipping rewrites if identical bytes are
-/// already durable on disk).
+/// already durable on disk), enforcing the same `MAX_WIRE_BYTES` payload ceiling as [`get_in`].
 pub fn put_in(root: &Path, key: &[u8], cubin: &[u8]) -> Result<(), CubinCacheError> {
-    if key.is_empty() {
-        return Err(CubinCacheError::InvalidInput(
-            "cubin cache key must be non-empty".into(),
-        ));
-    }
+    validate_key(key)?;
     if cubin.is_empty() {
         return Err(CubinCacheError::InvalidInput(
             "cubin cache payload must be non-empty".into(),
         ));
+    }
+    if cubin.len() > MAX_WIRE_BYTES {
+        return Err(CubinCacheError::InvalidInput(format!(
+            "cubin cache payload size {} exceeds cap {MAX_WIRE_BYTES}",
+            cubin.len()
+        )));
     }
     let key_digest = blake3_domain(KEY_DOMAIN, key);
     let rel = entry_rel_path(&key_digest);
@@ -203,11 +203,7 @@ pub fn put_in(root: &Path, key: &[u8], cubin: &[u8]) -> Result<(), CubinCacheErr
 
 /// Looks up `key` in the configured cache root (`Ok(None)` if disabled or clean miss).
 pub fn get(key: &[u8]) -> Result<Option<Vec<u8>>, CubinCacheError> {
-    if key.is_empty() {
-        return Err(CubinCacheError::InvalidInput(
-            "cubin cache key must be non-empty".into(),
-        ));
-    }
+    validate_key(key)?;
     let Some(root) = resolve_cache_root() else {
         return Ok(None);
     };
@@ -332,6 +328,17 @@ mod tests {
         put_in(&root, key, cubin).expect("heal entry");
         assert_eq!(
             get_in(&root, key).expect("hit after heal"),
+            Some(cubin.to_vec())
+        );
+
+        // Oversized payload (> MAX_WIRE_BYTES) must be rejected before overwriting a valid entry.
+        let oversized = vec![0u8; MAX_WIRE_BYTES + 1];
+        assert!(matches!(
+            put_in(&root, key, &oversized),
+            Err(CubinCacheError::InvalidInput(_))
+        ));
+        assert_eq!(
+            get_in(&root, key).expect("existing valid entry preserved after oversized put"),
             Some(cubin.to_vec())
         );
 
