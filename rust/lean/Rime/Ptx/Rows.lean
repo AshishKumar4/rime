@@ -709,19 +709,21 @@ theorem derive_sinkhorn_plan_spec
                               else ok false
                             else ok false
                           if fits_two = true then
-                            ok (core.result.Result.Ok
+                            ok ((core.result.Result.Ok
                               ({ threads_per_block := threads, warps_per_block := warps,
                                  working_in_regs := decide (work_floats ≤ avail_work_regs),
                                  kept_checkpoints := kept_checkpoints, checkpoint_every := checkpoint_every,
                                  per_thread_floats := per_thread_floats, smem_bytes := smem_bytes,
-                                 min_cta_per_sm := 2#u32 } : codegen.rows.plan.SinkhornPlan))
+                                 min_cta_per_sm := 2#u32 } : codegen.rows.plan.SinkhornPlan)) :
+                              core.result.Result codegen.rows.plan.SinkhornPlan codegen.rows.plan.RowSpecError)
                           else
-                            ok (core.result.Result.Ok
+                            ok ((core.result.Result.Ok
                               ({ threads_per_block := threads, warps_per_block := warps,
                                  working_in_regs := decide (work_floats ≤ avail_work_regs),
                                  kept_checkpoints := kept_checkpoints, checkpoint_every := checkpoint_every,
                                  per_thread_floats := per_thread_floats, smem_bytes := smem_bytes,
-                                 min_cta_per_sm := 1#u32 } : codegen.rows.plan.SinkhornPlan))) ⦃ r =>
+                                 min_cta_per_sm := 1#u32 } : codegen.rows.plan.SinkhornPlan)) :
+                              core.result.Result codegen.rows.plan.SinkhornPlan codegen.rows.plan.RowSpecError)) ⦃ r =>
                           match r with
                           | .Err _ => True
                           | .Ok p => SinkhornPlanOk p dim iters backward facts ⦄ := by
