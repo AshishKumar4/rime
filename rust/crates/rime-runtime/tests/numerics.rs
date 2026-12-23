@@ -11,10 +11,14 @@ mod recurrence;
 #[path = "numerics/sorting.rs"]
 mod sorting;
 
+use std::time::{Duration, Instant};
+
 use common::{CLUSTERED, SPLIT_K, epilogue, gemm, image, load, rmsnorm};
 use rime_facts::TargetSm;
+use rime_ptx::codegen::loops::{self, Binary, Buffer, Index, Loops, Node, Part, Store, Ty};
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Step, Stream, Tensor};
+use rime_runtime::cuda_core::{DriverError, sys};
+use rime_runtime::{BufferDType, Gpu, Kernel, RuntimeError, Scalar, Step, Stream, Tensor};
 
 /// A GEMM whose rows start an odd number of elements apart, so that threads load them and not TMA.
 const STAGED: [u64; 3] = [256, 128, 129];
@@ -287,6 +291,49 @@ fn a_loop_in_a_graph_takes_the_right_number_of_turns() {
         assert_eq!(x.to_host::<f32>(&mut stream).unwrap(), after(6));
     }
 
+    // A kernel, a copy and a fill in a loop, or in a loop in one, on tensors that are others in every run: `state` goes
+    // on, `made` is what a turn makes of `given`, and `cleared` is zero.
+    for nested in [false, true] {
+        let mut step = Step::new();
+        let [state, given, made, cleared] =
+            [(); 4].map(|()| step.argument(BufferDType::F32, &[2, 64]).unwrap());
+        let body = |step: &mut Step| {
+            turn(step, state)?;
+            step.launch(&halve, &[given], &[made], &[])?;
+            step.zero(cleared)
+        };
+        match nested {
+            false => step.repeat(6, body).unwrap(),
+            true => step
+                .repeat(3, |step| step.repeat(2, |step| body(step)))
+                .unwrap(),
+        }
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        let mut runs = Vec::new();
+        for run in 0..3 {
+            let from =
+                |shift: usize| -> Vec<f32> { (0..128).map(|i| (i + shift + run) as f32).collect() };
+            let values = [start.clone(), from(5), from(9), from(11)];
+            let tensors = values.each_ref().map(|values| {
+                gpu.from_host(&mut stream, BufferDType::F32, &[2, 64], values)
+                    .unwrap()
+            });
+            stream.replay_with(&mut graph, &tensors.each_ref()).unwrap();
+            runs.push((from(5), tensors));
+        }
+        // No run touches what another was given.
+        for (from, tensors) in &runs {
+            let [state, given, made, cleared] = tensors
+                .each_ref()
+                .map(|tensor| tensor.to_host::<f32>(&mut stream).unwrap());
+            assert_eq!(state, after(6), "nested: {nested}");
+            assert_eq!(&given, from);
+            let half: Vec<f32> = from.iter().map(|x| x / 2.0 + 1.0).collect();
+            assert_eq!(made, half);
+            assert_eq!(cleared, vec![0.0; 128]);
+        }
+    }
+
     // Each turn moves the flags down by one, so there is one for each set before the first that is not.
     let flags = [(); 4].map(|()| gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap());
     let mut until = Step::new();
@@ -312,5 +359,101 @@ fn a_loop_in_a_graph_takes_the_right_number_of_turns() {
             after(turns),
             "{set:?}"
         );
+    }
+}
+
+/// A loop that still turns keeps what it was given when the next run is given something else. Of nodes outside loops
+/// cuda.h promises that, and of those in them nobody does. Each turn adds one, so a run that went over to the tensors of
+/// another would leave its own behind, and the other's ahead.
+#[test]
+fn a_run_keeps_its_arguments_while_the_next_is_given_others() {
+    let (gpu, mut stream, target) = device();
+    let mut other = gpu.stream().unwrap();
+    const COUNT: u64 = 64;
+    let buffer = Buffer {
+        ty: Ty::F32,
+        count: COUNT,
+    };
+    let nodes = vec![
+        Node::Load {
+            input: 0,
+            at: Index::dim(0),
+        },
+        Node::Const(Ty::F32, 1f32.to_bits().into()),
+        Node::Binary(Binary::Add, 0, 1),
+    ];
+    let part = Part {
+        dims: vec![COUNT],
+        nodes,
+        fold: None,
+        stores: vec![Store::new(0, Index::dim(0), 2)],
+    };
+    let add_one = Loops {
+        inputs: vec![buffer],
+        outputs: vec![buffer],
+        parts: vec![part],
+        in_place: vec![(0, 0)],
+    };
+    let add_one = load(&gpu, &loops::emit(&add_one, target).unwrap());
+    let counts = |stream: &mut Stream, starts: &[f32]| -> Vec<Tensor> {
+        let upload = |start: &f32| {
+            let values = [*start; COUNT as usize];
+            gpu.from_host(stream, BufferDType::F32, &[COUNT], &values)
+                .unwrap()
+        };
+        let tensors = starts.iter().map(upload).collect();
+        stream.synchronize().unwrap();
+        tensors
+    };
+    let compile = |stream: &mut Stream, outer: u32, inner: u32| {
+        let mut step = Step::new();
+        let count = step.argument(BufferDType::F32, &[COUNT]).unwrap();
+        let turn = |step: &mut Step| step.launch(&add_one, &[count], &[count], &[]);
+        match outer {
+            1 => step.repeat(inner, turn).unwrap(),
+            _ => step.repeat(outer, |step| step.repeat(inner, turn)).unwrap(),
+        }
+        gpu.compile(stream, step).unwrap()
+    };
+
+    // As many turns as take the device about a second, and no more than an F32 counts.
+    const TRIAL: u32 = 200;
+    let mut trial = compile(&mut stream, 1, TRIAL);
+    let given = counts(&mut stream, &[0.0, 0.0]);
+    let mut taken = Duration::ZERO;
+    for tensor in &given {
+        // The first builds the graph.
+        let start = Instant::now();
+        stream.replay_with(&mut trial, &[tensor]).unwrap();
+        stream.synchronize().unwrap();
+        taken = start.elapsed();
+    }
+    let turns = (f64::from(TRIAL) / taken.as_secs_f64()).clamp(f64::from(TRIAL), 8e6) as u32;
+
+    for outer in [1, 8] {
+        let mut graph = compile(&mut stream, outer, turns / outer);
+        let starts = [0.0, 1000.0, 2000.0];
+        let given = counts(&mut stream, &starts);
+        let mut replay = |tensor: &Tensor| stream.replay_with(&mut graph, &[tensor]).unwrap();
+        replay(&given[0]);
+        replay(&given[1]);
+        // It is no test unless the first run was under way while the second changed the graph.
+        let first = given[0].to_host::<f32>(&mut other);
+        let not_ready = DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY);
+        assert!(
+            matches!(first, Err(RuntimeError::Driver(why)) if why == not_ready),
+            "the first of the runs, of {turns} turns, was over"
+        );
+        replay(&given[2]);
+        for (tensor, start) in given.iter().zip(starts) {
+            let want = start + (turns / outer * outer) as f32;
+            let found = tensor.to_host::<f32>(&mut stream).unwrap();
+            assert_eq!(
+                found,
+                vec![want; COUNT as usize],
+                "{outer} by {}",
+                turns / outer
+            );
+        }
     }
 }

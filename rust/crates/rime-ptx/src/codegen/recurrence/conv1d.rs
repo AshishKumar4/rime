@@ -16,13 +16,15 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
-use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
-    PtxType,
+    GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
+use crate::codegen::recurrence::{
+    PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, legalize_recurrence_request,
+};
 use crate::codegen::recurrence::plan::{
     RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
     derive_recurrence_plan,
@@ -108,31 +110,29 @@ pub fn emit_depthwise_conv1d_fwd_ptx(
     emit_depthwise_conv1d_fwd_ptx_with_facts(spec, facts)
 }
 
-/// Emits causal depthwise conv1d forward kernel against explicit hardware `facts`
-/// (validating `facts.target_sm == spec.target_sm`).
-pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
+/// Plans causal depthwise conv1d forward kernel against explicit hardware `facts` without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_depthwise_conv1d_fwd_with_facts(
     spec: DepthwiseConv1dSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::DepthwiseConv1dFwd) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let w_len = plan.conv_width;
     let state_len = w_len - 1;
     let has_sin = req.has_state_in;
     let has_sout = req.has_state_out;
-    let use_reg_shift = w_len <= CONV1D_REG_SHIFT_MAX_WIDTH;
 
     let kernel_name = format!(
         "rime_rec_conv1d_fwd_{}_w{}_t{}{}{}{}{}{}{}_{}",
@@ -226,6 +226,56 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    Ok(PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits causal depthwise conv1d forward kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm`).
+pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
+    spec: DepthwiseConv1dSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let planned = plan_depthwise_conv1d_fwd_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let req = spec.req;
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let w_len = plan.conv_width;
+    let state_len = w_len - 1;
+    let has_sin = req.has_state_in;
+    let has_sout = req.has_state_out;
+    let use_reg_shift = w_len <= CONV1D_REG_SHIFT_MAX_WIDTH;
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 causal depthwise conv1d forward (optional SiLU + streaming state carry)".into());
@@ -453,39 +503,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: 0,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(2),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::Conv1d, facts, isa_plan, 0, kernel, formal_abi)
+    finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, 2, None, reg_decls, body)
 }
 
 /// Emits zero-atomic, deterministic causal depthwise conv1d backward kernel (`dx[B, T, C]`,
@@ -500,31 +518,29 @@ pub fn emit_depthwise_conv1d_bwd_ptx(
     emit_depthwise_conv1d_bwd_ptx_with_facts(spec, facts)
 }
 
-/// Emits causal depthwise conv1d backward kernel against explicit hardware `facts`
-/// (validating `facts.target_sm == spec.target_sm`).
-pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
+/// Plans causal depthwise conv1d backward kernel against explicit hardware `facts` without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_depthwise_conv1d_bwd_with_facts(
     spec: DepthwiseConv1dSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::DepthwiseConv1dBwd) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let w_len = plan.conv_width;
     let state_len = w_len - 1;
     let has_sin = req.has_state_in;
     let has_sout = req.has_state_out;
-    let use_reg_shift = w_len <= CONV1D_REG_SHIFT_MAX_WIDTH;
 
     let kernel_name = format!(
         "rime_rec_conv1d_bwd_{}_w{}_t{}{}{}{}{}{}{}_{}",
@@ -635,6 +651,56 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    Ok(PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits causal depthwise conv1d backward kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm`).
+pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
+    spec: DepthwiseConv1dSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let planned = plan_depthwise_conv1d_bwd_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let req = spec.req;
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let w_len = plan.conv_width;
+    let state_len = w_len - 1;
+    let has_sin = req.has_state_in;
+    let has_sout = req.has_state_out;
+    let use_reg_shift = w_len <= CONV1D_REG_SHIFT_MAX_WIDTH;
 
     let mut body = Vec::with_capacity(288);
     body.push("// Stage 4 causal depthwise conv1d backward (zero-atomic + exact d_state_in + d_final_state)".into());
@@ -1208,37 +1274,13 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: 0,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(2),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
+    finalize_planned_recurrence_kernel(
+        Emitter::Conv1dBackward,
+        facts,
+        planned,
+        2,
+        None,
         reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::Conv1dBackward, facts, isa_plan, 0, kernel, formal_abi)
+        body,
+    )
 }

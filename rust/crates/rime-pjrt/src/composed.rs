@@ -11,7 +11,7 @@ use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Value};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -181,6 +181,223 @@ impl Maker<'_> {
         let found = self.bits(found, to.element);
         self.becomes(found, result);
         true
+    }
+}
+
+impl Maker<'_> {
+    /// Has `result` be the floats `value` with no more bits than so many for the `exponent` and the `mantissa`, as XLA has
+    /// them (`EmitReducePrecisionIR` in its `elemental_ir_emitter.cc`): what is too large for them is infinite, and what is
+    /// too small to be normal is zero. Whether they are floats that have either.
+    pub(crate) fn cut(&mut self, value: Value, (exponent, mantissa): (u32, u32), result: Value) -> bool {
+        let Shape { element, dims } = self.shape(value);
+        let Some((own_exponent, own_mantissa)) = element.fields() else {
+            return false;
+        };
+        if exponent >= own_exponent && mantissa >= own_mantissa {
+            // JAX says so of what is kept for the way back, for compilers that calculate with more bits than a type has.
+            self.becomes(value, result);
+            return true;
+        }
+        // What is cut rounds to infinities, of a type this crate calculates with.
+        let Some(integer) = unsigned(element).filter(|_| exponent > 0 && element.has_infinities()) else {
+            return false;
+        };
+        let bits = self.bits(value, integer);
+        let sign = self.by(Binary::And, bits, 1i64 << (element.width() - 1));
+        let size = self.binary(Binary::Xor, bits, sign);
+        let infinite = ((1i64 << own_exponent) - 1) << own_mantissa;
+        let mut cut = size;
+        if mantissa < own_mantissa {
+            // To the nearest, and of two that are as near to the even one.
+            let left = own_mantissa - mantissa;
+            let last = self.by(Binary::ShiftRightLogical, size, left.into());
+            let last = self.by(Binary::And, last, 1);
+            cut = self.by(Binary::Add, size, (1 << (left - 1)) - 1);
+            cut = self.binary(Binary::Add, cut, last);
+            cut = self.by(Binary::And, cut, infinite | ((1 << own_mantissa) - (1 << left)));
+        }
+        if exponent < own_exponent {
+            let (middle, reach) = ((1i64 << (own_exponent - 1)) - 1, (1i64 << (exponent - 1)) - 1);
+            let least = self.all(integer, &dims, (middle - reach + 1) << own_mantissa);
+            let end = self.all(integer, &dims, (middle + reach + 1) << own_mantissa);
+            let (none, infinite) = (self.all(integer, &dims, 0), self.all(integer, &dims, infinite));
+            let is_small = self.compare(Compare::Lt, cut, least);
+            let is_large = self.compare(Compare::Ge, cut, end);
+            cut = self.select(is_small, none, cut);
+            cut = self.select(is_large, infinite, cut);
+        }
+        // What is no number stays as it is, however few bits are left (`transformation_helpers.h` in XLA's mhlo).
+        let most = self.all(integer, &dims, infinite);
+        let is_none = self.compare(Compare::Gt, size, most);
+        cut = self.select(is_none, size, cut);
+        let cut = self.binary(Binary::Or, cut, sign);
+        let cut = self.bits(cut, element);
+        self.becomes(cut, result);
+        true
+    }
+}
+
+// --- linear algebra -------------------------------------------------------------------------------
+
+impl Maker<'_> {
+    /// What a loop of `count` turns ends with that starts as `state`: `turn` adds to the body of a turn what it makes of
+    /// the count, from 0, and of the state, which it says.
+    fn counted(&mut self, count: u64, state: &[Value], turn: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Vec<Value>) -> Vec<Value> {
+        let first = self.all(Element::S32, &[], 0);
+        let inits: Vec<Value> = [first].into_iter().chain(state.iter().copied()).collect();
+        let shapes: Vec<Shape> = inits.iter().map(|value| self.shape(*value)).collect();
+        let mut condition = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
+        let args = condition.values_of(&shapes);
+        let limit = condition.all(Element::S32, &[], i64::try_from(count).unwrap_or(i64::MAX));
+        let more = condition.compare(Compare::Lt, args[0], limit);
+        let nodes = condition.nodes;
+        self.bodies.push(Body { args, nodes, results: vec![more] });
+        let condition = self.bodies.len() - 1;
+        let mut inside = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
+        let args = inside.values_of(&shapes);
+        let left = turn(&mut inside, args[0], &args[1..]);
+        let next = inside.by(Binary::Add, args[0], 1);
+        let nodes = inside.nodes;
+        self.bodies.push(Body { args, nodes, results: [next].into_iter().chain(left).collect() });
+        let body = self.bodies.len() - 1;
+        let ends = self.values_of(&shapes);
+        self.nodes.push(Node { op: Op::While { condition, body }, operands: inits, results: ends.clone(), captures: Vec::new() });
+        ends[1..].to_vec()
+    }
+
+    fn values_of(&mut self, shapes: &[Shape]) -> Vec<Value> {
+        shapes.iter().map(|shape| self.value(shape.element, &shape.dims)).collect()
+    }
+
+    /// Row or column `at` of the matrices of `value`, whose last two dimensions they are: along `dim`, which is one of
+    /// those, it takes one.
+    fn line(&mut self, value: Value, dim: usize, at: Value) -> Value {
+        let Shape { element, mut dims } = self.shape(value);
+        let zero = self.all(Element::S32, &[], 0);
+        let starts: Vec<Value> = (0..dims.len()).map(|nth| if nth == dim { at } else { zero }).collect();
+        dims[dim] = 1;
+        let line = self.op(Op::DynamicSlice, &[[value].as_slice(), &starts].concat(), element, &dims);
+        dims.remove(dim);
+        self.reshape(line, &dims)
+    }
+
+    /// `value` with its row or column `at` (along `dim`, as [`Self::line`] has it) being `line`.
+    fn put_line(&mut self, value: Value, dim: usize, at: Value, line: Value) -> Value {
+        let mut dims = self.shape(value).dims;
+        dims[dim] = 1;
+        let line = self.reshape(line, &dims);
+        let zero = self.all(Element::S32, &[], 0);
+        let starts: Vec<Value> = (0..dims.len()).map(|nth| if nth == dim { at } else { zero }).collect();
+        self.like(Op::DynamicUpdateSlice, &[[value, line].as_slice(), &starts].concat())
+    }
+
+    /// Of matrices `a` and of `b` that has the same leading dimensions, the sums of products of each row of `a` with
+    /// `b`'s last dimension, or its next to last where `b` has as many dimensions as `a`.
+    fn products(&mut self, a: Value, b: Value) -> Value {
+        let (a_dims, b_dims) = (self.shape(a).dims, self.shape(b).dims);
+        let batch = a_dims.len() - 2;
+        let pairs = (0..batch).map(|dim| (dim, dim)).collect();
+        let along = if b_dims.len() == a_dims.len() { b_dims.len() - 2 } else { b_dims.len() - 1 };
+        let mut dims = a_dims[..=batch].to_vec();
+        dims.extend(b_dims[batch..].iter().enumerate().filter(|(dim, _)| batch + dim != along).map(|(_, size)| *size));
+        let element = self.shape(a).element;
+        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch + 1, along)] }), &[a, b], element, &dims)
+    }
+
+    /// Has `result` be the factor `L` of each matrix `A` of `a` with `L Lᵀ = A`, which is zero above its diagonal, or
+    /// that one turned over where it is to be the `upper` one: column by column, each of what `A` has there less the
+    /// products of the rows of the columns before, over the root of its diagonal. Only the triangle of `A` that the
+    /// factor is of is read. Where `A` is not positive definite it has numbers that are no numbers.
+    pub(crate) fn cholesky(&mut self, a: Value, upper: bool, result: Value) {
+        let Shape { element, dims } = self.shape(a);
+        let rank = dims.len();
+        let mut order: Vec<usize> = (0..rank).collect();
+        if upper {
+            order.swap(rank - 2, rank - 1);
+        }
+        // The upper triangle of `A` is the lower one of its transpose.
+        let a = self.transpose(a, order.clone());
+        let n = dims[rank - 1];
+        let zeros = self.all(element, &dims, 0);
+        let rows = self.iota(Element::S32, &dims[..rank - 1], rank - 2);
+        let factor = self.counted(n, &[zeros], |maker, j, state| {
+            let low = state[0];
+            let row = maker.line(low, rank - 2, j);
+            let column = maker.line(a, rank - 1, j);
+            let sums = maker.products(low, row);
+            let left = maker.binary(Binary::Subtract, column, sums);
+            let on = maker.line(left, rank - 2, j);
+            let root = maker.like(Op::Unary(Unary::Sqrt), &[on]);
+            let dims = maker.shape(left).dims;
+            let root = maker.op(Op::Broadcast { dims: (0..dims.len() - 1).collect() }, &[root], element, &dims);
+            let column = maker.binary(Binary::Divide, left, root);
+            let from = maker.spread(j, &maker.shape(rows).dims);
+            let below = maker.compare(Compare::Ge, rows, from);
+            let none = maker.all(element, &maker.shape(column).dims, 0);
+            let column = maker.select(below, column, none);
+            vec![maker.put_line(low, rank - 1, j, column)]
+        });
+        let factor = self.transpose(factor[0], order);
+        self.becomes(factor, result);
+    }
+
+    /// Has `result` be `x` with `op(a) x = b`, or `x op(a) = b` where not `left`: `op(a)` is `a` or its transpose, of
+    /// which only the `lower` triangle counts, or the upper one, and the diagonal too, unless it is all ones (`unit`). Row
+    /// by row, from the first or the last: each of `b` less what the rows found so far make with it, over the diagonal.
+    pub(crate) fn triangular_solve(&mut self, [a, b]: [Value; 2], (left, lower, unit, turned): (bool, bool, bool, bool), result: Value) {
+        let Shape { element, dims } = self.shape(b);
+        let rank = dims.len();
+        let swap = |maker: &mut Self, value: Value| {
+            let mut order: Vec<usize> = (0..rank).collect();
+            order.swap(rank - 2, rank - 1);
+            maker.transpose(value, order)
+        };
+        // x a' = b where a'ᵀ xᵀ = bᵀ; and a' itself, of which the lower triangle is its transpose's upper one.
+        let (b, turned) = if left { (b, turned) } else { (swap(self, b), !turned) };
+        let (a, lower) = if turned { (swap(self, a), !lower) } else { (a, lower) };
+        let m = self.shape(a).dims[rank - 1];
+        let zeros = self.all(element, &self.shape(b).dims, 0);
+        let columns = self.iota(Element::S32, &self.shape(a).dims[..rank - 1], rank - 2);
+        let found = self.counted(m, &[zeros], |maker, count, state| {
+            let x = state[0];
+            let i = if lower {
+                count
+            } else {
+                let last = maker.all(Element::S32, &[], i64::try_from(m).unwrap_or(i64::MAX) - 1);
+                maker.binary(Binary::Subtract, last, count)
+            };
+            let row = maker.line(a, rank - 2, i);
+            // Only what lies on the side of the diagonal that counts, so that nothing of the other comes in, not even as
+            // what is no number times nothing.
+            let at = maker.spread(i, &maker.shape(columns).dims);
+            let side = maker.compare(if lower { Compare::Lt } else { Compare::Gt }, columns, at);
+            let none = maker.all(element, &maker.shape(row).dims, 0);
+            let strict = maker.select(side, row, none);
+            let sums = maker.products_row(strict, x);
+            let given = maker.line(b, rank - 2, i);
+            let mut rest = maker.binary(Binary::Subtract, given, sums);
+            if !unit {
+                let on = maker.line(row, rank - 2, i);
+                let dims = maker.shape(rest).dims;
+                let on = maker.op(Op::Broadcast { dims: (0..dims.len() - 1).collect() }, &[on], element, &dims);
+                rest = maker.binary(Binary::Divide, rest, on);
+            }
+            vec![maker.put_line(x, rank - 2, i, rest)]
+        });
+        let x = if left { found[0] } else { swap(self, found[0]) };
+        self.becomes(x, result);
+    }
+
+    /// Of rows `row` of matrices and of matrices `x` with the same leading dimensions, the sums of the products of each row
+    /// with the columns of its matrix.
+    fn products_row(&mut self, row: Value, x: Value) -> Value {
+        let (row_dims, x_dims) = (self.shape(row).dims, self.shape(x).dims);
+        let batch = row_dims.len() - 1;
+        let pairs = (0..batch).map(|dim| (dim, dim)).collect();
+        let mut dims = row_dims[..batch].to_vec();
+        dims.push(x_dims[batch + 1]);
+        let element = self.shape(row).element;
+        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch, batch)] }), &[row, x], element, &dims)
     }
 }
 
@@ -475,6 +692,52 @@ impl Maker<'_> {
         operands.extend(inits);
         let over = (dims.len()..dims.len() + moving.len()).collect();
         self.nodes.push(Node { op: Op::Reduce { dims: over, body }, operands, results: results.to_vec(), captures: Vec::new() });
+    }
+}
+
+impl Maker<'_> {
+    /// Has `result`, a tensor like `x`, be `init` and what is in `source` for each window of `x`, combined by `by` where the
+    /// window's element is that comes before all others: of two that follow each other, the first stays if `keeps` is true.
+    pub(crate) fn select_and_scatter(
+        &mut self,
+        [x, source, init]: [Value; 3],
+        windows: &Windows,
+        (keeps, by): (Compare, Binary),
+        result: Value,
+    ) {
+        let Shape { element, dims } = self.shape(x);
+        let (counts, moving) = (self.shape(source).dims, windows.moving());
+        let count: u64 = dims.iter().product();
+        let places = self.iota(Element::S64, &[count], 0);
+        let places = self.reshape(places, &dims);
+        // What is around the elements is at no place.
+        let [zero, nowhere] = [self.all(element, &[], 0), self.all(Element::S64, &[], -1)];
+        let [x, places] = [(x, zero), (places, nowhere)].map(|(of, with)| {
+            let padded = self.padded(of, with, windows);
+            self.windows(padded, windows, &moving, &counts)
+        });
+        let args = [element, Element::S64, element, Element::S64].map(|element| self.value(element, &[]));
+        let [kept, at, next, next_at] = args;
+        let mut inside = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
+        let none = inside.all(Element::S64, &[], 0);
+        let is_any = inside.compare(Compare::Ge, at, none);
+        let is_last = inside.compare(Compare::Lt, next_at, none);
+        let stays = inside.compare(keeps, kept, next);
+        let stays = inside.binary(Binary::Or, stays, is_last);
+        let stays = inside.binary(Binary::And, stays, is_any);
+        let results = [inside.select(stays, kept, next), inside.select(stays, at, next_at)];
+        let nodes = inside.nodes;
+        self.bodies.push(Body { args: args.to_vec(), nodes, results: results.to_vec() });
+        let found = [self.value(element, &counts), self.value(Element::S64, &counts)];
+        let over = (dims.len()..dims.len() + moving.len()).collect();
+        let op = Op::Reduce { dims: over, body: self.bodies.len() - 1 };
+        self.nodes.push(Node { op, operands: vec![x, places, zero, nowhere], results: found.to_vec(), captures: Vec::new() });
+        let given: u64 = counts.iter().product();
+        let (starts, updates) = (self.reshape(found[1], &[given, 1]), self.reshape(source, &[given]));
+        let into = self.spread(init, &[count]);
+        let to = vec![Along { start: Some(0), at: None, size: 1 }];
+        let sums = self.like(Op::Scatter(Scatter { to, starts: vec![Some(0), None], by: Some(by) }), &[into, starts, updates]);
+        self.becomes(sums, result);
     }
 }
 
