@@ -35,7 +35,7 @@ use rime_ptx::codegen::rows::{
     validate_row_chain_spec,
 };
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
@@ -48,38 +48,17 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for encoded Stage 4 `rows` kernel plans in `HloCustomCallInstruction`.
 pub const MAGIC_STAGE4_ROWS_PLAN: &[u8; 4] = b"RXS4";
 
-pub const COMPOSITE_ROW_NORM_FWD: &str = "rime.row_norm_fwd";
-pub const COMPOSITE_ROW_NORM_BWD: &str = "rime.row_norm_bwd";
-pub const COMPOSITE_SWIGLU: &str = "rime.swiglu";
-pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
-pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
-pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
-pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
-pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
-pub const COMPOSITE_ROUTER: &str = "rime.router";
-pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
-pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
-pub const COMPOSITE_CHUNKED_PREFIX_SCAN: &str = "rime.chunked_prefix_scan";
-pub const COMPOSITE_ROW_CHAIN: &str = "rime.row_chain";
+pub use crate::schema::{
+    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATHER_ROW,
+    COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX, COMPOSITE_MIXED_SOURCES,
+    COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD,
+    COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
+};
 
 /// Returns whether `composite_name` belongs to the Stage 4 `rows` XLA composite family.
 pub fn is_rows_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_ROW_NORM_FWD
-            | COMPOSITE_ROW_NORM_BWD
-            | COMPOSITE_SWIGLU
-            | COMPOSITE_MHC_COLLAPSED_NORM
-            | COMPOSITE_MHC_STREAM_MIX
-            | COMPOSITE_SINKHORN
-            | COMPOSITE_MIXED_SOURCES
-            | COMPOSITE_BLOCK_QUANTIZE
-            | COMPOSITE_ROUTER
-            | COMPOSITE_GATHER_ROW
-            | COMPOSITE_TOP_K_MASK
-            | COMPOSITE_CHUNKED_PREFIX_SCAN
-            | COMPOSITE_ROW_CHAIN
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::Rows)
 }
 
 fn parse_io_dtype_attr(s: &str) -> Result<ReductionIoDType, String> {
@@ -1831,9 +1810,6 @@ fn build_rows_plan(
             };
             let fixed_ops = 1usize + usize::from(has_weight) + usize::from(has_bias);
             let inferred_sides = req.operands.len().saturating_sub(fixed_ops) as u32;
-            let inferred_aux = req.results.len().saturating_sub(1) as u32;
-            let num_sides = attrs.take_u32("num_sides", inferred_sides)?;
-            let num_aux_outs = attrs.take_u32("num_aux_outs", inferred_aux)?;
             let pre_ops = match attrs.take_str("pre_ops")? {
                 Some(s) => match parse_row_chain_ops_str(s) {
                     Ok(ops) => ops,
@@ -1848,6 +1824,21 @@ fn build_rows_plan(
                 },
                 None => Vec::new(),
             };
+            let inferred_aux = if req.results.is_empty() {
+                pre_ops
+                    .iter()
+                    .chain(&post_ops)
+                    .filter_map(|op| match *op {
+                        RowChainOp::TeeAuxOut(idx) => Some(u32::from(idx) + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                req.results.len().saturating_sub(1) as u32
+            };
+            let num_sides = attrs.take_u32("num_sides", inferred_sides)?;
+            let num_aux_outs = attrs.take_u32("num_aux_outs", inferred_aux)?;
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
             Stage4RowsPlan::RowChain {
                 spec: RowChainSpec {
@@ -1877,14 +1868,21 @@ fn build_rows_plan(
 
 /// Plans one Stage 4 `rows` `stablehlo.composite` request inside XLA:GPU's HLO pass.
 pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_rows_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_rows_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     if req.has_inplace_accumulator {
-        return Ok(PlanOutcome::Declined(
+        return Ok(PlanResult::declined(
             "Stage 4 rows composites do not accept an external in-place accumulator".into(),
         ));
     }
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let facts = match device_facts(
         target_sm,
@@ -1892,17 +1890,17 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         req.target.sm_count,
     ) {
         Ok(facts) => facts,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
 
     let plan = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let planned = match plan.plan_kernel_with_facts(facts) {
         Ok(planned) => planned,
         Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason:?}",
                 plan.composite_name()
             )));
@@ -1924,6 +1922,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         backend_config,
         b"rime.xla.plan.stage4_rows.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
