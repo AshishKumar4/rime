@@ -226,7 +226,16 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
     };
 
-    let CompiledKernelPayload::Cubin(ref cubin) = compiled.payload else {
+    if compiled.launches.len() != 1 {
+        failures.push(format!(
+            "{}: expected 1 launch, got {}",
+            case.label,
+            compiled.launches.len()
+        ));
+        return;
+    }
+    let launch = &compiled.launches[0];
+    let CompiledKernelPayload::Cubin(ref cubin) = launch.payload else {
         failures.push(format!("{}: expected CUBIN payload, got PTX", case.label));
         return;
     };
@@ -234,7 +243,7 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         failures.push(format!("{}: CUBIN missing ELF magic header", case.label));
         return;
     }
-    let Some(metrics) = compiled.metrics else {
+    let Some(metrics) = launch.metrics else {
         failures.push(format!("{}: CUBIN missing KernelMetrics", case.label));
         return;
     };
@@ -245,26 +254,26 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         ));
         return;
     }
-    if compiled.tma_descriptors.len() != case.expect_tma {
+    if launch.tma_descriptors.len() != case.expect_tma {
         failures.push(format!(
             "{}: tma_descriptors len {} != expected {}",
             case.label,
-            compiled.tma_descriptors.len(),
+            launch.tma_descriptors.len(),
             case.expect_tma
         ));
         return;
     }
-    if compiled.use_pdl != case.expect_pdl {
+    if launch.use_pdl != case.expect_pdl {
         failures.push(format!(
             "{}: use_pdl {} != expected {}",
-            case.label, compiled.use_pdl, case.expect_pdl
+            case.label, launch.use_pdl, case.expect_pdl
         ));
         return;
     }
-    if compiled.arg_bindings != case.expect_bindings {
+    if launch.arg_bindings != case.expect_bindings {
         failures.push(format!(
             "{}: arg_bindings {:?} != expected {:?}",
-            case.label, compiled.arg_bindings, case.expect_bindings
+            case.label, launch.arg_bindings, case.expect_bindings
         ));
         return;
     }
@@ -277,113 +286,113 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         _ => None,
     };
     if let Some((expect_grid, expect_smem)) = expected_tc_launch {
-        if compiled.grid_dims != expect_grid {
+        if launch.grid_dims != expect_grid {
             failures.push(format!(
                 "{}: grid_dims {:?} != expected {:?}",
-                case.label, compiled.grid_dims, expect_grid
+                case.label, launch.grid_dims, expect_grid
             ));
             return;
         }
         if let Some(smem) = expect_smem
-            && compiled.shared_memory_bytes != smem
+            && launch.shared_memory_bytes != smem
         {
             failures.push(format!(
                 "{}: shared_memory_bytes {} != expected {}",
-                case.label, compiled.shared_memory_bytes, smem
+                case.label, launch.shared_memory_bytes, smem
             ));
             return;
         }
     }
     match case.label {
         "gemm_s4_nvfp4_b300_tma"
-            if compiled.tma_descriptors[0].element_byte_width != 1
-                || compiled.tma_descriptors[0].box_dims[0] != 128
-                || compiled.tma_descriptors[0].global_dims[0] != 128 =>
+            if launch.tma_descriptors[0].element_byte_width != 1
+                || launch.tma_descriptors[0].box_dims[0] != 128
+                || launch.tma_descriptors[0].global_dims[0] != 128 =>
         {
             failures.push(format!(
                 "{}: unexpected NVFP4 packed-U8 TMA descriptor {:?}",
-                case.label, compiled.tma_descriptors[0]
+                case.label, launch.tma_descriptors[0]
             ));
             return;
         }
         "gemm_nvfp4_2cta_8192x4096x4096_b300"
-            if compiled.cluster_dims != [2, 1, 1]
-                || compiled.tma_descriptors[0].box_dims[..2] != [128, 128]
-                || compiled.tma_descriptors[1].box_dims[..2] != [128, 128]
-                || compiled.shared_memory_bytes < 4 * 32_768 =>
+            if launch.cluster_dims != [2, 1, 1]
+                || launch.tma_descriptors[0].box_dims[..2] != [128, 128]
+                || launch.tma_descriptors[1].box_dims[..2] != [128, 128]
+                || launch.shared_memory_bytes < 4 * 32_768 =>
         {
             failures.push(format!(
                 "{}: expected 2-CTA 256x256x256 >=4-stage NVFP4, got cluster={:?} smem={} tma={:?}",
                 case.label,
-                compiled.cluster_dims,
-                compiled.shared_memory_bytes,
-                compiled.tma_descriptors
+                launch.cluster_dims,
+                launch.shared_memory_bytes,
+                launch.tma_descriptors
             ));
             return;
         }
         "gemm_bf16_dw_8192x320x32768_b300"
-            if compiled.cluster_dims != [2, 1, 1]
-                || compiled.zeroed_output_indices != vec![0]
-                || compiled.tma_descriptors[1].box_dims[1] != 80 =>
+            if launch.cluster_dims != [2, 1, 1]
+                || launch.zeroed_output_indices != vec![0]
+                || launch.tma_descriptors[1].box_dims[1] != 80 =>
         {
             failures.push(format!(
                 "{}: expected 2-CTA 256x160 Split-K zeroed output, got cluster={:?} zeroed={:?} tma1={:?}",
                 case.label,
-                compiled.cluster_dims,
-                compiled.zeroed_output_indices,
-                compiled.tma_descriptors[1]
+                launch.cluster_dims,
+                launch.zeroed_output_indices,
+                launch.tma_descriptors[1]
             ));
             return;
         }
         "gemm_bf16_dw_320x8192x32768_b300"
-            if compiled.cluster_dims != [0, 0, 0]
-                || compiled.tma_descriptors[0].box_dims[1] != 64 =>
+            if launch.cluster_dims != [0, 0, 0]
+                || launch.tma_descriptors[0].box_dims[1] != 64 =>
         {
             failures.push(format!(
                 "{}: expected 1-CTA 64-row exact-divisible tile, got cluster={:?} tma0={:?}",
-                case.label, compiled.cluster_dims, compiled.tma_descriptors[0]
+                case.label, launch.cluster_dims, launch.tma_descriptors[0]
             ));
             return;
         }
         "grouped_gmm_lora_r8_narrow_n_b300"
-            if compiled.tma_descriptors[1].box_dims[1] != 16 =>
+            if launch.tma_descriptors[1].box_dims[1] != 16 =>
         {
             failures.push(format!(
                 "{}: expected narrow N=16 TMA box for r=8 LoRA, got {:?}",
-                case.label, compiled.tma_descriptors[1]
+                case.label, launch.tma_descriptors[1]
             ));
             return;
         }
         "grouped_gmm_lora_r8_narrow_k_b300"
-            if compiled.tma_descriptors[0].box_dims[0] != 16
-                || compiled.tma_descriptors[0].global_dims[0] != 8 =>
+            if launch.tma_descriptors[0].box_dims[0] != 16
+                || launch.tma_descriptors[0].global_dims[0] != 8 =>
         {
             failures.push(format!(
                 "{}: expected narrow K=16 TMA OOB zero-fill box for r=8 LoRA, got {:?}",
-                case.label, compiled.tma_descriptors[0]
+                case.label, launch.tma_descriptors[0]
             ));
             return;
         }
         "grouped_gmm_2cta_b300" | "grouped_tgmm_2cta_b300"
-            if compiled.cluster_dims != [2, 1, 1] =>
+            if launch.cluster_dims != [2, 1, 1] =>
         {
             failures.push(format!(
                 "{}: expected 2-CTA cluster [2, 1, 1], got {:?}",
-                case.label, compiled.cluster_dims
+                case.label, launch.cluster_dims
             ));
             return;
         }
-        "syrk_bf16_b300_tma" if compiled.grid_dims != [2, 2, 1] => {
+        "syrk_bf16_b300_tma" if launch.grid_dims != [2, 2, 1] => {
             failures.push(format!(
                 "{}: expected SYRK grid [2, 2, 1], got {:?}",
-                case.label, compiled.grid_dims
+                case.label, launch.grid_dims
             ));
             return;
         }
-        "batched_gemm_bf16_b300_tma" if compiled.grid_dims != [1, 1, 4] => {
+        "batched_gemm_bf16_b300_tma" if launch.grid_dims != [1, 1, 4] => {
             failures.push(format!(
                 "{}: expected BatchedGemm grid [1, 1, 4], got {:?}",
-                case.label, compiled.grid_dims
+                case.label, launch.grid_dims
             ));
             return;
         }
@@ -394,14 +403,14 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         case.label,
         case.target.sm_major,
         case.target.sm_minor,
-        compiled.entry_symbol,
+        launch.entry_symbol,
         metrics.registers,
         metrics.frame_bytes,
-        compiled.shared_memory_bytes,
-        compiled.grid_dims,
-        compiled.tma_descriptors.len(),
-        compiled.use_pdl,
-        compiled.arg_bindings.len(),
+        launch.shared_memory_bytes,
+        launch.grid_dims,
+        launch.tma_descriptors.len(),
+        launch.use_pdl,
+        launch.arg_bindings.len(),
         cubin.len(),
     );
 }

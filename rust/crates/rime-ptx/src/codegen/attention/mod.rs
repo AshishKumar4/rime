@@ -795,6 +795,7 @@ fn build_attention_formal_abi(
         tma_expectations,
         arg_specs: args,
         ret_specs: rets,
+        scratch_specs: Vec::new(),
         allowed_aliases: aliases,
         zeroed_ret_indices: Vec::new(),
         required_block: [threads_per_block, 1, 1],
