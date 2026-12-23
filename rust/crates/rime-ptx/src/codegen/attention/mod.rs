@@ -460,7 +460,7 @@ pub fn emit_attention_ptx_with_facts(
                 || surface.quantized()
                 || !forward)
         || (surface.cache.is_some() || spec.kv_splits > 1) && (!forward || spec.uses_cta_group_2)
-        || spec.kv_splits > 1 && surface.fill
+        || spec.kv_splits > 1 && (surface.fill || surface.starts_with_state())
         || surface.cache.is_some_and(|cache| cache.pages.is_some_and(|pages| pages.size == 0))
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
@@ -816,10 +816,8 @@ fn build_attention_formal_abi(
     if let Some(gate) = gate {
         roles.push(Role::DeviceArg(gate));
     }
+    // The spans' bounds before a cache's lengths: an audit's bounds `[start, end)` lead the integer operands.
     let mut extra = Vec::new();
-    if surface.cache.is_some() {
-        extra.push(buffer(i32_mask, &[batch], None));
-    }
     if let Some(spans) = surface.spans {
         let bound = if spans.runs == 1 {
             buffer(i32_mask, &[batch, seq_q], None)
@@ -834,6 +832,9 @@ fn build_attention_formal_abi(
             let words = if surface.cache.is_some_and(|cache| cache.pages.is_some()) { any } else { Dim::CeilDivArgDim { arg: k, dim: 1, div: 32 } };
             extra.push(buffer(i32_mask, &[batch, words, seq_q], None));
         }
+    }
+    if surface.cache.is_some() {
+        extra.push(buffer(i32_mask, &[batch], None));
     }
     match surface.cache {
         Some(KeyCache { pages: Some(_), .. }) => extra.push(buffer(i32_mask, &[batch, any], None)),
@@ -2432,6 +2433,10 @@ fn build_blackwell_tcgen05_attn_kernel(
             "xor.b32 %r_parity, %r_phase, 1;".into(),
         ]);
         wait(&mut body, "%r_bar", "%r_parity", "LOAD_EMPTY", false);
+        // The products read the stage through the async proxy; the lanes' copies write it through the generic one.
+        if gathers {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.push("L_LOAD_ISSUE:".into());
     }
     body.extend([
@@ -3254,8 +3259,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "L_H_SPIN_EMPTY:".into(),
             "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_empty_bar], %r_phase;".into(),
             "@!%p_arr bra L_H_SPIN_EMPTY;".into(),
-            "L_H_PROD_ISSUE:".into(),
         ]);
+        // The products read the stage through the async proxy; gathered copies write it through the generic one.
+        if gathers {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push("L_H_PROD_ISSUE:".into());
     }
     body.extend([
         format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),

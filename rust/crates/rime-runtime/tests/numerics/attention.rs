@@ -1216,10 +1216,10 @@ fn decoding_reads_every_cache_on_the_forward() {
             let (v_laid, v_dims, _) = laid_pool(&v, dv);
             args.push(upload(&gpu, &mut stream, &sizes(&v_dims), &v_laid));
         }
-        args.push(i32s(&mut stream, &[B], &kv_lens));
         if case.spans {
             args.extend([i32s(&mut stream, &[B, t], &starts), i32s(&mut stream, &[B, t], &ends)]);
         }
+        args.push(i32s(&mut stream, &[B], &kv_lens));
         match (&table, case.sources) {
             (Some(table), _) => args.push(i32s(&mut stream, &[B, table.len() / B], table)),
             (None, true) => args.push(i32s(&mut stream, &[B], &[2, 0])),

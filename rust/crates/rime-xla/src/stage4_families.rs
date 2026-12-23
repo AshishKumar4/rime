@@ -1819,11 +1819,12 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
 /// cache's keys (a pool of pages `[P, page, Hkv, D]` or head-major `[Hkv, P, page, D]` with `page_size` and
 /// `kv_head_major_pages`, else rows `[R, S, Hkv, D]`, `sources` choosing them), its values unless `values` is `"key"`
-/// (`value_dim` of the keys' columns), `kv_lens` (`i32 [B]`), the spans (`spans`, `runs`, `ids`, `bits`), the table or
-/// sources, the sinks (`sinks`) and the carried state (`initial`), as `rime.attention` takes them; `requested_splits`
-/// on a split (`0` derives them), `requested_block_kv`, the scale, cap, mask, `accurate` and `uses_pdl`. Direct, the
-/// output in the queries' type `[B, T, Hq, Dv]` and the LSE `[B, Hq, T]`; split, partials `[B * Hq, T, splits, Dv]`
-/// and their LSEs `[B * Hq, T, splits]`, which `rime.attention_decode_merge` folds with the sinks and carried state.
+/// (`value_dim` of the keys' columns), the spans (`spans`, `runs`, `ids`, `bits`), `kv_lens` (`i32 [B]`), the table or
+/// sources and, direct, the sinks (`sinks`) and the carried state (`initial`), as `rime.attention` takes them;
+/// `requested_splits` on a split (`0` derives them), `requested_block_kv`, the scale, cap, mask, `accurate` and
+/// `uses_pdl`. Direct, the output in the queries' type `[B, T, Hq, Dv]` and the LSE `[B, Hq, T]`; split, partials
+/// `[B * Hq, T, splits, Dv]` and their LSEs `[B * Hq, T, splits]`, which `rime.attention_decode_merge` folds with the
+/// sinks and carried state.
 fn decode_on_forward(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
@@ -1854,6 +1855,9 @@ fn decode_on_forward(
     };
     if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
         return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
+    }
+    if !direct && surface.starts_with_state() {
+        return Ok(Err(format!("{name}: a split call's sinks and carried state go to its merge")));
     }
     let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
     let cache = KeyCache { pages, sources };

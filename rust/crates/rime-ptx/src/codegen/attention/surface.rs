@@ -359,9 +359,6 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
     if spec.surface.gate.is_some() {
         params.push(pointer("ptr_gate"));
     }
-    if spec.surface.cache.is_some() {
-        params.push(pointer("ptr_kv_lens"));
-    }
     if let Some(spans) = spec.surface.spans {
         params.extend([pointer("ptr_span_start"), pointer("ptr_span_end")]);
         if spans.ids {
@@ -370,6 +367,9 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
         if spans.bits {
             params.push(pointer("ptr_key_bits"));
         }
+    }
+    if spec.surface.cache.is_some() {
+        params.push(pointer("ptr_kv_lens"));
     }
     match spec.surface.cache {
         Some(KeyCache { pages: Some(_), .. }) => params.push(pointer("ptr_page_table")),

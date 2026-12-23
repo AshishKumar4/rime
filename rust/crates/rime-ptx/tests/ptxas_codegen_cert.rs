@@ -722,8 +722,6 @@ ptxas: &Path, version: Version) -> Report {
                 AttentionSurface {
                     cache: Some(KeyCache { pages: None, sources: true }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
-                    sinks: Some(Sinks::Query),
-                    carried: Some(Carried { values: true }),
                     ..decoding
                 },
                 4,

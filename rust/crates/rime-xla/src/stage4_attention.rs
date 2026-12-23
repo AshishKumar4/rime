@@ -900,7 +900,7 @@ mod tests {
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
-        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
+        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype,
         OutputAlias, TensorDesc,
     };
 
