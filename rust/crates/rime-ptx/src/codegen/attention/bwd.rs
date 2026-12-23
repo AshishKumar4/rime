@@ -365,8 +365,9 @@ fn emit_q_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
 /// at `slots_off` for the spans' reach.
 fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     emit_q_loop_bounds(body, spec);
-    // A CTA that takes turns walks every tile its static mask reaches, which its turns count.
-    if !takes_turns(spec) {
+    // A CTA that takes turns walks every tile its static mask reaches, which its turns count; so does a delta of the walk's
+    // products under a fill, whose sums take the probabilities of the keys the spans hide, which the fill gives them.
+    if !takes_turns(spec) && !(spec.delta_walks() && spec.surface.fill) {
         surface::emit_query_range(body, spec, threads, slots_off);
     }
     body.extend([
@@ -1170,7 +1171,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         for c in 0..8u32 {
             let col = col_base + c;
             body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
-            body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale;"));
+            body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
             if spec.softcap {
                 body.push(format!("mul.f32 %f_sc_z, %f_s{c}, %f_inv_cap;"));
                 super::emit_softcap_from_z_f32(
@@ -1867,7 +1868,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 ("%r_q_tok", "0", top_r, "%f_lse0", "%f_drow0"),
                 ("%r_q_tok1", "1", bot_r, "%f_lse1", "%f_drow1"),
             ] {
-                body.push(format!("mul.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
+                body.push(format!("mul.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
                 if spec.softcap {
                     body.push(format!("mul.f32 %f_sc_z, %f_s{idx}, %f_inv_cap;"));
                     super::emit_softcap_from_z_f32(
