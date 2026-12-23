@@ -1617,6 +1617,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn corrected_composite_slots_match_planner_contracts() {
         use std::collections::BTreeMap;
