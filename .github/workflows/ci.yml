@@ -24,7 +24,7 @@ on:
       job:
         description: "Run one job while iterating (a merge needs a run of all)"
         type: choice
-        options: ["all", "rust", "verus", "miri", "kani", "lean"]
+        options: ["all", "rust", "packages", "verus", "miri", "kani", "lean"]
         default: "all"
   workflow_call:
     inputs:
@@ -55,7 +55,7 @@ jobs:
   # platform: Linux's tests and its packages apart, for they share nothing compiled and take 45 minutes one after the other.
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
-    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -63,7 +63,7 @@ jobs:
       # With Verus, Miri, Kani and Lean, eight of the account's jobs at most.
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"all"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"all"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -271,6 +271,7 @@ jobs:
           import importlib.util
           import os
           import pickle
+          import re
           import sys
           from pathlib import Path
 
@@ -281,7 +282,10 @@ jobs:
               assert xla_so.is_file(), f"missing bundled {xla_so}"
               lib = ctypes.CDLL(str(xla_so))
               lib.rime_xla_abi_version.restype = ctypes.c_uint32
-              assert lib.rime_xla_abi_version() == 3
+              header = Path("rust/crates/rime-xla/include/rime_xla.h").read_text(encoding="utf-8")
+              abi_m = re.search(r"#define\s+RIME_XLA_ABI_VERSION\s+(\d+)u\b", header)
+              assert abi_m is not None, "RIME_XLA_ABI_VERSION not found in rime_xla.h"
+              assert lib.rime_xla_abi_version() == int(abi_m.group(1))
 
           import rime
 
@@ -299,8 +303,7 @@ jobs:
           )
           assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None, plan_ok
           plan_no = rime.codegen_plan_xla_composite(
-              "sm_103a", "rime.sinkhorn", [("f32", [8, 12, 12])], [("f32", [8, 12, 12])],
-              {"dim": 12, "iters": 4, "backward": False},
+              "sm_103a", "rime.unsupported_smoke_composite", [("f32", [8, 12])], [("f32", [8, 12])], {},
           )
           assert plan_no["admitted"] is False and plan_no["reason"], plan_no
           print("SMOKE_OK", rime.__version__, target.generation)
