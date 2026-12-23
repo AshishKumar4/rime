@@ -4250,7 +4250,7 @@ mod tests {
                  add.u64 %rd5, %rd2, %rd6;
                  bar.sync 0;"
             );
-            let fill = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+            let fill = "mov.f32 %f9, 0f00000000; st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
             handwritten(2, wgmma_body(fill, "fence.proxy.async.shared::cta; bar.sync 0;", &second))
         };
         assert_eq!(kernel("mov.u32 %r6, 4;"), Ok(()));
@@ -4283,7 +4283,7 @@ mod tests {
 
     #[test]
     fn generic_writes_reach_tensor_cores_only_through_a_proxy_fence() {
-        let store = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+        let store = "mov.f32 %f9, 0f00000000; st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
         let copy = "cp.async.cg.shared.global [%r3], [%rd1], 16;";
         let (fence, bar) = ("fence.proxy.async.shared::cta;", "bar.sync 0;");
         let finish = "cp.async.commit_group; cp.async.wait_group 0;";
