@@ -1,0 +1,42 @@
+name: Lean build
+on:
+  push:
+    branches: ["scratch/rime-opus56-lean-build"]
+permissions:
+  contents: read
+jobs:
+  lean:
+    name: Aeneas Lean 4 proofs & audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Charon, Aeneas, Lean 4, and Mathlib
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/aeneas-*
+            ~/.cache/dew/verify/elan
+            ~/.cache/dew/verify/lake-packages
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            rust/lean/.lake/build
+          key: rime-lean-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-lean-
+
+      - name: Install OCaml build dependencies when Aeneas is not cached
+        run: |
+          set -euo pipefail
+          if ! compgen -G "$HOME/.cache/dew/verify/aeneas-build-*/aeneas" >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
+          fi
+
+      - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
+        run: sh tools/aeneas_lean.sh
