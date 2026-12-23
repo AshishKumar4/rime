@@ -8,7 +8,7 @@ use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::Element;
 use crate::options::{Options, Which};
-use crate::program::{Along, Binary, Composite, Dot, Function, Gather, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Along, Binary, Compare, Composite, Dot, Function, Gather, Op, Program, Scatter, Shape, Unary, Value};
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
 /// The axes of eight devices, two by two by two, as other meshes have them too: one of the first two together, and one of
@@ -31,6 +31,11 @@ fn over(dims: Vec<Dim>) -> Sharding {
     Sharding { devices: ORDER.to_vec(), dims, replicated: Vec::new() }
 }
 
+/// The devices of [`ORDER`] in the order of a mesh whose last axis is that one's first.
+fn turned() -> Vec<u32> {
+    (0..8).map(|number| ORDER[number >> 1 | (number & 1) << 2]).collect()
+}
+
 /// Some way to split a tensor of the extents `dims`, all of whose parts are of one size if it is to be `even`.
 fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
     let mut free: Vec<Axis> = Vec::new();
@@ -46,7 +51,8 @@ fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
         free.extend(&axes);
         found.push(Dim { axes, open: maker.random.below(3) == 0 });
     }
-    over(found)
+    let devices = if maker.random.below(3) == 0 { turned() } else { ORDER.to_vec() };
+    Sharding { devices, ..over(found) }
 }
 
 /// `program` for one device, which has all of every tensor.
@@ -109,11 +115,17 @@ fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) ->
             args.map(|((bytes, arg), split)| part(bytes, &shape(arg), split.as_ref(), device)).collect()
         };
         let found: Held = run(compiled, &(0..count).map(own).collect());
+        // Sums of shares of zero have a sign of their own.
+        let signless = |bytes: &[u8], element: Element| -> Vec<u8> {
+            let is_zero = |bytes: &[u8]| element == Element::F32 && bytes == (-0.0f32).to_le_bytes();
+            bytes.chunks(element.bytes()).flat_map(|bytes| if is_zero(bytes) { &[0; 4] } else { bytes }).copied().collect()
+        };
         for (device, found) in found.iter().enumerate() {
             let results = want.iter().zip(&body.results).zip(&compiled.splits.1);
             for (nth, ((bytes, result), split)) in results.enumerate() {
-                let want = part(bytes, &shape(result), split.as_ref(), device);
-                assert!(found[nth] == want, "{name}: result {nth} of device {device}, split {split:?}\n{program:#?}\n{:#?}", compiled.steps);
+                let element = shape(result).element;
+                let want = signless(&part(bytes, &shape(result), split.as_ref(), device), element);
+                assert!(signless(&found[nth], element) == want, "{name}: result {nth} of device {device}, split {split:?}\n{program:#?}\n{:#?}", compiled.steps);
             }
         }
     }
@@ -228,6 +240,30 @@ fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
     program
 }
 
+/// What two meshes say of one tensor is compared by the devices, in whatever order each has them: nothing is exchanged
+/// where both say the same, and what has no axis of the first is refused.
+#[test]
+fn meshes_may_have_the_devices_in_another_order() {
+    let compiled = |devices: Vec<u32>, axis: Axis| {
+        let mut maker = Maker::new(1);
+        let x = maker.param(Element::S32, &[16]);
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[16]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 8;
+        program.functions[0].params[0].sharding = Some(over(vec![along(&[Axis { stride: 4, size: 2 }])]));
+        program.functions[0].results[0] = Some(Sharding { devices, ..over(vec![along(&[axis])]) });
+        let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
+        compile(program, &anywhere(), &on).map(|compiled| exchanges(&compiled.steps).len())
+    };
+    // The first axis of one is the last of the other.
+    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }).ok(), Some(0));
+    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).ok(), Some(1));
+    let mut swapped = ORDER.to_vec();
+    swapped.swap(0, 7);
+    let refused = compiled(swapped, Axis { stride: 4, size: 2 }).expect_err("devices in no order of the first mesh's axes");
+    assert!(refused.to_string().contains("share no axes"), "{refused}");
+}
+
 /// Nothing is exchanged that need not be, and results stay as they are made.
 #[test]
 fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
@@ -252,6 +288,38 @@ fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
     assert_eq!(count(&found, |kind| matches!(kind, Kind::AllReduce(_))), found.len(), "{found:?}");
     assert!(found.len() <= 5, "{found:?}");
     assert_eq!([0, 1, 2].map(|nth| counts(&halves, nth)), [Some(vec![1, 2]), Some(vec![2, 1]), None]);
+}
+
+/// What a loop sums of parts of a batch, as gradients, is added up over devices once, after the loop.
+#[test]
+fn a_loop_that_sums_shares_exchanges_the_sum() {
+    let mut maker = Maker::new(5);
+    let of = (Element::S32, &[8, 4][..]);
+    let (x, y) = (maker.param(Element::S32, &[16, 8]), maker.param(Element::S32, &[16, 4]));
+    let state = [maker.splat(0, Element::S32, &[], 0), maker.splat(0, Element::S32, of.1, 3)];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let counter = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, Element::S32, &[], 5);
+    let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![more];
+    let [counter, sum] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let own = maker.op(turn, dot(&[], &[(0, 0)]), &[x, y], of);
+    let scale = maker.op(turn, Op::Broadcast { dims: Vec::new() }, &[counter], of);
+    let own = maker.op(turn, Op::Binary(Binary::Multiply), &[own, scale], of);
+    let sum = maker.op(turn, Op::Binary(Binary::Add), &[sum, own], of);
+    let one = maker.splat(turn, Element::S32, &[], 1);
+    let next = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![next, sum];
+    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let mut program = maker.returns(&results[1..]);
+    program.partitions = 8;
+    for param in &mut program.functions[0].params {
+        param.sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+    }
+    let compiled = check(&program, &anywhere(), &mut maker, "a sum of shares");
+    let outside = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..))).count();
+    assert_eq!((outside, exchanges(&compiled.steps).len()), (1, 1), "{:#?}", compiled.steps);
 }
 
 /// Weights that each layer brings together are in memory for a few layers, and not all of them from the start. Those that
