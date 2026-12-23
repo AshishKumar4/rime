@@ -7608,7 +7608,8 @@ mod tests {
             b.finish().unwrap()
         };
         let packing = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
-        let (m_out, n, k) = (24u32, 16u32, 256u32);
+        // Deep enough that the ring's loop copies steps past its first stages.
+        let (m_out, n, k) = (24u32, 16u32, 1024u32);
         let a: Vec<f32> = (0..(m_out * k) as usize)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
             .collect();
