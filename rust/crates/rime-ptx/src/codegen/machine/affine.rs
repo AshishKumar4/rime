@@ -843,7 +843,7 @@ impl CheckCtx<'_> {
         &self,
         access: GlobalAccess,
         regs: &[Sym],
-        thread_written: &LoopScratchSpans,
+        written_ctx: (&LoopScratchSpans, &LoopScratchSpans),
         k_max: i128,
         stmt_text: &str,
     ) -> Result<Option<(usize, AffineSpan, LoopSpan)>, String> {
@@ -918,14 +918,15 @@ impl CheckCtx<'_> {
                     return Err(format!("scratch access at `{stmt_text}` overflows loop hull"));
                 };
                 if access.reads_prior && !buf.initialized {
-                    let covered_by_self = thread_written.get(&b).is_some_and(|written| {
+                    let (prior_written, pass_written) = written_ctx;
+                    let covered_by_prior = prior_written.get(&b).is_some_and(|written| {
                         let same_coeff: Vec<LoopSpan> =
                             written.iter().copied().filter(|w| w.coeff == coeff3).collect();
                         if same_coeff.is_empty() {
                             return false;
                         }
-                        // 1. Direct lattice containment against any single written loop/span
-                        // (covers forward, reverse `-k_stride`, sub-range, and single reads).
+                        // 1. Direct lattice containment against any single completed prior
+                        // loop/span (every iteration `0..w.trip` finished before `k = 0`).
                         let lattice_hit = same_coeff.iter().any(|w| {
                             if w.k_stride == 0 {
                                 w.base <= hull_span.base
@@ -958,9 +959,9 @@ impl CheckCtx<'_> {
                         if lattice_hit {
                             return true;
                         }
-                        // 2. Coalesced contiguous coverage across all prior must-writes by this
-                        // thread (covers contiguous summarized loops & multi-store slabs read back
-                        // under any stride, direction, or unrolled pattern).
+                        // 2. Coalesced contiguous coverage across completed prior must-writes by
+                        // this thread (never includes in-progress same-loop writes whose future
+                        // iterations `q > k` have not executed yet).
                         let mut intervals: Vec<(i128, i128)> = collapse_must_writes(&same_coeff)
                             .into_iter()
                             .map(|s| (s.base, s.base + s.width))
@@ -980,7 +981,74 @@ impl CheckCtx<'_> {
                         let r_hi = hull_span.base + hull_span.width;
                         merged.iter().any(|&(lo, hi)| lo <= r_lo && r_hi <= hi)
                     });
-                    if !covered_by_self {
+                    let covered_by_pass = !covered_by_prior
+                        && pass_written.get(&b).is_some_and(|written| {
+                            let same_coeff: Vec<LoopSpan> =
+                                written.iter().copied().filter(|w| w.coeff == coeff3).collect();
+                            if same_coeff.is_empty() {
+                                return false;
+                            }
+                            // 1. Causal lattice containment against an earlier store in this same
+                            // loop pass: at iteration `k in 0..=k_max`, only store iterations
+                            // `q in 0..=k` have executed. Because `q(k)` and `k - q(k)` are both
+                            // affine in `k`, `0 <= q(k) <= k` for all `k in 0..=k_max` iff
+                            // `q(0) == 0` and `0 <= q(k_max) <= k_max`.
+                            let causal_hit = same_coeff.iter().any(|w| {
+                                if w.k_stride == 0 {
+                                    w.base <= hull_span.base
+                                        && hull_span.base + hull_span.width <= w.base + w.width
+                                } else if coeff[3] == 0 && k_max == 0 {
+                                    let step = w.k_stride.abs();
+                                    let diff = base - w.base;
+                                    let rem = diff.rem_euclid(step);
+                                    let q = (diff - rem) / w.k_stride;
+                                    q == 0 && q < w.trip && rem + total <= w.width
+                                } else if coeff[3].rem_euclid(w.k_stride.abs()) == 0 {
+                                    let step = w.k_stride.abs();
+                                    let diff = base - w.base;
+                                    let rem = diff.rem_euclid(step);
+                                    let q0 = (diff - rem) / w.k_stride;
+                                    let dq = coeff[3] / w.k_stride;
+                                    let Some(q_end) =
+                                        dq.checked_mul(k_max).and_then(|d| q0.checked_add(d))
+                                    else {
+                                        return false;
+                                    };
+                                    rem + total <= w.width
+                                        && q0 == 0
+                                        && q0 < w.trip
+                                        && q_end >= 0
+                                        && q_end <= k_max
+                                        && q_end < w.trip
+                                } else {
+                                    false
+                                }
+                            });
+                            if causal_hit {
+                                return true;
+                            }
+                            // 2. Same-iteration contiguous piece coalescing: multiple earlier
+                            // stores in this pass advancing at the exact same `k_stride == coeff[3]`
+                            // all execute at iteration `k` before this load.
+                            let mut same_iter: Vec<(i128, i128)> = same_coeff
+                                .iter()
+                                .filter(|w| w.k_stride == coeff[3] && w.trip > k_max)
+                                .map(|w| (w.base, w.base + w.width))
+                                .collect();
+                            same_iter.sort_unstable_by_key(|&(lo, _)| lo);
+                            let mut merged: Vec<(i128, i128)> = Vec::new();
+                            for (lo, hi) in same_iter {
+                                if let Some(last) = merged.last_mut()
+                                    && lo <= last.1
+                                {
+                                    last.1 = last.1.max(hi);
+                                } else {
+                                    merged.push((lo, hi));
+                                }
+                            }
+                            merged.iter().any(|&(lo, hi)| lo <= base && base + total <= hi)
+                        });
+                    if !(covered_by_prior || covered_by_pass) {
                         return Err(format!(
                             "scratch access at `{stmt_text}` may read uninitialized buffer {b}"
                         ));
@@ -1006,8 +1074,9 @@ impl CheckCtx<'_> {
         thread_written: &LoopScratchSpans,
         stmt_text: &str,
     ) -> Result<Option<(usize, LoopSpan)>, String> {
+        let empty_pass = LoopScratchSpans::new();
         let Some((b, hull_span, loop_span)) =
-            self.validate_access(access, regs, thread_written, 0, stmt_text)?
+            self.validate_access(access, regs, (thread_written, &empty_pass), 0, stmt_text)?
         else {
             return Ok(None);
         };
@@ -1485,7 +1554,7 @@ fn eval_unknown_diamond(
     regs: &mut [Sym],
     k_max: i128,
     ctx: &CheckCtx<'_>,
-    thread_written: &LoopScratchSpans,
+    written_ctx: (&LoopScratchSpans, &LoopScratchSpans),
     fixed_params: Option<&[bool]>,
     batch: &mut AccessBatch,
 ) -> Result<(), String> {
@@ -1507,7 +1576,7 @@ fn eval_unknown_diamond(
             && let Some((b, hull, _)) = ctx.validate_access(
                 acc,
                 &branch_regs,
-                thread_written,
+                written_ctx,
                 k_max,
                 &program.text(inner_pc),
             )?
@@ -1664,7 +1733,7 @@ fn summarize_scratch_free_inner_loop(
     {
         let mut post = inner_regs_1;
         let mut dummy_batch = AccessBatch::default();
-        let mut dummy_written = LoopScratchSpans::new();
+        let mut dummy_pass = LoopScratchSpans::new();
         let Ok(Some(_)) = simulate_loop_range(
             program,
             inner,
@@ -1673,7 +1742,8 @@ fn summarize_scratch_free_inner_loop(
             &mut post,
             0,
             ctx,
-            &mut dummy_written,
+            &empty_written,
+            &mut dummy_pass,
             fixed_params,
             false,
             &mut dummy_batch,
@@ -1746,7 +1816,7 @@ fn summarize_scratch_free_inner_loop(
             post[r] = regs_ind[r].eval_at_k(i128::from(rem_trip))?;
         }
         let mut dummy_batch = AccessBatch::default();
-        let mut dummy_written = LoopScratchSpans::new();
+        let mut dummy_pass = LoopScratchSpans::new();
         let Ok(Some(_)) = simulate_loop_range(
             program,
             inner,
@@ -1755,7 +1825,8 @@ fn summarize_scratch_free_inner_loop(
             &mut post,
             0,
             ctx,
-            &mut dummy_written,
+            &empty_written,
+            &mut dummy_pass,
             fixed_params,
             false,
             &mut dummy_batch,
@@ -1781,7 +1852,8 @@ fn simulate_loop_range(
     regs: &mut [Sym],
     k_cur: i128,
     ctx: &CheckCtx<'_>,
-    iter_written: &mut LoopScratchSpans,
+    prior_written: &LoopScratchSpans,
+    pass_written: &mut LoopScratchSpans,
     fixed_params: Option<&[bool]>,
     check_accesses: bool,
     batch: &mut AccessBatch,
@@ -1833,7 +1905,7 @@ fn simulate_loop_range(
                             regs,
                             k_cur,
                             ctx,
-                            iter_written,
+                            (prior_written, pass_written),
                             fixed_params,
                             batch,
                         )?;
@@ -1853,7 +1925,7 @@ fn simulate_loop_range(
                         && let Some((b, hull, _)) = ctx.validate_access(
                             acc,
                             regs,
-                            iter_written,
+                            (prior_written, pass_written),
                             k_cur,
                             &program.text(pc),
                         )?
@@ -1880,7 +1952,7 @@ fn simulate_loop_range(
                         && let Some((b, hull, lspan)) = ctx.validate_access(
                             acc,
                             regs,
-                            iter_written,
+                            (prior_written, pass_written),
                             k_cur,
                             &program.text(pc),
                         )?
@@ -1888,7 +1960,7 @@ fn simulate_loop_range(
                         batch.record_may(b, hull, acc.align, acc.write, acc.reads_prior);
                         if acc.write && !acc.reads_prior {
                             batch.must_writes.entry(b).or_default().push(lspan);
-                            iter_written.entry(b).or_default().push(lspan);
+                            pass_written.entry(b).or_default().push(lspan);
                         }
                     }
                     eval_data_op(op, regs, ctx.launch, fixed_params, max_idx4);
@@ -1918,7 +1990,7 @@ fn simulate_loop_pass(
 ) -> Result<Option<LoopPassResult>, String> {
     let mut regs = regs_start.to_vec();
     let mut batch = AccessBatch::default();
-    let mut iter_written = pre_loop_written.clone();
+    let mut pass_written = LoopScratchSpans::new();
     let setp_operands = if let Some(exit_pc) = info.top_exit_pc {
         let Some(pre_setp) = simulate_loop_range(
             program,
@@ -1928,7 +2000,8 @@ fn simulate_loop_pass(
             &mut regs,
             k_pre_max,
             ctx,
-            &mut iter_written,
+            pre_loop_written,
+            &mut pass_written,
             fixed_params,
             check_accesses,
             &mut batch,
@@ -1944,7 +2017,8 @@ fn simulate_loop_pass(
             &mut regs,
             k_post_max,
             ctx,
-            &mut iter_written,
+            pre_loop_written,
+            &mut pass_written,
             fixed_params,
             check_accesses,
             &mut batch,
@@ -1962,7 +2036,8 @@ fn simulate_loop_pass(
             &mut regs,
             k_post_max,
             ctx,
-            &mut iter_written,
+            pre_loop_written,
+            &mut pass_written,
             fixed_params,
             check_accesses,
             &mut batch,
@@ -2049,7 +2124,7 @@ fn try_summarize_fixed_loop(
     {
         let mut exit_regs = regs_1.to_vec();
         let mut batch = AccessBatch::default();
-        let mut iter_written = thread_written.clone();
+        let mut pass_written = LoopScratchSpans::new();
         let Some(_) = simulate_loop_range(
             program,
             &info,
@@ -2058,7 +2133,8 @@ fn try_summarize_fixed_loop(
             &mut exit_regs,
             0,
             ctx,
-            &mut iter_written,
+            thread_written,
+            &mut pass_written,
             fixed_params,
             true,
             &mut batch,
@@ -3020,5 +3096,75 @@ mod tests {
             "ret;",
         ];
         assert!(run_affine(&mid_tested_nested, [2, 1, 1], 32, 2 * 25_600_000, false, true).is_ok());
+    }
+
+    #[test]
+    fn fixed_trip_loop_summary_enforces_same_loop_write_causality() {
+        // 1. Exact counterexample: initialize scratch[4] only; loop i=0..3 writes scratch[i] and
+        // reads scratch[4-i]. Iteration 0 passes (reads scratch[4]), but i=1 reads uninitialized
+        // scratch[3] before i=3 writes it. Same-loop lattice must require q(k) <= k.
+        let reverse_future_read = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_z, 0;",
+            "st.global.u32 [%rd_s + 16], %r_z;",
+            "mov.u32 %r_i, 0;",
+            "L_REV:",
+            "mul.wide.u32 %rd_w, %r_i, 4;",
+            "add.u64 %rd_pw, %rd_s, %rd_w;",
+            "st.global.u32 [%rd_pw], %r_z;",
+            "sub.u32 %r_ri, 4, %r_i;",
+            "mul.wide.u32 %rd_r, %r_ri, 4;",
+            "add.u64 %rd_pr, %rd_s, %rd_r;",
+            "ld.global.u32 %r_v, [%rd_pr];",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 4;",
+            "@%p_c bra L_REV;",
+            "ret;",
+        ];
+        let err = run_affine(&reverse_future_read, [1, 1, 1], 1, 20, false, true).unwrap_err();
+        assert!(err.contains("uninitialized"), "expected uninitialized read error, got: {err}");
+
+        // 2. Multi-store future-hull counterexample: two adjacent stores in the same pass whose
+        // union across all iterations covers [4..20), read in reverse. Must not coalesce future
+        // pass iterations into a hull.
+        let hull_future_read = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_z, 0;",
+            "st.global.u32 [%rd_s + 20], %r_z;",
+            "mov.u32 %r_i, 0;",
+            "L_HULL:",
+            "mul.wide.u32 %rd_w, %r_i, 4;",
+            "add.u64 %rd_pw, %rd_s, %rd_w;",
+            "st.global.u32 [%rd_pw], %r_z;",
+            "st.global.u32 [%rd_pw + 4], %r_z;",
+            "sub.u32 %r_ri, 5, %r_i;",
+            "mul.wide.u32 %rd_r, %r_ri, 4;",
+            "add.u64 %rd_pr, %rd_s, %rd_r;",
+            "ld.global.u32 %r_v, [%rd_pr];",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 4;",
+            "@%p_c bra L_HULL;",
+            "ret;",
+        ];
+        let err = run_affine(&hull_future_read, [1, 1, 1], 1, 24, false, true).unwrap_err();
+        assert!(err.contains("uninitialized"), "expected uninitialized read error, got: {err}");
+
+        // 3. Valid causal same-loop read (q(k) == k) and same-iteration split stores + wide load.
+        let causal_same_iter = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_z, 0;",
+            "mov.u32 %r_i, 0;",
+            "L_OK:",
+            "mul.wide.u32 %rd_w, %r_i, 8;",
+            "add.u64 %rd_pw, %rd_s, %rd_w;",
+            "st.global.u32 [%rd_pw], %r_z;",
+            "st.global.u32 [%rd_pw + 4], %r_z;",
+            "ld.global.v2.u32 {%r_a, %r_b}, [%rd_pw];",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 1000;",
+            "@%p_c bra L_OK;",
+            "ret;",
+        ];
+        assert!(run_affine(&causal_same_iter, [1, 1, 1], 1, 8000, false, true).is_ok());
     }
 }
