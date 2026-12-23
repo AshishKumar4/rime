@@ -392,40 +392,48 @@ fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
     }
 
     // Digits that a narrower type has none for: 256 and 1 make 256 in BF16, and 257 in F32. A turn of a loop makes the
-    // sum wider, and adds to it one of what is no sum: a constant, the largest of ones, or what the loop holds and turns
-    // to its negative each time. So it is 257, and not 258.
+    // sum wider, and adds to it what is no sum: a zero, the largest of ones, or what the loop holds and turns to its
+    // negative each time. Or it adds the sum to a total that the loop holds, which the turn reads too. Each time the sum
+    // is rounded to BF16 first.
     #[derive(Clone, Copy, Debug)]
     enum Plus {
         Nothing,
-        Constant,
+        Zero,
         Largest,
         Held,
+        Total,
     }
-    for plus in [Plus::Nothing, Plus::Constant, Plus::Largest, Plus::Held] {
+    for plus in [Plus::Nothing, Plus::Zero, Plus::Largest, Plus::Held, Plus::Total] {
         let mut maker = Maker::new(1);
         let sum = sum_of_rows(&mut maker, Bf16, [256.0, 1.0]);
         let ones = rows(&mut maker, F32, [1.0, 1.0]);
         let largest = maker.reduce(0, ones, &[0], Binary::Maximum, 0);
-        let state = [maker.splat(0, S32, &[], 0), maker.splat(0, F32, &[1], 0), maker.splat(0, F32, &[WIDTH], 1)];
+        let (wide, single) = ((F32, &[WIDTH][..]), (F32, &[1][..]));
+        let starts: [(Element, &[u64], i64); 4] = [(S32, &[], 0), (F32, &[1], 0), (F32, &[WIDTH], 1), (F32, &[WIDTH], 0)];
+        let state = starts.map(|(element, dims, val)| maker.splat(0, element, dims, val));
         let (condition, turn) = (maker.body(&state), maker.body(&state));
         let counter = maker.program.bodies[condition].args[0];
         let limit = maker.splat(condition, S32, &[], 1);
         let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
         maker.program.bodies[condition].results = vec![more];
-        let [counter, _, held] = maker.program.bodies[turn].args[..] else { unreachable!("it has three") };
-        let wide = maker.op(turn, Op::Convert, &[sum], (F32, &[WIDTH]));
-        let other = match plus {
-            Plus::Nothing => None,
-            Plus::Constant => Some(maker.splat(turn, F32, &[WIDTH], 1)),
-            Plus::Largest => Some(largest),
-            Plus::Held => Some(held),
+        let [counter, _, held, total] = maker.program.bodies[turn].args[..] else { unreachable!("it has four") };
+        let widened = maker.op(turn, Op::Convert, &[sum], wide);
+        let made = match plus {
+            Plus::Nothing => widened,
+            Plus::Zero => {
+                let zero = maker.splat(turn, F32, &[WIDTH], 0);
+                maker.op(turn, by(Binary::Add), &[widened, zero], wide)
+            }
+            Plus::Largest => maker.op(turn, by(Binary::Add), &[widened, largest], wide),
+            Plus::Held => maker.op(turn, by(Binary::Add), &[widened, held], wide),
+            Plus::Total => maker.op(turn, by(Binary::Add), &[total, widened], wide),
         };
-        let made = other.map_or(wide, |other| maker.op(turn, by(Binary::Add), &[wide, other], (F32, &[WIDTH])));
-        let first = maker.op(turn, Op::Slice { start: vec![0], stride: vec![1] }, &[made], (F32, &[1]));
-        let turned = maker.op(turn, Op::Unary(Unary::Negate), &[held], (F32, &[WIDTH]));
+        let first = maker.op(turn, Op::Slice { start: vec![0], stride: vec![1] }, &[made], single);
+        let turned = maker.op(turn, Op::Unary(Unary::Negate), &[held], wide);
         let one = maker.splat(turn, S32, &[], 1);
         let next = maker.op(turn, by(Binary::Add), &[counter, one], (S32, &[]));
-        maker.program.bodies[turn].results = vec![next, first, turned];
+        let total = if matches!(plus, Plus::Total) { made } else { total };
+        maker.program.bodies[turn].results = vec![next, first, turned, total];
         let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
         maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
         first_and_inverse(maker, results[1], &format!("a wide sum plus {plus:?}"));
