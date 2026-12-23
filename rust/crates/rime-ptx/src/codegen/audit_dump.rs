@@ -1,16 +1,26 @@
 //! The audit's launches as data, for comparing another audit of the same kernels (nvgpu-lean's `NV.Audit`) verdict
 //! for verdict: with `RIME_AUDIT_DUMP=DIR` set, each certification (`certify_kernel`) writes `DIR/<name>.ptx`, the text
-//! it certifies, and `DIR/<name>.jsonl`: one record per batch of launches the audit runs (each launch as the machine
-//! received it: grid, block, cluster, shared bytes, parameters, buffers with their placement and integer contents;
-//! the clusters run; the batch's verdict), then the audit's result (its defects, or why it failed). `<name>` is the
-//! kernel's symbol, its text's hash and the first count whose files do not exist yet (reserved by creating them), so
-//! no two certifications share files, in one process or across processes. A write that
-//! fails fails the certification. Unset, nothing is written and nothing else changes.
+//! it certifies, and `DIR/<name>.jsonl`, its records in order:
+//!
+//! * `facts`: the device's shared-memory ceiling;
+//! * per batch of launches the audit runs: `batch` (`sweep`, which the verdict rests on, or `alignment`, the
+//!   moved-buffer reruns), `runs` (the runs as the queue takes them: each launch as the machine received it, its
+//!   number in the batch, and the first CTA of the cluster run), and `verdict` (the clusters run, or why the batch
+//!   failed, and its time);
+//! * `result`: the audit's defects, or why it failed; whether it ran launches (`replayed`, false when an earlier
+//!   certification's verdict was reused); and its time.
+//!
+//! `<name>` is the kernel's symbol, its text's hash and the first count whose files do not exist yet (reserved by
+//! creating them), so no two certifications share files, in one process or across processes. A write that fails
+//! fails the certification. Unset, nothing is written and nothing else changes.
+//!
+//! Investigation tooling: it goes once the comparison decides which audit Rime keeps.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::codegen::machine::{Launch, ParamValue, Run, buffer_address};
 use crate::codegen::pipeline::Defect;
@@ -20,6 +30,12 @@ thread_local! {
     /// The files (without extension) the certification this thread runs writes, while one does, and whether its
     /// audit ran any launch (none when `audit_once` found it already audited).
     static TARGET: RefCell<Option<(PathBuf, bool)>> = const { RefCell::new(None) };
+    /// When the certification's dump began, and when the batch in progress began: what the audit's records time.
+    static STARTED: std::cell::Cell<Option<(Instant, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+fn micros(since: Instant) -> u128 {
+    since.elapsed().as_micros()
 }
 
 /// The directory `RIME_AUDIT_DUMP` names, if set, read once per process.
@@ -120,6 +136,7 @@ pub(crate) struct Open(());
 impl Drop for Open {
     fn drop(&mut self) {
         TARGET.with(|t| *t.borrow_mut() = None);
+        STARTED.with(|s| s.set(None));
     }
 }
 
@@ -140,6 +157,7 @@ pub(crate) fn begin(symbol: &str, hash: &[u8; 32], text: &str, max_smem_bytes: u
             Ok(mut f) => {
                 f.write_all(text.as_bytes()).map_err(|e| io(&ptx, e))?;
                 TARGET.with(|t| *t.borrow_mut() = Some((base, false)));
+                STARTED.with(|s| s.set(Some((Instant::now(), Instant::now()))));
                 // The device's shared-memory ceiling, which the audit's pipeline rules read beside the ABI's bytes.
                 append(&format!("{{\"facts\":{{\"max_smem_bytes\":{max_smem_bytes}}}}}\n"))?;
                 return Ok(Some(Open(())));
@@ -168,15 +186,17 @@ impl Open {
     /// audit (`replayed`: it ran launches) or `audit_once` found it audited already.
     pub(crate) fn result(&self, audited: Result<&[Defect], &str>) -> Result<(), String> {
         let replayed = TARGET.with(|t| t.borrow().as_ref().is_some_and(|(_, ran)| *ran));
+        // The audit's time, from the dump's start (just before the audit) on.
+        let us = STARTED.with(|s| s.get()).map_or(0, |(began, _)| micros(began));
         let line = match audited {
             Ok(defects) => {
                 let ds: Vec<String> = defects
                     .iter()
                     .map(|d| format!("{{\"rule\":{},\"what\":{}}}", string(&format!("{:?}", d.rule)), string(&d.what)))
                     .collect();
-                format!("{{\"result\":{{\"defects\":[{}]}},\"replayed\":{replayed}}}\n", ds.join(","))
+                format!("{{\"result\":{{\"defects\":[{}]}},\"replayed\":{replayed},\"micros\":{us}}}\n", ds.join(","))
             }
-            Err(why) => format!("{{\"result\":{{\"error\":{}}},\"replayed\":{replayed}}}\n", string(why)),
+            Err(why) => format!("{{\"result\":{{\"error\":{}}},\"replayed\":{replayed},\"micros\":{us}}}\n", string(why)),
         };
         append(&line)
     }
@@ -211,6 +231,7 @@ pub(crate) fn batch(kind: &str) -> Result<(), String> {
     if !open() {
         return Ok(());
     }
+    STARTED.with(|s| s.set(s.get().map(|(began, _)| (began, Instant::now()))));
     append(&format!("{{\"batch\":{}}}\n", string(kind)))
 }
 
@@ -223,5 +244,6 @@ pub(crate) fn verdict(verdict: &Result<usize, String>) -> Result<(), String> {
         Ok(clusters) => format!("{{\"ok\":{clusters}}}"),
         Err(why) => format!("{{\"error\":{}}}", string(why)),
     };
-    append(&format!("{{\"verdict\":{v}}}\n"))
+    let us = STARTED.with(|s| s.get()).map_or(0, |(_, batch)| micros(batch));
+    append(&format!("{{\"verdict\":{v},\"micros\":{us}}}\n"))
 }
