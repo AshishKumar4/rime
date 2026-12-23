@@ -4830,82 +4830,84 @@ mod tests {
                 requested_chunk_size: 0,
                 requested_value_block: 0,
             };
-            let k_dqdh = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
-                target_sm: TargetSm::Sm80,
-                io_dtype: ReductionIoDType::Bf16,
-                req: bwd_req,
-            })
-            .unwrap();
-            let r_dqdh = run_ptx_grid(
-                &k_dqdh.ptx_text,
-                [1, 1],
-                k_dqdh.threads_per_block,
-                k_dqdh.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_do", ParamVal::Buf(2)),
-                    ("p_dh_chunks", ParamVal::Buf(3)),
-                    ("p_dh0", ParamVal::Buf(4)),
-                    ("p_dv_new", ParamVal::Buf(5)),
-                    ("p_bh", ParamVal::U32(1)),
-                    ("p_seq", ParamVal::U32(t_e as u32)),
-                ],
-                vec![
-                    bf16_bytes(&q_e),
-                    bf16_bytes(&k_e),
-                    bf16_bytes(&do_e),
-                    vec![0u8; nc_e * d_e * d_e * 4],
-                    vec![0u8; d_e * d_e * 4],
-                    vec![0u8; t_e * d_e * 2],
-                ],
-            );
-            let k_wy = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
-                target_sm: TargetSm::Sm80,
-                io_dtype: ReductionIoDType::Bf16,
-                req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
-            })
-            .unwrap();
-            let r_wy = run_ptx_grid(
-                &k_wy.ptx_text,
-                [nc_e as u32, 1],
-                k_wy.threads_per_block,
-                k_wy.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v_new", ParamVal::Buf(2)),
-                    ("p_do", ParamVal::Buf(3)),
-                    ("p_h_chunks", ParamVal::Buf(4)),
-                    ("p_dh_chunks", ParamVal::Buf(5)),
-                    ("p_dq", ParamVal::Buf(6)),
-                    ("p_dk", ParamVal::Buf(7)),
-                    ("p_bh", ParamVal::U32(1)),
-                    ("p_seq", ParamVal::U32(t_e as u32)),
-                ],
-                vec![
-                    bf16_bytes(&q_e),
-                    bf16_bytes(&k_e),
-                    bf16_bytes(&v_e),
-                    bf16_bytes(&do_e),
-                    fwd_res.buffers[3].clone(), // ACTUAL forward InterChunkState output buffer!
-                    r_dqdh.buffers[3].clone(),
-                    vec![0u8; t_e * d_e * 2],
-                    vec![0u8; t_e * d_e * 2],
-                ],
-            );
-            let dq_e = read_bf16s(&r_wy.buffers[6]);
-            let dk_e = read_bf16s(&r_wy.buffers[7]);
-            // Chunk 0 token 0: H_0 = 0, S[0,0] = Q[0,0]*K[0,0], dS[0,0] = dO[0,0]*V[0,0] = 1 ->
-            // dQ[0,0] = dS[0,0]*K[0,0] = 1.0 (NOT 2.0!).
-            // dK[0,0] = dS[0,0]*Q[0,0] + V[0,0]*dH_1[0,0] = 0.5 + 1.0*(0.25*3.0) = 1.25.
-            // Chunk 1 token 64: entry H_1[0,0]=1.0, dO[64,0]=3.0, V[64,0]=2.0, K[64,0]=0.5 ->
-            // dQ[64,0] = dO[64,0]*H_1[0,0] + (dO[64,0]*V[64,0])*K[64,0] = 3.0 + 6.0*0.5 = 6.0.
-            // dK[64,0] = (dO[64,0]*V[64,0])*Q[64,0] = 6.0*0.25 = 1.5.
-            assert!((dq_e[0] - 1.0).abs() < 1e-2, "e2e producer->bwd c0 dQ[0,0]={} want 1.0", dq_e[0]);
-            assert!((dk_e[0] - 1.25).abs() < 1e-2, "e2e producer->bwd c0 dK[0,0]={} want 1.25", dk_e[0]);
-            assert!((dq_e[c_e * d_e] - 6.0).abs() < 2e-2, "e2e producer->bwd c1 dQ[64,0]={} want 6.0", dq_e[c_e * d_e]);
-            assert!((dk_e[c_e * d_e] - 1.5).abs() < 1e-2, "e2e producer->bwd c1 dK[64,0]={} want 1.5", dk_e[c_e * d_e]);
+            for bwd_sm in [TargetSm::Sm80, TargetSm::Sm103a] {
+                let k_dqdh = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                    target_sm: bwd_sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: bwd_req,
+                })
+                .unwrap();
+                let r_dqdh = run_ptx_grid(
+                    &k_dqdh.ptx_text,
+                    [1, 1],
+                    k_dqdh.threads_per_block,
+                    k_dqdh.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_do", ParamVal::Buf(2)),
+                        ("p_dh_chunks", ParamVal::Buf(3)),
+                        ("p_dh0", ParamVal::Buf(4)),
+                        ("p_dv_new", ParamVal::Buf(5)),
+                        ("p_bh", ParamVal::U32(1)),
+                        ("p_seq", ParamVal::U32(t_e as u32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q_e),
+                        bf16_bytes(&k_e),
+                        bf16_bytes(&do_e),
+                        vec![0u8; nc_e * d_e * d_e * 4],
+                        vec![0u8; d_e * d_e * 4],
+                        vec![0u8; t_e * d_e * 2],
+                    ],
+                );
+                let k_wy = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                    target_sm: bwd_sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
+                })
+                .unwrap();
+                let r_wy = run_ptx_grid(
+                    &k_wy.ptx_text,
+                    [nc_e as u32, 1],
+                    k_wy.threads_per_block,
+                    k_wy.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_v_new", ParamVal::Buf(2)),
+                        ("p_do", ParamVal::Buf(3)),
+                        ("p_h_chunks", ParamVal::Buf(4)),
+                        ("p_dh_chunks", ParamVal::Buf(5)),
+                        ("p_dq", ParamVal::Buf(6)),
+                        ("p_dk", ParamVal::Buf(7)),
+                        ("p_bh", ParamVal::U32(1)),
+                        ("p_seq", ParamVal::U32(t_e as u32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q_e),
+                        bf16_bytes(&k_e),
+                        bf16_bytes(&v_e),
+                        bf16_bytes(&do_e),
+                        fwd_res.buffers[3].clone(), // ACTUAL forward InterChunkState output buffer!
+                        r_dqdh.buffers[3].clone(),
+                        vec![0u8; t_e * d_e * 2],
+                        vec![0u8; t_e * d_e * 2],
+                    ],
+                );
+                let dq_e = read_bf16s(&r_wy.buffers[6]);
+                let dk_e = read_bf16s(&r_wy.buffers[7]);
+                // Chunk 0 token 0: H_0 = 0, S[0,0] = Q[0,0]*K[0,0], dS[0,0] = dO[0,0]*V[0,0] = 1 ->
+                // dQ[0,0] = dS[0,0]*K[0,0] = 1.0 (NOT 2.0!).
+                // dK[0,0] = dS[0,0]*Q[0,0] + V[0,0]*dH_1[0,0] = 0.5 + 1.0*(0.25*3.0) = 1.25.
+                // Chunk 1 token 64: entry H_1[0,0]=1.0, dO[64,0]=3.0, V[64,0]=2.0, K[64,0]=0.5 ->
+                // dQ[64,0] = dO[64,0]*H_1[0,0] + (dO[64,0]*V[64,0])*K[64,0] = 3.0 + 6.0*0.5 = 6.0.
+                // dK[64,0] = (dO[64,0]*V[64,0])*Q[64,0] = 6.0*0.25 = 1.5.
+                assert!((dq_e[0] - 1.0).abs() < 1e-2, "e2e ({bwd_sm:?}) c0 dQ[0,0]={} want 1.0", dq_e[0]);
+                assert!((dk_e[0] - 1.25).abs() < 1e-2, "e2e ({bwd_sm:?}) c0 dK[0,0]={} want 1.25", dk_e[0]);
+                assert!((dq_e[c_e * d_e] - 6.0).abs() < 2e-2, "e2e ({bwd_sm:?}) c1 dQ[64,0]={} want 6.0", dq_e[c_e * d_e]);
+                assert!((dk_e[c_e * d_e] - 1.5).abs() < 1e-2, "e2e ({bwd_sm:?}) c1 dK[64,0]={} want 1.5", dk_e[c_e * d_e]);
+            }
 
             // 3b. Weighted producer (`InterChunkState` PerHead decay + delta_rule WY + PerKeyDim 2-chunk)
             //     with terminal cotangent `dH_final` directly cross-checked against actual producer FD:
@@ -5051,50 +5053,52 @@ mod tests {
                 ],
             );
             let h1_dr = read_f32s(&r_fwd_dr.buffers[3])[0];
-            let k_dqdh_dr = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
-                target_sm: TargetSm::Sm80,
-                io_dtype: ReductionIoDType::Bf16,
-                req: RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::ChunkBwdDqDh,
-                    decay: DecayKind::None,
-                    delta_rule: true,
-                    seq_len: c_e as u32,
-                    has_state_out: true,
-                    ..bwd_req
-                },
-            })
-            .unwrap();
-            let r_dqdh_dr = run_ptx_grid(
-                &k_dqdh_dr.ptx_text,
-                [1, 1],
-                k_dqdh_dr.threads_per_block,
-                k_dqdh_dr.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_w", ParamVal::Buf(2)),
-                    ("p_do", ParamVal::Buf(3)),
-                    ("p_dh_final", ParamVal::Buf(4)),
-                    ("p_dh_chunks", ParamVal::Buf(5)),
-                    ("p_dh0", ParamVal::Buf(6)),
-                    ("p_dv_new", ParamVal::Buf(7)),
-                    ("p_bh", ParamVal::U32(1)),
-                    ("p_seq", ParamVal::U32(c_e as u32)),
-                ],
-                vec![
-                    vec![0u8; c_e * d_e * 2],
-                    bf16_bytes(&k1),
-                    vec![0u8; c_e * d_e * 2],
-                    vec![0u8; c_e * d_e * 2],
-                    f32_bytes(&dhf1),
-                    vec![0u8; d_e * d_e * 4],
-                    vec![0u8; d_e * d_e * 4],
-                    vec![0u8; c_e * d_e * 2],
-                ],
-            );
-            let dv_dr = read_bf16s(&r_dqdh_dr.buffers[7])[0];
-            assert!((h1_dr - 1.0).abs() < 1e-2, "delta_rule WY producer H_1[0,0]={h1_dr} want 1.0");
-            assert!((dv_dr - h1_dr).abs() < 1e-2, "delta_rule WY bwd dV_new[0,0]={dv_dr} != producer {h1_dr}");
+            for bwd_sm in [TargetSm::Sm80, TargetSm::Sm103a] {
+                let k_dqdh_dr = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                    target_sm: bwd_sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: RecurrencePlanRequest {
+                        kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                        decay: DecayKind::None,
+                        delta_rule: true,
+                        seq_len: c_e as u32,
+                        has_state_out: true,
+                        ..bwd_req
+                    },
+                })
+                .unwrap();
+                let r_dqdh_dr = run_ptx_grid(
+                    &k_dqdh_dr.ptx_text,
+                    [1, 1],
+                    k_dqdh_dr.threads_per_block,
+                    k_dqdh_dr.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_w", ParamVal::Buf(2)),
+                        ("p_do", ParamVal::Buf(3)),
+                        ("p_dh_final", ParamVal::Buf(4)),
+                        ("p_dh_chunks", ParamVal::Buf(5)),
+                        ("p_dh0", ParamVal::Buf(6)),
+                        ("p_dv_new", ParamVal::Buf(7)),
+                        ("p_bh", ParamVal::U32(1)),
+                        ("p_seq", ParamVal::U32(c_e as u32)),
+                    ],
+                    vec![
+                        vec![0u8; c_e * d_e * 2],
+                        bf16_bytes(&k1),
+                        vec![0u8; c_e * d_e * 2],
+                        vec![0u8; c_e * d_e * 2],
+                        f32_bytes(&dhf1),
+                        vec![0u8; d_e * d_e * 4],
+                        vec![0u8; d_e * d_e * 4],
+                        vec![0u8; c_e * d_e * 2],
+                    ],
+                );
+                let dv_dr = read_bf16s(&r_dqdh_dr.buffers[7])[0];
+                assert!((h1_dr - 1.0).abs() < 1e-2, "delta_rule WY ({bwd_sm:?}) producer H_1[0,0]={h1_dr} want 1.0");
+                assert!((dv_dr - h1_dr).abs() < 1e-2, "delta_rule WY ({bwd_sm:?}) bwd dV_new[0,0]={dv_dr} != producer {h1_dr}");
+            }
 
             // PerKeyDim 2-chunk producer -> backward with terminal cotangent dH_final:
             // g_c0[0,0]=0, g_c0[63,0]=-1 -> H_1[0,0] = 0.5; g_c1[63,0]=-2 -> H_2[0,0] = 0.125;

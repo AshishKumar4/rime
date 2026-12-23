@@ -1012,9 +1012,11 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("L_SPKD_END:".into());
         } else {
             // Tensor-core `S = Q_c @ K_c^T` (`[64, dk_pad] @ [64, dk_pad]^T`).
+            // Without decay, steps 3-4 are skipped and `DH_QDO_0_0` runs next on a disjoint TMEM
+            // column without modifying `Q_c` or `K_c`, so Blackwell overlaps both before waiting.
             emit_rec_bwd_tc_mma_ss(
                 body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false,
-                "%r_k_addr", 0, dk_pad * 2, false, false, false, "S_QK",
+                "%r_k_addr", 0, dk_pad * 2, false, false, matches!(req.decay, DecayKind::None), "S_QK",
             );
         }
         if by_threads || !is_bw {
