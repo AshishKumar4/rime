@@ -34,6 +34,7 @@ pub enum Emitter {
     ChunkForwardWeighted,
     ChunkForwardState,
     ChunkForwardOutput,
+    ChunkBackwardWeighted,
     ChunkBackwardDqDh,
     ChunkBackwardWyKey,
     Conv1d,
