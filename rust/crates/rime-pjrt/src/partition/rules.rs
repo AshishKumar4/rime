@@ -5,10 +5,10 @@
 //! each compute a part of the results, or something that all of them together make results of. Where that is by adding
 //! it up, it is shares of the results, and some operations can do with shares what they do with their sums.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::exchange::{Exchange, Kind, reduced_as};
-use crate::number::{Class, Element};
+use crate::number::{Class, Element, Number};
 use crate::program::{Binary, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// The factors of each dimension of a tensor.
@@ -23,7 +23,7 @@ pub(super) struct Rule {
     pub(super) inside: HashMap<Value, Dims>,
     /// What makes each result of those of devices that each fold a part.
     pub(super) by: Vec<Binary>,
-    /// Operands whose shares, with all of the others, make shares of the results: each choice of them.
+    /// Operands whose shares, with all of the others, make shares of the results: each choice of them ([`shares`]).
     pub(super) shares: Vec<Vec<usize>>,
 }
 
@@ -67,9 +67,167 @@ fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
     }
 }
 
-/// The operands of `node` that may be shares together. What is computed of them is as exact as sums of floats are that
-/// devices add up.
-fn shares(program: &Program, node: &Node, by: &[Binary]) -> Vec<Vec<usize>> {
+/// What a program does with floats, by which their sums may stay in shares.
+#[derive(Debug, Default)]
+pub(super) struct Floats {
+    /// Those that are one number in all of a tensor.
+    scales: HashMap<Value, f64>,
+    /// Those that something else is done with than to add them to sums, after they were moved or scaled at most.
+    apart: HashSet<Value>,
+}
+
+impl Floats {
+    pub(super) fn of(program: &Program) -> Self {
+        let nodes = || program.bodies.iter().flat_map(|body| &body.nodes);
+        let mut found = Self::default();
+        for node in nodes() {
+            let val = match &node.op {
+                Op::Constant(literal) if literal.splat => {
+                    match Number::read(program.values[node.results[0]].element, &literal.bytes) {
+                        Number::Float(val) => Some(val),
+                        Number::Int(_) | Number::Complex(..) => None,
+                    }
+                }
+                Op::Broadcast { .. } | Op::Reshape => found.scales.get(&node.operands[0]).copied(),
+                _ => None,
+            };
+            found.scales.extend(val.map(|val| (node.results[0], val)));
+        }
+        let mut sums = HashSet::new();
+        grow(&mut sums, |sums| {
+            for node in nodes() {
+                for (nth, result) in node.results.iter().enumerate() {
+                    if found.is_sum(program, node, nth, sums) {
+                        sums.insert(*result);
+                    }
+                }
+            }
+        });
+        let accumulated = accumulations(program, &sums);
+        let mut apart = program.bodies.iter().flat_map(|body| &body.results).copied().collect();
+        grow(&mut apart, |apart| {
+            for node in nodes() {
+                let is_kept = is_move(&node.op) || found.scaled(node).next().is_some();
+                let adds = matches!(node.op, Op::Binary(Binary::Add))
+                    && (node.operands.iter().all(|of| sums.contains(of)) || accumulated.contains(&node.results[0]));
+                if !adds && !(is_kept && !apart.contains(&node.results[0])) {
+                    apart.extend(node.operands.iter().chain(&node.captures));
+                }
+            }
+        });
+        found.apart = apart;
+        found
+    }
+
+    /// Whether result `nth` of `node` is a sum, where `sums` are: what a fold by adding, a scatter that adds, or a
+    /// product that contracts makes, and what is made of sums by moving them, scaling them down, making them wider or
+    /// adding them to each other. A zero is where a fold may start, and no sum of its own: adding it to a sum is no reason
+    /// to leave that in shares.
+    fn is_sum(&self, program: &Program, node: &Node, nth: usize, sums: &HashSet<Value>) -> bool {
+        let of = |nth: usize| sums.contains(&node.operands[nth]);
+        let starts = |nth: usize| of(nth) || self.scales.get(&node.operands[nth]) == Some(&0.0);
+        match &node.op {
+            Op::Reduce { body, .. } => {
+                reducers(program, *body).is_some_and(|by| by[nth] == Binary::Add) && starts(node.results.len() + nth)
+            }
+            Op::Scatter(Scatter { by: Some(Binary::Add), .. }) => starts(0),
+            Op::Dot(dot) => !dot.contract.is_empty(),
+            Op::Binary(Binary::Add) => of(0) && of(1),
+            Op::Convert => of(0),
+            op => is_move(op) && of(0) || self.scaled(node).any(of),
+        }
+    }
+
+    /// The operands of `node` that it does nothing with but to scale them down.
+    fn scaled(&self, node: &Node) -> impl Iterator<Item = usize> {
+        let by = |nth: usize| node.operands.get(nth).and_then(|by| self.scales.get(by)).copied().unwrap_or(f64::NAN);
+        let is_scaled = match node.op {
+            Op::Binary(Binary::Multiply) => [1, 0].map(|with| 0.0 < by(with) && by(with) <= 1.0),
+            Op::Binary(Binary::Divide) => [(1.0..f64::INFINITY).contains(&by(1)), false],
+            _ => [false; 2],
+        };
+        (0..2).filter(move |nth| is_scaled[*nth])
+    }
+}
+
+/// Has `pass` add to `set` until it adds nothing.
+fn grow(set: &mut HashSet<Value>, mut pass: impl FnMut(&mut HashSet<Value>)) {
+    loop {
+        let before = set.len();
+        pass(set);
+        if set.len() == before {
+            return;
+        }
+    }
+}
+
+/// The additions by which loops of `program` add one of `sums` to what they hold, turn by turn: a turn leaves in a place
+/// what it was given there plus a sum, as it is or only moved from one place in a tensor to another, and nothing else
+/// reads what it was given or what it leaves, the loop's condition neither. What a loop starts with is any, since it is
+/// added once. That is what XLA's `while_loop_all_reduce_code_motion` takes out of loops.
+fn accumulations(program: &Program, sums: &HashSet<Value>) -> HashSet<Value> {
+    let nodes = || program.bodies.iter().flat_map(|body| &body.nodes);
+    let made: HashMap<Value, &Node> = nodes().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        let read = body.nodes.iter().flat_map(|node| node.operands.iter().chain(&node.captures));
+        for value in read.chain(&body.results) {
+            *uses.entry(*value).or_default() += 1;
+        }
+    }
+    let once = |value: &Value| uses.get(value) == Some(&1);
+    // What `value` is moved from, where every move is all that reads what it moves.
+    let source = |mut value: Value| {
+        let moves = |node: &&&Node| matches!(node.op, Op::Reshape | Op::Transpose { .. }) && once(&node.operands[0]);
+        while let Some(node) = made.get(&value).filter(moves) {
+            value = node.operands[0];
+        }
+        value
+    };
+    let mut found = HashSet::new();
+    for node in nodes() {
+        let Op::While { condition, body } = node.op else {
+            continue;
+        };
+        let (condition, turn) = (&program.bodies[condition], &program.bodies[body]);
+        for (nth, (arg, next)) in turn.args.iter().zip(&turn.results).enumerate() {
+            let sum = source(*next);
+            let Some(add) = made.get(&sum).filter(|add| matches!(add.op, Op::Binary(Binary::Add))) else {
+                continue;
+            };
+            let adds = |to: usize| {
+                let [held, more] = [add.operands[to], add.operands[1 - to]];
+                once(&held) && source(held) == *arg && sums.contains(&more)
+            };
+            if once(next) && !uses.contains_key(&condition.args[nth]) && (adds(0) || adds(1)) {
+                found.insert(sum);
+            }
+        }
+    }
+    found
+}
+
+/// Whether `op` only moves the elements of its first operand.
+const fn is_move(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Reshape | Op::Transpose { .. } | Op::Broadcast { .. } | Op::Reverse { .. } | Op::Slice { .. } | Op::DynamicSlice
+    )
+}
+
+/// The operands of `node` that may be shares together, so that what it makes of them is shares of what it makes of their
+/// sums. By integers that is so of all that is linear. Of floats it is only where no share can go where the sum does not:
+/// - A product may be more than there are numbers for though that of the sum is not, and of nothing with what is infinite
+///   there is none. So floats are only scaled down, by a constant.
+/// - So may be the sum of two shares, of a type that ends as early as F16, whose last numbers gradients reach when they
+///   are scaled up. There such sums are whole too. Of others it would take numbers of 38 digits.
+/// - The other sign of a sum that is zero is none of the sums of its shares with the other sign, and `1 / x` tells them
+///   apart. So floats are not negated or subtracted.
+/// - Shares of a wider type are not rounded to the narrower one when they are added up. That is so only where the wider
+///   sum is added to other sums, or to what a loop adds sums to turn by turn, as gradients of 16 bits to those of 32. XLA
+///   does the same there (`all_reduce_reassociate` with `xla_gpu_enable_reassociation_for_converted_ar`, and
+///   `while_loop_all_reduce_code_motion`). What is added to anything else is rounded first.
+pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Floats) -> Vec<Vec<usize>> {
     let element = |value: &Value| program.values[*value].element;
     let to = element(&node.results[0]);
     // What has no sum has no shares, and that of truths is none of numbers.
@@ -77,22 +235,31 @@ fn shares(program: &Program, node: &Node, by: &[Binary]) -> Vec<Vec<usize>> {
         return Vec::new();
     }
     let all = 0..node.operands.len();
+    let adds = node.results.iter().map(element).all(|to| to.is_integer() || is_wide(to));
     match &node.op {
-        // They leave each element as it is, or move it.
-        Op::Reshape | Op::Transpose { .. } | Op::Broadcast { .. } | Op::Reverse { .. } | Op::Slice { .. } | Op::DynamicSlice
-        | Op::Unary(Unary::Negate) => vec![vec![0]],
-        Op::Convert if holds(to, element(&node.operands[0])) => vec![vec![0]],
-        Op::Binary(Binary::Divide) if to.class() == Class::Float => vec![vec![0]],
-        Op::Binary(Binary::Multiply) | Op::Dot(_) => vec![vec![0], vec![1]],
-        Op::Fma => vec![vec![0, 2], vec![1, 2]],
-        Op::Select => vec![vec![1, 2]],
-        Op::Binary(Binary::Add | Binary::Subtract) | Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
+        op if is_move(op) => vec![vec![0]],
+        Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
         Op::Concatenate { .. } => vec![all.collect()],
+        Op::Select => vec![vec![1, 2]],
+        Op::Convert if holds(to, element(&node.operands[0])) && !floats.apart.contains(&node.results[0]) => vec![vec![0]],
+        Op::Binary(Binary::Add) if adds => vec![vec![0, 1]],
         // The starts of a fold count too, once.
-        Op::Reduce { .. } if !by.is_empty() && by.iter().all(|by| *by == Binary::Add) => vec![all.collect()],
-        Op::Scatter(Scatter { by: Some(Binary::Add), .. }) => vec![vec![0, 2]],
-        _ => Vec::new(),
+        Op::Reduce { .. } if adds && !by.is_empty() && by.iter().all(|by| *by == Binary::Add) => vec![all.collect()],
+        Op::Scatter(Scatter { by: Some(Binary::Add), .. }) if adds => vec![vec![0, 2]],
+        Op::Unary(Unary::Negate) if to.is_integer() => vec![vec![0]],
+        Op::Binary(Binary::Subtract) if to.is_integer() => vec![vec![0, 1]],
+        Op::Binary(Binary::Multiply) | Op::Dot(_) if to.is_integer() => vec![vec![0], vec![1]],
+        Op::Fma if to.is_integer() => vec![vec![0, 2], vec![1, 2]],
+        _ => floats.scaled(node).map(|nth| vec![nth]).collect(),
     }
+}
+
+/// Whether the floats `of` go as far as 32 bits of them do.
+fn is_wide(of: Element) -> bool {
+    let far = Number::Float(2f64.powi(127));
+    let mut bytes = vec![0; of.bytes()];
+    far.write(of, &mut bytes);
+    of.class() == Class::Float && Number::read(of, &bytes) == far
 }
 
 /// Whether every number of the floats `from` is one of the floats `to`.
@@ -247,7 +414,6 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
         _ => {}
     }
     rule.by = combined_by(program, node);
-    rule.shares = shares(program, node, &rule.by);
     rule
 }
 
