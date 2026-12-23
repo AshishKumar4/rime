@@ -481,6 +481,52 @@ pub const fn core_matrix_lbo_sbo(row_bytes: u32, mn_major: bool) -> (u32, u32) {
     if mn_major { (down, along) } else { (along, down) }
 }
 
+/// The fields `wgmma` and `tcgen05.mma` read from a shared-memory matrix descriptor, as nvgpu-lean's `Desc.decode` reads
+/// them (`Rime.Ptx.decode_smem_matrix_desc_spec`): the start, leading and stride offsets in bytes, and the swizzle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmemMatrixDesc {
+    pub start: u32,
+    pub lbo: u32,
+    pub sbo: u32,
+    pub swizzle: SwizzleMode,
+}
+
+/// Reads a shared-memory matrix descriptor (`encode_smem_matrix_desc`'s and `encode_tcgen05_smem_desc`'s inverse).
+pub const fn decode_smem_matrix_desc(desc: u64) -> SmemMatrixDesc {
+    SmemMatrixDesc {
+        start: ((desc & 0x3fff) << 4) as u32,
+        lbo: ((desc >> 16 & 0x3fff) << 4) as u32,
+        sbo: ((desc >> 32 & 0x3fff) << 4) as u32,
+        swizzle: match desc >> 62 {
+            0 => SwizzleMode::None,
+            1 => SwizzleMode::B128,
+            2 => SwizzleMode::B64,
+            _ => SwizzleMode::B32,
+        },
+    }
+}
+
+/// The shape and majors a `tcgen05.mma` instruction descriptor gives, as nvgpu-lean's `IDesc.decode` (and, for the
+/// block-scaled kinds, `IDesc.decodeScaled`) read them (`Rime.Ptx.decode_tcgen05_idesc_spec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tcgen05Shape {
+    pub m: u32,
+    pub n: u32,
+    pub a_mn_major: bool,
+    pub b_mn_major: bool,
+}
+
+/// Reads M, N and the majors of a `tcgen05.mma` instruction descriptor; `scaled` kinds keep M in 128-row units.
+pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
+    let m = if scaled { (idesc >> 27 & 3) * 128 } else { (idesc >> 24 & 0x1f) * 16 };
+    Tcgen05Shape {
+        m,
+        n: (idesc >> 17 & 0x3f) * 8,
+        a_mn_major: idesc >> 15 & 1 == 1,
+        b_mn_major: idesc >> 16 & 1 == 1,
+    }
+}
+
 /// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`)
 /// from base SMEM offset, leading/stride byte offsets, and `SwizzleMode` (all in 16-byte units).
 pub const fn encode_smem_matrix_desc(

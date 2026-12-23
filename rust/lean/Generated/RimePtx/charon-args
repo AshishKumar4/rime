@@ -13,6 +13,8 @@
 --start-from=rime_ptx::codegen::ir::swizzle_lbo_sbo
 --start-from=rime_ptx::codegen::ir::swizzle_mn_major_lbo_sbo
 --start-from=rime_ptx::codegen::ir::core_matrix_lbo_sbo
+--start-from=rime_ptx::codegen::ir::decode_smem_matrix_desc
+--start-from=rime_ptx::codegen::ir::decode_tcgen05_idesc
 --start-from=rime_ptx::codegen::ir::encode_tcgen05_idesc_major
 --start-from=rime_ptx::codegen::ir::is_valid_ptx_symbol
 --start-from=rime_ptx::codegen::reduction::validate_reduction_spec
