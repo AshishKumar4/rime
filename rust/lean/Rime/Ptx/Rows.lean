@@ -951,20 +951,14 @@ private theorem swiglu_is_mixed_eq (spec : codegen.rows.plan.SwigluSpec) :
   unfold codegen.rows.plan.SwigluSpec.is_mixed
   cases spec.io_dtype <;> cases spec.up_dtype <;> simp [bind_ok]
 
-private theorem swiglu_out_dtype_ok (spec : codegen.rows.plan.SwigluSpec) :
-    ∃ dt, codegen.rows.plan.SwigluSpec.out_dtype spec = ok dt := by
+private theorem swiglu_out_dtype_eq (spec : codegen.rows.plan.SwigluSpec) :
+    codegen.rows.plan.SwigluSpec.out_dtype spec =
+      match spec.io_dtype, spec.up_dtype with
+      | .F32, .F32 | .Bf16, .Bf16 | .F16, .F16 => ok spec.io_dtype
+      | _, _ => ok .F32 := by
   unfold codegen.rows.plan.SwigluSpec.out_dtype
   rw [swiglu_is_mixed_eq]
-  cases spec.io_dtype <;> cases spec.up_dtype
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.Bf16, by simp [bind_ok]⟩
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.F32, by simp [bind_ok]⟩
-  · exact ⟨.F16, by simp [bind_ok]⟩
+  cases spec.io_dtype <;> cases spec.up_dtype <;> simp [bind_ok]
 
 private theorem swiglu_tail_spec
     (s : codegen.rows.plan.SwigluSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -976,11 +970,11 @@ private theorem swiglu_tail_spec
       match r with
       | .Err _ => True
       | .Ok p => RowPlanOk p facts ⦄ := by
-  obtain ⟨dt, hdt⟩ := swiglu_out_dtype_ok s
-  simp only [hdt]
-  by_cases h0 : s.threads_per_block = 0#u32
-  · simp only [h0, ↓reduceIte, bind_ok]; exact derive_row_launch_plan_spec _ _ _ _ _ _
-  · simp only [h0, ↓reduceIte, bind_ok]; exact derive_row_launch_plan_spec _ _ _ _ _ _
+  simp only [swiglu_out_dtype_eq]
+  cases s.io_dtype <;> cases s.up_dtype <;>
+    (by_cases h0 : s.threads_per_block = 0#u32 <;>
+      simp only [h0, ↓reduceIte, bind_ok] <;>
+      exact derive_row_launch_plan_spec _ _ _ _ _ _)
 
 /-- `validate_swiglu_spec` certifies PDL, packed same-dtype invariant, and `RowPlanOk`. -/
 theorem validate_swiglu_spec_sound

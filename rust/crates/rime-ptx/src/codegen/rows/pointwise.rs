@@ -35,8 +35,17 @@ const D_REGS: [&str; 8] = [
     "%f_d0", "%f_d1", "%f_d2", "%f_d3", "%f_d4", "%f_d5", "%f_d6", "%f_d7",
 ];
 
-/// Emits `twice_scaled(dy, up, slope)` for accurate SwiGLU gate gradient (overflow-safe when
-/// `dy * up` overflows fp32 while `(dy * slope) * up` is finite).
+/// Emits `normal(val)`: `tiny <= |val| < inf` into `dst_pred` (overwrites `%f_t0`, `%p_lt_inf`, `%p_ge_tiny`).
+fn emit_is_normal_f32(body: &mut Vec<String>, val: &str, dst_pred: &str) {
+    body.push(format!("abs.f32 %f_t0, {val};"));
+    body.push("setp.lt.f32 %p_lt_inf, %f_t0, 0f7f800000;".into());
+    body.push("setp.ge.f32 %p_ge_tiny, %f_t0, 0f00800000;".into());
+    body.push(format!("and.pred {dst_pred}, %p_lt_inf, %p_ge_tiny;"));
+}
+
+/// Emits `twice_scaled(dy, up, slope)` for accurate SwiGLU gate gradient (normal/keep/join rule
+/// protecting both overflow and subnormal underflow while keeping the original order whenever
+/// `dy * up` is normal or `dy == 0`).
 fn emit_swiglu_dgate(
     body: &mut Vec<String>,
     dst: &str,
@@ -46,16 +55,56 @@ fn emit_swiglu_dgate(
     accurate: bool,
 ) {
     if accurate {
-        body.push(format!("abs.f32 %f_au, {up};"));
-        body.push(format!("abs.f32 %f_as, {slope};"));
-        body.push("setp.gt.f32 %p_swap, %f_au, %f_as;".into());
-        body.push(format!("selp.f32 %f_t0, {slope}, {up}, %p_swap;"));
-        body.push(format!("selp.f32 %f_t1, {up}, {slope}, %p_swap;"));
-        body.push(format!("mul.f32 %f_t0, {dy}, %f_t0;"));
+        // keep = normal(dy * up) | (dy == 0)
+        body.push(format!("mul.f32 %f_t1, {dy}, {up};"));
+        emit_is_normal_f32(body, "%f_t1", "%p_keep");
+        body.push(format!("setp.eq.f32 %p_p0, {dy}, 0f00000000;"));
+        body.push("or.pred %p_keep, %p_keep, %p_p0;".into());
+        // once = dy * where(keep, up, slope); scales = up * slope
+        body.push(format!("selp.f32 %f_t1, {up}, {slope}, %p_keep;"));
+        body.push(format!("mul.f32 %f_au, {dy}, %f_t1;"));
+        body.push(format!("mul.f32 %f_as, {up}, {slope};"));
+        // join = !normal(once) & (dy != 0) & (normal(scales) | (up == 0))
+        emit_is_normal_f32(body, "%f_au", "%p_once_norm");
+        body.push("not.pred %p_join, %p_once_norm;".into());
+        body.push("not.pred %p_nz, %p_p0;".into());
+        emit_is_normal_f32(body, "%f_as", "%p_sc_norm");
+        body.push(format!("setp.eq.f32 %p_f0, {up}, 0f00000000;"));
+        body.push("or.pred %p_sc_norm, %p_sc_norm, %p_f0;".into());
+        body.push("and.pred %p_join, %p_join, %p_nz;".into());
+        body.push("and.pred %p_join, %p_join, %p_sc_norm;".into());
+        // dst = where(join, dy, once) * where(join, scales, where(keep, slope, up))
+        body.push(format!("selp.f32 %f_t0, {dy}, %f_au, %p_join;"));
+        body.push(format!("selp.f32 %f_t1, {slope}, {up}, %p_keep;"));
+        body.push("selp.f32 %f_t1, %f_as, %f_t1, %p_join;".into());
         body.push(format!("mul.f32 {dst}, %f_t0, %f_t1;"));
     } else {
         body.push(format!("mul.f32 %f_t0, {dy}, {up};"));
         body.push(format!("mul.f32 {dst}, %f_t0, {slope};"));
+    }
+}
+
+/// Shared per-element SwiGLU forward/backward arithmetic used by both vector bulk and scalar tail.
+fn emit_swiglu_elem(
+    body: &mut Vec<String>,
+    g_reg: &str,
+    u_reg: &str,
+    d_reg: Option<&str>,
+    gate_dtype: ReductionIoDType,
+    mixed: bool,
+    accurate: bool,
+) {
+    if let Some(dy_reg) = d_reg {
+        emit_gate_act_f32(body, g_reg, "%f_act", Some("%f_slope"), GateActivation::Silu, accurate);
+        emit_swiglu_dgate(body, g_reg, dy_reg, u_reg, "%f_slope", accurate);
+        if mixed {
+            emit_round_to_io_f32(body, "%f_act", gate_dtype);
+        }
+        body.push(format!("mul.f32 {u_reg}, {dy_reg}, %f_act;"));
+    } else {
+        emit_gate_act_f32(body, g_reg, "%f_act", None, GateActivation::Silu, accurate);
+        emit_round_to_io_f32(body, "%f_act", gate_dtype);
+        body.push(format!("mul.f32 {g_reg}, %f_act, {u_reg};"));
     }
 }
 
@@ -367,52 +416,47 @@ pub fn emit_swiglu_ptx_with_facts(
         }
     };
 
-    // Vectorized bulk loop (`vlen = 8` for same-dtype 16-bit, `vlen = 4` for F32 / mixed).
+    // Vectorized bulk loop (`vlen = 8` for same-dtype 16-bit, `vlen = 4` for F32 / mixed),
+    // using 64-bit column counters so near-u32::MAX rows cannot wrap on start or stride.
     let vshift = if vlen == 8 { 3 } else { 2 };
-    body.push(format!("shl.b32 %r_col, %r_tid, {vshift};"));
+    body.push("cvt.u64.u32 %rd_cols, %r_cols; cvt.u64.u32 %rd_vcol, %r_vcol; cvt.u64.u32 %rd_tid, %r_tid;".into());
+    body.push(format!("shl.b64 %rd_col, %rd_tid, {vshift};"));
     body.push("L_vec:".into());
-    body.push("setp.ge.u32 %p_done, %r_col, %r_vcol; @%p_done bra L_vec_end;".into());
+    body.push("setp.ge.u64 %p_done, %rd_col, %rd_vcol; @%p_done bra L_vec_end;".into());
     if uses_4b {
-        body.push("mul.wide.u32 %rd_coff4, %r_col, 4;".into());
+        body.push("shl.b64 %rd_coff4, %rd_col, 2;".into());
     }
     if uses_2b {
-        body.push("mul.wide.u32 %rd_coff2, %r_col, 2;".into());
+        body.push("shl.b64 %rd_coff2, %rd_col, 1;".into());
     }
     emit_vec_load(&mut body, &G_REGS[..vlen], "%rd_g_row", gate_dtype);
     emit_vec_load(&mut body, &U_REGS[..vlen], "%rd_u_row", up_dtype);
     if spec.backward {
         emit_vec_load(&mut body, &D_REGS[..vlen], "%rd_dy_row", out_dtype);
         for i in 0..vlen {
-            emit_gate_act_f32(&mut body, G_REGS[i], "%f_act", Some("%f_slope"), GateActivation::Silu, spec.accurate);
-            emit_swiglu_dgate(&mut body, G_REGS[i], D_REGS[i], U_REGS[i], "%f_slope", spec.accurate);
-            if mixed {
-                emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
-            }
-            body.push(format!("mul.f32 {}, {}, %f_act;", U_REGS[i], D_REGS[i]));
+            emit_swiglu_elem(&mut body, G_REGS[i], U_REGS[i], Some(D_REGS[i]), gate_dtype, mixed, spec.accurate);
         }
         emit_vec_store(&mut body, "%rd_dg_row", &G_REGS[..vlen], gate_dtype);
         emit_vec_store(&mut body, "%rd_du_row", &U_REGS[..vlen], up_dtype);
     } else {
         for i in 0..vlen {
-            emit_gate_act_f32(&mut body, G_REGS[i], "%f_act", None, GateActivation::Silu, spec.accurate);
-            emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
-            body.push(format!("mul.f32 {}, %f_act, {};", G_REGS[i], U_REGS[i]));
+            emit_swiglu_elem(&mut body, G_REGS[i], U_REGS[i], None, gate_dtype, mixed, spec.accurate);
         }
         emit_vec_store(&mut body, "%rd_out_row", &G_REGS[..vlen], out_dtype);
     }
-    body.push(format!("add.u32 %r_col, %r_col, {vstep};"));
+    body.push(format!("add.u64 %rd_col, %rd_col, {vstep};"));
     body.push("bra L_vec;".into());
     body.push("L_vec_end:".into());
 
-    // Scalar tail loop for arbitrary non-power-of-2 widths.
-    body.push("add.u32 %r_col, %r_vcol, %r_tid;".into());
+    // Scalar tail loop for arbitrary non-power-of-2 widths (64-bit counter prevents wrap).
+    body.push("add.u64 %rd_col, %rd_vcol, %rd_tid;".into());
     body.push("L_tail:".into());
-    body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
+    body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_exit;".into());
     if uses_4b {
-        body.push("mul.wide.u32 %rd_coff4, %r_col, 4;".into());
+        body.push("shl.b64 %rd_coff4, %rd_col, 2;".into());
     }
     if uses_2b {
-        body.push("mul.wide.u32 %rd_coff2, %r_col, 2;".into());
+        body.push("shl.b64 %rd_coff2, %rd_col, 1;".into());
     }
     body.push(format!("add.u64 %rd_ptr, %rd_g_row, {};", col_off(gate_dtype)));
     emit_scalar_load_to_f32(&mut body, "%f_g0", "%rd_ptr", gate_dtype);
@@ -421,24 +465,17 @@ pub fn emit_swiglu_ptx_with_facts(
     if spec.backward {
         body.push(format!("add.u64 %rd_ptr, %rd_dy_row, {};", col_off(out_dtype)));
         emit_scalar_load_to_f32(&mut body, "%f_d0", "%rd_ptr", out_dtype);
-        emit_gate_act_f32(&mut body, "%f_g0", "%f_act", Some("%f_slope"), GateActivation::Silu, spec.accurate);
-        emit_swiglu_dgate(&mut body, "%f_g0", "%f_d0", "%f_u0", "%f_slope", spec.accurate);
-        if mixed {
-            emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
-        }
-        body.push("mul.f32 %f_u0, %f_d0, %f_act;".into());
+        emit_swiglu_elem(&mut body, "%f_g0", "%f_u0", Some("%f_d0"), gate_dtype, mixed, spec.accurate);
         body.push(format!("add.u64 %rd_ptr, %rd_dg_row, {};", col_off(gate_dtype)));
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", gate_dtype);
         body.push(format!("add.u64 %rd_ptr, %rd_du_row, {};", col_off(up_dtype)));
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_u0", up_dtype);
     } else {
-        emit_gate_act_f32(&mut body, "%f_g0", "%f_act", None, GateActivation::Silu, spec.accurate);
-        emit_round_to_io_f32(&mut body, "%f_act", gate_dtype);
-        body.push("mul.f32 %f_g0, %f_act, %f_u0;".into());
+        emit_swiglu_elem(&mut body, "%f_g0", "%f_u0", None, gate_dtype, mixed, spec.accurate);
         body.push(format!("add.u64 %rd_ptr, %rd_out_row, {};", col_off(out_dtype)));
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", out_dtype);
     }
-    body.push(format!("add.u32 %r_col, %r_col, {stride};"));
+    body.push(format!("add.u64 %rd_col, %rd_col, {stride};"));
     body.push("bra L_tail;".into());
 
     body.push("L_exit:".into());
@@ -460,7 +497,7 @@ pub fn emit_swiglu_ptx_with_facts(
         ),
         PtxRegDecl::named(
             PtxType::U32,
-            &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_vcol", "%r_align", "%r_align8", "%r_cvt"],
+            &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_vcol", "%r_align", "%r_align8", "%r_cvt"],
         ),
         PtxRegDecl::named(
             PtxType::U64,
@@ -468,13 +505,21 @@ pub fn emit_swiglu_ptx_with_facts(
                 "%rd_g", "%rd_u", "%rd_dy", "%rd_out", "%rd_dg", "%rd_du", "%rd_row_el",
                 "%rd_row_off4", "%rd_row_off2", "%rd_row2_off", "%rd_col_bytes", "%rd_g_row",
                 "%rd_u_row", "%rd_dy_row", "%rd_out_row", "%rd_dg_row", "%rd_du_row", "%rd_or",
-                "%rd_or8", "%rd_coff4", "%rd_coff2", "%rd_ptr",
+                "%rd_or8", "%rd_cols", "%rd_vcol", "%rd_tid", "%rd_col", "%rd_coff4", "%rd_coff2",
+                "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3", "%b_cvt"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_vec", "%p_vec8", "%p_sig_zero", "%p_swap"]),
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &[
+                "%p_oob", "%p_done", "%p_vec", "%p_vec8", "%p_sig_zero", "%p_lt_inf",
+                "%p_ge_tiny", "%p_keep", "%p_p0", "%p_once_norm", "%p_sc_norm", "%p_f0",
+                "%p_nz", "%p_join",
+            ],
+        ),
     ];
 
     finalize_planned_row_kernel(

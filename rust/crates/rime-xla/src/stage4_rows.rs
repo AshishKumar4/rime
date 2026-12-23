@@ -603,17 +603,21 @@ impl Stage4RowsPlan {
             Self::Swiglu { spec } => {
                 out.push(2);
                 out.push(io_dtype_to_u8(spec.io_dtype));
-                out.push(io_dtype_to_u8(spec.up_dtype));
                 out.push(match spec.layout {
                     SwigluLayout::Apart => 0,
                     SwigluLayout::Packed => 1,
                 });
+                let mixed = spec.is_mixed();
                 let flags: u8 = u8::from(spec.backward)
                     | (u8::from(spec.accurate) << 1)
-                    | (u8::from(spec.uses_pdl) << 2);
+                    | (u8::from(spec.uses_pdl) << 2)
+                    | (u8::from(mixed) << 3);
                 out.push(flags);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+                if mixed {
+                    out.push(io_dtype_to_u8(spec.up_dtype));
+                }
             }
             Self::MhcCollapsedNorm { spec, eps_bits } => {
                 out.push(3);
@@ -895,18 +899,34 @@ impl Stage4RowsPlan {
             }
             2 => {
                 let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-                let up_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let layout = match cur.read_u8()? {
                     0 => SwigluLayout::Apart,
                     1 => SwigluLayout::Packed,
                     v => return Err(XlaError::Wire(format!("unknown SwigluLayout {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 3) != 0 {
+                if (flags >> 4) != 0 {
                     return Err(XlaError::Wire(format!("unknown Swiglu flags {flags:#x}")));
                 }
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
+                let has_mixed_up = (flags & (1 << 3)) != 0;
+                let up_dtype = if has_mixed_up {
+                    let dt = io_dtype_from_u8(cur.read_u8()?)?;
+                    if dt == io_dtype {
+                        return Err(XlaError::Wire(
+                            "non-canonical Swiglu mixed flag with equal up_dtype".into(),
+                        ));
+                    }
+                    if matches!(layout, SwigluLayout::Packed) {
+                        return Err(XlaError::Wire(
+                            "Swiglu packed layout cannot carry mixed up_dtype".into(),
+                        ));
+                    }
+                    dt
+                } else {
+                    io_dtype
+                };
                 Self::Swiglu {
                     spec: SwigluSpec {
                         target_sm,
@@ -2105,6 +2125,39 @@ mod tests {
             has_inplace_accumulator: false,
         };
         assert!(matches!(plan_region(&bad_mixed_out), Ok(PlanOutcome::Declined(_))));
+        // Wire compatibility: same-dtype SwiGLU RXS4 tag 2 keeps its exact legacy byte layout
+        // (no mixed flag bit, no trailing up_dtype byte), while mixed sets bit 3 + trailing byte.
+        let same_plan = Stage4RowsPlan::Swiglu {
+            spec: SwigluSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: ReductionIoDType::Bf16,
+                layout: SwigluLayout::Apart,
+                backward: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 1024,
+            },
+        };
+        let mixed_plan = Stage4RowsPlan::Swiglu {
+            spec: SwigluSpec {
+                io_dtype: ReductionIoDType::F32,
+                up_dtype: ReductionIoDType::Bf16,
+                ..match same_plan {
+                    Stage4RowsPlan::Swiglu { spec } => spec,
+                    _ => unreachable!(),
+                }
+            },
+        };
+        let same_bytes = same_plan.encode(232_448, 160).unwrap();
+        let mixed_bytes = mixed_plan.encode(232_448, 160).unwrap();
+        assert_eq!(mixed_bytes.len(), same_bytes.len() + 1);
+        assert_eq!(Stage4RowsPlan::decode(&same_bytes).unwrap(), (same_plan, 232_448, 160));
+        assert_eq!(Stage4RowsPlan::decode(&mixed_bytes).unwrap(), (mixed_plan, 232_448, 160));
+        let mut bad_noncanon = mixed_bytes;
+        *bad_noncanon.last_mut().unwrap() = io_dtype_to_u8(ReductionIoDType::F32);
+        assert!(Stage4RowsPlan::decode(&bad_noncanon).is_err());
 
         // 3. Sinkhorn forward (F32 [64, 16] -> [64, 16], dim=4, iters=20)
         let sinkhorn = plan_and_compile(

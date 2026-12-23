@@ -342,7 +342,8 @@ pub fn emit_round_to_io_f32(body: &mut Vec<String>, reg_f32: &str, io_dtype: Red
 }
 
 /// Emits `sigmoid(x)` or `silu(x)` into `act_out` and optionally its derivative into `slope_out`.
-/// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x <= -88.0` -> `0.0` (no NaN at `-inf`).
+/// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x == -inf` / `x == +inf`
+/// against `inf * 0` NaNs without zeroing finite subnormal results such as `x = -88.0`.
 pub fn emit_gate_act_f32(
     body: &mut Vec<String>,
     x_reg: &str,
@@ -351,7 +352,7 @@ pub fn emit_gate_act_f32(
     act: GateActivation,
     accurate: bool,
 ) {
-    body.push(format!("setp.le.f32 %p_sig_zero, {x_reg}, 0fc2b00000;"));
+    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0fff800000;"));
     body.push(format!("neg.f32 %f_sig_tmp, {x_reg};"));
     body.push("mul.f32 %f_sig_tmp, %f_sig_tmp, 0f3fb8aa3b;".into()); // log2(e)
     if accurate {
@@ -370,7 +371,7 @@ pub fn emit_gate_act_f32(
             if let Some(s_out) = slope_out {
                 if accurate {
                     // Accurate `s(x) * s(-x)` avoids catastrophic `1 - s(x) == 0` cancellation for `x >= 16`.
-                    body.push(format!("setp.ge.f32 %p_sig_zero, {x_reg}, 0f42b00000;"));
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0f7f800000;"));
                     body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, 0f3fb8aa3b;"));
                     body.push("ex2.approx.f32 %f_one_m_sig, %f_one_m_sig;".into());
                     body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
@@ -390,8 +391,8 @@ pub fn emit_gate_act_f32(
             ));
             if let Some(s_out) = slope_out {
                 if accurate {
-                    // Accurate `s(x) * (1 + x * s(-x))` with `x >= 88` guard preventing `inf * 0` NaN.
-                    body.push(format!("setp.ge.f32 %p_sig_zero, {x_reg}, 0f42b00000;"));
+                    // Accurate `s(x) * (1 + x * s(-x))` with `±inf` guards preventing `inf * 0` NaN.
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0f7f800000;"));
                     body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, 0f3fb8aa3b;"));
                     body.push("ex2.approx.f32 %f_one_m_sig, %f_one_m_sig;".into());
                     body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
@@ -401,7 +402,7 @@ pub fn emit_gate_act_f32(
                     body.push("selp.f32 %f_one_m_sig, 0f00000000, %f_one_m_sig, %p_sig_zero;".into());
                     body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
                     body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
-                    body.push(format!("setp.le.f32 %p_sig_zero, {x_reg}, 0fc2b00000;"));
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0fff800000;"));
                     body.push(format!(
                         "selp.f32 {s_out}, 0f00000000, {s_out}, %p_sig_zero;"
                     ));
@@ -413,6 +414,10 @@ pub fn emit_gate_act_f32(
                     body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
                     body.push(format!(
                         "selp.f32 {s_out}, 0f00000000, {s_out}, %p_sig_zero;"
+                    ));
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0f7f800000;"));
+                    body.push(format!(
+                        "selp.f32 {s_out}, 0f3f800000, {s_out}, %p_sig_zero;"
                     ));
                 }
             }

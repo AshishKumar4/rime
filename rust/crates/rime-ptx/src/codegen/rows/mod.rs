@@ -2524,11 +2524,7 @@ mod tests {
                     .collect(),
             }
         };
-        let to_buf_dt = |dt: ReductionIoDType| match dt {
-            ReductionIoDType::F32 => BufferDType::F32,
-            ReductionIoDType::Bf16 => BufferDType::Bf16,
-            ReductionIoDType::F16 => BufferDType::F16,
-        };
+        let to_buf_dt = crate::codegen::rows::primitives::io_to_buffer_dtype;
 
         assert_eq!(
             emit_swiglu_ptx(SwigluSpec {
@@ -2843,5 +2839,98 @@ mod tests {
         for &v in &read_bf16s(&s_res.buffers[4]) {
             assert_eq!(v, exp_unrounded, "same-dtype (bf16,bf16) du must keep f32 silu");
         }
+
+        // 4. Pin accurate range-protection witnesses:
+        //    (a) underflow-protected dgate: BF16 gate=-40, F32 up=2^120, F32 dy=2^-120 -> finite ~-1.66e-16;
+        //    (b) overflow-protected dgate (row 15166): gate=0, up=2, dy=2^127 -> 2^127;
+        //    (c) join-path dgate: gate=2, up=0, dy=2^127 -> 0.0 (no inf*0 NaN);
+        //    (d) finite gate=-88 accurate forward with up=2^120 -> ~-0.7082, while gate=-inf -> 0.0.
+        let acc_bwd_bf16_f32 = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::F32,
+            layout: SwigluLayout::Apart,
+            backward: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let u2_120 = 2.0f32.powi(120);
+        let u2_m120 = 2.0f32.powi(-120);
+        let u2_127 = 2.0f32.powi(127);
+        let edge_bwd = run_ptx_grid(
+            &acc_bwd_bf16_f32.ptx_text,
+            [1, 1],
+            acc_bwd_bf16_f32.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_dgate", ParamVal::Buf(3)),
+                ("p_dup", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[-40.0, 0.0, 2.0, f32::NEG_INFINITY]),
+                f32_bytes(&[u2_120, 2.0, 0.0, 1.0]),
+                f32_bytes(&[u2_m120, u2_127, u2_127, 1.0]),
+                vec![0u8; 8],
+                vec![0u8; 16],
+            ],
+        );
+        let edge_dg = read_bf16s(&edge_bwd.buffers[3]);
+        let g40 = -40.0f64;
+        let s40 = 1.0 / (1.0 + (-g40).exp());
+        let exp_dg40 = bf16_to_f32(f32_to_bf16((s40 * (1.0 + g40 * (1.0 - s40))) as f32));
+        assert!(edge_dg[0] != 0.0 && edge_dg[0].is_finite(), "dgate(-40) must not underflow to 0: {}", edge_dg[0]);
+        assert!((edge_dg[0] - exp_dg40).abs() <= 2e-2 * exp_dg40.abs(), "dgate(-40): got {} exp {exp_dg40}", edge_dg[0]);
+        assert_eq!(edge_dg[1], u2_127, "row 15166 overflow-safe dgate");
+        assert_eq!(edge_dg[2], 0.0, "join path zero up * large dy must stay 0.0, not NaN");
+        assert_eq!(edge_dg[3], 0.0, "-inf gate dgate must stay 0.0, not NaN");
+
+        let acc_fwd_bf16_f32 = emit_swiglu_ptx(SwigluSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::F32,
+            layout: SwigluLayout::Apart,
+            backward: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 4,
+        })
+        .unwrap();
+        let edge_fwd = run_ptx_grid(
+            &acc_fwd_bf16_f32.ptx_text,
+            [1, 1],
+            acc_fwd_bf16_f32.threads_per_block,
+            0,
+            &[
+                ("p_gate", ParamVal::Buf(0)),
+                ("p_up", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                bf16_bytes(&[-88.0, f32::NEG_INFINITY, 0.0, 2.0]),
+                f32_bytes(&[u2_120, u2_120, 1.0, 1.0]),
+                vec![0u8; 16],
+            ],
+        );
+        let edge_out = read_f32s(&edge_fwd.buffers[2]);
+        let g88 = -88.0f64;
+        let silu88_bf16 = bf16_to_f32(f32_to_bf16((g88 / (1.0 + (-g88).exp())) as f32));
+        let exp_out88 = silu88_bf16 * u2_120;
+        assert!(
+            (edge_out[0] - exp_out88).abs() <= 2e-2 * exp_out88.abs(),
+            "accurate fwd at gate=-88, up=2^120: got {} exp {exp_out88}",
+            edge_out[0]
+        );
+        assert_eq!(edge_out[1], 0.0, "-inf gate forward must stay 0.0, not NaN");
     }
 }
