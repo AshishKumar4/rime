@@ -2,7 +2,9 @@
 //! family's registers (`emit`), in registers of the program's own which its kernel has declared where it is
 //! certified (`declared`), each output an FP32 register the family stores as its output's type.
 
-use super::{Axis, Binary, Compare, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value};
+use super::{
+    Axis, Binary, Bits, Compare, Convert, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value,
+};
 use crate::codegen::inst::{PtxStmt, Reg};
 use crate::codegen::ir::{PtxKernel, PtxRegDecl, PtxType};
 
@@ -56,9 +58,11 @@ const B_SIDE_ADDRESS: &str = "%hkb";
 pub const KEPT: &str = "%hkc";
 /// A pair of halves as one word, the type `cvt` packs FP8 pairs to and from.
 const PAIR: &str = "%hkw";
+/// A program's unsigned values (`Kind::U32`).
+const INTEGER: &str = "%hki";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 13] = [
+const BANKS: [(&str, PtxType); 14] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -72,6 +76,7 @@ const BANKS: [(&str, PtxType); 13] = [
     (B_SIDE_ADDRESS, PtxType::U64),
     (KEPT, PtxType::F32),
     (PAIR, PtxType::B32),
+    (INTEGER, PtxType::U32),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body
@@ -110,6 +115,7 @@ fn value(program: &Program, at: Value) -> String {
     match program.kind(at) {
         Kind::F32 => format!("{VALUE}{}", at.index()),
         Kind::Pred => format!("{PREDICATE}{}", at.index()),
+        Kind::U32 => format!("{INTEGER}{}", at.index()),
     }
 }
 
@@ -135,11 +141,7 @@ pub fn emit(
     if site.sides.len() < program.sides().len() {
         return Err(SiteError::Sides);
     }
-    let groups = program.sides().iter().any(|side| side.index.group)
-        || program
-            .nodes()
-            .contains(&Node::Coordinate(Coordinate::Group));
-    if groups && site.group.is_none() {
+    if program.reads_group() && site.group.is_none() {
         return Err(SiteError::Group);
     }
     for (at, node) in program.nodes().iter().enumerate() {
@@ -147,7 +149,11 @@ pub fn emit(
         let of = |operand: Value| value(program, operand);
         match *node {
             Node::Lane(lane) => {
-                body.push(format!("mov.f32 {dst}, {};", site.lanes[usize::from(lane)]))
+                let source = site.lanes[usize::from(lane)];
+                body.push(match program.lane_kind(lane) {
+                    Kind::U32 => format!("mov.b32 {dst}, {source};"),
+                    Kind::F32 | Kind::Pred => format!("mov.f32 {dst}, {source};"),
+                });
             }
             Node::Side(side) => emit_side(body, program, site, side, &dst),
             Node::Coordinate(coordinate) => {
@@ -159,7 +165,34 @@ pub fn emit(
                 body.push(format!("mov.u32 {INDEX}0, {source};"));
                 body.push(format!("cvt.rn.f32.u32 {dst}, {INDEX}0;"));
             }
+            Node::Index(coordinate) => {
+                let source = match coordinate {
+                    Coordinate::Row => site.row,
+                    Coordinate::Col => site.col,
+                    Coordinate::Group => site.group.unwrap_or("0"),
+                };
+                body.push(format!("mov.u32 {dst}, {source};"));
+            }
             Node::Constant(bits) => body.push(format!("mov.f32 {dst}, 0f{bits:08X};")),
+            Node::Integer(bits) => body.push(format!("mov.u32 {dst}, 0x{bits:08X};")),
+            Node::Bits(op, a, b) => {
+                let op = match op {
+                    Bits::And => "and.b32",
+                    Bits::Or => "or.b32",
+                    Bits::Xor => "xor.b32",
+                    Bits::Shl => "shl.b32",
+                    Bits::Shr => "shr.u32",
+                    Bits::Add => "add.u32",
+                    Bits::Sub => "sub.u32",
+                    Bits::Mul => "mul.lo.u32",
+                };
+                body.push(format!("{op} {dst}, {}, {};", of(a), of(b)));
+            }
+            Node::Convert(op, a) => body.push(match op {
+                Convert::ToF32 => format!("cvt.rn.f32.u32 {dst}, {};", of(a)),
+                Convert::ToU32 => format!("cvt.rzi.u32.f32 {dst}, {};", of(a)),
+                Convert::FromBits | Convert::ToBits => format!("mov.b32 {dst}, {};", of(a)),
+            }),
             Node::Unary(op, a) => emit_unary(body, op, &of(a), &dst, site.accurate),
             Node::Binary(op, a, b) => {
                 let (a, b) = (of(a), of(b));
@@ -180,15 +213,18 @@ pub fn emit(
                 body.push(line);
             }
             Node::Compare(op, a, b) => {
+                let unsigned = program.kind(a) == Kind::U32;
                 let test = match op {
                     Compare::Lt => "lt",
                     Compare::Le => "le",
                     Compare::Gt => "gt",
                     Compare::Ge => "ge",
                     Compare::Eq => "eq",
+                    Compare::Ne if unsigned => "ne",
                     Compare::Ne => "neu",
                 };
-                body.push(format!("setp.{test}.f32 {dst}, {}, {};", of(a), of(b)));
+                let ty = if unsigned { "u32" } else { "f32" };
+                body.push(format!("setp.{test}.{ty} {dst}, {}, {};", of(a), of(b)));
             }
             Node::Logic(op, a, b) => {
                 let op = match op {
@@ -199,7 +235,8 @@ pub fn emit(
             }
             Node::Not(a) => body.push(format!("not.pred {dst}, {};", of(a))),
             Node::Select(p, a, b) => {
-                body.push(format!("selp.f32 {dst}, {}, {}, {};", of(a), of(b), of(p)))
+                let ty = if program.kind(a) == Kind::U32 { "b32" } else { "f32" };
+                body.push(format!("selp.{ty} {dst}, {}, {}, {};", of(a), of(b), of(p)))
             }
             Node::Round(dtype, a) => emit_round(body, dtype, &of(a), &dst),
         }
@@ -211,34 +248,43 @@ pub fn emit(
         .collect())
 }
 
+/// A run's place: the runs of `span` over `extent` and the element's, `ceil(extent / span)` and `coordinate / span`
+/// (`{INDEX}1`, `{INDEX}2`).
+fn emit_run(body: &mut Vec<String>, coordinate: &str, extent: &str, span: u16) {
+    body.push(format!("mov.u32 {INDEX}1, {extent};"));
+    if span == 1 {
+        body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
+        return;
+    }
+    body.push(format!("rem.u32 {INDEX}2, {INDEX}1, {span};"));
+    body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
+    body.push(format!("setp.ne.u32 {SCRATCH_PREDICATE}0, {INDEX}2, 0;"));
+    body.push(format!("selp.u32 {INDEX}2, 1, 0, {SCRATCH_PREDICATE}0;"));
+    body.push(format!("add.u32 {INDEX}1, {INDEX}1, {INDEX}2;"));
+    body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
+}
+
 /// `dst`, the side operand's value of the element: its place over the axes it spans, outermost first
-/// (`[group, row / span, col / span]`), each a run of `span` coordinates, then its load as its type.
+/// (`[group, row / span, col / span]`, a member's run then its place in the run), then its load as its type.
 fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u8, dst: &str) {
     let laid = program.sides()[usize::from(side)];
-    // Its place, `[group, row / span, col / span]` laid row-major, in 64 bits: a side spans any extent.
+    // Its place, laid row-major, in 64 bits: a side spans any extent. Each dimension's extent and the element's
+    // place along it are `{INDEX}1` and `{INDEX}2`.
     let at = format!("{ADDRESS}0");
     body.push(format!("mov.u32 {INDEX}0, {};", if laid.index.group { site.group.unwrap_or("0") } else { "0" }));
     body.push(format!("cvt.u64.u32 {at}, {INDEX}0;"));
+    let inner = |body: &mut Vec<String>| {
+        body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+        body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
+        body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
+    };
     for (axis, coordinate, extent) in [
         (laid.index.row, site.row, site.rows),
         (laid.index.col, site.col, site.cols),
     ] {
         match axis {
             Axis::Broadcast => continue,
-            // Its runs over the extent, and the element's run: `ceil(extent / span)` and `coordinate / span`.
-            Axis::Block(1) => {
-                body.push(format!("mov.u32 {INDEX}1, {extent};"));
-                body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
-            }
-            Axis::Block(span) => {
-                body.push(format!("mov.u32 {INDEX}1, {extent};"));
-                body.push(format!("rem.u32 {INDEX}2, {INDEX}1, {span};"));
-                body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
-                body.push(format!("setp.ne.u32 {SCRATCH_PREDICATE}0, {INDEX}2, 0;"));
-                body.push(format!("selp.u32 {INDEX}2, 1, 0, {SCRATCH_PREDICATE}0;"));
-                body.push(format!("add.u32 {INDEX}1, {INDEX}1, {INDEX}2;"));
-                body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
-            }
+            Axis::Block(span) | Axis::Member { span, .. } => emit_run(body, coordinate, extent, span),
             // Its period, and the element's place in it: `coordinate % period`.
             Axis::Periodic(period) => {
                 body.push(format!("mov.u32 {INDEX}1, {period};"));
@@ -249,9 +295,12 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
                 }
             }
         }
-        body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
-        body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
-        body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
+        inner(body);
+        if let Axis::Member { at: member, count, .. } = axis {
+            body.push(format!("mov.u32 {INDEX}1, {count};"));
+            body.push(format!("mov.u32 {INDEX}2, {member};"));
+            inner(body);
+        }
     }
     body.push(format!("mul.lo.u64 {at}, {at}, {};", laid.dtype.bytes()));
     body.push(format!("add.u64 {at}, {at}, {};", site.sides[usize::from(side)]));
@@ -259,30 +308,38 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
 }
 
 /// `dst`, the value of `dtype` at the global address in `address`, as a program reads it: an FP32 value widened
-/// from its type, a mask's predicate (`Dtype::kind`).
+/// from its type, a mask's predicate, or an unsigned value zero-extended (`Dtype::kind`).
 pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst: &str) {
+    emit_load_in(body, "global", dtype, address, dst);
+}
+
+/// [`emit_load`] from state space `space` (`global`, or `shared` where a kernel staged the value).
+pub(crate) fn emit_load_in(body: &mut Vec<String>, space: &str, dtype: Dtype, address: &str, dst: &str) {
     match dtype {
-        Dtype::F32 => body.push(format!("ld.global.f32 {dst}, [{address}];")),
+        Dtype::F32 => body.push(format!("ld.{space}.f32 {dst}, [{address}];")),
         Dtype::Bf16 => {
-            body.push(format!("ld.global.b16 {HALF}0, [{address}];"));
+            body.push(format!("ld.{space}.b16 {HALF}0, [{address}];"));
             body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));
         }
         Dtype::F16 => {
-            body.push(format!("ld.global.b16 {HALF}0, [{address}];"));
+            body.push(format!("ld.{space}.b16 {HALF}0, [{address}];"));
             body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
         }
         Dtype::F8E4M3 => {
-            body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::F8E5M2 => {
-            body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
+            // An E5M2 code is a half's upper byte.
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::Pred => {
-            body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
         }
+        Dtype::U8 => body.push(format!("ld.{space}.u8 {dst}, [{address}];")),
+        Dtype::U32 => body.push(format!("ld.{space}.u32 {dst}, [{address}];")),
     }
 }
 
@@ -320,8 +377,10 @@ fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
 /// `dst`, `a` rounded to nearest even in `dtype` (an FP8 type's largest where it is past it), read back.
 fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
-        // A mask's type no rounding takes (`Builder::round`).
-        Dtype::F32 | Dtype::Pred => body.push(format!("mov.f32 {dst}, {a};")),
+        // A mask's or an unsigned type, which no rounding takes (`Builder::round`).
+        Dtype::F32 | Dtype::Pred | Dtype::U8 | Dtype::U32 => {
+            body.push(format!("mov.f32 {dst}, {a};"));
+        }
         Dtype::Bf16 => {
             body.push(format!("cvt.rn.bf16.f32 {HALF}0, {a};"));
             body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));
@@ -692,5 +751,124 @@ mod tests {
         assert_eq!(&got[..4], &[10.0, 10.0, 20.0, 30.0]);
         assert!(got[4].is_nan());
         assert_eq!(got[5], 40.0);
+    }
+
+    #[test]
+    fn an_unsigned_program_decodes_packed_codes_bit_for_bit() {
+        // A BitNet b1.58 2-bit code as Dew decodes it (`formats.ternary_code_value`): nz = (c ^ c >> 1) & 1,
+        // neg = (c >> 1) & nz, its bits (neg << 31) | nz * 0x3f800000.
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let one = b.integer(1).unwrap();
+        let high = b.bits(Bits::Shr, code, one).unwrap();
+        let mixed = b.bits(Bits::Xor, code, high).unwrap();
+        let nz = b.bits(Bits::And, mixed, one).unwrap();
+        let neg = b.bits(Bits::And, high, nz).unwrap();
+        let thirty_one = b.integer(31).unwrap();
+        let sign = b.bits(Bits::Shl, neg, thirty_one).unwrap();
+        let unit = b.integer(0x3F80_0000).unwrap();
+        let magnitude = b.bits(Bits::Mul, nz, unit).unwrap();
+        let bits = b.bits(Bits::Or, sign, magnitude).unwrap();
+        let value = b.convert(Convert::FromBits, bits).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let ternary = b.finish().unwrap();
+        assert_eq!(Program::parse(&ternary.canonical()).unwrap(), ternary);
+        let codes: Vec<f32> = (0..4_u32).map(f32::from_bits).collect();
+        let bits_of = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        let got = run(&ternary, 1, 4, &codes, Vec::new(), false);
+        assert_eq!(bits_of(&got), bits_of(&[0.0, 1.0, -1.0, 0.0]));
+
+        // An E2M1 code by its fields, as the GEMV decodes one: the magnitude's exponent and mantissa, zero and
+        // one half where the magnitude is 0 or 1, its sign bit 3's; the selects and comparisons unsigned.
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let [one, seven, eight, twenty_two, twenty_three, twenty_eight, bias, zero] =
+            [1, 7, 8, 22, 23, 28, 126, 0].map(|value| b.integer(value).unwrap());
+        let magnitude = b.bits(Bits::And, code, seven).unwrap();
+        let sign = b.bits(Bits::And, code, eight).unwrap();
+        let sign = b.bits(Bits::Shl, sign, twenty_eight).unwrap();
+        let exponent = b.bits(Bits::Shr, magnitude, one).unwrap();
+        let exponent = b.bits(Bits::Add, exponent, bias).unwrap();
+        let exponent = b.bits(Bits::Shl, exponent, twenty_three).unwrap();
+        let mantissa = b.bits(Bits::And, magnitude, one).unwrap();
+        let mantissa = b.bits(Bits::Shl, mantissa, twenty_two).unwrap();
+        let normal = b.bits(Bits::Or, exponent, mantissa).unwrap();
+        let is_zero = b.compare(Compare::Eq, magnitude, zero).unwrap();
+        let half = b.integer(0x3F00_0000).unwrap();
+        let small = b.select(is_zero, zero, half).unwrap();
+        let below = b.compare(Compare::Le, magnitude, one).unwrap();
+        let unsigned = b.select(below, small, normal).unwrap();
+        let bits = b.bits(Bits::Or, unsigned, sign).unwrap();
+        let value = b.convert(Convert::FromBits, bits).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let e2m1 = b.finish().unwrap();
+        assert_eq!(Program::parse(&e2m1.canonical()).unwrap(), e2m1);
+        assert!(e2m1.canonical().starts_with("h1 l1 u0;"));
+        let codes: Vec<f32> = (0..16_u32).map(f32::from_bits).collect();
+        let got = run(&e2m1, 1, 16, &codes, Vec::new(), false);
+        let table = [0.0_f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let want: Vec<f32> = (0..16).map(|code| if code < 8 { table[code] } else { -table[code - 8] }).collect();
+        assert_eq!(bits_of(&got), bits_of(&want));
+
+        // A Bf16Window weight as Dew decodes it (`formats.window_bits`), its byte and 4-bit offset one lane
+        // (`byte | offset << 8`), its group's base and escape words three members of the group's 4-word meta
+        // record (`Axis::Member`), one buffer: a coded weight, signed zeros, and each of four escapes.
+        use crate::codegen::abi::DimConstraint;
+        use crate::codegen::hooks::Extent;
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let member = |at| Index { group: false, row: Axis::Broadcast, col: Axis::Member { span: 4, at, count: 4 } };
+        let [base, low, high] = [0, 1, 2].map(|at| b.side(Dtype::U32, member(at)).unwrap());
+        let [one, two, four, seven, eight, sixteen, byte_mask, mantissa_mask, sign_mask, zero] =
+            [1, 2, 4, 7, 8, 16, 0xFF, 0x7F, 0x80, 0].map(|value| b.integer(value).unwrap());
+        let byte = b.bits(Bits::And, code, byte_mask).unwrap();
+        let offset = b.bits(Bits::Shr, code, eight).unwrap();
+        let mantissa = b.bits(Bits::And, byte, mantissa_mask).unwrap();
+        let signed = b.bits(Bits::And, byte, sign_mask).unwrap();
+        let signed = b.bits(Bits::Shl, signed, eight).unwrap();
+        let exponent = b.bits(Bits::Add, base, offset).unwrap();
+        let exponent = b.bits(Bits::Sub, exponent, one).unwrap();
+        let exponent = b.bits(Bits::Shl, exponent, seven).unwrap();
+        let coded = b.bits(Bits::Or, signed, exponent).unwrap();
+        let coded = b.bits(Bits::Or, coded, mantissa).unwrap();
+        let first_pair = b.compare(Compare::Le, mantissa, two).unwrap();
+        let word = b.select(first_pair, low, high).unwrap();
+        let half = b.bits(Bits::Sub, mantissa, one).unwrap();
+        let half = b.bits(Bits::And, half, one).unwrap();
+        let half = b.bits(Bits::Shl, half, four).unwrap();
+        let escaped = b.bits(Bits::Shr, word, half).unwrap();
+        let has_escape = b.compare(Compare::Gt, mantissa, zero).unwrap();
+        let unwindowed = b.select(has_escape, escaped, signed).unwrap();
+        let windowed = b.compare(Compare::Gt, offset, zero).unwrap();
+        let held = b.select(windowed, coded, unwindowed).unwrap();
+        let bits = b.bits(Bits::Shl, held, sixteen).unwrap();
+        let value = b.convert(Convert::FromBits, bits).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let window = b.finish().unwrap();
+        assert_eq!(Program::parse(&window.canonical()).unwrap(), window);
+        let specs = window.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos).unwrap();
+        assert_eq!(specs[2].rank, Some(2));
+        assert_eq!(specs[2].dims[..2], [DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: 4 }, DimConstraint::Fixed(4)]);
+        // Two groups of four: base 120 then 1; escapes 0x11, 0x22, 0x33, 0x44, then 0x80, 0x8001, 0x7F, 0xFF.
+        let meta: Vec<u8> = [120_u32, 0x0022_0011, 0x0044_0033, 0, 1, 0x8001_0080, 0x00FF_007F, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let lanes: Vec<f32> = [0x785_u32, 0x00, 0x80, 0x02, 0x01, 0x03, 0x04, 0xF7F].map(f32::from_bits).to_vec();
+        let got = run(&window, 1, 8, &lanes, vec![meta.clone(), meta.clone(), meta], false);
+        let want = [0xBF05_u32, 0, 0x8000, 0x22, 0x80, 0x7F, 0xFF, 0x07FF].map(|held| f32::from_bits(held << 16));
+        assert_eq!(bits_of(&got), bits_of(&want));
+
+        // FP32 to unsigned and back: toward zero, clamped, NaN to zero; the column as an unsigned value.
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let truncated = b.convert(Convert::ToU32, x).unwrap();
+        let col = b.index(Coordinate::Col).unwrap();
+        let sum = b.bits(Bits::Add, truncated, col).unwrap();
+        let value = b.convert(Convert::ToF32, sum).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let program = b.finish().unwrap();
+        let got = run(&program, 1, 4, &[5.0e9, 3.7, -1.5, f32::NAN], Vec::new(), false);
+        assert_eq!(got, [4_294_967_296.0, 4.0, 2.0, 3.0]);
     }
 }
