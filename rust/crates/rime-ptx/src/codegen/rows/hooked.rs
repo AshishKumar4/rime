@@ -574,16 +574,15 @@ mod tests {
         ];
         validate_stage4_launch_against_abi(
             &kernel.formal_abi,
+            &bindings,
+            TargetSm::Sm90a,
             &args,
             &rets,
-            &bindings,
             [2, 1, 1],
             [kernel.threads_per_block, 1, 1],
             [1, 1, 1],
             kernel.smem_bytes,
-            &[],
-            &[],
-            &[],
+            None,
         )
         .unwrap();
 
@@ -690,7 +689,7 @@ mod tests {
                 facts,
             )
             .unwrap();
-            assert!(!fwd_k.params.iter().any(|p| p.name == "p_streams"));
+            assert!(!fwd_k.module.entry.params.iter().any(|p| p.name == "p_streams"));
         }
 
         // Backward with BOTH formed prologue AND S-lane AtOnce cotangent hook (Parted, Row, RowSums).
@@ -741,8 +740,8 @@ mod tests {
             facts,
         )
         .unwrap();
-        assert!(!bwd_k.params.iter().any(|p| p.name == "p_streams"));
-        assert!(!bwd_k.params.iter().any(|p| p.name == "p_dstreams"));
+        assert!(!bwd_k.module.entry.params.iter().any(|p| p.name == "p_streams"));
+        assert!(!bwd_k.module.entry.params.iter().any(|p| p.name == "p_dstreams"));
 
         let pre: Vec<f32> = (0..rows * streams).map(|i| 0.25 + 0.15 * (i as f32)).collect();
         let rates: Vec<f32> = (0..rows * streams).map(|i| 0.8 + 0.1 * (i as f32)).collect();

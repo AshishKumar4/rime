@@ -466,27 +466,7 @@ fn plan_mhc_collapsed_norm_inner(
     let mut scalar_rules = Vec::new();
     let mut ret_specs = Vec::new();
 
-    let (rows_ext, cols_ext, io_anchor_arg): (Extent, Extent, Option<u8>) = if hooks.formed.is_none() {
-        params.push(PtxParam { name: "p_streams".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(0));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [d_any, DimConstraint::MultipleOf(s_cnt), d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
-        params.push(PtxParam { name: "p_pre".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(1));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
-        (Extent::of(0, 0), Extent { arg: 0, dim: 1, div: s_u16 }, Some(0))
-    } else {
+    let (rows_ext, cols_ext, io_anchor_arg): (Extent, Extent, Option<u8>) = if let Some(formed) = hooks.formed {
         params.push(PtxParam { name: "p_pre".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(0));
         scalar_rules.push(ScalarParamRule::Any);
@@ -529,11 +509,31 @@ fn plan_mhc_collapsed_norm_inner(
             };
             let c_ext = declare_formed_sides_anchoring_cols(
                 &mut tables,
-                hooks.formed.unwrap(),
+                formed,
                 r_ext,
             )?;
             (r_ext, c_ext, None)
         }
+    } else {
+        params.push(PtxParam { name: "p_streams".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(0));
+        scalar_rules.push(ScalarParamRule::Any);
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: io_mask,
+            rank: Some(2),
+            dims: [d_any, DimConstraint::MultipleOf(s_cnt), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        params.push(PtxParam { name: "p_pre".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(1));
+        scalar_rules.push(ScalarParamRule::Any);
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(2),
+            dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        (Extent::of(0, 0), Extent { arg: 0, dim: 1, div: s_u16 }, Some(0))
     };
 
     let eq_r = rows_ext.whole();
