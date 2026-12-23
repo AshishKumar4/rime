@@ -6004,11 +6004,16 @@ mod tests {
         }
         let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
         nan_plse[0] = 1.0;
+        let plain = emit_decode_merge_ptx(merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeMerge,
+            ..dec_req
+        }))
+        .unwrap();
         let nan_mrg = run_ptx_grid(
-            &merge_k.ptx_text,
+            &plain.ptx_text,
             [(batch * hq) as u32, sq as u32],
-            merge_k.threads_per_block,
-            merge_k.smem_bytes,
+            plain.threads_per_block,
+            plain.smem_bytes,
             &[
                 ("p_po", ParamVal::Buf(0)),
                 ("p_plse", ParamVal::Buf(1)),
