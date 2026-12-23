@@ -663,6 +663,33 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 done = maker.resized(*value, *result).then_some(maker.nodes);
             }
+            ("stablehlo.reduce_precision", [value], [result]) => {
+                if shape(self, *value) != shape(self, *result) {
+                    return invalid(format!("{name} changes the shape of its operand"));
+                }
+                let bits = |name: &str| self.integer(op, name).map(|bits| u32::try_from(bits).unwrap_or(0));
+                let bits = (bits("exponent_bits")?, bits("mantissa_bits")?);
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                done = maker.cut(*value, bits, *result).then_some(maker.nodes);
+            }
+            ("stablehlo.select_and_scatter", [x, source, init], [result]) => {
+                let sizes = self.integers(op, "window_dimensions")?;
+                let windows = self.moves(op, sizes, ["window_strides", "base_dilations", "window_dilations"])?;
+                let [of, given, start] = [*x, *source, *init].map(|value| shape(self, value));
+                let to = windows.as_ref().filter(|windows| windows.size.len() == of.dims.len());
+                let to = to.and_then(|windows| windows.count(&of.dims));
+                let fits = to.is_some_and(|dims| given == Shape { element: of.element, dims });
+                let Some(windows) = windows.filter(|_| {
+                    fits && start == Shape::scalar(of.element) && shape(self, *result) == of
+                }) else {
+                    return invalid(format!("{name} has windows that do not fit its operands"));
+                };
+                if let Some(ways) = self.compares(op, 0).zip(self.combines(op, 1)) {
+                    let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                    maker.select_and_scatter([*x, *source, *init], &windows, ways, *result);
+                    done = Some(maker.nodes);
+                }
+            }
             ("stablehlo.reduce_window", operands, results) if operands.len() == 2 * results.len() && !results.is_empty() => {
                 let (inputs, inits) = operands.split_at(results.len());
                 let of = shape(self, inputs[0]);
@@ -683,7 +710,7 @@ impl Builder {
                 if let Some(other) = self.other_than_each(op) {
                     return Ok(vec![Node { op: Op::Unknown(format!("{name} by {other}")), ..node }]);
                 }
-                let by = self.combines(op).filter(|by| {
+                let by = self.combines(op, 0).filter(|by| {
                     self.splats.get(&inits[0]).is_some_and(|init| is_worth_nothing(of.element, *by, init))
                 });
                 let body = self.region(op, 0)?;
@@ -854,18 +881,7 @@ impl Builder {
                 Some(Op::Iota { dim: self.dim(op, "iota_dimension", out.dims.len())? })
             }
             ("compare", [a, b], [out]) => {
-                let Attr::Case(direction) = self.value(op, "comparison_direction")? else {
-                    return self.unfit(op, "comparison_direction");
-                };
-                let direction = match direction.as_str() {
-                    "EQ" => Compare::Eq,
-                    "NE" => Compare::Ne,
-                    "GE" => Compare::Ge,
-                    "GT" => Compare::Gt,
-                    "LE" => Compare::Le,
-                    "LT" => Compare::Lt,
-                    _ => return self.unfit(op, "comparison_direction"),
-                };
+                let direction = self.direction(op)?;
                 let order = self.attr(op, "compare_type").map(|attr| &self.module.attrs[attr]);
                 let total = matches!(order, Some(Attr::Case(order)) if order == "TOTALORDER");
                 let fits = a == b && *out == Shape { element: Element::Pred, dims: a.dims.clone() };
@@ -941,7 +957,7 @@ impl Builder {
             }
             ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
             ("scatter", [into, starts, updates], [to]) if into == to => {
-                let by = match (self.combines(op), self.is_second(op)) {
+                let by = match (self.combines(op, 0), self.is_second(op)) {
                     (_, true) => None,
                     (Some(by), _) => Some(by),
                     _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),
@@ -1248,12 +1264,9 @@ impl Builder {
         Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs, manual })
     }
 
-    /// The operation that combines two elements in the one body of `op`, if that is all it does.
-    fn combines(&self, op: OpId) -> Option<Binary> {
-        let [region] = &self.module.ops[op].regions[..] else {
-            return None;
-        };
-        let [block] = &region[..] else {
+    /// The one operation on two elements in body `nth` of `op`, if that is all it does, and whether it takes them in order.
+    fn on_two(&self, op: OpId, nth: usize) -> Option<(OpId, bool)> {
+        let [block] = &self.module.ops[op].regions.get(nth)?[..] else {
             return None;
         };
         let block = &self.module.blocks[*block];
@@ -1268,15 +1281,45 @@ impl Builder {
             }
             result = &op.results;
         }
-        let (one, last) = (&self.module.ops[one], &self.module.ops[last]);
-        let (by, _) = binary(one.name.strip_prefix("stablehlo.")?)?;
+        let mut operands = self.module.ops[one].operands.clone();
+        let in_order = operands == block.args;
+        operands.sort_unstable();
+        (operands == block.args && self.module.ops[last].operands == *result).then_some((one, in_order))
+    }
+
+    /// The operation that combines two elements in body `nth` of `op`, in whatever order, if that is all it does.
+    fn combines(&self, op: OpId, nth: usize) -> Option<Binary> {
+        let (one, _) = self.on_two(op, nth)?;
+        let (by, _) = binary(self.module.ops[one].name.strip_prefix("stablehlo.")?)?;
         let commutes = matches!(
             by,
             Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
         );
-        let mut operands = one.operands.clone();
-        operands.sort_unstable();
-        (commutes && operands == block.args && last.operands == *result).then_some(by)
+        commutes.then_some(by)
+    }
+
+    /// How body `nth` of `op` compares the first of two elements to the second, if that is all it does.
+    fn compares(&self, op: OpId, nth: usize) -> Option<Compare> {
+        let (one, _) = self.on_two(op, nth).filter(|(one, in_order)| {
+            *in_order && self.module.ops[*one].name == "stablehlo.compare"
+        })?;
+        let is_total = |attr: AttrId| matches!(&self.module.attrs[attr], Attr::Case(name) if name == "TOTALORDER");
+        self.direction(one).ok().filter(|_| !self.attr(one, "compare_type").is_some_and(is_total))
+    }
+
+    fn direction(&self, op: OpId) -> Result<Compare, Error> {
+        let Attr::Case(direction) = self.value(op, "comparison_direction")? else {
+            return self.unfit(op, "comparison_direction");
+        };
+        Ok(match direction.as_str() {
+            "EQ" => Compare::Eq,
+            "NE" => Compare::Ne,
+            "GE" => Compare::Ge,
+            "GT" => Compare::Gt,
+            "LE" => Compare::Le,
+            "LT" => Compare::Lt,
+            _ => return self.unfit(op, "comparison_direction"),
+        })
     }
 
     /// Whether the one body of `op` returns the second of its two arguments.
@@ -1339,7 +1382,7 @@ impl Builder {
         if self.replicas != 1 {
             return Ok(Some(Op::Unknown(format!("stablehlo.{name} among replicas"))));
         }
-        let reduction = matches!(name, "all_reduce" | "reduce_scatter").then(|| self.combines(op));
+        let reduction = matches!(name, "all_reduce" | "reduce_scatter").then(|| self.combines(op, 0));
         let Some(by) = reduction.unwrap_or(Some(Binary::Add)) else {
             let blocks = self.module.ops[op].regions.concat();
             let inside = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops);

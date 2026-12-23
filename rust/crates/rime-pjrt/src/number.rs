@@ -172,6 +172,15 @@ impl Element {
         Some(Layout { exponent, mantissa, infinite })
     }
 
+    /// How many bits the exponent and the mantissa of a float have that can be infinite.
+    pub(crate) const fn fields(self) -> Option<(u32, u32)> {
+        match self.layout() {
+            Some(Layout { exponent, mantissa, infinite: true }) => Some((exponent, mantissa)),
+            None if matches!(self, F64) => Some((11, 52)),
+            _ => None,
+        }
+    }
+
     /// Whether this crate can calculate with it.
     pub(crate) const fn is_number(self) -> bool {
         !matches!(self.class(), Class::Float) || matches!(self, F64) || self.layout().is_some()
