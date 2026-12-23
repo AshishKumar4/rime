@@ -15,6 +15,9 @@ on:
       - ".github/workflows/site.yml"
       - "README.md"
       - "docs/**"
+  # Every platform every night, as on a release's tag; a push to main builds Linux's tests and packages alone.
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       full_matrix:
@@ -41,12 +44,13 @@ on:
 permissions:
   contents: read
 
-# The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to about eight:
-# a run of main takes eight at most, and then the runtime's three; a branch's takes four. Each branch's runs are apart
-# from every other branch's. A run of one job is apart from runs of all, so it ends none of them; a release's
-# run is apart from all.
+# The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few: a
+# run of main takes six (Linux's tests and packages beside Verus, Miri, Kani and Lean), and then the runtime's three; a
+# branch's takes four; a release's tag and the nightly run, every platform's eight. Each branch's runs are apart from
+# every other branch's. A run of one job is apart from runs of all, so it ends none of them; a release's run and the
+# nightly one are apart from all.
 concurrency:
-  group: ${{ startsWith(github.ref, 'refs/tags/v') && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule') && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
   # A run of main that has started finishes, the newest commit's waiting behind it in place of any older one: a main that
   # moves faster than its matrix runs still has every run it starts finish. A newer run of a branch ends an older one.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -64,7 +68,7 @@ jobs:
       # With Verus, Miri, Kani and Lean, eight of the account's jobs at most.
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"all"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || github.event_name == 'schedule' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"all"}]' || github.ref == 'refs/heads/main' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
