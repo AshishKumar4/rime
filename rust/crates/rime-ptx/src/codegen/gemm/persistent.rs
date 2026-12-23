@@ -896,7 +896,7 @@ fn build_stage4_hopper_wgmma(
         body.push("L_PROD_SETTLE:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         walk(&mut body, "SETTLE", true, &|body| {
-            staging.emit_settle(body, "%r_sbase", "%r_tid", Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" });
+            staging.emit_settle(body, "%r_sbase", "%r_tid", Some(Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" }));
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
         });
     }

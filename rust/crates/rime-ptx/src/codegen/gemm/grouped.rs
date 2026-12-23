@@ -1022,7 +1022,7 @@ fn build_gmm_hopper(
                 body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
             }
             if !staging.is_empty() {
-                staging.emit_settle(body, "%r_sbase", "%r_tid", Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" });
+                staging.emit_settle(body, "%r_sbase", "%r_tid", Some(Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" }));
                 body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
             }
         });

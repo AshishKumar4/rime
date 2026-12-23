@@ -1917,7 +1917,7 @@ fn build_ws_tcgen05_kernel(
         }
         if !staging.is_empty() {
             let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
-            staging.emit_settle(&mut body, "%r_sbase", "%r_tid", coords);
+            staging.emit_settle(&mut body, "%r_sbase", "%r_tid", Some(coords));
         }
         if is_block_scaled_in {
             let a_lim_reg = if is_gmm { "%r_gend" } else { "%r_M" };

@@ -931,18 +931,22 @@ impl<'a> Staging<'a> {
     /// the rows to their place, through their programs where read through one (at `coords`), shows them to the tensor
     /// cores, and gives the raw slot back. The stage's number times 8 is in `%r_boff`. The caller then arrives at the
     /// stage's barrier, each thread.
-    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Coords<'_>) {
+    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         for (rows, settle) in &self.operands {
-            match (*settle, rows.read) {
-                (Settle::Rows(place), None) => rows.emit_settle(body, stage, thread, place),
-                (Settle::Rows(place), Some(read)) => {
+            match (*settle, rows.read, coords) {
+                (Settle::Rows(place), None, _) => rows.emit_settle(body, stage, thread, place),
+                (Settle::Rows(place), Some(read), Some(coords)) => {
                     rows.emit_settle_read(body, stage, thread, place, read, self.dtype, coords, self.k);
                 }
-                (Settle::Transposed(place), None) => {
+                // A kernel staging an operand read through a program names where its elements lie.
+                (Settle::Rows(_), Some(_), None) => {
+                    defect(body, "a GEMM operand read through a program, staged where no coordinates are given");
+                }
+                (Settle::Transposed(place), None, _) => {
                     rows.emit_transpose(body, stage, thread, place, self.elem_bytes());
                 }
                 // A B the tensor cores read only as K-minor, which lies N-minor and is read through a program.
-                (Settle::Transposed(_), Some(_)) => defect(
+                (Settle::Transposed(_), Some(_), _) => defect(
                     body,
                     "a GEMM operand read through a program and transposed into its stage, which threads do not yet run",
                 ),
@@ -1017,7 +1021,7 @@ mod tests {
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_on, [%r_raw_bars], 0;".into());
         body.push("@!%p_on bra L_MOVE;".into());
         body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-        staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid", Coords { step: "%r_step", b_col: "%r_col", half: "%r_half" });
+        staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid", Some(Coords { step: "%r_step", b_col: "%r_col", half: "%r_half" }));
         body.push("L_DONE:".into());
         body.push("bar.sync 0;".into());
         body.push("mov.u32 %r_at, %r_tid;".into());
