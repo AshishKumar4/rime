@@ -522,6 +522,94 @@ pub fn emit_attention_ptx_with_facts(
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, formal_abi)
 }
 
+/// Emits `rime.attention_delta` for the backward `spec`: each query row's `D = rowsum(dO ∘ O)`, plus the call's other
+/// terms (`terms`: `-dlse * log2(e)` and a carried state's share, `f32` in the statistics' layout) where it passes them,
+/// formed by that backward's own `dP` product so that a row whose softmax one key holds has `D` bitwise that key's `dP`.
+/// Operands: the backward's queries, keys and values (unless the keys hold them), which plan its tiles, then `dO` (the
+/// backward's dtype), `O` (`f32`) and the terms; result: `D` (`f32`, the statistics' layout).
+pub fn emit_attention_delta_ptx(
+    spec: &AttentionCodegenSpec,
+    terms: bool,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    use crate::codegen::abi::{DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule, ScalarParamRule, dtype_bit, mma_dtype_mask};
+    use crate::codegen::tma::BufferDType;
+
+    if spec.direction != AttentionDirection::BackwardDkvDq {
+        return Err(AttentionPlanError::InvalidDimensions.into());
+    }
+    let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
+    let (kernel, smem_bytes, tmem_columns) = bwd::build_attention_delta_kernel(spec, family, terms);
+    let tokens = spec.surface.layout == AttentionLayout::Bshd;
+    let heads = spec.surface.heads;
+    let buffer = |dtype_mask: u16, dims: &[Dim]| {
+        let mut all = [Dim::AnyPos; 5];
+        all[..dims.len()].copy_from_slice(dims);
+        FormalBufferSpec { dtype_mask, rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
+    };
+    let rows = |dtype_mask: u16, first: Dim| {
+        if tokens {
+            buffer(dtype_mask, &[first, Dim::AnyPos, Dim::LogicalFixed(heads), Dim::LogicalFixed(spec.value_dim)])
+        } else {
+            buffer(dtype_mask, &[first, Dim::AnyPos, Dim::LogicalFixed(spec.value_dim)])
+        }
+    };
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let in_mask = mma_dtype_mask(spec.dtype);
+    let rank = if tokens { 4 } else { 3 };
+    let mut args = vec![buffer(in_mask, &[Dim::AnyPos; 4][..rank]); 2 + usize::from(!spec.surface.values_in_key)];
+    let do_at = args.len() as u8;
+    let at = |dim: u8| Dim::EqArgDim { arg: do_at, dim };
+    args.push(rows(in_mask, if tokens { Dim::AnyPos } else { Dim::MultipleOf(heads) }));
+    args.push(if tokens { buffer(f32_mask, &[at(0), at(1), at(2), at(3)]) } else { buffer(f32_mask, &[at(0), at(1), at(2)]) });
+    let stats = if tokens { buffer(f32_mask, &[at(0), Dim::Fixed(heads), at(1)]) } else { buffer(f32_mask, &[at(0), at(1)]) };
+    if terms {
+        args.push(stats);
+    }
+    let mut roles: Vec<Role> = (0..args.len() as u8).map(Role::DeviceArg).collect();
+    roles.extend([Role::DeviceRet(0), Role::ScalarU32]);
+    let formal_abi = FormalKernelAbi {
+        param_roles: roles,
+        scalar_rules: vec![ScalarParamRule::Any; args.len() + 1].into_iter().chain([ScalarParamRule::EqArgDim { arg: do_at, dim: 1 }]).collect(),
+        tma_expectations: Vec::new(),
+        arg_specs: args,
+        ret_specs: vec![stats],
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [128, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::CeilDivArgDim { arg: do_at, dim: 1, div: spec.block_q, mul: 1 },
+            GridDimRule::EqArgDim { arg: do_at, dim: 0 },
+            GridDimRule::Fixed(if tokens { heads } else { 1 }),
+        ],
+        smem_bytes,
+        subbyte_fp4: false,
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.dtype,
+        tile_m: spec.block_q,
+        tile_n: spec.block_kv,
+        tile_k: spec.value_dim,
+        stages: 1,
+        smem_bytes,
+        tmem_columns,
+        threads_per_block: 128,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: true,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: spec.uses_pdl,
+    };
+    let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
+    certify_kernel(Emitter::AttentionBackward, facts, plan, tmem_columns, kernel, formal_abi)
+}
+
 fn build_attention_formal_abi(
     spec: &AttentionCodegenSpec,
     plan: &LegalizedIsaPlan,
