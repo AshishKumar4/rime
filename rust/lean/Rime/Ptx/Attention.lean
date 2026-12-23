@@ -107,9 +107,10 @@ def walksOneTile (is_bwd : Bool) (mask : codegen.attention.AttentionMask) (bq bk
 
 /-- The tensor-memory columns of a Blackwell backward CTA (`backward_columns`): `dK` (`hd`), `dV` (`dv`) and a tail for
 the scores, `dP` and `dQ`; where they pass 512, each tile of keys takes two CTAs, either with its gradient and the tail
-past the wider; the tail alone without the keys' gradients (`keys`). -/
-def prefillBwdCols (bkv hd dv : Nat) (keys : Bool) : Nat :=
-  if keys = false then max bkv hd
+past the wider; the tail alone without the keys' gradients (`keys`), and the scores and `dP` alone without the queries'
+(`queries`, a delta call). -/
+def prefillBwdCols (bkv hd dv : Nat) (keys queries : Bool) : Nat :=
+  if keys = false then (if queries then max bkv hd else bkv)
   else if hd + dv + max bkv hd ≤ 512 then hd + dv + max bkv hd else max hd dv + max bkv hd
 
 /-- Whether each tile of keys of a Blackwell backward takes two CTAs (`splits_key_tile`): the keys' and values' gradients
@@ -646,7 +647,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
       ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧
-      prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val true ≤ p.tmem_columns.val))
+      prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val true true ≤ p.tmem_columns.val))
 
 @[step]
 private theorem check_attention_request_spec
@@ -1142,11 +1143,11 @@ private theorem splits_key_tile_spec (block_kv head_dim value_dim : Std.U32) (ke
     constructor <;> intro h <;> scalar_tac
 
 @[step]
-private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (key_grads : Bool) :
-    codegen.attention.plan.backward_columns block_kv head_dim value_dim key_grads ⦃ o =>
+private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (key_grads query_grads : Bool) :
+    codegen.attention.plan.backward_columns block_kv head_dim value_dim key_grads query_grads ⦃ o =>
       match o with
       | none => True
-      | some p => p.1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val key_grads ⦄ := by
+      | some p => p.1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val key_grads query_grads ⦄ := by
   unfold codegen.attention.plan.backward_columns
   have htail :
       (if block_kv ≥ head_dim then ok block_kv else ok head_dim) ⦃ t =>
@@ -1161,11 +1162,7 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
   apply WP.spec_bind htail
   intro tail htv
   cases key_grads
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    show tail.val = prefillBwdCols block_kv.val head_dim.val value_dim.val false
-    unfold prefillBwdCols
-    simp only [↓reduceIte]
-    exact htv
+  · cases query_grads <;> simp [prefillBwdCols, htv, WP.spec_ok]
   · simp only [↓reduceIte]
     apply WP.spec_bind (splits_key_tile_spec block_kv head_dim value_dim true)
     intro b hb
@@ -1177,7 +1174,7 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
         omega
       step as ⟨i, hi⟩
       step as ⟨i1, hi1⟩
-      show i1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
+      show i1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true query_grads
       unfold prefillBwdCols
       simp only [Bool.true_eq_false, ↓reduceIte]
       split <;> omega
@@ -1202,7 +1199,7 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
       | some v2 =>
         have hv2 := attn_u32_checked_add_some ha2
         simp only [WP.spec_ok]
-        show v2.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
+        show v2.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true query_grads
         unfold prefillBwdCols
         simp only [Bool.true_eq_false, ↓reduceIte]
         split <;> omega
@@ -1210,8 +1207,10 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
 @[step]
 private theorem derive_prefill_tmem_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd one_tile : Bool)
-    (local_q block_kv head_dim value_dim : Std.U32) (key_grads : Bool) (p_cols stages max_tmem_columns : Std.U32) :
-    codegen.attention.plan.derive_prefill_tmem family is_bwd one_tile local_q block_kv head_dim value_dim key_grads p_cols
+    (local_q block_kv head_dim value_dim : Std.U32) (key_grads query_grads : Bool)
+    (p_cols stages max_tmem_columns : Std.U32) :
+    codegen.attention.plan.derive_prefill_tmem family is_bwd one_tile local_q block_kv head_dim value_dim key_grads
+      query_grads p_cols
       stages max_tmem_columns ⦃ r =>
       match r with
       | .Err _ => True
@@ -1219,7 +1218,7 @@ private theorem derive_prefill_tmem_spec
         c.val ≤ max_tmem_columns.val ∧ c.val ≤ 512 ∧
         (family = .BlackwellTcgen05Tmem →
           32 ≤ c.val ∧
-          (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val key_grads ≤ c.val) ∧
+          (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val key_grads query_grads ≤ c.val) ∧
           (is_bwd = false →
             prefillTmemNeed one_tile p_cols.val local_q.val block_kv.val value_dim.val stages.val ≤ c.val)) ⦄ := by
   unfold codegen.attention.plan.derive_prefill_tmem
@@ -1976,7 +1975,7 @@ private theorem derive_prefill_resources_spec
         (cfg.family = .BlackwellTcgen05Tmem →
           32 ≤ res.tmem_columns.val ∧
           (cfg.is_bwd = true →
-            prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads ≤ res.tmem_columns.val) ∧
+            prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.query_grads ≤ res.tmem_columns.val) ∧
           (cfg.is_bwd = false →
             prefillTmemNeed cfg.one_tile (prefillPCols cfg.dtype cfg.block_kv.val) cfg.block_q.val cfg.block_kv.val
               cfg.value_dim.val cfg.stages.val ≤ res.tmem_columns.val)) ⦄ := by
@@ -2068,7 +2067,7 @@ private theorem derive_prefill_resources_spec
               have htm : cfg.family = .BlackwellTcgen05Tmem →
                   32 ≤ tmem.val ∧
                   (cfg.is_bwd = true →
-                    prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads ≤ tmem.val) ∧
+                    prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.query_grads ≤ tmem.val) ∧
                   (cfg.is_bwd = false →
                     prefillTmemNeed cfg.one_tile (prefillPCols cfg.dtype cfg.block_kv.val) cfg.block_q.val
                       cfg.block_kv.val cfg.value_dim.val cfg.stages.val ≤ tmem.val) := by
@@ -2114,7 +2113,7 @@ private def PrefillCandOk
   res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
   (facts.family = .BlackwellTcgen05Tmem →
     32 ≤ res.tmem_columns.val ∧
-    (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val true ≤ res.tmem_columns.val) ∧
+    (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val true true ≤ res.tmem_columns.val) ∧
     (is_bwd = false →
       prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
         block_kv.val value_dim.val stages.val ≤ res.tmem_columns.val))
@@ -2157,7 +2156,7 @@ private theorem try_prefill_candidate_spec
     apply WP.spec_bind
       (derive_prefill_resources_spec
         { family := facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-          one_tile, key_grads := true, keeps_probabilities := keeps } rfl)
+          one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps } rfl)
     intro rr hrr
     cases rr with
     | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2517,7 +2516,7 @@ private theorem try_decode_tensor_core_spec
                                     | some v5 =>
                                       if v5 > facts.max_smem_bytes then ok none
                                       else do
-                                        let r3 ← codegen.attention.plan.derive_prefill_tmem nif false false 64#u32 block_kv req.head_dim req.head_dim true 0#u32 1#u32
+                                        let r3 ← codegen.attention.plan.derive_prefill_tmem nif false false 64#u32 block_kv req.head_dim req.head_dim true true 0#u32 1#u32
                                           facts.max_tmem_columns
                                         match r3 with
                                         | .Ok v6 =>

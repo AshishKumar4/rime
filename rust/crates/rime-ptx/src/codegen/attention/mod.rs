@@ -341,6 +341,7 @@ impl AttentionCodegenSpec {
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
             key_grads: !self.surface.dq_only,
+            query_grads: !self.surface.delta,
             keeps_probabilities: self.surface.keeps_probabilities(),
         })
         .map_err(|err| self.plan_error(err))?;

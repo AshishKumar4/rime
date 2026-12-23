@@ -137,6 +137,8 @@ pub struct PrefillTileConfig {
     pub one_tile: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
+    /// Backward: whether the CTA makes the queries' gradient. A delta call (`D` alone) makes no gradient.
+    pub query_grads: bool,
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
@@ -382,6 +384,7 @@ pub fn derive_decode_gqa_group_tile(
         block_kv,
         req.head_dim,
         req.head_dim,
+        true,
         true,
         0,
         1,
@@ -1113,11 +1116,6 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
     !is_bwd && window_size == 1 && block_kv.is_multiple_of(block_q)
 }
 
-/// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
-/// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
-/// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail. Where its 512 columns hold not all
-/// three, one CTA of a tile accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient
-/// at the start and the tail past the wider.
 /// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
 /// reads probabilities other than `dV`'s (`keeps`) and `P` holds those of the `dV` that the CTA makes. A tile of keys that
 /// two CTAs share leaves `dV` to the other, whose `P` is its own.
@@ -1140,10 +1138,21 @@ pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_g
     key_grads && head_dim as u64 + value_dim as u64 + tail as u64 > 512
 }
 
-pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> Option<(u32, bool)> {
+/// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
+/// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
+/// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail, and a delta call's (no gradient)
+/// the scores and `dP` alone. Where its 512 columns hold not all three, one CTA of a tile accumulates `dV` from the
+/// probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail past the wider.
+pub const fn backward_columns(
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
+    query_grads: bool,
+) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
-        return Some((tail, false));
+        return Some((if query_grads { tail } else { block_kv }, false));
     }
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
@@ -1168,6 +1177,7 @@ pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_
     head_dim: u32,
     value_dim: u32,
     key_grads: bool,
+    query_grads: bool,
     p_cols: u32,
     stages: u32,
     max_tmem_columns: u32,
@@ -1176,7 +1186,7 @@ pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_
         return Ok(0);
     }
     let needed = if is_bwd {
-        match backward_columns(block_kv, head_dim, value_dim, key_grads) {
+        match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads) {
             Some((columns, _)) => columns,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         }
@@ -1504,6 +1514,7 @@ pub fn derive_prefill_resources(
         cfg.head_dim,
         cfg.value_dim,
         cfg.key_grads,
+        cfg.query_grads,
         p_cols,
         cfg.stages,
         512,
@@ -1553,6 +1564,7 @@ pub fn derive_prefill_resources(
         cta_div: 1,
         one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
         key_grads: true,
+        query_grads: true,
         keeps_probabilities: keeps,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
