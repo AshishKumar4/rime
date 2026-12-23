@@ -1027,6 +1027,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
+        assert_eq!(compiled.launches.len(), 1);
+        let compiled = &compiled.launches[0];
         // One tile packs a key head's 4 query heads: a CTA a key head, batch row and split.
         assert_eq!(compiled.grid_dims, [1, 1, 4 * small]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
@@ -1069,8 +1071,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(mcompiled.grid_dims, [16, 1, 1]);
-        assert!(mcompiled.use_pdl);
+        assert_eq!(mcompiled.launches.len(), 1);
+        assert_eq!(mcompiled.launches[0].grid_dims, [16, 1, 1]);
+        assert!(mcompiled.launches[0].use_pdl);
     }
 
     #[test]
@@ -1135,8 +1138,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(compiled.grid_dims, [32, 2, 8]);
-        assert!(compiled.entry_symbol.contains("rime_attn_qsa_bwd"));
+        assert_eq!(compiled.launches.len(), 1);
+        assert_eq!(compiled.launches[0].grid_dims, [32, 2, 8]);
+        assert!(compiled.launches[0].entry_symbol.contains("rime_attn_qsa_bwd"));
 
         // Dropping any required alias at compile time must be rejected.
         assert!(
@@ -1263,8 +1267,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(tc_compiled.grid_dims, [1, 2, 2]);
-        assert!(tc_compiled.use_pdl);
+        assert_eq!(tc_compiled.launches.len(), 1);
+        assert_eq!(tc_compiled.launches[0].grid_dims, [1, 2, 2]);
+        assert!(tc_compiled.launches[0].use_pdl);
 
         // 2. A direct decode takes no `requested_splits` nor `seq_kv`; the vector kernels' `RXA4` blobs (of `f32`)
         //    keep their per-kind invariants.
@@ -1355,7 +1360,8 @@ mod tests {
                 scratch_dir: None,
             })
             .unwrap();
-            assert_eq!(qsa_compiled.grid_dims, expect_grid);
+            assert_eq!(qsa_compiled.launches.len(), 1);
+            assert_eq!(qsa_compiled.launches[0].grid_dims, expect_grid);
         }
 
         // 4. DecodeMerge canonical placeholder checks.

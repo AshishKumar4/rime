@@ -29,11 +29,9 @@ use rime_ptx::codegen::attention::{
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::gemm_plan_seconds;
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
-    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
-    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
-    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmReads, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx,
     emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
     emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
@@ -43,8 +41,9 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
+use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
@@ -784,6 +783,13 @@ fn parse_param_bindings_list(bindings: &Bound<'_, PyList>) -> PyResult<Vec<Kerne
                     .extract()?;
                 KernelParamBinding::DeviceRet(idx)
             }
+            "scratch" => {
+                let idx: u8 = d
+                    .get_item("index")?
+                    .ok_or_else(|| val_err("scratch missing `index`"))?
+                    .extract()?;
+                KernelParamBinding::Scratch(idx)
+            }
             "tma_input" => {
                 let idx: u8 = d
                     .get_item("index")?
@@ -1136,11 +1142,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         "gate_first_rounded" | "gate first, rounded" => GateForm::GateFirstRounded,
         other => return Err(val_err(format!("unknown GateForm {other:?}"))),
     };
-    let ga = match gate_activation {
-        "silu" => GateActivation::Silu,
-        "sigmoid" => GateActivation::Sigmoid,
-        other => return Err(val_err(format!("unknown GateActivation {other:?}"))),
-    };
+    let ga = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
     let epi = match epilogue {
         "plain" => RowNormEpilogue::Plain,
         "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
@@ -1775,7 +1777,7 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn)
+    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn, GemmReads::NONE)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;
@@ -2280,151 +2282,6 @@ fn codegen_emit_linear_ce_ptx<'py>(
     }
     .map_err(|err| emit_err("linear_ce", err))?;
     kernel_to_py(py, &generated)
-}
-
-fn parse_hook_ops(raw: &Bound<'_, PyList>) -> PyResult<Vec<GemmHookOp>> {
-    let mut ops = Vec::with_capacity(raw.len());
-    for item in raw.iter() {
-        let d = item
-            .downcast::<PyDict>()
-            .map_err(|_| val_err("each hook op must be a dict with 'op' key"))?;
-        let kind: String = d
-            .get_item("op")?
-            .ok_or_else(|| val_err("hook op dict missing 'op'"))?
-            .extract()?;
-        let op = match kind.as_str() {
-            "scale_const" => {
-                let s: f32 = d
-                    .get_item("scale")?
-                    .ok_or_else(|| val_err("scale_const requires 'scale' float"))?
-                    .extract()?;
-                GemmHookOp::ScaleConst { scale_bits: s.to_bits() }
-            }
-            "bias_col" => {
-                let idx: u8 = d
-                    .get_item("side")?
-                    .ok_or_else(|| val_err("bias_col requires 'side' index"))?
-                    .extract()?;
-                GemmHookOp::BiasCol { side_idx: idx }
-            }
-            "residual_add" => {
-                let idx: u8 = d
-                    .get_item("side")?
-                    .ok_or_else(|| val_err("residual_add requires 'side' index"))?
-                    .extract()?;
-                let dt_str: String = match d.get_item("io_dtype")? {
-                    Some(v) => v.extract()?,
-                    None => "f32".into(),
-                };
-                GemmHookOp::ResidualAdd {
-                    side_idx: idx,
-                    io_dtype: parse_io_dtype(&dt_str)?,
-                }
-            }
-            "row_scale" => {
-                let idx: u8 = d
-                    .get_item("side")?
-                    .ok_or_else(|| val_err("row_scale requires 'side' index"))?
-                    .extract()?;
-                GemmHookOp::RowScale { side_idx: idx }
-            }
-            "col_scale" => {
-                let idx: u8 = d
-                    .get_item("side")?
-                    .ok_or_else(|| val_err("col_scale requires 'side' index"))?
-                    .extract()?;
-                GemmHookOp::ColScale { side_idx: idx }
-            }
-            "round_to" => {
-                let dt_str: String = d
-                    .get_item("io_dtype")?
-                    .ok_or_else(|| val_err("round_to requires 'io_dtype'"))?
-                    .extract()?;
-                GemmHookOp::RoundTo {
-                    io_dtype: parse_io_dtype(&dt_str)?,
-                }
-            }
-            "silu" => GemmHookOp::Silu,
-            "gelu" => GemmHookOp::Gelu,
-            "sigmoid" => GemmHookOp::Sigmoid,
-            "relu_sq" => GemmHookOp::ReluSq,
-            "gated_mul" => {
-                let act_str: String = match d.get_item("gate_act")? {
-                    Some(v) => v.extract()?,
-                    None => "silu".into(),
-                };
-                let gate_act = match act_str.as_str() {
-                    "silu" => GemmGateActivation::Silu,
-                    "gelu" => GemmGateActivation::Gelu,
-                    "sigmoid" => GemmGateActivation::Sigmoid,
-                    other => return Err(val_err(format!("unknown gate_act {other:?}"))),
-                };
-                let pre_round = match d.get_item("pre_round")? {
-                    Some(v) if !v.is_none() => {
-                        let s: String = v.extract()?;
-                        Some(parse_io_dtype(&s)?)
-                    }
-                    _ => None,
-                };
-                GemmHookOp::GatedMul { gate_act, pre_round }
-            }
-            other => return Err(val_err(format!("unknown GEMM hook op {other:?}"))),
-        };
-        ops.push(op);
-    }
-    Ok(ops)
-}
-
-/// Emits a composable Stage 4 GEMM epilogue chain (`backward=False`) or its symbolically derived
-/// reverse-mode VJP kernel (`backward=True`), returning the kernel dict plus `read_rounded_alone`
-/// and `passes_cotangent_narrow` storage analysis flags.
-#[pyfunction]
-#[pyo3(signature = (
-    target_sm,
-    ops,
-    *,
-    out_dtype="bf16",
-    cotangent_dtype="bf16",
-    num_sides=0,
-    backward=false,
-    accurate=false,
-    uses_pdl=false,
-))]
-#[allow(clippy::too_many_arguments)]
-fn codegen_emit_gemm_hook_epilogue_ptx<'py>(
-    py: Python<'py>,
-    target_sm: &str,
-    ops: &Bound<'_, PyList>,
-    out_dtype: &str,
-    cotangent_dtype: &str,
-    num_sides: u8,
-    backward: bool,
-    accurate: bool,
-    uses_pdl: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let parsed_ops = parse_hook_ops(ops)?;
-    let out_io = parse_io_dtype(out_dtype)?;
-    let cot_io = parse_io_dtype(cotangent_dtype)?;
-    let spec = GemmHookKernelSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        ops: parsed_ops,
-        out_dtype: out_io,
-        cotangent_dtype: cot_io,
-        num_sides,
-        accurate,
-        uses_pdl,
-    };
-    let (generated, vjp) = if backward {
-        emit_gemm_hook_epilogue_vjp_ptx(&spec)
-    } else {
-        emit_gemm_hook_epilogue_ptx(&spec)
-    }
-    .map_err(|err| emit_err("gemm hook", err))?;
-    let d = kernel_to_py(py, &generated)?;
-    d.set_item("read_rounded_alone", vjp.read_rounded_alone)?;
-    d.set_item("passes_cotangent_narrow", vjp.passes_cotangent_narrow)?;
-    d.set_item("accumulators", vjp.accumulators)?;
-    Ok(d)
 }
 
 fn parse_attention_schedule_kind(s: &str) -> PyResult<AttentionScheduleKind> {
@@ -2992,6 +2849,14 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     stochastic_bf16_state=false,
     accurate=false,
     uses_pdl=false,
+    last_only=false,
+    has_output=true,
+    out_dtype=None,
+    has_write_gate=false,
+    readout="after",
+    has_own=false,
+    gate_activation="silu",
+    norm_rounded=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -3026,9 +2891,22 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     stochastic_bf16_state: bool,
     accurate: bool,
     uses_pdl: bool,
+    last_only: bool,
+    has_output: bool,
+    out_dtype: Option<&str>,
+    has_write_gate: bool,
+    readout: &str,
+    has_own: bool,
+    gate_activation: &str,
+    norm_rounded: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
+    let out = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let gate_activation = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
     let hd = parse_io_dtype(hist_dtype)?;
     let td = match taps_dtype {
         Some(s) => parse_io_dtype(s)?,
@@ -3082,6 +2960,14 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         norm_eps_bits: norm_eps.to_bits(),
         norm_round_in,
         stochastic_bf16_state,
+        last_only,
+        has_output,
+        out_dtype: out,
+        has_write_gate,
+        readout: StagedReadout::from_str_name(readout).map_err(val_err)?,
+        has_own,
+        gate_activation,
+        norm_rounded,
     };
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;
@@ -3106,6 +2992,10 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     has_state_out=false,
     accurate=false,
     uses_pdl=false,
+    pieces=None,
+    has_valid=false,
+    has_documents=false,
+    norm_eps=1e-6,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_depthwise_conv1d_ptx<'py>(
@@ -3123,12 +3013,13 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     has_state_out: bool,
     accurate: bool,
     uses_pdl: bool,
+    pieces: Option<Vec<(u32, u32, String)>>,
+    has_valid: bool,
+    has_documents: bool,
+    norm_eps: f32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
-    let spec = DepthwiseConv1dSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
-        req: RecurrencePlanRequest {
+    let mut spec = DepthwiseConv1dSpec::whole(parse_target_sm(target_sm)?, io, RecurrencePlanRequest {
             kind: if backward {
                 RecurrenceKernelKind::DepthwiseConv1dBwd
             } else {
@@ -3152,8 +3043,18 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
             uses_pdl,
             requested_chunk_size: 0,
             requested_value_block: 0,
-        },
-    };
+        });
+    if let Some(pieces) = pieces {
+        spec.pieces = pieces
+            .iter()
+            .map(|(width, head, out_dtype)| {
+                Ok(ConvPiece { width: *width, head: *head, out_dtype: parse_io_dtype(out_dtype)? })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+    }
+    spec.has_valid = has_valid;
+    spec.has_documents = has_documents;
+    spec.norm_eps_bits = norm_eps.to_bits();
     let generated = if backward {
         emit_depthwise_conv1d_bwd_ptx(spec)
     } else {
@@ -3803,7 +3704,6 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_grouped_tgmm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_splitk_gemv_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_linear_ce_ptx, m)?)?;
-    m.add_function(wrap_pyfunction!(codegen_emit_gemm_hook_epilogue_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_attention_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_flash_decode_ptx, m)?)?;

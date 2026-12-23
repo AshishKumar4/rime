@@ -30,7 +30,7 @@ use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
     legalize_gemm_aux_request, legalize_gemm_isa_request,
 };
-use crate::codegen::gemm::hooks::emit_round_to_io_f32;
+use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
     derive_gemm_plan,
@@ -288,7 +288,7 @@ fn build_linear_ce_fwd_abi(
     let abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
@@ -1689,7 +1689,7 @@ pub fn plan_linear_ce_merge_with_facts(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },

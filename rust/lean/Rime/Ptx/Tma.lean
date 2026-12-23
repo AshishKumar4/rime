@@ -1229,6 +1229,7 @@ def bindingWireLen : codegen.tma.KernelParamBinding → ℕ
   | .ScalarU64 _ => 9
   | .ScalarF32Bits _ => 5
   | .ScalarF64Bits _ => 9
+  | .Scratch _ => 2
 
 /-- Total wire byte length of a `KernelParamBinding` list (2-byte count header + payloads). -/
 def bindingsWireLen (bs : List codegen.tma.KernelParamBinding) : ℕ :=
@@ -1302,6 +1303,10 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
                 step as ⟨o1, ho1⟩; step as ⟨o2, ho2⟩
                 simp [alloc.vec.Vec.length, ho2, ho1]
               | DeviceRet idx =>
+                simp only [bindingWireLen] at hnext_fit ⊢
+                step as ⟨o1, ho1⟩; step as ⟨o2, ho2⟩
+                simp [alloc.vec.Vec.length, ho2, ho1]
+              | Scratch idx =>
                 simp only [bindingWireLen] at hnext_fit ⊢
                 step as ⟨o1, ho1⟩; step as ⟨o2, ho2⟩
                 simp [alloc.vec.Vec.length, ho2, ho1]
@@ -1555,6 +1560,12 @@ theorem decode_one_param_binding_spec (bytes : Slice Std.U8) (pos : Std.Usize) :
           have hend_le : end_u.val ≤ bytes.length := by simp [Slice.len] at hle; omega
           step as ⟨v, _⟩
           split <;> simp only [WP.spec_ok, bindingWireLen] <;> omega
+    · split
+      · simp only [WP.spec_ok]
+      · rename_i hp_lt
+        have hp_lt' : p.val < bytes.length := by simp [Slice.len] at hp_lt; omega
+        step as ⟨i2, _⟩; step as ⟨i3, hi3⟩
+        simp only [bindingWireLen]; omega
     · simp only [WP.spec_ok]
 
 /-- `decode_param_bindings` never panics on ANY byte slice; rejects truncated/trailing inputs,
@@ -1665,6 +1676,7 @@ def BindingChunkMatches : codegen.tma.KernelParamBinding → List Std.U8 → Pro
   | .ScalarU64 v, c => c = 5#u8 :: u64LeBytes v
   | .ScalarF32Bits v, c => c = 6#u8 :: u32LeBytes v
   | .ScalarF64Bits v, c => c = 7#u8 :: u64LeBytes v
+  | .Scratch idx, c => c = 8#u8 :: [idx]
 
 private theorem bindingChunkMatches_length {b : codegen.tma.KernelParamBinding} {c : List Std.U8}
     (hm : BindingChunkMatches b c) : c.length = bindingWireLen b := by
@@ -1689,6 +1701,7 @@ private theorem bindingChunkMatches_length {b : codegen.tma.KernelParamBinding} 
   | ScalarF64Bits v =>
     simp [BindingChunkMatches, bindingWireLen] at hm ⊢
     rw [hm, List.length_cons, u64LeBytes_length]
+  | Scratch idx => simp [BindingChunkMatches, bindingWireLen] at hm ⊢; rw [hm]; rfl
 
 /-- Exact concatenation of encoded binding chunks for a list of bindings. -/
 def BindingsPayloadMatches : List codegen.tma.KernelParamBinding → List Std.U8 → Prop
@@ -1750,6 +1763,13 @@ private theorem encode_one_param_binding_exact
     step as ⟨o2, ho2⟩
     refine ⟨[1#u8, idx], ?_, rfl⟩
     simp [ho2, ho1, codegen.tma.BIND_TAG_DEVICE_RET, List.append_assoc]
+  | Scratch idx =>
+    simp only [bindingWireLen] at hfit
+    step as ⟨o1, ho1⟩
+    have ho1_l : o1.length = out.length + 1 := by simp [alloc.vec.Vec.length, ho1]
+    step as ⟨o2, ho2⟩
+    refine ⟨[8#u8, idx], ?_, rfl⟩
+    simp [ho2, ho1, codegen.tma.BIND_TAG_SCRATCH, List.append_assoc]
   | ScalarU32 v =>
     simp only [bindingWireLen] at hfit
     step as ⟨o1, ho1⟩
@@ -2009,6 +2029,21 @@ private theorem decode_one_param_binding_exact
     simp only [BindingChunkMatches] at hmatch; subst hmatch
     have htag1 : tag = 1#u8 := by simpa using htag_eq
     rw [htag1]; split <;> try (first | contradiction | (exfalso; scalar_tac))
+    have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
+    have hp_lt : ¬ p ≥ Slice.len bytes := by simp [Slice.len]; omega
+    simp only [hp_lt, ↓reduceIte]
+    step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
+    have hi2_eq : i2 = idx := by
+      have h1 := hget 1 (by simp)
+      have h1' : bytes.val[p.val]! = idx := by simpa [hp] using h1
+      simpa [getElem!_pos bytes.val p.val (by rw [hbl]; exact hp_lt'), hi2] using h1'
+    refine ⟨i3, by rw [hi2_eq], by simp [bindingWireLen]; omega, ?_⟩
+    have : i3.val = pos.val + 2 := by omega
+    rw [this, ← List.drop_drop, hdrop]; rfl
+  | Scratch idx =>
+    simp only [BindingChunkMatches] at hmatch; subst hmatch
+    have htag8 : tag = 8#u8 := by simpa using htag_eq
+    rw [htag8]; split <;> try (first | contradiction | (exfalso; scalar_tac))
     have hp_lt' : p.val < bytes.length := by simp [bindingWireLen] at hpos_add; omega
     have hp_lt : ¬ p ≥ Slice.len bytes := by simp [Slice.len]; omega
     simp only [hp_lt, ↓reduceIte]
@@ -2393,10 +2428,10 @@ theorem param_bindings_wire_roundtrip (bindings : Slice codegen.tma.KernelParamB
   simp only [hnbne, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   exact hout_eq
 
-/-- Invalid binding tag rejection: any binding byte `tag ≥ 8` at `pos < bytes.length` is rejected
+/-- Invalid binding tag rejection: any binding byte `tag ≥ 9` at `pos < bytes.length` is rejected
 with `Err (UnknownBindingTag tag)`. -/
 theorem decode_one_param_binding_rejects_invalid_tag (bytes : Slice Std.U8) (pos : Std.Usize)
-    (hlt : pos.val < bytes.length) (hbad : (bytes.val[pos.val]!).val ≥ 8) :
+    (hlt : pos.val < bytes.length) (hbad : (bytes.val[pos.val]!).val ≥ 9) :
     codegen.tma.decode_one_param_binding bytes pos ⦃ r =>
       r = .Err (.UnknownBindingTag bytes.val[pos.val]!) ⦄ := by
   have hbl : bytes.val.length = bytes.length := rfl
@@ -2409,20 +2444,21 @@ theorem decode_one_param_binding_rejects_invalid_tag (bytes : Slice Std.U8) (pos
   have htag_eq : tag = bytes.val[pos.val]! := by
     rw [htag, getElem!_pos bytes.val pos.val (by rw [hbl]; exact hlt)]
   have hne : tag ≠ 0#u8 ∧ tag ≠ 1#u8 ∧ tag ≠ 2#u8 ∧ tag ≠ 3#u8 ∧
-      tag ≠ 4#u8 ∧ tag ≠ 5#u8 ∧ tag ≠ 6#u8 ∧ tag ≠ 7#u8 := by
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> rw [htag_eq] at h <;> scalar_tac
-  rcases hne with ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
+      tag ≠ 4#u8 ∧ tag ≠ 5#u8 ∧ tag ≠ 6#u8 ∧ tag ≠ 7#u8 ∧ tag ≠ 8#u8 := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> rw [htag_eq] at h <;> scalar_tac
+  rcases hne with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩
   split <;> first
     | exact absurd rfl h0 | exact absurd rfl h1 | exact absurd rfl h2 | exact absurd rfl h3
     | exact absurd rfl h4 | exact absurd rfl h5 | exact absurd rfl h6 | exact absurd rfl h7
+    | exact absurd rfl h8
     | (simp only [WP.spec_ok, htag_eq])
 
 /-- Top-level invalid tag rejection for `decode_param_bindings`: any non-empty binding frame
-(`count ≥ 1`) whose first binding tag byte is `≥ 8` is rejected with `Err (UnknownBindingTag tag)`. -/
+(`count ≥ 1`) whose first binding tag byte is `≥ 9` is rejected with `Err (UnknownBindingTag tag)`. -/
 theorem decode_param_bindings_rejects_invalid_first_tag (bytes : Slice Std.U8)
     (hlen : bytes.length ≥ 3)
     (hcnt : (core.num.U16.from_le_bytes (Array.make 2#usize [bytes.val[0]!, bytes.val[1]!])).val ≥ 1)
-    (hbad : (bytes.val[2]!).val ≥ 8) :
+    (hbad : (bytes.val[2]!).val ≥ 9) :
     codegen.tma.decode_param_bindings bytes ⦃ r =>
       r = .Err (.UnknownBindingTag bytes.val[2]!) ⦄ := by
   have hbl : bytes.val.length = bytes.length := rfl
@@ -2535,10 +2571,6 @@ def maxInnerBoxBytes : codegen.tma.TmaSwizzle → Option ℕ
     codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq a b ⦃ res => res = true ↔ a = b ⦄ := by
   cases a <;> cases b <;> simp [codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq,
     codegen.tma.TmaInterleave.read_discriminant, WP.spec_ok]
-
-@[step] private theorem swz_eq_spec (a b : codegen.tma.TmaSwizzle) :
-    codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq a b ⦃ _ => True ⦄ := by
-  cases a <;> cases b <;> simp [codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq, WP.spec_ok]
 
 @[step] private theorem il_ne_spec (a b : codegen.tma.TmaInterleave) :
     core.cmp.PartialEq.ne.trait_default codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave a b ⦃ _ => True ⦄ := by

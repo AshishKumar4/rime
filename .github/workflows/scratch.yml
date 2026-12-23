@@ -1,0 +1,80 @@
+name: Scratch
+
+# Every lane's probes and partial checks, in one workflow. A lane pushes the tree it wants checked to its own branch,
+# scratch/<lane>, with what to run in .scratch/run.sh and anything that run keeps in .scratch/out. A newer push of the
+# branch ends the older run, so each lane has at most one job here: the account's 40 jobs at once are shared with Dew's
+# trains. A tree that has .scratch/lean also gets the Lean gate's toolchains and build.
+on:
+  push:
+    branches: ["scratch/*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      # A lane's own last build, which only its branch can read; else main's Cargo registry and HiGHS source.
+      - name: Cache the lane's Rust toolchain and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust
+            ~/.rustup/toolchains
+          key: scratch-${{ github.run_id }}
+          restore-keys: |
+            scratch-
+
+      - name: Restore main's Cargo registry and HiGHS source
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            ~/.cache/dew/rust/highs
+          key: rime-linux-x86_64-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: |
+            rime-linux-x86_64-deps-
+
+      - name: Restore Charon, Aeneas, Lean 4 and Mathlib
+        if: ${{ hashFiles('.scratch/lean') != '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/aeneas-*
+            ~/.cache/dew/verify/elan
+            ~/.cache/dew/verify/lake-packages
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            rust/lean/.lake/build
+          key: rime-lean-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-lean-
+
+      - name: Run the lane's script
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEW_RUST_HOME: /home/runner/.cache/dew/rust
+        run: bash .scratch/run.sh
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && hashFiles('.scratch/out/**') != '' }}
+        with:
+          name: scratch
+          path: .scratch/out

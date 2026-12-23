@@ -1223,25 +1223,4 @@ theorem canonicalize_graph_many_spec (g : cert.GraphView) (roots : Slice Std.Usi
   unfold cert.canonicalize_graph_many
   exact canonicalize_many_spec g roots
 
-/-- `canonicalize_graph(g, root)` never panics, for any graph view and root. -/
-theorem canonicalize_graph_spec (g : cert.GraphView) (root : Std.Usize) :
-    cert.canonicalize_graph g root ⦃ _ => True ⦄ := by
-  unfold cert.canonicalize_graph
-  simp only [lift, bind_ok]
-  apply WP.spec_bind (canonicalize_graph_many_spec g _)
-  rintro r hr
-  cases r with
-  | Err e =>
-    simp only [Rime.Facts.branch_err, bind_ok, Rime.Facts.from_residual_err, WP.spec_ok]
-  | Ok val =>
-    simp only [Rime.Facts.branch_ok, bind_ok]
-    obtain ⟨hr, -⟩ := hr
-    have h1 : 0 < val.digests.val.length := by
-      have : val.digests.length = 1 := by rw [hr]; rfl
-      simp only [alloc.vec.Vec.length] at this; omega
-    simp only [alloc.vec.Vec.index_slice_index]
-    apply WP.spec_bind (alloc.vec.Vec.index_usize_spec val.digests 0#usize h1)
-    intro _ _
-    simp only [WP.spec_ok]
-
 end Rime.Canon
