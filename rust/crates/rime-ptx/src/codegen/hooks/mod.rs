@@ -111,13 +111,16 @@ impl Dtype {
 }
 
 /// How a side operand spans one of the element's coordinates: one value for every coordinate, one for each
-/// run of `span` of them (`Block(1)`, one for each: `coordinate / span`), or one for each place in a period
-/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams).
+/// run of `span` of them (`Block(1)`, one for each: `coordinate / span`), one for each place in a period
+/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams), or the
+/// `at`-th of the `count` values each run of `span` of them holds (`Member`: `[coordinate / span, at]`, two
+/// dimensions, a run's record of several words, as a packed operand's group's base and escapes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
     Broadcast,
     Block(u16),
     Periodic(u16),
+    Member { span: u16, at: u16, count: u16 },
 }
 
 impl Axis {
@@ -137,21 +140,48 @@ impl Axis {
             Self::Block(1) => "*".into(),
             Self::Block(span) => format!("/{span}"),
             Self::Periodic(period) => format!("%{period}"),
+            Self::Member { span, at, count } => format!("@{span}.{at}.{count}"),
         }
     }
 
-    /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's.
+    /// Whether it names coordinates at all: runs and periods of some, a run's member among its values.
+    pub const fn valid(self) -> bool {
+        match self {
+            Self::Broadcast => true,
+            Self::Block(span) | Self::Periodic(span) => span > 0,
+            Self::Member { span, at, count } => span > 0 && at < count,
+        }
+    }
+
+    /// The dimensions it spans in a side's buffer: none broadcast, a member's two.
+    const fn rank(self) -> usize {
+        match self {
+            Self::Broadcast => 0,
+            Self::Block(_) | Self::Periodic(_) => 1,
+            Self::Member { .. } => 2,
+        }
+    }
+
+    /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's,
+    /// `@span.at.count` a run's member.
     pub fn parse(tag: &str) -> Result<Self, HookError> {
         let number = |text: &str| text.parse::<u16>().ok().filter(|count| *count > 1);
+        let member = |text: &str| {
+            let fields: Vec<u16> = text.split('.').map(|field| field.parse::<u16>().ok()).collect::<Option<_>>()?;
+            let [span, at, count] = fields[..] else { return None };
+            Some(Self::Member { span, at, count }).filter(|axis| axis.valid())
+        };
         match tag {
             "-" => Ok(Self::Broadcast),
             "*" => Ok(Self::EACH),
             _ => match (
                 tag.strip_prefix('/').and_then(number),
                 tag.strip_prefix('%').and_then(number),
+                tag.strip_prefix('@').and_then(member),
             ) {
-                (Some(span), _) => Ok(Self::Block(span)),
-                (_, Some(period)) => Ok(Self::Periodic(period)),
+                (Some(span), _, _) => Ok(Self::Block(span)),
+                (_, Some(period), _) => Ok(Self::Periodic(period)),
+                (_, _, Some(member)) => Ok(member),
                 _ => Err(HookError::Unreadable),
             },
         }
@@ -191,9 +221,7 @@ impl Index {
 
     /// Its dimensions, outermost first: the group's, the rows', the columns' (each where it spans it).
     pub fn rank(self) -> usize {
-        usize::from(self.group)
-            + usize::from(self.row != Axis::Broadcast)
-            + usize::from(self.col != Axis::Broadcast)
+        usize::from(self.group) + self.row.rank() + self.col.rank()
     }
 }
 
@@ -593,6 +621,10 @@ impl Program {
                         Axis::Block(span) => spanned.push(extent.runs(span)?),
                         Axis::Periodic(period) => {
                             spanned.push(DimConstraint::Fixed(u32::from(period)))
+                        }
+                        Axis::Member { span, count, .. } => {
+                            spanned.push(extent.runs(span)?);
+                            spanned.push(DimConstraint::Fixed(u32::from(count)));
                         }
                     }
                 }
