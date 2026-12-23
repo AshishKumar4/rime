@@ -248,12 +248,13 @@ fn attention_shape(
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
-/// them), a backward's output gradient, statistics, `D` and `dQ`'s zeros, the spans', the bias's, the dropout's seed and
-/// places, the initial state's, and a backward's zeros for the bias's gradients.
+/// them), a backward's output gradient, LSE and a fill's `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
+/// dropout's seed and places, the initial state's, and a backward's zeros for the bias's gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
+    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros.
     if direction == AttentionDirection::BackwardDkvDq {
-        count += 4;
+        count += 4 + usize::from(surface.fill);
     }
     if let Some(spans) = surface.spans {
         count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);

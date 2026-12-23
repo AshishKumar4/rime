@@ -312,6 +312,12 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.fill {
         f32s.push("%f_fill".into());
         preds.push("%p_valid".into());
+        // The part of `log2(l)` a fill's LSE lost (`emit_lse_store_regs`), which a backward subtracts after it.
+        f32s.push("%f_lse_tail".into());
+        if spec.direction == AttentionDirection::BackwardDkvDq {
+            u64s.push("%rd_lse_tail".into());
+            f32s.extend(slots.iter().map(|slot| format!("%f_lse_tail{slot}")));
+        }
     }
     if let Some(dropout) = spec.surface.dropout {
         u64s.extend(["%rd_drop_rows", "%rd_drop_heads"].map(String::from));
@@ -480,6 +486,9 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
     }
     if spec.surface.fill {
         body.extend(["ld.param.f32 %f_fill, [fill];".into(), format!("mul.f32 %f_fill, %f_fill, {LOG2E};")]);
+        if spec.direction == AttentionDirection::BackwardDkvDq {
+            pointer(body, "%rd_lse_tail", "ptr_lse_tail");
+        }
     }
     if let Some(dropout) = spec.surface.dropout {
         // The seed's part of every word: `fmix32(fmix32(seed[0] ^ DROP_DOMAIN) ^ seed[1])`.
@@ -982,6 +991,30 @@ pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
         body.push(format!("add.f32 %f_bias, %f_bias, %f_bias_row{slot};"));
     }
     body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
+}
+
+/// A fill's backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
+pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+    if spec.surface.fill {
+        body.push(format!("mov.f32 %f_lse_tail{slot}, 0f00000000;"));
+    }
+}
+
+/// A fill's backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
+pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+    if spec.surface.fill {
+        body.extend([
+            "add.u64 %rd_sf_ptr, %rd_lse_tail, %rd_off;".into(),
+            format!("ld.global.f32 %f_lse_tail{slot}, [%rd_sf_ptr];"),
+        ]);
+    }
+}
+
+/// A fill's backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
+pub(super) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
+    if spec.surface.fill {
+        body.push(format!("sub.f32 {p}, {p}, %f_lse_tail{slot};"));
+    }
 }
 
 /// Gives score `s` of a key that `%p_mask` hides its logit: the fill where the call states one, unless the key or query

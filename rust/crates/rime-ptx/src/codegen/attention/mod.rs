@@ -574,16 +574,25 @@ fn build_attention_formal_abi(
     };
     let out_rows = |dtype_mask: u16, width: u32| rows_like(dtype_mask, q, Dim::Fixed(width), None);
     let mut roles = [q, k, v].map(|arg| if uses_tma { Role::TmaInput(arg) } else { Role::DeviceArg(arg) }).to_vec();
+    // A fill's statistics carry the part of `log2(l)` the rounded LSE lost (`lse_tail`), beside it.
+    let tail = usize::from(surface.fill);
     let (mut rets, mut aliases) = if forward {
         roles.extend([Role::DeviceRet(0), Role::DeviceRet(1)]);
-        (vec![out_rows(f32_mask, spec.value_dim), stats], Vec::new())
+        let mut rets = vec![out_rows(f32_mask, spec.value_dim), stats];
+        if surface.fill {
+            roles.push(Role::DeviceRet(2));
+            rets.push(stats);
+        }
+        (rets, Vec::new())
     } else {
         let d_out = args.len() as u8;
-        args.extend([rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)), stats, stats]);
+        args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)));
+        args.extend(std::iter::repeat_n(stats, 2 + tail));
         let dq_init = args.len() as u8;
         args.push(out_rows(f32_mask, spec.head_dim));
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
-        roles.extend([Role::DeviceArg(d_out + 1), Role::DeviceArg(d_out + 2), Role::DeviceRet(0)]);
+        roles.extend((d_out + 1..dq_init).map(Role::DeviceArg));
+        roles.push(Role::DeviceRet(0));
         let mut rets = vec![out_rows(f32_mask, spec.head_dim)];
         if !surface.dq_only {
             roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
@@ -796,6 +805,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
         AttentionDirection::Forward => {
             params.push(PtxParam { name: "ptr_o".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            if spec.surface.fill {
+                params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
         }
         AttentionDirection::BackwardDkvDq => {
             if uses_tma {
@@ -804,6 +816,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
                 params.push(PtxParam { name: "ptr_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            if spec.surface.fill {
+                params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
             params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             if !spec.surface.dq_only {
@@ -1148,8 +1163,8 @@ fn emit_two_row_o_epilogue(
         surface::emit_reciprocal(body, spec, inv_l, "%f_l_safe");
     }
     body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
-    emit_lse_store_regs(body, "%r_q_tok", "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
-    emit_lse_store_regs(body, "%r_q_tok1", "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
+    emit_lse_store_regs(body, spec, "%r_q_tok", "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
+    emit_lse_store_regs(body, spec, "%r_q_tok1", "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
     body.extend([
         "ld.param.u64 %rd_out, [ptr_o];".into(),
         "cvta.to.global.u64 %rd_out, %rd_out;".into(),
@@ -1234,6 +1249,7 @@ fn emit_ring_advance(body: &mut Vec<String>, stages: u32, label_prefix: &str) {
 /// Emits per-row `LSE[bid_bh, q_row] = m + log2(l)` store when `%p_lse_w` holds and `q_row < seq_q`.
 fn emit_lse_store_regs(
     body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
     q_row_reg: &str,
     m_reg: &str,
     l_reg: &str,
@@ -1252,6 +1268,18 @@ fn emit_lse_store_regs(
     body.push("shl.b64 %rd_off, %rd_off, 2;".into());
     body.push("add.u64 %rd_lse, %rd_lse, %rd_off;".into());
     body.push("st.global.f32 [%rd_lse], %f_lse;".into());
+    // What of `log2(l)` the rounded LSE lost: all of it where a fill's logit is so large that `m + log2(l)` rounds to
+    // `m` (`m` and the LSE subtract exactly, being that close).
+    if spec.surface.fill {
+        body.extend([
+            format!("sub.f32 %f_lse_tail, %f_lse, {m_reg};"),
+            "sub.f32 %f_lse_tail, %f_log_l, %f_lse_tail;".into(),
+            "ld.param.u64 %rd_lse, [ptr_lse_tail];".into(),
+            "cvta.to.global.u64 %rd_lse, %rd_lse;".into(),
+            "add.u64 %rd_lse, %rd_lse, %rd_off;".into(),
+            "st.global.f32 [%rd_lse], %f_lse_tail;".into(),
+        ]);
+    }
     body.push(format!("{label_skip}:"));
 }
 
@@ -2069,7 +2097,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     surface::emit_reciprocal(&mut body, spec, "%f_inv_l", "%f_l_safe");
     body.push("mov.pred %p_lse_w, %p_active_warp;".into());
-    emit_lse_store_regs(&mut body, "%r_q_tok", "%f_m", "%f_l", "L_SM_SKIP_LSE");
+    emit_lse_store_regs(&mut body, spec, "%r_q_tok", "%f_m", "%f_l", "L_SM_SKIP_LSE");
     body.extend([
         "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
         "and.pred %p_in_q, %p_in_q, %p_active_warp;".into(),

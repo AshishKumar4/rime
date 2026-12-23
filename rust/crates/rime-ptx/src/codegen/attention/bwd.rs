@@ -851,6 +851,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "mov.f32 %f_lse, 0f00000000;".into(),
         "mov.f32 %f_drow, 0f00000000;".into(),
         "and.pred %p_load_q, %p_active_q, %p_in_q;".into(),
+    ]);
+    surface::emit_lse_tail_zero(&mut body, spec, "0");
+    body.extend([
         "@!%p_load_q bra L_SKIP_LSE_DROW;".into(),
         "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
         "cvt.u64.u32 %rd_tmp, %r_q_tok;".into(),
@@ -860,6 +863,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "ld.global.f32 %f_lse, [%rd_ptr];".into(),
         "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
         "ld.global.f32 %f_drow, [%rd_ptr];".into(),
+    ]);
+    surface::emit_lse_tail_load(&mut body, spec, "0");
+    body.extend([
         "L_SKIP_LSE_DROW:".into(),
     ]);
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "BWD");
@@ -897,6 +903,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             surface::emit_span_pred(&mut body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
             let stands = surface::emit_hide_backward(&mut body, spec, &format!("%f_s{c}"), ("%r_q_tok", "%r_kv_tok"));
             body.push(format!("sub.f32 %f_p{c}, %f_s{c}, %f_lse;"));
+            surface::emit_lse_tail(&mut body, spec, "0", &format!("%f_p{c}"));
             body.push(format!("ex2.approx.f32 %f_p{c}, %f_p{c};"));
             body.push(format!("selp.f32 %f_p{c}, %f_p{c}, 0f00000000, {stands};"));
             if spec.softcap {
@@ -1553,6 +1560,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
                 let stands = surface::emit_hide_backward(body, spec, &format!("%f_s{idx}"), (q_reg, "%r_kv_tok"));
                 body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
+                surface::emit_lse_tail(body, spec, slot, "%f_p_val");
                 body.push("ex2.approx.f32 %f_p_val, %f_p_val;".into());
                 body.push(format!("selp.f32 %f_p_val, %f_p_val, 0f00000000, {stands};"));
                 // `dP` of what the dropout keeps; `dV` takes the probabilities it keeps.
@@ -1934,13 +1942,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
             "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
             "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         ]);
-        for (q_tok, lse_r, drow_r, lbl) in [
-            ("%r_q_tok", "%f_lse0", "%f_drow0", "L_SKIP_LD0"),
-            ("%r_q_tok1", "%f_lse1", "%f_drow1", "L_SKIP_LD1"),
+        for (q_tok, lse_r, drow_r, lbl, slot) in [
+            ("%r_q_tok", "%f_lse0", "%f_drow0", "L_SKIP_LD0", "0"),
+            ("%r_q_tok1", "%f_lse1", "%f_drow1", "L_SKIP_LD1", "1"),
         ] {
+            body.extend([format!("mov.f32 {lse_r}, 0f00000000;"), format!("mov.f32 {drow_r}, 0f00000000;")]);
+            surface::emit_lse_tail_zero(body, spec, slot);
             body.extend([
-                format!("mov.f32 {lse_r}, 0f00000000;"),
-                format!("mov.f32 {drow_r}, 0f00000000;"),
                 format!("setp.lt.u32 %p_in_row, {q_tok}, %r_seq_q;"),
                 format!("@!%p_in_row bra {lbl};"),
                 "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
@@ -1951,8 +1959,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
                 "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
                 format!("ld.global.f32 {drow_r}, [%rd_ptr];"),
-                format!("{lbl}:"),
             ]);
+            surface::emit_lse_tail_load(body, spec, slot);
+            body.push(format!("{lbl}:"));
         }
 
         // 1. S = Q @ K^T  and  2. dP = dO @ V^T
@@ -2566,13 +2575,13 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
             "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         ]);
-        for (q_tok, lse_r, drow_r, lbl) in [
-            ("%r_q_tok", "%f_lse0", "%f_drow0", "L_SKIP_LD0"),
-            ("%r_q_tok1", "%f_lse1", "%f_drow1", "L_SKIP_LD1"),
+        for (q_tok, lse_r, drow_r, lbl, slot) in [
+            ("%r_q_tok", "%f_lse0", "%f_drow0", "L_SKIP_LD0", "0"),
+            ("%r_q_tok1", "%f_lse1", "%f_drow1", "L_SKIP_LD1", "1"),
         ] {
+            body.extend([format!("mov.f32 {lse_r}, 0f00000000;"), format!("mov.f32 {drow_r}, 0f00000000;")]);
+            surface::emit_lse_tail_zero(body, spec, slot);
             body.extend([
-                format!("mov.f32 {lse_r}, 0f00000000;"),
-                format!("mov.f32 {drow_r}, 0f00000000;"),
                 format!("setp.lt.u32 %p_in_row, {q_tok}, %r_seq_q;"),
                 format!("@!%p_in_row bra {lbl};"),
                 "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
@@ -2583,8 +2592,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
                 "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
                 format!("ld.global.f32 {drow_r}, [%rd_ptr];"),
-                format!("{lbl}:"),
             ]);
+            surface::emit_lse_tail_load(body, spec, slot);
+            body.push(format!("{lbl}:"));
         }
 
         // 1. S = Q @ K^T  and  2. dP = dO @ V^T

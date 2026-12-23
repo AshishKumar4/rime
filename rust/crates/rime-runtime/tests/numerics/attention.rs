@@ -810,7 +810,7 @@ fn attention_takes_its_whole_surface() {
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)));
     let cases = [
         (call, band, None, None, Some((0.25, true))),
-        (call, Bias::Separable, None, Some(30.0), Some((0.1, false))),
+        (call, Bias::Separable, Some(-1e9f32), Some(30.0), Some((0.1, false))),
         (Call { layout: AttentionLayout::Bhsd, ..call }, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None),
     ];
     for (call, bias, fill, cap, dropout) in cases.into_iter().chain(blackwell.then_some(qwen)) {
@@ -846,9 +846,12 @@ fn attention_takes_its_whole_surface() {
         let carried_m: Vec<f32> = (0..b * h * sq).map(|i| (i % 5) as f32 * 0.25 - 0.5).collect();
         let carried_l: Vec<f32> = (0..carried_m.len()).map(|i| 0.5 + (i % 3) as f32 * 0.5).collect();
         let carried_acc = filled(carried_m.len() * call.value_width, 9);
+        // A call over tokens with a fill starts empty, so that a padded row's logits are all the fill: its statistics
+        // then hold what of `log2(l)` the rounded LSE loses (`lse_tail`).
+        let sinks_here = bshd && fill.is_none();
         let initial = |row: usize, head: usize, query: usize| -> Start {
             if bshd {
-                Some((f64::from(sinks[head]), 1.0, vec![0.0; call.value_width]))
+                sinks_here.then(|| (f64::from(sinks[head]), 1.0, vec![0.0; call.value_width]))
             } else {
                 let at = (row * h + head) * sq + query;
                 let acc = (0..call.value_width).map(|d| f64::from(carried_acc[at * call.value_width + d])).collect();
@@ -878,7 +881,7 @@ fn attention_takes_its_whole_surface() {
         let surface = AttentionSurface {
             layout,
             spans: Some(spans_form),
-            initial: Some(if bshd { InitialState::Sinks { per_query: false } } else { InitialState::Carried { values: true } }),
+            initial: if bshd { sinks_here.then_some(InitialState::Sinks { per_query: false }) } else { Some(InitialState::Carried { values: true }) },
             values_in_key,
             accurate: !bshd,
             bias: Some(bias.bias),
@@ -896,9 +899,9 @@ fn attention_takes_its_whole_surface() {
         let drop_operands = |stream: &mut Stream| dropout.as_ref().map_or(Vec::new(), |dropout| dropout.operands(&gpu, stream));
         args.extend(drop_operands(&mut stream));
         let f32s = |stream: &mut Stream, dims: &[u64], values: &[f32]| gpu.from_host(stream, BufferDType::F32, dims, values).unwrap();
-        if bshd {
+        if sinks_here {
             args.push(f32s(&mut stream, &sizes(&[h]), &sinks));
-        } else {
+        } else if !bshd {
             let acc = laid(call, &wide(&carried_acc), call.value_width);
             let acc: Vec<f32> = acc.iter().map(|x| *x as f32).collect();
             args.push(f32s(&mut stream, &call.stats(), &carried_m));
@@ -907,8 +910,10 @@ fn attention_takes_its_whole_surface() {
         }
         let output = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, call.value_width)).unwrap();
         let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
         let arg_refs: Vec<&Tensor> = args.iter().collect();
-        stream.run(forward.launch(&arg_refs, &[&output, &lse], &scalars).unwrap()).unwrap();
+        let rets: Vec<&Tensor> = [&output, &lse].into_iter().chain(fill.map(|_| &lse_tail)).collect();
+        stream.run(forward.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
         assert_near(&format!("{what} outputs"), &values(&mut stream, &output), &laid(call, &out, call.value_width), 0.01);
         assert_near(&format!("{what} sums"), &values(&mut stream, &lse), &sums, 1e-4);
 
@@ -938,7 +943,9 @@ fn attention_takes_its_whole_surface() {
         if !values_in_key {
             args.push(v.clone());
         }
-        args.extend([d_out, lse, along, dq_got.clone()]);
+        args.extend([d_out, lse]);
+        args.extend(fill.map(|_| lse_tail));
+        args.extend([along, dq_got.clone()]);
         args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
         args.extend(bias.operands(&gpu, &mut stream));
         args.extend(drop_operands(&mut stream));
