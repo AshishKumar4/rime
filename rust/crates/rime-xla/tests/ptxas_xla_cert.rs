@@ -397,20 +397,26 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
         _ => {}
     }
+    // The first launch's, every launch checked above.
+    let (registers, frame_bytes) = launch.metrics.map_or((0, 0), |metrics| (metrics.registers, metrics.frame_bytes));
+    let cubin_bytes = match &launch.payload {
+        CompiledKernelPayload::Cubin(cubin) => cubin.len(),
+        CompiledKernelPayload::Ptx(_) => 0,
+    };
     eprintln!(
         "[XLA PTXAS OK] {:<32} sm_{}.{} sym={:<40} regs={:>3} frame={}B smem={}B grid={:?} tma={} pdl={} args={} cubin={}B",
         case.label,
         case.target.sm_major,
         case.target.sm_minor,
         launch.entry_symbol,
-        metrics.registers,
-        metrics.frame_bytes,
+        registers,
+        frame_bytes,
         launch.shared_memory_bytes,
         launch.grid_dims,
         launch.tma_descriptors.len(),
         launch.use_pdl,
         launch.arg_bindings.len(),
-        cubin.len(),
+        cubin_bytes,
     );
 }
 
