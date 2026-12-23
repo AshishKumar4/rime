@@ -499,6 +499,20 @@ CUresult CUDAAPI cuDeviceGetAttribute(int* value, CUdevice_attribute attribute, 
     }
 }
 
+CUresult CUDAAPI cuDeviceTotalMem(size_t* bytes, CUdevice) {
+    // As a B200 has it.
+    *bytes = size_t{180} << 30;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuCtxGetDevice(CUdevice* device) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    // Another runtime's context is on the first.
+    *device = 0;
+    for (int nth = 0; nth < kDevices; ++nth)
+        if (current == reinterpret_cast<CUcontext>(&primary_contexts[nth])) *device = nth;
+    return CUDA_SUCCESS;
+}
+
 CUresult CUDAAPI cuDevicePrimaryCtxRetain(CUcontext* context, CUdevice device) {
     *context = reinterpret_cast<CUcontext>(&primary_contexts[device]);
     return CUDA_SUCCESS;
