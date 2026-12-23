@@ -8,7 +8,7 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages,
+    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages,
     PrefillTileConfig, QueryPrologue, Rope, RopePullback, Sinks, Rounds, decode_runs_on_forward, derive_attention_plan,
     derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
@@ -366,7 +366,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     }
     // A cache's lengths, before the spans, and its table or sources after them.
     if let Some(cache) = surface.cache {
-        count += 1 + usize::from(cache.pages.is_some() || cache.sources);
+        count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
     if let Some(spans) = surface.spans {
         count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
@@ -543,7 +543,10 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
             u8::from(cache.sources)
                 | (u8::from(pages.is_some()) << 1)
                 | (u8::from(pages.is_some_and(|p| p.head_major)) << 2)
-                | (u8::from(cache.partials) << 3),
+                | (u8::from(cache.partials) << 3)
+                | (u8::from(cache.codes.is_some()) << 4)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.kind == CodeKind::E4m3)) << 5)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.scales == CodeScales::Block32)) << 6),
         );
         if let Some(pages) = pages {
             out.extend_from_slice(&pages.size.to_le_bytes());
@@ -596,13 +599,18 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
     }
     if present & 1 != 0 {
         let v = cur.read_u8()?;
-        if v >> 4 != 0 {
+        // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 their kind and 6 their scales.
+        if v >> 7 != 0 || v & 16 == 0 && v & 96 != 0 {
             return Err(wire("cache", v));
         }
         surface.cache = Some(KeyCache {
             sources: v & 1 != 0,
             pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
             partials: v & 8 != 0,
+            codes: (v & 16 != 0).then_some(Codes {
+                kind: if v & 32 != 0 { CodeKind::E4m3 } else { CodeKind::S8 },
+                scales: if v & 64 != 0 { CodeScales::Block32 } else { CodeScales::Token },
+            }),
         });
     }
     let tiles = if present & 2 != 0 {
@@ -1506,6 +1514,7 @@ fn build_family_plan(
                         requested_stages: req_stages,
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
+                        staged_key_bytes: 0,
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
                         Ok(p) => p,
@@ -1617,6 +1626,7 @@ fn build_family_plan(
                                     key_grads: !surface.dq_only,
                                     query_grads: !surface.delta,
                                     keeps_probabilities: surface.keeps_probabilities(),
+                                    staged_key_bytes: 0,
                                 }) else {
                                     continue;
                                 };
@@ -1913,9 +1923,25 @@ fn decode_on_forward(
     let sources = attrs.take_bool("sources", false)?;
     let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
     let requested_splits = if direct { 1 } else { attrs.take_u32("requested_splits", 0)? };
-    if let Some(form) = attrs.take_str("kv_scales")? {
-        return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
-    }
+    // A cache of codes (`codes`, its keys' and values' bytes `"s8"` on `u8` or `"e4m3"`) and its scales (`kv_scales`,
+    // `"token"` of `f32` or `"block32"` of `e8m0` bytes), the keys' then the values', after the table or sources.
+    let codes = match (attrs.take_str("codes")?, attrs.take_str("kv_scales")?) {
+        (None, None) => None,
+        (Some(kind), Some(scales)) => {
+            let kind = match kind {
+                "s8" => CodeKind::S8,
+                "e4m3" => CodeKind::E4m3,
+                other => return Ok(Err(format!("{name} codes {other:?}: \"s8\" or \"e4m3\""))),
+            };
+            let scales = match scales {
+                "token" => CodeScales::Token,
+                "block32" => CodeScales::Block32,
+                other => return Ok(Err(format!("{name} kv_scales {other:?}: \"token\" or \"block32\""))),
+            };
+            Some(Codes { kind, scales })
+        }
+        _ => return Ok(Err(format!("{name}: codes and kv_scales describe a cache of codes together"))),
+    };
     let value_dim_attr = attrs.take_u32("value_dim", 0)?;
     // `has_sinks` spells `sinks="head"` as the vector kernels took it.
     let has_sinks = attrs.take_bool("has_sinks", false)?;
@@ -1938,7 +1964,7 @@ fn decode_on_forward(
         return Ok(Err(format!("{name} keeps neither the ungated output nor its queries: a decode has no backward")));
     }
     let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
-    let cache = KeyCache { pages, sources, partials: !direct };
+    let cache = KeyCache { pages, sources, partials: !direct, codes };
     let dims = |at: usize| -> Option<&[u64]> { req.operands.get(at).map(|t| t.dims.as_slice()) };
     let (Some(q), Some(k)) = (dims(0), dims(1)) else {
         return Ok(Err(format!("{name} takes the queries and the cache's keys")));
@@ -2021,6 +2047,7 @@ fn decode_on_forward(
         requested_stages: 0,
         requested_splits,
         keeps_probabilities: false,
+        staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));

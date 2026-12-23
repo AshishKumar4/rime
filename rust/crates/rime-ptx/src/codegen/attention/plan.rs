@@ -85,6 +85,9 @@ pub struct AttentionPlanRequest {
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes
     /// (`AttentionSurface::keeps_probabilities`), which may take a tile of their own (`owns_probability_tile`).
     pub keeps_probabilities: bool,
+    /// The bytes each key lands in its stage beside the stage's tiles before the loader takes them into the queries'
+    /// type: a cache of codes' keys and values with their scales (`AttentionSurface` `Codes`), else 0.
+    pub staged_key_bytes: u32,
     /// Optional explicit overrides (`0` = hardware-derived).
     pub requested_block_q: u32,
     pub requested_block_kv: u32,
@@ -140,6 +143,8 @@ pub struct PrefillTileConfig {
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
+    /// Forward: the bytes each key lands in its stage beside the stage's tiles (`AttentionPlanRequest::staged_key_bytes`).
+    pub staged_key_bytes: u32,
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -1420,7 +1425,16 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let kv_raw = match k_bytes.checked_add(v_bytes) {
+        let kv_tiles = match k_bytes.checked_add(v_bytes) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        // A stage lands its keys' codes past its tiles, and the loader takes them into the tiles.
+        let staged = match local_kv.checked_mul(cfg.staged_key_bytes) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let kv_raw = match kv_tiles.checked_add(staged) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1527,7 +1541,7 @@ pub fn derive_prefill_resources(
     head_dim: u32,
     value_dim: u32,
     stages: u32,
-    keeps: bool,
+    (keeps, staged): (bool, u32),
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     let res = derive_prefill_resources(PrefillTileConfig {
@@ -1544,6 +1558,7 @@ pub fn derive_prefill_resources(
         key_grads: true,
         query_grads: true,
         keeps_probabilities: keeps,
+        staged_key_bytes: staged,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
@@ -1574,19 +1589,19 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            req.keeps_probabilities,
+            (req.keeps_probabilities, req.staged_key_bytes),
         )?;
         return Ok((req.requested_block_kv, res));
     }
     if is_bwd {
         let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities)?;
+            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, (req.keeps_probabilities, req.staged_key_bytes))?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, (req.keeps_probabilities, req.staged_key_bytes)) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, (req.keeps_probabilities, req.staged_key_bytes))
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1598,7 +1613,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    req.keeps_probabilities,
+                    (req.keeps_probabilities, req.staged_key_bytes),
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),

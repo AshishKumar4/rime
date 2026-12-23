@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
+    AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, emit_attention_ptx,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
@@ -750,7 +750,7 @@ ptxas: &Path, version: Version) -> Report {
             (
                 "decode_sources_split",
                 AttentionSurface {
-                    cache: Some(KeyCache { pages: None, sources: true, partials: true }),
+                    cache: Some(KeyCache { pages: None, sources: true, partials: true, codes: None }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     ..decoding
                 },
@@ -758,12 +758,55 @@ ptxas: &Path, version: Version) -> Report {
             ),
             (
                 "decode_pages64",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false }), sinks: Some(Sinks::Head), ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }), sinks: Some(Sinks::Head), ..decoding },
                 1,
             ),
             (
                 "decode_pages1_in_key",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true }), values_in_key: true, ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true, codes: None }), values_in_key: true, ..decoding },
+                2,
+            ),
+            // A cache of codes: `int8` pages of 16 keys with each token's scales, whole; `e4m3` rows of the batch rows' own
+            // with scales of each 32 columns, split; `int8` pages of one key holding the values, split.
+            (
+                "decode_s8_token",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: 16, head_major: true }),
+                        sources: false,
+                        partials: false,
+                        codes: Some(Codes { kind: CodeKind::S8, scales: CodeScales::Token }),
+                    }),
+                    sinks: Some(Sinks::Head),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_e4m3_block32",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: None,
+                        sources: false,
+                        partials: true,
+                        codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 }),
+                    }),
+                    ..decoding
+                },
+                2,
+            ),
+            (
+                "decode_s8_pages1_in_key",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: 1, head_major: true }),
+                        sources: false,
+                        partials: true,
+                        codes: Some(Codes { kind: CodeKind::S8, scales: CodeScales::Token }),
+                    }),
+                    values_in_key: true,
+                    ..decoding
+                },
                 2,
             ),
         ] {
@@ -2875,6 +2918,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -3048,6 +3092,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3113,6 +3158,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_stages: 0,
                 requested_splits: 0,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             },
             l4_hw,
         )
@@ -3187,6 +3233,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3248,6 +3295,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_stages: 0,
                 requested_splits: 0,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             },
             kv_head_major_pages: false,
         })
