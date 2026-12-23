@@ -790,14 +790,7 @@ fn build_stage4_hopper_wgmma(
     // producer's, whose rows come by barriers of their own (`Staging`), and the ping-pong consumers', each of which
     // keeps its slots' phases apart: a kernel with neither is checked against the engine's templates (`sync_check`).
     // A tile's slots fill on its owner's full barriers (`%r_fb_sel`, the one set but in ping-pong).
-    let ring = WsRing {
-        stages,
-        stride: stage_stride,
-        full: "%r_fb_sel",
-        empty: "%r_empty_bars",
-        wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
-        arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
-    };
+    let ring = WsRing::acquiring(stages, stage_stride, "%r_fb_sel", "%r_empty_bars");
     let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to

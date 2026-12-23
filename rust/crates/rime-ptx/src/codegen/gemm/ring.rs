@@ -221,6 +221,21 @@ pub(crate) enum Arrival<'a> {
     Copies { arrive: &'a str, proxied: bool },
 }
 
+impl<'a> WsRing<'a> {
+    /// A ring of `stages` slots `stride` bytes apart, its barriers from `full` and `empty`, whose sides wait with
+    /// `try_wait.parity.acquire` and arrive with `arrive.release` (`sm_90` and later).
+    pub(crate) const fn acquiring(stages: u32, stride: u32, full: &'a str, empty: &'a str) -> Self {
+        Self {
+            stages,
+            stride,
+            full,
+            empty,
+            wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+        }
+    }
+}
+
 impl WsRing<'_> {
     /// The side's counters at the start of its walk: slot 0, phase 0.
     pub(crate) fn start(body: &mut Vec<String>) {

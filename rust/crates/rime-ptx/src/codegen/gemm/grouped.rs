@@ -989,14 +989,7 @@ fn build_gmm_hopper(
     // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`) but a staged
     // producer's, whose rows come by barriers of their own (`Staging`): a kernel without one is checked against the
     // engine's templates (`sync_check`), every side's walk claimed.
-    let ring = WsRing {
-        stages,
-        stride: stage_stride,
-        full: "%r_full_bars",
-        empty: "%r_empty_bars",
-        wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
-        arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
-    };
+    let ring = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every group and tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
