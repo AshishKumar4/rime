@@ -354,10 +354,24 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
+        Ok(self.take_opt_f32(key)?.unwrap_or(default))
+    }
+
+    pub(crate) fn take_opt_f32(&mut self, key: &str) -> Result<Option<f32>, XlaError> {
+        match self.take_opt_f64(key)? {
+            Some(v) if !(v as f32).is_finite() => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be a finite f32"),
+            }),
+            v => Ok(v.map(|v| v as f32)),
+        }
+    }
+
+    pub(crate) fn take_opt_f64(&mut self, key: &str) -> Result<Option<f64>, XlaError> {
         match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Ok(*v as f32),
-            Some(AttrValue::I64(v)) => Ok(*v as f32),
+            None => Ok(None),
+            Some(AttrValue::F64(v)) if v.is_finite() => Ok(Some(*v)),
+            Some(AttrValue::I64(v)) => Ok(Some(*v as f64)),
             Some(_) => Err(XlaError::InvalidContract {
                 composite: self.composite.into(),
                 detail: format!("attribute {key:?} must be finite float"),
@@ -986,6 +1000,15 @@ pub(crate) fn finalize_stage4_plan_abi(
         output_aliases,
         backend_config,
     }))
+}
+
+/// The aliases a kernel's formal ABI requires, as XLA states them: each result that its operand of zeros holds.
+pub(crate) fn required_output_aliases(abi: &FormalKernelAbi) -> Vec<OutputAlias> {
+    abi.allowed_aliases
+        .iter()
+        .filter(|alias| alias.required)
+        .map(|alias| OutputAlias { result_index: u32::from(alias.ret_index), operand_index: u32::from(alias.arg_index) })
+        .collect()
 }
 
 /// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,

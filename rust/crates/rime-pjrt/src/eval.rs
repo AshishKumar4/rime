@@ -622,6 +622,7 @@ pub(crate) fn unary(op: Unary, of: Element, val: Number) -> Number {
     match (op, val) {
         (Unary::Abs, Number::Complex(re, im)) => Number::Float(re.hypot(im)),
         (Unary::Exp, Number::Complex(re, im)) => Number::Complex(re.exp() * im.cos(), re.exp() * im.sin()),
+        (Unary::Log, Number::Complex(re, im)) => Number::Complex(re.hypot(im).ln(), im.atan2(re)),
         (Unary::Negate, Number::Complex(re, im)) => Number::Complex(-re, -im),
         (Unary::Imag, val) => Number::Float(val.complex().1),
         (Unary::Real, val) => Number::Float(val.complex().0),
