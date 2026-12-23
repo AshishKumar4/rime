@@ -90,7 +90,7 @@ const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
         Dtype::Bf16 => Some(GemmOutputDType::Bf16),
         Dtype::F16 => Some(GemmOutputDType::F16),
         Dtype::F8E4M3 => Some(GemmOutputDType::F8E4M3),
-        Dtype::F8E5M2 | Dtype::Pred | Dtype::U8 | Dtype::U16 | Dtype::U32 => None,
+        Dtype::F8E5M2 | Dtype::Pred | Dtype::U8 | Dtype::U32 => None,
     }
 }
 
@@ -292,11 +292,22 @@ impl<'a> Hooks<'a> {
         self.fits(req).map_err(|_| GemmPlanError::ProgramUnfit)
     }
 
+    /// The depths K is a whole number of where an operand it reads lies packed: its groups' (`Packing::group`), so
+    /// that each row's words are its groups' whole.
+    pub fn depth_multiple(&self) -> Option<u32> {
+        [self.a, self.b].into_iter().flatten().find_map(|read| match read.stored {
+            Stored::Packed(packing) => Some(packing.group),
+            Stored::Elements(_) => None,
+        })
+    }
+
     /// Whether the operands it reads lie as `b_kn` says B does: a packed B's words run along K, each row one of
     /// N's (`Packing`).
     pub fn lies(&self, b_kn: bool) -> Result<(), GemmPlanError> {
-        match self.b {
-            Some(Read { stored: Stored::Packed(_), .. }) if b_kn => Err(GemmPlanError::ProgramUnfit),
+        match (self.a, self.b) {
+            // A's rows are the product's own, never packed.
+            (Some(Read { stored: Stored::Packed(_), .. }), _) => Err(GemmPlanError::ProgramUnfit),
+            (_, Some(Read { stored: Stored::Packed(_), .. })) if b_kn => Err(GemmPlanError::ProgramUnfit),
             _ => Ok(()),
         }
     }
@@ -335,9 +346,10 @@ impl Read<'_> {
                 let bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
                 body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
             }
+            // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
             Stored::Packed(packing) => {
-                body.push(format!("mul.lo.u32 {dst}, {k}, {};", 4 * packing.words));
-                body.push(format!("div.u32 {dst}, {dst}, {};", packing.group));
+                body.push(format!("div.u32 {dst}, {k}, {};", packing.group));
+                body.push(format!("mul.lo.u32 {dst}, {dst}, {};", 4 * packing.words));
             }
         }
     }
@@ -626,7 +638,7 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
             body.push("st.global.u8 [%hkd0], %hkr3;".into());
         }
         // An output's type is a floating one (`Builder::output`).
-        Dtype::U8 | Dtype::U16 | Dtype::U32 => defect(body, "a GEMM program's output stored as an unsigned type"),
+        Dtype::U8 | Dtype::U32 => defect(body, "a GEMM program's output stored as an unsigned type"),
     }
 }
 

@@ -271,8 +271,10 @@ fn build_stage4_gemm_abi_and_params(
         MmaDType::F8E4M3 | MmaDType::F8E5M2 => 16,
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
-    let k_dim_rule = match req.scale_mode {
-        GemmScaleMode::None => {
+    // A packed operand's K is its groups' whole (`Hooks::depth_multiple`).
+    let k_dim_rule = match (hooks.depth_multiple(), req.scale_mode) {
+        (Some(group), _) => DimConstraint::MultipleOf(group),
+        (None, GemmScaleMode::None) => {
             if plan.uses_tma {
                 DimConstraint::LogicalMultipleOf(tma_k_align)
             } else if req.dtype.is_block_scaled_fp4() {
@@ -281,11 +283,11 @@ fn build_stage4_gemm_abi_and_params(
                 d_any
             }
         }
-        GemmScaleMode::StepScales1x128 => DimConstraint::LogicalMultipleOf(128),
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8 => {
+        (None, GemmScaleMode::StepScales1x128) => DimConstraint::LogicalMultipleOf(128),
+        (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
             DimConstraint::LogicalMultipleOf(32)
         }
-        GemmScaleMode::BlockScaledNvFp4 => DimConstraint::LogicalMultipleOf(64),
+        (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
     };
     let b_dims = if spec.b_kn {
         let n_rule = if plan.b_uses_tma {

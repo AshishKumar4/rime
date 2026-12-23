@@ -4706,15 +4706,11 @@ private theorem raw_operand_row_bytes_spec (raw : codegen.gemm.plan.RawOperand) 
   | Elements dtype => step
   | Packed group words =>
     simp only
-    split
-    · simp only [WP.spec_ok]
-    · step as ⟨i, hi⟩
-      simp only [lift, bind_ok]
-      split
-      · simp only [WP.spec_ok]
-      · step as ⟨i1, hi1⟩
-        try simp only [lift, bind_ok]
-        split <;> simp only [WP.spec_ok]
+    repeat' first
+      | (simp only [WP.spec_ok]; done)
+      | split
+      | step
+      | simp only [lift, bind_ok]
 
 /-- `raw_operand_bytes` never panics: sizes that do not fit are refused. -/
 @[step]

@@ -39,12 +39,11 @@ pub enum Dtype {
     F8E5M2,
     Pred,
     U8,
-    U16,
     U32,
 }
 
 impl Dtype {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::F32,
         Self::Bf16,
         Self::F16,
@@ -52,7 +51,6 @@ impl Dtype {
         Self::F8E5M2,
         Self::Pred,
         Self::U8,
-        Self::U16,
         Self::U32,
     ];
 
@@ -65,7 +63,6 @@ impl Dtype {
             Self::F8E5M2 => "f8e5m2",
             Self::Pred => "pred",
             Self::U8 => "u8",
-            Self::U16 => "u16",
             Self::U32 => "u32",
         }
     }
@@ -73,7 +70,7 @@ impl Dtype {
     pub const fn bytes(self) -> u32 {
         match self {
             Self::F32 | Self::U32 => 4,
-            Self::Bf16 | Self::F16 | Self::U16 => 2,
+            Self::Bf16 | Self::F16 => 2,
             Self::F8E4M3 | Self::F8E5M2 | Self::Pred | Self::U8 => 1,
         }
     }
@@ -83,7 +80,7 @@ impl Dtype {
     pub const fn kind(self) -> Kind {
         match self {
             Self::Pred => Kind::Pred,
-            Self::U8 | Self::U16 | Self::U32 => Kind::U32,
+            Self::U8 | Self::U32 => Kind::U32,
             _ => Kind::F32,
         }
     }
@@ -96,7 +93,6 @@ impl Dtype {
             Self::F8E4M3 => BufferDType::F8E4M3Fn,
             Self::F8E5M2 => BufferDType::F8E5M2,
             Self::Pred | Self::U8 => BufferDType::U8,
-            Self::U16 => BufferDType::U16,
             Self::U32 => BufferDType::U32,
         }
     }
@@ -141,7 +137,9 @@ impl Axis {
     pub const fn valid(self) -> bool {
         match self {
             Self::Broadcast => true,
-            Self::Block(span) | Self::Periodic(span) => span > 0,
+            Self::Block(span) => span > 0,
+            // A period of one is every coordinate's place 0: a broadcast, which names itself so.
+            Self::Periodic(period) => period > 1,
             Self::Member { span, at, count } => span > 0 && at < count,
         }
     }
@@ -446,9 +444,10 @@ impl Program {
         &self.outputs
     }
 
-    /// Whether it reads its element's group: a side laid by group, or the group's coordinate.
+    /// Whether it reads its element's group: a side laid by group, or the group's coordinate, as FP32 or unsigned.
     pub fn reads_group(&self) -> bool {
-        self.sides.iter().any(|side| side.index.group) || self.nodes.contains(&Node::Coordinate(Coordinate::Group))
+        self.sides.iter().any(|side| side.index.group)
+            || self.nodes.iter().any(|node| matches!(node, Node::Coordinate(Coordinate::Group) | Node::Index(Coordinate::Group)))
     }
 
     /// Whether it rounds a value to an FP8 type or stores one as such, which takes a target's FP8 conversions.
@@ -1090,6 +1089,15 @@ mod tests {
         let empty = Index { group: false, row: Axis::Block(0), col: Axis::Broadcast };
         assert_eq!(b.side(Dtype::F32, empty), Err(HookError::Unreadable));
         assert_eq!(b.side(Dtype::F32, Index { col: Axis::Periodic(0), ..Index::ROW }), Err(HookError::Unreadable));
+        assert_eq!(b.side(Dtype::F32, Index { col: Axis::Periodic(1), ..Index::ROW }), Err(HookError::Unreadable));
+        // A program reading its group as an unsigned value reads its group.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let group = b.index(Coordinate::Group).unwrap();
+        let group = b.convert(Convert::ToF32, group).unwrap();
+        let sum = b.binary(Binary::Add, acc, group).unwrap();
+        b.output(sum, Dtype::F32).unwrap();
+        assert!(b.finish().unwrap().reads_group());
     }
 
     #[test]

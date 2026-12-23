@@ -141,11 +141,7 @@ pub fn emit(
     if site.sides.len() < program.sides().len() {
         return Err(SiteError::Sides);
     }
-    let groups = program.sides().iter().any(|side| side.index.group)
-        || program
-            .nodes()
-            .contains(&Node::Coordinate(Coordinate::Group));
-    if groups && site.group.is_none() {
+    if program.reads_group() && site.group.is_none() {
         return Err(SiteError::Group);
     }
     for (at, node) in program.nodes().iter().enumerate() {
@@ -338,7 +334,6 @@ pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst
             body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
         }
         Dtype::U8 => body.push(format!("ld.global.u8 {dst}, [{address}];")),
-        Dtype::U16 => body.push(format!("ld.global.u16 {dst}, [{address}];")),
         Dtype::U32 => body.push(format!("ld.global.u32 {dst}, [{address}];")),
     }
 }
@@ -378,7 +373,7 @@ fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
 fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
         // A mask's or an unsigned type, which no rounding takes (`Builder::round`).
-        Dtype::F32 | Dtype::Pred | Dtype::U8 | Dtype::U16 | Dtype::U32 => {
+        Dtype::F32 | Dtype::Pred | Dtype::U8 | Dtype::U32 => {
             body.push(format!("mov.f32 {dst}, {a};"));
         }
         Dtype::Bf16 => {

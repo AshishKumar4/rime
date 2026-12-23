@@ -1189,8 +1189,17 @@ fn build_gemm_plan(
             // says, and is multiplied as its program makes it.
             let mut reads = [None, None];
             let packings = [attrs.take_str("prologue_a_packing")?, attrs.take_str("prologue_b_packing")?];
+            // A's rows are the product's own, never packed; a packing names how a read operand lies.
+            if packings[0].is_some() {
+                return Ok(Err("a GEMM's A is read as its own elements, never packed".into()));
+            }
             for (at, ((read, program), packing)) in reads.iter_mut().zip([prologue_a, prologue_b]).zip(packings).enumerate() {
-                let Some(program) = program else { continue };
+                let Some(program) = program else {
+                    if packing.is_some() {
+                        return Ok(Err("a GEMM operand's packing without the prologue that reads it".into()));
+                    }
+                    continue;
+                };
                 match (stored_as(packing, req.operands[at].dtype), multiplied_as(&program)) {
                     (Some(stored), Some(_)) => *read = Some((stored, program)),
                     _ => {
@@ -1602,6 +1611,9 @@ fn build_gemm_plan(
             // elements made X's type.
             let packing = attrs.take_str("prologue_b_packing")?;
             let read_b = match attrs.take_str("prologue_b")? {
+                None if packing.is_some() => {
+                    return Ok(Err("a GEMV's W packing without the prologue that reads it".into()));
+                }
                 None => None,
                 Some(text) => {
                     let program = match Program::parse(text) {

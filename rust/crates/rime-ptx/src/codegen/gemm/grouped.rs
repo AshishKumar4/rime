@@ -348,12 +348,14 @@ fn build_gmm_abi_and_params(
         MmaDType::F8E4M3 | MmaDType::F8E5M2 => 16,
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
-    let k_rule = match req.scale_mode {
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8 => {
+    // A packed operand's K is its groups' whole (`Hooks::depth_multiple`).
+    let k_rule = match (hooks.depth_multiple(), req.scale_mode) {
+        (Some(group), _) => DimConstraint::MultipleOf(group),
+        (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
             DimConstraint::LogicalMultipleOf(32)
         }
-        GemmScaleMode::BlockScaledNvFp4 => DimConstraint::LogicalMultipleOf(64),
-        _ => {
+        (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
+        (None, _) => {
             if plan.uses_tma {
                 DimConstraint::LogicalMultipleOf(tma_k_align)
             } else if req.dtype.is_block_scaled_fp4() {

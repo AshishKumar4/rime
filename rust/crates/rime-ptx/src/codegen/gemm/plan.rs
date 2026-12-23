@@ -1952,11 +1952,28 @@ impl RawOperand {
                 if group == 0 {
                     return None;
                 }
-                match inner.checked_add(group - 1) {
-                    Some(v) => match (v / group).checked_mul(words) {
-                        Some(w) => w.checked_mul(4),
-                        None => None,
-                    },
+                if inner == 0 {
+                    return None;
+                }
+                // The groups a step of `inner` depths spans from wherever it starts: its own whole groups where
+                // it holds whole groups, one where it lies within one, else as many as its depths reach from a
+                // start as late as a group's last depth.
+                let groups = if inner % group == 0 {
+                    inner / group
+                } else if group % inner == 0 {
+                    1
+                } else {
+                    // `ceil((group - 1 + inner) / group)`.
+                    match (group - 1).checked_mul(2) {
+                        Some(slack) => match inner.checked_add(slack) {
+                            Some(v) => v / group,
+                            None => return None,
+                        },
+                        None => return None,
+                    }
+                };
+                match groups.checked_mul(words) {
+                    Some(w) => w.checked_mul(4),
                     None => None,
                 }
             }
