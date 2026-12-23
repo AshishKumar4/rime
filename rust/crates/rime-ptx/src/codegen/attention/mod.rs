@@ -243,7 +243,7 @@ impl AttentionCodegenSpec {
             self.head_dim,
             self.value_dim,
             !self.surface.dq_only,
-            self.surface.keeps_probabilities(self.softcap),
+            self.surface.keeps_probabilities(),
         )
     }
 
@@ -335,7 +335,7 @@ impl AttentionCodegenSpec {
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
             key_grads: !self.surface.dq_only,
-            keeps_probabilities: self.surface.keeps_probabilities(self.softcap),
+            keeps_probabilities: self.surface.keeps_probabilities(),
         })
         .map_err(|err| self.plan_error(err))?;
         let uses_tma = target_supports_tma(self.target_sm);
@@ -1119,6 +1119,17 @@ fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodeg
                 body.push(format!("{pack_op} %r_p{p_idx}, %f_s{r_odd}, %f_s{r_even};"));
             }
         }
+    }
+}
+
+/// The largest finite value of `P` packed in `dtype` for a product with the values.
+fn p_type_max(dtype: MmaDType) -> f32 {
+    match dtype {
+        MmaDType::F16 => 65504.0,
+        MmaDType::F8E4M3 => 448.0,
+        MmaDType::F8E5M2 => 57344.0,
+        MmaDType::NvFp4 | MmaDType::MxFp4 => 6.0,
+        MmaDType::Bf16 | MmaDType::Tf32 => f32::MAX,
     }
 }
 
@@ -1926,11 +1937,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             ));
         }
     }
-    // Moves to a new maximum only where some row of the warp grew past 2^8 of its old one, all rows of that warp at once.
+    // Moves to a new maximum only where some row of the warp grew past 2^8 of its old one, all rows of that warp at once;
+    // a dropout's weight multiplies `P` before it packs, so that growth leaves room for the weight in `P`'s type.
+    let growth = spec.surface.dropout.map_or(8.0f32, |dropout| (p_type_max(spec.dtype) / f32::from_bits(dropout.scale)).log2().min(8.0));
     body.extend([
         "max.f32 %f_m_new, %f_m, %f_row_max;".into(),
         "sub.f32 %f_tmp, %f_m_new, %f_m;".into(),
-        "setp.gt.f32 %p_rescale, %f_tmp, 0f41000000;".into(),
+        format!("setp.gt.f32 %p_rescale, %f_tmp, 0f{:08X};", growth.to_bits()),
         "vote.sync.ballot.b32 %r_ballot, %p_rescale, 0xffffffff;".into(),
         "setp.ne.u32 %p_rescale, %r_ballot, 0;".into(),
         "@!%p_rescale mov.f32 %f_m_new, %f_m;".into(),
@@ -3595,6 +3608,7 @@ mod tests {
                     requested_block_kv: 0,
                     requested_stages: 0,
                     requested_splits: 0,
+                    keeps_probabilities: false,
                 };
                 let emitted = |what: &str, kernel: Result<GeneratedKernel, EmitError<AttentionPlanError>>| {
                     kernel.unwrap_or_else(|e| panic!("{what} with a window of {window_size} on {sm}: {e}"));
@@ -3728,6 +3742,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let p_dec = derive_attention_plan(dec_req, b300).unwrap();
         assert_eq!(p_dec.gqa_ratio, 8);
@@ -3798,6 +3813,7 @@ mod tests {
             requested_block_kv: 128,
             requested_stages: 1,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let wide_plan = derive_attention_plan(wide, b300).unwrap();
         assert_eq!((wide_plan.tmem_columns, wide_plan.stages), (512, 1));
@@ -3847,6 +3863,7 @@ mod tests {
                     requested_block_kv: 0,
                     requested_stages: 0,
                     requested_splits: 0,
+                    keeps_probabilities: false,
                 };
                 let pre_plan = derive_attention_plan(pre_req, hw).unwrap();
                 let pre_gen = emit_attention_ptx(&AttentionCodegenSpec {
@@ -4019,6 +4036,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let big_qsa = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm100a,
@@ -4103,6 +4121,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let l4_auto = derive_attention_plan(l4_base, l4).unwrap();
         assert_eq!((l4_auto.block_q, l4_auto.block_kv, l4_auto.stages), (64, 32, 2));
@@ -4241,6 +4260,7 @@ mod tests {
             requested_block_kv: 4,
             requested_stages: 0,
             requested_splits: splits as u32,
+            keeps_probabilities: false,
         };
         let split_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm100a,
@@ -4463,6 +4483,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm100a,
@@ -4687,6 +4708,7 @@ mod tests {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 0,
+                keeps_probabilities: false,
             };
             let sw_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
                 target_sm: TargetSm::Sm100a,
@@ -4986,6 +5008,7 @@ mod tests {
                 requested_block_kv: 16,
                 requested_stages: 0,
                 requested_splits: 0,
+                keeps_probabilities: false,
             };
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let dir_plan = derive_attention_plan(base_req, facts).unwrap();
@@ -5179,6 +5202,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let mla_k_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -5365,6 +5389,7 @@ mod tests {
                 requested_block_kv: 64,
                 requested_stages: 0,
                 requested_splits: 0,
+                keeps_probabilities: false,
             };
             let fwd_k = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
                 target_sm: sm,
@@ -5545,6 +5570,7 @@ mod tests {
                 requested_block_kv: 16,
                 requested_stages: 0,
                 requested_splits: 1,
+                keeps_probabilities: false,
             };
             let dk = emit_flash_decode_direct_ptx(FlashDecodeSpec {
                 target_sm: sm,
@@ -5718,6 +5744,7 @@ mod tests {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 1,
+                keeps_probabilities: false,
             };
             let dk = emit_flash_decode_direct_ptx(FlashDecodeSpec {
                 target_sm: TargetSm::Sm103a,
@@ -5845,6 +5872,7 @@ mod tests {
                         requested_block_kv: 0,
                         requested_stages: 0,
                         requested_splits: 0,
+                        keeps_probabilities: false,
                     },
                     facts103,
                 )
@@ -5874,6 +5902,7 @@ mod tests {
                     requested_block_kv: 0,
                     requested_stages: 0,
                     requested_splits: 1,
+                    keeps_probabilities: false,
                 },
                 tight,
             )
@@ -5902,6 +5931,7 @@ mod tests {
                         requested_block_kv: 0,
                         requested_stages: 0,
                         requested_splits: 1,
+                        keeps_probabilities: false,
                     },
                     tight,
                 )
@@ -6027,6 +6057,7 @@ mod tests {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 0,
+                keeps_probabilities: false,
             };
             check_split_merge_abi("sm103 page_size=8 unpinned", base_unpinned, facts103, 64, true);
             check_split_merge_abi(
@@ -6119,6 +6150,7 @@ mod tests {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 1,
+                keeps_probabilities: false,
             };
             let scale_log2e = (1.0f32 / (d as f32).sqrt()) * std::f32::consts::LOG2_E;
             let k_pm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
@@ -6198,6 +6230,7 @@ mod tests {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 1,
+                keeps_probabilities: false,
             },
             kv_head_major_pages: true,
         }).is_err());

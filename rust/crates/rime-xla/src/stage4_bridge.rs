@@ -1002,6 +1002,15 @@ pub(crate) fn finalize_stage4_plan_abi(
     }))
 }
 
+/// The aliases a kernel's formal ABI requires, as XLA states them: each result that its operand of zeros holds.
+pub(crate) fn required_output_aliases(abi: &FormalKernelAbi) -> Vec<OutputAlias> {
+    abi.allowed_aliases
+        .iter()
+        .filter(|alias| alias.required)
+        .map(|alias| OutputAlias { result_index: u32::from(alias.ret_index), operand_index: u32::from(alias.arg_index) })
+        .collect()
+}
+
 /// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,
 /// FormalKernelAbi + TMA certification, row-major layout assignment, and canonical plan digest.
 #[allow(clippy::too_many_arguments)]

@@ -2623,6 +2623,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -2788,6 +2789,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -2852,6 +2854,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 0,
+                keeps_probabilities: false,
             },
             l4_hw,
         )
@@ -2923,6 +2926,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let dec_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -2980,6 +2984,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3040,6 +3045,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 0,
+                keeps_probabilities: false,
             },
             kv_head_major_pages: false,
         })

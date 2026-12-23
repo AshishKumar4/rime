@@ -23,11 +23,11 @@ use crate::stage4_bridge::{
     check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
     finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, planned_emission,
-    positive_u32_dim, validate_attention_scale_softcap_bits,
+    positive_u32_dim, required_output_aliases, validate_attention_scale_softcap_bits,
     wire_dtype_to_io_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, OutputAlias, RegionPlanRequest,
+    CompileKernelRequest, RegionPlanRequest,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -160,6 +160,7 @@ impl Stage4AttentionPlan {
             requested_block_kv: self.requested_block_kv,
             requested_stages: 0,
             requested_splits: self.requested_splits,
+            keeps_probabilities: false,
         }
     }
 
@@ -745,16 +746,7 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
         Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let output_aliases: Vec<OutputAlias> = emitted
-        .formal_abi
-        .allowed_aliases
-        .iter()
-        .filter(|a| a.required)
-        .map(|a| OutputAlias {
-            result_index: u32::from(a.ret_index),
-            operand_index: u32::from(a.arg_index),
-        })
-        .collect();
+    let output_aliases = required_output_aliases(&emitted.formal_abi);
     let scalar_f32 = plan.scalar_f32_bits();
     let backend_config = plan.encode()?;
     finalize_stage4_plan(
@@ -802,7 +794,7 @@ mod tests {
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
         ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
-        TensorDesc,
+        OutputAlias, TensorDesc,
     };
 
     fn target(sm_major: u16, sm_minor: u16, accelerated: bool, smem: u32, sms: u32) -> DeviceTarget {

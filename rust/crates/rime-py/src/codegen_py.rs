@@ -298,6 +298,18 @@ fn codegen_emit_attention_ptx<'py>(
     if dropout.is_some_and(|rate| !(0.0..1.0).contains(&rate)) {
         return Err(val_err(format!("dropout is a rate in [0, 1), got {dropout:?}")));
     }
+    if dropout.is_none() && (drop_queries || drop_keys) {
+        return Err(val_err("drop_queries and drop_keys describe a dropout: set dropout"));
+    }
+    // Each axis flag describes a form that has the axis.
+    let (axes, band_axes) = ((bias_rows, bias_heads) != (true, true), (band_width, band_queries, band_origin_rows) != (0, true, true));
+    match bias {
+        None | Some("separable") if axes || band_axes => {
+            return Err(val_err(format!("bias {bias:?} takes no bias_rows, bias_heads or band arguments")));
+        }
+        Some("key" | "dense") if band_axes => return Err(val_err(format!("bias {bias:?} takes no band arguments"))),
+        _ => {}
+    }
     let surface = AttentionSurface {
         layout: match layout {
             "bhsd" => AttentionLayout::Bhsd,
@@ -2463,6 +2475,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_block_kv,
         requested_stages,
         requested_splits,
+        keeps_probabilities: false,
     };
     let plan = derive_attention_plan(req, facts)
         .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2571,6 +2584,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_block_kv,
             requested_stages: 0,
             requested_splits,
+            keeps_probabilities: false,
         },
         kv_head_major_pages,
     };
@@ -2661,6 +2675,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_block_kv,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         },
     };
     let generated = if backward {

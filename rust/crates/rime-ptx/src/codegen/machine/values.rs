@@ -251,6 +251,7 @@ pub(crate) fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         | ScalarOp::CvtBf16x2F32
         | ScalarOp::CvtF16F32
         | ScalarOp::CvtF16x2E4m3x2
+        | ScalarOp::CvtF16x2E5m2x2
         | ScalarOp::CvtF16x2F32
         | ScalarOp::CvtE2m1x2F32
         | ScalarOp::CvtE4m3x2F32

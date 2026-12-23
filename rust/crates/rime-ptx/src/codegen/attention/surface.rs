@@ -129,10 +129,10 @@ impl AttentionSurface {
         matches!(self.initial, Some(InitialState::Carried { values: true }))
     }
 
-    /// Backward: whether the bias's gradient reads the probabilities before the dropout beside the dropped ones that `dV`
-    /// takes; a cap (`softcap`) leaves them in `dS`'s only times its derivative.
-    pub fn keeps_probabilities(&self, softcap: bool) -> bool {
-        self.bias_grads && softcap && self.dropout.is_some()
+    /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes: each visible key's, before
+    /// the dropout, where a fill gives hidden keys probabilities or a dropout drops some.
+    pub fn keeps_probabilities(&self) -> bool {
+        self.bias_grads && (self.fill || self.dropout.is_some())
     }
 }
 

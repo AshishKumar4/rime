@@ -230,6 +230,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_block_kv: 0,
         requested_stages: 0,
         requested_splits: 0,
+        keeps_probabilities: false,
     }
 }
 

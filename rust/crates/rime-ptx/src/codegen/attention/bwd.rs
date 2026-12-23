@@ -561,10 +561,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_dim, spec.swizzle);
     let split = spec.splits_key_gradients();
     let keys_too = !spec.surface.dq_only;
-    // The bias's gradient reads the probabilities from a buffer where `dS`'s hold the cap's derivative (`raw_p`), and from
-    // `dS`'s otherwise. That buffer is `P`'s unless `P` holds the dropped probabilities that `dV` takes in this CTA; then
-    // they have one of their own (`own_p`).
-    let raw_p = spec.surface.bias_grads && spec.softcap;
+    // The bias's gradient reads each visible key's probability, before the scale, the cap's derivative and the dropout,
+    // from `P`'s tile: unless `P` holds what `dV` takes in this CTA and that differs (a fill's hidden keys, a dropout);
+    // then from a tile of their own (`own_p`).
+    let bias_grads = spec.surface.bias_grads;
     let own_p = spec.owns_probabilities();
     let dropout = spec.surface.dropout.is_some();
 
@@ -657,7 +657,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
         format!("add.u32 %r_own_addr, %r_smem32, {own_off};"),
-        "rcp.approx.f32 %f_inv_scale_ln, %f_scale_ln;".into(),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {kv_bar_off}], 1;"),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {s_bar_off}], 1;"),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {dp_bar_off}], 1;"),
@@ -705,7 +704,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "%r_lane",
     );
     // The rows whose `P` (for `dV`, and the bias's gradient) and scaled `P` (for `dS`) this CTA keeps.
-    let (p_rows, ds_rows) = if split && !raw_p {
+    let (p_rows, ds_rows) = if split && !bias_grads {
         body.extend([
             "and.pred %p_p_rows, %p_active_q, %p_values;".into(),
             "and.pred %p_ds_rows, %p_active_q, %p_keys;".into(),
@@ -907,20 +906,22 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 body.push(format!("mul.f32 %f_s{c}, %f_p{c}, %f_scale_ln;"));
             }
             body.push(format!("selp.f32 %f_s{c}, %f_s{c}, 0f00000000, %p_mask;"));
-            // `dV` takes what the dropout keeps, where this CTA makes it; the keys' CTA of a tile that two share keeps
-            // the probabilities whole for the bias's gradient.
+            // The bias's gradient takes the visible keys' probabilities; `dV`, what the dropout keeps of every key's that
+            // stands, where this CTA makes it. `P`'s tile holds the former where no `dV` is made here.
+            if bias_grads {
+                body.push(format!("selp.f32 %f_pu{c}, %f_p{c}, 0f00000000, %p_mask;"));
+            }
             if dropout && keys_too {
                 surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
-                if own_p {
-                    body.push(format!("mov.f32 %f_pu{c}, %f_p{c};"));
-                }
-                if split && raw_p {
-                    body.push("selp.f32 %f_drop, %f_drop, 0f3F800000, %p_values;".into());
-                }
                 body.push(format!("mul.f32 %f_p{c}, %f_p{c}, %f_drop;"));
             }
+            if bias_grads && split {
+                body.push(format!("@!%p_values mov.f32 %f_p{c}, %f_pu{c};"));
+            } else if bias_grads && !keys_too {
+                body.push(format!("mov.f32 %f_p{c}, %f_pu{c};"));
+            }
         }
-        if keys_too || raw_p {
+        if keys_too || bias_grads {
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
@@ -1022,7 +1023,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%f_p",
             Some("%p_active_q"),
         );
-        if raw_p {
+        if bias_grads {
             emit_load_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
@@ -1051,14 +1052,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             }
             body.push(format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"));
             if bias_grads {
-                // A hidden key's logit, and a row the CTA lacks, take no gradient.
+                // A hidden key's probability is none here; a row the CTA lacks takes no gradient.
                 let g = format!("%f_pu{c}");
-                if !raw_p {
-                    body.push(format!("mul.f32 {g}, %f_p{c}, %f_inv_scale_ln;"));
-                }
                 body.extend([
                     format!("mul.f32 {g}, {g}, %f_s{c};"),
-                    format!("selp.f32 {g}, 0f00000000, {g}, %p_m2;"),
                     format!("selp.f32 {g}, {g}, 0f00000000, %p_active_q;"),
                 ]);
                 if surface::bias_sums_rows(spec) {
@@ -1400,9 +1397,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     "%r_step_b",
                     "%r_p_off",
                     "%r_swz",
-                    "%r_cvt",
                 ],
             ),
+            PtxRegDecl::named(PtxType::B32, &["%r_cvt"]),
             PtxRegDecl::named(PtxType::B64, &["%rd_desc_a", "%rd_desc_b"]),
             PtxRegDecl::named(
                 PtxType::U64,
@@ -1431,7 +1428,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 &[
                     "%f_scale",
                     "%f_scale_ln",
-                    "%f_inv_scale_ln",
                     "%f_cap",
                     "%f_inv_cap",
                     "%f_sc_z",

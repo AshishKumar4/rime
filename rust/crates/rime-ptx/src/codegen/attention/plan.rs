@@ -84,6 +84,9 @@ pub struct AttentionPlanRequest {
     pub has_doc_ids: bool,
     pub accurate: bool,
     pub uses_pdl: bool,
+    /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes
+    /// (`AttentionSurface::keeps_probabilities`), which may take a tile of their own (`owns_probability_tile`).
+    pub keeps_probabilities: bool,
     /// Optional explicit overrides (`0` = hardware-derived).
     pub requested_block_q: u32,
     pub requested_block_kv: u32,
@@ -134,8 +137,8 @@ pub struct PrefillTileConfig {
     pub one_tile: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
-    /// Backward: whether the bias's gradient reads the probabilities before the dropout beside the dropped ones that `dV`
-    /// takes (`owns_probability_tile`): a capped call with dropout and the bias's gradient.
+    /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
+    /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
 }
 
@@ -1116,8 +1119,8 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
 /// three, one CTA of a tile accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient
 /// at the start and the tail past the wider.
 /// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
-/// reads the probabilities before the dropout (`keeps`) and `P` holds the dropped ones of the `dV` that the CTA makes. A
-/// tile of keys that two CTAs share leaves `dV` to the other, whose `P` is its own.
+/// reads probabilities other than `dV`'s (`keeps`) and `P` holds those of the `dV` that the CTA makes. A tile of keys that
+/// two CTAs share leaves `dV` to the other, whose `P` is its own.
 pub const fn owns_probability_tile(
     family: NvidiaIsaFamily,
     block_kv: u32,
@@ -1536,6 +1539,7 @@ pub fn derive_prefill_resources(
     head_dim: u32,
     value_dim: u32,
     stages: u32,
+    keeps: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     let res = derive_prefill_resources(PrefillTileConfig {
@@ -1550,7 +1554,7 @@ pub fn derive_prefill_resources(
         cta_div: 1,
         one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
         key_grads: true,
-        keeps_probabilities: false,
+        keeps_probabilities: keeps,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
@@ -1581,18 +1585,19 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
+            req.keeps_probabilities,
         )?;
         return Ok((req.requested_block_kv, res));
     }
     if is_bwd {
         let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages)?;
+            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities)?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, false) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, false)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1604,6 +1609,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
+                    false,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),

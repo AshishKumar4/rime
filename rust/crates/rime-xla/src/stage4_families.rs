@@ -33,11 +33,11 @@ use crate::stage4_bridge::{
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
     io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
-    parse_swizzle_str, planned_emission, positive_u32_dim, swizzle_from_u8, swizzle_to_u8,
+    parse_swizzle_str, planned_emission, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, DeviceTarget, OutputAlias, RegionPlanRequest, TensorDesc,
+    CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -272,20 +272,6 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
         count += terms;
     }
     (bias_at, count)
-}
-
-/// The operands of terms of `bias`: one, or a separable bias's two.
-fn bias_terms(bias: Option<Bias>) -> usize {
-    match bias {
-        None => 0,
-        Some(Bias::Separable) => 2,
-        Some(_) => 1,
-    }
-}
-
-/// How many operands a `rime.attention` call of `surface` takes in `direction`.
-fn attention_operands(surface: &AttentionSurface, direction: AttentionDirection) -> usize {
-    operand_layout(surface, direction, (bias_terms(surface.bias), matches!(surface.bias, Some(Bias::Band { .. })))).1
 }
 
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
@@ -551,32 +537,6 @@ impl Stage4FamilyPlan {
             Self::Reduction { uses_pdl, .. }
             | Self::Attention { uses_pdl, .. }
             | Self::Recurrence { uses_pdl, .. } => *uses_pdl,
-        }
-    }
-
-    fn required_output_aliases(&self) -> Vec<OutputAlias> {
-        match self {
-            Self::Attention {
-                direction: AttentionDirection::BackwardDkvDq,
-                surface,
-                ..
-            } => {
-                // Queries, keys, values (unless the keys hold them), the output's gradient, its statistics and `D`.
-                let mut aliases =
-                    vec![OutputAlias { result_index: 0, operand_index: if surface.values_in_key { 5 } else { 6 } }];
-                // The bias's gradients start from the last operands, after the gradients of the queries, keys and values.
-                if surface.bias_grads {
-                    let terms = bias_terms(surface.bias);
-                    let operands = attention_operands(surface, AttentionDirection::BackwardDkvDq);
-                    let first = 1 + 2 * usize::from(!surface.dq_only);
-                    aliases.extend((0..terms).map(|i| OutputAlias {
-                        result_index: (first + i) as u32,
-                        operand_index: (operands - terms + i) as u32,
-                    }));
-                }
-                aliases
-            }
-            _ => Vec::new(),
         }
     }
 
@@ -1207,6 +1167,7 @@ fn build_family_plan(
                         requested_block_kv: req_block_kv,
                         requested_stages: req_stages,
                         requested_splits: 1,
+                        keeps_probabilities: surface.keeps_probabilities(),
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
                         Ok(p) => p,
@@ -1316,7 +1277,7 @@ fn build_family_plan(
                                     cta_div,
                                     one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
                                     key_grads: !surface.dq_only,
-                                    keeps_probabilities: surface.keeps_probabilities(softcap),
+                                    keeps_probabilities: surface.keeps_probabilities(),
                                 }) else {
                                     continue;
                                 };
@@ -1582,7 +1543,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let output_aliases = plan.required_output_aliases();
+    let output_aliases = required_output_aliases(&emitted.formal_abi);
     let scalar_f32_bits = plan.scalar_f32_bits();
     finalize_stage4_plan(
         req,
@@ -1626,7 +1587,7 @@ mod tests {
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
-    use crate::wire::{ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding, TensorDesc};
+    use crate::wire::{ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding, OutputAlias, TensorDesc};
 
     fn target(sm_major: u16, sm_minor: u16, accel: bool, smem: u32, ptx_min: u16) -> DeviceTarget {
         DeviceTarget {
