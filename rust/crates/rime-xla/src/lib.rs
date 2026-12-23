@@ -12,6 +12,8 @@ pub mod c_api;
 #[cfg(feature = "c-api")]
 mod c_api_abi;
 pub mod compile;
+#[cfg(feature = "c-api")]
+pub mod cubin_cache;
 pub mod loops;
 pub mod plan;
 pub(crate) mod stage4_bridge;
