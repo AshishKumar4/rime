@@ -32,15 +32,43 @@ pub struct KeySpans {
     pub bits: bool,
 }
 
-/// The online softmax's state before the first key, in logits as the softmax takes them (after the scale and cap).
+/// A logit that each query sees beside its keys, of no value, as the softmax takes it (after the scale and cap): one a
+/// query head (`f32 [Hq]`) or one a query and head (`f32 [B, Sq, Hq]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InitialState {
-    /// A logit that a query sees beside its keys, of no value: one a query head (`f32 [Hq]`) or, `per_query`, one a
-    /// query and head (`f32 [B, Sq, Hq]`).
-    Sinks { per_query: bool },
-    /// A state carried from before: its peak and total (`f32 [B, Hq, Sq]`, the statistics' layout) and, with `values`,
-    /// its sum of weighted values (`f32`, the output's layout).
-    Carried { values: bool },
+pub enum Sinks {
+    Head,
+    Query,
+}
+
+/// The online softmax's state from before the first key, in logits as the softmax takes them: its peak and total
+/// (`f32 [B, Hq, Sq]`, the statistics' layout) and, with `values`, its sum of weighted values (`f32`, the output's
+/// layout). A row's sink then joins it as one more key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Carried {
+    pub values: bool,
+}
+
+/// Where a forward's keys and values lie when they are a cache that each batch row reads its first `kv_lens` (`i32
+/// [B]`) keys of, the queries its last ones (a query's position among the keys, which the static mask compares, is its
+/// index plus `kv_lens - Sq`). The cache's rows past a batch row's keys hold finite values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyCache {
+    /// Pages of keys (`page_table`, `i32 [B, pages]`: a batch row's key `k` is at offset `k % size` of its page
+    /// `page_table[b, k / size]`), else rows of a cache (`[R, Skv, Hkv, D]`).
+    pub pages: Option<Pages>,
+    /// Without pages: the row of the cache each batch row reads (`sources`, `i32 [B]`), else its own (`R = B`).
+    pub sources: bool,
+    /// The call writes its parts of the keys (`AttentionCodegenSpec::kv_splits` of them, one or more) for a merge: `f32`
+    /// partial outputs `[BH, Sq, splits, Dv]` and their statistics `[BH, Sq, splits]`; else the output in the queries'
+    /// type and the statistics.
+    pub partials: bool,
+}
+
+/// A pool of pages of `size` keys: `[Hkv, P, size, D]` (`head_major`), else `[P, size, Hkv, D]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pages {
+    pub size: u32,
+    pub head_major: bool,
 }
 
 /// An additive term of each logit after the cap (Dew's `Biased`), `f32`, for the call's query heads `H`. Each form's
@@ -116,6 +144,61 @@ impl Rounds {
 /// Dew's `DROP_DOMAIN`, which the seed's first word is hashed with.
 const DROP_DOMAIN: u32 = 0x6A09_E667;
 
+/// The activation a gate takes, in `f32`: `sigmoid(x)`, `x sigmoid(x)`, `ln(1 + e^x)` and `log2(1 + 2^x)` (softplus at
+/// `β = ln 2`), each softplus as `max(x, 0)` plus that of `-|x|`, which stays finite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateAct {
+    Sigmoid,
+    Silu,
+    Softplus,
+    Softplus2,
+}
+
+/// The output's gate (a forward, or a split call's merge): `O = scale · act(gate) · O_u` in `f32`, rounded once to the
+/// output's type, the gate in the queries' type `[B, S, Hq, Dv]`, or one a head (`[B, S, Hq, 1]`, `per_head`), its
+/// activation `act`; `scale` holds the bits of the `f32` scale. With `keeps_ungated`, the forward also returns `O_u` in the
+/// output's type, after its other results, which the backward's delta call takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Gate {
+    pub act: GateAct,
+    pub per_head: bool,
+    pub scale: u32,
+    pub keeps_ungated: bool,
+}
+
+/// Rotary position embedding of a head's `rotary_dim` channels, the leading ones or, `trailing`, those ending the head,
+/// the rest passing through. Pairs are `(2i, 2i + 1)` of them (`interleaved`) or `(i, i + rotary_dim / 2)`, pair `i`
+/// turned by angle `i` of the token's row of the tables `cos` and `sin` (`f32 [B|1, S, rotary_dim / 2]`, each batch row's
+/// own where `rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rope {
+    pub rotary_dim: u32,
+    pub interleaved: bool,
+    pub trailing: bool,
+    pub rows: bool,
+}
+
+/// What a forward does to its queries before their products (Dew's query prologue): an RMS norm over the head with a
+/// weight (`f32 [D]`) where `norm_eps` holds the bits of its `f32` epsilon, and the rotation `rope`, the norm first unless
+/// `rope_first`. With `keeps`, it returns the queries it multiplied (`Q'`, the queries' type and layout), after its other
+/// results, which the backward takes in their place. Keys come prologued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryPrologue {
+    pub norm_eps: Option<u32>,
+    pub rope: Option<Rope>,
+    pub rope_first: bool,
+    pub keeps: bool,
+}
+
+/// A backward's pullback of its rotations (Dew's `rotary_stored`): `dQ`, `dK` or both turned back by `rope` with the
+/// tables of their tokens, the gradients of what the rotations took, where the rotation was the prologue's last step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RopePullback {
+    pub rope: Rope,
+    pub query: bool,
+    pub key: bool,
+}
+
 /// Everything a prefill call states beyond its tiles. The default is the rank-3 call of one batch row a head that sees
 /// its static mask, starts empty and goes back to every operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,7 +207,12 @@ pub struct AttentionSurface {
     /// Query heads of a batch row: `B = BH / heads` indexes the operands that each batch row has.
     pub heads: u32,
     pub spans: Option<KeySpans>,
-    pub initial: Option<InitialState>,
+    /// Forward only: each query's sink.
+    pub sinks: Option<Sinks>,
+    /// Forward only: the state each query starts from.
+    pub carried: Option<Carried>,
+    /// Forward only: the keys and values are a cache.
+    pub cache: Option<KeyCache>,
     /// The values are the leading `value_dim` columns of the keys, which the call passes alone.
     pub values_in_key: bool,
     /// IEEE division for the output's normalization, and the cap's exact form.
@@ -148,6 +236,20 @@ pub struct AttentionSurface {
     pub key_scales: bool,
     /// Forward only: the values take each row's probabilities rounded to codes at its maximum.
     pub rounds: Option<Rounds>,
+    /// Backward only: the call's `D` in place of its gradients (`rime.attention_delta`), each row's `rowsum(dO ∘ O)` by
+    /// the backward's own `dP` product, or, with a dropout, `Σ P z dP` by its own walk, added into the other terms the
+    /// call passes in the place of `dQ`'s zeros (`O` in the place of `D`).
+    pub delta: bool,
+    /// Forward (or a split call's merge): the output's gate.
+    pub gate: Option<Gate>,
+    /// Forward: what it does to its queries before their products.
+    pub query_prologue: Option<QueryPrologue>,
+    /// Backward: the rotations it turns `dQ` and `dK` back by.
+    pub rope_pullback: Option<RopePullback>,
+    /// Backward: `dQ`'s partials add in the order of their key tiles (`emit_turn`), so the call's result is the same bits
+    /// every run, from two operands of zeros after `dQ`'s: a turn each head and query tile (`i32 [B, Hq, Sq]`) and the
+    /// ticket (`i32 [1]`) its CTAs draw their tiles by.
+    pub deterministic: bool,
 }
 
 impl Default for AttentionSurface {
@@ -156,7 +258,9 @@ impl Default for AttentionSurface {
             layout: AttentionLayout::Bhsd,
             heads: 1,
             spans: None,
-            initial: None,
+            sinks: None,
+            carried: None,
+            cache: None,
             values_in_key: false,
             accurate: false,
             dq_only: false,
@@ -167,6 +271,11 @@ impl Default for AttentionSurface {
             query_scales: false,
             key_scales: false,
             rounds: None,
+            delta: false,
+            gate: None,
+            query_prologue: None,
+            rope_pullback: None,
+            deterministic: false,
         }
     }
 }
@@ -174,7 +283,12 @@ impl Default for AttentionSurface {
 impl AttentionSurface {
     /// Whether a carried sum of values is in the output before the first key.
     pub fn starts_with_values(&self) -> bool {
-        matches!(self.initial, Some(InitialState::Carried { values: true }))
+        matches!(self.carried, Some(Carried { values: true }))
+    }
+
+    /// Whether each row starts from a state: a sink, a carried state, or both.
+    pub fn starts_with_state(&self) -> bool {
+        self.sinks.is_some() || self.carried.is_some()
     }
 
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes: each visible key's, before
@@ -209,7 +323,12 @@ impl AttentionCodegenSpec {
     /// Whether some operand gives each batch row its own: its index is then needed.
     pub(super) fn reads_rows(&self) -> bool {
         let s = &self.surface;
-        s.layout == AttentionLayout::Bshd || s.spans.is_some() || s.initial.is_some() || s.bias.is_some() || s.dropout.is_some()
+        s.layout == AttentionLayout::Bshd
+            || s.spans.is_some()
+            || s.starts_with_state()
+            || s.cache.is_some()
+            || s.bias.is_some()
+            || s.dropout.is_some()
     }
 
     /// The mask that decides which tiles a CTA walks: every one where a fill gives hidden keys a logit.
@@ -222,6 +341,12 @@ impl AttentionCodegenSpec {
         self.surface.spans.is_none_or(|spans| !spans.ids && !spans.bits)
     }
 
+    /// Whether a cache's tiles of keys gather their rows one at a time: from pages that no box of a tensor map places,
+    /// of fewer than 8 keys or not lined up with the tiles.
+    pub(super) fn gathers_keys(&self) -> bool {
+        self.surface.cache.and_then(|cache| cache.pages).is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
+    }
+
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
     fn bit_words(&self) -> u32 {
         self.block_kv.div_ceil(32)
@@ -232,6 +357,9 @@ impl AttentionCodegenSpec {
 pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut params = Vec::new();
+    if spec.surface.gate.is_some() {
+        params.push(pointer("ptr_gate"));
+    }
     if let Some(spans) = spec.surface.spans {
         params.extend([pointer("ptr_span_start"), pointer("ptr_span_end")]);
         if spans.ids {
@@ -240,6 +368,14 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
         if spans.bits {
             params.push(pointer("ptr_key_bits"));
         }
+    }
+    if spec.surface.cache.is_some() {
+        params.push(pointer("ptr_kv_lens"));
+    }
+    match spec.surface.cache {
+        Some(KeyCache { pages: Some(_), .. }) => params.push(pointer("ptr_page_table")),
+        Some(KeyCache { sources: true, .. }) => params.push(pointer("ptr_sources")),
+        _ => {}
     }
     match spec.surface.bias {
         Some(Bias::Key { .. } | Bias::Dense { .. }) => params.push(pointer("ptr_bias")),
@@ -269,16 +405,30 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
     if spec.surface.key_scales {
         params.push(pointer("ptr_key_scales"));
     }
-    let forward = spec.direction == AttentionDirection::Forward;
-    match spec.surface.initial {
-        Some(InitialState::Sinks { .. }) if forward => params.push(pointer("ptr_sinks")),
-        Some(InitialState::Carried { values }) if forward => {
-            params.extend([pointer("ptr_initial_m"), pointer("ptr_initial_l")]);
-            if values {
-                params.push(pointer("ptr_initial_acc"));
-            }
+    if spec.surface.sinks.is_some() {
+        params.push(pointer("ptr_sinks"));
+    }
+    if let Some(carried) = spec.surface.carried {
+        params.extend([pointer("ptr_initial_m"), pointer("ptr_initial_l")]);
+        if carried.values {
+            params.push(pointer("ptr_initial_acc"));
         }
-        _ => {}
+    }
+    if let Some(query) = spec.surface.query_prologue {
+        if query.norm_eps.is_some() {
+            params.push(pointer("ptr_query_norm"));
+        }
+        if query.rope.is_some() {
+            params.extend([pointer("ptr_query_cos"), pointer("ptr_query_sin")]);
+        }
+    }
+    if let Some(back) = spec.surface.rope_pullback {
+        if back.query {
+            params.extend([pointer("ptr_query_cos"), pointer("ptr_query_sin")]);
+        }
+        if back.key {
+            params.extend([pointer("ptr_key_cos"), pointer("ptr_key_sin")]);
+        }
     }
     params
 }
@@ -288,7 +438,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     let u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
     // The spans' registers hold signed bounds: `.b32` goes with signed and unsigned instructions alike.
     let mut b32s: Vec<String> = Vec::new();
-    let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into()];
+    let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into(), "%rd_o_at".into()];
     let mut preds: Vec<String> = Vec::new();
     let mut f32s: Vec<String> = Vec::new();
     if let Some(spans) = spec.surface.spans {
@@ -323,8 +473,39 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             b32s.extend((0..=spec.bit_words()).map(|j| format!("%r_sf_v{j}")));
         }
     }
-    if spec.surface.initial.is_some() {
+    if spec.surface.starts_with_state() {
         f32s.push("%f_sf_init".into());
+    }
+    if spec.surface.sinks.is_some() && spec.surface.carried.is_some() {
+        // What a row's carried values weigh once its sink joins them (`emit_initial_row`).
+        f32s.extend(slots.iter().map(|slot| format!("%f_sf_al{slot}")));
+    }
+    if let Some(cache) = spec.surface.cache {
+        b32s.push("%r_q_shift".into());
+        if cache.sources {
+            b32s.extend(["%r_kv_batch", "%r_pool_rows"].map(String::from));
+        }
+        if cache.pages.is_some() {
+            u64s.push("%rd_pages".into());
+            b32s.extend(["%r_kv_page", "%r_kv_in", "%r_pool_pages", "%r_table_last"].map(String::from));
+        } else {
+            b32s.push("%r_kv_capacity".into());
+        }
+    }
+    if spec.kv_splits > 1 {
+        b32s.extend(["%r_split", "%r_split_tiles"].map(String::from));
+    }
+    if spec.narrow_output() {
+        // The output's pairs in the queries' type (`emit_output_values`).
+        b32s.extend((0..8).map(|i| format!("%r_o_pk{i}")));
+    }
+    for slot in slots {
+        let row = query_row(spec, slot);
+        for reg in [&row.head, &row.bh, &row.pos] {
+            if reg.starts_with("%r_q_hd") || reg.starts_with("%r_q_bh") || reg.starts_with("%r_q_pos") {
+                b32s.push(reg.clone());
+            }
+        }
     }
     if let Some(bias) = spec.surface.bias {
         u64s.extend(["%rd_bias", "%rd_bias_k"].map(String::from));
@@ -412,7 +593,15 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         b32s.extend(["%r_kv_wrap", "%r_kv_shift", "%r_walk", "%r_peak_tx"].map(String::from));
         preds.push("%p_peak".into());
     }
-    if spec.surface.spans.is_some() || spec.surface.initial.is_some() {
+    if spec.surface.delta {
+        // Each row's part of `D` (`emit_two_row_bwd_p_and_ds_stage`).
+        f32s.extend(slots.iter().map(|slot| format!("%f_dsum{slot}")));
+        preds.extend(["%p_dlead", "%p_dvalid"].map(String::from));
+        // The lanes' sum (`emit_lane_sum`), whose registers a delta call shares with no bias's gradient.
+        b32s.extend(["%r_gsh_in", "%r_gsh_out"].map(String::from));
+        f32s.push("%f_gshfl".into());
+    }
+    if spec.surface.spans.is_some() || spec.surface.starts_with_state() {
         preds.push("%p_sf_in".into());
     }
     if spec.surface.accurate && spec.softcap {
@@ -436,41 +625,125 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if !f32s.is_empty() {
         decls.push(named(PtxType::F32, &f32s));
     }
+    decls.extend(gate_registers(spec));
+    decls.extend(prologue_registers(spec));
+    if spec.direction == AttentionDirection::BackwardDkvDq {
+        decls.extend(super::bwd::turn_registers(spec));
+    }
     decls
 }
 
-/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a forward CTA, whose grid is
-/// `(query tiles, BH)` for `[BH, S, D]` and `(query tiles, B, Hq)` for `[B, S, H, D]`.
+/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a forward CTA, and `%r_split` where the
+/// call splits its keys. The grid is `(query tiles, BH, splits)` for `[BH, S, D]` and `(query tiles, B, Hq * splits)` for
+/// `[B, S, H, D]`; a tile of packed heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads,
+/// over `(query tiles * groups, B, Hkv * splits)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from
+/// `%ctaid.x`) its first query.
 pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let heads = spec.surface.heads;
+    let splits = spec.kv_splits.max(1);
+    let packed = spec.packed_heads > 1;
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
             body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
+            if splits > 1 {
+                body.push("mov.u32 %r_split, %ctaid.z;".into());
+            }
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_bh", heads);
                 body.push(format!("mul.lo.u32 %r_q_head, %r_batch, {heads};"));
                 body.push("sub.u32 %r_q_head, %r_bid_bh, %r_q_head;".into());
             }
         }
-        AttentionLayout::Bshd => body.extend([
-            "mov.u32 %r_batch, %ctaid.y;".into(),
-            "mov.u32 %r_q_head, %ctaid.z;".into(),
-            format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
-        ]),
+        AttentionLayout::Bshd => {
+            body.push("mov.u32 %r_batch, %ctaid.y;".into());
+            // The heads the grid's third axis counts (query heads, or key heads where they pack), then the split.
+            let (axis, of) = if packed { ("%r_kv_head", heads / spec.gqa_ratio) } else { ("%r_q_head", heads) };
+            body.push(format!("mov.u32 {axis}, %ctaid.z;"));
+            if splits > 1 {
+                emit_divide(body, "%r_split", axis, of);
+                body.push(format!("rem.u32 {axis}, {axis}, {of};"));
+            }
+            if packed {
+                // `%ctaid.x` is the tile of queries times the groups of a key head's query heads, plus the group.
+                let groups = spec.gqa_ratio / spec.packed_heads;
+                body.extend([
+                    "mov.u32 %r_q_row_base, %ctaid.x;".into(),
+                    format!("rem.u32 %r_q_head, %r_q_row_base, {groups};"),
+                    format!("div.u32 %r_q_row_base, %r_q_row_base, {groups};"),
+                    format!("mul.lo.u32 %r_q_row_base, %r_q_row_base, {};", spec.tile_tokens()),
+                    format!("mul.lo.u32 %r_q_head, %r_q_head, {};", spec.packed_heads),
+                    format!("mad.lo.u32 %r_q_head, %r_kv_head, {}, %r_q_head;", spec.gqa_ratio),
+                ]);
+            }
+            body.push(format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"));
+        }
     }
     emit_divide(body, "%r_bid_kv", "%r_bid_bh", spec.gqa_ratio);
-    if spec.surface.layout == AttentionLayout::Bshd {
+    if spec.surface.layout == AttentionLayout::Bshd && !packed {
         emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
     }
+}
+
+/// A query row's coordinates in registers (`emit_query_row`).
+pub(super) struct QueryRow {
+    /// Its query's index, which the operands take.
+    pub tok: String,
+    /// Its query's position among the keys, which the static mask compares (signed): its index, or past a cache's
+    /// earlier keys.
+    pub pos: String,
+    /// Its query head, and that flattened with its batch row (the row of `[BH, S, D]` and of the statistics).
+    pub head: String,
+    pub bh: String,
+}
+
+/// The registers of row slot `slot`'s coordinates (`"0"`, or `"0"` and `"1"` for two-row fragments).
+pub(super) fn query_row(spec: &AttentionCodegenSpec, slot: &str) -> QueryRow {
+    let tok = if slot == "0" { "%r_q_tok".to_string() } else { format!("%r_q_tok{slot}") };
+    let positioned = spec.surface.cache.is_some() && spec.walk_mask() != super::AttentionMask::Full;
+    let packed = spec.packed_heads > 1;
+    QueryRow {
+        pos: if positioned { format!("%r_q_pos{slot}") } else { tok.clone() },
+        tok,
+        head: if packed { format!("%r_q_hd{slot}") } else { "%r_q_head".into() },
+        bh: if packed { format!("%r_q_bh{slot}") } else { "%r_bid_bh".into() },
+    }
+}
+
+/// Emits the coordinates of row slot `slot`, the tile's row `local`: `tile_tokens` queries of `packed_heads` heads each,
+/// row `t * packed_heads + g` query `t` of head `g`.
+pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, local: &str) -> QueryRow {
+    let row = query_row(spec, slot);
+    let p = spec.packed_heads;
+    if p > 1 {
+        let (shift, mask) = (p.trailing_zeros(), p - 1);
+        if p.is_power_of_two() {
+            body.extend([format!("shr.u32 {}, {local}, {shift};", row.tok), format!("and.b32 {}, {local}, {mask};", row.head)]);
+        } else {
+            body.extend([format!("div.u32 {}, {local}, {p};", row.tok), format!("rem.u32 {}, {local}, {p};", row.head)]);
+        }
+        body.extend([
+            format!("add.u32 {}, {}, %r_q_row_base;", row.tok, row.tok),
+            format!("add.u32 {}, %r_bid_bh, {};", row.bh, row.head),
+            format!("add.u32 {}, %r_q_head, {};", row.head, row.head),
+        ]);
+    } else {
+        body.push(format!("add.u32 {}, %r_q_row_base, {local};", row.tok));
+    }
+    if row.pos != row.tok {
+        body.push(format!("add.u32 {}, {}, %r_q_shift;", row.pos, row.tok));
+    }
+    row
 }
 
 /// Emits `%r_bid_kv`, `%r_batch` and `%r_kv_head` of a backward CTA, whose grid is `(key tiles, BH_kv)` for `[BH, S, D]`
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
 pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let kv_heads = spec.kv_heads();
+    // A deterministic backward's coordinates are those of the ticket it drew (`bwd::emit_ticket`), on every axis.
+    let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
-            body.push("mov.u32 %r_bid_kv, %ctaid.y;".into());
+            body.push(format!("mov.u32 %r_bid_kv, {y};"));
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_kv", kv_heads);
                 body.push(format!("mul.lo.u32 %r_kv_head, %r_batch, {kv_heads};"));
@@ -478,8 +751,8 @@ pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodege
             }
         }
         AttentionLayout::Bshd => body.extend([
-            "mov.u32 %r_batch, %ctaid.y;".into(),
-            "mov.u32 %r_kv_head, %ctaid.z;".into(),
+            format!("mov.u32 %r_batch, {y};"),
+            format!("mov.u32 %r_kv_head, {z};"),
             format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
         ]),
     }
@@ -597,7 +870,155 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
             pointer(body, "%rd_drop_keys", "ptr_drop_keys");
         }
     }
+    // A cache's keys: the spans' operands lay out its whole reach, each batch row walks its own.
+    if let Some(cache) = spec.surface.cache {
+        if let Some(pages) = cache.pages {
+            // `seq_kv` counts the pages a row of the table holds.
+            body.extend([
+                "ld.param.u64 %rd_pages, [ptr_page_table];".into(),
+                "cvta.to.global.u64 %rd_pages, %rd_pages;".into(),
+                "mul.wide.u32 %rd_sf, %r_batch, %r_seq_kv;".into(),
+                "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+                "add.u64 %rd_pages, %rd_pages, %rd_sf;".into(),
+                "ld.param.u32 %r_pool_pages, [pool_pages];".into(),
+                "sub.u32 %r_table_last, %r_seq_kv, 1;".into(),
+                format!("mul.lo.u32 %r_seq_kv, %r_seq_kv, {};", pages.size),
+            ]);
+        }
+        if cache.sources {
+            body.extend([
+                "ld.param.u64 %rd_sf_ptr, [ptr_sources];".into(),
+                "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into(),
+                "mul.wide.u32 %rd_sf, %r_batch, 4;".into(),
+                "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
+                "ld.global.u32 %r_kv_batch, [%rd_sf_ptr];".into(),
+            ]);
+            // Of `[BH, S, D]`, the row of the key head: `bid_kv` moved by the rows between.
+            if spec.surface.layout == AttentionLayout::Bhsd {
+                body.extend([
+                    "sub.u32 %r_kv_batch, %r_kv_batch, %r_batch;".into(),
+                    format!("mad.lo.u32 %r_kv_batch, %r_kv_batch, {}, %r_bid_kv;", spec.kv_heads()),
+                ]);
+            }
+            // A row past the cache's reads its last, as a table's reads its last entry.
+            body.extend([
+                "ld.param.u32 %r_pool_rows, [pool_rows];".into(),
+                "sub.u32 %r_pool_rows, %r_pool_rows, 1;".into(),
+                "min.u32 %r_kv_batch, %r_kv_batch, %r_pool_rows;".into(),
+            ]);
+        }
+        if cache.pages.is_none() {
+            body.push("mov.u32 %r_kv_capacity, %r_seq_kv;".into());
+        }
+    }
     emit_span_pointers(body, spec);
+    if spec.surface.cache.is_some() {
+        // The row's keys, none below 0 and at most what the cache holds; its queries are the last of them.
+        body.extend([
+            "ld.param.u64 %rd_sf_ptr, [ptr_kv_lens];".into(),
+            "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into(),
+            "mul.wide.u32 %rd_sf, %r_batch, 4;".into(),
+            "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
+            "ld.global.u32 %r_q_shift, [%rd_sf_ptr];".into(),
+            "max.s32 %r_q_shift, %r_q_shift, 0;".into(),
+            "min.u32 %r_seq_kv, %r_seq_kv, %r_q_shift;".into(),
+            "sub.u32 %r_q_shift, %r_seq_kv, %r_seq_q;".into(),
+        ]);
+    }
+}
+
+/// The coordinates of the rows of a tile of keys from key `row` on, in a forward's tensor map of keys or values
+/// (`emit_key_place` puts a cache's page in place first).
+pub(super) fn key_tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str) -> TileRows<'a> {
+    match spec.surface.cache {
+        Some(KeyCache { pages: Some(Pages { head_major: true, .. }), .. }) => {
+            TileRows::Pages { row: "%r_kv_in", page: "%r_kv_page", head: "%r_kv_head" }
+        }
+        Some(KeyCache { pages: Some(_), .. }) => TileRows::Tokens { head: "%r_kv_head", row: "%r_kv_in", batch: "%r_kv_page" },
+        Some(KeyCache { sources: true, .. }) => match spec.surface.layout {
+            AttentionLayout::Bshd => TileRows::Tokens { head: "%r_kv_head", row, batch: "%r_kv_batch" },
+            AttentionLayout::Bhsd => TileRows::Heads { row, bh: "%r_kv_batch" },
+        },
+        _ => tile_rows(spec, row, "%r_bid_kv", "%r_kv_head"),
+    }
+}
+
+/// Keys a forward's tensor map loads at once: a page's where a tile of keys takes several, else the tile.
+pub(super) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
+    match spec.surface.cache {
+        Some(KeyCache { pages: Some(pages), .. }) => tile.min(pages.size),
+        _ => tile,
+    }
+}
+
+/// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows` and `emit_key_row_address`: the
+/// page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
+pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+    let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
+        return;
+    };
+    let size = pages.size;
+    let (page_of, within) = if size.is_power_of_two() {
+        (format!("shr.u32 %r_kv_page, {kv}, {};", size.trailing_zeros()), format!("and.b32 %r_kv_in, {kv}, {};", size - 1))
+    } else {
+        (format!("div.u32 %r_kv_page, {kv}, {size};"), format!("rem.u32 %r_kv_in, {kv}, {size};"))
+    };
+    // A tile past the row's keys may reach past its table, whose last entry stands in (its keys stay hidden).
+    body.extend([
+        page_of,
+        within,
+        "min.u32 %r_kv_page, %r_kv_page, %r_table_last;".into(),
+        "mul.wide.u32 %rd_sf, %r_kv_page, 4;".into(),
+        "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
+        "ld.global.u32 %r_kv_page, [%rd_sf];".into(),
+    ]);
+}
+
+/// Emits `dst = base + (row of key `kv`) * row_bytes` for the keys or values a forward reads, which a cache lays out
+/// as `emit_key_place` finds (run first for `kv`): its page and offset in a pool of `%r_pool_pages`, or its row.
+pub(super) fn emit_key_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, base: &str, kv: &str, row_bytes: u32) {
+    let kv_heads = spec.kv_heads();
+    match spec.surface.cache {
+        Some(KeyCache { pages: Some(pages), .. }) => {
+            if pages.head_major {
+                body.extend([
+                    format!("mul.wide.u32 {dst}, %r_kv_head, %r_pool_pages;"),
+                    "cvt.u64.u32 %rd_sf, %r_kv_page;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                    format!("mul.lo.u64 {dst}, {dst}, {};", pages.size),
+                    "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                ]);
+            } else {
+                body.extend([
+                    format!("mul.wide.u32 {dst}, %r_kv_page, {};", pages.size),
+                    "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                    format!("mul.lo.u64 {dst}, {dst}, {kv_heads};"),
+                    "cvt.u64.u32 %rd_sf, %r_kv_head;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                ]);
+            }
+            body.extend([format!("mul.lo.u64 {dst}, {dst}, {row_bytes};"), format!("add.u64 {dst}, {dst}, {base};")]);
+        }
+        Some(KeyCache { sources: true, .. }) => {
+            // The row the batch row reads in place of its own (of `[BH, S, D]`, its head's).
+            body.push(format!("mul.wide.u32 {dst}, %r_kv_batch, %r_kv_capacity;"));
+            body.extend([format!("cvt.u64.u32 %rd_sf, {kv};"), format!("add.u64 {dst}, {dst}, %rd_sf;")]);
+            if spec.surface.layout == AttentionLayout::Bshd {
+                body.extend([
+                    format!("mul.lo.u64 {dst}, {dst}, {kv_heads};"),
+                    "cvt.u64.u32 %rd_sf, %r_kv_head;".into(),
+                    format!("add.u64 {dst}, {dst}, %rd_sf;"),
+                ]);
+            }
+            body.extend([format!("mul.lo.u64 {dst}, {dst}, {row_bytes};"), format!("add.u64 {dst}, {dst}, {base};")]);
+        }
+        Some(KeyCache { .. }) => {
+            emit_row_address(body, spec, Side::Key, dst, base, (kv, "%r_kv_capacity"), ("%r_bid_kv", "%r_kv_head"), row_bytes)
+        }
+        None => emit_row_address(body, spec, Side::Key, dst, base, (kv, "%r_seq_kv"), ("%r_bid_kv", "%r_kv_head"), row_bytes),
+    }
 }
 
 /// Emits the dropout's word of row slot `slot` (query `q_tok`) of the head `%r_q_head` of batch row `%r_batch` into
@@ -684,10 +1105,14 @@ fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
         body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
     }
     if spans.bits {
-        // A batch row's words, `ceil(Skv / 32) * Sq`, pass 2^32 at long sequences: the offset is worked in 64 bits.
+        // A row's words: `ceil(Skv / 32)`, or those a pool's operand holds (`key_words`). A batch row's, `words * Sq`,
+        // pass 2^32 at long sequences: the offset is worked in 64 bits.
+        if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
+            body.push("ld.param.u32 %r_sf_words, [key_words];".into());
+        } else {
+            body.extend(["add.u32 %r_sf_words, %r_seq_kv, 31;".into(), "shr.u32 %r_sf_words, %r_sf_words, 5;".into()]);
+        }
         body.extend([
-            "add.u32 %r_sf_words, %r_seq_kv, 31;".into(),
-            "shr.u32 %r_sf_words, %r_sf_words, 5;".into(),
             "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
             "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),
             "mul.wide.u32 %rd_sf, %r_sf_words, %r_seq_q;".into(),
@@ -1414,11 +1839,13 @@ pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec
         return;
     };
     body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
-    for pass in 0..spec.block_q.div_ceil(threads) {
+    // The tile's queries: its rows, over the heads it packs.
+    let tokens = spec.tile_tokens();
+    for pass in 0..tokens.div_ceil(threads) {
         let label = format!("L_SF_KEYS_{pass}");
         body.push(format!("add.u32 %r_sf_q, %r_tid, {};", pass * threads));
-        if (pass + 1) * threads > spec.block_q {
-            body.extend([format!("setp.ge.u32 %p_sf, %r_sf_q, {};", spec.block_q), format!("@%p_sf bra {label};")]);
+        if (pass + 1) * threads > tokens {
+            body.extend([format!("setp.ge.u32 %p_sf, %r_sf_q, {tokens};"), format!("@%p_sf bra {label};")]);
         }
         body.extend([
             "add.u32 %r_sf_q, %r_sf_q, %r_q_row_base;".into(),
@@ -1552,19 +1979,20 @@ fn emit_meets(body: &mut Vec<String>, j: u32, threads: u32) {
     ]);
 }
 
-/// Emits the state row `q_tok` of query head `%r_q_head` (flattened `bh`) starts from: its peak in `m` (as the kernel weighs,
-/// by powers of 2) and total in `l`; `-inf` and `0`, no state, without one.
+/// Emits the state row `row` starts from: its peak in `m` (as the kernel weighs, by powers of 2) and total in `l`;
+/// `-inf` and `0`, no state, without one. A sink joins a carried state as one more key: the carried values then weigh
+/// `alpha` (the carried peak's part of the new one).
 pub(super) fn emit_initial_row(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
-    (q_tok, bh): (&str, &str),
-    (m, l): (&str, &str),
+    row: &QueryRow,
+    (m, l, alpha): (&str, &str, &str),
     tag: &str,
 ) {
     body.extend([format!("mov.f32 {m}, 0fFF800000;"), format!("mov.f32 {l}, 0f00000000;")]);
-    let Some(initial) = spec.surface.initial else {
+    if !spec.surface.starts_with_state() {
         return;
-    };
+    }
     let heads = spec.surface.heads;
     let load_into = |body: &mut Vec<String>, reg: &str, param: &str| {
         body.extend([
@@ -1574,36 +2002,54 @@ pub(super) fn emit_initial_row(
             format!("ld.global.f32 {reg}, [%rd_sf_ptr];"),
         ]);
     };
-    body.extend([format!("setp.lt.u32 %p_sf_in, {q_tok}, %r_seq_q;"), format!("@!%p_sf_in bra L_SF_INIT_{tag};")]);
-    match initial {
-        InitialState::Sinks { per_query: false } => body.push("mul.wide.u32 %rd_sf, %r_q_head, 4;".into()),
-        InitialState::Sinks { per_query: true } => body.extend([
+    body.extend([format!("setp.lt.u32 %p_sf_in, {}, %r_seq_q;", row.tok), format!("@!%p_sf_in bra L_SF_INIT_{tag};")]);
+    if spec.surface.carried.is_some() {
+        body.extend([
+            format!("mul.wide.u32 %rd_sf, {}, %r_seq_q;", row.bh),
+            format!("cvt.u64.u32 %rd_sf_ptr, {};", row.tok),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+        ]);
+        load_into(body, "%f_sf_init", "ptr_initial_m");
+        load_into(body, l, "ptr_initial_l");
+        body.push(format!("mul.f32 {m}, %f_sf_init, {LOG2E};"));
+    }
+    let Some(sinks) = spec.surface.sinks else {
+        body.push(format!("L_SF_INIT_{tag}:"));
+        return;
+    };
+    match sinks {
+        Sinks::Head => body.push(format!("mul.wide.u32 %rd_sf, {}, 4;", row.head)),
+        Sinks::Query => body.extend([
             "mul.wide.u32 %rd_sf, %r_batch, %r_seq_q;".into(),
-            format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+            format!("cvt.u64.u32 %rd_sf_ptr, {};", row.tok),
             "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
             format!("mul.lo.u64 %rd_sf, %rd_sf, {heads};"),
-            "cvt.u64.u32 %rd_sf_ptr, %r_q_head;".into(),
-            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
-            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
-        ]),
-        InitialState::Carried { .. } => body.extend([
-            format!("mul.wide.u32 %rd_sf, {bh}, %r_seq_q;"),
-            format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+            format!("cvt.u64.u32 %rd_sf_ptr, {};", row.head),
             "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
             "shl.b64 %rd_sf, %rd_sf, 2;".into(),
         ]),
     }
-    match initial {
-        InitialState::Sinks { .. } => {
-            load_into(body, "%f_sf_init", "ptr_sinks");
-            body.push(format!("mov.f32 {l}, 0f3F800000;"));
-        }
-        InitialState::Carried { .. } => {
-            load_into(body, "%f_sf_init", "ptr_initial_m");
-            load_into(body, l, "ptr_initial_l");
-        }
+    load_into(body, "%f_sf_init", "ptr_sinks");
+    body.push(format!("mul.f32 %f_sf_init, %f_sf_init, {LOG2E};"));
+    if spec.surface.carried.is_some() {
+        // `m = max(m_c, s)`, `l = l_c 2^(m_c - m) + 2^(s - m)`; a state and sink of no mass stay none.
+        body.extend([
+            format!("mov.f32 {alpha}, {m};"),
+            format!("max.f32 {m}, {m}, %f_sf_init;"),
+            format!("setp.eq.f32 %p_sf_in, {m}, 0fFF800000;"),
+            format!("sub.f32 {alpha}, {alpha}, {m};"),
+            format!("ex2.approx.f32 {alpha}, {alpha};"),
+            format!("sub.f32 %f_sf_init, %f_sf_init, {m};"),
+            "ex2.approx.f32 %f_sf_init, %f_sf_init;".into(),
+            format!("@%p_sf_in mov.f32 {alpha}, 0f00000000;"),
+            "@%p_sf_in mov.f32 %f_sf_init, 0f00000000;".into(),
+            format!("fma.rn.f32 {l}, {l}, {alpha}, %f_sf_init;"),
+        ]);
+    } else {
+        body.extend([format!("mov.f32 {m}, %f_sf_init;"), format!("mov.f32 {l}, 0f3F800000;")]);
     }
-    body.extend([format!("mul.f32 {m}, %f_sf_init, {LOG2E};"), format!("L_SF_INIT_{tag}:")]);
+    body.push(format!("L_SF_INIT_{tag}:"));
 }
 
 /// Whether the forward's output starts from a carried sum of values.
@@ -1620,18 +2066,385 @@ pub(super) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
     });
 }
 
-/// Emits `dst`, the carried sum of values' row of query `token` of head `bh` (flattened; `%r_q_head` of `%r_batch` for
-/// `[B, S, H, D]`).
-pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, token: &str, bh: &str) {
+/// Emits `dst`, the address of row `row`'s carried sum of values (the output's layout).
+pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
     body.extend(["ld.param.u64 %rd_sf_ptr, [ptr_initial_acc];".into(), "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into()]);
-    emit_row_address(
-        body,
-        spec,
-        Side::Query,
-        dst,
-        "%rd_sf_ptr",
-        (token, "%r_seq_q"),
-        (bh, "%r_q_head"),
-        4 * spec.value_dim,
-    );
+    emit_row_address(body, spec, Side::Query, dst, "%rd_sf_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), 4 * spec.value_dim);
+}
+
+/// The register a row's carried values weigh in once its sink joins them (`emit_initial_row`), `None` where they weigh 1.
+pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<String> {
+    (spec.surface.sinks.is_some() && spec.surface.starts_with_values()).then(|| format!("%f_sf_al{slot}"))
+}
+
+/// `ln 2` and `1 / ln 2` as `f32` bits.
+const LN2: &str = "0f3F317218";
+
+/// Emits the gate's activation of `%f_gx` into `%f_ga` and, with `slope`, its derivative into `%f_gd`, in `f32`. A softplus
+/// adds to `max(x, 0)` the log of `1 + e` for `e = 2^(-|x| log2 e)` (natural) or `2^(-|x|)` (base 2), which `log1p`'s
+/// identity `log(u) e / (u - 1)` keeps exact where `u = 1 + e` rounds.
+pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
+    // `%f_gs`: the sigmoid of `x` (of `x ln 2` for the base-2 softplus).
+    let sigmoid = |body: &mut Vec<String>, base2: bool| {
+        let to_two = if base2 { "0fBF800000" } else { "0fBFB8AA3B" };
+        body.extend([
+            format!("mul.f32 %f_gt0, %f_gx, {to_two};"),
+            "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
+            "add.f32 %f_gt0, %f_gt0, 0f3F800000;".into(),
+            "rcp.approx.ftz.f32 %f_gs, %f_gt0;".into(),
+        ]);
+    };
+    match act {
+        GateAct::Sigmoid => {
+            sigmoid(body, false);
+            body.push("mov.f32 %f_ga, %f_gs;".into());
+            if slope {
+                body.extend(["sub.f32 %f_gt0, 0f3F800000, %f_gs;".into(), "mul.f32 %f_gd, %f_gs, %f_gt0;".into()]);
+            }
+        }
+        GateAct::Silu => {
+            sigmoid(body, false);
+            body.push("mul.f32 %f_ga, %f_gx, %f_gs;".into());
+            if slope {
+                // `σ (1 + x (1 - σ))`.
+                body.extend([
+                    "sub.f32 %f_gt0, 0f3F800000, %f_gs;".into(),
+                    "fma.rn.f32 %f_gt0, %f_gx, %f_gt0, 0f3F800000;".into(),
+                    "mul.f32 %f_gd, %f_gs, %f_gt0;".into(),
+                ]);
+            }
+        }
+        GateAct::Softplus | GateAct::Softplus2 => {
+            let base2 = act == GateAct::Softplus2;
+            body.extend([
+                "abs.f32 %f_gt0, %f_gx;".into(),
+                format!("mul.f32 %f_gt0, %f_gt0, {};", if base2 { "0fBF800000" } else { "0fBFB8AA3B" }),
+                "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
+                "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
+                "sub.f32 %f_gt2, %f_gt1, 0f3F800000;".into(),
+                "setp.eq.f32 %p_gz, %f_gt2, 0f00000000;".into(),
+                "lg2.approx.ftz.f32 %f_gt1, %f_gt1;".into(),
+                "div.approx.f32 %f_gt2, %f_gt0, %f_gt2;".into(),
+                "mul.f32 %f_gt1, %f_gt1, %f_gt2;".into(),
+                // Where `u` rounds to 1, `log2(1 + e) = e log2 e`.
+                format!("@%p_gz mul.f32 %f_gt1, %f_gt0, {LOG2E};"),
+            ]);
+            if !base2 {
+                body.push(format!("mul.f32 %f_gt1, %f_gt1, {LN2};"));
+            }
+            body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
+            if slope {
+                sigmoid(body, base2);
+                body.push("mov.f32 %f_gd, %f_gs;".into());
+            }
+        }
+    }
+}
+
+/// Emits `%f_gx`, the gate's element in the word `word` of two in the queries' type: its low half where `!high`.
+pub(super) fn emit_gate_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, word: &str, high: bool) {
+    if spec.dtype == crate::codegen::ir::MmaDType::F16 {
+        body.extend([format!("mov.b32 {{%h_glo, %h_ghi}}, {word};"), format!("cvt.f32.f16 %f_gx, {};", if high { "%h_ghi" } else { "%h_glo" })]);
+    } else if high {
+        body.extend([format!("and.b32 %r_gcv, {word}, 0xFFFF0000;"), "mov.b32 %f_gx, %r_gcv;".into()]);
+    } else {
+        body.extend([format!("shl.b32 %r_gcv, {word}, 16;"), "mov.b32 %f_gx, %r_gcv;".into()]);
+    }
+}
+
+/// Emits the addresses of output row `row`'s gate (`%rd_gate_row`) and, where the forward keeps it, of its output before
+/// the gate (`%rd_ou_row`, rows of `out_row_bytes`).
+pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &QueryRow, out_row_bytes: u32) {
+    let Some(gate) = spec.surface.gate else { return };
+    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let width = if gate.per_head { 1 } else { spec.value_dim };
+    body.extend(["ld.param.u64 %rd_gate_at, [ptr_gate];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
+    emit_row_address(body, spec, Side::Query, "%rd_gate_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * width);
+    if gate.keeps_ungated {
+        body.extend(["ld.param.u64 %rd_gate_at, [ptr_o_ungated];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
+        emit_row_address(body, spec, Side::Query, "%rd_ou_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), out_row_bytes);
+    }
+}
+
+/// Gates the output's `regs` of columns from `col` on (`col_reg` a register holding it, else the immediate `col`), each by
+/// `scale · act(gate)`, the gate's row at `%rd_gate_row` (`emit_gate_rows`), its loads under `pred`.
+pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
+    let Some(gate) = spec.surface.gate else { return };
+    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let scale = f32::from_bits(gate.scale);
+    let scaled = |body: &mut Vec<String>| {
+        emit_gate_act(body, gate.act, false);
+        if scale != 1.0 {
+            body.push(format!("mul.f32 %f_ga, %f_ga, 0f{:08X};", gate.scale));
+        }
+    };
+    if gate.per_head {
+        body.extend(["mov.b32 %r_gw, 0;".into(), format!("{pred}ld.global.b16 %h_glo, [%rd_gate_row];"), "mov.b32 %r_gw, {%h_glo, %h_glo};".into()]);
+        emit_gate_element(body, spec, "%r_gw", false);
+        scaled(body);
+        for reg in regs {
+            body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+        }
+        return;
+    }
+    match col_reg {
+        Some(reg) => body.extend([format!("mul.wide.u32 %rd_gate_at, {reg}, {elem};"), "add.u64 %rd_gate_at, %rd_gate_at, %rd_gate_row;".into()]),
+        None => body.push(format!("add.u64 %rd_gate_at, %rd_gate_row, {};", col * elem)),
+    }
+    for (pair, values) in regs.chunks(2).enumerate() {
+        body.extend(["mov.b32 %r_gw, 0;".into(), format!("{pred}ld.global.b32 %r_gw, [%rd_gate_at + {}];", pair as u32 * 2 * elem)]);
+        for (high, reg) in values.iter().enumerate() {
+            emit_gate_element(body, spec, "%r_gw", high == 1);
+            scaled(body);
+            body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+        }
+    }
+}
+
+/// The registers of a gate's helpers (`emit_gate_act`, `emit_gate_element`, `emit_gate_rows`, `emit_gate_values`).
+pub(super) fn gate_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if spec.surface.gate.is_none() {
+        return Vec::new();
+    }
+    vec![
+        PtxRegDecl::named(PtxType::F32, &["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gt0", "%f_gt1", "%f_gt2", "%f_gsum"]),
+        PtxRegDecl::named(PtxType::B32, &["%r_gw", "%r_gcv", "%r_gw0", "%r_gw1", "%r_gw2", "%r_gw3", "%r_dg0", "%r_dg1", "%r_dg2", "%r_dg3"]),
+        PtxRegDecl::named(PtxType::B16, &["%h_glo", "%h_ghi"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_gate_row", "%rd_ou_row", "%rd_gate_at", "%rd_dg_row", "%rd_de_row"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_gz"]),
+    ]
+}
+
+/// How a tile of queries lies in shared memory: as a tensor map lands it, atoms of `pitch` rows swizzled `swizzle`, or
+/// rows one after another.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum QueryTile {
+    Atoms { pitch: u32, swizzle: crate::codegen::ir::SwizzleMode },
+    Rows,
+}
+
+/// Emits `dst`, the shared address of element `col` (a register) of row `local` (a register) of the tile of queries at
+/// `tile` laid out `layout`.
+fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile, layout): (&str, QueryTile), (local, col): (&str, &str), dst: &str) {
+    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    body.push(format!("mul.lo.u32 %r_pl_bytes, {col}, {elem};"));
+    match layout {
+        QueryTile::Atoms { pitch, swizzle } => {
+            let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_dim);
+            body.extend([
+                format!("div.u32 %r_pl_atom, %r_pl_bytes, {atom};"),
+                format!("rem.u32 %r_pl_bytes, %r_pl_bytes, {atom};"),
+                format!("mad.lo.u32 {dst}, {local}, {atom}, %r_pl_bytes;"),
+            ]);
+            crate::codegen::tma::emit_tma_swizzle(body, dst, "%r_pl_bytes", swizzle);
+            body.push(format!("mad.lo.u32 {dst}, %r_pl_atom, {}, {dst};", pitch * atom));
+        }
+        QueryTile::Rows => body.push(format!("mad.lo.u32 {dst}, {local}, {}, %r_pl_bytes;", elem * spec.head_dim)),
+    }
+    body.push(format!("add.u32 {dst}, {dst}, {tile};"));
+}
+
+/// Emits `f32` `dst` of the element in the queries' type at shared address `at`.
+fn emit_load_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, dst: &str) {
+    body.push(format!("ld.shared.b16 %h_pl, [{at}];"));
+    if spec.dtype == crate::codegen::ir::MmaDType::F16 {
+        body.push(format!("cvt.f32.f16 {dst}, %h_pl;"));
+    } else {
+        body.extend(["cvt.u32.u16 %r_pl_bytes, %h_pl;".into(), "shl.b32 %r_pl_bytes, %r_pl_bytes, 16;".into(), format!("mov.b32 {dst}, %r_pl_bytes;")]);
+    }
+}
+
+/// Emits the store of `f32` `src`, rounded once to the queries' type, at shared address `at`.
+fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, src: &str) {
+    let cvt = if spec.dtype == crate::codegen::ir::MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
+    body.extend([format!("{cvt} %h_pl, {src};"), format!("st.shared.b16 [{at}], %h_pl;")]);
+}
+
+/// Emits the query prologue (`AttentionSurface::query_prologue`) of row `local` of the tile of queries at `tile` laid out
+/// `layout`, by the thread that holds it where `active` does: the RMS of the row in `f32` (a rotation keeps each pair's,
+/// so either order takes the row's own), each element times it and its weight, and each rotated pair turned by the angle
+/// of its query's row of the tables, in the stated order; each element rounded once back in its place and, where the
+/// forward keeps it, in `Q'`. Rows past the queries stay as they came.
+pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile, layout): (&str, QueryTile), (local, active): (&str, &str), tag: &str) {
+    let Some(prologue) = spec.surface.query_prologue else { return };
+    let d = spec.head_dim;
+    let row = emit_query_row(body, spec, "p", local);
+    body.extend([
+        format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
+        format!("and.pred %p_pl_in, %p_pl_in, {active};"),
+        format!("@!%p_pl_in bra L_PL_DONE_{tag};"),
+    ]);
+    let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), (local, col), dst);
+    if prologue.keeps {
+        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+        body.extend(["ld.param.u64 %rd_pl_ptr, [ptr_q_prologued];".into(), "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into()]);
+        emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
+    }
+    // The norm's factor `1 / sqrt(mean(x^2) + eps)`, which the weight multiplies element by element.
+    if let Some(eps) = prologue.norm_eps {
+        body.extend([
+            "mov.f32 %f_pl_ss, 0f00000000;".into(),
+            "mov.u32 %r_pl_c, 0;".into(),
+            format!("L_PL_SUM_{tag}:"),
+        ]);
+        element(body, "%r_pl_c", "%r_pl_a");
+        emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+        body.extend([
+            "fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into(),
+            "add.u32 %r_pl_c, %r_pl_c, 1;".into(),
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
+            format!("@%p_pl_loop bra L_PL_SUM_{tag};"),
+            format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
+            format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
+            "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
+            "ld.param.u64 %rd_pl_w, [ptr_query_norm];".into(),
+            "cvta.to.global.u64 %rd_pl_w, %rd_pl_w;".into(),
+        ]);
+    }
+    // `x` times the norm's factor and its weight at column `col`, in place.
+    let normed = |body: &mut Vec<String>, x: &str, col: &str| {
+        if prologue.norm_eps.is_some() {
+            body.extend([
+                format!("mul.wide.u32 %rd_pl_ptr, {col}, 4;"),
+                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_w;".into(),
+                "ld.global.f32 %f_pl_w, [%rd_pl_ptr];".into(),
+                format!("mul.f32 {x}, {x}, %f_pl_r;"),
+                format!("mul.f32 {x}, {x}, %f_pl_w;"),
+            ]);
+        }
+    };
+    let (first, last) = match prologue.rope {
+        Some(rope) => {
+            let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
+            let half = rope.rotary_dim / 2;
+            // The tables' row of the query: `[B|1, Sq, rotary_dim / 2]`.
+            let batch = match spec.surface.layout {
+                AttentionLayout::Bshd => "%r_batch".to_string(),
+                AttentionLayout::Bhsd => {
+                    body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
+                    "%r_pl_b".to_string()
+                }
+            };
+            if rope.rows {
+                body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
+            } else {
+                body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
+            }
+            body.extend([
+                format!("mul.wide.u32 %rd_pl_cs, %r_pl_t, {};", 4 * half),
+                "ld.param.u64 %rd_pl_ptr, [ptr_query_cos];".into(),
+                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
+                "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_ptr;".into(),
+                "ld.param.u64 %rd_pl_ptr, [ptr_query_sin];".into(),
+                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
+                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_ptr;".into(),
+                "mov.u32 %r_pl_p, 0;".into(),
+                format!("L_PL_PAIR_{tag}:"),
+            ]);
+            // Pair `p`: columns `start + 2p` and the next, or `start + p` and `half` past it.
+            if rope.interleaved {
+                body.extend([format!("mad.lo.u32 %r_pl_ca, %r_pl_p, 2, {start};"), "add.u32 %r_pl_cb, %r_pl_ca, 1;".into()]);
+            } else {
+                body.extend([format!("add.u32 %r_pl_ca, %r_pl_p, {start};"), format!("add.u32 %r_pl_cb, %r_pl_ca, {half};")]);
+            }
+            element(body, "%r_pl_ca", "%r_pl_a");
+            element(body, "%r_pl_cb", "%r_pl_bb");
+            emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+            emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
+            if !prologue.rope_first {
+                normed(body, "%f_pl_xa", "%r_pl_ca");
+                normed(body, "%f_pl_xb", "%r_pl_cb");
+            }
+            body.extend([
+                "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
+                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cos;".into(),
+                "ld.global.f32 %f_pl_c, [%rd_pl_ptr];".into(),
+                "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
+                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cs;".into(),
+                "ld.global.f32 %f_pl_s, [%rd_pl_ptr];".into(),
+                // `(a cos - b sin, b cos + a sin)`.
+                "mul.f32 %f_pl_ya, %f_pl_xb, %f_pl_s;".into(),
+                "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
+                "fma.rn.f32 %f_pl_ya, %f_pl_xa, %f_pl_c, %f_pl_ya;".into(),
+                "mul.f32 %f_pl_yb, %f_pl_xa, %f_pl_s;".into(),
+                "fma.rn.f32 %f_pl_yb, %f_pl_xb, %f_pl_c, %f_pl_yb;".into(),
+            ]);
+            if prologue.rope_first {
+                normed(body, "%f_pl_ya", "%r_pl_ca");
+                normed(body, "%f_pl_yb", "%r_pl_cb");
+            }
+            emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
+            emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
+            body.extend([
+                "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
+                format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {half};"),
+                format!("@%p_pl_loop bra L_PL_PAIR_{tag};"),
+            ]);
+            (start, start + rope.rotary_dim)
+        }
+        None => (0, 0),
+    };
+    // The columns no rotation takes, normed.
+    if prologue.norm_eps.is_some() {
+        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_REST_{tag}:")]);
+        if last > first {
+            body.extend([
+                format!("setp.ge.u32 %p_pl_skip, %r_pl_c, {first};"),
+                format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {last};"),
+                "and.pred %p_pl_skip, %p_pl_skip, %p_pl_loop;".into(),
+                format!("@%p_pl_skip bra L_PL_NEXT_{tag};"),
+            ]);
+        }
+        element(body, "%r_pl_c", "%r_pl_a");
+        emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+        normed(body, "%f_pl_xa", "%r_pl_c");
+        emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+        body.extend([
+            format!("L_PL_NEXT_{tag}:"),
+            "add.u32 %r_pl_c, %r_pl_c, 1;".into(),
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
+            format!("@%p_pl_loop bra L_PL_REST_{tag};"),
+        ]);
+    }
+    // Where the forward keeps `Q'`, the row as it now lies in the tile, 16 bytes at a time (eight elements lie together
+    // in any of the tile's layouts).
+    if prologue.keeps {
+        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_KEEP_{tag}:")]);
+        element(body, "%r_pl_c", "%r_pl_a");
+        body.extend([
+            "ld.shared.v4.b32 {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}, [%r_pl_a];".into(),
+            format!("mul.wide.u32 %rd_pl_ptr, %r_pl_c, {elem};"),
+            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(),
+            "st.global.v4.b32 [%rd_pl_ptr], {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3};".into(),
+            format!("add.u32 %r_pl_c, %r_pl_c, {};", 16 / elem),
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
+            format!("@%p_pl_loop bra L_PL_KEEP_{tag};"),
+        ]);
+    }
+    body.push(format!("L_PL_DONE_{tag}:"));
+}
+
+/// The registers of `emit_query_prologue`.
+pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if spec.surface.query_prologue.is_none() {
+        return Vec::new();
+    }
+    let row = query_row(spec, "p");
+    let mut u32s: Vec<String> = ["%r_pl_bytes", "%r_pl_atom", "%r_pl_a", "%r_pl_bb", "%r_pl_c", "%r_pl_p", "%r_pl_ca", "%r_pl_cb", "%r_pl_b", "%r_pl_t", "%r_pl_local", "%r_pl_tile", "%r_pl_k0", "%r_pl_k1", "%r_pl_k2", "%r_pl_k3"]
+        .map(String::from)
+        .to_vec();
+    for name in [row.tok, row.pos, row.head, row.bh] {
+        if name.ends_with('p') && !u32s.contains(&name) {
+            u32s.push(name);
+        }
+    }
+    let names: Vec<&str> = u32s.iter().map(String::as_str).collect();
+    vec![
+        PtxRegDecl::named(PtxType::U32, &names),
+        PtxRegDecl::named(PtxType::F32, &["%f_pl_ss", "%f_pl_r", "%f_pl_w", "%f_pl_xa", "%f_pl_xb", "%f_pl_ya", "%f_pl_yb", "%f_pl_c", "%f_pl_s"]),
+        PtxRegDecl::named(PtxType::B16, &["%h_pl"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_pl_row", "%rd_pl_ptr", "%rd_pl_w", "%rd_pl_cs", "%rd_pl_cos"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_pl_in", "%p_pl_loop", "%p_pl_skip", "%p_pl_act"]),
+    ]
 }

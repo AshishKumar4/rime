@@ -16,7 +16,7 @@ use rime_facts::work::{
 
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::attention::plan::{
-    ATTENTION_MAX_STAGES, AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
+    AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
     blackwell_prefill_consumers, derive_attention_plan,
 };
 use crate::codegen::gemm::plan::{
@@ -360,21 +360,26 @@ pub fn cheapest_attention_request(
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
     let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
-    let stages: Vec<u32> = (1..=ATTENTION_MAX_STAGES).collect();
     let mut best = own.map(|_| req);
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
-            for stages in asked(req.requested_stages, &stages) {
+            // Rings as deep as shared memory holds: a deeper one only takes more, so the first that no plan holds ends them.
+            let mut stages = req.requested_stages.max(1);
+            loop {
                 let tile = AttentionPlanRequest {
                     requested_block_q: block_q,
                     requested_block_kv: block_kv,
                     requested_stages: stages,
                     ..req
                 };
-                let Ok(plan) = derive_attention_plan(tile, *facts) else { continue };
+                let Ok(plan) = derive_attention_plan(tile, *facts) else { break };
                 if let Some(price) = attention_plan_seconds(&tile, &plan, facts)?.filter(|price| *price < least) {
                     (least, best) = (price, Ok(tile));
                 }
+                if req.requested_stages > 0 {
+                    break;
+                }
+                stages += 1;
             }
         }
     }
@@ -606,15 +611,29 @@ fn row_launch_work(
         }
         RowPriceSpec::Swiglu(spec) => {
             let plan = validate_swiglu_spec(spec, *facts)?;
-            let elem = f64::from(spec.io_dtype.element_bytes());
-            let (tensors, ops) = if spec.backward { (5.0, 9.0) } else { (3.0, 5.0) };
-            let device_bytes = tensors * elems * elem;
+            let g_elem = f64::from(spec.io_dtype.element_bytes());
+            let u_elem = f64::from(spec.up_dtype.element_bytes());
+            let y_elem = f64::from(spec.out_dtype().element_bytes());
+            let (bytes_per_elem, ops, narrow_tensors) = if spec.backward {
+                (
+                    2.0 * g_elem + 2.0 * u_elem + y_elem,
+                    9.0,
+                    f64::from(u8::from(g_elem < 4.0) * 2 + u8::from(u_elem < 4.0) * 2 + u8::from(y_elem < 4.0)),
+                )
+            } else {
+                (
+                    g_elem + u_elem + y_elem,
+                    5.0,
+                    f64::from(u8::from(g_elem < 4.0) + u8::from(u_elem < 4.0) + u8::from(y_elem < 4.0)),
+                )
+            };
+            let device_bytes = bytes_per_elem * elems;
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 operations: ops * elems,
                 exponentials: elems,
-                conversions: if elem < 4.0 { tensors * elems } else { 0.0 },
+                conversions: narrow_tensors * elems,
                 kernels: 1.0,
                 ..Work::default()
             };
@@ -670,20 +689,22 @@ fn row_launch_work(
         RowPriceSpec::MhcStreamMix(spec) => {
             let plan = validate_mhc_stream_mix_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
+            let br_elem = f64::from(spec.branch_dtype.element_bytes());
             let s = f64::from(spec.streams);
             let rates = r * s * 4.0;
             let mix = r * s * s * 4.0;
             let extra = if matches!(spec.kind, StreamMixKind::MemoryBlend) { 2.0 } else { 1.0 };
             let device_bytes = if !spec.backward {
-                elems * elem * (2.0 * s + 1.0) + rates + mix
+                elems * (elem * 2.0 * s + br_elem) + rates + mix
             } else {
-                elems * elem * (3.0 * s + 2.0) + 2.0 * (rates + mix)
+                elems * (elem * 3.0 * s + br_elem * 2.0) + 2.0 * (rates + mix)
             };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 operations: elems * (2.0 * s * s + (extra + 2.0) * s),
-                conversions: if elem < 4.0 { elems * (2.0 * s + 1.0) } else { 0.0 },
+                conversions: (if elem < 4.0 { elems * 2.0 * s } else { 0.0 })
+                    + (if br_elem < 4.0 { elems } else { 0.0 }),
                 kernels: 1.0,
                 ..Work::default()
             };
@@ -705,10 +726,19 @@ fn row_launch_work(
             let fwd_rounds = f64::from(spec.iters) + (recompute_rounds as f64);
             let bwd_rounds = if spec.backward { f64::from(spec.iters) } else { 0.0 };
             let device_bytes = mat_elems * elem * if spec.backward { 3.0 } else { 2.0 };
+            let shared_bytes = if plan.working_in_regs {
+                if spec.backward {
+                    mat_elems * 4.0 * 2.0 * f64::from(plan.kept_checkpoints)
+                } else {
+                    0.0
+                }
+            } else {
+                mat_elems * 4.0 * (4.0 * fwd_rounds + 6.0 * bwd_rounds + 2.0)
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
-                shared_bytes: mat_elems * 4.0 * (4.0 * fwd_rounds + 6.0 * bwd_rounds + 2.0),
+                shared_bytes,
                 operations: mat_elems * (4.0 * fwd_rounds + 7.0 * bwd_rounds + 3.0),
                 exponentials: mat_elems,
                 conversions: if elem < 4.0 { mat_elems * if spec.backward { 3.0 } else { 2.0 } } else { 0.0 },
@@ -1184,6 +1214,7 @@ mod tests {
         SwigluSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
             layout: crate::codegen::rows::plan::SwigluLayout::Apart,
             backward,
             accurate: false,
@@ -1246,6 +1277,7 @@ mod tests {
                     RowPriceSpec::MhcStreamMix(MhcStreamMixSpec {
                         target_sm: sm,
                         io_dtype: ReductionIoDType::Bf16,
+                        branch_dtype: ReductionIoDType::Bf16,
                         kind: StreamMixKind::MhcResidualMix,
                         streams: 4,
                         backward: false,
