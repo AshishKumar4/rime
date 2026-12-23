@@ -742,9 +742,11 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
 pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let kv_heads = spec.kv_heads();
+    // A deterministic backward's coordinates are those of the ticket it drew (`bwd::emit_ticket`), on every axis.
+    let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
-            body.push("mov.u32 %r_bid_kv, %ctaid.y;".into());
+            body.push(format!("mov.u32 %r_bid_kv, {y};"));
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_kv", kv_heads);
                 body.push(format!("mul.lo.u32 %r_kv_head, %r_batch, {kv_heads};"));
@@ -752,8 +754,8 @@ pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodege
             }
         }
         AttentionLayout::Bshd => body.extend([
-            "mov.u32 %r_batch, %ctaid.y;".into(),
-            "mov.u32 %r_kv_head, %ctaid.z;".into(),
+            format!("mov.u32 %r_batch, {y};"),
+            format!("mov.u32 %r_kv_head, {z};"),
             format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
         ]),
     }
