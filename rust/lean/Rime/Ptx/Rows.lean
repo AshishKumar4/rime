@@ -995,21 +995,28 @@ theorem validate_swiglu_spec_sound
     · simp only [h0, ↓reduceIte, bind_ok]
       apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
       intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hp, hr⟩
-  cases hlay : spec.layout with
-  | Apart =>
-    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+  have hlay :
+      (match spec.layout with
+       | .Apart => ok (codegen.rows.plan.SwigluLayout.Apart, false)
+       | .Packed => ok (codegen.rows.plan.SwigluLayout.Packed, true)) ⦃ p =>
+        p.1 = spec.layout ∧ (p.2 = true ↔ spec.layout = .Packed) ⦄ := by
+    cases spec.layout <;> simp
+  apply WP.spec_bind hlay
+  rintro ⟨sl, is_packed⟩ ⟨hsl, hpk⟩
+  dsimp only at hsl hpk
+  cases is_packed
+  · simp only [Bool.false_eq_true, ↓reduceIte]
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype <;>
-      exact htail .Apart _ _ (fun h => nomatch h)
+      exact htail sl _ _ (fun h => False.elim (Bool.noConfusion (hpk.mpr h)))
         (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup]; rfl)
-  | Packed =>
-    simp only [bind_ok, ↓reduceIte]
+  · simp only [↓reduceIte]
     rw [swiglu_is_mixed_eq]
     dsimp only
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype
     all_goals first
       | (simp only [bind_ok, ↓reduceIte, WP.spec_ok]; done)
       | (simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-         exact htail .Packed _ _ (fun _ => by first | exact rfl | exact hio.trans hup.symm)
+         exact htail sl _ _ (fun _ => by first | exact rfl | exact hio.trans hup.symm)
            (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup]; rfl))
 
 /-- `validate_mhc_collapsed_spec` never panics and certifies PDL, `streams ∈ [1, 16]`, and `RowPlanOk`. -/
