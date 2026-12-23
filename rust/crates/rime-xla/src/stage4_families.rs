@@ -407,44 +407,60 @@ fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: 
     surface.cache.is_some() || kv_splits != 1 || packed_heads != 1
 }
 
-/// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: the cache (whether the batch
-/// rows choose its rows, its pages' size and order, whether it writes partials), the splits and the packed heads.
+/// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: a byte of which follow (bit 0
+/// the cache, bit 1 the splits and packed heads), then the cache (whether the batch rows choose its rows, its pages'
+/// size and order, whether it writes partials) and the splits and packed heads.
 fn encode_attention_extensions(out: &mut Vec<u8>, cache: Option<KeyCache>, kv_splits: u32, packed_heads: u32) {
-    match cache {
-        None => out.push(0),
-        Some(cache) => {
-            let pages = cache.pages;
-            out.push(
-                1 | (u8::from(cache.sources) << 1)
-                    | (u8::from(pages.is_some()) << 2)
-                    | (u8::from(pages.is_some_and(|p| p.head_major)) << 3)
-                    | (u8::from(cache.partials) << 4),
-            );
-            if let Some(pages) = pages {
-                out.extend_from_slice(&pages.size.to_le_bytes());
-            }
+    let tiles = kv_splits != 1 || packed_heads != 1;
+    out.push(u8::from(cache.is_some()) | (u8::from(tiles) << 1));
+    if let Some(cache) = cache {
+        let pages = cache.pages;
+        out.push(
+            u8::from(cache.sources)
+                | (u8::from(pages.is_some()) << 1)
+                | (u8::from(pages.is_some_and(|p| p.head_major)) << 2)
+                | (u8::from(cache.partials) << 3),
+        );
+        if let Some(pages) = pages {
+            out.extend_from_slice(&pages.size.to_le_bytes());
         }
     }
-    out.extend_from_slice(&kv_splits.to_le_bytes());
-    out.extend_from_slice(&packed_heads.to_le_bytes());
+    if tiles {
+        out.extend_from_slice(&kv_splits.to_le_bytes());
+        out.extend_from_slice(&packed_heads.to_le_bytes());
+    }
 }
 
-/// Decodes what `encode_attention_extensions` encodes, as `(cache, kv_splits, packed_heads)`: present only where they
-/// differ from a v4 plan's.
+/// Decodes what `encode_attention_extensions` encodes, as `(cache, kv_splits, packed_heads)`: each present only where it
+/// differs from a v4 plan's.
 fn decode_attention_extensions(cur: &mut PlanCursor<'_>) -> Result<(Option<KeyCache>, u32, u32), XlaError> {
-    let cache = match cur.read_u8()? {
-        0 => None,
-        v if v & 1 == 1 && v >> 5 == 0 => Some(KeyCache {
-            sources: v & 2 != 0,
-            pages: if v & 4 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 8 != 0 }) } else { None },
-            partials: v & 16 != 0,
-        }),
-        v => return Err(XlaError::Wire(format!("unknown attention cache {v}"))),
-    };
-    let (kv_splits, packed_heads) = (cur.read_u32()?, cur.read_u32()?);
-    if cache.is_none() && kv_splits == 1 && packed_heads == 1 {
-        return Err(XlaError::Wire("non-canonical attention plan: extensions that extend nothing".into()));
+    let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
+    let present = cur.read_u8()?;
+    if present == 0 || present >> 2 != 0 {
+        return Err(wire("extensions", present));
     }
+    let cache = if present & 1 != 0 {
+        let v = cur.read_u8()?;
+        if v >> 4 != 0 {
+            return Err(wire("cache", v));
+        }
+        Some(KeyCache {
+            sources: v & 1 != 0,
+            pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
+            partials: v & 8 != 0,
+        })
+    } else {
+        None
+    };
+    let (kv_splits, packed_heads) = if present & 2 != 0 {
+        let (kv_splits, packed_heads) = (cur.read_u32()?, cur.read_u32()?);
+        if kv_splits == 1 && packed_heads == 1 {
+            return Err(XlaError::Wire("non-canonical attention plan: splits and packed heads of a v4 plan".into()));
+        }
+        (kv_splits, packed_heads)
+    } else {
+        (1, 1)
+    };
     Ok((cache, kv_splits, packed_heads))
 }
 
