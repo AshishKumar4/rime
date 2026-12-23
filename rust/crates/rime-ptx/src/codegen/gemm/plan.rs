@@ -396,6 +396,22 @@ pub fn derive_gemm_stage_budget_with_extra(
     max_smem_bytes: u32,
     requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
+    let raw_stage = placed_stage_bytes(dtype, tile_m, tile_n, tile_k, cta_group, has_step_scales, extra_stage_bytes)?;
+    gemm_stage_budget_of(raw_stage, max_smem_bytes, requested_stages)
+}
+
+/// Bytes of a stage holding its operands' placed tiles of `dtype` (`[tile_m / cta_group, tile_k]` and
+/// `[tile_n / cta_group, tile_k]`), its `StepScales1x128` scales and `extra_stage_bytes` beside them; a tile of no
+/// rows or steps, or a CTA group other than one or two, is refused.
+pub fn placed_stage_bytes(
+    dtype: MmaDType,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
+    has_step_scales: bool,
+    extra_stage_bytes: u32,
+) -> Result<u32, GemmPlanError> {
     if cta_group == 0 || cta_group > 2 || tile_m == 0 || tile_n == 0 || tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -440,11 +456,10 @@ pub fn derive_gemm_stage_budget_with_extra(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    let raw_stage = match with_step.checked_add(extra_stage_bytes) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
-    gemm_stage_budget_of(raw_stage, max_smem_bytes, requested_stages)
+    match with_step.checked_add(extra_stage_bytes) {
+        Some(v) => Ok(v),
+        None => Err(GemmPlanError::SmemBudgetExceeded),
+    }
 }
 
 /// Stages of `raw_stage` bytes each, their stride aligned to 1024 bytes, and the shared memory of a block with its
@@ -2324,30 +2339,41 @@ fn gemm_tmem(
     }
 }
 
-/// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer, each stage `extra`
-/// bytes beside its operands. An unscaled `mma.sync` stage holds its operands' copies as they lie, whose fragments are
-/// made from them (`staging::emit_read_fragment` for one read through its program), whatever the product's elements;
-/// every other stage its operands' placed tiles (`derive_gemm_stage_budget_with_extra`).
+/// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
+/// (`gemm_stage_budget_of`), each stage `ring_stage_bytes`.
+#[allow(clippy::too_many_arguments)]
 fn gemm_ring(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
-    (tile_m, tile_n, tile_k, cta_group): (u32, u32, u32, u32),
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
     loaded: GemmRows,
-    (extra, requested_stages): (u32, u32),
+    extra: u32,
+    requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
+    let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
+    gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, requested_stages)
+}
+
+/// Bytes of a stage, `extra` beside its operands: an unscaled `mma.sync` stage holds its operands' copies as they lie
+/// (`copy_bytes`), whose fragments are made from them (`staging::emit_read_fragment` for one read through its program),
+/// whatever the product's elements; every other stage its operands' placed tiles (`placed_stage_bytes`).
+#[allow(clippy::too_many_arguments)]
+fn ring_stage_bytes(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
+    loaded: GemmRows,
+    extra: u32,
+) -> Result<u32, GemmPlanError> {
     if stages_rows(req, exec_family) || !matches!(req.scale_mode, GemmScaleMode::None) || cta_group != 1 {
-        return derive_gemm_stage_budget_with_extra(
-            req.dtype,
-            tile_m,
-            tile_n,
-            tile_k,
-            cta_group,
-            req.scale_mode.is_per_step(),
-            extra,
-            facts.max_smem_bytes,
-            requested_stages,
-        );
+        return placed_stage_bytes(req.dtype, tile_m, tile_n, tile_k, cta_group, req.scale_mode.is_per_step(), extra);
     }
     let a = copy_bytes(loaded.a_raw, tile_m, tile_k)?;
     let b = copy_bytes(loaded.b_raw, tile_n, tile_k)?;
@@ -2356,7 +2382,7 @@ fn gemm_ring(
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
     match copies.checked_add(extra) {
-        Some(raw_stage) => gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, requested_stages),
+        Some(v) => Ok(v),
         None => Err(GemmPlanError::SmemBudgetExceeded),
     }
 }
@@ -2371,7 +2397,7 @@ fn gemm_stages(
     loaded: GemmRows,
     raw_bytes: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
-    let (tile_m, tile_n, tile_k, _) = tile;
+    let (tile_m, tile_n, tile_k, cta_group) = tile;
     if tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -2391,8 +2417,18 @@ fn gemm_stages(
     } else {
         req.requested_stages
     };
-    let (stages, stage_bytes, smem_bytes) =
-        gemm_ring(req, exec_family, facts, tile, loaded, (extra_bytes, requested_stages))?;
+    let (stages, stage_bytes, smem_bytes) = gemm_ring(
+        req,
+        exec_family,
+        facts,
+        tile_m,
+        tile_n,
+        tile_k,
+        cta_group,
+        loaded,
+        extra_bytes,
+        requested_stages,
+    )?;
     let summary_bytes = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
     if summary_bytes > facts.max_smem_bytes {
         return Err(GemmPlanError::SmemBudgetExceeded);

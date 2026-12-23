@@ -519,25 +519,16 @@ theorem gemm_stage_budget_of_spec (raw_stage max_smem_bytes requested_stages : S
             exact ⟨by omega, hst_hi, hv_pos, hv_mod, by omega, by omega,
               fun _ => hst_lo, fun hpos => by omega⟩
 
-/-- `derive_gemm_stage_budget_with_extra` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when
-auto-derived), 1024-byte-aligned positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
+/-- `placed_stage_bytes` never panics, and a stage it sizes is of a CTA group of one or two. -/
 @[step]
-theorem derive_gemm_stage_budget_with_extra_spec
+theorem placed_stage_bytes_spec
     (dtype : codegen.ir.MmaDType) (tile_m tile_n tile_k cta_group : Std.U32)
-    (has_step_scales : Bool) (extra_stage_bytes max_smem_bytes requested_stages : Std.U32) :
-    codegen.gemm.plan.derive_gemm_stage_budget_with_extra dtype tile_m tile_n tile_k cta_group
-      has_step_scales extra_stage_bytes max_smem_bytes requested_stages ⦃ r =>
+    (has_step_scales : Bool) (extra_stage_bytes : Std.U32) :
+    codegen.gemm.plan.placed_stage_bytes dtype tile_m tile_n tile_k cta_group has_step_scales extra_stage_bytes ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok res =>
-        1 ≤ res.1.val ∧ res.1.val ≤ 6 ∧
-        1 ≤ cta_group.val ∧ cta_group.val ≤ 2 ∧
-        res.2.1.val > 0 ∧ res.2.1.val % 1024 = 0 ∧
-        res.2.2.val = res.2.1.val * res.1.val + 1024 ∧
-        res.2.2.val ≤ max_smem_bytes.val ∧
-        (requested_stages.val = 0 → 2 ≤ res.1.val) ∧
-        (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
-  unfold codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+      | .Ok _ => 1 ≤ cta_group.val ∧ cta_group.val ≤ 2 ⦄ := by
+  unfold codegen.gemm.plan.placed_stage_bytes
   by_cases hcg0 : cta_group = 0#u32
   · simp only [hcg0, ↓reduceIte, WP.spec_ok]
   · simp only [hcg0, ↓reduceIte]
@@ -602,13 +593,7 @@ theorem derive_gemm_stage_budget_with_extra_spec
                               | none => simp only [WP.spec_ok]
                               | some v6 =>
                                 dsimp only
-                                apply WP.spec_mono (gemm_stage_budget_of_spec v6 max_smem_bytes requested_stages)
-                                intro r hr
-                                cases r with
-                                | Err _ => trivial
-                                | Ok res =>
-                                  exact ⟨hr.1, hr.2.1, hcg_lo, hcg_hi, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2.1,
-                                    hr.2.2.2.2.2.2.1, hr.2.2.2.2.2.2.2⟩
+                                exact (WP.spec_ok _).mpr ⟨hcg_lo, hcg_hi⟩
                         · simp only [↓reduceIte]
                           rw [show lift (U32.checked_add local_m local_n) = ok (U32.checked_add local_m local_n) from rfl, bind_ok]
                           cases ha1 : U32.checked_add local_m local_n with
@@ -635,13 +620,40 @@ theorem derive_gemm_stage_budget_with_extra_spec
                                   | none => simp only [WP.spec_ok]
                                   | some v8 =>
                                     dsimp only
-                                    apply WP.spec_mono (gemm_stage_budget_of_spec v8 max_smem_bytes requested_stages)
-                                    intro r hr
-                                    cases r with
-                                    | Err _ => trivial
-                                    | Ok res =>
-                                      exact ⟨hr.1, hr.2.1, hcg_lo, hcg_hi, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2.1,
-                                        hr.2.2.2.2.2.2.1, hr.2.2.2.2.2.2.2⟩
+                                    exact (WP.spec_ok _).mpr ⟨hcg_lo, hcg_hi⟩
+
+/-- `derive_gemm_stage_budget_with_extra` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when
+auto-derived), 1024-byte-aligned positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
+@[step]
+theorem derive_gemm_stage_budget_with_extra_spec
+    (dtype : codegen.ir.MmaDType) (tile_m tile_n tile_k cta_group : Std.U32)
+    (has_step_scales : Bool) (extra_stage_bytes max_smem_bytes requested_stages : Std.U32) :
+    codegen.gemm.plan.derive_gemm_stage_budget_with_extra dtype tile_m tile_n tile_k cta_group
+      has_step_scales extra_stage_bytes max_smem_bytes requested_stages ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok res =>
+        1 ≤ res.1.val ∧ res.1.val ≤ 6 ∧
+        1 ≤ cta_group.val ∧ cta_group.val ≤ 2 ∧
+        res.2.1.val > 0 ∧ res.2.1.val % 1024 = 0 ∧
+        res.2.2.val = res.2.1.val * res.1.val + 1024 ∧
+        res.2.2.val ≤ max_smem_bytes.val ∧
+        (requested_stages.val = 0 → 2 ≤ res.1.val) ∧
+        (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
+  unfold codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+  step as ⟨r, hr⟩
+  cases r with
+  | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
+  | Ok raw =>
+    simp only [try_branch_ok, bind_ok]
+    obtain ⟨hcg_lo, hcg_hi⟩ := hr
+    apply WP.spec_mono (gemm_stage_budget_of_spec raw max_smem_bytes requested_stages)
+    intro r hr
+    cases r with
+    | Err _ => trivial
+    | Ok res =>
+      exact ⟨hr.1, hr.2.1, hcg_lo, hcg_hi, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2.1,
+        hr.2.2.2.2.2.2.1, hr.2.2.2.2.2.2.2⟩
 
 /-- `derive_gemm_stage_budget` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when
 auto-derived), 1024-byte-aligned positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
@@ -4990,6 +5002,22 @@ def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize
   (req.kind = .LinearCe → ¬ TensorCores f → tile_m * 40 ≤ smem_bytes) ∧
   smem_bytes ≤ facts.max_smem_bytes.val
 
+/-- `copy_bytes` never panics: sizes that do not fit are refused. -/
+@[step]
+private theorem copy_bytes_spec (raw : codegen.gemm.plan.RawOperand) (rows inner : Std.U32) :
+    codegen.gemm.plan.copy_bytes raw rows inner ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.copy_bytes
+  step*
+
+/-- `ring_stage_bytes` never panics. -/
+@[step]
+private theorem ring_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (f : codegen.legalize.NvidiaIsaFamily) (tile_m tile_n tile_k cta_group : Std.U32)
+    (loaded : codegen.gemm.plan.GemmRows) (extra : Std.U32) :
+    codegen.gemm.plan.ring_stage_bytes req f tile_m tile_n tile_k cta_group loaded extra ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.ring_stage_bytes
+  step*
+
 /-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, 6]` (`≥ 2` when auto-derived), a
 1024-byte-aligned positive stride, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
 @[step]
@@ -4997,7 +5025,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group : Std.U32) (loaded : codegen.gemm.plan.GemmRows)
     (extra requested_stages : Std.U32) :
-    codegen.gemm.plan.gemm_ring req f facts (tile_m, tile_n, tile_k, cta_group) loaded (extra, requested_stages) ⦃ r =>
+    codegen.gemm.plan.gemm_ring req f facts tile_m tile_n tile_k cta_group loaded extra requested_stages ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok res =>
@@ -5005,7 +5033,12 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
         res.2.2.val = res.2.1.val * res.1.val + 1024 ∧ res.2.2.val ≤ facts.max_smem_bytes.val ∧
         (requested_stages.val = 0 → 2 ≤ res.1.val) ∧ (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
   unfold codegen.gemm.plan.gemm_ring
-  step*
+  step as ⟨r⟩
+  cases r with
+  | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
+  | Ok raw =>
+    simp only [try_branch_ok, bind_ok]
+    exact gemm_stage_budget_of_spec raw facts.max_smem_bytes requested_stages
 
 /-- The ring fits the block's shared memory, with room for the summary of a cross-entropy that `mma.sync` computes, and
 its tiles have steps. -/
@@ -5019,6 +5052,7 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
       | .Ok res =>
         GemmStagesOk req f facts tile_m.val res.1.val res.2.1.val res.2.2.val ∧ 1 ≤ tile_k.val ⦄ := by
   unfold codegen.gemm.plan.gemm_stages
+  dsimp only
   by_cases hk : tile_k = 0#u32
   · simp only [hk, ↓reduceIte, WP.spec_ok]
   simp only [hk, ↓reduceIte]
