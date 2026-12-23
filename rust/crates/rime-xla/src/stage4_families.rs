@@ -1431,14 +1431,12 @@ fn build_family_plan(
                     RecurrenceStage::IntraChunkSolve | RecurrenceStage::ChunkOutput => {
                         u32::try_from(res0.dims[2]).unwrap_or(0)
                     }
-                    RecurrenceStage::InterChunkState => {
-                        let num_chunks = res0.dims[1];
-                        if num_chunks > 0 && u64::from(seq_len).is_multiple_of(num_chunks) {
-                            u32::try_from(u64::from(seq_len) / num_chunks).unwrap_or(0)
-                        } else {
-                            0
-                        }
-                    }
+                    // The states' chunks name no size (a tail's chunk is shorter): the decay's `[BH, NC, C]` does.
+                    RecurrenceStage::InterChunkState => req
+                        .operands
+                        .get(2)
+                        .filter(|g| g.dims.len() >= 3)
+                        .map_or(0, |g| u32::try_from(g.dims[2]).unwrap_or(0)),
                 }
             } else {
                 0
@@ -2065,15 +2063,16 @@ mod tests {
     fn stage4_recurrence_three_stages_tma_and_contract_rejections() {
         let b300 = target(10, 3, true, 232_448, 8);
         let a100 = target(8, 0, false, 166_912, 8);
+        // 200 tokens: three chunks of 64 and a tail of 8, the chunk output's states one of `Dk` rows a chunk.
         for (stage_name, v_dims, out_dims) in [
-            ("intra_chunk_solve", vec![4, 256, 64], vec![4, 4, 64, 64]),
-            ("inter_chunk_state", vec![4, 256, 64], vec![4, 4, 64, 64]),
-            ("chunk_output", vec![4, 256, 64], vec![4, 4, 64, 64]),
+            ("intra_chunk_solve", vec![4, 200, 64], vec![4, 4, 64, 64]),
+            ("inter_chunk_state", vec![4, 200, 64], vec![4, 4, 64, 64]),
+            ("chunk_output", vec![4, 4 * 64, 64], vec![4, 4, 64, 64]),
         ] {
             for (dev, expect_tma) in [(b300, true), (a100, false)] {
                 let ops = |laid: bool| {
                     vec![
-                        tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                        tensor(Dtype::Bf16, &[4, 200, 64], laid),
                         tensor(Dtype::Bf16, &v_dims, laid),
                         tensor(Dtype::F32, &[4, 4, 64, 64], laid),
                         tensor(Dtype::F32, &[4, 4, 64], laid),
@@ -2113,9 +2112,10 @@ mod tests {
                 .unwrap();
                 assert_eq!(compiled.launches.len(), 1);
                 assert_eq!(compiled.launches[0].tma_descriptors.len(), if expect_tma { 2 } else { 0 });
+                // The sequence's tokens, whose chunks the kernel counts.
                 assert!(compiled.launches[0]
                     .arg_bindings
-                    .contains(&KernelArgBinding::ScalarU32(4)));
+                    .contains(&KernelArgBinding::ScalarU32(200)));
                 let wire = compiled.encode().unwrap();
                 assert_eq!(CompileKernelResponse::decode(&wire).unwrap(), compiled);
             }

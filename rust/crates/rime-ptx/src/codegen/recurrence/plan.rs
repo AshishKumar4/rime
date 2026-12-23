@@ -680,16 +680,15 @@ fn pick_chunked_vb(
     }
 }
 
-fn try_chunk_divisor(
+/// A chunk size `c`'s value block, resources and swizzles; a sequence's last chunk a tail of the tokens `c`
+/// leaves, which the kernels mask.
+fn try_chunk_size(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
     stage: RecurrenceStage,
     stages: u32,
     c: u32,
 ) -> Result<(u32, u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
-    if !req.seq_len.is_multiple_of(c) {
-        return Err(RecurrencePlanError::InvalidChunkSize);
-    }
     let (vb, res, k_swz, v_swz) = pick_chunked_vb(req, facts, stage, c, stages)?;
     Ok((c, vb, res, k_swz, v_swz))
 }
@@ -701,22 +700,22 @@ fn pick_chunked_for_stages(
     stages: u32,
 ) -> Result<(u32, u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
     if req.requested_chunk_size > 0 {
-        return try_chunk_divisor(req, facts, stage, stages, req.requested_chunk_size);
+        return try_chunk_size(req, facts, stage, stages, req.requested_chunk_size);
     }
     // Prefer `C = 64` first so forward (`ChunkIntra`/`ChunkState`/`ChunkOutput`) and backward
     // (`ChunkBwdDqDh`/`ChunkBwdWyKey`) auto-select one coherent training chunk size across all SMs;
     // explicit `requested_chunk_size = 128` remains supported on Blackwell DC / Hopper forward.
-    let r64 = try_chunk_divisor(req, facts, stage, stages, 64);
+    let r64 = try_chunk_size(req, facts, stage, stages, 64);
     if let Ok(found) = r64 {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 128) {
+    if let Ok(found) = try_chunk_size(req, facts, stage, stages, 128) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 32) {
+    if let Ok(found) = try_chunk_size(req, facts, stage, stages, 32) {
         return Ok(found);
     }
-    match try_chunk_divisor(req, facts, stage, stages, 16) {
+    match try_chunk_size(req, facts, stage, stages, 16) {
         Ok(found) => Ok(found),
         Err(last_err) => match r64 {
             Ok(_) => Err(last_err),

@@ -177,18 +177,20 @@ fn emit_stage_gmem_2d_16(
 }
 
 /// What a chunk's rows past a sequence's last token hold (`%r_valid_ld` its tokens, `%r_last_ld` its last):
-/// zeros (its queries, keys and values), or its last token's row (its exponents, so no decay runs past it).
+/// zeros (its queries, keys and values), or its last token's row (its exponents, so no decay runs past it);
+/// `Whole` where every row is read (a chunk's states, rows of keys rather than of tokens).
 #[derive(Clone, Copy)]
-enum Tail {
+pub(super) enum Tail {
     Zeros,
     Last,
+    Whole,
 }
 
 /// Copies `rows` rows of `row_bytes`, `stride_bytes` apart in global memory at `src`, into rows of
-/// `smem_row_bytes` at `dst` with 16-byte `cp.async`, filling the columns past `row_bytes` with zeros and the
-/// rows past a tail's tokens as `tail` says.
+/// `smem_row_bytes` at `dst` with 16-byte `cp.async` by the block's `threads`, filling the columns past
+/// `row_bytes` with zeros and the rows past a tail's tokens as `tail` says.
 #[allow(clippy::too_many_arguments)]
-fn emit_copy_rows(
+pub(super) fn emit_copy_rows(
     body: &mut Vec<String>,
     src: &str,
     dst: &str,
@@ -198,6 +200,7 @@ fn emit_copy_rows(
     stride_bytes: u32,
     core_matrix: bool,
     tail: Tail,
+    threads: u32,
     tag: &str,
 ) {
     let vectors = smem_row_bytes / 16;
@@ -219,6 +222,7 @@ fn emit_copy_rows(
             body.push("min.u32 %r_lr_src, %r_lr, %r_last_ld;".into());
             "%r_lr_src"
         }
+        Tail::Whole => "%r_lr",
     };
     body.push("selp.u32 %r_src_sz, 16, 0, %p_in;".into());
     body.push("selp.u32 %r_idx, %r_lcb, 0, %p_in;".into());
@@ -232,7 +236,7 @@ fn emit_copy_rows(
         body.push(format!("add.u32 %r_saddr, {dst}, %r_saddr;"));
     }
     body.push("cp.async.cg.shared.global [%r_saddr], [%rd_ptr], 16, %r_src_sz;".into());
-    body.push("add.u32 %r_cp, %r_cp, 128;".into());
+    body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
     body.push(format!("bra L_CP_{tag};"));
     body.push(format!("L_CPE_{tag}:"));
 }
@@ -983,7 +987,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
                 body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes,
-                core_matrix, tail, &format!("{tag}_{suffix}"),
+                core_matrix, tail, plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
         if matches!(req.decay, DecayKind::PerKeyDim) {

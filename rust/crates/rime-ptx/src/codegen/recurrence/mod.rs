@@ -58,6 +58,7 @@ pub use step::{
 
 use rime_facts::TargetSm;
 
+use chunk_bwd::{Tail, emit_copy_rows};
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
@@ -367,18 +368,20 @@ fn build_recurrence_formal_abi(
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
     let csize = spec.chunk_size;
-    let num_chunks_dim = DimConstraint::DivArgDim {
+    // A sequence's chunks, its last a tail of fewer tokens where `C` does not divide them.
+    let num_chunks_dim = DimConstraint::CeilDivArgDim {
         arg: 0,
         dim: 1,
         div: csize as u16,
     };
-    let k_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(csize), DimConstraint::LogicalFixed(spec.key_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let k_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::LogicalFixed(spec.key_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let v_seq_dim = match spec.stage {
-        RecurrenceStage::ChunkOutput => DimConstraint::MulDivArgDim {
+        // Each chunk's state, `Dk` rows a chunk.
+        RecurrenceStage::ChunkOutput => DimConstraint::CeilDivMulArgDim {
             arg: 0,
             dim: 1,
-            mul: spec.key_dim as u16,
             div: csize as u16,
+            mul: spec.key_dim as u16,
         },
         RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => {
             DimConstraint::EqArgDim { arg: 0, dim: 1 }
@@ -406,11 +409,7 @@ fn build_recurrence_formal_abi(
         ScalarParamRule::Any,
         ScalarParamRule::Any,
         ScalarParamRule::Any,
-        ScalarParamRule::EqArgDiv {
-            arg: 0,
-            dim: 1,
-            div: csize,
-        },
+        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ];
     if spec.delta_rule {
         param_roles.push(FormalParamRole::DeviceArg(3));
@@ -494,7 +493,7 @@ fn recurrence_params(spec: &RecurrenceCodegenSpec, uses_tma: bool) -> Vec<PtxPar
     params.extend([
         PtxParam { name: "ptr_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
         PtxParam { name: "ptr_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "num_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        PtxParam { name: "seq_len".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
     ]);
     if spec.delta_rule {
         params.push(PtxParam { name: "ptr_beta".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1339,7 +1338,9 @@ fn build_blackwell_tcgen05_rec_kernel(
         "shr.u32 %r_warp, %r_tid, 5;".into(),
         "mov.u32 %r_bh, %ctaid.y;".into(),
         format!("mov.u32 %r_csize, {};", spec.chunk_size),
-        "ld.param.u32 %r_nchunks, [num_chunks];".into(),
+        "ld.param.u32 %r_seq, [seq_len];".into(),
+        format!("add.u32 %r_nchunks, %r_seq, {};", spec.chunk_size - 1),
+        format!("div.u32 %r_nchunks, %r_nchunks, {};", spec.chunk_size),
         "ld.param.u64 %rd_g, [ptr_g];".into(),
         "cvta.to.global.u64 %rd_g, %rd_g;".into(),
         "ld.param.u64 %rd_out, [ptr_out];".into(),
@@ -1762,6 +1763,7 @@ fn build_blackwell_tcgen05_rec_kernel(
                     "%r_bh",
                     "%r_csize",
                     "%r_nchunks",
+                    "%r_seq",
                     "%r_chunk_base",
                     "%r_chunk_cnt",
                     "%r_load_chunk",
@@ -1948,7 +1950,9 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "shl.b32 %r_col_base, %r_col_lane, 1;".into(),
         "mad.lo.u32 %r_row0, %r_cons_warp, 16, %r_group;".into(),
         "add.u32 %r_row1, %r_row0, 8;".into(),
-        "ld.param.u32 %r_nchunks, [num_chunks];".into(),
+        "ld.param.u32 %r_seq, [seq_len];".into(),
+        format!("add.u32 %r_nchunks, %r_seq, {};", spec.chunk_size - 1),
+        format!("div.u32 %r_nchunks, %r_nchunks, {};", spec.chunk_size),
         "ld.param.u64 %rd_g, [ptr_g];".into(),
         "cvta.to.global.u64 %rd_g, %rd_g;".into(),
         "ld.param.u64 %rd_out, [ptr_out];".into(),
@@ -2283,6 +2287,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                     "%r_row0",
                     "%r_row1",
                     "%r_nchunks",
+                    "%r_seq",
                     "%r_chunk_base",
                     "%r_chunk_end",
                     "%r_smem32",
@@ -2403,6 +2408,8 @@ fn build_mma_sync_rec_kernel(
     let k_row_bytes = spec.dtype.checked_tile_bytes(spec.key_dim).unwrap_or(0);
     let b_row_bytes = spec.dtype.checked_tile_bytes(b_cols).unwrap_or(0);
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
+    // The chunk output's values are each chunk's state, rows of keys rather than of tokens.
+    let values_are_states = matches!(spec.stage, RecurrenceStage::ChunkOutput);
     let direct_pkd = uses_direct_pkd_intra_gram(spec);
     let stage_bytes = if loads_b {
         k_tile_bytes + b_tile_bytes
@@ -2443,7 +2450,9 @@ fn build_mma_sync_rec_kernel(
         "shl.b32 %r_col_base, %r_col_lane, 1;".into(),
         "mad.lo.u32 %r_row0, %r_warp, 16, %r_group;".into(),
         "add.u32 %r_row1, %r_row0, 8;".into(),
-        "ld.param.u32 %r_nchunks, [num_chunks];".into(),
+        "ld.param.u32 %r_seq, [seq_len];".into(),
+        format!("add.u32 %r_nchunks, %r_seq, {};", spec.chunk_size - 1),
+        format!("div.u32 %r_nchunks, %r_nchunks, {};", spec.chunk_size),
         "ld.param.u64 %rd_g, [ptr_g];".into(),
         "cvta.to.global.u64 %rd_g, %rd_g;".into(),
         "ld.param.u64 %rd_out, [ptr_out];".into(),
@@ -2486,11 +2495,18 @@ fn build_mma_sync_rec_kernel(
             "cvta.to.global.u64 %rd_k, %rd_k;".into(),
             "ld.param.u64 %rd_v, [ptr_v];".into(),
             "cvta.to.global.u64 %rd_v, %rd_v;".into(),
-            "mul.wide.u32 %rd_bh_k, %r_bh, %r_nchunks;".into(),
-            format!("mul.lo.u64 %rd_bh_k, %rd_bh_k, {k_tile_bytes};"),
+            // A head's tokens `[T, Dk]` and values `[T, Bv]`, or its chunks' states `[NC * Dk, Bv]`.
+            "mul.wide.u32 %rd_bh_k, %r_bh, %r_seq;".into(),
+            format!("mul.lo.u64 %rd_bh_k, %rd_bh_k, {k_row_bytes};"),
             "add.u64 %rd_k, %rd_k, %rd_bh_k;".into(),
-            "mul.wide.u32 %rd_bh_v, %r_bh, %r_nchunks;".into(),
-            format!("mul.lo.u64 %rd_bh_v, %rd_bh_v, {b_tile_bytes};"),
+        ]);
+        body.push(if values_are_states {
+            "mul.wide.u32 %rd_bh_v, %r_bh, %r_nchunks;".into()
+        } else {
+            "mul.wide.u32 %rd_bh_v, %r_bh, %r_seq;".into()
+        });
+        body.extend([
+            format!("mul.lo.u64 %rd_bh_v, %rd_bh_v, {};", if values_are_states { b_tile_bytes } else { b_row_bytes }),
             "add.u64 %rd_v, %rd_v, %rd_bh_v;".into(),
         ]);
     }
@@ -2540,42 +2556,24 @@ fn build_mma_sync_rec_kernel(
             emit_chunk_tma(body, spec, family, actual_chunk);
             return;
         }
-        let k_chunks = k_tile_bytes / 16;
+        // The chunk's tokens, fewer than `C` in a tail, whose rows past them copy as zeros.
+        body.push(format!("mul.lo.u32 %r_valid_ld, {actual_chunk}, {};", spec.chunk_size));
+        body.push("sub.u32 %r_valid_ld, %r_seq, %r_valid_ld;".into());
         body.push(format!("add.u32 %r_load_v, %r_sbase, {k_tile_bytes};"));
-        body.extend([
-            format!("mul.wide.u32 %rd_off, {actual_chunk}, {k_tile_bytes};"),
-            "add.u64 %rd_ck, %rd_k, %rd_off;".into(),
-            "mov.u32 %r_cp, %r_tid;".into(),
-            format!("L_CP_RK_{suffix}:"),
-            format!("setp.ge.u32 %p_cp_done, %r_cp, {k_chunks};"),
-            format!("@%p_cp_done bra L_CP_RK_DONE_{suffix};"),
-            "shl.b32 %r_cp_bytes, %r_cp, 4;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_cp_bytes;".into(),
-            "add.u64 %rd_ptr, %rd_ck, %rd_tmp;".into(),
-            "add.u32 %r_dst, %r_sbase, %r_cp_bytes;".into(),
-            "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16;".into(),
-            format!("add.u32 %r_cp, %r_cp, {threads_per_block};"),
-            format!("bra L_CP_RK_{suffix};"),
-            format!("L_CP_RK_DONE_{suffix}:"),
-        ]);
+        body.push(format!("mul.wide.u32 %rd_off, {actual_chunk}, {k_tile_bytes};"));
+        body.push("add.u64 %rd_ck, %rd_k, %rd_off;".into());
+        emit_copy_rows(
+            body, "%rd_ck", "%r_sbase", spec.chunk_size, k_row_bytes, k_row_bytes, k_row_bytes, false,
+            Tail::Zeros, threads_per_block, &format!("RK_{suffix}"),
+        );
         if loads_b {
-            let b_chunks = b_tile_bytes / 16;
-            body.extend([
-                format!("mul.wide.u32 %rd_off, {actual_chunk}, {b_tile_bytes};"),
-                "add.u64 %rd_cv, %rd_v, %rd_off;".into(),
-                "mov.u32 %r_cp, %r_tid;".into(),
-                format!("L_CP_RV_{suffix}:"),
-                format!("setp.ge.u32 %p_cp_done, %r_cp, {b_chunks};"),
-                format!("@%p_cp_done bra L_CP_RV_DONE_{suffix};"),
-                "shl.b32 %r_cp_bytes, %r_cp, 4;".into(),
-                "cvt.u64.u32 %rd_tmp, %r_cp_bytes;".into(),
-                "add.u64 %rd_ptr, %rd_cv, %rd_tmp;".into(),
-                "add.u32 %r_dst, %r_load_v, %r_cp_bytes;".into(),
-                "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16;".into(),
-                format!("add.u32 %r_cp, %r_cp, {threads_per_block};"),
-                format!("bra L_CP_RV_{suffix};"),
-                format!("L_CP_RV_DONE_{suffix}:"),
-            ]);
+            body.push(format!("mul.wide.u32 %rd_off, {actual_chunk}, {b_tile_bytes};"));
+            body.push("add.u64 %rd_cv, %rd_v, %rd_off;".into());
+            let tail = if values_are_states { Tail::Whole } else { Tail::Zeros };
+            emit_copy_rows(
+                body, "%rd_cv", "%r_load_v", b_rows, b_row_bytes, b_row_bytes, b_row_bytes, false, tail,
+                threads_per_block, &format!("RV_{suffix}"),
+            );
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -2806,6 +2804,7 @@ fn build_mma_sync_rec_kernel(
                     "%p_first_chunk",
                     "%p_pkd_done",
                     "%p_done",
+                    "%p_in",
                 ],
             ),
             PtxRegDecl::named(PtxType::B16, &["%h_pkd0", "%h_pkd1"]),
@@ -2824,6 +2823,7 @@ fn build_mma_sync_rec_kernel(
                     "%r_bh",
                     "%r_csize",
                     "%r_nchunks",
+                    "%r_seq",
                     "%r_chunk_base",
                     "%r_chunk_cnt",
                     "%r_load_chunk",
@@ -2834,8 +2834,12 @@ fn build_mma_sync_rec_kernel(
                     "%r_k_addr",
                     "%r_v_addr",
                     "%r_cp",
-                    "%r_cp_bytes",
-                    "%r_dst",
+                    "%r_valid_ld",
+                    "%r_lr",
+                    "%r_lcb",
+                    "%r_src_sz",
+                    "%r_idx",
+                    "%r_saddr",
                     "%r_lm_arow",
                     "%r_lm_acol",
                     "%r_lm_brow",
@@ -4889,7 +4893,7 @@ mod tests {
                     ("ptr_v", ParamVal::Buf(1)),
                     ("ptr_g", ParamVal::Buf(2)),
                     ("ptr_out", ParamVal::Buf(3)),
-                    ("num_chunks", ParamVal::U32(nc_e as u32)),
+                    ("seq_len", ParamVal::U32(t_e as u32)),
                 ],
                 vec![
                     bf16_bytes(&k_e),
@@ -5046,7 +5050,7 @@ mod tests {
                         ("ptr_v", ParamVal::Buf(1)),
                         ("ptr_g", ParamVal::Buf(2)),
                         ("ptr_out", ParamVal::Buf(3)),
-                        ("num_chunks", ParamVal::U32(1)),
+                        ("seq_len", ParamVal::U32(c_e as u32)),
                     ],
                     vec![
                         bf16_bytes(&k1),
@@ -5135,7 +5139,7 @@ mod tests {
                     ("ptr_v", ParamVal::Buf(1)),
                     ("ptr_g", ParamVal::Buf(2)),
                     ("ptr_out", ParamVal::Buf(3)),
-                    ("num_chunks", ParamVal::U32(1)),
+                    ("seq_len", ParamVal::U32(c_e as u32)),
                     ("ptr_beta", ParamVal::Buf(4)),
                 ],
                 vec![
@@ -5229,7 +5233,7 @@ mod tests {
                     ("ptr_v", ParamVal::Buf(1)),
                     ("ptr_g", ParamVal::Buf(2)),
                     ("ptr_out", ParamVal::Buf(3)),
-                    ("num_chunks", ParamVal::U32(nc_e as u32)),
+                    ("seq_len", ParamVal::U32(t_e as u32)),
                 ],
                 vec![
                     bf16_bytes(&k2),
@@ -5499,7 +5503,7 @@ mod tests {
                 ("tmap_v", ParamVal::U32(0)),
                 ("ptr_g", ParamVal::Buf(1)),
                 ("ptr_out", ParamVal::Buf(2)),
-                ("num_chunks", ParamVal::U32(1)),
+                ("seq_len", ParamVal::U32(128)),
             ],
             vec![k_packed, vec![0u8; 128 * 4], vec![0u8; 128 * 128 * 4]],
         );
@@ -5713,7 +5717,7 @@ mod tests {
                     values,
                     ("ptr_g", ParamVal::Buf(2)),
                     ("ptr_out", ParamVal::Buf(3)),
-                    ("num_chunks", ParamVal::U32(chunks as u32)),
+                    ("seq_len", ParamVal::U32(t as u32)),
                 ],
                 vec![bf16_bytes(&k), bf16_bytes(&v), vec![0u8; t * dk * 4], vec![0u8; chunks * dk * dv * 4]],
             );
@@ -5721,6 +5725,100 @@ mod tests {
             for (index, (&held, &exact)) in got.iter().zip(&want).enumerate() {
                 assert_eq!(f64::from(held), exact, "{sm:?}: H[{index}] (chunk {}, key {}, value {})",
                            index / (dk * dv), index / dv % dk, index % dv);
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunked_forward_over_a_tail_is_its_zero_padded_sequence_on_every_family() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid};
+
+        // A sequence of 101 tokens, a chunk of 64 and a tail of 37: each forward phase over its tokens gives the
+        // bits it gives over the same sequence padded to 128 with zero keys and values, its exponents and write
+        // gates `[NC, C]` the caller's either way (the last exponent held on, no write past the last token) and
+        // the chunk output's states one of `Dk` rows a chunk.
+        let (dk, dv, c, t, padded) = (64usize, 64usize, 64usize, 101usize, 128usize);
+        let chunks = padded / c;
+        let value = |i: usize, salt: usize| ((i * 7 + salt * 13) % 9) as f32 / 8.0 - 0.5;
+        let rows = |n: usize, width: usize, salt: usize| -> Vec<f32> {
+            (0..n * width).map(|i| if i / width < t { value(i, salt) } else { 0.0 }).collect()
+        };
+        let exponents: Vec<f32> = (0..padded).map(|i| -(((i.min(t - 1) % c) + 1) as f32) / 64.0).collect();
+        let gates: Vec<f32> = (0..padded).map(|i| if i < t { value(i, 3) + 0.5 } else { 0.0 }).collect();
+        let states: Vec<f32> = (0..chunks * dk * dv).map(|i| value(i, 4) / 4.0).collect();
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let tma = !matches!(sm, TargetSm::Sm80);
+            for stage in
+                [RecurrenceStage::IntraChunkSolve, RecurrenceStage::InterChunkState, RecurrenceStage::ChunkOutput]
+            {
+                let kern = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                    symbol: format!("rec_tail_{stage:?}_{}", sm.ptx_arch_name().unwrap()),
+                    target_sm: sm,
+                    stage,
+                    decay: DecayKind::PerHead,
+                    delta_rule: true,
+                    dtype: MmaDType::Bf16,
+                    chunk_size: c as u32,
+                    key_dim: dk as u32,
+                    value_block: dv as u32,
+                    stages: 2,
+                    uses_pdl: false,
+                    swizzle: if tma { SwizzleMode::B128 } else { SwizzleMode::None },
+                })
+                .unwrap_or_else(|err| panic!("{sm:?} {stage:?}: a chunked phase over a tail must emit: {err:?}"));
+                let states_read = matches!(stage, RecurrenceStage::ChunkOutput);
+                let (out_rows, out_cols) = match stage {
+                    RecurrenceStage::IntraChunkSolve => (c, c),
+                    RecurrenceStage::InterChunkState => (dk, dv),
+                    RecurrenceStage::ChunkOutput => (c, dv),
+                };
+                let run = |n: usize| {
+                    let (values, value_rows, value_box) = if states_read {
+                        (states.clone(), chunks * dk, dk)
+                    } else {
+                        (rows(n, dv, 2), n, c)
+                    };
+                    let map = |buf: usize, height: usize, box_rows: usize| ParamVal::Tma3d {
+                        buf,
+                        batches: 1,
+                        rows: height as u32,
+                        cols: 64,
+                        box_rows: box_rows as u32,
+                        box_cols: 64,
+                        elem_bytes: 2,
+                    };
+                    let (keys, values_param) = if tma {
+                        (("tmap_k", map(0, n, c)), ("tmap_v", map(1, value_rows, value_box)))
+                    } else {
+                        (("ptr_k", ParamVal::Buf(0)), ("ptr_v", ParamVal::Buf(1)))
+                    };
+                    let grid_x = if matches!(stage, RecurrenceStage::InterChunkState) { 1 } else { n.div_ceil(2 * c) };
+                    let res = run_ptx_grid(
+                        &kern.ptx_text,
+                        [grid_x as u32, 1],
+                        kern.threads_per_block,
+                        kern.smem_bytes,
+                        &[
+                            keys,
+                            values_param,
+                            ("ptr_g", ParamVal::Buf(2)),
+                            ("ptr_out", ParamVal::Buf(3)),
+                            ("seq_len", ParamVal::U32(n as u32)),
+                            ("ptr_beta", ParamVal::Buf(4)),
+                        ],
+                        vec![
+                            bf16_bytes(&rows(n, dk, 1)),
+                            bf16_bytes(&values),
+                            f32_bytes(&exponents),
+                            vec![0u8; chunks * out_rows * out_cols * 4],
+                            f32_bytes(&gates),
+                        ],
+                    );
+                    read_f32s(&res.buffers[3])
+                };
+                let (tail, whole) = (run(t), run(padded));
+                let first = tail.iter().zip(&whole).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(first, None, "{sm:?} {stage:?}: the first output whose bits differ");
             }
         }
     }
