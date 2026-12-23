@@ -14,13 +14,14 @@ Unbounded Lean 4 proofs over all 4 Aeneas-extracted certifying planners and vali
   `derive_recurrence_plan` and `RecurrenceCodegenSpec::to_isa_request`.
 - `derive_chunked_recurrence_resources_spec`: exact layout-size SMEM lower bound
   (`chunkedSmemBytesMin`), Blackwell TMEM sufficiency (`chunkedTmemMin ≤ tmem_columns ≤ 512`),
-  thread count (`128` / `256`), and `ChunkedFamilyTilesOk`.
+  a CTA of whole warps, and `ChunkedFamilyTilesOk`.
 - `validate_conv1d_spec_sound`: positive causal depthwise conv1d width (no arbitrary cutoff),
   positive channels, PDL, and warp-aligned threads `∈ {128, 256}` within `facts.max_threads_per_block`.
 - `derive_recurrence_plan_sound`: end-to-end certified `RecurrenceLaunchPlan` invariants across
   `ChunkIntra` / `ChunkState` / `ChunkOutput` / `RecurrentStep` / `RecurrentBackward` /
-  `DepthwiseConv1dFwd` / `DepthwiseConv1dBwd`, carrying sequence and value-dim divisibility
-  (`T % C = 0`, `Dv % Vb = 0`), independent K and V TMA descriptor swizzle legality
+  `DepthwiseConv1dFwd` / `DepthwiseConv1dBwd`, carrying value-dim divisibility (`Dv % Vb = 0`; a sequence's last
+  chunk is a tail of the `T` tokens chunks of `C` leave, `⌈T / C⌉` chunks in all), independent K and V TMA descriptor
+  swizzle legality
   (`TmaRowSwizzleOk`), exact layout-size SMEM lower/upper bounds, exact dtype-aware
   `ChunkedFamilyTilesOk`, exact Blackwell TMEM sufficiency, explicit option scoping (no silent
   flag drops), and CUDA grid bounds.
@@ -215,6 +216,31 @@ def chunkedTmemMin (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen
    | .ChunkOutput => vb) +
   (if isFp4DType dtype = true then 8 else 0)
 
+/-- Whether a stage's tile of `tm` key rows is products of `unit` rows (`rows_fit`): a chunk's state holds any number of
+them, and every other stage's tile is one product of 64 rows. -/
+def RowsFit (stage : codegen.recurrence.RecurrenceStage) (tm unit : Nat) : Prop :=
+  match stage with
+  | .InterChunkState => tm % unit = 0
+  | _ => tm = 64
+
+/-- What a family's MMA takes of a stage's tile of `tm × tn × tk` in `dtype` (`family_tiles`). A chunk's state holds
+its key rows as products of 64 rows (a consumer warpgroup's) on Hopper and of 16 (a warp's) under `mma.sync`; every
+other stage's tile is one product of 64 rows there. -/
+abbrev FamilyTileOk (family : codegen.legalize.NvidiaIsaFamily) (stage : codegen.recurrence.RecurrenceStage)
+    (dtype : codegen.ir.MmaDType) (tm tn tk : Nat) : Prop :=
+  1 ≤ tn ∧ tn % 8 = 0 ∧ tk > 0 ∧
+  (family = .BlackwellTcgen05Tmem →
+    (isFp4DType dtype = true → stage = .IntraChunkSolve ∧ tm = 128) ∧
+    (tm = 64 ∨ tm = 128) ∧ tn ≤ 256 ∧ tk % tcgen05K dtype = 0) ∧
+  (family = .HopperWgmmaTma →
+    (stage ≠ .IntraChunkSolve → dtype = .Bf16 ∨ dtype = .F16) ∧
+    RowsFit stage tm 64 ∧
+    tn ≤ (match stage with | .InterChunkState => 128 | _ => 256) ∧
+    tk % wgmmaK dtype = 0) ∧
+  (family ≠ .BlackwellTcgen05Tmem → family ≠ .HopperWgmmaTma →
+    (dtype = .Bf16 ∨ dtype = .F16) ∧ RowsFit stage tm 16 ∧
+    tn ≤ 128 ∧ tk % mmaSyncK dtype = 0)
+
 /-- Exact dtype-aware family-specific chunked tile legality enforced by
 `validate_chunked_recurrence_tiles`. -/
 def ChunkedFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily)
@@ -225,16 +251,29 @@ def ChunkedFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily)
   let tk := match stage with | .IntraChunkSolve => dk | .InterChunkState => c | .ChunkOutput => dk
   c > 0 ∧ dk > 0 ∧ vb > 0 ∧
   ¬ (isFp4DType dtype = true ∧ decay = .PerKeyDim) ∧
-  1 ≤ tn ∧ tn % 8 = 0 ∧ tk > 0 ∧
-  (family = .BlackwellTcgen05Tmem →
-    (isFp4DType dtype = true → stage = .IntraChunkSolve ∧ tm = 128) ∧
-    (tm = 64 ∨ tm = 128) ∧ tn ≤ 256 ∧ tk % tcgen05K dtype = 0) ∧
-  (family = .HopperWgmmaTma →
-    (stage ≠ .IntraChunkSolve → dtype = .Bf16 ∨ dtype = .F16) ∧
-    tm = 64 ∧ tn ≤ (match stage with | .InterChunkState => 128 | _ => 256) ∧
-    tk % wgmmaK dtype = 0) ∧
-  (family ≠ .BlackwellTcgen05Tmem → family ≠ .HopperWgmmaTma →
-    (dtype = .Bf16 ∨ dtype = .F16) ∧ tm = 64 ∧ tn ≤ 128 ∧ tk % mmaSyncK dtype = 0)
+  FamilyTileOk family stage dtype tm tn tk
+
+/-- The threads of a stage's CTA (`chunked_threads`), of a chunk's state of `dk` key rows: a consumer warpgroup per 64
+of them beside a producer warpgroup on Hopper, a warp per 16 under `mma.sync`; every other stage's, two warpgroups on
+Hopper and four warps under `mma.sync`; one warpgroup on Blackwell's tensor memory. -/
+def chunkedThreads (family : codegen.legalize.NvidiaIsaFamily) (stage : codegen.recurrence.RecurrenceStage)
+    (dk : Nat) : Nat :=
+  match family with
+  | .HopperWgmmaTma => match stage with | .InterChunkState => (dk / 64 + 1) * 128 | _ => 256
+  | .BlackwellTcgen05Tmem => 128
+  | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => match stage with | .InterChunkState => dk / 16 * 32 | _ => 128
+
+/-- A legal tile's CTA is whole warps, one at least. -/
+theorem chunkedThreads_warps {family : codegen.legalize.NvidiaIsaFamily}
+    {stage : codegen.recurrence.RecurrenceStage} {decay : codegen.recurrence.DecayKind}
+    {dtype : codegen.ir.MmaDType} {c dk vb : Nat} (h : ChunkedFamilyTilesOk family stage decay dtype c dk vb) :
+    32 ≤ chunkedThreads family stage dk ∧ chunkedThreads family stage dk % 32 = 0 := by
+  obtain ⟨_, hdk, _, _, _, _, _, _, _, hmma⟩ := h
+  cases family <;> cases stage <;> simp [chunkedThreads] <;> try omega
+  all_goals
+    have h16 := (hmma (fun h => by cases h) (fun h => by cases h)).2.1
+    simp only [RowsFit] at h16
+    omega
 
 private theorem alignUp128_eq_of_bounds {x v : Nat}
     (h1 : x ≤ v) (h2 : v < x + 128) (h3 : v % 128 = 0) :
@@ -634,9 +673,313 @@ private theorem derive_chunked_v_swizzle_spec
       step as ⟨swz, _⟩
     · simp only [↓reduceIte, WP.spec_ok]
 
-/-- `validate_chunked_recurrence_tiles` never panics and certifies exact dtype-aware family
-legality (`ChunkedFamilyTilesOk`) and `stages ∈ [1, 8]` (shared single source of truth with
-`RecurrenceCodegenSpec::to_isa_request`). -/
+/-- The tail every family's tile check ends with: `tn ∈ [1, max_n]`, `8 ∣ tn`, `tk > 0`, `k_unit ∣ tk`. -/
+private theorem rec_tile_tail_spec (tm tn tk max_n k_unit : U32) :
+    (if tn = 0#u32 then
+      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+     else if tn > max_n then
+      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+     else do
+      let bm ← core.num.U32.is_multiple_of tn 8#u32
+      if bm = true then
+        if tk = 0#u32 then
+          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else do
+          let bk ← core.num.U32.is_multiple_of tk k_unit
+          if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
+          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
+    match r with
+    | .Err _ => True
+    | .Ok t =>
+      t = (tm, tn, tk) ∧ 1 ≤ tn.val ∧ tn.val ≤ max_n.val ∧ tn.val % 8 = 0 ∧
+      tk.val > 0 ∧ tk.val % k_unit.val = 0 ⦄ := by
+  by_cases htn0 : tn = 0#u32
+  · simp only [htn0, ↓reduceIte, WP.spec_ok]
+  · simp only [htn0, ↓reduceIte]
+    by_cases htn_max : tn > max_n
+    · simp only [htn_max, ↓reduceIte, WP.spec_ok]
+    · simp only [htn_max, ↓reduceIte]
+      step as ⟨bm, hbm⟩
+      cases bm
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        have htn8 : tn.val % 8 = 0 := by simpa [core.num.U32.is_multiple_of] using hbm
+        by_cases htk0 : tk = 0#u32
+        · simp only [htk0, ↓reduceIte, WP.spec_ok]
+        · simp only [htk0, ↓reduceIte]
+          step as ⟨bk, hbk⟩
+          cases bk
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          · simp only [↓reduceIte, WP.spec_ok]
+            have htk_mod : tk.val % k_unit.val = 0 := by
+              simpa [core.num.U32.is_multiple_of] using hbk
+            exact ⟨trivial, by scalar_tac, by scalar_tac, htn8, by scalar_tac, htk_mod⟩
+
+/-- Blackwell's tile check from its `tcgen05` K: `tm ∈ {64, 128}`, then the tail with `tn ≤ 256`. -/
+private theorem rec_bw_tile_spec (dtype : codegen.ir.MmaDType) (tm tn tk : U32) :
+    (do
+      let tc_k ← codegen.ir.MmaDType.tcgen05_k dtype
+      if tm != 64#u32 then
+        if tm != 128#u32 then
+          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else if tn = 0#u32 then
+          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else if tn > 256#u32 then
+          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else do
+          let bm ← core.num.U32.is_multiple_of tn 8#u32
+          if bm = true then
+            if tk = 0#u32 then
+              ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else do
+              let bk ← core.num.U32.is_multiple_of tk tc_k
+              if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
+              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else if tn = 0#u32 then
+        ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else if tn > 256#u32 then
+        ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else do
+        let bm ← core.num.U32.is_multiple_of tn 8#u32
+        if bm = true then
+          if tk = 0#u32 then
+            ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else do
+            let bk ← core.num.U32.is_multiple_of tk tc_k
+            if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
+            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
+    match r with
+    | .Err _ => True
+    | .Ok t =>
+      t = (tm, tn, tk) ∧ (tm.val = 64 ∨ tm.val = 128) ∧
+      1 ≤ tn.val ∧ tn.val ≤ 256 ∧ tn.val % 8 = 0 ∧
+      tk.val > 0 ∧ tk.val % tcgen05K dtype = 0 ⦄ := by
+  step as ⟨tc_k, htc_eq, _⟩
+  by_cases h64 : tm != 64#u32
+  · simp only [h64, ↓reduceIte]
+    by_cases h128 : tm != 128#u32
+    · simp only [h128, ↓reduceIte, WP.spec_ok]
+    · simp only [h128]
+      have htm128 : tm.val = 128 := by scalar_tac
+      apply WP.spec_mono (rec_tile_tail_spec tm tn tk 256#u32 tc_k)
+      intro r hr; cases r with
+      | Err _ => trivial
+      | Ok t =>
+        obtain ⟨ht, h1, h2, h3, h4, h5⟩ := hr
+        rw [htc_eq] at h5
+        exact ⟨ht, Or.inr htm128, h1, h2, h3, h4, h5⟩
+  · simp only [h64]
+    have htm64 : tm.val = 64 := by scalar_tac
+    apply WP.spec_mono (rec_tile_tail_spec tm tn tk 256#u32 tc_k)
+    intro r hr; cases r with
+    | Err _ => trivial
+    | Ok t =>
+      obtain ⟨ht, h1, h2, h3, h4, h5⟩ := hr
+      rw [htc_eq] at h5
+      exact ⟨ht, Or.inl htm64, h1, h2, h3, h4, h5⟩
+
+/-- `rows_fit`: where it accepts a stage's tile of `tm` key rows, they are products of `unit` rows (`RowsFit`). -/
+@[step]
+private theorem rows_fit_spec (stage : codegen.recurrence.RecurrenceStage) (tm unit : Std.U32) :
+    codegen.recurrence.plan.rows_fit stage tm unit ⦃ b => b = true → RowsFit stage tm.val unit.val ⦄ := by
+  unfold codegen.recurrence.plan.rows_fit
+  cases stage
+  · simp only [WP.spec_ok, decide_eq_true_eq]
+    intro h; subst h; simp [RowsFit]
+  · apply WP.spec_mono (core.num.U32.is_multiple_of.spec tm unit)
+    intro b hb h; subst h
+    simp only [RowsFit]; simpa using hb
+  · simp only [WP.spec_ok, decide_eq_true_eq]
+    intro h; subst h; simp [RowsFit]
+
+/-- `family_tiles`: where it accepts a stage's tile of `tm × tn × tk`, the family's MMA takes it in the config's
+dtype (`FamilyTileOk`). -/
+@[step]
+private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (tm tn tk : Std.U32) :
+    codegen.recurrence.plan.family_tiles cfg tm tn tk ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t => t = (tm, tn, tk) ∧ FamilyTileOk cfg.family cfg.stage cfg.dtype tm.val tn.val tk.val ⦄ := by
+  have spec_bind_prod2 : ∀ {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
+      {P : α × β → Prop} {Q : γ → Prop},
+      x ⦃ P ⦄ → (∀ a b, P (a, b) → f a b ⦃ Q ⦄) → (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
+    fun hx hf => WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
+  have hdt_bf16 :
+      (match cfg.dtype with
+       | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
+       | .F16 => ok (codegen.ir.MmaDType.F16, true)
+       | .Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
+       | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+       | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+       | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+       | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
+        p.1 = cfg.dtype ∧ (p.2 = true ↔ (cfg.dtype = .Bf16 ∨ cfg.dtype = .F16)) ⦄ := by
+    cases cfg.dtype <;> simp
+  unfold codegen.recurrence.plan.family_tiles
+  cases hfam : cfg.family
+  -- `mma.sync`: bf16 or f16, key rows in warps' m16 products for a chunk's state, `tn ≤ 128`.
+  case AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+    apply spec_bind_prod2 hdt_bf16
+    rintro md b ⟨hmd, hb⟩
+    dsimp only at hmd hb
+    cases b
+    · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+    · rw [ite_eq_left rfl]
+      have hbf : cfg.dtype = .Bf16 ∨ cfg.dtype = .F16 := hb.mp rfl
+      step as ⟨mk, hmk_eq, _⟩
+      step as ⟨b1, hb1⟩
+      cases b1
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        apply WP.spec_mono (rec_tile_tail_spec tm tn tk 128#u32 mk)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok t =>
+          obtain ⟨rfl, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
+          rw [hmk_eq, hmd] at htk_mod
+          exact ⟨rfl, htn1, htn8, htk_pos, (fun h => by cases h), (fun h => by cases h),
+            (fun _ _ => ⟨hbf, hb1 rfl, htn_max, htk_mod⟩)⟩
+  -- Hopper: an intra-chunk solve in any dtype `wgmma` takes, every other stage in bf16 or f16; key rows in consumer
+  -- warpgroups' m64 products for a chunk's state; `tn ≤ 128` there, else 256.
+  case HopperWgmmaTma =>
+    have hst_b :
+        (match cfg.stage with
+         | .IntraChunkSolve => ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
+         | .InterChunkState => ok (codegen.recurrence.RecurrenceStage.InterChunkState, false)
+         | .ChunkOutput => ok (codegen.recurrence.RecurrenceStage.ChunkOutput, false)) ⦃ p =>
+          p.1 = cfg.stage ∧ (p.2 = true ↔ cfg.stage = .IntraChunkSolve) ⦄ := by
+      cases cfg.stage <;> simp
+    -- The tile once its K step `wk` is known: `tn ≤ 128` for a chunk's state, else 256, and the rows `rows_fit` takes.
+    have htail : ∀ (wk : U32), wk.val = wgmmaK cfg.dtype →
+        (cfg.stage ≠ .IntraChunkSolve → cfg.dtype = .Bf16 ∨ cfg.dtype = .F16) →
+        (do
+          let b1 ← match cfg.stage with
+            | .IntraChunkSolve => ok false
+            | .InterChunkState => ok true
+            | .ChunkOutput => ok false
+          let max_n ← if b1 = true then ok 128#u32 else ok 256#u32
+          let b2 ← codegen.recurrence.plan.rows_fit cfg.stage tm 64#u32
+          if b2 = true then
+            if tn = 0#u32 then
+              ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else if tn > max_n then
+              ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else do
+              let bm ← core.num.U32.is_multiple_of tn 8#u32
+              if bm = true then
+                if tk = 0#u32 then
+                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else do
+                  let bk ← core.num.U32.is_multiple_of tk wk
+                  if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
+                  else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
+          match r with
+          | .Err _ => True
+          | .Ok t => t = (tm, tn, tk) ∧
+              FamilyTileOk .HopperWgmmaTma cfg.stage cfg.dtype tm.val tn.val tk.val ⦄ := by
+      intro wk hwk hdt
+      cases hst : cfg.stage <;>
+        first
+          | rw [bind_ok, ite_eq_left rfl, bind_ok]
+          | rw [bind_ok, ite_eq_right Bool.false_ne_true, bind_ok]
+      all_goals
+        step as ⟨b, hbr⟩
+        cases b
+        · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+        · rw [ite_eq_left rfl]
+          apply WP.spec_mono (rec_tile_tail_spec tm tn tk _ wk)
+          intro r hr; cases r with
+          | Err _ => trivial
+          | Ok t =>
+            obtain ⟨rfl, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
+            rw [hwk] at htk_mod
+            exact ⟨rfl, htn1, htn8, htk_pos, (fun h => by cases h),
+              (fun _ => ⟨fun h => hdt (by rw [hst]; exact h), hbr rfl, htn_max, htk_mod⟩),
+              (fun _ h => absurd rfl h)⟩
+    apply spec_bind_prod2 hst_b
+    rintro rs b ⟨hrs, hb⟩
+    dsimp only at hrs hb
+    subst hrs
+    cases b
+    · -- Every other stage: bf16 or f16.
+      rw [ite_eq_right Bool.false_ne_true]
+      apply spec_bind_prod2 hdt_bf16
+      rintro md b1 ⟨hmd, hb1⟩
+      dsimp only at hmd hb1
+      cases b1
+      · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+      · rw [ite_eq_left rfl]
+        have hbf : cfg.dtype = .Bf16 ∨ cfg.dtype = .F16 := hb1.mp rfl
+        step as ⟨wk, hwk_eq, _⟩
+        rw [hmd] at hwk_eq
+        exact htail wk hwk_eq (fun _ => hbf)
+    · -- An intra-chunk solve: any dtype `wgmma` takes.
+      rw [ite_eq_left rfl]
+      have hi : cfg.stage = .IntraChunkSolve := hb.mp rfl
+      step as ⟨wk, hwk_eq, _⟩
+      exact htail wk hwk_eq (fun h => absurd hi h)
+  -- Blackwell's tensor memory: block-scaled fp4 only for an intra-chunk solve of 128 rows, tf32 only for an
+  -- intra-chunk solve; key rows 64 or 128, `tn ≤ 256` (`rec_bw_tile_spec`).
+  case BlackwellTcgen05Tmem =>
+    have hfin : ∀ t : U32 × U32 × U32,
+        (t = (tm, tn, tk) ∧ (tm.val = 64 ∨ tm.val = 128) ∧ 1 ≤ tn.val ∧ tn.val ≤ 256 ∧ tn.val % 8 = 0 ∧
+          tk.val > 0 ∧ tk.val % tcgen05K cfg.dtype = 0) →
+        (isFp4DType cfg.dtype = true → cfg.stage = .IntraChunkSolve ∧ tm.val = 128) →
+        t = (tm, tn, tk) ∧ FamilyTileOk .BlackwellTcgen05Tmem cfg.stage cfg.dtype tm.val tn.val tk.val := by
+      rintro t ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ hfp4
+      exact ⟨rfl, htn1, htn8, htk_pos, (fun _ => ⟨hfp4, htm, htn_max, htk_mod⟩), (fun h => by cases h),
+        (fun h _ => absurd rfl h)⟩
+    step as ⟨b, hb⟩
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hnfp4 : isFp4DType cfg.dtype = true → cfg.stage = .IntraChunkSolve ∧ tm.val = 128 :=
+        fun h => by rw [← hb] at h; cases h
+      have hdt_tf32 :
+          (match cfg.dtype with
+           | .Bf16 => ok (codegen.ir.MmaDType.Bf16, false)
+           | .F16 => ok (codegen.ir.MmaDType.F16, false)
+           | .Tf32 => ok (codegen.ir.MmaDType.Tf32, true)
+           | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+           | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+           | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+           | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
+            p.1 = cfg.dtype ⦄ := by
+        cases cfg.dtype <;> simp
+      apply spec_bind_prod2 hdt_tf32
+      rintro md b1 hmd
+      dsimp only at hmd
+      subst hmd
+      cases b1
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        apply WP.spec_mono (rec_bw_tile_spec cfg.dtype tm tn tk)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok t => exact hfin t hr hnfp4
+      · simp only [↓reduceIte]
+        cases hs : cfg.stage <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+        apply WP.spec_mono (rec_bw_tile_spec cfg.dtype tm tn tk)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok t => rw [← hs]; exact hfin t hr hnfp4
+    · simp only [↓reduceIte]
+      cases hs : cfg.stage <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+      by_cases h128 : (tm != 128#u32) = true
+      · rw [ite_eq_left h128, WP.spec_ok]; trivial
+      · rw [ite_eq_right h128]
+        have htm128 : tm.val = 128 := by scalar_tac
+        apply WP.spec_mono (rec_bw_tile_spec cfg.dtype tm tn tk)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok t => rw [← hs]; exact hfin t hr (fun _ => ⟨hs, htm128⟩)
+
+/-- `validate_chunked_recurrence_tiles`: where it accepts a config, its stages are `1 ..= 8` and its stage's tile is
+one its family's MMA takes in its dtype (`ChunkedFamilyTilesOk`), the tile shared with
+`RecurrenceCodegenSpec::to_isa_request`. -/
 @[step]
 theorem validate_chunked_recurrence_tiles_spec
     (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -650,6 +993,15 @@ theorem validate_chunked_recurrence_tiles_spec
         t.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.key_dim.val | .ChunkOutput => cfg.chunk_size.val) ∧
         t.2.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.value_block.val | .ChunkOutput => cfg.value_block.val) ∧
         t.2.2.val = (match cfg.stage with | .IntraChunkSolve => cfg.key_dim.val | .InterChunkState => cfg.chunk_size.val | .ChunkOutput => cfg.key_dim.val) ⦄ := by
+  have spec_bind_prod2 : ∀ {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
+      {P : α × β → Prop} {Q : γ → Prop},
+      x ⦃ P ⦄ → (∀ a b, P (a, b) → f a b ⦃ Q ⦄) → (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
+    fun hx hf => WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
+  have spec_bind_prod4 : ∀ {α β γ δ ε : Type} {x : Result (α × β × γ × δ)}
+      {f : α → β → γ → δ → Result ε} {P : α × β × γ × δ → Prop} {Q : ε → Prop},
+      x ⦃ P ⦄ → (∀ a b c d, P (a, b, c, d) → f a b c d ⦃ Q ⦄) →
+      (do let (a, b, c, d) ← x; f a b c d) ⦃ Q ⦄ :=
+    fun hx hf => WP.spec_bind hx (fun ⟨a, b, c, d⟩ h => hf a b c d h)
   unfold codegen.recurrence.plan.validate_chunked_recurrence_tiles
   by_cases hs0 : cfg.stages = 0#u32
   · simp only [hs0, ↓reduceIte, WP.spec_ok]
@@ -671,370 +1023,25 @@ theorem validate_chunked_recurrence_tiles_spec
             have hc_pos : cfg.chunk_size.val > 0 := by scalar_tac
             have hdk_pos : cfg.key_dim.val > 0 := by scalar_tac
             have hvb_pos : cfg.value_block.val > 0 := by scalar_tac
-            -- Common tail checker for `tile_n ∈ (0, max_n]`, `8 | tile_n`, `tile_k > 0`, `k_unit | tile_k`.
-            have h_tn_tk : ∀ (tm tn tk max_n k_unit : U32),
-                (if tn = 0#u32 then
-                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                 else if tn > max_n then
-                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                 else do
-                  let bm ← core.num.U32.is_multiple_of tn 8#u32
-                  if bm = true then
-                    if tk = 0#u32 then
-                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else do
-                      let bk ← core.num.U32.is_multiple_of tk k_unit
-                      if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
-                      else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
-                match r with
-                | .Err _ => True
-                | .Ok t =>
-                  t = (tm, tn, tk) ∧ 1 ≤ tn.val ∧ tn.val ≤ max_n.val ∧ tn.val % 8 = 0 ∧
-                  tk.val > 0 ∧ tk.val % k_unit.val = 0 ⦄ := by
-              intro tm tn tk max_n k_unit
-              by_cases htn0 : tn = 0#u32
-              · simp only [htn0, ↓reduceIte, WP.spec_ok]
-              · simp only [htn0, ↓reduceIte]
-                by_cases htn_max : tn > max_n
-                · simp only [htn_max, ↓reduceIte, WP.spec_ok]
-                · simp only [htn_max, ↓reduceIte]
-                  step as ⟨bm, hbm⟩
-                  cases bm
-                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                  · simp only [↓reduceIte]
-                    have htn8 : tn.val % 8 = 0 := by simpa [core.num.U32.is_multiple_of] using hbm
-                    by_cases htk0 : tk = 0#u32
-                    · simp only [htk0, ↓reduceIte, WP.spec_ok]
-                    · simp only [htk0, ↓reduceIte]
-                      step as ⟨bk, hbk⟩
-                      cases bk
-                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                      · simp only [↓reduceIte, WP.spec_ok]
-                        have htk_mod : tk.val % k_unit.val = 0 := by
-                          simpa [core.num.U32.is_multiple_of] using hbk
-                        exact ⟨trivial, by scalar_tac, by scalar_tac, htn8, by scalar_tac, htk_mod⟩
-            -- Common Blackwell tail starting at `let tc_k ← tcgen05_k cfg.dtype`.
-            have h_bw_core : ∀ (tm tn tk : U32),
-                (do
-                  let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
-                  if tm != 64#u32 then
-                    if tm != 128#u32 then
-                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else if tn = 0#u32 then
-                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else if tn > 256#u32 then
-                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else do
-                      let bm ← core.num.U32.is_multiple_of tn 8#u32
-                      if bm = true then
-                        if tk = 0#u32 then
-                          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else do
-                          let bk ← core.num.U32.is_multiple_of tk tc_k
-                          if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
-                          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else if tn = 0#u32 then
-                    ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else if tn > 256#u32 then
-                    ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else do
-                    let bm ← core.num.U32.is_multiple_of tn 8#u32
-                    if bm = true then
-                      if tk = 0#u32 then
-                        ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else do
-                        let bk ← core.num.U32.is_multiple_of tk tc_k
-                        if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
-                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
-                match r with
-                | .Err _ => True
-                | .Ok t =>
-                  t = (tm, tn, tk) ∧ (tm.val = 64 ∨ tm.val = 128) ∧
-                  1 ≤ tn.val ∧ tn.val ≤ 256 ∧ tn.val % 8 = 0 ∧
-                  tk.val > 0 ∧ tk.val % tcgen05K cfg.dtype = 0 ⦄ := by
-              intro tm tn tk
-              step as ⟨tc_k, htc_eq, _⟩
-              by_cases h64 : tm != 64#u32
-              · simp only [h64, ↓reduceIte]
-                by_cases h128 : tm != 128#u32
-                · simp only [h128, ↓reduceIte, WP.spec_ok]
-                · simp only [h128]
-                  have htm128 : tm.val = 128 := by scalar_tac
-                  apply WP.spec_mono (h_tn_tk tm tn tk 256#u32 tc_k)
-                  intro r hr; cases r with
-                  | Err _ => trivial
-                  | Ok t =>
-                    obtain ⟨ht, h1, h2, h3, h4, h5⟩ := hr
-                    rw [htc_eq] at h5
-                    exact ⟨ht, Or.inr htm128, h1, h2, h3, h4, h5⟩
-              · simp only [h64]
-                have htm64 : tm.val = 64 := by scalar_tac
-                apply WP.spec_mono (h_tn_tk tm tn tk 256#u32 tc_k)
-                intro r hr; cases r with
-                | Err _ => trivial
-                | Ok t =>
-                  obtain ⟨ht, h1, h2, h3, h4, h5⟩ := hr
-                  rw [htc_eq] at h5
-                  exact ⟨ht, Or.inl htm64, h1, h2, h3, h4, h5⟩
-            -- Common Hopper/MMA `tm == 64` + `tn/tk` check.
-            have h_fixed64 : ∀ (tm tn tk max_n k_unit : U32),
-                (if tm != 64#u32 then
-                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                 else if tn = 0#u32 then
-                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                 else if tn > max_n then
-                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                 else do
-                  let bm ← core.num.U32.is_multiple_of tn 8#u32
-                  if bm = true then
-                    if tk = 0#u32 then
-                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else do
-                      let bk ← core.num.U32.is_multiple_of tk k_unit
-                      if bk = true then ok (core.result.Result.Ok (tm, tn, tk))
-                      else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
-                match r with
-                | .Err _ => True
-                | .Ok t =>
-                  t = (tm, tn, tk) ∧ tm.val = 64 ∧
-                  1 ≤ tn.val ∧ tn.val ≤ max_n.val ∧ tn.val % 8 = 0 ∧
-                  tk.val > 0 ∧ tk.val % k_unit.val = 0 ⦄ := by
-              intro tm tn tk max_n k_unit
-              by_cases h64 : tm != 64#u32
-              · simp only [h64, ↓reduceIte, WP.spec_ok]
-              · simp only [h64]
-                have htm64 : tm.val = 64 := by scalar_tac
-                apply WP.spec_mono (h_tn_tk tm tn tk max_n k_unit)
-                intro r hr; cases r with
-                | Err _ => trivial
-                | Ok t =>
-                  obtain ⟨ht, h1, h2, h3, h4, h5⟩ := hr
-                  exact ⟨ht, htm64, h1, h2, h3, h4, h5⟩
-            -- Unified continuation once `(isFp4DType cfg.dtype = true ∧ cfg.decay = .PerKeyDim)` is ruled out.
-            have hmain : ∀ (b : Bool), b = isFp4DType cfg.dtype →
-                ¬ (isFp4DType cfg.dtype = true ∧ cfg.decay = .PerKeyDim) →
+            -- The stage's tile of the config's dims, which `family_tiles` checks.
+            have htail : ¬ (isFp4DType cfg.dtype = true ∧ cfg.decay = .PerKeyDim) →
                 (do
                   let (rs, tile_m, tile_n, tile_k) ←
                     match cfg.stage with
                     | .IntraChunkSolve => ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, cfg.chunk_size, cfg.chunk_size, cfg.key_dim)
                     | .InterChunkState => ok (codegen.recurrence.RecurrenceStage.InterChunkState, cfg.key_dim, cfg.value_block, cfg.chunk_size)
                     | .ChunkOutput => ok (codegen.recurrence.RecurrenceStage.ChunkOutput, cfg.chunk_size, cfg.value_block, cfg.key_dim)
-                  match cfg.family with
-                  | .AmpereAdaMmaSync =>
-                    let (md, b2) ←
-                      match cfg.dtype with
-                      | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
-                      | .F16 => ok (codegen.ir.MmaDType.F16, true)
-                      | .Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
-                      | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-                      | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-                      | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-                      | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
-                    if b2 = true then do
-                      let mk ← codegen.ir.MmaDType.mma_sync_k md
-                      if tile_m != 64#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n > 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else do
-                        let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b3 = true then
-                          if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b4 ← core.num.U32.is_multiple_of tile_k mk
-                            if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                  | .HopperWgmmaTma =>
-                    let b2 ← match rs with | .IntraChunkSolve => ok true | .InterChunkState => ok false | .ChunkOutput => ok false
-                    if b2 = true then do
-                      let wk ← codegen.ir.MmaDType.wgmma_k cfg.dtype
-                      let b3 ← match rs with | .IntraChunkSolve => ok false | .InterChunkState => ok true | .ChunkOutput => ok false
-                      let max_n ← if b3 = true then ok 128#u32 else ok 256#u32
-                      if tile_m != 64#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n > max_n then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else do
-                        let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b4 = true then
-                          if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b5 ← core.num.U32.is_multiple_of tile_k wk
-                            if b5 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else do
-                      let (md, b3) ←
-                        match cfg.dtype with
-                        | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
-                        | .F16 => ok (codegen.ir.MmaDType.F16, true)
-                        | .Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
-                        | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-                        | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-                        | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-                        | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
-                      if b3 = true then do
-                        let wk ← codegen.ir.MmaDType.wgmma_k md
-                        let b4 ← match rs with | .IntraChunkSolve => ok false | .InterChunkState => ok true | .ChunkOutput => ok false
-                        let max_n ← if b4 = true then ok 128#u32 else ok 256#u32
-                        if tile_m != 64#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else if tile_n > max_n then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else do
-                          let b5 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b5 = true then
-                            if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else do
-                              let b6 ← core.num.U32.is_multiple_of tile_k wk
-                              if b6 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                  | .BlackwellTcgen05Tmem =>
-                    if b = true then do
-                      let b2 ← match rs with | .IntraChunkSolve => ok true | .InterChunkState => ok false | .ChunkOutput => ok false
-                      if b2 = true then
-                        if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                        else do
-                          let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
-                          if tile_m != 64#u32 then
-                            if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else do
-                              let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                              if b3 = true then
-                                if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else do
-                                  let b4 ← core.num.U32.is_multiple_of tile_k tc_k
-                                  if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                                  else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b3 = true then
-                              if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else do
-                                let b4 ← core.num.U32.is_multiple_of tile_k tc_k
-                                if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                                else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                    else do
-                      let (md, b2) ←
-                        match cfg.dtype with
-                        | .Bf16 => ok (codegen.ir.MmaDType.Bf16, false)
-                        | .F16 => ok (codegen.ir.MmaDType.F16, false)
-                        | .Tf32 => ok (codegen.ir.MmaDType.Tf32, true)
-                        | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-                        | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-                        | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-                        | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
-                      if b2 = true then do
-                        let b3 ← match rs with | .IntraChunkSolve => ok true | .InterChunkState => ok false | .ChunkOutput => ok false
-                        if b3 = true then do
-                          let tc_k ← codegen.ir.MmaDType.tcgen05_k md
-                          if tile_m != 64#u32 then
-                            if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else do
-                              let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
-                              if b4 = true then
-                                if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else do
-                                  let b5 ← core.num.U32.is_multiple_of tile_k tc_k
-                                  if b5 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                                  else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b4 = true then
-                              if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else do
-                                let b5 ← core.num.U32.is_multiple_of tile_k tc_k
-                                if b5 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                                else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                      else do
-                        let tc_k ← codegen.ir.MmaDType.tcgen05_k md
-                        if tile_m != 64#u32 then
-                          if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b3 = true then
-                              if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else do
-                                let b4 ← core.num.U32.is_multiple_of tile_k tc_k
-                                if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                                else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else if tile_n > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else do
-                          let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b3 = true then
-                            if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else do
-                              let b4 ← core.num.U32.is_multiple_of tile_k tc_k
-                              if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                              else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  | .BlackwellConsumerMmaTma =>
-                    let (md, b2) ←
-                      match cfg.dtype with
-                      | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
-                      | .F16 => ok (codegen.ir.MmaDType.F16, true)
-                      | .Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
-                      | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-                      | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-                      | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-                      | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
-                    if b2 = true then do
-                      let mk ← codegen.ir.MmaDType.mma_sync_k md
-                      if tile_m != 64#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else if tile_n > 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else do
-                        let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b3 = true then
-                          if tile_k = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else do
-                            let b4 ← core.num.U32.is_multiple_of tile_k mk
-                            if b4 = true then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)) ⦃ r =>
-                match r with
-                | .Err _ => True
-                | .Ok t =>
-                  1 ≤ cfg.stages.val ∧ cfg.stages.val ≤ 8 ∧
-                  ChunkedFamilyTilesOk cfg.family cfg.stage cfg.decay cfg.dtype
-                    cfg.chunk_size.val cfg.key_dim.val cfg.value_block.val ∧
-                  t.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.key_dim.val | .ChunkOutput => cfg.chunk_size.val) ∧
-                  t.2.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.value_block.val | .ChunkOutput => cfg.value_block.val) ∧
-                  t.2.2.val = (match cfg.stage with | .IntraChunkSolve => cfg.key_dim.val | .InterChunkState => cfg.chunk_size.val | .ChunkOutput => cfg.key_dim.val) ⦄ := by
-              intro b hb hno_fp4_pkd
-              have spec_bind_prod2 : ∀ {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
-                  {P : α × β → Prop} {Q : γ → Prop},
-                  x ⦃ P ⦄ → (∀ a b, P (a, b) → f a b ⦃ Q ⦄) → (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
-                fun hx hf => WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
-              have spec_bind_prod4 : ∀ {α β γ δ ε : Type} {x : Result (α × β × γ × δ)}
-                  {f : α → β → γ → δ → Result ε} {P : α × β × γ × δ → Prop} {Q : ε → Prop},
-                  x ⦃ P ⦄ → (∀ a b c d, P (a, b, c, d) → f a b c d ⦃ Q ⦄) →
-                  (do let (a, b, c, d) ← x; f a b c d) ⦃ Q ⦄ :=
-                fun hx hf => WP.spec_bind hx (fun ⟨a, b, c, d⟩ h => hf a b c d h)
+                  codegen.recurrence.plan.family_tiles { cfg with stage := rs } tile_m tile_n tile_k) ⦃ r =>
+                  match r with
+                  | .Err _ => True
+                  | .Ok t =>
+                    1 ≤ cfg.stages.val ∧ cfg.stages.val ≤ 8 ∧
+                    ChunkedFamilyTilesOk cfg.family cfg.stage cfg.decay cfg.dtype
+                      cfg.chunk_size.val cfg.key_dim.val cfg.value_block.val ∧
+                    t.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.key_dim.val | .ChunkOutput => cfg.chunk_size.val) ∧
+                    t.2.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.value_block.val | .ChunkOutput => cfg.value_block.val) ∧
+                    t.2.2.val = (match cfg.stage with | .IntraChunkSolve => cfg.key_dim.val | .InterChunkState => cfg.chunk_size.val | .ChunkOutput => cfg.key_dim.val) ⦄ := by
+              intro hno
               have hdims :
                   (match cfg.stage with
                    | .IntraChunkSolve => ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, cfg.chunk_size, cfg.chunk_size, cfg.key_dim)
@@ -1048,193 +1055,37 @@ theorem validate_chunked_recurrence_tiles_spec
               apply spec_bind_prod4 hdims
               rintro rs tile_m tile_n tile_k ⟨hrs, htm_eq, htn_eq, htk_eq⟩
               dsimp only at hrs htm_eq htn_eq htk_eq
-              have hdt_bf16 :
-                  (match cfg.dtype with
-                   | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
-                   | .F16 => ok (codegen.ir.MmaDType.F16, true)
-                   | .Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
-                   | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-                   | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-                   | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-                   | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
-                    p.1 = cfg.dtype ∧ (p.2 = true ↔ (cfg.dtype = .Bf16 ∨ cfg.dtype = .F16)) ⦄ := by
-                cases cfg.dtype <;> simp
-              cases hfam : cfg.family
-              -- 1. AmpereAdaMmaSync & BlackwellConsumerMmaTma
-              case AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
-                apply spec_bind_prod2 hdt_bf16
-                rintro md b2 ⟨hmd, hb2⟩
-                dsimp only at hmd hb2
-                cases b2
-                · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                · rw [ite_eq_left rfl]
-                  have hbf : cfg.dtype = .Bf16 ∨ cfg.dtype = .F16 := hb2.mp rfl
-                  step as ⟨mk, hmk_eq, _⟩
-                  apply WP.spec_mono (h_fixed64 tile_m tile_n tile_k 128#u32 mk)
-                  intro r hr; cases r with
-                  | Err _ => trivial
-                  | Ok t =>
-                    obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                    rw [hmk_eq, hmd] at htk_mod
-                    refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                    unfold ChunkedFamilyTilesOk
-                    rw [← htm_eq, ← htn_eq, ← htk_eq]
-                    exact ⟨hc_pos, hdk_pos, hvb_pos,
-                      (fun h => by rcases hbf with hd | hd <;> (rw [hd] at h; cases h.1)),
-                      htn1, htn8, htk_pos,
-                      (fun h => by cases h),
-                      (fun h => by cases h),
-                      (fun _ _ => ⟨hbf, htm, htn_max, htk_mod⟩)⟩
-              -- 2. HopperWgmmaTma
-              case HopperWgmmaTma =>
-                cases hrs_c : rs
-                · rw [bind_ok, ite_eq_left rfl]
-                  have hst_i : cfg.stage = .IntraChunkSolve := hrs.symm.trans hrs_c
-                  step as ⟨wk, hwk_eq, _⟩
-                  rw [ite_eq_right Bool.false_ne_true, bind_ok]
-                  apply WP.spec_mono (h_fixed64 tile_m tile_n tile_k 256#u32 wk)
-                  intro r hr; cases r with
-                  | Err _ => trivial
-                  | Ok t =>
-                    obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                    rw [hwk_eq] at htk_mod
-                    refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                    unfold ChunkedFamilyTilesOk
-                    rw [← htm_eq, ← htn_eq, ← htk_eq, hst_i]
-                    exact ⟨hc_pos, hdk_pos, hvb_pos, hno_fp4_pkd, htn1, htn8, htk_pos,
-                      (fun h => by cases h),
-                      (fun _ => ⟨fun hne => absurd rfl hne, htm, htn_max, htk_mod⟩),
-                      (fun _ h => absurd rfl h)⟩
-                · rw [bind_ok, ite_eq_right Bool.false_ne_true]
-                  have hst_s : cfg.stage = .InterChunkState := hrs.symm.trans hrs_c
-                  apply spec_bind_prod2 hdt_bf16
-                  rintro md b3 ⟨hmd, hb3⟩
-                  dsimp only at hmd hb3
-                  cases b3
-                  · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                  · rw [ite_eq_left rfl]
-                    have hbf : cfg.dtype = .Bf16 ∨ cfg.dtype = .F16 := hb3.mp rfl
-                    step as ⟨wk, hwk_eq, _⟩
-                    rw [ite_eq_left trivial, bind_ok]
-                    apply WP.spec_mono (h_fixed64 tile_m tile_n tile_k 128#u32 wk)
-                    intro r hr; cases r with
-                    | Err _ => trivial
-                    | Ok t =>
-                      obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                      rw [hwk_eq, hmd] at htk_mod
-                      refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                      unfold ChunkedFamilyTilesOk
-                      rw [← htm_eq, ← htn_eq, ← htk_eq, hst_s]
-                      exact ⟨hc_pos, hdk_pos, hvb_pos,
-                        (fun h => by rcases hbf with hd | hd <;> (rw [hd] at h; cases h.1)),
-                        htn1, htn8, htk_pos,
-                        (fun h => by cases h),
-                        (fun _ => ⟨fun _ => hbf, htm, htn_max, htk_mod⟩),
-                        (fun _ h => absurd rfl h)⟩
-                · rw [bind_ok, ite_eq_right Bool.false_ne_true]
-                  have hst_o : cfg.stage = .ChunkOutput := hrs.symm.trans hrs_c
-                  apply spec_bind_prod2 hdt_bf16
-                  rintro md b3 ⟨hmd, hb3⟩
-                  dsimp only at hmd hb3
-                  cases b3
-                  · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                  · rw [ite_eq_left rfl]
-                    have hbf : cfg.dtype = .Bf16 ∨ cfg.dtype = .F16 := hb3.mp rfl
-                    step as ⟨wk, hwk_eq, _⟩
-                    rw [ite_eq_right Bool.false_ne_true, bind_ok]
-                    apply WP.spec_mono (h_fixed64 tile_m tile_n tile_k 256#u32 wk)
-                    intro r hr; cases r with
-                    | Err _ => trivial
-                    | Ok t =>
-                      obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                      rw [hwk_eq, hmd] at htk_mod
-                      refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                      unfold ChunkedFamilyTilesOk
-                      rw [← htm_eq, ← htn_eq, ← htk_eq, hst_o]
-                      exact ⟨hc_pos, hdk_pos, hvb_pos,
-                        (fun h => by rcases hbf with hd | hd <;> (rw [hd] at h; cases h.1)),
-                        htn1, htn8, htk_pos,
-                        (fun h => by cases h),
-                        (fun _ => ⟨fun _ => hbf, htm, htn_max, htk_mod⟩),
-                        (fun _ h => absurd rfl h)⟩
-              -- 3. BlackwellTcgen05Tmem
-              case BlackwellTcgen05Tmem =>
-                dsimp only
-                cases b
-                · rw [ite_eq_right Bool.false_ne_true]
-                  have hdt_tf32 :
-                      (match cfg.dtype with
-                       | .Bf16 => ok (codegen.ir.MmaDType.Bf16, false)
-                       | .F16 => ok (codegen.ir.MmaDType.F16, false)
-                       | .Tf32 => ok (codegen.ir.MmaDType.Tf32, true)
-                       | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-                       | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-                       | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-                       | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
-                        p.1 = cfg.dtype ⦄ := by
-                    cases cfg.dtype <;> simp
-                  apply spec_bind_prod2 hdt_tf32
-                  rintro md b2 hmd
-                  dsimp only at hmd
-                  cases b2
-                  case' false => rw [ite_eq_right Bool.false_ne_true, hmd]
-                  case' true =>
-                    rw [ite_eq_left rfl]
-                    cases rs
-                    case InterChunkState => rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                    case ChunkOutput => rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                    rw [bind_ok, ite_eq_left rfl, hmd]
-                  all_goals
-                    apply WP.spec_mono (h_bw_core tile_m tile_n tile_k)
-                    intro r hr; cases r with
-                    | Err _ => trivial
-                    | Ok t =>
-                      obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                      refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                      unfold ChunkedFamilyTilesOk
-                      rw [← htm_eq, ← htn_eq, ← htk_eq]
-                      exact ⟨hc_pos, hdk_pos, hvb_pos, hno_fp4_pkd, htn1, htn8, htk_pos,
-                        (fun _ => ⟨(fun hfp4 => by rw [← hb] at hfp4; cases hfp4), htm, htn_max, htk_mod⟩),
-                        (fun h => by cases h),
-                        (fun h _ => absurd rfl h)⟩
-                · rw [ite_eq_left rfl]
-                  cases hrs_c : rs
-                  · rw [bind_ok, ite_eq_left rfl]
-                    have hst_i : cfg.stage = .IntraChunkSolve := hrs.symm.trans hrs_c
-                    by_cases h128 : (tile_m != 128#u32) = true
-                    · rw [ite_eq_left h128, WP.spec_ok]; trivial
-                    · rw [ite_eq_right h128]
-                      have htm128 : tile_m.val = 128 := by scalar_tac
-                      apply WP.spec_mono (h_bw_core tile_m tile_n tile_k)
-                      intro r hr; cases r with
-                      | Err _ => trivial
-                      | Ok t =>
-                        obtain ⟨rfl, htm, htn1, htn_max, htn8, htk_pos, htk_mod⟩ := hr
-                        refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
-                        unfold ChunkedFamilyTilesOk
-                        rw [← htm_eq, ← htn_eq, ← htk_eq, hst_i]
-                        exact ⟨hc_pos, hdk_pos, hvb_pos, hno_fp4_pkd, htn1, htn8, htk_pos,
-                          (fun _ => ⟨fun _ => ⟨rfl, htm128⟩, htm, htn_max, htk_mod⟩),
-                          (fun h => by cases h),
-                          (fun h _ => absurd rfl h)⟩
-                  · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                  · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-            -- Outer `is_block_scaled_fp4` + `decay` guard.
+              subst hrs
+              apply WP.spec_mono (family_tiles_spec cfg tile_m tile_n tile_k)
+              intro r hr; cases r with
+              | Err _ => trivial
+              | Ok t =>
+                obtain ⟨rfl, hfam⟩ := hr
+                rw [htm_eq, htn_eq, htk_eq] at hfam
+                refine ⟨hst1, hst8, ?_, htm_eq, htn_eq, htk_eq⟩
+                unfold ChunkedFamilyTilesOk
+                exact ⟨hc_pos, hdk_pos, hvb_pos, hno, hfam⟩
+            -- Block-scaled fp4 takes no per-key-dim decay.
             step as ⟨b, hb⟩
             cases b
-            · rw [ite_eq_right Bool.false_ne_true]
-              exact hmain false hb (fun h => by rw [← hb] at h; cases h.1)
-            · rw [ite_eq_left rfl]
-              cases hdec : cfg.decay
-              · rw [bind_ok, ite_eq_right Bool.false_ne_true]
-                have hm := hmain true hb (fun h => by rw [hdec] at h; cases h.2)
-                rw [hdec] at hm
-                exact hm
-              · rw [bind_ok, ite_eq_right Bool.false_ne_true]
-                have hm := hmain true hb (fun h => by rw [hdec] at h; cases h.2)
-                rw [hdec] at hm
-                exact hm
-              · rw [bind_ok, ite_eq_left rfl, WP.spec_ok]; trivial
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              exact htail (fun h => by rw [← hb] at h; cases h.1)
+            · simp only [↓reduceIte]
+              have hdec :
+                  (match cfg.decay with
+                   | .None => ok (codegen.recurrence.DecayKind.None, false)
+                   | .PerHead => ok (codegen.recurrence.DecayKind.PerHead, false)
+                   | .PerKeyDim => ok (codegen.recurrence.DecayKind.PerKeyDim, true)) ⦃ p =>
+                    p.1 = cfg.decay ∧ (p.2 = true ↔ cfg.decay = .PerKeyDim) ⦄ := by
+                cases cfg.decay <;> simp
+              apply spec_bind_prod2 hdec
+              rintro dk b1 ⟨hdk, hb1⟩
+              dsimp only at hdk hb1
+              subst hdk
+              cases b1
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+                exact htail (fun h => absurd (hb1.mpr h.2) (by decide))
+              · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]
 private theorem round_tmem_cols_spec (raw : Std.U32) :
@@ -1496,9 +1347,34 @@ private theorem compute_chunked_smem_spec (cfg : codegen.recurrence.plan.Chunked
                       unfold chunkedSmemBytesMin; dsimp only
                       rw [hsb_eq] at hr; have h0 : (0#u32).val = 0 := rfl; omega
 
+/-- A stage's threads read its tile's key rows only for a chunk's state, whose are `dk`. -/
+theorem chunkedThreads_tile {family : codegen.legalize.NvidiaIsaFamily}
+    {stage : codegen.recurrence.RecurrenceStage} {tm c dk : Nat}
+    (h : tm = match stage with | .IntraChunkSolve => c | .InterChunkState => dk | .ChunkOutput => c) :
+    chunkedThreads family stage tm = chunkedThreads family stage dk := by
+  cases stage <;> cases family <;> simp_all [chunkedThreads]
+
+/-- `chunked_threads`: the threads it derives are `chunkedThreads`. -/
+@[step]
+private theorem chunked_threads_spec (family : codegen.legalize.NvidiaIsaFamily)
+    (stage : codegen.recurrence.RecurrenceStage) (tm : Std.U32) :
+    codegen.recurrence.plan.chunked_threads family stage tm ⦃ o =>
+      ∀ t, o = some t → t.val = chunkedThreads family stage tm.val ⦄ := by
+  unfold codegen.recurrence.plan.chunked_threads
+  cases family <;> cases stage <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+  -- One warpgroup, or four warps.
+  all_goals try (intro t ht; cases ht; simp [chunkedThreads])
+  -- A product of row tiles' warps, a warpgroup beside them on Hopper.
+  all_goals
+    step as ⟨q, hq⟩
+    try (step as ⟨i, hi⟩)
+    intro t ht
+    have ht' := rec_u32_checked_mul_some ht
+    simp_all [chunkedThreads]
+
 /-- `derive_chunked_recurrence_resources` never panics and certifies exact `ChunkedFamilyTilesOk`,
 exact `chunkedSmemBytesMin`, exact Blackwell TMEM sufficiency `chunkedTmemMin ≤ tmem_columns ≤ 512`,
-and threads `∈ {128, 256}` (shared single source of truth with `RecurrenceCodegenSpec`). -/
+and a CTA of whole warps (shared single source of truth with `RecurrenceCodegenSpec`). -/
 @[step]
 theorem derive_chunked_recurrence_resources_spec
     (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -1511,7 +1387,7 @@ theorem derive_chunked_recurrence_resources_spec
           cfg.chunk_size.val cfg.key_dim.val cfg.value_block.val ∧
         chunkedSmemBytesMin cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val
           cfg.value_block.val cfg.stages.val ≤ res.smem_bytes.val ∧
-        128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 256 ∧
+        32 ≤ res.threads_per_block.val ∧ res.threads_per_block.val % 32 = 0 ∧
         res.tmem_columns.val ≤ 512 ∧
         (cfg.family = .BlackwellTcgen05Tmem →
           ¬ (cfg.stage = .IntraChunkSolve ∧ cfg.decay = .PerKeyDim) →
@@ -1524,176 +1400,165 @@ theorem derive_chunked_recurrence_resources_spec
   | Err e => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
   | Ok tiles =>
     simp only [rec_try_branch_ok, bind_ok]
-    obtain ⟨hst1, hst8, htiles, _, _, _⟩ := hrt
+    obtain ⟨hst1, hst8, htiles, htm_eq, _, _⟩ := hrt
     rcases tiles with ⟨tile_m, tile_n, tile_k⟩
-    step as ⟨rsm, hrsm⟩
-    cases rsm with
-    | Err e => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
-    | Ok val1 =>
-      simp only [rec_try_branch_ok, bind_ok]
-      -- Shared TMEM scale-pad + round_tmem_cols tail for Blackwell DC (`is_hopper = false`).
-      have htmem_tail : ∀ (base : U32),
-          (do
-            let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
-            if b1 = true then
-              let o ← lift (U32.checked_add base 8#u32)
-              match o with
-              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
-              | some v =>
-                let r2 ← codegen.recurrence.plan.round_tmem_cols v
+    -- The CTA's threads: whole warps, for a tile its family takes.
+    step as ⟨oth, hoth⟩
+    cases oth with
+    | none =>
+      simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
+    | some threads =>
+      simp only [bind_ok, core.option.Option.ok_or, rec_try_branch_ok]
+      have hthr : 32 ≤ threads.val ∧ threads.val % 32 = 0 := by
+        rw [hoth threads rfl, chunkedThreads_tile htm_eq]
+        exact chunkedThreads_warps htiles
+      step as ⟨rsm, hrsm⟩
+      cases rsm with
+      | Err e => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+      | Ok smem =>
+        simp only [rec_try_branch_ok, bind_ok]
+        -- Blackwell's tensor memory columns: the stage's base, a block-scaled fp4's pad, rounded.
+        have htmem_tail : ∀ (base : U32),
+            (do
+              let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
+              if b1 = true then
+                let o ← lift (U32.checked_add base 8#u32)
+                match o with
+                | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
+                | some v =>
+                  let r2 ← codegen.recurrence.plan.round_tmem_cols v
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                  match cf2 with
+                  | .Continue val2 =>
+                    ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := smem, tmem_columns := val2, threads_per_block := threads, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
+                  | .Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.recurrence.plan.ChunkedRecurrenceResources
+                      (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
+              else
+                let r2 ← codegen.recurrence.plan.round_tmem_cols base
                 let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                 match cf2 with
                 | .Continue val2 =>
-                  ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := val1, tmem_columns := val2, threads_per_block := 128#u32, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
+                  ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := smem, tmem_columns := val2, threads_per_block := threads, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
                 | .Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.recurrence.plan.ChunkedRecurrenceResources
-                    (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
-            else
-              let r2 ← codegen.recurrence.plan.round_tmem_cols base
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | .Continue val2 =>
-                ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := val1, tmem_columns := val2, threads_per_block := 128#u32, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
-              | .Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.recurrence.plan.ChunkedRecurrenceResources
-                  (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual) ⦃ r =>
-          match r with
-          | .Err _ => True
-          | .Ok res =>
-            res.smem_bytes = val1 ∧
-            128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 256 ∧
-            32 ≤ res.tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
-            base.val + (if isFp4DType cfg.dtype = true then 8 else 0) ≤ res.tmem_columns.val ⦄ := by
-        intro base
-        step as ⟨b1, hb1⟩
-        cases b1
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          step as ⟨r2, hr2⟩
-          cases r2 with
-          | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
-          | Ok val2 =>
-            simp only [rec_try_branch_ok, bind_ok, WP.spec_ok]
-            obtain ⟨h32, h512, hle, _⟩ := hr2
-            refine ⟨trivial, by decide, by decide, h32, h512, ?_⟩
-            rw [← hb1]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
-        · simp only [↓reduceIte, lift, bind_ok]
-          cases ha : U32.checked_add base 8#u32 with
-          | none => simp only [WP.spec_ok]
-          | some v =>
-            dsimp only
-            have hv := rec_u32_checked_add_some ha
+                    (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual) ⦃ r =>
+              match r with
+              | .Err _ => True
+              | .Ok res =>
+                res.smem_bytes = smem ∧ res.threads_per_block = threads ∧
+                32 ≤ res.tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
+                base.val + (if isFp4DType cfg.dtype = true then 8 else 0) ≤ res.tmem_columns.val ⦄ := by
+          intro base
+          step as ⟨b1, hb1⟩
+          cases b1
+          · simp only [Bool.false_eq_true, ↓reduceIte]
             step as ⟨r2, hr2⟩
             cases r2 with
             | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
             | Ok val2 =>
               simp only [rec_try_branch_ok, bind_ok, WP.spec_ok]
               obtain ⟨h32, h512, hle, _⟩ := hr2
-              refine ⟨trivial, by decide, by decide, h32, h512, ?_⟩
-              rw [← hb1]; simp only [↓reduceIte]; scalar_tac
-      have hst_b :
-          (match cfg.stage with
-           | .IntraChunkSolve => ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
-           | .InterChunkState => ok (codegen.recurrence.RecurrenceStage.InterChunkState, false)
-           | .ChunkOutput => ok (codegen.recurrence.RecurrenceStage.ChunkOutput, false)) ⦃ p =>
-            p.1 = cfg.stage ∧ (p.2 = true ↔ cfg.stage = .IntraChunkSolve) ⦄ := by
-        cases cfg.stage <;> simp
-      apply WP.spec_bind hst_b
-      rintro ⟨rs, b_intra⟩ ⟨hrs, hb_intra⟩
-      dsimp only at hrs hb_intra
-      have hdpkd :
-          (if b_intra = true then
-             match cfg.decay with
-             | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
-           else ok false) ⦃ d =>
-            d = true ↔ (cfg.stage = .IntraChunkSolve ∧ cfg.decay = .PerKeyDim) ⦄ := by
-        cases b_intra
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact ⟨(fun h => by cases h), fun h => absurd (hb_intra.mpr h.1) (by decide)⟩
-        · simp only [↓reduceIte]
-          have hi : cfg.stage = .IntraChunkSolve := hb_intra.mp rfl
-          cases cfg.decay <;> simp [hi]
-      apply WP.spec_bind hdpkd
-      intro direct_pkd_gram hdpkd_iff
-      have hfam_b :
-          (match cfg.family with
-           | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-           | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-           | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-           | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)) ⦃ p =>
-            p.1 = cfg.family ∧ (p.2 = true ↔ cfg.family = .BlackwellTcgen05Tmem) ⦄ := by
-        cases cfg.family <;> simp
-      apply WP.spec_bind hfam_b
-      rintro ⟨nif, is_blackwell_dc⟩ ⟨hnif, hbw_iff⟩
-      dsimp only at hnif hbw_iff
-      have hhop_b :
-          (match nif with
-           | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-           | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok false) ⦃ h =>
-            h = true ↔ cfg.family = .HopperWgmmaTma ⦄ := by
-        cases hnf : nif <;> simp [← hnif, hnf]
-      apply WP.spec_bind hhop_b
-      intro is_hopper hhop_iff
-      cases is_blackwell_dc
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        have hnbw : cfg.family ≠ .BlackwellTcgen05Tmem := fun h => absurd (hbw_iff.mpr h) (by decide)
-        cases is_hopper
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact ⟨hst1, hst8, htiles, hrsm, by decide, by decide, by decide, fun h => absurd h hnbw⟩
-        · simp only [↓reduceIte, WP.spec_ok]
-          exact ⟨hst1, hst8, htiles, hrsm, by decide, by decide, by decide, fun h => absurd h hnbw⟩
-      · simp only [↓reduceIte]
-        have hbw : cfg.family = .BlackwellTcgen05Tmem := hbw_iff.mp rfl
-        have hnhop : is_hopper = false := by
-          cases hh : is_hopper
-          · rfl
-          · have h1 := hhop_iff.mp hh; rw [hbw] at h1; cases h1
-        cases direct_pkd_gram
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          cases hrs_c : rs
-          · have hst_i : cfg.stage = .IntraChunkSolve := hrs.symm.trans hrs_c
-            rw [hnhop]; simp only [Bool.false_eq_true, ↓reduceIte]
-            apply WP.spec_mono (htmem_tail cfg.chunk_size)
-            intro r hr; cases r with
-            | Err _ => trivial
-            | Ok res =>
-              obtain ⟨hsm, ht1, ht2, h32, h512, htm⟩ := hr
-              exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, ht1, ht2, h512,
-                fun _ _ => ⟨h32, by rw [hst_i]; unfold chunkedTmemMin; exact htm⟩⟩
-          · have hst_s : cfg.stage = .InterChunkState := hrs.symm.trans hrs_c
-            have hlift_opt : ∀ {α β : Type} (x : Option α) (f : Option α → Result β) (Q : β → Prop),
-                f x ⦃ Q ⦄ → (do let o ← lift x; f o) ⦃ Q ⦄ := by
-              intro α β x f Q hf; simpa [lift, bind_ok] using hf
-            rw [hnhop]
-            cases hm : U32.checked_mul cfg.value_block 2#u32 with
-            | none => simp only [lift, bind_ok, WP.spec_ok]
+              refine ⟨trivial, trivial, h32, h512, ?_⟩
+              rw [← hb1]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+          · simp only [↓reduceIte, lift, bind_ok]
+            cases ha : U32.checked_add base 8#u32 with
+            | none => simp only [WP.spec_ok]
             | some v =>
-              apply hlift_opt
               dsimp only
-              simp only [Bool.false_eq_true, ↓reduceIte]
-              have hv := rec_u32_checked_mul_some hm
-              apply WP.spec_mono (htmem_tail v)
+              have hv := rec_u32_checked_add_some ha
+              step as ⟨r2, hr2⟩
+              cases r2 with
+              | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+              | Ok val2 =>
+                simp only [rec_try_branch_ok, bind_ok, WP.spec_ok]
+                obtain ⟨h32, h512, hle, _⟩ := hr2
+                refine ⟨trivial, trivial, h32, h512, ?_⟩
+                rw [← hb1]; simp only [↓reduceIte]; scalar_tac
+        have hst_b :
+            (match cfg.stage with
+             | .IntraChunkSolve => ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
+             | .InterChunkState => ok (codegen.recurrence.RecurrenceStage.InterChunkState, false)
+             | .ChunkOutput => ok (codegen.recurrence.RecurrenceStage.ChunkOutput, false)) ⦃ p =>
+              p.1 = cfg.stage ∧ (p.2 = true ↔ cfg.stage = .IntraChunkSolve) ⦄ := by
+          cases cfg.stage <;> simp
+        apply WP.spec_bind hst_b
+        rintro ⟨rs, b_intra⟩ ⟨hrs, hb_intra⟩
+        dsimp only at hrs hb_intra
+        have hdpkd :
+            (if b_intra = true then
+               match cfg.decay with
+               | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
+             else ok false) ⦃ d =>
+              d = true ↔ (cfg.stage = .IntraChunkSolve ∧ cfg.decay = .PerKeyDim) ⦄ := by
+          cases b_intra
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            exact ⟨(fun h => by cases h), fun h => absurd (hb_intra.mpr h.1) (by decide)⟩
+          · simp only [↓reduceIte]
+            have hi : cfg.stage = .IntraChunkSolve := hb_intra.mp rfl
+            cases cfg.decay <;> simp [hi]
+        apply WP.spec_bind hdpkd
+        intro direct_pkd_gram hdpkd_iff
+        have hbw_b :
+            (match cfg.family with
+             | .AmpereAdaMmaSync => ok false
+             | .HopperWgmmaTma => ok false
+             | .BlackwellTcgen05Tmem => ok true
+             | .BlackwellConsumerMmaTma => ok false) ⦃ h =>
+              h = true ↔ cfg.family = .BlackwellTcgen05Tmem ⦄ := by
+          cases cfg.family <;> simp
+        apply WP.spec_bind hbw_b
+        intro is_blackwell_dc hbw_iff
+        cases is_blackwell_dc
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          have hnbw : cfg.family ≠ .BlackwellTcgen05Tmem := fun h => absurd (hbw_iff.mpr h) (by decide)
+          exact ⟨hst1, hst8, htiles, hrsm, hthr.1, hthr.2, by decide, fun h => absurd h hnbw⟩
+        · simp only [↓reduceIte]
+          cases direct_pkd_gram
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            cases hrs_c : rs
+            · have hst_i : cfg.stage = .IntraChunkSolve := hrs.symm.trans hrs_c
+              apply WP.spec_mono (htmem_tail cfg.chunk_size)
               intro r hr; cases r with
               | Err _ => trivial
               | Ok res =>
-                obtain ⟨hsm, ht1, ht2, h32, h512, htm⟩ := hr
-                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, ht1, ht2, h512,
-                  fun _ _ => ⟨h32, by rw [hst_s]; unfold chunkedTmemMin; scalar_tac⟩⟩
-          · have hst_o : cfg.stage = .ChunkOutput := hrs.symm.trans hrs_c
-            rw [hnhop]; simp only [Bool.false_eq_true, ↓reduceIte]
-            apply WP.spec_mono (htmem_tail cfg.value_block)
-            intro r hr; cases r with
-            | Err _ => trivial
-            | Ok res =>
-              obtain ⟨hsm, ht1, ht2, h32, h512, htm⟩ := hr
-              exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, ht1, ht2, h512,
-                fun _ _ => ⟨h32, by rw [hst_o]; unfold chunkedTmemMin; exact htm⟩⟩
-        · simp only [↓reduceIte]
-          have hpkd := hdpkd_iff.mp rfl
-          rw [hnhop]; simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact ⟨hst1, hst8, htiles, hrsm, by decide, by decide, by decide,
-            fun _ hnd => absurd hpkd hnd⟩
+                obtain ⟨hsm, hth, h32, h512, htm⟩ := hr
+                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, by rw [hth]; exact hthr.1,
+                  by rw [hth]; exact hthr.2, h512,
+                  fun _ _ => ⟨h32, by rw [hst_i]; unfold chunkedTmemMin; exact htm⟩⟩
+            · have hst_s : cfg.stage = .InterChunkState := hrs.symm.trans hrs_c
+              have hlift_opt : ∀ {α β : Type} (x : Option α) (f : Option α → Result β) (Q : β → Prop),
+                  f x ⦃ Q ⦄ → (do let o ← lift x; f o) ⦃ Q ⦄ := by
+                intro α β x f Q hf; simpa [lift, bind_ok] using hf
+              cases hm : U32.checked_mul cfg.value_block 2#u32 with
+              | none => simp only [lift, bind_ok, WP.spec_ok]
+              | some v =>
+                apply hlift_opt
+                dsimp only
+                have hv := rec_u32_checked_mul_some hm
+                apply WP.spec_mono (htmem_tail v)
+                intro r hr; cases r with
+                | Err _ => trivial
+                | Ok res =>
+                  obtain ⟨hsm, hth, h32, h512, htm⟩ := hr
+                  exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, by rw [hth]; exact hthr.1,
+                    by rw [hth]; exact hthr.2, h512,
+                    fun _ _ => ⟨h32, by rw [hst_s]; unfold chunkedTmemMin; scalar_tac⟩⟩
+            · have hst_o : cfg.stage = .ChunkOutput := hrs.symm.trans hrs_c
+              apply WP.spec_mono (htmem_tail cfg.value_block)
+              intro r hr; cases r with
+              | Err _ => trivial
+              | Ok res =>
+                obtain ⟨hsm, hth, h32, h512, htm⟩ := hr
+                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, by rw [hth]; exact hthr.1,
+                  by rw [hth]; exact hthr.2, h512,
+                  fun _ _ => ⟨h32, by rw [hst_o]; unfold chunkedTmemMin; exact htm⟩⟩
+          · simp only [↓reduceIte, WP.spec_ok]
+            have hpkd := hdpkd_iff.mp rfl
+            exact ⟨hst1, hst8, htiles, hrsm, hthr.1, hthr.2, by decide, fun _ hnd => absurd hpkd hnd⟩
 
 /-- Bundled invariants of a certified chunked recurrence candidate `(res, k_swz, v_swz)`. -/
 def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
@@ -1709,7 +1574,7 @@ def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
     Tma3dDescOk facts.family dtype v_outer vb.val (tmaOuterBoxNat v_outer) v_swz) ∧
   chunkedSmemBytesMin stage dtype c.val dk.val vb.val stages.val ≤ res.smem_bytes.val ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
-  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 256 ∧
+  32 ≤ res.threads_per_block.val ∧ res.threads_per_block.val % 32 = 0 ∧
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧
   res.tmem_columns.val ≤ 512 ∧
@@ -1932,33 +1797,27 @@ private theorem pick_chunked_vb_spec
       exact h128_chain
 
 @[step]
-private theorem try_chunk_divisor_spec
+private theorem try_chunk_size_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage) (stages c : Std.U32) :
-    codegen.recurrence.plan.try_chunk_divisor req facts stage stages c ⦃ r =>
+    codegen.recurrence.plan.try_chunk_size req facts stage stages c ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok t =>
-        req.seq_len.val % t.1.val = 0 ∧
         req.value_dim.val % t.2.1.val = 0 ∧
         ChunkedCandOk facts stage req.decay req.dtype t.1 req.key_dim
           t.2.1 stages t.2.2.1 t.2.2.2.1 t.2.2.2.2 ⦄ := by
-  unfold codegen.recurrence.plan.try_chunk_divisor
-  step as ⟨bm, hbm⟩
-  cases bm
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]
-    have hdiv : req.seq_len.val % c.val = 0 := by simpa [core.num.U32.is_multiple_of] using hbm
-    step as ⟨r, hr⟩
-    cases r with
-    | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
-    | Ok val =>
-      simp only [rec_try_branch_ok, bind_ok]
-      rcases val with ⟨vb, res, ks, vs⟩
-      change ok (core.result.Result.Ok (E := codegen.recurrence.plan.RecurrencePlanError) (c, vb, res, ks, vs)) ⦃ _ ⦄
-      rw [WP.spec_ok]
-      exact ⟨hdiv, hr.1, hr.2⟩
+  unfold codegen.recurrence.plan.try_chunk_size
+  step as ⟨r, hr⟩
+  cases r with
+  | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+  | Ok val =>
+    simp only [rec_try_branch_ok, bind_ok]
+    rcases val with ⟨vb, res, ks, vs⟩
+    change ok (core.result.Result.Ok (E := codegen.recurrence.plan.RecurrencePlanError) (c, vb, res, ks, vs)) ⦃ _ ⦄
+    rw [WP.spec_ok]
+    exact ⟨hr.1, hr.2⟩
 
 @[step]
 private theorem pick_chunked_for_stages_spec
@@ -1969,14 +1828,13 @@ private theorem pick_chunked_for_stages_spec
       match r with
       | .Err _ => True
       | .Ok t =>
-        req.seq_len.val % t.1.val = 0 ∧
         req.value_dim.val % t.2.1.val = 0 ∧
         ChunkedCandOk facts stage req.decay req.dtype t.1 req.key_dim
           t.2.1 stages t.2.2.1 t.2.2.2.1 t.2.2.2.2 ⦄ := by
   unfold codegen.recurrence.plan.pick_chunked_for_stages
   by_cases hreq : req.requested_chunk_size > 0#u32
   · simp only [hreq, ↓reduceIte]
-    exact try_chunk_divisor_spec req facts stage stages req.requested_chunk_size
+    exact try_chunk_size_spec req facts stage stages req.requested_chunk_size
   · simp only [hreq, ↓reduceIte]
     step as ⟨r128, hr128⟩
     cases r128 with
@@ -2002,7 +1860,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
   p.family = facts.family ∧
   p.chunk_size.val > 0 ∧ p.key_dim.val > 0 ∧ p.value_block.val > 0 ∧
   1 ≤ p.stages.val ∧ p.stages.val ≤ 8 ∧
-  128 ≤ p.threads_per_block.val ∧ p.threads_per_block.val ≤ 256 ∧
+  32 ≤ p.threads_per_block.val ∧ p.threads_per_block.val % 32 = 0 ∧
   p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   p.tmem_columns.val ≤ facts.max_tmem_columns.val ∧
@@ -2039,7 +1897,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     p.chunk_size.val = 64 ∧ p.key_dim = req.key_dim ∧
     16 ≤ p.key_dim.val ∧ p.key_dim.val ≤ 256 ∧ p.key_dim.val % 16 = 0 ∧
     16 ≤ p.value_block.val ∧ p.value_block.val ≤ 128 ∧ p.value_block.val % 16 = 0 ∧
-    req.seq_len.val % 64 = 0 ∧ req.value_dim.val % p.value_block.val = 0 ∧
+    req.value_dim.val % p.value_block.val = 0 ∧
     req.batch.val * req.num_heads.val ≤ 2147483647 ∧
     req.value_dim.val / p.value_block.val ≤ 65535 ∧
     p.smem_bytes.val = chunkBwdSmemBytes false req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val +
@@ -2053,15 +1911,14 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     p.chunk_size.val = 64 ∧ p.key_dim = req.key_dim ∧
     16 ≤ p.key_dim.val ∧ p.key_dim.val ≤ 256 ∧ p.key_dim.val % 16 = 0 ∧
     16 ≤ p.value_block.val ∧ p.value_block.val ≤ 128 ∧ p.value_block.val % 16 = 0 ∧
-    req.seq_len.val % 64 = 0 ∧ req.value_dim.val % p.value_block.val = 0 ∧
-    req.seq_len.val / 64 ≤ 2147483647 ∧ req.batch.val * req.num_heads.val ≤ 65535 ∧
+    req.value_dim.val % p.value_block.val = 0 ∧
+    (req.seq_len.val + 63) / 64 ≤ 2147483647 ∧ req.batch.val * req.num_heads.val ≤ 65535 ∧
     p.smem_bytes.val = chunkBwdSmemBytes true req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val ∧
     p.smem_bytes.val % 1024 = 0 ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin true req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkIntra →
     p.key_dim = req.key_dim ∧
-    req.seq_len.val % p.chunk_size.val = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     req.has_state_in = false ∧ req.has_state_out = false ∧ req.accurate = false ∧
     req.batch.val * req.num_heads.val ≤ 65535 ∧
@@ -2075,7 +1932,6 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .IntraChunkSolve req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkState →
     p.key_dim = req.key_dim ∧
-    req.seq_len.val % p.chunk_size.val = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     req.has_state_in = false ∧ req.has_state_out = false ∧ req.accurate = false ∧
     req.batch.val * req.num_heads.val ≤ 65535 ∧
@@ -2089,7 +1945,6 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .InterChunkState req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkOutput →
     p.key_dim = req.key_dim ∧
-    req.seq_len.val % p.chunk_size.val = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     req.has_state_in = false ∧ req.has_state_out = false ∧ req.accurate = false ∧
     req.batch.val * req.num_heads.val ≤ 65535 ∧
@@ -2181,7 +2036,9 @@ private theorem plan_conv1d_spec
     | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
     | Ok val =>
       simp only [rec_try_branch_ok, bind_ok]
-      obtain ⟨hw1, hc_pos, hpdl, htp128, htp256, _, htp_hw⟩ := hrv
+      obtain ⟨hw1, hc_pos, hpdl, _, _, htp_or, htp_hw⟩ := hrv
+      have htp32 : 32 ≤ val.val := by omega
+      have htpw : val.val % 32 = 0 := by omega
       have hsub_fit : req.value_dim.val ≥ 1 := hc_pos
       step as ⟨i, hi⟩
       have hval_pos : val.val > 0 := by omega
@@ -2206,7 +2063,7 @@ private theorem plan_conv1d_spec
               simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
             have hb_le : req.batch.val ≤ 2147483647 := by scalar_tac
             have hc_le : (req.value_dim.val - 1) / val.val + 1 ≤ 65535 := by scalar_tac
-            exact ⟨rfl, by scalar_tac, by scalar_tac, hc_pos, by scalar_tac, by scalar_tac, htp128, htp256, htp_hw,
+            exact ⟨rfl, by scalar_tac, by scalar_tac, hc_pos, by scalar_tac, by scalar_tac, htp32, htpw, htp_hw,
               by scalar_tac, by scalar_tac, by scalar_tac, hpdl,
               (fun _ => ⟨rfl, hw1, hrc, rfl, rfl, rfl, hb_le, hc_le⟩),
               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
@@ -2222,7 +2079,7 @@ private theorem plan_conv1d_spec
           have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by
             simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
           have hc_le : (req.value_dim.val - 1) / val.val + 1 ≤ 2147483647 := by scalar_tac
-          exact ⟨rfl, by scalar_tac, by scalar_tac, hc_pos, by scalar_tac, by scalar_tac, htp128, htp256, htp_hw,
+          exact ⟨rfl, by scalar_tac, by scalar_tac, hc_pos, by scalar_tac, by scalar_tac, htp32, htpw, htp_hw,
             by scalar_tac, by scalar_tac, by scalar_tac, hpdl,
             (fun h => by rw [hk] at h; cases h),
             (fun _ => ⟨rfl, hw1, hrc, rfl, rfl, rfl, hc_le⟩),
@@ -2609,7 +2466,6 @@ private theorem plan_chunked_spec
                           rw [hbh, h1, h2] at hle; omega
                         have hmk : ∀ (st c vb : U32) (res : codegen.recurrence.plan.ChunkedRecurrenceResources)
                             (ks vs : codegen.ir.SwizzleMode),
-                            req.seq_len.val % c.val = 0 →
                             req.value_dim.val % vb.val = 0 →
                             ChunkedCandOk facts stage req.decay req.dtype c req.key_dim vb st res ks vs →
                             (do
@@ -2627,7 +2483,7 @@ private theorem plan_chunked_spec
                                    tmem_columns := res.tmem_columns, swizzle := ks, v_swizzle := vs,
                                    k_outer_box, v_outer_box } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ r =>
                               match r with | .Err _ => True | .Ok p => RecurrencePlanOk p req facts ⦄ := by
-                          intro st c vb res ks vs hseq_div hvb_div hcand
+                          intro st c vb res ks vs hvb_div hcand
                           step as ⟨k_ob, hk_ob, _⟩
                           obtain ⟨hst1, hst8, htiles, htma, hsm_min, hsm_max, htp128, htp256, htp_hw, htm_hw, htm512, htm_bw⟩ := hcand
                           have hc_pos : c.val > 0 := htiles.1
@@ -2649,7 +2505,7 @@ private theorem plan_chunked_spec
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h),
-                              (fun _ => ⟨rfl, hseq_div, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
+                              (fun _ => ⟨rfl, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
                                 fun hbw hnd => htm_bw hbw (fun hp => hnd hp.2)⟩),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
                           · rw [hs] at htiles htma hsm_min htm_bw ⊢
@@ -2667,7 +2523,7 @@ private theorem plan_chunked_spec
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                              (fun _ => ⟨rfl, hseq_div, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
+                              (fun _ => ⟨rfl, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
                                 fun hbw => htm_bw hbw (fun hp => by cases hp.1)⟩),
                               (fun h => by rw [hk] at h; cases h)⟩
                           · rw [hs] at htiles htma hsm_min htm_bw ⊢
@@ -2686,19 +2542,19 @@ private theorem plan_chunked_spec
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h),
-                              (fun _ => ⟨rfl, hseq_div, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
+                              (fun _ => ⟨rfl, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
                                 fun hbw => htm_bw hbw (fun hp => by cases hp.1)⟩)⟩
                         step as ⟨r, hr⟩
                         cases r with
                         | Ok t =>
                           rcases t with ⟨c, vb, r1, ks, vs⟩
-                          exact hmk 2#u32 c vb r1 ks vs hr.1 hr.2.1 hr.2.2
+                          exact hmk 2#u32 c vb r1 ks vs hr.1 hr.2
                         | Err _ =>
                           step as ⟨r1, hr1⟩
                           cases r1 with
                           | Ok t =>
                             rcases t with ⟨c, vb, r2, ks, vs⟩
-                            exact hmk 1#u32 c vb r2 ks vs hr1.1 hr1.2.1 hr1.2.2
+                            exact hmk 1#u32 c vb r2 ks vs hr1.1 hr1.2
                           | Err _ => simp only [WP.spec_ok]
                     · simp only [↓reduceIte, WP.spec_ok]
                   · simp only [↓reduceIte, WP.spec_ok]
@@ -3235,9 +3091,7 @@ private theorem plan_chunk_bwd_core_spec
          let chunk_size ← if req.requested_chunk_size > 0#u32 then ok req.requested_chunk_size else ok 64#u32
          if chunk_size != 64#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
          else do
-           let b2 ← core.num.U32.is_multiple_of req.seq_len chunk_size
-           if b2 = true then do
-             let num_chunks ← req.seq_len / chunk_size
+             let num_chunks ← core.num.U32.div_ceil req.seq_len chunk_size
              let i ← lift (UScalar.cast .U64 req.batch)
              let i1 ← lift (UScalar.cast .U64 req.num_heads)
              let bh ← i * i1
@@ -3306,7 +3160,6 @@ private theorem plan_chunk_bwd_core_spec
                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                      codegen.recurrence.plan.RecurrenceLaunchPlan
                      (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
-           else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
        else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
       match r with | .Err _ => True | .Ok p => RecurrencePlanOk p req facts ⦄ := by
   have hreq_eq : { req with dtype := md } = req := by cases req; rw [hmd]
@@ -3330,32 +3183,82 @@ private theorem plan_chunk_bwd_core_spec
         · rw [ite_eq_left hcs64, WP.spec_ok]; trivial
         · rw [ite_eq_right hcs64]
           have hcs_eq : chunk_size.val = 64 := by scalar_tac
-          step as ⟨b2, hb2⟩
-          cases b2
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]
-            have hseq_div : req.seq_len.val % 64 = 0 := by
-              have h : req.seq_len.val % chunk_size.val = 0 := by simpa [core.num.U32.is_multiple_of] using hb2
-              rw [hcs_eq] at h; exact h
-            have hcs_pos : chunk_size.val > 0 := by omega
-            step as ⟨num_chunks, hnc_eq⟩
-            simp only [lift, bind_ok]
-            have hmul_fit : (UScalar.cast .U64 req.batch).val * (UScalar.cast .U64 req.num_heads).val ≤ U64.max := by
-              have h1 : (UScalar.cast .U64 req.batch).val ≤ U32.max := by scalar_tac
-              have h2 : (UScalar.cast .U64 req.num_heads).val ≤ U32.max := by scalar_tac
-              rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; nlinarith
-            step as ⟨bh, hbh⟩
-            rcases hmatch with ⟨hwy_f, hk⟩ | ⟨hwy_t, hk⟩
-            · rw [hwy_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-              by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X
+          have hcs_ne : chunk_size.val ≠ 0 := by omega
+          step as ⟨num_chunks, hnc_eq⟩
+          simp only [lift, bind_ok]
+          have hmul_fit : (UScalar.cast .U64 req.batch).val * (UScalar.cast .U64 req.num_heads).val ≤ U64.max := by
+            have h1 : (UScalar.cast .U64 req.batch).val ≤ U32.max := by scalar_tac
+            have h2 : (UScalar.cast .U64 req.num_heads).val ≤ U32.max := by scalar_tac
+            rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; nlinarith
+          step as ⟨bh, hbh⟩
+          rcases hmatch with ⟨hwy_f, hk⟩ | ⟨hwy_t, hk⟩
+          · rw [hwy_f]; simp only [Bool.false_eq_true, ↓reduceIte]
+            by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X
+            · simp only [hgt, ↓reduceIte, WP.spec_ok]
+            · simp only [hgt, ↓reduceIte]
+              have hbh_le : req.batch.val * req.num_heads.val ≤ 2147483647 := by
+                have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
+                have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
+                have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val = codegen.recurrence.plan.CUDA_MAX_GRID_X.val := by scalar_tac
+                have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val := by scalar_tac
+                rw [hbh, h1, h2] at hle; omega
+              by_cases hth : 128#u32 > facts.max_threads_per_block
+              · simp only [hth, ↓reduceIte, WP.spec_ok]
+              · simp only [hth, ↓reduceIte]
+                rw [hreq_eq]
+                step as ⟨r, hr⟩
+                cases r with
+                | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+                | Ok val =>
+                  simp only [rec_try_branch_ok, bind_ok]
+                  rcases val with ⟨st, vb, sm, tm⟩
+                  dsimp only at hr
+                  obtain ⟨hst1, hst2, hst_wy, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
+                  change (do
+                    let i3 ← req.value_dim / vb
+                    if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                    else
+                      ok (core.result.Result.Ok
+                        ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
+                           conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
+                           smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
+                           v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ _ ⦄
+                  have hvb_pos : vb.val > 0 := by omega
+                  step as ⟨i3, hi3⟩
+                  by_cases hgy : i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                  · simp only [hgy, ↓reduceIte, WP.spec_ok]
+                  · simp only [hgy, ↓reduceIte, WP.spec_ok]; unfold RecurrencePlanOk
+                    have hi3_le : req.value_dim.val / vb.val ≤ 65535 := by
+                      have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
+                      have : i3.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+                      rw [hi3] at this; omega
+                    exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                      by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun h => by rw [hk] at h; cases h),
+                      (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hvd_mod, hbh_le, hi3_le, hsm1024, hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
+          · rw [hwy_t]; simp only [↓reduceIte]
+            by_cases hncx : num_chunks > codegen.recurrence.plan.CUDA_MAX_GRID_X
+            · simp only [hncx, ↓reduceIte, WP.spec_ok]
+            · simp only [hncx, ↓reduceIte]
+              have hnc_le : (req.seq_len.val + 63) / 64 ≤ 2147483647 := by
+                have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                have : num_chunks.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_X.val := by scalar_tac
+                rw [hnc_eq, hcs_eq, Nat.ceilDiv_eq_add_pred_div] at this; omega
+              by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ
               · simp only [hgt, ↓reduceIte, WP.spec_ok]
               · simp only [hgt, ↓reduceIte]
-                have hbh_le : req.batch.val * req.num_heads.val ≤ 2147483647 := by
-                  have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                have hbh_le : req.batch.val * req.num_heads.val ≤ 65535 := by
+                  have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
                   have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
                   have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
-                  have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val = codegen.recurrence.plan.CUDA_MAX_GRID_X.val := by scalar_tac
-                  have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val := by scalar_tac
+                  have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val = codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+                  have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
                   rw [hbh, h1, h2] at hle; omega
                 by_cases hth : 128#u32 > facts.max_threads_per_block
                 · simp only [hth, ↓reduceIte, WP.spec_ok]
@@ -3369,78 +3272,21 @@ private theorem plan_chunk_bwd_core_spec
                     rcases val with ⟨st, vb, sm, tm⟩
                     dsimp only at hr
                     obtain ⟨hst1, hst2, hst_wy, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
-                    change (do
-                      let i3 ← req.value_dim / vb
-                      if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
-                        ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                      else
-                        ok (core.result.Result.Ok
-                          ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
-                             conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
-                             smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
-                             v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ _ ⦄
-                    have hvb_pos : vb.val > 0 := by omega
-                    step as ⟨i3, hi3⟩
-                    by_cases hgy : i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ
-                    · simp only [hgy, ↓reduceIte, WP.spec_ok]
-                    · simp only [hgy, ↓reduceIte, WP.spec_ok]; unfold RecurrencePlanOk
-                      have hi3_le : req.value_dim.val / vb.val ≤ 65535 := by
-                        have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
-                        have : i3.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
-                        rw [hi3] at this; omega
-                      exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
-                        by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun h => by rw [hk] at h; cases h),
-                        (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hseq_div, hvd_mod, hbh_le, hi3_le, hsm1024, hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
-            · rw [hwy_t]; simp only [↓reduceIte]
-              by_cases hncx : num_chunks > codegen.recurrence.plan.CUDA_MAX_GRID_X
-              · simp only [hncx, ↓reduceIte, WP.spec_ok]
-              · simp only [hncx, ↓reduceIte]
-                have hnc_le : req.seq_len.val / 64 ≤ 2147483647 := by
-                  have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
-                  have : num_chunks.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_X.val := by scalar_tac
-                  rw [hnc_eq, hcs_eq] at this; omega
-                by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                · simp only [hgt, ↓reduceIte]
-                  have hbh_le : req.batch.val * req.num_heads.val ≤ 65535 := by
-                    have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
-                    have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
-                    have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
-                    have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val = codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
-                    have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
-                    rw [hbh, h1, h2] at hle; omega
-                  by_cases hth : 128#u32 > facts.max_threads_per_block
-                  · simp only [hth, ↓reduceIte, WP.spec_ok]
-                  · simp only [hth, ↓reduceIte]
-                    rw [hreq_eq]
-                    step as ⟨r, hr⟩
-                    cases r with
-                    | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
-                    | Ok val =>
-                      simp only [rec_try_branch_ok, bind_ok]
-                      rcases val with ⟨st, vb, sm, tm⟩
-                      dsimp only at hr
-                      obtain ⟨hst1, hst2, hst_wy, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
-                      simp only [hst_wy, ↓reduceIte, Nat.add_zero] at hsm1024
-                      change ok (core.result.Result.Ok
-                        ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
-                           conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
-                           smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
-                           v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan)) ⦃ _ ⦄
-                      rw [WP.spec_ok]; unfold RecurrencePlanOk
-                      exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
-                        by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hseq_div, hvd_mod, hnc_le, hbh_le, hsm1024, hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
-                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                        (fun h => by rw [hk] at h; cases h)⟩
+                    simp only [hst_wy, ↓reduceIte, Nat.add_zero] at hsm1024
+                    change ok (core.result.Result.Ok
+                      ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
+                         conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
+                         smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
+                         v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan)) ⦃ _ ⦄
+                    rw [WP.spec_ok]; unfold RecurrencePlanOk
+                    exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                      by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hvd_mod, hnc_le, hbh_le, hsm1024, hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
+                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                      (fun h => by rw [hk] at h; cases h)⟩
 
 private theorem plan_chunk_bwd_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
