@@ -3840,6 +3840,42 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(8192),
             ],
         },
+        CertCase {
+            label: "depthwise_conv1d_fwd_long_filter_streamed_b300",
+            composite: "rime.depthwise_conv1d_fwd",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 512, 256]),
+                tensor(Dtype::F32, &[256, 128]),
+                tensor(Dtype::Bf16, &[2, 127, 256]),
+                tensor(Dtype::S32, &[2, 512]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 512, 256]),
+                tensor(Dtype::Bf16, &[2, 127, 256]),
+            ],
+            attrs: vec![
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_state_in".into(), AttrValue::Bool(true)),
+                ("has_state_out".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                Res(1),
+                ScalarU32(2),
+                ScalarU32(512),
+                ScalarU32(256),
+            ],
+        },
     ];
 
     let mut failures = Vec::new();

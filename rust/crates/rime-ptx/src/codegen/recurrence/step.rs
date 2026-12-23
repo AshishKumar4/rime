@@ -14,7 +14,7 @@ use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request_with_facts};
 use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::plan::{
     RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
@@ -1080,7 +1080,7 @@ fn emit_recurrence_step_core(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
+    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
     let kernel = PtxKernel {
         name: kernel_name,
         params,
@@ -1910,7 +1910,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
+    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
     let kernel = PtxKernel {
         name: kernel_name,
         params,
@@ -2900,12 +2900,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             emit_scalar_load_to_f32(&mut body, "%f_tok", "%rd_ptr", spec.io_dtype);
 
             body.push("mov.f32 %f_acc, 0f00000000;".into());
-            if req.has_bias {
-                body.push(format!("mul.wide.u32 %rd_off, %r_c, {cbias_eb};"));
-                body.push("add.u64 %rd_ptr, %rd_cbias, %rd_off;".into());
-                emit_scalar_load_to_f32(&mut body, "%f_acc", "%rd_ptr", spec.cbias_dtype);
-            }
-            // Causal taps `[0..hist_len]` over SMEM history rounded to `io_dtype`, then tap `hist_len` over `%f_tok`.
+            // Causal taps `[0..hist_len]` over SMEM history rounded to `io_dtype`, then tap `hist_len` over `%f_tok`,
+            // summed from the oldest, the bias added last (Dew's `short_conv.preactivation`, the conv's order).
             for j in 0..hist_len {
                 body.push(format!("add.u32 %r_soff, %r_i, {};", j * width));
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
@@ -2929,6 +2925,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push("add.u64 %rd_ptr, %rd_taps, %rd_off;".into());
             emit_scalar_load_to_f32(&mut body, "%f_tw", "%rd_ptr", spec.taps_dtype);
             body.push("fma.rn.f32 %f_acc, %f_tok, %f_tw, %f_acc;".into());
+            if req.has_bias {
+                body.push(format!("mul.wide.u32 %rd_off, %r_c, {cbias_eb};"));
+                body.push("add.u64 %rd_ptr, %rd_cbias, %rd_off;".into());
+                emit_scalar_load_to_f32(&mut body, "%f_tw", "%rd_ptr", spec.cbias_dtype);
+                body.push("add.f32 %f_acc, %f_acc, %f_tw;".into());
+            }
             if req.has_silu {
                 emit_gate_act_f32(&mut body, "%f_acc", "%f_acc", None, GateActivation::Silu, req.accurate);
             }
@@ -3433,7 +3435,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
+    let isa_plan =
+        legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
     let kernel = PtxKernel {
         name: kernel_name,
         params,
@@ -3919,7 +3922,17 @@ mod staged_tests {
             let kw = req.conv_width as usize;
             let hist = kw.saturating_sub(1);
             let total_c = 2 * hk * dk + hv * dv;
-            let (q_at, k_at, v_at) = spec.conv_order.offsets((hk * dk) as u32, (hv * dv) as u32);
+            // Each stream's first channel read off the order's letters, apart from the emitter's `offsets`.
+            let (mut q_at, mut k_at, mut v_at, mut first) = (0, 0, 0, 0);
+            for letter in spec.conv_order.tag().chars() {
+                let (at, width) = match letter {
+                    'q' => (&mut q_at, hk * dk),
+                    'k' => (&mut k_at, hk * dk),
+                    _ => (&mut v_at, hv * dv),
+                };
+                *at = first;
+                first += width;
+            }
             let silu = |x: f32| x / (1.0 + (-x).exp());
             let gate = |x: f32| match spec.gate_activation {
                 GateActivation::Silu => silu(x),
@@ -3952,9 +3965,9 @@ mod staged_tests {
                     }
                     for h in 0..hv {
                         let kh = h / (hv / hk);
-                        let at = |stream: usize, offset: u32, head: usize, width: usize, i: usize| {
+                        let at = |stream: usize, offset: usize, head: usize, width: usize, i: usize| {
                             if kw >= 2 {
-                                conv[offset as usize + head * width + i]
+                                conv[offset + head * width + i]
                             } else {
                                 let heads = if stream == 2 { hv } else { hk };
                                 self.stream[stream][(rt * heads + head) * width + i]
