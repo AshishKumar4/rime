@@ -33,7 +33,7 @@ pub use norm::{
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_FUSED_STREAMS, MAX_SINKHORN_DIM,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
     ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
     RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan,
@@ -1173,6 +1173,7 @@ mod tests {
                 let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
                     target_sm: TargetSm::Sm100a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
                     kind,
                     streams: 4,
                     backward,
@@ -2932,5 +2933,434 @@ mod tests {
             edge_out[0]
         );
         assert_eq!(edge_out[1], 0.0, "-inf gate forward must stay 0.0, not NaN");
+    }
+
+    #[test]
+    fn rows_parity_wave_sinkhorn_hc12_mixed_memblend_wide_gather_and_rounded_inv_rms() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+
+        // 1. Row 19725: Sinkhorn dim > 8 (9-stream & 12-stream hc12) derives SMEM workspace without
+        //    any static H=8 cap, refusing only when workspace exceeds max_smem_bytes.
+        let sk9 = validate_sinkhorn_spec(
+            SinkhornSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                dim: 9,
+                iters: 20,
+                backward: true,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+            },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sk9.per_thread_floats, 5 * 81 + 18 + sk9.kept_checkpoints * 81);
+        assert!(sk9.smem_bytes <= NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap().max_smem_bytes);
+
+        for sm in ALL_SMS {
+            let pdl = matches!(
+                sm,
+                TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+            );
+            for backward in [false, true] {
+                let g = emit_sinkhorn_ptx(SinkhornSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    dim: 12,
+                    iters: 20,
+                    backward,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 0,
+                })
+                .unwrap();
+                audit_kernel_ir(&g.module.kernels[0]).unwrap();
+            }
+        }
+        // Numerical witness for dim=12 Sinkhorn forward against independent f64 truth.
+        let h12 = 12usize;
+        let logits12: Vec<f32> = (0..h12 * h12)
+            .map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.15)
+            .collect();
+        let sk12_fwd = emit_sinkhorn_ptx(SinkhornSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 12,
+            iters: 10,
+            backward: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 0,
+        })
+        .unwrap();
+        let sk12_res = run_ptx_grid(
+            &sk12_fwd.ptx_text,
+            [1, 1],
+            sk12_fwd.threads_per_block,
+            sk12_fwd.smem_bytes,
+            &[
+                ("p_in", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_eps", ParamVal::F32(1e-6)),
+            ],
+            vec![f32_bytes(&logits12), vec![0u8; h12 * h12 * 4]],
+        );
+        let got_sk12 = read_f32s(&sk12_res.buffers[1]);
+        let exp_sk12 = sinkhorn_fwd_f64(
+            &logits12.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            h12,
+            10,
+            1e-6,
+        );
+        for (i, (&got, &exp)) in got_sk12.iter().zip(exp_sk12.iter()).enumerate() {
+            assert!(
+                (got as f64 - exp).abs() < 1e-4,
+                "sinkhorn dim=12 [{i}]: got {got} exp {exp}"
+            );
+        }
+        assert_eq!(
+            validate_sinkhorn_spec(
+                SinkhornSpec {
+                    target_sm: TargetSm::Sm100a,
+                    io_dtype: ReductionIoDType::F32,
+                    dim: 200,
+                    iters: 4,
+                    backward: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+                b200,
+            )
+            .unwrap_err(),
+            RowSpecError::SmemBudgetInsufficient
+        );
+
+        // 2. Row 19725: stream-mix, collapsed-norm, and mixed-sources admit S > 16 (and > 128
+        //    strided SMEM loads) bounded by checked SMEM & ABI budget rather than a static 16 cap.
+        let col132 = emit_mhc_collapsed_norm_ptx(MhcCollapsedNormSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            streams: 132,
+            has_weight: true,
+            weight_offset: false,
+            after_cast: false,
+            backward: false,
+            has_read_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 64,
+        })
+        .unwrap();
+        audit_kernel_ir(&col132.module.kernels[0]).unwrap();
+        let mix24 = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::F32,
+            kind: StreamMixKind::MemoryBlend,
+            streams: 24,
+            backward: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 256,
+        })
+        .unwrap();
+        audit_kernel_ir(&mix24.module.kernels[0]).unwrap();
+        let ms32 = emit_mixed_sources_ptx(MixedSourcesSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            kind: MixedSourcesKind::Anchored,
+            sources: 32,
+            scaled: true,
+            has_known: false,
+            has_valid: false,
+            shifted: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 256,
+        })
+        .unwrap();
+        audit_kernel_ir(&ms32.module.kernels[0]).unwrap();
+        assert_eq!(
+            validate_mhc_stream_mix_spec(
+                MhcStreamMixSpec {
+                    target_sm: TargetSm::Sm90a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
+                    kind: StreamMixKind::MemoryBlend,
+                    streams: 400,
+                    backward: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 64,
+                },
+                h100,
+            )
+            .unwrap_err(),
+            RowSpecError::SmemBudgetInsufficient
+        );
+        assert_eq!(
+            validate_mixed_sources_spec(
+                MixedSourcesSpec {
+                    target_sm: TargetSm::Sm90a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kind: MixedSourcesKind::Mixture,
+                    sources: MAX_ABI_STREAM_DIVISOR + 1,
+                    scaled: false,
+                    has_known: false,
+                    has_valid: false,
+                    shifted: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 64,
+                },
+                h100,
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidStreamCount
+        );
+
+        // 3. Mixed-dtype memory_blend (bf16 lanes + f32 total): out in bf16, dtotal in f32.
+        let s = 2usize;
+        let cols = 5usize;
+        let lanes: Vec<f32> = (0..s * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16(0.25 + 0.1 * (i as f32))))
+            .collect();
+        let mix_mat = vec![0.6f32, 0.4, 0.3, 0.7];
+        let rates = vec![0.25f32, 0.5];
+        let total_f32 = vec![1.000_123_4f32, -0.750_312_5, 2.125_488_3, 0.333_333_34, -1.777_777_8];
+        let mb_fwd = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::F32,
+            kind: StreamMixKind::MemoryBlend,
+            streams: s as u32,
+            backward: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        let mb_fres = run_ptx_grid(
+            &mb_fwd.ptx_text,
+            [1, 1],
+            mb_fwd.threads_per_block,
+            mb_fwd.smem_bytes,
+            &[
+                ("p_lanes", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_branch", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&lanes),
+                f32_bytes(&mix_mat),
+                f32_bytes(&rates),
+                f32_bytes(&total_f32),
+                vec![0u8; s * cols * 2],
+            ],
+        );
+        let got_mb_out = read_bf16s(&mb_fres.buffers[4]);
+        for i in 0..s {
+            for c in 0..cols {
+                let msum: f32 = (0..s).map(|j| mix_mat[i * s + j] * lanes[j * cols + c]).sum();
+                let exp = bf16_to_f32(f32_to_bf16((1.0 - rates[i]) * msum + rates[i] * total_f32[c]));
+                assert_eq!(got_mb_out[i * cols + c], exp, "memblend fwd ({i},{c})");
+            }
+        }
+        let dout: Vec<f32> = (0..s * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16(0.5 + 0.125 * (i as f32))))
+            .collect();
+        let mb_bwd = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::F32,
+            kind: StreamMixKind::MemoryBlend,
+            streams: s as u32,
+            backward: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        let mb_bres = run_ptx_grid(
+            &mb_bwd.ptx_text,
+            [1, 1],
+            mb_bwd.threads_per_block,
+            mb_bwd.smem_bytes,
+            &[
+                ("p_dout", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_dlanes", ParamVal::Buf(3)),
+                ("p_dbranch", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&dout),
+                f32_bytes(&mix_mat),
+                f32_bytes(&rates),
+                vec![0u8; s * cols * 2],
+                vec![0u8; cols * 4],
+            ],
+        );
+        let got_dlanes = read_bf16s(&mb_bres.buffers[3]);
+        let got_dtotal = read_f32s(&mb_bres.buffers[4]);
+        for c in 0..cols {
+            let exp_dt: f32 = (0..s).map(|i| rates[i] * dout[i * cols + c]).sum();
+            assert!((got_dtotal[c] - exp_dt).abs() < 1e-6, "memblend bwd dtotal[{c}]");
+            for j in 0..s {
+                let exp_dl: f32 = (0..s)
+                    .map(|i| mix_mat[i * s + j] * (1.0 - rates[i]) * dout[i * cols + c])
+                    .sum();
+                let exp_dl_bf16 = bf16_to_f32(f32_to_bf16(exp_dl));
+                assert_eq!(got_dlanes[j * cols + c], exp_dl_bf16, "memblend bwd dlanes({j},{c})");
+            }
+        }
+
+        // 4. gather_sum with wider f32 initial and f32 output over bf16 rows (no double rounding).
+        let g_rows: Vec<f32> = vec![
+            bf16_to_f32(f32_to_bf16(0.5)), bf16_to_f32(f32_to_bf16(1.25)), bf16_to_f32(f32_to_bf16(-0.75)),
+            bf16_to_f32(f32_to_bf16(0.25)), bf16_to_f32(f32_to_bf16(-0.5)), bf16_to_f32(f32_to_bf16(2.0)),
+        ];
+        let g_init = vec![1.000_061f32, -0.333_333_34, 0.000_122_070_31]; // non-bf16-representable f32
+        let g_tbl = vec![0i32, 1];
+        let g_w = vec![0.3f32, 0.7];
+        let gsum = emit_gather_row_ptx(GatherRowSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::F32,
+            kind: GatherRowKind::GatherSum,
+            routes: 2,
+            has_weights: true,
+            has_initial: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 3,
+        })
+        .unwrap();
+        let gs_res = run_ptx_grid(
+            &gsum.ptx_text,
+            [1, 1],
+            gsum.threads_per_block,
+            gsum.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_weights", ParamVal::Buf(2)),
+                ("p_init", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_src_rows", ParamVal::U32(2)),
+                ("p_tokens", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(3)),
+            ],
+            vec![
+                bf16_bytes(&g_rows),
+                s32_bytes(&g_tbl),
+                f32_bytes(&g_w),
+                f32_bytes(&g_init),
+                vec![0u8; 12],
+            ],
+        );
+        let got_gs = read_f32s(&gs_res.buffers[4]);
+        for c in 0..3 {
+            let exp = g_init[c] + g_w[0] * g_rows[c] + g_w[1] * g_rows[3 + c];
+            assert!(
+                (got_gs[c] - exp).abs() < 1e-6,
+                "gather_sum f32 init/out [{c}]: got {} exp {exp}",
+                got_gs[c]
+            );
+        }
+
+        // 5. Row 19669: BF16 inverse_rounded=true unweighted RMSNorm backward matches the
+        //    established separate-rounding pullback contract and independent f64 truth.
+        let d_rn = 16usize;
+        let x_rn: Vec<f32> = (0..d_rn)
+            .map(|i| bf16_to_f32(f32_to_bf16(-1.5 + 0.21 * (i as f32))))
+            .collect();
+        let dy_rn: Vec<f32> = (0..d_rn)
+            .map(|i| bf16_to_f32(f32_to_bf16(0.75 - 0.09 * (i as f32))))
+            .collect();
+        let msq_rn: f32 = x_rn.iter().map(|&v| v * v).sum::<f32>() / (d_rn as f32) + 1e-6;
+        let inv_rn = 1.0 / msq_rn.sqrt();
+        let mult_rn = bf16_to_f32(f32_to_bf16(inv_rn));
+        let red_rn: f32 = bf16_to_f32(f32_to_bf16(
+            x_rn.iter()
+                .zip(dy_rn.iter())
+                .map(|(&x, &dy)| bf16_to_f32(f32_to_bf16(dy * x)))
+                .sum::<f32>(),
+        ));
+        let corr_rn = red_rn * (-0.5 * (inv_rn / msq_rn)) / (d_rn as f32);
+
+        let rn_bwd = emit_row_norm_bwd_ptx(RowNormSpec {
+            target_sm: TargetSm::Sm100a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: true,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: d_rn as u32,
+        })
+        .unwrap();
+        let rn_res = run_ptx_grid(
+            &rn_bwd.ptx_text,
+            [1, 1],
+            rn_bwd.threads_per_block,
+            rn_bwd.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_dy", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_dx", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(d_rn as u32)),
+            ],
+            vec![
+                bf16_bytes(&x_rn),
+                bf16_bytes(&dy_rn),
+                f32_bytes(&[msq_rn]),
+                vec![0u8; d_rn * 2],
+            ],
+        );
+        let got_dx = read_bf16s(&rn_res.buffers[3]);
+        // Independent float64 analytical gradient of x / sqrt(mean(x^2) + eps).
+        let msq64: f64 = x_rn.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (d_rn as f64) + 1e-6;
+        let inv64 = 1.0 / msq64.sqrt();
+        let dot64: f64 = x_rn.iter().zip(dy_rn.iter()).map(|(&x, &dy)| (x as f64) * (dy as f64)).sum();
+        for i in 0..d_rn {
+            let direct = bf16_to_f32(f32_to_bf16(dy_rn[i] * mult_rn));
+            let term2 = bf16_to_f32(f32_to_bf16((2.0 * x_rn[i]) * corr_rn));
+            let exp_contract = bf16_to_f32(f32_to_bf16(direct + term2));
+            let exp_f64 = (dy_rn[i] as f64) * inv64 - (x_rn[i] as f64) * dot64 * inv64 / (msq64 * d_rn as f64);
+            assert_eq!(got_dx[i], exp_contract, "inverse_rounded rms bwd contract [{i}]");
+            assert!(
+                (got_dx[i] as f64 - exp_f64).abs() <= 2e-2 * exp_f64.abs().max(1.0),
+                "inverse_rounded rms bwd f64 [{i}]: got {} exp_f64 {exp_f64}",
+                got_dx[i]
+            );
+        }
     }
 }

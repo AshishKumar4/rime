@@ -638,6 +638,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => {
                 out.push(4);
                 out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(io_dtype_to_u8(spec.branch_dtype));
                 out.push(match spec.kind {
                     StreamMixKind::MemoryBlend => 0,
                     StreamMixKind::MhcResidualMix => 1,
@@ -971,6 +972,7 @@ impl Stage4RowsPlan {
             }
             4 => {
                 let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let branch_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let kind = match cur.read_u8()? {
                     0 => StreamMixKind::MemoryBlend,
                     1 => StreamMixKind::MhcResidualMix,
@@ -987,6 +989,7 @@ impl Stage4RowsPlan {
                     spec: MhcStreamMixSpec {
                         target_sm,
                         io_dtype,
+                        branch_dtype,
                         kind,
                         streams,
                         backward: (flags & 1) != 0,
@@ -1509,6 +1512,17 @@ fn build_rows_plan(
             };
             let streams = attrs.take_req_u32("streams")?;
             let backward = attrs.take_req_bool("backward")?;
+            let branch_dtype = if backward {
+                match req.results.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported result 1 dtype for mhc_stream_mix".into())),
+                }
+            } else {
+                match req.operands.get(3).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported operand 3 dtype for mhc_stream_mix".into())),
+                }
+            };
             let hint = width_hint_from(
                 &req.operands,
                 u64::from(streams.max(1)),
@@ -1518,6 +1532,7 @@ fn build_rows_plan(
                 spec: MhcStreamMixSpec {
                     target_sm,
                     io_dtype,
+                    branch_dtype,
                     kind,
                     streams,
                     backward,
@@ -2159,7 +2174,7 @@ mod tests {
         *bad_noncanon.last_mut().unwrap() = io_dtype_to_u8(ReductionIoDType::F32);
         assert!(Stage4RowsPlan::decode(&bad_noncanon).is_err());
 
-        // 3. Sinkhorn forward (F32 [64, 16] -> [64, 16], dim=4, iters=20)
+        // 3. Sinkhorn forward (F32 [64, 16] -> [64, 16], dim=4, iters=20) & hc12 backward (dim=12)
         let sinkhorn = plan_and_compile(
             COMPOSITE_SINKHORN,
             vec![tensor(Dtype::F32, &[64, 16], false)],
@@ -2174,6 +2189,77 @@ mod tests {
         assert!(sinkhorn.entry_symbol.contains("sinkhorn"));
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarU32(64)));
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarF32Bits(1e-5f32.to_bits())));
+
+        let sinkhorn12 = plan_and_compile(
+            COMPOSITE_SINKHORN,
+            vec![
+                tensor(Dtype::Bf16, &[32, 144], false),
+                tensor(Dtype::Bf16, &[32, 144], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[32, 144], false)],
+            vec![
+                ("dim", AttrValue::I64(12)),
+                ("iters", AttrValue::I64(20)),
+                ("backward", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(sinkhorn12.entry_symbol.contains("sinkhorn_bwd_bf16_h12"));
+
+        // 3b. Mixed-dtype memory_blend (bf16 lanes + f32 total) fwd & bwd, and gather_sum with
+        //     f32 initial & output over bf16 rows.
+        let mb_fwd = plan_and_compile(
+            COMPOSITE_MHC_STREAM_MIX,
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 16], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            vec![
+                ("kind", AttrValue::Str("memory_blend".into())),
+                ("streams", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(false)),
+            ],
+        );
+        assert!(mb_fwd.entry_symbol.contains("memblend_fwd_bf16_br_f32"));
+
+        let mb_bwd = plan_and_compile(
+            COMPOSITE_MHC_STREAM_MIX,
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 16], false),
+                tensor(Dtype::F32, &[16, 4], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("memory_blend".into())),
+                ("streams", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(mb_bwd.entry_symbol.contains("memblend_bwd_bf16_br_f32"));
+
+        let gs_wide = plan_and_compile(
+            COMPOSITE_GATHER_ROW,
+            vec![
+                tensor(Dtype::Bf16, &[32, 64], false),
+                tensor(Dtype::S32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            vec![tensor(Dtype::F32, &[16, 64], false)],
+            vec![
+                ("kind", AttrValue::Str("gather_sum".into())),
+                ("routes", AttrValue::I64(4)),
+                ("has_weights", AttrValue::Bool(true)),
+                ("has_initial", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(gs_wide.entry_symbol.contains("gather_sum_bf16_to_f32"));
 
         // 4. MoE TopKRouter (F32 [128, 64] -> weights [128, 8], indices [128, 8], scores [128, 64])
         let router = plan_and_compile(
@@ -3324,6 +3410,7 @@ mod tests {
                 spec: MhcStreamMixSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::F32,
                     kind: StreamMixKind::MemoryBlend,
                     streams: 4,
                     backward: false,
@@ -3336,6 +3423,7 @@ mod tests {
                 spec: MhcStreamMixSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
                     kind: StreamMixKind::MhcResidualMix,
                     streams: 4,
                     backward: true,

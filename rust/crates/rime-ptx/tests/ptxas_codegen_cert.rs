@@ -1084,13 +1084,16 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        for (tag, backward) in [
-            ("rows_memblend_fwd", false),
-            ("rows_memblend_bwd", true),
+        for (tag, branch_dtype, backward) in [
+            ("rows_memblend_fwd", ReductionIoDType::Bf16, false),
+            ("rows_memblend_bwd", ReductionIoDType::Bf16, true),
+            ("rows_memblend_f32br_fwd", ReductionIoDType::F32, false),
+            ("rows_memblend_f32br_bwd", ReductionIoDType::F32, true),
         ] {
             let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                branch_dtype,
                 kind: StreamMixKind::MemoryBlend,
                 streams: 4,
                 backward,
@@ -1106,7 +1109,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         for (tag, dim, backward) in [
             ("rows_sinkhorn_h4_i20_fwd", 4u32, false),
             ("rows_sinkhorn_h4_i20_bwd", 4u32, true),
-            ("rows_sinkhorn_h8_i20_bwd", 8u32, true),
+            ("rows_sinkhorn_h12_i20_bwd", 12u32, true),
         ] {
             let g = emit_sinkhorn_ptx(SinkhornSpec {
                 target_sm: sm,
