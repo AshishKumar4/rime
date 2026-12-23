@@ -1042,10 +1042,16 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
 
 
 def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
-    # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128).
+    # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128);
+    # split decode refuses sinks (sinks fold at merge).
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch(
+            "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+            mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+        )
     plan_dec = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
-        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
     )
     assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
     assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16

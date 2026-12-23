@@ -16,6 +16,7 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::AttentionMask;
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::recurrence::DecayKind;
@@ -221,6 +222,33 @@ pub(crate) fn wire_dtype_to_buffer_dtype(dt: Dtype) -> Result<BufferDType, XlaEr
             "PRED buffer dtype unsupported in Stage 4 FormalKernelAbi".into(),
         )),
     }
+}
+
+pub(crate) fn encode_hook_program(out: &mut Vec<u8>, program: &Program) -> Result<(), XlaError> {
+    let text = program.canonical();
+    let length = u32::try_from(text.len())
+        .map_err(|_| XlaError::Wire("hook program canonical text exceeds u32".into()))?;
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+pub(crate) fn decode_hook_program(cur: &mut PlanCursor<'_>) -> Result<Program, XlaError> {
+    let length = cur.read_u32()? as usize;
+    if length > cur.remaining() {
+        return Err(XlaError::Wire(format!(
+            "hook program length {length} exceeds remaining {} bytes",
+            cur.remaining()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(length);
+    for _ in 0..length {
+        bytes.push(cur.read_u8()?);
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| XlaError::Wire("hook program canonical text is not UTF-8".into()))?;
+    Program::parse(&text)
+        .map_err(|error| XlaError::Wire(format!("unreadable hook program: {error}")))
 }
 
 pub(crate) fn wire_dtype_to_io_dtype(dt: Dtype) -> Option<ReductionIoDType> {
