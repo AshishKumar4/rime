@@ -2705,7 +2705,6 @@ fn build_gmm_weight_only_mxfp8(
                 }
             }
         },
-        None,
     );
 
     // Ragged-bounded epilogue (`row < gend && col < ldo`).
