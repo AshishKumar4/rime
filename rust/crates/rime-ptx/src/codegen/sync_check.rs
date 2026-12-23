@@ -47,7 +47,7 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
 /// One element of a ring's template.
 enum Item {
     /// A statement the ring prints, exactly.
-    Stmt(PtxStmt),
+    Stmt(Box<PtxStmt>),
     /// What a step issues into its slot: `cp.async` copies, or TMA loads onto the barrier in `%r_pbar` where
     /// `loads` (a producer completing its slot by transactions).
     Issue { loads: bool },
@@ -83,11 +83,11 @@ fn template(
             "<issue>" => Item::Issue { loads: false },
             "<load>" => Item::Issue { loads: true },
             "<compute>" => Item::Compute,
-            text => Item::Stmt(parse_ptx_body(&[text]).expect("a template statement parses").remove(0)),
+            text => Item::Stmt(Box::new(stmt_of(text))),
         })
         .collect();
     let elected = items.iter().any(|item| {
-        matches!(item, Item::Stmt(PtxStmt::Op { guard: Some(g), .. }) if g.pred.as_str() == "%p_t0")
+        matches!(item, Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { guard: Some(g), .. } if g.pred.as_str() == "%p_t0"))
     });
     Template { name, items, inputs, mbarriers, started_before, elected }
 }
@@ -340,12 +340,19 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
 fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), String> {
     let name = &template.name;
     // Anchored at its first label, which is the kernel's only one of that name.
-    let first_label = template.items.iter().position(|item| matches!(item, Item::Stmt(PtxStmt::Label(_))));
-    let Some(Item::Stmt(PtxStmt::Label(anchor))) = first_label.map(|i| &template.items[i]) else {
+    let label_of = |item: &Item| match item {
+        Item::Stmt(stmt) => match &**stmt {
+            PtxStmt::Label(label) => Some(label.clone()),
+            PtxStmt::Op { .. } => None,
+        },
+        _ => None,
+    };
+    let first_label = template.items.iter().position(|item| label_of(item).is_some());
+    let Some(anchor) = first_label.and_then(|i| label_of(&template.items[i])) else {
         return Err(format!("{name}: its template has no label"));
     };
     let labelled: Vec<usize> =
-        (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Label(l) if l == anchor)).collect();
+        (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Label(l) if *l == anchor)).collect();
     let &[at] = labelled.as_slice() else {
         return Err(format!("{name}: its loop label {anchor} is not printed once"));
     };
@@ -354,7 +361,7 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
     for (i, item) in template.items.iter().enumerate() {
         match item {
             Item::Stmt(expected) => {
-                if stmts.get(q) != Some(expected) {
+                if stmts.get(q) != Some(&**expected) {
                     let found = stmts.get(q).map_or_else(|| "the kernel's end".to_owned(), |s| format!("`{s}`"));
                     return Err(format!("{name}: `{expected}` expected, {found} printed"));
                 }
@@ -364,7 +371,7 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
                 let Some(Item::Stmt(next)) = template.items.get(i + 1) else {
                     return Err(format!("{name}: a stage ends its template"));
                 };
-                let until = (q..stmts.len()).find(|&j| stmts[j] == *next).ok_or_else(|| format!("{name}: `{next}` never printed"))?;
+                let until = (q..stmts.len()).find(|&j| stmts[j] == **next).ok_or_else(|| format!("{name}: `{next}` never printed"))?;
                 inert(&stmts[q..until], item, &template.inputs).map_err(|why| format!("{name}: {why}"))?;
                 q = until;
             }
