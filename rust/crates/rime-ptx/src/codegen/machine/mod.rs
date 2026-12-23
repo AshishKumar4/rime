@@ -27,7 +27,7 @@ mod followers;
 mod shadow;
 mod values;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -784,6 +784,8 @@ pub(crate) struct Buffer {
     pub(crate) writable: bool,
     /// Whether it holds values at launch (an operand, or a zeroed result) that may be added into.
     pub(crate) initialized: bool,
+    /// Whether this buffer is a kernel-declared scratch workspace (strictly bounds/provenance checked).
+    pub(crate) is_scratch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1511,6 +1513,8 @@ pub(crate) struct Machine<'a> {
     conditional_store: bool,
     /// Per result that has to be zeroed before anything is added to it, what this cluster wrote of it.
     unzeroed: Vec<Option<Bytes>>,
+    /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
+    may_scratch: Vec<bool>,
     /// The statement being executed.
     pc: u32,
 }
@@ -1575,6 +1579,18 @@ impl<'a> Machine<'a> {
             checked.then(|| Bytes::none_in(buffer))
         });
         let unzeroed = unzeroed.collect();
+        let scratch_set: HashSet<usize> = launch
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.is_scratch)
+            .map(|(i, _)| i)
+            .collect();
+        let may_scratch = if scratch_set.is_empty() {
+            Vec::new()
+        } else {
+            affine::compute_may_point_to_scratch(program, launch, &scratch_set)
+        };
         // What it holds is of another leader, with other followers.
         coverage.moved.fill(None);
         let mut machine = Machine {
@@ -1597,6 +1613,7 @@ impl<'a> Machine<'a> {
             phases: 0,
             conditional_store: false,
             unzeroed,
+            may_scratch,
             pc: 0,
         };
         machine.set_constants();
@@ -2039,9 +2056,10 @@ impl<'a> Machine<'a> {
             PtxInst::Load { space: Space::Global, ty, addr, dst } => {
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes() * dst.len() as u32;
+                let base_reg = reg_of(&addr.base);
                 for lane in lanes(mask) {
                     let from = self.global_addr((c, w, lane), addr);
-                    self.check_global_access(from, total, total, false, false)?;
+                    self.check_global_access(base_reg, from, total, total, false, false)?;
                 }
                 for &reg in &op.defs {
                     self.ctas[c].warps[w].regs.fill(reg, mask, Val::unknown(pc));
@@ -2070,27 +2088,30 @@ impl<'a> Machine<'a> {
                 self.conditional_store = true;
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes() * src.len() as u32;
+                let base_reg = reg_of(&addr.base);
                 for lane in lanes(mask) {
                     let at = self.global_addr((c, w, lane), addr);
-                    self.check_global_access(at, total, total, true, false)?;
+                    self.check_global_access(base_reg, at, total, total, true, false)?;
                 }
             }
             PtxInst::RedGlobal { op, addr, src } => {
                 self.conditional_store = true;
                 self.part_ways((c, w), mask, addr);
                 let total = op.bytes() * src.len() as u32;
+                let base_reg = reg_of(&addr.base);
                 for lane in lanes(mask) {
                     let at = self.global_addr((c, w, lane), addr);
-                    self.check_global_access(at, total, total, true, true)?;
+                    self.check_global_access(base_reg, at, total, total, true, true)?;
                 }
             }
             PtxInst::AtomGlobalCas { dst, ty, addr, .. } => {
                 self.conditional_store = true;
                 self.part_ways((c, w), mask, addr);
                 let total = ty.bytes();
+                let base_reg = reg_of(&addr.base);
                 for lane in lanes(mask) {
                     let at = self.global_addr((c, w, lane), addr);
-                    self.check_global_access(at, total, total, true, true)?;
+                    self.check_global_access(base_reg, at, total, total, true, true)?;
                 }
                 self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
                 self.followers.same(warp, *dst, mask);
@@ -4508,11 +4529,15 @@ impl<'a> Machine<'a> {
             return Ok(None);
         }
         let place = self.launch.place(at.bits, bytes);
-        if place.is_some() || !self.launch.in_bounds {
+        if place.is_some() {
             return Ok(place);
         }
         let offset = at.bits & ((1 << BUFFER_SHIFT) - 1);
         let index = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
+        let is_scratch = self.launch.buffers.get(index).is_some_and(|b| b.is_scratch);
+        if !self.launch.in_bounds && !is_scratch {
+            return Ok(None);
+        }
         Err(match self.launch.buffers.get(index) {
             Some(buffer) => format!(
                 "touches bytes {offset}..{} of buffer {index}, which holds {}",
@@ -4524,16 +4549,24 @@ impl<'a> Machine<'a> {
     }
 
     /// Checks alignment (`check_global_aligned` + `note_move`), bounds (`global_place`),
-    /// writability (`write`), and initialization (`!write || adds`) for a global access at `at`.
-    /// Does not credit coverage or initialization; unconditional writes call [`Self::global_must_write`].
+    /// writability (`write`), initialization (`!write || adds`), and rejects unresolved
+    /// scratch-derived addresses. Does not credit coverage or initialization; unconditional
+    /// writes call [`Self::global_must_write`].
     fn check_global_access(
         &mut self,
+        base_reg: u32,
         at: Val,
         align: u32,
         bytes: u32,
         write: bool,
         adds: bool,
     ) -> Step<Option<(usize, usize)>> {
+        if !at.is_known() && self.may_scratch.get(base_reg as usize) == Some(&true) {
+            return Err(format!(
+                "unresolved scratch access at `{}`",
+                self.program.text(self.pc as usize)
+            ));
+        }
         if align > 0 {
             self.check_global_aligned(at, align)?;
         }
@@ -4549,8 +4582,15 @@ impl<'a> Machine<'a> {
         Ok(place)
     }
 
-    fn global_must_write(&mut self, at: Val, align: u32, bytes: u32, adds: bool) -> Step<()> {
-        match self.check_global_access(at, align, bytes, true, adds)? {
+    fn global_must_write(
+        &mut self,
+        base_reg: u32,
+        at: Val,
+        align: u32,
+        bytes: u32,
+        adds: bool,
+    ) -> Step<()> {
+        match self.check_global_access(base_reg, at, align, bytes, true, adds)? {
             Some((buffer, _)) => self.mark(buffer, 1, &[at.bits; LANES], bytes),
             None => self.conditional_store = true,
         }
@@ -4613,9 +4653,10 @@ impl<'a> Machine<'a> {
             }
         } else {
             self.part_ways((c, w), mask, addr);
+            let base_reg = reg_of(&addr.base);
             for lane in lanes(mask) {
                 let from = self.global_addr((c, w, lane), addr);
-                let place = self.check_global_access(from, total, total, false, false)?;
+                let place = self.check_global_access(base_reg, from, total, total, false, false)?;
                 at[lane] = place.map(|_| from.bits);
             }
         }
@@ -4667,6 +4708,7 @@ impl<'a> Machine<'a> {
         }
         self.part_ways((c, w), mask, addr);
         self.followers.end_stores(warp, mask);
+        let base_reg = reg_of(&addr.base);
         for lane in lanes(mask) {
             let place = (c, w, lane);
             if !adds {
@@ -4680,10 +4722,10 @@ impl<'a> Machine<'a> {
                 for (i, value) in src.iter().enumerate() {
                     self.check_written(self.operand(place, value))?;
                     let elem = Val { bits: at.bits.wrapping_add(u64::from(bytes) * i as u64), ..at };
-                    self.global_must_write(elem, 0, bytes, true)?;
+                    self.global_must_write(base_reg, elem, 0, bytes, true)?;
                 }
             } else {
-                self.global_must_write(at, total, total, false)?;
+                self.global_must_write(base_reg, at, total, total, false)?;
             }
             let known = [at.bits; LANES];
             let known = at.is_known().then_some(&known);
@@ -4831,15 +4873,20 @@ impl<'a> Machine<'a> {
             self.part_ways((c, w), mask, src);
         }
         let mut spans = Vec::with_capacity(LANES);
+        let src_base_reg = reg_of(&src.base);
         for lane in lanes(mask) {
             let place = (c, w, lane);
             if reach.is_none() {
                 let from = self.global_addr(place, src);
                 let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
                 if bytes.is_known() && bytes.bits > 0 {
-                    self.check_global_access(from, 16, bytes.bits as u32, false, false)?;
+                    self.check_global_access(src_base_reg, from, 16, bytes.bits as u32, false, false)?;
                 } else if !bytes.is_known() {
-                    self.check_global_aligned(from, 16)?;
+                    if self.may_scratch.get(src_base_reg as usize) == Some(&true) {
+                        self.check_global_access(src_base_reg, from, 16, 16, false, false)?;
+                    } else {
+                        self.check_global_aligned(from, 16)?;
+                    }
                 }
             }
             let at = self.shared_addr(place, dst)?;
