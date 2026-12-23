@@ -126,10 +126,14 @@ pub struct PrefillTileConfig {
     pub block_q: u32,
     pub block_kv: u32,
     pub head_dim: u32,
+    /// The width of a value head and the output's.
+    pub value_dim: u32,
     pub stages: u32,
     pub cta_div: u32,
     /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`).
     pub one_tile: bool,
+    /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
+    pub key_grads: bool,
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -371,6 +375,8 @@ pub fn derive_decode_gqa_group_tile(
         64,
         block_kv,
         req.head_dim,
+        req.head_dim,
+        true,
         0,
         1,
         facts.max_tmem_columns,
@@ -1101,9 +1107,37 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
     !is_bwd && window_size == 1 && block_kv.is_multiple_of(block_q)
 }
 
-/// Tensor-memory columns of a prefill CTA (`p_cols` those `P` packs into): backward, its two gradients and a tail; forward,
-/// each softmax warpgroup's scores and output. Where a CTA walks one tile of keys, a warpgroup's output lies over its scores
-/// past `P`, which nothing reads once `P` is written.
+/// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
+/// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
+/// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail. Where its 512 columns hold not all
+/// three, one CTA of a tile accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient
+/// at the start and the tail past the wider.
+pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> Option<(u32, bool)> {
+    let tail = if block_kv >= head_dim { block_kv } else { head_dim };
+    if !key_grads {
+        return Some((tail, false));
+    }
+    let grads = match head_dim.checked_add(value_dim) {
+        Some(v) => v,
+        None => return None,
+    };
+    let whole = match grads.checked_add(tail) {
+        Some(v) => v,
+        None => return None,
+    };
+    if whole <= 512 {
+        return Some((whole, false));
+    }
+    let wider = if head_dim >= value_dim { head_dim } else { value_dim };
+    match wider.checked_add(tail) {
+        Some(v) => Some((v, true)),
+        None => None,
+    }
+}
+
+/// Tensor-memory columns of a prefill CTA (`p_cols` those `P` packs into): backward, `backward_columns`; forward, each
+/// softmax warpgroup's scores and output (`value_dim` wide). Where a CTA walks one tile of keys, a warpgroup's output lies
+/// over its scores past `P`, which nothing reads once `P` is written.
 #[allow(clippy::too_many_arguments)] fn derive_prefill_tmem(
     family: NvidiaIsaFamily,
     is_bwd: bool,
@@ -1111,6 +1145,8 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
     local_q: u32,
     block_kv: u32,
     head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
     p_cols: u32,
     stages: u32,
     max_tmem_columns: u32,
@@ -1119,22 +1155,13 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
         return Ok(0);
     }
     let needed = if is_bwd {
-        let tail = if block_kv >= head_dim {
-            block_kv
-        } else {
-            head_dim
-        };
-        let d2 = match head_dim.checked_mul(2) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::TmemBudgetExceeded),
-        };
-        match d2.checked_add(tail) {
-            Some(v) => v,
+        match backward_columns(block_kv, head_dim, value_dim, key_grads) {
+            Some((columns, _)) => columns,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         }
     } else if one_tile {
         let consumers = blackwell_prefill_consumers(local_q);
-        let past_p = match p_cols.checked_add(head_dim) {
+        let past_p = match p_cols.checked_add(value_dim) {
             Some(v) => v,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         };
@@ -1146,12 +1173,12 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
     } else {
         // Each softmax warpgroup holds the scores of `lookahead` tiles (`P` over them) and its output.
         let consumers = blackwell_prefill_consumers(local_q);
-        let lookahead = blackwell_prefill_lookahead(consumers, block_kv, head_dim, stages, 512);
+        let lookahead = blackwell_prefill_lookahead(consumers, block_kv, value_dim, stages, 512);
         let scores = match block_kv.checked_mul(lookahead) {
             Some(v) => v,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         };
-        let each = match scores.checked_add(head_dim) {
+        let each = match scores.checked_add(value_dim) {
             Some(v) => v,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         };
@@ -1206,13 +1233,14 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
 
 /// Validates tensor-core FlashAttention prefill tile shapes and dtype legality for `family`.
 /// Shared by both the certifying planner (`plan.rs`) and `AttentionCodegenSpec::to_isa_request`.
-pub fn validate_prefill_tiles(
+#[allow(clippy::too_many_arguments)] pub fn validate_prefill_tiles(
     family: NvidiaIsaFamily,
     is_bwd: bool,
     dtype: MmaDType,
     local_q: u32,
     block_kv: u32,
     head_dim: u32,
+    value_dim: u32,
     uses_cta_group_2: bool,
 ) -> Result<(), AttentionPlanError> {
     let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
@@ -1243,6 +1271,13 @@ pub fn validate_prefill_tiles(
         if head_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
+        // A value head is the `N` of `P · V` (and the `K` of `dO · V^T` backward).
+        if value_dim < 16 || !value_dim.is_multiple_of(16) || is_bwd && !value_dim.is_multiple_of(tc_k) {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        if value_dim > 256 {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
         Ok(())
     } else {
         if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
@@ -1271,6 +1306,12 @@ pub fn validate_prefill_tiles(
         if head_dim > max_d {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
+        if value_dim < 16 || !value_dim.is_multiple_of(16) {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        if value_dim > max_d {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
         Ok(())
     }
 }
@@ -1279,7 +1320,7 @@ fn compute_prefill_smem_for_cfg(
     cfg: PrefillTileConfig,
     local_q: u32,
     local_kv: u32,
-    local_d: u32,
+    local_dv: u32,
     pv_k: u32,
 ) -> Result<u32, AttentionPlanError> {
     let q_elems = match local_q.checked_mul(cfg.head_dim) {
@@ -1288,22 +1329,32 @@ fn compute_prefill_smem_for_cfg(
     };
     let q_bytes = checked_aligned_tile_bytes(cfg.dtype, q_elems)?;
     if cfg.is_bwd {
-        let kv_elems = match cfg.block_kv.checked_mul(cfg.head_dim) {
+        let k_elems = match cfg.block_kv.checked_mul(cfg.head_dim) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let kv_aligned = checked_aligned_tile_bytes(cfg.dtype, kv_elems)?;
+        let k_aligned = checked_aligned_tile_bytes(cfg.dtype, k_elems)?;
+        let v_elems = match cfg.block_kv.checked_mul(cfg.value_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let v_aligned = checked_aligned_tile_bytes(cfg.dtype, v_elems)?;
         let p_elems = match local_q.checked_mul(pv_k) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         let p_bytes = checked_aligned_tile_bytes(cfg.dtype, p_elems)?;
-        let kv2 = match kv_aligned.checked_mul(2) {
+        let kv2 = match k_aligned.checked_add(v_aligned) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // Each stage holds a query tile and its output gradient.
-        let q_stage = match q_bytes.checked_mul(2) {
+        // Each stage holds a query tile and its output gradient, a value head wide.
+        let do_elems = match local_q.checked_mul(cfg.value_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let do_bytes = checked_aligned_tile_bytes(cfg.dtype, do_elems)?;
+        let q_stage = match q_bytes.checked_add(do_bytes) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1336,7 +1387,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let v_elems = match pv_k.checked_mul(local_d) {
+        let v_elems = match pv_k.checked_mul(local_dv) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1391,16 +1442,17 @@ pub fn derive_prefill_resources(
     if !cfg.block_q.is_multiple_of(cfg.cta_div)
         || !cfg.block_kv.is_multiple_of(cfg.cta_div)
         || !cfg.head_dim.is_multiple_of(cfg.cta_div)
+        || !cfg.value_dim.is_multiple_of(cfg.cta_div)
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     let local_q = cfg.block_q / cfg.cta_div;
     let local_kv = cfg.block_kv / cfg.cta_div;
-    let local_d = cfg.head_dim / cfg.cta_div;
+    let local_dv = cfg.value_dim / cfg.cta_div;
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
-    let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_d, pv_k)?;
+    let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_dv, pv_k)?;
     // `P` packs `32 / bits` elements a column.
     let p_cols = match pv_k.checked_mul(cfg.dtype.element_bits()) {
         Some(v) => v / 32,
@@ -1413,6 +1465,8 @@ pub fn derive_prefill_resources(
         local_q,
         cfg.block_kv,
         cfg.head_dim,
+        cfg.value_dim,
+        cfg.key_grads,
         p_cols,
         cfg.stages,
         512,
@@ -1445,9 +1499,10 @@ pub fn derive_prefill_resources(
     block_q: u32,
     block_kv: u32,
     head_dim: u32,
+    value_dim: u32,
     stages: u32,
 ) -> Result<PrefillResources, AttentionPlanError> {
-    validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, false)?;
+    validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     let res = derive_prefill_resources(PrefillTileConfig {
         family: facts.family,
         is_bwd,
@@ -1455,9 +1510,11 @@ pub fn derive_prefill_resources(
         block_q,
         block_kv,
         head_dim,
+        value_dim,
         stages,
         cta_div: 1,
         one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+        key_grads: true,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
@@ -1486,20 +1543,20 @@ fn pick_prefill_kv(
             req.mask,
             block_q,
             req.requested_block_kv,
-            req.head_dim,
+            req.head_dim, req.value_dim,
             stages,
         )?;
         return Ok((req.requested_block_kv, res));
     }
     if is_bwd {
         let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, stages)?;
+            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages)?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, stages) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, stages)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1509,7 +1566,7 @@ fn pick_prefill_kv(
                     req.mask,
                     block_q,
                     16,
-                    req.head_dim,
+                    req.head_dim, req.value_dim,
                     stages,
                 ) {
                     Ok(res) => Ok((16, res)),
@@ -1594,17 +1651,11 @@ fn check_prefill_caps(
     req: AttentionPlanRequest,
     is_bwd: bool,
 ) -> Result<(), AttentionPlanError> {
-    if req.head_dim != req.value_dim {
-        return Err(AttentionPlanError::InvalidDimensions);
-    }
     if req.page_size > 0 {
         return Err(AttentionPlanError::InvalidPageAlignment);
     }
     if req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
-    }
-    if req.has_sinks || req.has_doc_ids {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if req.requested_stages > ATTENTION_MAX_STAGES {
         return Err(AttentionPlanError::SmemBudgetExceeded);
