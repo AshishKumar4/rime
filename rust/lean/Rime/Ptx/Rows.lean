@@ -498,15 +498,13 @@ private theorem bool_ite_false {α : Type} {b : Bool} {a c : α} (h : ¬ b = tru
     (if b = true then a else c) = c := by cases b <;> simp_all
 
 private theorem sinkhorn_choose_checkpoints_spec
-    (rounds per_ckpt_smem base_smem : Std.U32)
+    (rounds used_kept max_kept per_ckpt_smem base_smem : Std.U32)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (hr_pos : 1 ≤ rounds.val) (hpc_pos : 0 < per_ckpt_smem.val)
-    (hbs_le : base_smem.val ≤ facts.max_smem_bytes.val) :
-    (do
-      let avail_ckpt_smem ← facts.max_smem_bytes - base_smem
-      let max_kept ← avail_ckpt_smem / per_ckpt_smem
-      let used_kept ← if max_kept < rounds then ok max_kept else ok rounds
-      if used_kept = 0#u32 then ok (0#u32, rounds)
+    (hr_pos : 1 ≤ rounds.val)
+    (huk_mk : used_kept.val ≤ max_kept.val)
+    (huk_r : used_kept.val ≤ rounds.val)
+    (hmk_bound : max_kept.val * per_ckpt_smem.val ≤ facts.max_smem_bytes.val - base_smem.val) :
+    (if used_kept = 0#u32 then ok (0#u32, rounds)
       else do
         let i2 ← lift (UScalar.cast .U64 rounds)
         let i3 ← i2 - 1#u64
@@ -525,15 +523,6 @@ private theorem sinkhorn_choose_checkpoints_spec
       (p.1.val > 0 →
         (p.1.val - 1) * p.2.val < rounds.val ∧
         rounds.val ≤ p.1.val * p.2.val) ⦄ := by
-  step as ⟨avail_ckpt_smem, havail⟩
-  step as ⟨max_kept, hmk⟩
-  have huk_spec : (if max_kept < rounds then ok max_kept else ok rounds) ⦃ uk =>
-      uk.val ≤ max_kept.val ∧ uk.val ≤ rounds.val ⦄ := by
-    by_cases hlt : max_kept < rounds
-    · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨le_refl _, by scalar_tac⟩
-    · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, le_refl _⟩
-  apply WP.spec_bind huk_spec
-  intro used_kept ⟨huk_mk, huk_r⟩
   by_cases huk0 : used_kept = 0#u32
   · simp only [huk0, ↓reduceIte, WP.spec_ok]
     exact ⟨by simp, hr_pos, fun hpos => by scalar_tac⟩
@@ -587,8 +576,6 @@ private theorem sinkhorn_choose_checkpoints_spec
     have hbound : actual_kept.val * per_ckpt_smem.val ≤ facts.max_smem_bytes.val - base_smem.val := by
       have h1 : actual_kept.val * per_ckpt_smem.val ≤ max_kept.val * per_ckpt_smem.val :=
         Nat.mul_le_mul_right per_ckpt_smem.val (le_trans hak_le_uk huk_mk)
-      have h2 : max_kept.val * per_ckpt_smem.val ≤ avail_ckpt_smem.val := by
-        rw [hmk]; exact Nat.div_mul_le_self avail_ckpt_smem.val per_ckpt_smem.val
       omega
     have hcov_lo : (actual_kept.val - 1) * stride.val < rounds.val := by
       have h1 : actual_kept.val - 1 = (rounds.val - 1) / stride.val := by
@@ -826,7 +813,7 @@ theorem derive_sinkhorn_plan_spec
                           rw [u32_checked_mul_some_rows hbs_m, hi, h4v]
                         by_cases hbs_gt : base_smem > facts.max_smem_bytes
                         · simp only [hbs_gt, ↓reduceIte, WP.spec_ok]
-                        · simp only [hbs_gt, ↓reduceIte, Bool.false_eq_true]
+                        · simp only [hbs_gt, ↓reduceIte]
                           exact h_finish hh base_floats base_smem 0#u32 1#u32
                             (by simp [hhh]) hbf_val hbs (by scalar_tac)
                             (by simp) (by decide) (fun _ => ⟨rfl, rfl⟩) (by simp)
@@ -877,9 +864,11 @@ theorem derive_sinkhorn_plan_spec
                                 have hbs_le : base_smem.val ≤ facts.max_smem_bytes.val := by scalar_tac
                                 by_cases hi1 : iters = 1#u32
                                 · simp only [hi1, ↓reduceIte]
-                                  exact h_finish work_floats base_floats base_smem 0#u32 1#u32
+                                  have hfin := h_finish work_floats base_floats base_smem 0#u32 1#u32
                                     (by simp [hwf_val]) hbf_val hbs hbs_le
                                     (by simp) (by decide) (by simp) (fun _ hgt _ => by scalar_tac)
+                                  rw [hi1] at hfin
+                                  exact hfin
                                 · simp only [hi1, ↓reduceIte]
                                   step as ⟨rounds, hrounds⟩
                                   have hr_pos : 1 ≤ rounds.val := by scalar_tac
@@ -900,8 +889,21 @@ theorem derive_sinkhorn_plan_spec
                                       have hpc_pos : 0 < per_ckpt_smem.val := by
                                         have h1 : 1 ≤ threads.val * hh.val := Nat.mul_pos (by omega) hhh_lo
                                         omega
+                                      step as ⟨avail_ckpt_smem, havail⟩
+                                      step as ⟨max_kept, hmk⟩
+                                      have hmk_bound : max_kept.val * per_ckpt_smem.val ≤ facts.max_smem_bytes.val - base_smem.val := by
+                                        have h2 : max_kept.val * per_ckpt_smem.val ≤ avail_ckpt_smem.val := by
+                                          rw [hmk]; exact Nat.div_mul_le_self avail_ckpt_smem.val per_ckpt_smem.val
+                                        omega
+                                      have huk_spec : (if max_kept < rounds then ok max_kept else ok rounds) ⦃ uk =>
+                                          uk.val ≤ max_kept.val ∧ uk.val ≤ rounds.val ⦄ := by
+                                        by_cases hlt : max_kept < rounds
+                                        · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨le_refl _, by scalar_tac⟩
+                                        · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, le_refl _⟩
+                                      apply WP.spec_bind huk_spec
+                                      intro used_kept ⟨huk_mk, huk_r⟩
                                       apply WP.spec_bind
-                                        (sinkhorn_choose_checkpoints_spec rounds per_ckpt_smem base_smem facts hr_pos hpc_pos hbs_le)
+                                        (sinkhorn_choose_checkpoints_spec rounds used_kept max_kept per_ckpt_smem base_smem facts hr_pos huk_mk huk_r hmk_bound)
                                       rintro ⟨kept_checkpoints, checkpoint_every⟩ ⟨hkept_bound, hce_pos, hcov⟩
                                       dsimp only at hkept_bound hce_pos hcov ⊢
                                       rw [hpc] at hkept_bound
