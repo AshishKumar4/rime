@@ -1777,12 +1777,13 @@ pub const fn gemv_registers(rows: u32, block_k: u32, paired: bool) -> u32 {
     }
 }
 
-/// Blocks of `threads` threads of `registers` registers each that a multiprocessor holds at once: as many as its threads
-/// allow, and its registers, at least one.
+/// Blocks of `threads` threads of `registers` registers each (both above 0) that a multiprocessor holds at once: as many
+/// as its threads allow, and its registers, at least one.
 pub fn gemv_resident(facts: NvidiaTargetFacts, threads: u32, registers: u32) -> u32 {
-    let by_threads = facts.resident_threads / threads.max(1);
-    let by_registers = facts.block_registers / threads.max(1).saturating_mul(registers.max(1));
-    by_threads.min(by_registers).max(1)
+    let by_threads = facts.resident_threads / threads;
+    let by_registers = facts.block_registers / threads.saturating_mul(registers);
+    let resident = if by_threads < by_registers { by_threads } else { by_registers };
+    if resident == 0 { 1 } else { resident }
 }
 
 /// A few rows times a matrix: blocks without shared memory, split along K where that is faster.
