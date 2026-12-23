@@ -1362,6 +1362,27 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             [("f32", [8, 12, 12])],
             {"iters": 4},
         )
+    # A program built through Rime's one hook Builder rides a GEMM composite's `hook` attribute: silu(acc +
+    # bias[col]) and the biased sum kept as a further output, its side and that output the composite's own.
+    builder = rime.HookBuilder(1)
+    acc = builder.lane(0)
+    biased = builder.binary("add", acc, builder.side("f32", False, "-", "*"))
+    builder.output(builder.unary("silu", biased), "bf16")
+    builder.output(biased, "f32")
+    program = builder.finish()
+    hooked = rime.codegen_plan_xla_composite(
+        "sm_103a",
+        "rime.gemm",
+        [("bf16", [256, 128]), ("bf16", [512, 128]), ("f32", [512])],
+        [("bf16", [256, 512]), ("f32", [256, 512])],
+        {"hook": program},
+    )
+    assert hooked["admitted"] is True and hooked["plan_digest"] is not None, hooked
+    unread = rime.HookBuilder(1)
+    unread.side("f32", False, "-", "*")
+    unread.output(unread.lane(0), "bf16")
+    with pytest.raises(ValueError):
+        unread.finish()
     # Planner and emitter both refuse unscaled FP4 grouped_tgmm (`scale_mode="none"`).
     with pytest.raises(ValueError):
         rime.codegen_plan_gemm_launch(

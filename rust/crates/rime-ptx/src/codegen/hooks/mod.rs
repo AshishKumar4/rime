@@ -87,7 +87,8 @@ impl Dtype {
         }
     }
 
-    fn parse(tag: &str) -> Result<Self, HookError> {
+    /// The type its canonical tag names (`tag`).
+    pub fn parse(tag: &str) -> Result<Self, HookError> {
         Self::ALL
             .into_iter()
             .find(|dtype| dtype.tag() == tag)
@@ -117,7 +118,8 @@ impl Axis {
         }
     }
 
-    fn parse(tag: &str) -> Result<Self, HookError> {
+    /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's.
+    pub fn parse(tag: &str) -> Result<Self, HookError> {
         let number = |text: &str| text.parse::<u16>().ok().filter(|count| *count > 1);
         match tag {
             "-" => Ok(Self::Broadcast),
@@ -448,21 +450,17 @@ impl Program {
                 }
                 ["round", dtype, a] => builder.round(Dtype::parse(dtype)?, made_at(&made, a)?)?,
                 [op, a] => {
-                    let op = UNARY
-                        .iter()
-                        .find(|(_, tag)| tag == op)
-                        .ok_or(HookError::Unreadable)?
-                        .0;
+                    let op = Unary::named(op).ok_or(HookError::Unreadable)?;
                     builder.unary(op, made_at(&made, a)?)?
                 }
                 [op, a, b] => {
                     let (a, b) = (made_at(&made, a)?, made_at(&made, b)?);
-                    if let Some((op, _)) = BINARY.iter().find(|(_, tag)| tag == op) {
-                        builder.binary(*op, a, b)?
-                    } else if let Some((op, _)) = COMPARE.iter().find(|(_, tag)| tag == op) {
-                        builder.compare(*op, a, b)?
-                    } else if let Some((op, _)) = LOGIC.iter().find(|(_, tag)| tag == op) {
-                        builder.logic(*op, a, b)?
+                    if let Some(op) = Binary::named(op) {
+                        builder.binary(op, a, b)?
+                    } else if let Some(op) = Compare::named(op) {
+                        builder.compare(op, a, b)?
+                    } else if let Some(op) = Logic::named(op) {
+                        builder.logic(op, a, b)?
                     } else {
                         return Err(HookError::Unreadable);
                     }
@@ -512,6 +510,31 @@ impl Program {
                 }
             })
             .collect()
+    }
+}
+
+impl Unary {
+    /// The operation its canonical text names `tag`.
+    pub fn named(tag: &str) -> Option<Self> {
+        UNARY.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+}
+
+impl Binary {
+    pub fn named(tag: &str) -> Option<Self> {
+        BINARY.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+}
+
+impl Compare {
+    pub fn named(tag: &str) -> Option<Self> {
+        COMPARE.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+}
+
+impl Logic {
+    pub fn named(tag: &str) -> Option<Self> {
+        LOGIC.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
     }
 }
 
