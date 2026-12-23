@@ -1148,7 +1148,7 @@ fn build_gmm_hopper(
     } else {
         // Unstaged, TMA loads B (staging takes it otherwise), so there are transactions to expect.
         walk(&mut body, "P", &WsRing::start, &mut |body: &mut Vec<String>| {
-            rings.push(ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), &load_tma));
+            rings.push(ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
         });
     }
     if has_aux {

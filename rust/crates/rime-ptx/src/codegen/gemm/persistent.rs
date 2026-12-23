@@ -946,7 +946,7 @@ fn build_stage4_hopper_wgmma(
     } else {
         // Unstaged, TMA loads A and B (staging takes either otherwise), so there are transactions to expect.
         walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut Vec<String>| {
-            rings.push(ring.produce(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), Arrival::Transactions(tx_bytes), &load_tma));
+            rings.push(ring.produce(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), Arrival::Transactions(tx_bytes), load_tma));
         });
     }
     body.push("L_PROD_EXIT:".into());
