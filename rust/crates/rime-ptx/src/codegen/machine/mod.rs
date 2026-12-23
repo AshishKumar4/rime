@@ -4876,7 +4876,7 @@ const fn elem_bits(elem: Elem) -> u32 {
 /// `k` elements. Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole
 /// number of those.
 fn matrix_spans(desc: u64, mn: u32, k: u32, bits: u32, mn_major: bool) -> Vec<(u32, u32)> {
-    let SmemMatrixDesc { start, lbo: leading, sbo: stride, swizzle } = decode_smem_matrix_desc(desc);
+    let SmemMatrixDesc { start, lbo: leading, sbo: stride, swizzle, .. } = decode_smem_matrix_desc(desc);
     // Without a swizzle a core matrix's row is 16 bytes wide.
     let width = swizzle.bytes().max(16);
     // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a

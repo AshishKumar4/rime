@@ -482,12 +482,15 @@ pub const fn core_matrix_lbo_sbo(row_bytes: u32, mn_major: bool) -> (u32, u32) {
 }
 
 /// The fields `wgmma` and `tcgen05.mma` read from a shared-memory matrix descriptor, as nvgpu-lean's `Desc.decode` reads
-/// them (`Rime.Ptx.decode_smem_matrix_desc_spec`): the start, leading and stride offsets in bytes, and the swizzle.
+/// them (`Rime.Ptx.decode_smem_matrix_desc_spec`): the start, leading and stride offsets in bytes, the base offset and
+/// the swizzle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmemMatrixDesc {
     pub start: u32,
     pub lbo: u32,
     pub sbo: u32,
+    /// Which 128-byte line of the swizzle's pattern the matrix starts at (bits 49..52).
+    pub base_offset: u8,
     pub swizzle: SwizzleMode,
 }
 
@@ -508,6 +511,7 @@ pub const fn decode_smem_matrix_desc(desc: u64) -> SmemMatrixDesc {
         start: (desc % (1 << 14) * 16) as u32,
         lbo: (desc / (1 << 16) % (1 << 14) * 16) as u32,
         sbo: (desc / (1 << 32) % (1 << 14) * 16) as u32,
+        base_offset: (desc / (1 << 49) % 8) as u8,
         swizzle,
     }
 }
