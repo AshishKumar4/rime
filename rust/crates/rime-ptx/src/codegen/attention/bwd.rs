@@ -3053,7 +3053,7 @@ pub(super) fn build_attention_delta_kernel(
                 let width = (bq / 4).min(bkv);
                 body.extend([
                     "shfl.sync.idx.b32 %r_first, %r_local_q, 0, 31, 0xffffffff;".into(),
-                    format!("sub.s32 %r_dcol, %r_first, {};", j * bkv),
+                    format!("sub.u32 %r_dcol, %r_first, {};", j * bkv),
                     "max.s32 %r_dcol, %r_dcol, 0;".into(),
                     format!("min.s32 %r_dcol, %r_dcol, {};", bkv - width),
                     "shl.b32 %r_trow, %r_warp, 21;".into(),
