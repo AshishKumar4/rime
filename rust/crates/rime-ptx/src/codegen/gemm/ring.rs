@@ -106,6 +106,12 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
 /// Scratch registers used beyond caller's `(%r_stage, %r_par, %r_pstage, %r_kidx, %r_sbase,
 /// %r_boff, %r_fbar)`: `%r_pk`, `%r_plim`, `%r_psbase`, `%r_pbar`, `%p_pref`, `%p_kdone`,
 /// `%p_wait`, `%p_wrap`.
+///
+/// `settle_ahead`, where operands are read through programs (`staging::emit_settle_read_tile`), makes a stage's
+/// placed tiles from its copies one stage ahead of its products, at `(k, its stage's base)`: the first stage's once
+/// it lands, ahead of the loop, then each next stage's while this one's run, so a stage's settle (its programs' loads
+/// among them) overlaps the products of the one before, `stages - 2` stages' copies still in flight; a ring of one
+/// stage, or a TMA one, makes them in turn before its products.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body: &mut Vec<String>,
@@ -118,6 +124,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     tag: &str,
     mut emit_issue_stage: FIssue,
     mut emit_compute_stage: FCompute,
+    mut settle_ahead: Option<&mut dyn FnMut(&mut Vec<String>, &str, &str)>,
 ) where
     FIssue: FnMut(&mut Vec<String>, &str, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
@@ -147,12 +154,37 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push(format!("L_PRE_DONE_{tag}:"));
 
         body.push("mov.u32 %r_kidx, 0;".into());
+        if let Some(settle) = settle_ahead.as_mut() {
+            // The first stage's placed tiles, once its copies land.
+            body.push(format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"));
+            body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
+            body.push(format!("cp.async.wait_group {prefetch_depth};"));
+            body.push("bar.sync 0;".into());
+            body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+            settle(body, "%r_kidx", "%r_sbase");
+        }
         body.push(format!("L_K_LOOP_{tag}:"));
         body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {kt_reg};"));
         body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push(format!("cp.async.wait_group {prefetch_depth};"));
-        body.push("bar.sync 0;".into());
+        if let Some(settle) = settle_ahead.as_mut() {
+            // The next stage's copies landed, and this one's placed tiles, made a stage ago, shown to every thread
+            // by this barrier; the next stage's placed tiles made while this one's products run.
+            body.push(format!("cp.async.wait_group {};", prefetch_depth - 1));
+            body.push("bar.sync 0;".into());
+            body.push("add.u32 %r_pk, %r_kidx, 1;".into());
+            body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
+            body.push(format!("@!%p_pref bra L_SETTLED_{tag};"));
+            body.push("add.u32 %r_pstage, %r_stage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+            settle(body, "%r_pk", "%r_psbase");
+            body.push(format!("L_SETTLED_{tag}:"));
+        } else {
+            body.push(format!("cp.async.wait_group {prefetch_depth};"));
+            body.push("bar.sync 0;".into());
+        }
         emit_compute_stage(body, "%r_kidx", "%r_sbase");
         emit_slot_release(body, false);
         body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
@@ -255,6 +287,11 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push(format!("@!%p_wait bra L_SPIN_{tag};"));
     }
 
+    if let Some(settle) = settle_ahead.as_mut() {
+        // A ring of one stage, or a TMA one, makes the stage's placed tiles in turn, before its products.
+        settle(body, "%r_kidx", "%r_sbase");
+        body.push("bar.sync 0;".into());
+    }
     emit_compute_stage(body, "%r_kidx", "%r_sbase");
     emit_slot_release(body, uses_tma);
 

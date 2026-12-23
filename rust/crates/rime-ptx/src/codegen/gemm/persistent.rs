@@ -1825,34 +1825,32 @@ fn build_stage4_mma_sync(
     let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (0, a_bytes + b_bytes)));
     let b_tile = b_read
         .map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
-    let settles = std::cell::Cell::new(0_u32);
-    let settled_compute = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
-        if a_read.is_some() || b_read.is_some() {
-            let at = settles.get();
-            settles.set(at + 1);
-            body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
-            if let (Some(read), Some(tile)) = (a_read, a_tile) {
-                let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-                emit_settle_read_tile(
-                    body, read, tile, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block, (sbase, 0),
-                    ("%r_K", "%r_kcoord"), rows, &format!("SA{at}"),
-                );
-            }
-            if let (Some(read), Some(tile)) = (b_read, b_tile) {
-                let rows = if is_swiglu {
-                    TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
-                } else {
-                    TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
-                };
-                emit_settle_read_tile(
-                    body, read, tile, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
-                    (sbase, a_bytes), ("%r_K", "%r_kcoord"), rows, &format!("SB{at}"),
-                );
-            }
-            body.push("bar.sync 0;".into());
+    let mut settles = 0_u32;
+    let mut settle = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+        let at = settles;
+        settles += 1;
+        body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
+        if let (Some(read), Some(tile)) = (a_read, a_tile) {
+            let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
+            emit_settle_read_tile(
+                body, read, tile, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block, (sbase, 0),
+                ("%r_K", "%r_kcoord"), rows, &format!("SA{at}"),
+            );
         }
-        emit_compute_stage(body, kidx, sbase);
+        if let (Some(read), Some(tile)) = (b_read, b_tile) {
+            let rows = if is_swiglu {
+                TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+            } else {
+                TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
+            };
+            emit_settle_read_tile(
+                body, read, tile, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
+                (sbase, a_bytes), ("%r_K", "%r_kcoord"), rows, &format!("SB{at}"),
+            );
+        }
     };
+    let settle_ahead = (a_read.is_some() || b_read.is_some())
+        .then_some(&mut settle as &mut dyn FnMut(&mut Vec<String>, &str, &str));
 
     if uses_tma {
         body.push("mov.u32 %r_kidx, 0;".into());
@@ -1974,7 +1972,8 @@ fn build_stage4_mma_sync(
                     );
                 }
             },
-            settled_compute,
+            emit_compute_stage,
+            settle_ahead,
         );
     }
 

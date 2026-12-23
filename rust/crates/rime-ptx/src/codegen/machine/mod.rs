@@ -2667,12 +2667,6 @@ impl<'a> Machine<'a> {
             }
             let span = self.shared_span(at, total)?;
             if lane == 0 && vals.iter().any(|val| self.program.is_loaded(*val)) {
-                if std::env::var_os("RIME_FILL_DEBUG").is_some() && self.program.text(pc).contains("%r_sg_o0") {
-                    eprintln!("FILL `{}`", self.program.text(pc));
-                    for val in vals.iter().filter(|val| !val.is_known() && val.by != NOTHING) {
-                        eprintln!("FILLVAL {}", self.program.origin(*val));
-                    }
-                }
                 self.note_fill((c, w), pc, (at, total));
             }
             if footprint.is_none() {
