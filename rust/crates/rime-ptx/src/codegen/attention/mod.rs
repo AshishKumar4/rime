@@ -2173,6 +2173,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%r_k_cta_off",
         "%r_k_kv_row",
         "%r_v_col_cur",
+        "%r_tma_row",
         "%r_q_last",
         "%r_win_hi",
         "%r_q_tok",
