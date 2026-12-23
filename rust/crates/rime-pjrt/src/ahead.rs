@@ -5,8 +5,8 @@
 //! weights, where a model is written out layer by layer. All a program does is made of its arguments in the end. This is
 //! what could as well begin much later, as the layers' own work, each of which waits for the last, could not.
 //!
-//! Here tensors of as many bytes that are not needed at the same time become one. What is put there next then waits for
-//! all that used what was there, as the plan sees by itself.
+//! Here such work takes over the memory of tensors of as many bytes whose use is over by then. It then waits for all that
+//! used what was there, as the plan sees by itself.
 //!
 //! What is used again long after, as weights are on the way back, is held until then, unless the program does not fit the
 //! device's memory so. Then it is made again.
@@ -38,24 +38,31 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
     let mut order = times.order();
     let mut places = vec![0; order.len()];
     order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
-    // When nothing needs a tensor any more, and the last place where something does.
-    let mut read: HashMap<usize, Vec<usize>> = HashMap::new();
+    let [mut written, mut read]: [HashMap<usize, Vec<usize>>; 2] = Default::default();
     for (nth, step) in steps.iter().enumerate() {
+        step.writes.iter().for_each(|tensor| written.entry(*tensor).or_default().push(nth));
         step.reads.iter().for_each(|tensor| read.entry(*tensor).or_default().push(nth));
     }
+    let readers = |tensor: usize| read.get(&tensor).into_iter().flatten().copied();
+    // When nothing needs a tensor any more, and the last place where something does.
     let over = |tensor: usize, by: usize| {
-        let readers = || read.get(&tensor).into_iter().flatten().copied().chain([by]);
-        let ends = readers().map(|nth| times.ends[nth]).fold(0.0, f64::max);
-        (ends, readers().map(|nth| places[nth]).max().unwrap_or_default())
+        let users = || readers(tensor).chain([by]);
+        let ends = users().map(|nth| times.ends[nth]).fold(0.0, f64::max);
+        (ends, users().map(|nth| places[nth]).max().unwrap_or_default())
     };
-    // The tensors made ahead so far, by their bytes, with when they are free.
+    // Whether a tensor holds one thing from the step `by` on, and nothing before.
+    let is_once = |tensor: usize, by: usize| {
+        is_own(&tensor) && written[&tensor].len() == 1 && readers(tensor).all(|nth| places[nth] > places[by])
+    };
+    // The tensors so far that hold one thing, by their bytes, with when they are free.
     let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
     let mut names: HashMap<usize, usize> = HashMap::new();
-    for nth in order.iter().copied().filter(|nth| times.early[*nth]) {
-        for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0) {
+    for nth in order.iter().copied() {
+        for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0 && is_once(**tensor, nth)) {
             let all = held.entry(tensors[*tensor].shape.bytes()).or_default();
             // The one that has been free for the shortest time, so that others stay free for what starts sooner.
-            let free = all.iter_mut().filter(|(_, (over, last))| *over <= times.begins[nth] && *last < places[nth]);
+            let is_free = |over: f64, last: usize| times.early[nth] && over <= times.begins[nth] && last < places[nth];
+            let free = all.iter_mut().filter(|(_, (over, last))| is_free(*over, *last));
             match free.max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b)) {
                 Some((known, until)) => {
                     names.insert(*tensor, *known);
@@ -205,11 +212,11 @@ impl Times {
             *clock = ends[nth];
         }
         // Then what is early as late as it can be: over before whatever has to wait for it, and before the next of its kind.
+        // It may take twice as long as it is thought to, as an exchange seldom has all of a link.
         let (mut next, mut needed) = (f64::INFINITY, vec![f64::INFINITY; steps.len()]);
         for nth in (0..steps.len()).rev() {
-            // It may take twice as long as it is thought to: seldom does an exchange have all of a link. What nothing waits
-            // for stays where it is.
-            let last = next.min(needed[nth]) - 2.0 * takes[nth];
+            // What nothing waits for stays where it is.
+            let last = next.min(needed[nth] - takes[nth]) - takes[nth];
             if early[nth] && last.is_finite() {
                 next = last;
                 begins[nth] = begins[nth].max(next);
