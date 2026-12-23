@@ -1552,11 +1552,12 @@ mod tests {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             branch_dtype: ReductionIoDType::Bf16,
-            kind: StreamMixKind::DynamicMix,
+            kind: StreamMixKind::MhcResidualMix,
             streams: 128,
             backward: false,
             uses_pdl: false,
             threads_per_block: 128,
+            row_width_hint: 64,
         };
         let mix_plan = validate_mhc_stream_mix_spec(mix_spec, sm103).unwrap();
         let (_, _, _, mix_smem, _) = row_launch_work(RowPriceSpec::MhcStreamMix(mix_spec), 64, 64, &sm103).unwrap();
@@ -1567,7 +1568,7 @@ mod tests {
         let ms_plain = MixedSourcesSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
-            kind: crate::codegen::rows::plan::MixedSourcesKind::Plain,
+            kind: crate::codegen::rows::plan::MixedSourcesKind::Mixture,
             sources: 4,
             scaled: false,
             has_known: false,
@@ -1576,6 +1577,7 @@ mod tests {
             accurate: false,
             uses_pdl: false,
             threads_per_block: 128,
+            row_width_hint: 256,
         };
         let ms_anch = MixedSourcesSpec {
             kind: crate::codegen::rows::plan::MixedSourcesKind::Anchored,

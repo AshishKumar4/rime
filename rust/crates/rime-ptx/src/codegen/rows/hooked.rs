@@ -198,9 +198,9 @@ pub(crate) fn declare_formed_sides_anchoring_cols(
         .iter()
         .enumerate()
         .find_map(|(i, s)| {
-            // `Axis::Member` spans two dimensions along `row`, so the column dimension index is
-            // `group + row.rank()` (equivalently `s.index.rank() - 1` for rank-1 `Block(1)`/`Part`).
-            let col_dim = u8::try_from(usize::from(s.index.group) + s.index.row.rank()).ok()?;
+            // `Axis::Member` spans two dimensions along `row`, so for rank-1 column axes
+            // (`Block(1)` / `Part`) the column dimension sits at `s.index.rank() - 1`.
+            let col_dim = u8::try_from(s.index.rank().checked_sub(1)?).ok()?;
             match s.index.col {
                 Axis::Block(1) => Some((i, 1u16, col_dim)),
                 Axis::Part { count, .. } => Some((i, count, col_dim)),
@@ -901,24 +901,28 @@ mod tests {
         // side 0 has shape [R, 2, C] (`Member { span: 1, at: 1, count: 2 }` × `EACH`),
         // side 1 has shape [R, 2, C] (`Member { span: 1, at: 0, count: 2 }` × `EACH`).
         let mut b = Builder::new(0);
-        let m1 = b.side(
-            HookDtype::Bf16,
-            Index {
-                group: false,
-                row: Axis::Member { span: 1, at: 1, count: 2 },
-                col: Axis::Block(1),
-            },
-        );
-        let m0 = b.side(
-            HookDtype::Bf16,
-            Index {
-                group: false,
-                row: Axis::Member { span: 1, at: 0, count: 2 },
-                col: Axis::Block(1),
-            },
-        );
-        b.output(m1, HookDtype::Bf16).unwrap();
-        b.output(m0, HookDtype::Bf16).unwrap();
+        let m1 = b
+            .side(
+                Dtype::Bf16,
+                Index {
+                    group: false,
+                    row: Axis::Member { span: 1, at: 1, count: 2 },
+                    col: Axis::Block(1),
+                },
+            )
+            .unwrap();
+        let m0 = b
+            .side(
+                Dtype::Bf16,
+                Index {
+                    group: false,
+                    row: Axis::Member { span: 1, at: 0, count: 2 },
+                    col: Axis::Block(1),
+                },
+            )
+            .unwrap();
+        b.output(m1, Dtype::Bf16).unwrap();
+        b.output(m0, Dtype::Bf16).unwrap();
         let formed = b.finish().unwrap();
 
         let spec = MhcCollapsedNormSpec {
@@ -935,8 +939,12 @@ mod tests {
             threads_per_block: 32,
             row_width_hint: cols as u32,
         };
-        let fwd_k =
-            emit_mhc_collapsed_norm_ptx_hooked(spec, Some(&formed), None, &[], facts).unwrap();
+        let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
+            spec,
+            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            facts,
+        )
+        .unwrap();
 
         // Anchor side 0 must keep dims[1] == Fixed(2) and place AnyPos at dims[2] (`cols`).
         let s0_spec = &fwd_k.formal_abi.arg_specs[1];
@@ -959,11 +967,11 @@ mod tests {
                 KernelParamBinding::DeviceRet(2),
                 KernelParamBinding::ScalarU32(rows as u32),
                 KernelParamBinding::ScalarU32(c),
-                KernelParamBinding::ScalarF32(1e-6f32.to_bits()),
+                KernelParamBinding::ScalarF32Bits(1e-6f32.to_bits()),
             ]
         };
 
-        // Malformed [R, 1, 1] sides MUST be rejected (cannot pass Fixed(2) member axis).
+        // Malformed anchor side [R, 1, 1] with valid second side [R, 2, 1] MUST be rejected by anchor's Fixed(2).
         assert!(
             validate_stage4_launch_against_abi(
                 &fwd_k.formal_abi,
@@ -972,7 +980,7 @@ mod tests {
                 &[
                     buf2(BufferDType::F32, rows as u64, streams as u64),
                     buf3(rows as u64, 1, 1),
-                    buf3(rows as u64, 1, 1),
+                    buf3(rows as u64, 2, 1),
                 ],
                 &[
                     buf2(BufferDType::Bf16, rows as u64, 1),
@@ -1061,8 +1069,8 @@ mod tests {
         // so both forward `read` and backward `dpre` must use 1.0 rather than raw 1.0625.
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let mut b = Builder::new(0);
-        let x = b.side(HookDtype::F32, Index::EACH);
-        b.output(x, HookDtype::F8E4M3).unwrap();
+        let x = b.side(Dtype::F32, Index::ELEMENT).unwrap();
+        b.output(x, Dtype::F8E4M3).unwrap();
         let formed = b.finish().unwrap();
 
         let base_spec = MhcCollapsedNormSpec {
@@ -1079,8 +1087,12 @@ mod tests {
             threads_per_block: 32,
             row_width_hint: 4,
         };
-        let fwd_k =
-            emit_mhc_collapsed_norm_ptx_hooked(base_spec, Some(&formed), None, &[], facts).unwrap();
+        let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
+            base_spec,
+            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            facts,
+        )
+        .unwrap();
         let fwd_res = run_ptx_grid(
             &fwd_k.ptx_text,
             [1, 1],
@@ -1108,8 +1120,12 @@ mod tests {
         assert_eq!(got_read, vec![1.0; 4], "formed F8E4M3 output must round 1.0625 -> 1.0");
 
         let bwd_spec = MhcCollapsedNormSpec { backward: true, ..base_spec };
-        let bwd_k =
-            emit_mhc_collapsed_norm_ptx_hooked(bwd_spec, Some(&formed), None, &[], facts).unwrap();
+        let bwd_k = emit_mhc_collapsed_norm_ptx_hooked(
+            bwd_spec,
+            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            facts,
+        )
+        .unwrap();
         let bwd_res = run_ptx_grid(
             &bwd_k.ptx_text,
             [1, 1],
@@ -1145,16 +1161,18 @@ mod tests {
         assert!(
             emit_mhc_collapsed_norm_ptx_hooked(
                 MhcCollapsedNormSpec { target_sm: TargetSm::Sm80, ..base_spec },
-                Some(&formed),
-                None,
-                &[],
+                CollapsedHooks { formed: Some(&formed), cotangent: None },
                 sm80_facts,
             )
             .is_err()
         );
 
         // Row cotangents always supply widened f32 lanes, so U32-lane (`u0`) programs are rejected.
-        let u32_cot = Program::parse("p0 = f32(u0); out bf16 p0").unwrap();
+        let mut ub = Builder::with_lanes(&[crate::codegen::hooks::Kind::U32]).unwrap();
+        let u0 = ub.lane(0).unwrap();
+        let f = ub.convert(crate::codegen::hooks::Convert::ToF32, u0).unwrap();
+        ub.output(f, Dtype::Bf16).unwrap();
+        let u32_cot = ub.finish().unwrap();
         let rms_spec = RowNormSpec {
             target_sm: TargetSm::Sm90a,
             kind: RowNormKind::RmsNorm,
