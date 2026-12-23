@@ -1,0 +1,468 @@
+name: Fast CI
+
+on:
+  push:
+    branches: ["scratch/rime-opus55-fast"]
+permissions:
+  contents: read
+
+# The account can run 40 jobs at once, for all of its repositories, and one run of all platforms has 16. So runs of branches
+# go one at a time, in the order they come. Those of main and of releases wait for none.
+jobs:
+  matrix:
+    name: Select platform matrix
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.pick.outputs.include }}
+    steps:
+      - name: Emit fast Linux-only matrix on feature branches and full 4-OS matrix on main/releases
+        id: pick
+        env:
+          FULL_MATRIX: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_call' || inputs.full_matrix == true }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          linux_x64 = {
+              "name": "linux-x86_64",
+              "os": "ubuntu-latest",
+              "is_linux": True,
+              "is_unix": True,
+              "glibc": "2.28",
+              "macosx_target": "",
+          }
+          # Its tests and its packages share nothing that is compiled, and one after the other they take 45 minutes.
+          linux_x64 = [{**linux_x64, "part": "tests"}, {**linux_x64, "part": "packages"}]
+          others = [
+              {
+                  "name": "linux-aarch64",
+                  "os": "ubuntu-24.04-arm",
+                  "is_linux": True,
+                  "is_unix": True,
+                  "glibc": "2.28",
+                  "macosx_target": "",
+              },
+              {
+                  "name": "macos-arm64",
+                  "os": "macos-15",
+                  "is_linux": False,
+                  "is_unix": True,
+                  "glibc": "",
+                  "macosx_target": "14.0",
+              },
+              {
+                  "name": "windows-amd64",
+                  "os": "windows-latest",
+                  "is_linux": False,
+                  "is_unix": False,
+                  "glibc": "",
+                  "macosx_target": "",
+              },
+          ]
+          others = [{**leg, "part": "all"} for leg in others]
+          chosen = linux_x64 + (others if os.environ.get("FULL_MATRIX") == "true" else [])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"include={json.dumps(chosen)}\n")
+          print(f"Selected {len(chosen)} platform leg(s):", [(c["name"], c["part"]) for c in chosen])
+          PY
+
+  rust-and-packaging:
+    name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
+    needs: matrix
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.include) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Cache Cargo registry and HiGHS source archive (Linux)
+        if: ${{ matrix.is_linux }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            ~/.cache/dew/rust/highs
+          key: rime-${{ matrix.name }}-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: |
+            rime-${{ matrix.name }}-deps-
+
+      - name: Cache Cargo registry and HiGHS source archive (macOS / Windows)
+        if: ${{ !matrix.is_linux }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/dew/rust/highs
+          key: rime-${{ matrix.name }}-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: |
+            rime-${{ matrix.name }}-deps-
+
+      - name: Set up Python 3.12 packaging environment
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          IS_LINUX: ${{ matrix.is_linux }}
+          IS_UNIX: ${{ matrix.is_unix }}
+          MACOSX_TARGET: ${{ matrix.macosx_target }}
+        run: |
+          set -euo pipefail
+          venv_dir="$RUNNER_TEMP/ci-venv"
+          rm -rf "$venv_dir"
+          uv venv --seed -p 3.12 "$venv_dir"
+          if [ "$IS_UNIX" = "true" ]; then
+            py="$venv_dir/bin/python"
+          else
+            py="$venv_dir/Scripts/python.exe"
+          fi
+          if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
+            uv pip install --python "$py" packaging pytest \
+              auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0 \
+              nvidia-cuda-nvcc==13.4.92
+          elif [ "$IS_LINUX" = "true" ]; then
+            uv pip install --python "$py" packaging pytest \
+              auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0
+          else
+            uv pip install --python "$py" packaging pytest
+          fi
+          "$py" - <<'PY'
+          import importlib.util
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          venv_py = Path(os.path.abspath(sys.executable))
+          venv_bin = venv_py.parent
+          rust_home = Path.home() / ".cache" / "dew" / "rust"
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
+              env_f.write(f"PYO3_PYTHON={venv_py}\n")
+              env_f.write(f"DEW_RUST_HOME={rust_home}\n")
+              mac_target = os.environ.get("MACOSX_TARGET", "").strip()
+              if mac_target:
+                  env_f.write(f"MACOSX_DEPLOYMENT_TARGET={mac_target}\n")
+              if os.environ.get("MATRIX_NAME") == "linux-x86_64":
+                  spec = importlib.util.find_spec("nvidia.cu13")
+                  assert spec is not None and spec.submodule_search_locations, (
+                      "nvidia-cuda-nvcc (nvidia.cu13) not found in linux-x86_64 CI venv"
+                  )
+                  ptxas = next(
+                      (
+                          Path(os.path.abspath(loc)) / "bin" / "ptxas"
+                          for loc in spec.submodule_search_locations
+                          if (Path(os.path.abspath(loc)) / "bin" / "ptxas").is_file()
+                      ),
+                      None,
+                  )
+                  assert ptxas is not None, (
+                      f"ptxas binary missing under {list(spec.submodule_search_locations)}"
+                  )
+                  subprocess.run([str(ptxas), "--version"], check=True)
+                  env_f.write(f"DEW_PTXAS={ptxas}\n")
+                  env_f.write("DEW_REQUIRE_PTXAS=1\n")
+
+          path_entries = [str(venv_bin)]
+          if os.environ.get("IS_LINUX") == "true":
+              import ziglang
+
+              path_entries.insert(0, str(Path(os.path.abspath(ziglang.__file__)).parent))
+
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path_f:
+              for entry in path_entries:
+                  path_f.write(f"{entry}\n")
+          PY
+
+      - name: Install pinned Rust toolchain and clippy
+        shell: bash
+        env:
+          IS_LINUX: ${{ matrix.is_linux }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_LINUX" = "true" ]; then
+            sh tools/rust_toolchain.sh rustup component add clippy
+          else
+            rustup toolchain install --no-self-update
+            rustup component add clippy
+          fi
+
+      - name: Clippy and Rust workspace tests
+        if: matrix.part != 'packages'
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          IS_LINUX: ${{ matrix.is_linux }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_LINUX" = "true" ]; then
+            sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+            if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
+              sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked -- --nocapture
+            else
+              sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked
+            fi
+          else
+            cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+            cargo test --manifest-path rust/Cargo.toml --workspace --release --locked
+          fi
+
+      - name: Run JAX on the PJRT plugin for the host
+        if: matrix.name == 'linux-x86_64' && matrix.part != 'packages'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release --locked
+          uv venv -p 3.12 "$RUNNER_TEMP/jax"
+          uv pip install --python "$RUNNER_TEMP/jax/bin/python" jax==0.12.2 jaxlib==0.12.2
+          target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
+            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
+
+      - name: Packaging and standalone export tests
+        if: matrix.part != 'tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest -v tests/test_rime_packaging.py tests/test_highs_archive.py
+
+      - name: Build and smoke-test release artifacts
+        if: matrix.part != 'tests'
+        shell: bash
+        env:
+          IS_LINUX: ${{ matrix.is_linux }}
+          IS_UNIX: ${{ matrix.is_unix }}
+          GLIBC: ${{ matrix.glibc }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          set -euo pipefail
+          dist_dir="$RUNNER_TEMP/rime-dist"
+          rm -rf "$dist_dir"
+          mkdir -p "$dist_dir"
+
+          if [ "$IS_LINUX" = "true" ]; then
+            python rust/packaging/release.py wheel --glibc "$GLIBC" --out-dir "$dist_dir"
+          else
+            python rust/packaging/release.py wheel --out-dir "$dist_dir"
+          fi
+
+          if [ "$IS_UNIX" = "true" ]; then
+            python rust/packaging/release.py xla-archive --smoke-link --out-dir "$dist_dir"
+          fi
+
+          uv venv -p 3.12 "$RUNNER_TEMP/smoke-venv"
+          if [ "$IS_UNIX" = "true" ]; then
+            smoke_py="$RUNNER_TEMP/smoke-venv/bin/python"
+          else
+            smoke_py="$RUNNER_TEMP/smoke-venv/Scripts/python.exe"
+          fi
+
+          whl=$(python - "$dist_dir" <<'PY'
+          import sys
+          from pathlib import Path
+
+          wheels = sorted(Path(sys.argv[1]).glob("*.whl"))
+          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
+          print(wheels[0])
+          PY
+          )
+          uv pip install --python "$smoke_py" "$whl" pytest z3-solver
+          "$smoke_py" -I - <<'PY'
+          import ctypes
+          import importlib.util
+          import os
+          import pickle
+          import sys
+          from pathlib import Path
+
+          if sys.platform == "linux":
+              spec = importlib.util.find_spec("rime")
+              assert spec is not None and spec.origin is not None
+              xla_so = Path(spec.origin).parent / "librime_xla.so"
+              assert xla_so.is_file(), f"missing bundled {xla_so}"
+              lib = ctypes.CDLL(str(xla_so))
+              lib.rime_xla_abi_version.restype = ctypes.c_uint32
+              assert lib.rime_xla_abi_version() == 3
+
+          import rime
+
+          expected = os.environ.get("EXPECTED_VERSION", "").strip()
+          if expected:
+              assert rime.__version__ == expected, f"{rime.__version__!r} != {expected!r}"
+          target = rime.facts_catalog_targets()["sm103"]
+          assert type(target).__module__ == "rime._rime"
+          assert pickle.loads(pickle.dumps(target)) == target
+          assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx_text"]
+          plan_ok = rime.codegen_plan_xla_composite(
+              "sm_103a", "rime.row_norm_fwd",
+              [("bf16", [64, 128]), ("bf16", [128])], [("bf16", [64, 128]), ("f32", [64])],
+              {"kind": "rmsnorm", "eps": 1e-6},
+          )
+          assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None, plan_ok
+          plan_no = rime.codegen_plan_xla_composite(
+              "sm_103a", "rime.sinkhorn", [("f32", [8, 12, 12])], [("f32", [8, 12, 12])],
+              {"dim": 12, "iters": 4, "backward": False},
+          )
+          assert plan_no["admitted"] is False and plan_no["reason"], plan_no
+          print("SMOKE_OK", rime.__version__, target.generation)
+          PY
+          "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_calibrator.py tests/test_algebra_boundary.py
+
+      - name: Upload release artifacts
+        if: ${{ inputs.upload_artifacts && matrix.part != 'tests' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/rime-dist/*.whl
+            ${{ runner.temp }}/rime-dist/*.whl.metadata
+            ${{ runner.temp }}/rime-dist/*.whl.sha256
+            ${{ runner.temp }}/rime-dist/*.tar.gz
+            ${{ runner.temp }}/rime-dist/*.tar.gz.sha256
+            ${{ runner.temp }}/rime-dist/*.tar.gz.sri
+
+  verus:
+    name: Verus SMT verification
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'verus' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Verus and Rust toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/verify
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+          key: rime-verus-${{ hashFiles('tools/verus.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml') }}
+          restore-keys: |
+            rime-verus-
+
+      - name: Run trust-surface audit and Verus harnesses
+        run: sh tools/verus.sh
+
+  miri:
+    name: Miri UB checks
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'miri' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Miri toolchain and Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            ~/.cache/dew/rust/.miri-*
+            ~/.cache/miri
+          key: rime-miri-${{ hashFiles('tools/miri.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-miri-
+
+      - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
+        run: |
+          set -euo pipefail
+          sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-ffi -p rime-xla --locked
+          MIRIFLAGS="-Zmiri-disable-isolation" sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-fs --locked
+          sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-pjrt --lib --locked -- abi::
+
+  kani:
+    name: Kani harnesses (${{ matrix.crate }})
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'kani' }}
+    runs-on: ubuntu-latest
+    # Every harness of a crate, two at a time, each at its limit below.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        crate: [rime-facts, rime-canon, rime-algebra, rime-schedule, rime-ptx, rime-xla, rime-ffi]
+        include:
+          # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
+          - crate: rime-algebra
+            features: --features kani-pure
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Kani and Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/kani
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-kani-
+
+      - name: Run every harness of ${{ matrix.crate }}
+        # Two at a time, for a checker can take half the runner's memory; one past ten minutes fails by name.
+        run: >-
+          sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} ${{ matrix.features }}
+          -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
+
+  lean:
+    name: Aeneas Lean 4 proofs & audit
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'lean' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Charon, Aeneas, Lean 4, and Mathlib
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/aeneas-*
+            ~/.cache/dew/verify/elan
+            ~/.cache/dew/verify/lake-packages
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            rust/lean/.lake/build
+          key: rime-lean-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-lean-
+
+      - name: Install OCaml build dependencies when Aeneas is not cached
+        run: |
+          set -euo pipefail
+          if ! compgen -G "$HOME/.cache/dew/verify/aeneas-build-*/aeneas" >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
+          fi
+
+      - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
+        run: sh tools/aeneas_lean.sh
