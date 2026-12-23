@@ -4976,6 +4976,7 @@ mod tests {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 uses_pdl: pdl,
                 ..dec_req
             };
@@ -4998,6 +4999,7 @@ mod tests {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 uses_pdl: pdl,
                 ..dec_req
             };
@@ -6342,8 +6344,8 @@ mod tests {
             }
         }
 
-        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32, on the forward and the merge after it;
-        //    tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
+        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32 on the forward, whose merge walks no keys and
+        //    takes the split's parts whatever its tile; tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
         {
             let facts103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             for kind in [
@@ -6351,34 +6353,36 @@ mod tests {
                 AttentionScheduleKind::DecodeDirect,
                 AttentionScheduleKind::DecodeMerge,
             ] {
-                let p = derive_attention_plan(
-                    AttentionPlanRequest {
-                        kind,
-                        dtype: MmaDType::Bf16,
-                        batch: 1,
-                        seq_q: 1,
-                        seq_kv: 384,
-                        num_q_heads: 32,
-                        num_kv_heads: 4,
-                        head_dim: 128,
-                        value_dim: 128,
-                        page_size: 96,
-                        mask: AttentionMask::Full,
-                        softcap: false,
-                        has_sinks: false,
-                        has_doc_ids: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        requested_block_q: 0,
-                        requested_block_kv: 0,
-                        requested_stages: 0,
-                        requested_splits: 0,
-                        keeps_probabilities: false,
-                    },
-                    facts103,
-                )
-                .unwrap();
-                assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+                let request = AttentionPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 1,
+                    seq_kv: 384,
+                    num_q_heads: 32,
+                    num_kv_heads: 4,
+                    head_dim: 128,
+                    value_dim: 128,
+                    page_size: 96,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                    keeps_probabilities: false,
+                };
+                let p = derive_attention_plan(request, facts103).unwrap();
+                if kind == AttentionScheduleKind::DecodeMerge {
+                    let split = derive_attention_plan(AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..request }, facts103).unwrap();
+                    assert_eq!((p.block_kv, p.kv_splits), (1, split.kv_splits));
+                } else {
+                    assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+                }
             }
             let tight = NvidiaTargetFacts { max_smem_bytes: 49_152, ..facts103 };
             for req_bq in [0u32, 64] {
