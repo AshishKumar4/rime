@@ -1703,7 +1703,7 @@ private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaF
   cases family <;> cases keeps <;> cases key_grads <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   step as ⟨b, hb⟩
   rw [← hb]
-  cases b <;> simp only [WP.spec_ok] <;> decide
+  cases b <;> decide
 
 @[step]
 private theorem compute_prefill_smem_for_cfg_spec
