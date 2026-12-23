@@ -116,13 +116,18 @@ theorem k_major_core_matrices (start rb : Nat) (t : NV.Async.Wgmma.InType) (mn k
     NV.Async.Wgmma.Desc.addrOf { start, lbo := 128, sbo := 8 * rb, baseOffset := 0, swizzle := .none } t true mn k =
       start + coreMatrixOffset rb mn (k * (t.bits / 8)) := by
   obtain ⟨hpos, hfill⟩ := bytes_fill_a_chunk t
+  have hchunk : 16 / (t.bits / 8) * (t.bits / 8) = 16 := by rw [Nat.mul_comm]; exact hfill
   have hmod : k % (16 / (t.bits / 8)) * (t.bits / 8) = k * (t.bits / 8) % 16 := by
-    rw [← hfill, Nat.mul_comm (t.bits / 8) (16 / (t.bits / 8)), Nat.mul_mod_mul_right]
+    have h := Nat.mul_mod_mul_right k (16 / (t.bits / 8)) (t.bits / 8)
+    rw [hchunk] at h
+    exact h.symm
   have hdiv : k / (16 / (t.bits / 8)) = k * (t.bits / 8) / 16 := by
-    rw [← hfill, Nat.mul_comm (t.bits / 8) (16 / (t.bits / 8)), Nat.mul_div_mul_right _ _ hpos]
+    have h := Nat.mul_div_mul_right k (16 / (t.bits / 8)) hpos
+    rw [hchunk] at h
+    exact h.symm
   unfold NV.Async.Wgmma.Desc.addrOf coreMatrixOffset
-  simp only [NV.Async.Swizzle.span, NV.Async.Swizzle.apply, eq_self_iff_true, beq_self_eq_true,
-    ↓reduceIte, Nat.zero_mod, Nat.sub_zero, Nat.mod_self, Nat.mul_zero, Nat.add_zero, hmod, hdiv]
+  simp only [NV.Async.Swizzle.span, NV.Async.Swizzle.apply, beq_self_eq_true, ↓reduceIte, Nat.zero_mod,
+    Nat.sub_zero, Nat.mod_self, Nat.mul_zero, Nat.add_zero, hmod, hdiv]
   omega
 
 /-- An unswizzled matrix by rows of MN, of `rows` rows of K: with a leading offset of 128 along K and a stride offset of
@@ -132,13 +137,18 @@ theorem mn_major_core_matrices (start rows : Nat) (t : NV.Async.Wgmma.InType) (m
     NV.Async.Wgmma.Desc.addrOf { start, lbo := 128, sbo := rows * 16, baseOffset := 0, swizzle := .none } t false mn k =
       start + mn * (t.bits / 8) / 16 * (rows * 16) + k / 8 * 128 + k % 8 * 16 + mn * (t.bits / 8) % 16 := by
   obtain ⟨hpos, hfill⟩ := bytes_fill_a_chunk t
+  have hchunk : 16 / (t.bits / 8) * (t.bits / 8) = 16 := by rw [Nat.mul_comm]; exact hfill
   have hmod : mn % (16 / (t.bits / 8)) * (t.bits / 8) = mn * (t.bits / 8) % 16 := by
-    rw [← hfill, Nat.mul_comm (t.bits / 8) (16 / (t.bits / 8)), Nat.mul_mod_mul_right]
+    have h := Nat.mul_mod_mul_right mn (16 / (t.bits / 8)) (t.bits / 8)
+    rw [hchunk] at h
+    exact h.symm
   have hdiv : mn / (16 / (t.bits / 8)) = mn * (t.bits / 8) / 16 := by
-    rw [← hfill, Nat.mul_comm (t.bits / 8) (16 / (t.bits / 8)), Nat.mul_div_mul_right _ _ hpos]
+    have h := Nat.mul_div_mul_right mn (16 / (t.bits / 8)) hpos
+    rw [hchunk] at h
+    exact h.symm
   unfold NV.Async.Wgmma.Desc.addrOf
-  simp only [NV.Async.Swizzle.span, NV.Async.Swizzle.apply, Bool.false_eq_true, beq_self_eq_true,
-    eq_self_iff_true, ↓reduceIte, Nat.zero_mod, Nat.sub_zero, Nat.mod_self, Nat.mul_zero, Nat.add_zero, hmod, hdiv]
+  simp only [NV.Async.Swizzle.span, NV.Async.Swizzle.apply, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte,
+    Nat.zero_mod, Nat.sub_zero, Nat.mod_self, Nat.mul_zero, Nat.add_zero, hmod, hdiv]
   omega
 
 /-- `swizzle_lbo_sbo` gives a swizzled matrix by rows of K a stride offset of 8 rows of its swizzle's span. -/
@@ -158,13 +168,9 @@ theorem core_matrix_lbo_sbo_spec (rb : Std.U32) (mn_major : Bool) (h : 8 * rb.va
   unfold codegen.ir.core_matrix_lbo_sbo
   step as ⟨along, halong⟩
   step as ⟨down, hdown⟩
-  have h8 : (8#u32 : Std.U32).val = 8 := by decide
-  have h16 : (16#u32 : Std.U32).val = 16 := by decide
-  rw [h8, h16] at halong
-  rw [h8] at hdown
   cases mn_major
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨halong, hdown⟩
-  · simp only [↓reduceIte, WP.spec_ok]; exact ⟨hdown, halong⟩
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨by omega, hdown⟩
+  · simp only [↓reduceIte, WP.spec_ok]; exact ⟨hdown, by omega⟩
 
 /-- An unswizzled matrix by rows of K, described by `core_matrix_lbo_sbo` and encoded for `tcgen05.mma`: nvgpu-lean
 reads its element `(mn, k)` where the core-matrix stagers put byte `k * bytes` of row `mn`. -/
@@ -191,5 +197,60 @@ theorem k_major_core_matrix_descriptor_reads_core_matrices (start rb : Std.U32) 
     congr 1 <;> omega
   rw [hdesc]
   exact k_major_core_matrices start.val rb.val t mn k
+
+/-- A swizzled matrix by rows of K, described by `swizzle_lbo_sbo` and encoded for `tcgen05.mma` from a start that keeps
+16-byte units: nvgpu-lean reads its element `(mn, k)` where a TMA copy of rows one span wide stored it. -/
+theorem k_major_swizzled_descriptor_reads_tma_rows (start : Std.U32) (swz : codegen.ir.SwizzleMode) (h : swz ≠ .None)
+    (t : NV.Async.Wgmma.InType) (mn k : Nat) (hstart : start.val % 16 = 0 ∧ start.val < 2 ^ 18) :
+    (do
+      let offsets ← codegen.ir.swizzle_lbo_sbo swz
+      codegen.ir.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 swz) ⦃ d =>
+      ∃ desc, NV.Async.Tcgen05.sdesc (UInt64.ofNat d.val) = .ok desc ∧
+        desc.addrOf t true mn k =
+          (nvSwizzle swz).apply (start.val + mn * (nvSwizzle swz).span + k * (t.bits / 8)) ⦄ := by
+  have hspan : (nvSwizzle swz).span ≠ 0 := by cases swz <;> simp_all [nvSwizzle, NV.Async.Swizzle.span]
+  have hsmall : (nvSwizzle swz).span ≤ 128 ∧ (nvSwizzle swz).span % 2 = 0 := by
+    cases swz <;> simp [nvSwizzle, NV.Async.Swizzle.span]
+  apply WP.spec_bind (swizzle_lbo_sbo_spec swz h)
+  intro offsets hp
+  obtain ⟨hlbo, hsbo⟩ := hp
+  apply WP.spec_mono (encode_tcgen05_smem_desc_spec start offsets.1 offsets.2 0#u8 swz)
+  intro d hd
+  refine ⟨_, hd, ?_⟩
+  have h0 : (0#u8 : Std.U8).val = 0 := by decide
+  have hdesc : descOf start offsets.1 offsets.2 0#u8 swz =
+      { start := start.val, lbo := 16, sbo := 8 * (nvSwizzle swz).span, baseOffset := 0,
+        swizzle := nvSwizzle swz } := by
+    unfold descOf
+    rw [hlbo, hsbo, h0]
+    congr 1 <;> omega
+  rw [hdesc]
+  exact k_major_swizzled_reads_rows_of_the_span start.val 16 (nvSwizzle swz) t mn k hspan
+
+/-- A swizzled matrix by rows of MN, `rows` rows of K tall in atoms one span wide (`swizzle_mn_major_lbo_sbo`'s
+offsets): nvgpu-lean reads its element `(mn, k)` where a TMA copy of those atoms stored byte `mn * bytes` of row `k`:
+the atom of that byte, row `k` of it, and the byte within the span. -/
+theorem mn_major_swizzled_reads_atoms_of_rows (start rows : Nat) (s : NV.Async.Swizzle) (t : NV.Async.Wgmma.InType)
+    (mn k : Nat) (hs : s = .b32 ∨ s = .b64 ∨ s = .b128) :
+    NV.Async.Wgmma.Desc.addrOf { start, lbo := rows * s.span, sbo := 8 * s.span, baseOffset := 0, swizzle := s } t
+        false mn k =
+      s.apply (start + mn * (t.bits / 8) / s.span * (rows * s.span) + k * s.span + mn * (t.bits / 8) % s.span) := by
+  obtain ⟨hpos, hfill⟩ := bytes_fill_a_chunk t
+  have hchunk : 16 / (t.bits / 8) * (t.bits / 8) = 16 := by rw [Nat.mul_comm]; exact hfill
+  have hmod : mn % (16 / (t.bits / 8)) * (t.bits / 8) = mn * (t.bits / 8) % 16 := by
+    have h := Nat.mul_mod_mul_right mn (16 / (t.bits / 8)) (t.bits / 8)
+    rw [hchunk] at h
+    exact h.symm
+  have hdiv : mn / (16 / (t.bits / 8)) = mn * (t.bits / 8) / 16 := by
+    have h := Nat.mul_div_mul_right mn (16 / (t.bits / 8)) hpos
+    rw [hchunk] at h
+    exact h.symm
+  rcases hs with rfl | rfl | rfl <;>
+  · unfold NV.Async.Wgmma.Desc.addrOf
+    simp only [NV.Async.Swizzle.span, beq_iff_eq, reduceCtorEq, Bool.false_eq_true, ↓reduceIte, Nat.zero_mod,
+      Nat.sub_zero, Nat.mod_self, Nat.mul_zero, Nat.add_zero, ← Nat.div_div_eq_div_mul, hmod, hdiv]
+    simp only [Nat.div_div_eq_div_mul, Nat.reduceMul]
+    congr 1
+    omega
 
 end Rime.Ptx
