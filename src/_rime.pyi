@@ -2989,6 +2989,7 @@ def codegen_emit_diagonal_scan_ptx(
     *,
     io_dtype: str = "bf16",
     gate_dtype: str | None = None,
+    gate_group: int = 1,
     has_starts: bool = False,
     backward: bool = False,
     uses_pdl: bool = False,

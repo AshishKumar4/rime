@@ -3104,10 +3104,11 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
 }
 
 /// Emits a channel walk's launches through its scratch: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t`
-/// (HGRN's, RG-LRU's and MinGRU's carry), its forward (`x`, `g [B, T, C]`, `state [B, C]` fp32 and the optional
-/// `starts [B, T]` S32 to `y` and `final`) or its `backward` (with `dy` and `dfinal`, to `dx`, `dg` and
-/// `dstate`); `launches`, each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`,
-/// its buffers' bytes; `layout`, its programs.
+/// (HGRN's, RG-LRU's and MinGRU's carry), its forward (`x`, `g [B, T, C / gate_group]`, `state [B, C]` fp32 and
+/// the optional `starts [B, T]` S32 to `y`, `final` and each span's entering state) or its `backward` (with the
+/// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
+/// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
+/// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names).
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3117,6 +3118,7 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     *,
     io_dtype="bf16",
     gate_dtype=None,
+    gate_group=1,
     has_starts=false,
     backward=false,
     uses_pdl=false,
@@ -3130,6 +3132,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
     channels: u32,
     io_dtype: &str,
     gate_dtype: Option<&str>,
+    gate_group: u32,
     has_starts: bool,
     backward: bool,
     uses_pdl: bool,
@@ -3140,6 +3143,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
         kind: WalkKind::Diagonal,
         io_dtype: io,
         gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
+        gate_group,
         batch,
         seq_len,
         channels,

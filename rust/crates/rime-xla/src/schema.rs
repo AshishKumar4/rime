@@ -769,7 +769,7 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
+const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false)];
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
@@ -1413,7 +1413,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         version: COMPOSITE_VERSION,
         attrs: CHANNEL_WALK_ATTRS,
         operands: &[req_slot("x"), req_slot("g"), req_slot("state"), opt_slot("starts", "packed documents")],
-        results: &[req_slot("y"), req_slot("final")],
+        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
     },
     CompositeSchema {
         name: COMPOSITE_DIAGONAL_SCAN_BWD,
@@ -1423,7 +1423,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         operands: &[
             req_slot("x"),
             req_slot("g"),
-            req_slot("state"),
+            req_slot("entering"),
             opt_slot("starts", "packed documents"),
             req_slot("dy"),
             req_slot("dfinal"),
