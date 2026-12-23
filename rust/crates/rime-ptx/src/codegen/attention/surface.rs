@@ -417,6 +417,11 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         b32s.extend(["%r_kv_wrap", "%r_kv_shift", "%r_walk", "%r_peak_tx"].map(String::from));
         preds.push("%p_peak".into());
     }
+    if spec.surface.delta {
+        // Each row's part of `D` (`emit_two_row_bwd_p_and_ds_stage`).
+        f32s.extend(slots.iter().map(|slot| format!("%f_dsum{slot}")));
+        preds.extend(["%p_dlead", "%p_dvalid"].map(String::from));
+    }
     if spec.surface.spans.is_some() || spec.surface.initial.is_some() {
         preds.push("%p_sf_in".into());
     }

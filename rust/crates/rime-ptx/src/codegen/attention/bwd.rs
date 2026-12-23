@@ -1503,6 +1503,9 @@ fn emit_two_row_bwd_p_and_ds_stage(
         surface::emit_row_terms(body, spec, slot, q_tok);
         surface::emit_span_bits(body, spec, slot, "%r_kv_base", Some("%r_kv_col"));
     }
+    if spec.surface.delta {
+        body.extend(["mov.f32 %f_dsum0, 0f00000000;".into(), "mov.f32 %f_dsum1, 0f00000000;".into()]);
+    }
     // A column's eight lanes share `%r_col_lane`, which the first four lead; a row's four lanes share a group, which
     // its first leads.
     let (columns, rows) = (surface::bias_sums_columns(spec), surface::bias_sums_rows(spec));
@@ -1555,6 +1558,11 @@ fn emit_two_row_bwd_p_and_ds_stage(
                     surface::emit_drop(body, spec, slot, "%r_kv_tok");
                     body.push(format!("mul.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
                 }
+                // A delta call sums `P z dP` of the row, with the very `z dP` its backward subtracts `D` from.
+                if spec.surface.delta {
+                    body.push(format!("fma.rn.f32 %f_dsum{slot}, %f_p_val, %f_dp{idx}, %f_dsum{slot};"));
+                    continue;
+                }
                 body.push(format!("sub.f32 %f_ds_val, %f_dp{idx}, {drow_reg};"));
                 body.push("mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into());
                 if spec.surface.bias_grads {
@@ -1596,6 +1604,26 @@ fn emit_two_row_bwd_p_and_ds_stage(
             surface::emit_lane_sum(body, &sum, &[1, 2]);
             surface::emit_bias_grad_row(body, slot, q_tok, &sum, "%p_lead_row");
         }
+    }
+    // A delta call adds each row's part of `D` into it (`ptr_dq`), from the row's leading lane.
+    if spec.surface.delta {
+        body.push("setp.eq.u32 %p_dlead, %r_col_lane, 0;".into());
+        for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
+            let sum = format!("%f_dsum{slot}");
+            surface::emit_lane_sum(body, &sum, &[1, 2]);
+            body.extend([
+                format!("setp.lt.u32 %p_dvalid, {q_tok}, %r_seq_q;"),
+                "and.pred %p_dvalid, %p_dvalid, %p_dlead;".into(),
+                "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
+                format!("cvt.u64.u32 %rd_tmp, {q_tok};"),
+                "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
+                "shl.b64 %rd_off, %rd_off, 2;".into(),
+                "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
+                format!("@%p_dvalid red.global.add.f32 [%rd_ptr], {sum};"),
+            ]);
+        }
+        body.push("bar.sync 0;".into());
+        return;
     }
     // `P` is read only by the gradient of the values.
     if !spec.surface.dq_only {
@@ -2003,7 +2031,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 true,
             );
         }
-        // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq
+        // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq; a delta call made `D` instead.
+        if spec.surface.delta {
+            return;
+        }
         emit_hopper_wgmma_ss(
             body,
             spec.dtype,
@@ -2661,7 +2692,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 false,
             );
         }
-        // 6. dQ_tile = dS @ K -> atomic add into ptr_dq
+        // 6. dQ_tile = dS @ K -> atomic add into ptr_dq; a delta call made `D` instead.
+        if spec.surface.delta {
+            return;
+        }
         emit_mma_sync_gemm(
             body,
             spec.dtype,
