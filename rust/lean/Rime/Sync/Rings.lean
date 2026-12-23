@@ -45,9 +45,8 @@ theorem walk_eq (S k : ℕ) (hS : 0 < S) : walk S k = (k % S, (k / S) % 2) := by
   | succ k ih =>
     rw [walk, ih]
     unfold step
-    by_cases hwrap : k % S + 1 = S
-    · rw [ite_cond_eq_true _ _ (eq_true hwrap)]
-      have hdiv : (k + 1) / S = k / S + 1 := by
+    split_ifs with hwrap
+    · have hdiv : (k + 1) / S = k / S + 1 := by
         have := Nat.div_add_mod k S
         have : k + 1 = S * (k / S + 1) := by linarith
         rw [this, Nat.mul_div_cancel_left _ hS]
@@ -58,8 +57,7 @@ theorem walk_eq (S k : ℕ) (hS : 0 < S) : walk S k = (k % S, (k / S) % 2) := by
       rw [hdiv, hmod]
       congr 1
       omega
-    · rw [ite_cond_eq_false _ _ (eq_false hwrap)]
-      have hlt : k % S + 1 < S := by have := Nat.mod_lt k hS; omega
+    · have hlt : k % S + 1 < S := by have := Nat.mod_lt k hS; omega
       have hdiv : (k + 1) / S = k / S := by
         have h1 := Nat.div_add_mod k S
         have h2 : k + 1 = S * (k / S) + (k % S + 1) := by omega
@@ -97,6 +95,7 @@ theorem producer_waits_the_release_it_overwrites (S k : ℕ) (hS : 0 < S) :
       rw [Nat.mul_add_div hS, Nat.div_eq_of_lt (Nat.mod_lt _ hS), Nat.add_zero]
     rw [hdiv]
     dsimp only
+    generalize (k - S) / S = q
     omega
 
 end Rime.Sync.Rings
