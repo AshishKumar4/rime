@@ -30,7 +30,7 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::gemm_plan_seconds;
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
-    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    GemmPlanRequest, GemmReads, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
     derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx,
     emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
@@ -1638,7 +1638,7 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn)
+    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn, GemmReads::NONE)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;

@@ -42,6 +42,7 @@ pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx, emit_linear_ce_merge_ptx_with_facts,
 };
+pub use hooked::{Hooks, Read};
 pub use persistent::{
     Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_overwrite,
     emit_stage4_gemm_ptx_with_facts,
@@ -49,7 +50,7 @@ pub use persistent::{
 pub use plan::{
     GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
     GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
+    GemmPlanRequest, GemmReads, GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
     derive_gemm_stage_budget, derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
     derive_gemm_tma_box_mn, derive_planar_snake_band,
     derive_tcgen05_halves_swizzle, next_tmem_pow2,
@@ -5880,7 +5881,7 @@ mod tests {
                 round_pre_act: false,
             },
             NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
-            Some(&program),
+            Hooks { epilogue: Some(&program), ..Hooks::default() },
         )
         .unwrap();
         let a: Vec<f32> =
@@ -6792,7 +6793,7 @@ mod tests {
                 ..base
             };
             assert_eq!(
-                derive_gemm_plan_for_layout(req, facts, true),
+                derive_gemm_plan_for_layout(req, facts, true, GemmReads::NONE),
                 Err(GemmPlanError::TileUnsupportedOnFamily)
             );
             assert!(
@@ -6855,7 +6856,7 @@ mod tests {
         };
         for uses_clc in [true, false] {
             let req = GemmPlanRequest { uses_clc, ..kn17_clc };
-            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, true).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, true, GemmReads::NONE).unwrap();
             // TMA loads A, whose K is even, and not B.
             assert!(plan.uses_tma && !plan.b_uses_tma && swizzle.is_some());
             assert!(plan.uses_clc == uses_clc && plan.tmem_columns > 0);
@@ -6889,7 +6890,7 @@ mod tests {
                 ..base
             };
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, true).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, true, GemmReads::NONE).unwrap();
             assert!(!plan.uses_tma && !plan.b_uses_tma && swizzle.is_none() && plan.stages >= 2);
             emit_grouped_gmm_ptx(GroupedGemmSpec {
                 target_sm,
@@ -7104,7 +7105,7 @@ mod tests {
                 round_pre_act: false,
             },
             sm80_2cta,
-            Some(&program),
+            Hooks { epilogue: Some(&program), ..Hooks::default() },
         )
         .unwrap();
         let grid_x = match kernel.formal_abi.grid_rules[0] {

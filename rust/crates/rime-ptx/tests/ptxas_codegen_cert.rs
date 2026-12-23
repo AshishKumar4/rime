@@ -20,7 +20,7 @@ use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
     emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_hooked, emit_grouped_tgmm_ptx,
-    emit_stage4_gemm_ptx_hooked, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
+    emit_stage4_gemm_ptx_hooked, Hooks, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
@@ -2010,7 +2010,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     round_pre_act: false,
                 },
                 facts,
-                Some(&program),
+                Hooks { epilogue: Some(&program), ..Hooks::default() },
             )
             .unwrap();
             check_clean_cubin("gemm_s4_hooked_dense", &dense, sm, &dense.module.kernels[0].name, ptxas, &scratch, &mut report);
@@ -2024,7 +2024,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     round_pre_act: false,
                 },
                 facts,
-                Some(&program),
+                Hooks { epilogue: Some(&program), ..Hooks::default() },
             )
             .unwrap();
             check_clean_cubin(

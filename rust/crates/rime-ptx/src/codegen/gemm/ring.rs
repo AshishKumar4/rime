@@ -32,14 +32,13 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::grouped::{
     GroupedGemmSpec, emit_gmm_tma_atoms, emit_tgmm_tile_header, emit_tgmm_transpose_stage,
 };
-use crate::codegen::gemm::hooked::{Element, Hooked, epilogue_element};
-use crate::codegen::hooks::Program;
+use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, epilogue_element};
 use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     block_scale_sf_slots, block_scale_smem_bytes_per_stage,
 };
-use crate::codegen::gemm::staging::{SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo};
+use crate::codegen::gemm::staging::{Coords, SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads};
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
@@ -1022,11 +1021,11 @@ fn build_ws_tcgen05_kernel(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     let req = cfg.req;
     let is_gmm = cfg.is_gmm;
-    let hooked = hook.map(Hooked::new);
+    let hooked = hooks.epilogue();
     // An element of the output: its row, column and group, the extents the program's sides are laid over.
     let element = Element {
         row: "%r_grow",
@@ -1091,6 +1090,9 @@ fn build_ws_tcgen05_kernel(
         has_tma_producer,
         a_bytes + b_bytes + scale_bytes,
     );
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (M where dense), B's its N.
+    let a_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
+    let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some("%r_g"));
     if !a_uses_tma && !a_copied {
         let row_lim = if is_gmm { "%r_gend" } else { "%r_M" };
         let rows = if has_gather {
@@ -1098,19 +1100,19 @@ fn build_ws_tcgen05_kernel(
         } else {
             TileRowSource::Direct { base_row: "%r_arow", row_lim }
         };
-        staging.add_k_minor("%rd_a", rows, local_m, 0, plan.swizzle, "A");
+        staging.add_k_minor("%rd_a", rows, local_m, 0, plan.swizzle, "A", a_read);
     }
     if !b_uses_tma {
         let base = if is_gmm { "%rd_wg" } else { "%rd_b" };
         if cfg.b_kn {
-            staging.add_n_minor(base, local_n, is_swiglu, a_bytes, cfg.b_kn_swz, plan.swizzle);
+            staging.add_n_minor(base, local_n, is_swiglu, a_bytes, cfg.b_kn_swz, plan.swizzle, b_read);
         } else {
             let rows = if is_swiglu {
                 TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n: local_n }
             } else {
                 TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
             };
-            staging.add_k_minor(base, rows, local_n, a_bytes, plan.swizzle, "B");
+            staging.add_k_minor(base, rows, local_n, a_bytes, plan.swizzle, "B", b_read);
         }
     }
     let staging = staging;
@@ -1240,9 +1242,7 @@ fn build_ws_tcgen05_kernel(
     emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    if let Some(hooked) = &hooked {
-        hooked.loads(&mut body);
-    }
+    hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -1910,7 +1910,8 @@ fn build_ws_tcgen05_kernel(
             );
         }
         if !staging.is_empty() {
-            staging.emit_settle(&mut body, "%r_sbase", "%r_tid");
+            let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
+            staging.emit_settle(&mut body, "%r_sbase", "%r_tid", coords);
         }
         if is_block_scaled_in {
             let a_lim_reg = if is_gmm { "%r_gend" } else { "%r_M" };
@@ -2596,7 +2597,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     dense_split_k: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
         WsTcgen05Config {
@@ -2613,7 +2614,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
         plan,
         kernel_name,
         params,
-        hook,
+        hooks,
     )
 }
 
@@ -2624,7 +2625,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
         WsTcgen05Config {
@@ -2641,7 +2642,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
         plan,
         kernel_name,
         params,
-        hook,
+        hooks,
     )
 }
 

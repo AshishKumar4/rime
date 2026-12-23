@@ -1,16 +1,21 @@
-//! A GEMM's element program (`codegen::hooks`) as its kernels take it (`#![forbid(unsafe_code)]`): its side
-//! operands among the kernel's arguments and its further outputs among its results, each a formal buffer over
-//! the product's extents, their addresses loaded once, and the program run at each element the epilogue
-//! holds, its first output the element the kernel stores as its own output, every further one stored here.
+//! A GEMM's element programs (`codegen::hooks`) as its kernels take them (`#![forbid(unsafe_code)]`): an
+//! epilogue's at each element of the output, its first output the element the kernel stores, every further
+//! one stored here; an operand's (`Read`) at each element of A or B as threads stage it, its one output the
+//! element the product multiplies. A program's side operands lie among the kernel's arguments and an
+//! epilogue's further outputs among its results, each a formal buffer over the extents its elements span,
+//! their addresses loaded once.
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::gemm::epilogue::{emit_epilogue_elem_f32, emit_gated_pair_f32};
-use crate::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType, GemmPlanRequest};
+use crate::codegen::gemm::plan::{
+    GemmEpilogue, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
+};
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Dtype, Extent, Program};
-use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
+use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
+use crate::codegen::legalize::NvidiaIsaFamily;
 
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
 pub struct Declared<'a> {
@@ -41,24 +46,181 @@ pub struct Element<'a> {
     pub cols: &'a str,
 }
 
-/// A GEMM's element program and the names its kernel gives its sides' and further outputs' addresses.
-#[derive(Debug, Clone)]
-pub struct Hooked<'a> {
+/// Which of a GEMM's element programs one is: the output's, A's or B's. It names the parameters and the
+/// registers that hold its sides' addresses, so that a kernel runs all three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Epilogue,
+    A,
+    B,
+}
+
+impl Role {
+    /// Its sides' parameters' and registers' prefixes.
+    const fn sides(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Epilogue => ("p_hook_s", "%hks"),
+            Self::A => ("p_hook_a", "%hka"),
+            Self::B => ("p_hook_b", "%hkb"),
+        }
+    }
+}
+
+/// An epilogue's further outputs' parameters' and registers' prefixes.
+const OUTPUT: (&str, &str) = ("p_hook_o", "%hko");
+
+/// An operand a GEMM reads through an element program: the type it lies in global memory as, and the program,
+/// whose one lane is each element widened to FP32 and whose one output is the element the product multiplies,
+/// of the product's type. Threads stage the operand (`gemm::staging`), running it on each element; one past K
+/// is zero, whatever the program makes of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Read<'a> {
+    pub stored: MmaDType,
     pub program: &'a Program,
 }
 
-const SIDE: &str = "%hks";
-const OUTPUT: &str = "%hko";
+/// What a GEMM runs beyond its product: a program at each element of its output, and at each element of A and
+/// of B as threads stage them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Hooks<'a> {
+    pub epilogue: Option<&'a Program>,
+    pub a: Option<Read<'a>>,
+    pub b: Option<Read<'a>>,
+}
 
-impl<'a> Hooked<'a> {
-    pub fn new(program: &'a Program) -> Self {
-        Self { program }
+impl<'a> Hooks<'a> {
+    /// The types the operands it reads through programs lie as, which the plan stages them from.
+    pub fn reads(&self) -> GemmReads {
+        GemmReads {
+            a: self.a.map(|read| read.stored),
+            b: self.b.map(|read| read.stored),
+        }
     }
 
-    /// The program's sides as the kernel's next arguments (`p_hook_s{i}`) and its outputs past the first as
-    /// its next results (`p_hook_o{j}`), each over `extents` (`Program::side_specs`; an output the product's
-    /// shape, of its own type).
+    pub fn epilogue(&self) -> Option<Hooked<'a>> {
+        self.epilogue
+            .map(|program| Hooked::of(program, Role::Epilogue))
+    }
+
+    /// Its programs' identity in a kernel's name: their canonical texts' digest (`Program::canonical`).
+    pub fn tag(&self) -> String {
+        let texts = [
+            self.epilogue.map(Program::canonical),
+            self.a
+                .map(|read| format!("{:?}:{}", read.stored, read.program.canonical())),
+            self.b
+                .map(|read| format!("{:?}:{}", read.stored, read.program.canonical())),
+        ];
+        if texts.iter().all(Option::is_none) {
+            return String::new();
+        }
+        let text = texts.map(Option::unwrap_or_default).join("|");
+        format!("_hk{}", &blake3::hash(text.as_bytes()).to_hex()[..12])
+    }
+
+    /// Each program's sides' addresses, and an epilogue's further outputs', loaded once where the kernel loads
+    /// its own.
+    pub fn loads(&self, body: &mut Vec<String>) {
+        let reads = [(self.a, Role::A), (self.b, Role::B)];
+        let operands = reads
+            .into_iter()
+            .filter_map(|(read, role)| read.map(|read| Hooked::of(read.program, role)));
+        for hooked in self.epilogue().into_iter().chain(operands) {
+            hooked.loads(body);
+        }
+    }
+
+    /// Whether the kernels of `family` run its operands' programs: those that stage operands as the tensor
+    /// cores read them (`gemm::staging`). An `mma.sync` kernel's fragments do not yet.
+    pub fn read_on(&self, family: NvidiaIsaFamily) -> Result<(), String> {
+        let staged = matches!(
+            family,
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+        );
+        if staged || (self.a.is_none() && self.b.is_none()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "a GEMM operand read through a program on {family:?}, whose mma.sync fragments do not yet run one"
+            ))
+        }
+    }
+
+    /// Whether its programs fit the product `req` names (`Hooked::fits`, `Read::fits`).
+    pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
+        if let Some(hooked) = self.epilogue() {
+            hooked.fits(req)?;
+        }
+        for read in [self.a, self.b].into_iter().flatten() {
+            read.fits(req)?;
+        }
+        Ok(())
+    }
+}
+
+/// The hooks type an operand element of `dtype` is.
+const fn element_type(dtype: MmaDType) -> Option<Dtype> {
+    match dtype {
+        MmaDType::Bf16 => Some(Dtype::Bf16),
+        MmaDType::F16 => Some(Dtype::F16),
+        MmaDType::Tf32 => Some(Dtype::F32),
+        MmaDType::F8E4M3 => Some(Dtype::F8E4M3),
+        MmaDType::F8E5M2 => Some(Dtype::F8E5M2),
+        _ => None,
+    }
+}
+
+impl Read<'_> {
+    /// Whether the read fits the product `req` names: an operand that lies as a whole element type, a program
+    /// of one lane and one output of the product's type, on a product its own elements scale none of.
+    pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
+        let made = self
+            .program
+            .outputs()
+            .iter()
+            .map(|output| output.dtype)
+            .collect::<Vec<_>>();
+        let kept = element_type(req.dtype);
+        if element_type(self.stored).is_none() || kept.is_none() {
+            return Err(format!(
+                "a GEMM operand read through a program lies as {:?} for a {:?} product: one of them packs its elements",
+                self.stored, req.dtype,
+            ));
+        }
+        if self.program.lanes() != 1 || made != [kept.unwrap_or(Dtype::F32)] {
+            return Err(format!(
+                "a GEMM operand's program reads {} lanes and makes {made:?}; its product multiplies one {:?}",
+                self.program.lanes(),
+                req.dtype,
+            ));
+        }
+        if req.scale_mode != GemmScaleMode::None {
+            return Err(format!(
+                "a GEMM operand's program makes the elements a {:?} product scales by blocks it would also make",
+                req.scale_mode,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A GEMM's element program, in the role its kernel runs it in.
+#[derive(Debug, Clone, Copy)]
+pub struct Hooked<'a> {
+    pub program: &'a Program,
+    pub role: Role,
+}
+
+impl<'a> Hooked<'a> {
+    pub fn of(program: &'a Program, role: Role) -> Self {
+        Self { program, role }
+    }
+
+    /// The program's sides as the kernel's next arguments (`p_hook_s{i}`, `p_hook_a{i}`, `p_hook_b{i}` by
+    /// role) and an epilogue's outputs past the first as its next results (`p_hook_o{j}`), each over `extents`
+    /// (`Program::side_specs`; an output the product's shape, of its own type).
     pub fn declare(&self, declared: &mut Declared<'_>, extents: Extents) {
+        let (param, _) = self.role.sides();
         for (side, spec) in self
             .program
             .side_specs(extents.rows, extents.cols, extents.groups)
@@ -66,7 +228,7 @@ impl<'a> Hooked<'a> {
             .enumerate()
         {
             declared.params.push(PtxParam {
-                name: format!("p_hook_s{side}"),
+                name: format!("{param}{side}"),
                 kind: PtxParamKind::Scalar(PtxType::U64),
             });
             declared
@@ -78,7 +240,7 @@ impl<'a> Hooked<'a> {
         let (rows, cols) = (extents.rows, extents.cols);
         for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
             declared.params.push(PtxParam {
-                name: format!("p_hook_o{output}"),
+                name: format!("{}{output}", OUTPUT.0),
                 kind: PtxParamKind::Scalar(PtxType::U64),
             });
             declared
@@ -128,16 +290,20 @@ impl<'a> Hooked<'a> {
 
     /// Each side's and further output's address, loaded once where the kernel loads its own.
     pub fn loads(&self, body: &mut Vec<String>) {
+        let (param, register) = self.role.sides();
         for side in 0..self.program.sides().len() {
-            body.push(format!("ld.param.u64 {SIDE}{side}, [p_hook_s{side}];"));
-            body.push(format!("cvta.to.global.u64 {SIDE}{side}, {SIDE}{side};"));
+            body.push(format!("ld.param.u64 {register}{side}, [{param}{side}];"));
+            body.push(format!(
+                "cvta.to.global.u64 {register}{side}, {register}{side};"
+            ));
         }
+        let (param, register) = OUTPUT;
         for output in 1..self.program.outputs().len() {
             body.push(format!(
-                "ld.param.u64 {OUTPUT}{output}, [p_hook_o{output}];"
+                "ld.param.u64 {register}{output}, [{param}{output}];"
             ));
             body.push(format!(
-                "cvta.to.global.u64 {OUTPUT}{output}, {OUTPUT}{output};"
+                "cvta.to.global.u64 {register}{output}, {register}{output};"
             ));
         }
     }
@@ -152,8 +318,9 @@ impl<'a> Hooked<'a> {
         element: Element<'_>,
         accurate: bool,
     ) -> String {
+        let (_, register) = self.role.sides();
         let sides: Vec<String> = (0..self.program.sides().len())
-            .map(|side| format!("{SIDE}{side}"))
+            .map(|side| format!("{register}{side}"))
             .collect();
         let sides: Vec<&str> = sides.iter().map(String::as_str).collect();
         let site = Site {
@@ -180,7 +347,7 @@ impl<'a> Hooked<'a> {
                 body,
                 &outputs[output],
                 made.dtype,
-                &format!("{OUTPUT}{output}"),
+                &format!("{}{output}", OUTPUT.1),
                 element,
             );
         }

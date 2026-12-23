@@ -14,8 +14,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, epilogue_element};
-use crate::codegen::hooks::{Extent, Program};
+use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Read, Role, epilogue_element};
+use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
@@ -31,7 +31,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::ring::{
     build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
 };
-use crate::codegen::gemm::staging::{FETCH_LANES, Staging, stage_atom_bytes, stage_lbo_sbo};
+use crate::codegen::gemm::staging::{Coords, FETCH_LANES, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
@@ -215,7 +215,7 @@ fn build_stage4_gemm_abi_and_params(
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     b_kn_swz: Option<SwizzleMode>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let req = spec.req;
     let b_n_dim: u8 = if spec.b_kn { 1 } else { 0 };
@@ -294,18 +294,21 @@ fn build_stage4_gemm_abi_and_params(
     } else {
         [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, d_any]
     };
+    // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
+    let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| mma_dtype_mask(read.stored));
+    let b_same_as_a = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
     let mut arg_specs = vec![
         FormalBufferSpec {
-            dtype_mask: in_mask,
+            dtype_mask: read_mask(hooks.a),
             rank: Some(2),
             dims: [d_any, k_dim_rule, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
-            dtype_mask: in_mask,
+            dtype_mask: read_mask(hooks.b),
             rank: Some(2),
             dims: b_dims,
-            same_dtype_as_arg: Some(0),
+            same_dtype_as_arg: b_same_as_a,
         },
     ];
 
@@ -495,20 +498,29 @@ fn build_stage4_gemm_abi_and_params(
         param_roles.push(FormalParamRole::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
-    if let Some(program) = hook {
+    let mut declared = Declared {
+        params: &mut params,
+        param_roles: &mut param_roles,
+        scalar_rules: &mut scalar_rules,
+        arg_specs: &mut arg_specs,
+        ret_specs: &mut ret_specs,
+    };
+    let groups = DimConstraint::Fixed(1);
+    if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
         let cols = Extent { arg: 1, dim: b_n_dim, div: if is_swiglu { 2 } else { 1 } };
-        Hooked::new(program).declare(
-            &mut Declared {
-                params: &mut params,
-                param_roles: &mut param_roles,
-                scalar_rules: &mut scalar_rules,
-                arg_specs: &mut arg_specs,
-                ret_specs: &mut ret_specs,
-            },
-            Extents { rows: Extent::of(0, 0), cols, groups: DimConstraint::Fixed(1) },
-        );
+        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups });
     }
+    // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`).
+    if let Some(read) = hooks.a {
+        let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
+        Hooked::of(read.program, Role::A).declare(&mut declared, extents);
+    }
+    if let Some(read) = hooks.b {
+        let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(1, 1 - b_n_dim), groups };
+        Hooked::of(read.program, Role::B).declare(&mut declared, extents);
+    }
+
 
     // CLC dynamic work-stealing requires the full 2D tile grid so `try_cancel` steals pending tiles;
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
@@ -568,10 +580,10 @@ fn build_stage4_blackwell_tcgen05(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, kernel_name, params, hook)
+    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, kernel_name, params, hooks)
 }
 
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
@@ -582,9 +594,9 @@ fn build_stage4_hopper_wgmma(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
-    let hooked = hook.map(Hooked::new);
+    let hooked = hooks.epilogue();
     let req = spec.req;
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
@@ -611,19 +623,21 @@ fn build_stage4_hopper_wgmma(
         tx_bytes > 0,
         a_bytes + b_bytes + scale_bytes,
     );
+    // Operands read through programs (`hooked::Read`): A's rows span M, B's its N.
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None);
     if !a_uses_tma {
         let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-        staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A");
+        staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A", a_read);
     }
     if !b_uses_tma && spec.b_kn {
-        staging.add_n_minor("%rd_b", plan.tile_n, is_swiglu, a_bytes, b_kn_swz, plan.swizzle);
+        staging.add_n_minor("%rd_b", plan.tile_n, is_swiglu, a_bytes, b_kn_swz, plan.swizzle, b_read);
     } else if !b_uses_tma {
         let rows = if is_swiglu {
             TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n: plan.tile_n }
         } else {
             TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
         };
-        staging.add_k_minor("%rd_b", rows, plan.tile_n, a_bytes, plan.swizzle, "B");
+        staging.add_k_minor("%rd_b", rows, plan.tile_n, a_bytes, plan.swizzle, "B", b_read);
     }
     let staging = staging;
     let k_minor_desc = |rows: u32| {
@@ -688,9 +702,7 @@ fn build_stage4_hopper_wgmma(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    if let Some(hooked) = &hooked {
-        hooked.loads(&mut body);
-    }
+    hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -884,7 +896,7 @@ fn build_stage4_hopper_wgmma(
         body.push("L_PROD_SETTLE:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         walk(&mut body, "SETTLE", true, &|body| {
-            staging.emit_settle(body, "%r_sbase", "%r_tid");
+            staging.emit_settle(body, "%r_sbase", "%r_tid", Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" });
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
         });
     }
@@ -1356,9 +1368,9 @@ fn build_stage4_mma_sync(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
-    let hooked = hook.map(Hooked::new);
+    let hooked = hooks.epilogue();
     let uses_tma = plan.uses_tma;
     let req = spec.req;
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
@@ -1431,9 +1443,7 @@ fn build_stage4_mma_sync(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    if let Some(hooked) = &hooked {
-        hooked.loads(&mut body);
-    }
+    hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -2268,23 +2278,21 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    emit_stage4_gemm_ptx_hooked(spec, facts, None)
+    emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default())
 }
 
-/// Emits a Stage 4 dense GEMM kernel whose epilogue runs `hook` at each element where given
-/// (`codegen::hooks`, `gemm::hooked`): its lanes the accumulator or a gated pair's gate and up, in place of
-/// the fused epilogue the request names. The program reads each element's whole sum, so its kernel
-/// overwrites its output in one pass over K (`requested_splits = 1`).
+/// Emits a Stage 4 dense GEMM kernel running `hooks` (`gemm::hooked`): an epilogue's program at each element
+/// of the output, its lanes the accumulator or a gated pair's gate and up, in place of the fused epilogue the
+/// request names; an operand's at each element of A or B as threads stage it. An epilogue's program reads
+/// each element's whole sum, so its kernel takes K in one pass (`requested_splits = 1`).
 pub fn emit_stage4_gemm_ptx_hooked(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
-    hook: Option<&Program>,
+    hooks: Hooks<'_>,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    let spec = match hook {
-        Some(program) => {
-            Hooked::new(program).fits(spec.req).map_err(EmitError::Internal)?;
-            Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec }
-        }
+    hooks.fits(spec.req).map_err(EmitError::Internal)?;
+    let spec = match hooks.epilogue {
+        Some(_) => Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec },
         None => spec,
     };
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
@@ -2306,17 +2314,14 @@ pub fn emit_stage4_gemm_ptx_hooked(
     if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act) {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
     } else {
         String::new()
     };
-    // A program's identity in its kernel's name: its canonical text's digest (`hooks::Program::canonical`).
-    let hook_tag = hook.map_or_else(String::new, |program| {
-        format!("_hk{}", &blake3::hash(program.canonical().as_bytes()).to_hex()[..12])
-    });
+    let hook_tag = hooks.tag();
     let kernel_name = format!(
         "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
@@ -2342,14 +2347,15 @@ pub fn emit_stage4_gemm_ptx_hooked(
     );
 
     let exec_family = plan.exec_family();
+    hooks.read_on(exec_family).map_err(EmitError::Internal)?;
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family)?;
-    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hook)?;
+    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks)?;
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hook)
+            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, kernel_name, params, hook)
+            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             if spec.req.dtype.is_block_scaled_fp4()
@@ -2357,7 +2363,7 @@ pub fn emit_stage4_gemm_ptx_hooked(
             {
                 return Err(GemmPlanError::TileUnsupportedOnFamily.into());
             }
-            build_stage4_mma_sync(spec, plan, kernel_name, params, hook)
+            build_stage4_mma_sync(spec, plan, kernel_name, params, hooks)
         }
     };
     certify_kernel(Emitter::PersistentGemm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)

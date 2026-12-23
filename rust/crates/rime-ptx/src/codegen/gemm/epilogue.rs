@@ -10,7 +10,7 @@ use rime_facts::TargetSm;
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
+    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
 };
 use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{MmaDType, SwizzleMode};
@@ -617,13 +617,14 @@ pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<S
     super::plan::gemm_n_minor_swizzle(plan.family, req.dtype, box_n, plan.swizzle)
 }
 
-/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, for dense `rime.gemm`, grouped
-/// `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`. Returns with the plan how such a B lies in
-/// its stages: N-minor with that swizzle, or K-minor where `None`.
+/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, its operands `reads` names read through element
+/// programs, for dense `rime.gemm`, grouped `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`.
+/// Returns with the plan how such a B lies in its stages: N-minor with that swizzle, or K-minor where `None`.
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     b_kn: bool,
+    reads: GemmReads,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
         && (req.dtype.is_block_scaled_fp4()
@@ -636,7 +637,7 @@ pub fn derive_gemm_plan_for_layout(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn)?;
+    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
     Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
 }
 

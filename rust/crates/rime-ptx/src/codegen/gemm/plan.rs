@@ -1949,12 +1949,29 @@ pub fn raw_operand_bytes(dtype: MmaDType, rows: u32, inner: u32) -> Result<u32, 
     }
 }
 
-/// Which operands TMA may load, by how far apart their rows start, and whether B lies N-minor.
+/// The types a GEMM's operands lie in global memory as, where threads read each through an element program
+/// (`gemm::hooked::Read`) rather than as the product's own type: such an operand is staged, never loaded by TMA,
+/// and so is a B that lies K-minor beside it (`GemmLaunchPlan::uses_tma`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GemmReads {
+    pub a: Option<MmaDType>,
+    pub b: Option<MmaDType>,
+}
+
+impl GemmReads {
+    /// Both operands read as they lie, in the product's own type.
+    pub const NONE: Self = Self { a: None, b: None };
+}
+
+/// Which operands TMA may load, by how far apart their rows start, whether B lies N-minor, and the types A's and
+/// B's rows lie in global memory as, which a raw slot keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GemmRows {
     a_tma: bool,
     b_tma: bool,
     b_n_minor: bool,
+    a_raw: MmaDType,
+    b_raw: MmaDType,
 }
 
 /// Bytes a stage keeps beside its operands for a B that TMA cannot load.
@@ -1969,12 +1986,12 @@ fn raw_b_bytes(
         return Ok(0);
     }
     if !rows.b_n_minor {
-        return raw_operand_bytes(req.dtype, local_n, tile_k);
+        return raw_operand_bytes(rows.b_raw, local_n, tile_k);
     }
     if !req.epilogue.is_gated_packed() {
-        return raw_operand_bytes(req.dtype, tile_k, local_n);
+        return raw_operand_bytes(rows.b_raw, tile_k, local_n);
     }
-    let half = raw_operand_bytes(req.dtype, tile_k, local_n / 2)?;
+    let half = raw_operand_bytes(rows.b_raw, tile_k, local_n / 2)?;
     match half.checked_mul(2) {
         Some(v) => Ok(v),
         None => Err(GemmPlanError::SmemBudgetExceeded),
@@ -1994,7 +2011,7 @@ fn raw_stage_bytes(
     if rows.a_tma {
         return Ok(b);
     }
-    let a = raw_operand_bytes(req.dtype, local_m, tile_k)?;
+    let a = raw_operand_bytes(rows.a_raw, local_m, tile_k)?;
     match a.checked_add(b) {
         Some(v) => Ok(v),
         None => Err(GemmPlanError::SmemBudgetExceeded),
@@ -2172,7 +2189,7 @@ fn gemm_loaded_rows(
     // Gathered rows are copied straight to their place beside a B that TMA loads, and fetched beside one that is.
     let gathered = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let a_tma = rows.a_tma && box_fits && (b_tma || !gathered);
-    GemmRows { a_tma, b_tma, b_n_minor: rows.b_n_minor }
+    GemmRows { a_tma, b_tma, ..rows }
 }
 
 /// Threads of a block: a warpgroup that loads and `warpgroups` that multiply on Hopper, warps of one task each on
@@ -2466,7 +2483,7 @@ pub fn derive_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    derive_gemm_plan_for_b(req, facts, false)
+    derive_gemm_plan_for_b(req, facts, false, GemmReads::NONE)
 }
 
 /// Whether A's rows start whole pieces of 16 bytes apart. They are of K, but a `tgmm` multiplies over M: with block
@@ -2481,11 +2498,13 @@ fn gemm_a_rows_tma_aligned(req: GemmPlanRequest) -> bool {
     }
 }
 
-/// As [`derive_gemm_plan`], where B lies N-minor in global memory if `b_n_minor`: `B[K, N]`.
+/// As [`derive_gemm_plan`], where B lies N-minor in global memory if `b_n_minor`: `B[K, N]`, and the operands
+/// `reads` names are read through element programs from the types they lie as.
 pub fn derive_gemm_plan_for_b(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     b_n_minor: bool,
+    reads: GemmReads,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     validate_gemm_epilogue_and_scales(req, facts)?;
 
@@ -2504,14 +2523,19 @@ pub fn derive_gemm_plan_for_b(
     }
 
     let tensor_cores = is_tensor_core_family(facts.family);
-    // The `mma.sync` kernel stages both operands itself where B lies N-minor.
-    let a_tma =
-        facts.supports_tma && (tensor_cores || !b_n_minor) && gemm_a_rows_tma_aligned(req);
-    let b_n_minor = b_n_minor && tensor_cores;
-    let b_tma = if b_n_minor {
-        facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
+    let minor = b_n_minor && tensor_cores;
+    // An operand read through a program is staged, and so is a B lying K-minor beside such an A, or an A beside
+    // such a B. The `mma.sync` kernel stages both operands itself where B lies N-minor.
+    let read_as_lies = reads.a.is_none() && (minor || reads.b.is_none());
+    let a_tma = read_as_lies
+        && facts.supports_tma
+        && (tensor_cores || !b_n_minor)
+        && gemm_a_rows_tma_aligned(req);
+    let b_tma = if minor {
+        reads.b.is_none() && facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
     } else {
         a_tma
     };
-    plan_gemm_rows(req, facts, GemmRows { a_tma, b_tma, b_n_minor })
+    let (a_raw, b_raw) = (reads.a.unwrap_or(req.dtype), reads.b.unwrap_or(req.dtype));
+    plan_gemm_rows(req, facts, GemmRows { a_tma, b_tma, b_n_minor: minor, a_raw, b_raw })
 }

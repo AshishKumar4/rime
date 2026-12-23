@@ -47,9 +47,12 @@ const HALF: &str = "%hkh";
 /// (`gemm::hooked`).
 const SIDE_ADDRESS: &str = "%hks";
 const OUTPUT_ADDRESS: &str = "%hko";
+/// An operand program's sides' addresses, A's and B's, beside the epilogue's (`gemm::hooked::Role`).
+const A_SIDE_ADDRESS: &str = "%hka";
+const B_SIDE_ADDRESS: &str = "%hkb";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 9] = [
+const BANKS: [(&str, PtxType); 11] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -59,6 +62,8 @@ const BANKS: [(&str, PtxType); 9] = [
     (HALF, PtxType::B16),
     (SIDE_ADDRESS, PtxType::U64),
     (OUTPUT_ADDRESS, PtxType::U64),
+    (A_SIDE_ADDRESS, PtxType::U64),
+    (B_SIDE_ADDRESS, PtxType::U64),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body
