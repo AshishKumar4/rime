@@ -30,9 +30,9 @@ use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
 };
-use crate::codegen::gemm::ring::{SettleStage, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop};
+use crate::codegen::gemm::ring::{build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop};
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, ReadTile, Staging, emit_issue_read_tile, emit_settle_read_tile, stage_atom_bytes,
+    Coords, FETCH_LANES, Fragment, ReadTile, Staging, emit_issue_read_tile, emit_read_fragment, stage_atom_bytes,
     stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
@@ -1589,9 +1589,28 @@ fn build_stage4_mma_sync(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
+    // Operands read through programs lie copied as stored (`staging::ReadTile`: in place where stored as the product's
+    // elements, else in raw slots after the placed tiles, A's then B's), and the products' fragments are made from the
+    // copies, element by element, through their programs (`staging::emit_read_fragment`).
+    let a_raw_bytes = a_read.map_or(0, |read| match read.stored {
+        Stored::Elements(stored) if stored == req.dtype => 0,
+        stored => raw_operand_bytes(stored.raw(), plan.tile_m, plan.tile_k).unwrap_or(0),
+    });
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (0, a_bytes + b_bytes)));
+    let b_tile = b_read
+        .map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
+    let a_read_rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
+    let b_read_rows = if is_swiglu {
+        TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+    } else {
+        TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
+    };
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
+        if a_read.is_some() || b_read.is_some() {
+            body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
+        }
         if has_step_scales {
                 for mi in 0..m_atoms {
                     body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
@@ -1622,27 +1641,44 @@ fn build_stage4_mma_sync(
                             let sub_off = inner * k_sub_stride_bytes;
                             let a_blk_off = atom * a_swz_atom_bytes;
                             let b_blk_off = atom * b_swz_atom_bytes;
-                            let a_in_atom = mi * 16 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
-                            if a_in_atom > 0 {
-                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+                            if let (Some(read), Some(tile)) = (a_read, a_tile) {
+                                body.push(format!("mad.lo.u32 %r_fr_first, %r_wmi, {warp_m}, {};", mi * 16));
+                                emit_read_fragment(
+                                    body, read, tile, req.dtype, Fragment::A, (sbase, "%r_fr_first"), ks * mk,
+                                    ("%r_K", "%r_kcoord"), a_read_rows, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
+                                    &format!("A{ks}_{mi}_{ni}"),
+                                );
+                            } else {
+                                let a_in_atom = mi * 16 * atom_bytes + sub_off;
+                                body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
+                                if a_in_atom > 0 {
+                                    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+                                }
+                                emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
+                                if a_blk_off > 0 {
+                                    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
+                                }
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
+                                body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
                             }
-                            emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
-                            if a_blk_off > 0 {
-                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
+                            if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                                body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
+                                emit_read_fragment(
+                                    body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
+                                    ("%r_K", "%r_kcoord"), b_read_rows, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
+                                );
+                            } else {
+                                let b_in_atom = ni * 8 * atom_bytes + sub_off;
+                                body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                                if b_in_atom > 0 {
+                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                                }
+                                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
+                                let b_base_off = a_bytes + b_blk_off;
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             }
-                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
-                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in_atom > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                            }
-                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                            let b_base_off = a_bytes + b_blk_off;
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             body.push(req.dtype.mma_sync_instruction(
                                 "{%f_p0,%f_p1,%f_p2,%f_p3}",
                                 "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
@@ -1813,41 +1849,6 @@ fn build_stage4_mma_sync(
             }
     };
 
-    // Operands read through programs lie copied as stored (`staging::ReadTile`: in place where stored as the product's
-    // elements, else in raw slots after the placed tiles, A's then B's), and their programs make the stage's placed
-    // tiles once the copies land, before the product reads them (`staging::emit_settle_read_tile`).
-    let a_raw_bytes = a_read.map_or(0, |read| match read.stored {
-        Stored::Elements(stored) if stored == req.dtype => 0,
-        stored => raw_operand_bytes(stored.raw(), plan.tile_m, plan.tile_k).unwrap_or(0),
-    });
-    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (0, a_bytes + b_bytes)));
-    let b_tile = b_read
-        .map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
-    let mut settles = 0_u32;
-    let mut settle = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
-        let at = settles;
-        settles += 1;
-        body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
-        if let (Some(read), Some(tile)) = (a_read, a_tile) {
-            let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-            emit_settle_read_tile(
-                body, read, tile, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block, (sbase, 0),
-                ("%r_K", "%r_kcoord"), rows, &format!("SA{at}"),
-            );
-        }
-        if let (Some(read), Some(tile)) = (b_read, b_tile) {
-            let rows = if is_swiglu {
-                TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
-            } else {
-                TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
-            };
-            emit_settle_read_tile(
-                body, read, tile, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
-                (sbase, a_bytes), ("%r_K", "%r_kcoord"), rows, &format!("SB{at}"),
-            );
-        }
-    };
-    let settle_ahead = (a_read.is_some() || b_read.is_some()).then_some(&mut settle as SettleStage<'_>);
 
     if uses_tma {
         body.push("mov.u32 %r_kidx, 0;".into());
@@ -1970,7 +1971,6 @@ fn build_stage4_mma_sync(
                 }
             },
             emit_compute_stage,
-            settle_ahead,
         );
     }
 
