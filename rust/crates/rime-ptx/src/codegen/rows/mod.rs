@@ -3413,4 +3413,105 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn router_warpgroup_topk_matches_f64_reference_across_cached_uncached_and_large_k() {
+        let cases: &[(usize, u32, bool, bool, u32)] = &[
+            // (experts, top_k, renormalize, accurate, threads_per_block)
+            (256, 8, true, false, 128),  // B200 MoE training shape (cached + ping-pong + Warp-0)
+            (192, 6, false, true, 128),  // non-stride-multiple E, non-pow2 top_k, unrenormalized
+            (1536, 8, true, false, 128), // uncached global fallback (E > 8 * stride)
+            (64, 40, true, false, 128),  // top_k > 32 Thread-0 SMEM fallback
+            (256, 8, true, false, 512),  // warps = 16 single-bank fallback
+        ];
+        for &(experts, top_k, renormalize, accurate, threads) in cases {
+            let kern = emit_router_ptx(RouterSpec {
+                target_sm: TargetSm::Sm100a,
+                top_k,
+                renormalize,
+                emit_counts: false,
+                accurate,
+                uses_pdl: false,
+                threads_per_block: threads,
+            })
+            .unwrap();
+            let mut logits = Vec::with_capacity(experts);
+            for e in 0..experts {
+                // Include deliberate ties (e.g. e == 17 and e == 145) and wide spread.
+                let v = if e == 17 || e == 145 {
+                    3.25f32
+                } else {
+                    (((e * 37 + 11) % 97) as f32 - 48.0) * 0.0625
+                };
+                logits.push(v);
+            }
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [1, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(experts as u32)),
+                ],
+                vec![
+                    f32_bytes(&logits),
+                    vec![0u8; (top_k as usize) * 4],
+                    vec![0u8; (top_k as usize) * 4],
+                    vec![0u8; experts * 4],
+                ],
+            );
+            let got_w = read_f32s(&res.buffers[1]);
+            let got_idx = read_u32s(&res.buffers[2]);
+            let got_sc = read_f32s(&res.buffers[3]);
+
+            // Float64 reference softmax + deterministic lowest-index top-k + optional renorm.
+            let max_l = logits.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
+            let exps: Vec<f64> = logits.iter().map(|&v| ((v as f64) - max_l).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            let ref_sc: Vec<f64> = exps.iter().map(|&v| v / sum_e).collect();
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_by(|&a, &b| {
+                // Sort by quantized f32 score order (matching PTX), lowest index on ties.
+                let sa = (ref_sc[a] as f32).to_bits();
+                let sb = (ref_sc[b] as f32).to_bits();
+                sb.cmp(&sa).then_with(|| a.cmp(&b))
+            });
+            let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
+            let exp_w: Vec<f64> = if renormalize {
+                let cmax = exp_idx
+                    .iter()
+                    .fold(f64::NEG_INFINITY, |a, &i| a.max(logits[i as usize] as f64));
+                let cexps: Vec<f64> = exp_idx
+                    .iter()
+                    .map(|&i| ((logits[i as usize] as f64) - cmax).exp())
+                    .collect();
+                let csum: f64 = cexps.iter().sum();
+                cexps.iter().map(|&v| v / csum).collect()
+            } else {
+                exp_idx.iter().map(|&i| ref_sc[i as usize]).collect()
+            };
+
+            assert_eq!(
+                got_idx, exp_idx,
+                "router top-k indices mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads})"
+            );
+            for (j, (&gw, &ew)) in got_w.iter().zip(exp_w.iter()).enumerate() {
+                assert!(
+                    (gw as f64 - ew).abs() <= 2e-4,
+                    "router weight[{j}] mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads}): got {gw} exp {ew}"
+                );
+            }
+            for (e, (&gs, &es)) in got_sc.iter().zip(ref_sc.iter()).enumerate() {
+                assert!(
+                    (gs as f64 - es).abs() <= 2e-4,
+                    "router score[{e}] mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads}): got {gs} exp {es}"
+                );
+            }
+        }
+    }
 }
