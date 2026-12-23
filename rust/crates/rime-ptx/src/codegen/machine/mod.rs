@@ -23,6 +23,7 @@
 //! once where words agree (`shadow`), and clusters that do the same run once (`followers`).
 
 mod followers;
+pub mod numbers;
 mod shadow;
 mod values;
 
@@ -31,9 +32,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) use followers::{Run, Watch};
-#[cfg(test)]
-pub(crate) use values::eval_scalar;
 use followers::{Followers, Reach};
+use numbers::Numbers;
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
@@ -45,6 +45,7 @@ use crate::codegen::inst::{
     Space, SpecialReg, Tcgen05A, Tcgen05Kind, WgmmaA,
 };
 use crate::codegen::ir::PtxType;
+use crate::codegen::semantics::{self, BARRIER_MOST, Matrix, Overrun, Shuffle, Swizzle};
 use crate::codegen::pipeline::{
     Around, Batch, Columns, Completion, Knowledge, LaneRuns, LaunchStores, Loop, OverlapRule, OwnWaits,
     Pipelines, Queues, ScalarStore,
@@ -58,9 +59,6 @@ const CLC_RESPONSE_BYTES: u32 = 16;
 /// Steps after which one warp counts as looping forever: far above any audited launch, whose
 /// extents are a few tiles, and only there so that a kernel that never exits is reported.
 const RUNAWAY_STEPS: u64 = 1 << 24;
-
-/// The most arrivals and the most bytes an mbarrier counts (PTX ISA, table 43).
-const MBARRIER_MOST: u64 = (1 << 20) - 1;
 
 /// Buffers live at `(index + 1) << BUFFER_SHIFT`, so an address names its buffer.
 const BUFFER_SHIFT: u32 = 40;
@@ -1086,6 +1084,8 @@ struct Warp {
     regs: Regs,
     /// Of the lanes that do not run right now: those that do are at [`Machine::pc`].
     pc: [u32; LANES],
+    /// The lanes there are, and those that have not exited.
+    own: u32,
     live: u32,
     parked: u32,
     park: [Park; LANES],
@@ -1192,12 +1192,13 @@ struct Fills {
 }
 
 impl Warp {
-    /// One that is to run `program` beside `pages` pages of shared memory.
-    fn new(program: &Program<'_>, pages: usize) -> Self {
+    /// One of the lanes `own` that is to run `program` beside `pages` pages of shared memory.
+    fn new(program: &Program<'_>, pages: usize, own: u32) -> Self {
         Self {
             regs: Regs::new(program.n_regs),
             pc: [0; LANES],
-            live: ALL_LANES,
+            own,
+            live: own,
             parked: 0,
             park: [Park::Warp; LANES],
             clock: Clock::default(),
@@ -1395,11 +1396,7 @@ impl Warp {
 #[derive(Debug, Clone)]
 struct Barrier {
     at: u32,
-    count: u32,
-    left: u32,
-    /// Transaction bytes announced but not yet delivered.
-    tx: i64,
-    phases: u32,
+    counts: semantics::Barrier,
     /// What waiting on this phase will prove: the joined clocks that its arrivals publish.
     arriving: Clock,
     /// What waiting on the completed phases proves.
@@ -1497,6 +1494,8 @@ pub(crate) struct Machine<'a> {
     unzeroed: Vec<Option<Bytes>>,
     /// The statement being executed.
     pc: u32,
+    /// Tensor data, where a run is for its numbers too.
+    numbers: Option<&'a mut Numbers>,
 }
 
 /// How an executed instruction leaves its lanes.
@@ -1519,19 +1518,19 @@ type Step<T> = Result<T, String>;
 impl<'a> Machine<'a> {
     /// Runs the cluster `lead` to completion, and with it all of `others` that do what it does, of which there are 64
     /// at most. Which of those did, a bit each; `watch` is told of the rest as soon as they do something else. `None`
-    /// where it turned out that nobody needs the run.
+    /// where it turned out that nobody needs the run. With `numbers` it computes these too, and nobody can follow it.
     pub(crate) fn run(
         program: &'a Program<'a>,
         lead: Run<'a>,
         (others, watch): (&[Run<'a>], Watch<'a>),
         coverage: &'a mut Coverage,
+        numbers: Option<&'a mut Numbers>,
     ) -> Step<Option<u64>> {
         let launch = lead.launch;
         let threads: u32 = launch.block.iter().product();
-        if !threads.is_multiple_of(LANES as u32) {
-            return Err(format!("block of {threads} threads is not a whole number of warps"));
-        }
-        let warps = threads as usize / LANES;
+        let warps = threads.div_ceil(LANES as u32) as usize;
+        // The last may have fewer lanes than the others.
+        let own = |w: usize| ALL_LANES >> (LANES - (threads as usize - w * LANES).min(LANES));
         let mut ctas = Vec::new();
         for z in 0..launch.cluster[2] {
             for y in 0..launch.cluster[1] {
@@ -1539,7 +1538,7 @@ impl<'a> Machine<'a> {
                     let smem = Shadow::new(launch.smem_bytes.div_ceil(4) as usize);
                     ctas.push(Cta {
                         id: [lead.origin[0] + x, lead.origin[1] + y, lead.origin[2] + z],
-                        warps: (0..warps).map(|_| Warp::new(program, smem.pages.len())).collect(),
+                        warps: (0..warps).map(|w| Warp::new(program, smem.pages.len(), own(w))).collect(),
                         smem,
                         barriers: BTreeMap::new(),
                         tmem: None,
@@ -1582,6 +1581,7 @@ impl<'a> Machine<'a> {
             conditional_store: false,
             unzeroed,
             pc: 0,
+            numbers,
         };
         machine.set_constants();
         loop {
@@ -1722,11 +1722,11 @@ impl<'a> Machine<'a> {
         let pending: Vec<String> = self
             .barriers
             .iter()
-            .filter(|b| b.left != b.count || b.tx != 0 || b.n_added != 0)
+            .filter(|b| b.counts.left != b.counts.count || b.counts.bytes != 0 || b.n_added != 0)
             .map(|b| {
                 format!(
                     "barrier at shared byte {} lacks {} of {} arrivals and {} bytes",
-                    b.at, b.left, b.count, b.tx
+                    b.at, b.counts.left, b.counts.count, b.counts.bytes
                 )
             })
             .collect();
@@ -1764,6 +1764,7 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let mut moved = false;
         loop {
+            self.note_visit(w, mask, pc);
             let warp = &mut self.ctas[c].warps[w];
             warp.steps += 1;
             if warp.steps > RUNAWAY_STEPS {
@@ -2704,32 +2705,29 @@ impl<'a> Machine<'a> {
         let &Arrival { count, tx, shows } = arrival;
         let comp = self.barrier_comp(index);
         let barrier = &mut self.barriers[index];
+        let semantics::Barrier { phases, count: of, .. } = barrier.counts;
         // PTX ISA 9.7.15.16.5.1: "For each primary phase of the mbarrier object, at least one test_wait or try_wait
         // operation must be performed which returns True for waitComplete before an arrive-on operation in the
         // subsequent primary phase." Only such a wait tells of the barrier's own time. Bytes that come by themselves
         // are no arrive-on, but have to be known to come after the phase before as well, or they may count in that one.
-        if at(&shows.over, comp) < barrier.phases {
+        if at(&shows.over, comp) < phases {
             return Err(format!(
                 "the mbarrier at shared byte {} may count an arrival or bytes of phase {} before a wait has seen phase \
-                 {} end",
+                 {phases} end",
                 barrier.at,
-                barrier.phases + 1,
-                barrier.phases
+                phases + 1
             ));
         }
-        barrier.left = barrier.left.checked_sub(count).ok_or_else(|| {
-            format!(
-                "the mbarrier at shared byte {} gets more than its {} arrivals in one phase",
-                barrier.at, barrier.count
-            )
+        barrier.counts = semantics::arrive(barrier.counts, count, tx).map_err(|why| match why {
+            Overrun::Arrivals => {
+                format!("the mbarrier at shared byte {} gets more than its {of} arrivals in one phase", barrier.at)
+            }
+            Overrun::Bytes => format!(
+                "the mbarrier at shared byte {} is to count {} bytes, and counts at most {BARRIER_MOST}",
+                barrier.at,
+                barrier.counts.bytes + tx
+            ),
         })?;
-        barrier.tx += tx;
-        if barrier.tx.unsigned_abs() > MBARRIER_MOST {
-            return Err(format!(
-                "the mbarrier at shared byte {} is to count {} bytes, and counts at most {MBARRIER_MOST}",
-                barrier.at, barrier.tx
-            ));
-        }
         barrier.arriving.acquire(shows);
         for before in [&mut barrier.polls, &mut barrier.added] {
             before.retain_mut(|did| {
@@ -2737,15 +2735,14 @@ impl<'a> Machine<'a> {
                 did.lanes != 0
             });
         }
-        if barrier.left != 0 || barrier.tx != 0 {
+        if barrier.counts.phases == phases {
             return Ok(());
         }
         if !barrier.polls.is_empty() {
             return Err(format!(
-                "the mbarrier at shared byte {} can complete phase {} before a waiter of phase {} polls it",
+                "the mbarrier at shared byte {} can complete phase {} before a waiter of phase {phases} polls it",
                 barrier.at,
-                barrier.phases + 1,
-                barrier.phases
+                phases + 1
             ));
         }
         // Added any later, an arrival would be one of the next phase.
@@ -2753,19 +2750,17 @@ impl<'a> Machine<'a> {
             return Err(format!(
                 "the mbarrier at shared byte {} can complete phase {} before a cp.async.mbarrier.arrive adds to it",
                 barrier.at,
-                barrier.phases + 1
+                phases + 1
             ));
         }
         barrier.n_added = 0;
-        barrier.phases += 1;
         barrier.expected_by = None;
-        barrier.left = barrier.count;
         let arriving = std::mem::take(&mut barrier.arriving);
         barrier.published.acquire(&arriving);
-        raise(&mut barrier.published.sync, comp, barrier.phases);
+        raise(&mut barrier.published.sync, comp, phases + 1);
         self.completions += 1;
-        self.phases = self.phases.max(barrier.phases);
-        let done = (comp, barrier.phases);
+        self.phases = self.phases.max(phases + 1);
+        let done = (comp, phases + 1);
         let mut known = arriving.sync;
         join(&mut known, &arriving.over);
         self.stand_for(done, self.pc as usize, &known);
@@ -2801,19 +2796,20 @@ impl<'a> Machine<'a> {
     fn add_arrival(&mut self, (c, w, lane): (usize, usize, usize), index: usize, shows: &Clock) -> Step<()> {
         let (by, comp) = (self.warp_comp(c, w), self.barrier_comp(index));
         let barrier = &mut self.barriers[index];
-        if at(&shows.over, comp) < barrier.phases {
+        let phases = barrier.counts.phases;
+        if at(&shows.over, comp) < phases {
             return Err(format!(
-                "the mbarrier at shared byte {} may be given an arrival of phase {} before a wait has seen phase {} end",
+                "the mbarrier at shared byte {} may be given an arrival of phase {} before a wait has seen phase {phases} \
+                 end",
                 barrier.at,
-                barrier.phases + 1,
-                barrier.phases
+                phases + 1
             ));
         }
         barrier.n_added += 1;
         // All of them may be pending at once.
-        if u64::from(barrier.left) + u64::from(barrier.n_added) > MBARRIER_MOST {
+        if barrier.counts.left + barrier.n_added > BARRIER_MOST {
             let at = barrier.at;
-            return Err(format!("the mbarrier at shared byte {at} counts at most {MBARRIER_MOST} arrivals at once"));
+            return Err(format!("the mbarrier at shared byte {at} counts at most {BARRIER_MOST} arrivals at once"));
         }
         let warp = &mut self.ctas[c].warps[w];
         warp.waits.note(1 << lane, warp.now);
@@ -2844,7 +2840,7 @@ impl<'a> Machine<'a> {
     fn phase_event(&self, index: usize) -> Event {
         Event {
             comp: self.barrier_comp(index),
-            time: self.barriers[index].phases + 1,
+            time: self.barriers[index].counts.phases + 1,
             epoch: 0,
             lane: MANY_LANES,
             proxy: Proxy::Async,
@@ -2866,7 +2862,7 @@ impl<'a> Machine<'a> {
         let Some(tmem) = self.ctas[c].tmem.as_ref().filter(|t| !t.freed) else {
             return Err("tensor memory is not allocated".into());
         };
-        let (row, at) = (at >> 16, at & 0xffff);
+        let (row, at) = (semantics::tmem_lane(at), semantics::tmem_column(at));
         let expected = slot.unwrap_or(0) * LANES;
         if row as usize != expected {
             return Err(format!("names tensor-memory row {row}, not {expected}"));
@@ -3084,7 +3080,7 @@ impl<'a> Machine<'a> {
         let (c, w, _) = place;
         let needed = self.load_needs((c, w), &[(at, bytes)])?;
         let barrier = &self.barriers[index];
-        let done = (self.barrier_comp(index), barrier.phases + 1);
+        let done = (self.barrier_comp(index), barrier.counts.phases + 1);
         let last = ((at + bytes) as usize / 4 - 1, done);
         let closed_by = barrier.expected_by.unwrap_or(pc);
         let loads = &mut self.ctas[c].loads;
@@ -3123,7 +3119,7 @@ impl<'a> Machine<'a> {
 
     /// `mbarrier.arrive.expect_tx` at `pc` announces the current phase of barrier `index` of CTA `c`.
     fn note_expected(&mut self, c: usize, index: usize, pc: usize) {
-        let done = (self.barrier_comp(index), self.barriers[index].phases + 1);
+        let done = (self.barrier_comp(index), self.barriers[index].counts.phases + 1);
         self.barriers[index].expected_by = Some(pc);
         if let Some(batch) = self.ctas[c].loads.batches.iter_mut().rev().find(|b| b.done == done) {
             batch.closed_by = pc;
@@ -3428,14 +3424,14 @@ impl<'a> Machine<'a> {
             if arrived < need {
                 continue;
             }
-            if arrived > need || warps.iter().any(|(_, m)| *m != ALL_LANES) {
+            if arrived > need || warps.iter().any(|(w, mask)| *mask != self.ctas[c].warps[*w].own) {
                 return Err(format!(
                     "bar.sync {id} expects {need} threads in whole warps but {arrived} wait"
                 ));
             }
             let mut joined = Clock::default();
-            for &(w, mask) in &warps {
-                joined.acquire(&self.release(c, w, mask));
+            for &(w, _) in &warps {
+                joined.acquire(&self.release(c, w, ALL_LANES));
             }
             for &(w, mask) in &warps {
                 let warp = &mut self.ctas[c].warps[w];
@@ -3455,6 +3451,7 @@ impl<'a> Machine<'a> {
     fn exec_plain(&mut self, (c, w): (usize, usize), pc: usize, op: &Op, mask: u32) -> Step<()> {
         let warp = self.warp_comp(c, w) as usize;
         self.decide(op, warp, mask)?;
+        let results = self.results((c, w), mask, &op.inst)?;
         match &op.inst {
             PtxInst::Scalar { op: scalar, dst, .. } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
@@ -3550,6 +3547,7 @@ impl<'a> Machine<'a> {
             PtxInst::NoUnroll => {}
             _ => return Err("is not a plain instruction".into()),
         }
+        self.put_results(c, results);
         Ok(())
     }
 
@@ -3561,7 +3559,7 @@ impl<'a> Machine<'a> {
         if inst.is_collective() {
             let warp = &mut self.ctas[c].warps[w];
             if warp.live != ALL_LANES {
-                return Err("some lanes of the warp have exited".into());
+                return Err("some lanes of the warp are not there or have exited".into());
             }
             if warp.lanes_at(pc) != ALL_LANES {
                 return Ok(Next::Wait(Park::Warp));
@@ -3572,12 +3570,22 @@ impl<'a> Machine<'a> {
             }
             return Ok(next);
         }
+        let results = self.results((c, w), mask, inst)?;
+        let next = self.exec_lanes((c, w), pc, mask)?;
+        self.put_results(c, results);
+        Ok(next)
+    }
+
+    /// Instructions that each lane executes for itself.
+    fn exec_lanes(&mut self, (c, w): (usize, usize), pc: usize, mask: u32) -> Step<Next> {
+        let program = self.program;
+        let inst = &program.ops[pc].inst;
         match inst {
             PtxInst::BarSync { id, threads } => {
                 let block: u32 = self.launch.block.iter().product();
                 let need = threads.unwrap_or(block);
                 if threads.is_none()
-                    && self.ctas[c].warps.iter().any(|warp| warp.live != ALL_LANES)
+                    && self.ctas[c].warps.iter().any(|warp| warp.live != warp.own)
                 {
                     return Err("some threads of the block have exited".into());
                 }
@@ -3591,19 +3599,17 @@ impl<'a> Machine<'a> {
                     if count == 0 {
                         return Err("an mbarrier with no participants never completes".into());
                     }
-                    if count > MBARRIER_MOST {
-                        return Err(format!("an mbarrier counts at most {MBARRIER_MOST} arrivals, not {count}"));
+                    if count > BARRIER_MOST.into() {
+                        return Err(format!("an mbarrier counts at most {BARRIER_MOST} arrivals, not {count}"));
                     }
                     let by = self.agent(c, w, lane, Proxy::Generic);
                     let access = self.access(c, w, 1 << lane).by_lane(lane);
                     self.shared_write(c, by, (at, 8), access, None, Val::unknown(pc))?;
                     let index = self.barriers.len();
+                    let count = count as u32;
                     self.barriers.push(Barrier {
                         at,
-                        count: count as u32,
-                        left: count as u32,
-                        tx: 0,
-                        phases: 0,
+                        counts: semantics::Barrier { phases: 0, count, left: count, bytes: 0 },
                         arriving: Clock::default(),
                         published: Clock::default(),
                         polls: Vec::new(),
@@ -3651,7 +3657,7 @@ impl<'a> Machine<'a> {
                     }
                     let by = self.agent(c, w, lane, Proxy::Generic);
                     let index = self.visible_barrier(c, by, at)?;
-                    if u64::from(self.barriers[index].phases & 1) == parity {
+                    if !semantics::has_ended(self.barriers[index].counts.phases, parity as u32) {
                         // The first poll fails and returns; the next one with nothing changed in
                         // between is a spin, which stands still until some phase completes.
                         let polled = (pc, self.completions);
@@ -3945,23 +3951,32 @@ impl<'a> Machine<'a> {
         let inst = &program.ops[pc].inst;
         let leader = self.agent(c, w, 0, Proxy::Generic);
         self.ctas[c].warps[w].meet();
+        if matches!(
+            inst,
+            PtxInst::WgmmaFence
+                | PtxInst::WgmmaMma { .. }
+                | PtxInst::WgmmaCommit
+                | PtxInst::WgmmaWait { .. }
+                | PtxInst::SetMaxNReg { .. }
+        ) {
+            return self.exec_group(c, w, pc);
+        }
+        let results = self.results((c, w), ALL_LANES, inst)?;
         match inst {
             PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } => {
                 self.full_mask(c, w, mask)?;
-                let limit = self.known_operand((c, w, 0), limit, "a shuffle limit")? as usize;
-                let (bound, split) = (limit & 31, limit >> 8 & 31);
+                let limit = self.known_operand((c, w, 0), limit, "a shuffle limit")? as u32;
+                let shuffle = match mode {
+                    ShflMode::Up => Shuffle::Up,
+                    ShflMode::Down => Shuffle::Down,
+                    ShflMode::Bfly => Shuffle::Butterfly,
+                    ShflMode::Idx => Shuffle::Index,
+                };
                 for lane in 0..LANES {
-                    let delta = self.known_operand((c, w, lane), delta, "a shuffle lane")?;
-                    let delta = delta as usize & 31;
-                    let (low, high) = (lane & split, (lane & split) | (bound & !split));
-                    let from = match mode {
-                        ShflMode::Up => lane.checked_sub(delta).filter(|from| *from >= high),
-                        ShflMode::Down => Some(lane + delta).filter(|from| *from <= high),
-                        ShflMode::Bfly => Some(lane ^ delta).filter(|from| *from <= high),
-                        ShflMode::Idx => Some(low | (delta & !split)).filter(|from| *from <= high),
-                    };
+                    let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
+                    let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, limit);
                     let regs = &mut self.ctas[c].warps[w].regs;
-                    regs.compute(lane, regs.get(*src, from.unwrap_or(lane)));
+                    regs.compute(lane, regs.get(*src, from as usize));
                 }
                 self.ctas[c].warps[w].regs.put(*dst, ALL_LANES, Out::Row);
             }
@@ -4120,13 +4135,9 @@ impl<'a> Machine<'a> {
                 let known = self.knowledge((c, w, 0));
                 self.issued.insert((comp, done.time), (pc, known));
             }
-            PtxInst::WgmmaFence
-            | PtxInst::WgmmaMma { .. }
-            | PtxInst::WgmmaCommit
-            | PtxInst::WgmmaWait { .. }
-            | PtxInst::SetMaxNReg { .. } => return self.exec_group(c, w, pc),
             _ => return Err("is not a warp-wide instruction".into()),
         }
+        self.put_results(c, results);
         let warp = &mut self.ctas[c].warps[w];
         warp.define(&program.ops[pc].defs);
         warp.advance(ALL_LANES);
@@ -4166,7 +4177,8 @@ impl<'a> Machine<'a> {
                 }
             }
         }
-        match &program.ops[pc].inst {
+        let results = self.results((c, first), ALL_LANES, &op.inst)?;
+        match &op.inst {
             PtxInst::SetMaxNReg { .. } => {}
             PtxInst::WgmmaFence => {
                 for warp in &mut self.ctas[c].warps[group.clone()] {
@@ -4196,10 +4208,10 @@ impl<'a> Machine<'a> {
                 let mut spans = Vec::new();
                 if let WgmmaA::Desc(desc) = a {
                     let desc = self.group_uniform(c, group.clone(), *desc, "a matrix descriptor")?;
-                    spans.extend(matrix_spans(desc, 64, *k, elem_bits(*a_elem), trans_a));
+                    spans.extend(matrix_spans(matrix(desc)?, (64, *k), elem_bits(*a_elem), !trans_a));
                 }
                 let desc = self.group_uniform(c, group.clone(), *b, "a matrix descriptor")?;
-                spans.extend(matrix_spans(desc, *n, *k, elem_bits(*b_elem), trans_b));
+                spans.extend(matrix_spans(matrix(desc)?, (*n, *k), elem_bits(*b_elem), !trans_b));
                 for (at, bytes) in spans {
                     self.shared_read(c, by, at, bytes, access)?;
                 }
@@ -4259,6 +4271,7 @@ impl<'a> Machine<'a> {
             }
             _ => return Err("is not a warpgroup-wide instruction".into()),
         }
+        self.put_results(c, results);
         for warp in &mut self.ctas[c].warps[group] {
             warp.advance(ALL_LANES);
         }
@@ -4795,24 +4808,16 @@ impl<'a> Machine<'a> {
             Tcgen05A::Tmem(at) => Err(at),
         };
         let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
-        let (bits, rows) = match kind {
-            Tcgen05Kind::F16 => (16, idesc >> 24 & 0x1f),
-            Tcgen05Kind::Tf32 => (32, idesc >> 24 & 0x1f),
-            Tcgen05Kind::F8f6f4 => (8, idesc >> 24 & 0x1f),
-            Tcgen05Kind::Mxf8f6f4 => (8, (idesc >> 27 & 3) * 8),
-            Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 => (4, (idesc >> 27 & 3) * 8),
-        };
-        let m = rows as u32 * 16;
-        let n = (idesc >> 17 & 0x3f) as u32 * 8;
+        let Product { rows: m, columns: n, k, by_row } = Product::of(*kind, idesc);
         // Every product consumes 32 bytes of K; a pair of CTAs supplies half of M and N each.
-        let k = 256 / bits;
+        let bits = 256 / k;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let mut spans = match a {
-            Ok(desc) => matrix_spans(desc, m / group, k, bits, idesc >> 15 & 1 == 1),
+            Ok(desc) => matrix_spans(matrix(desc)?, (m / group, k), bits, by_row[0]),
             Err(_) => Vec::new(),
         };
-        spans.extend(matrix_spans(b, n / group, k, bits, idesc >> 16 & 1 == 1));
+        spans.extend(matrix_spans(matrix(b)?, (n / group, k), bits, by_row[1]));
         // A in tensor memory holds the 32 bytes of K a product consumes in 8 columns of D's lanes.
         let a_tmem = match a {
             Err(at) => Some(self.shared_addr(place, at)?),
@@ -5047,26 +5052,61 @@ const fn elem_bits(elem: Elem) -> u32 {
     }
 }
 
-/// The shared-memory `(start, bytes)` spans a matrix descriptor covers for `mn` rows (of M or N) by
-/// `k` elements. Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole
-/// number of those.
-fn matrix_spans(desc: u64, mn: u32, k: u32, bits: u32, mn_major: bool) -> Vec<(u32, u32)> {
-    let field = |low: u32| ((desc >> low & 0x3fff) << 4) as u32;
-    let (start, leading, stride) = (field(0), field(16), field(32));
-    let width = match desc >> 62 {
-        0 => 16u32,
-        1 => 128,
-        2 => 64,
-        _ => 32,
+/// What the instruction descriptor of a `tcgen05.mma` says of a product.
+struct Product {
+    /// Of all CTAs that take part.
+    rows: u32,
+    columns: u32,
+    k: u32,
+    /// Whether elements of A and of B that lie next to each other are of one row, and not of one `k`.
+    by_row: [bool; 2],
+}
+
+impl Product {
+    const fn of(kind: Tcgen05Kind, idesc: u64) -> Self {
+        let (k, tiles) = match kind {
+            Tcgen05Kind::Tf32 => (8, idesc >> 24 & 0x1f),
+            Tcgen05Kind::F16 => (16, idesc >> 24 & 0x1f),
+            Tcgen05Kind::F8f6f4 => (32, idesc >> 24 & 0x1f),
+            Tcgen05Kind::Mxf8f6f4 => (32, (idesc >> 27 & 3) * 8),
+            Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 => (64, (idesc >> 27 & 3) * 8),
+        };
+        Self {
+            rows: tiles as u32 * 16,
+            columns: (idesc >> 17 & 0x3f) as u32 * 8,
+            k,
+            by_row: [idesc >> 15 & 1 == 0, idesc >> 16 & 1 == 0],
+        }
+    }
+}
+
+/// What a matrix descriptor says.
+fn matrix(desc: u64) -> Step<Matrix> {
+    let bytes = |low: u32| ((desc >> low & 0x3fff) << 4) as u32;
+    let swizzle = match desc >> 61 {
+        0 => Swizzle::None,
+        2 => Swizzle::B128,
+        4 => Swizzle::B64,
+        6 => Swizzle::B32,
+        mode => return Err(format!("a matrix descriptor with swizzle {mode} is not modelled")),
     };
+    let first_line = (desc >> 49 & 7) as u32;
+    Ok(Matrix { start: bytes(0), leading: bytes(16), stride: bytes(32), first_line, swizzle })
+}
+
+/// The shared-memory `(start, bytes)` spans that the `rows` rows of an operand cover, `k` elements of `bits` bits each.
+/// Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole number of those.
+fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> Vec<(u32, u32)> {
+    let width = of.swizzle.span().max(16);
     // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a
     // swizzle, and along the rows with one.
-    let (along, down) = if mn_major && width == 16 { (stride, leading) } else { (leading, stride) };
-    let (rows, row_bytes) = if mn_major { (k, mn * bits / 8) } else { (mn, k * bits / 8) };
-    let start = if width == 16 { start } else { start / width * width };
+    let is_plain = of.swizzle == Swizzle::None;
+    let (along, down) = if !by_row && is_plain { (of.stride, of.leading) } else { (of.leading, of.stride) };
+    let (lines, line_bytes) = if by_row { (rows, k * bits / 8) } else { (k, rows * bits / 8) };
+    let start = of.start / width * width;
     let mut spans = Vec::new();
-    for column in 0..row_bytes.div_ceil(width) {
-        for block in 0..rows.div_ceil(8) {
+    for column in 0..line_bytes.div_ceil(width) {
+        for block in 0..lines.div_ceil(8) {
             let at = start + column * along + block * down;
             match spans.last_mut() {
                 Some((from, bytes)) if *from + *bytes == at => *bytes += 8 * width,
@@ -5080,6 +5120,32 @@ fn matrix_spans(desc: u64, mn: u32, k: u32, bits: u32, mn_major: bool) -> Vec<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every byte that a tensor core reads of an operand is one the audit asks about, and no more than 8 rows' worth of an
+    /// atom besides.
+    #[test]
+    fn spans_cover_the_elements_of_an_operand() {
+        for (mode, span) in [(0u64, 16u32), (6, 32), (4, 64), (2, 128)] {
+            for (bits, k, by_row) in [(16u32, 16u32, true), (16, 16, false), (8, 32, true), (32, 8, false)] {
+                let line = if by_row { k * bits / 8 } else { 64 * bits / 8 };
+                let lines = if by_row { 64 } else { k };
+                let atoms = line.div_ceil(span);
+                // Atoms next to each other, 8 lines of one after 8 of the other.
+                let (along, down) = (8 * span, 8 * span * atoms);
+                let (leading, stride) = if mode == 0 && !by_row { (down, along) } else { (along, down) };
+                let of = |bytes: u32| u64::from(bytes / 16);
+                let desc = of(4096) | of(leading) << 16 | of(stride) << 32 | mode << 61;
+                let of = matrix(desc).expect("a descriptor");
+                let spans = matrix_spans(of, (64, k), bits, by_row);
+                assert_eq!(spans.iter().map(|(_, bytes)| bytes).sum::<u32>(), lines.div_ceil(8) * 8 * atoms * span);
+                for (row, k) in (0..64).flat_map(|row| (0..k).map(move |k| (row, k))) {
+                    let at = semantics::operand_address(of, bits / 8, by_row, row, k);
+                    let is_in = |(from, bytes): &(u32, u32)| (*from..from + bytes).contains(&at);
+                    assert!(spans.iter().any(is_in), "{mode} {bits} {by_row} {row} {k}: {at} in {spans:?}");
+                }
+            }
+        }
+    }
 
     /// Lanes that copied together but committed apart wait each for their own.
     #[test]

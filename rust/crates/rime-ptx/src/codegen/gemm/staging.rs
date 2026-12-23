@@ -669,8 +669,11 @@ mod tests {
     /// Bytes of a piece of 16 that lie before the operands here.
     const BEFORE: usize = 6;
 
+    /// The byte of the stage that operands start at.
+    const AT: u32 = 1024;
+
     /// Fetches and settles step `step` of what `staging` has, from `operand`, on 128 threads, and returns the first
-    /// `bytes` of the stage. The tile starts at row 32 of A, column 8 of B; `half` is where a gated B's other half is.
+    /// `bytes` of the stage, of which those before [`AT`] say nothing. The tile starts at row 32 of A, column 8 of B; `half` is where a gated B's other half is.
     fn stage(staging: &Staging<'_>, step: u32, half: u32, bytes: u32, operand: &[u8], rows: &[i32]) -> Vec<u8> {
         let mut body: Vec<String> = Vec::new();
         for (register, name) in [("%rd_op", "p_op"), ("%rd_rows", "p_rows"), ("%rd_out", "p_out")] {
@@ -708,7 +711,7 @@ mod tests {
         staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid");
         body.push("L_DONE:".into());
         body.push("bar.sync 0;".into());
-        body.push("mov.u32 %r_at, %r_tid;".into());
+        body.push(format!("add.u32 %r_at, %r_tid, {AT};"));
         body.push("L_COPY:".into());
         body.push(format!("setp.ge.u32 %p_on, %r_at, {bytes};"));
         body.push("@%p_on bra L_END;".into());
@@ -812,7 +815,7 @@ mod tests {
             let bytes = operand(M * stride);
             for (i, source) in [direct, gather, halves].into_iter().enumerate() {
                 for (rows, step) in [(64, 0), (64, K / tile_k), (128, 0), (48, 0)] {
-                    let at = 1024;
+                    let at = AT;
                     let size = at + rows * row_bytes;
                     let mut staging = Staging::new(dtype, tile_k, "%r_K", None, 1, false, size);
                     staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A");
@@ -854,7 +857,7 @@ mod tests {
             for (columns, gated, step) in [(64, false, 0), (64, false, K / tile_k), (64, true, 0), (64, true, 1)] {
                 let halves = if gated { 2 } else { 1 };
                 let (width, half) = (columns / halves, N / 2);
-                let at = 1024;
+                let at = AT;
                 let size = at + columns * tile_k * elem;
                 let mut staging = Staging::new(dtype, tile_k, "%r_K", Some("%r_N"), 1, false, size);
                 staging.add_n_minor("%rd_op", columns, gated, at, n_minor, k_minor);
