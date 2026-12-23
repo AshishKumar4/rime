@@ -41,84 +41,29 @@ on:
 permissions:
   contents: read
 
-# The account can run 40 jobs at once, for all of its repositories, and one run of all platforms has 16. So runs of branches
-# go one at a time, in the order they come. Those of main and of releases wait for none.
+# The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to about eight:
+# a run of main takes eight at most, and then the runtime's three; a branch's takes four. Each branch's runs are apart
+# from every other branch's, and a newer run of a branch, main included, ends an older one: only the newest commit of
+# main is checked on every platform. A run of one job is apart from runs of all, so it ends none of them; a release's
+# run is apart from all.
 concurrency:
-  group: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('ci-{0}', github.run_id) || 'ci-branches' }}
-  cancel-in-progress: false
-  # Or a run that waits would be cancelled when another comes.
-  queue: max
+  group: ${{ startsWith(github.ref, 'refs/tags/v') && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  cancel-in-progress: true
 
 jobs:
-  matrix:
-    name: Select platform matrix
-    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      include: ${{ steps.pick.outputs.include }}
-    steps:
-      - name: Emit fast Linux-only matrix on feature branches and full 4-OS matrix on main/releases
-        id: pick
-        env:
-          FULL_MATRIX: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_call' || inputs.full_matrix == true }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-
-          linux_x64 = {
-              "name": "linux-x86_64",
-              "os": "ubuntu-latest",
-              "is_linux": True,
-              "is_unix": True,
-              "glibc": "2.28",
-              "macosx_target": "",
-          }
-          # Its tests and its packages share nothing that is compiled, and one after the other they take 45 minutes.
-          linux_x64 = [{**linux_x64, "part": "tests"}, {**linux_x64, "part": "packages"}]
-          others = [
-              {
-                  "name": "linux-aarch64",
-                  "os": "ubuntu-24.04-arm",
-                  "is_linux": True,
-                  "is_unix": True,
-                  "glibc": "2.28",
-                  "macosx_target": "",
-              },
-              {
-                  "name": "macos-arm64",
-                  "os": "macos-15",
-                  "is_linux": False,
-                  "is_unix": True,
-                  "glibc": "",
-                  "macosx_target": "14.0",
-              },
-              {
-                  "name": "windows-amd64",
-                  "os": "windows-latest",
-                  "is_linux": False,
-                  "is_unix": False,
-                  "glibc": "",
-                  "macosx_target": "",
-              },
-          ]
-          others = [{**leg, "part": "all"} for leg in others]
-          chosen = linux_x64 + (others if os.environ.get("FULL_MATRIX") == "true" else [])
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"include={json.dumps(chosen)}\n")
-          print(f"Selected {len(chosen)} platform leg(s):", [(c["name"], c["part"]) for c in chosen])
-          PY
-
+  # A branch's run builds and tests on Linux alone. Main's, releases' and a full run's build, test and package on every
+  # platform: Linux's tests and its packages apart, for they share nothing compiled and take 45 minutes one after the other.
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
-    needs: matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # With Verus, Miri, Kani and Lean, eight of the account's jobs at most.
+      max-parallel: 4
       matrix:
-        include: ${{ fromJson(needs.matrix.outputs.include) }}
+        include: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"all"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -401,9 +346,10 @@ jobs:
       - name: Run trust-surface audit and Verus harnesses
         run: sh tools/verus.sh
 
+  # A branch's run has Miri in its Kani job, which pays for setting up once.
   miri:
     name: Miri UB checks
-    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'miri' }}
+    if: ${{ (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -426,33 +372,22 @@ jobs:
             rime-miri-
 
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        run: |
-          set -euo pipefail
-          sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-ffi -p rime-xla --locked
-          MIRIFLAGS="-Zmiri-disable-isolation" sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-fs --locked
-          sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-pjrt --lib --locked -- abi::
+        run: sh tools/miri_checks.sh
 
+  # Every crate's harnesses in one job, which sets Kani up once; a branch's run has Miri in it too.
   kani:
-    name: Kani harnesses (${{ matrix.crate }})
+    name: Kani harnesses
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'kani' }}
     runs-on: ubuntu-latest
-    # Every harness of a crate, two at a time, each at its limit below.
+    # Every harness, two at a time, each at its limit below.
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        crate: [rime-facts, rime-canon, rime-algebra, rime-schedule, rime-ptx, rime-xla, rime-ffi]
-        include:
-          # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
-          - crate: rime-algebra
-            features: --features kani-pure
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Cache Kani and Cargo registry
+      # Miri's marker, sysroot and toolchain are kept together with Kani's, so that none is restored without the others.
+      - name: Cache Kani, Miri and Cargo registry
         uses: actions/cache@v4
         with:
           path: |
@@ -461,15 +396,27 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+            ~/.cache/dew/rust/.miri-*
+            ~/.cache/miri
+          key: rime-kani-miri-${{ hashFiles('tools/kani.sh', 'tools/miri.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
           restore-keys: |
-            rime-kani-
+            rime-kani-miri-
 
-      - name: Run every harness of ${{ matrix.crate }}
+      - name: Run every harness of every crate
         # Two at a time, for a checker can take half the runner's memory; one past ten minutes fails by name.
-        run: >-
-          sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} ${{ matrix.features }}
-          -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
+        run: |
+          set -euo pipefail
+          for crate in rime-facts rime-canon rime-algebra rime-schedule rime-ptx rime-xla rime-ffi; do
+            features=""
+            # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
+            [ "$crate" = rime-algebra ] && features="--features kani-pure"
+            sh tools/kani.sh --manifest-path rust/Cargo.toml -p "$crate" $features \
+              -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
+          done
+
+      - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
+        if: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && (!inputs.job || inputs.job == 'all') }}
+        run: sh tools/miri_checks.sh
 
   lean:
     name: Aeneas Lean 4 proofs & audit
@@ -507,3 +454,10 @@ jobs:
 
       - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
         run: sh tools/aeneas_lean.sh
+
+  # Main's runtime checks, after every other job of this run, which a newer commit's run ends with them.
+  runtime:
+    name: Runtime
+    needs: [rust-and-packaging, verus, miri, kani, lean]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/runtime.yml
