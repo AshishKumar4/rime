@@ -2647,6 +2647,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     if let Some(codes) = &codes {
         // This stage's codes as a group of copies, then the stage before's, landed, into its tiles: its products wait on
         // its barrier, at which every lane arrives once its part is in.
+        // The lanes' reads of the area when they last took it into its tiles come before their copies into it now.
+        body.push("bar.warp.sync 0xffffffff;".into());
         codes.emit_area(&mut body, "%r_cc_area", "%r_stage", "%r_smem32");
         codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_k_kv_row", local_kv), ("%r_lane", 32), "LOAD");
         body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_LOAD_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
@@ -3500,6 +3502,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let v_layout = TileLayout::of(spec, (spec.value_dim, v_swz, spec.block_kv, true));
     if let Some(codes) = &codes {
         // This stage's codes as a group of copies, then the stage before's, landed, into its tiles (`emit_code_stage_end`).
+        // The lanes' reads of the area when they last took it into its tiles come before their copies into it now.
+        body.push("bar.warp.sync 0xffffffff;".into());
         codes.emit_area(&mut body, "%r_cc_area", "%r_stage", "%r_smem32");
         codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_kv", spec.block_kv), ("%r_lane", 32), "H");
         body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_H_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
