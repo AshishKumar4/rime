@@ -784,7 +784,7 @@ pub(crate) fn emit_issue_read_tile(
     body: &mut Vec<String>,
     stored: Stored,
     tile: ReadTile,
-    (rows, tile_k): (u32, u32),
+    rows: u32,
     threads: u32,
     sbase: &str,
     base: &str,
@@ -792,46 +792,34 @@ pub(crate) fn emit_issue_read_tile(
     row_src: TileRowSource<'_>,
     tag: &str,
 ) {
-    // The row's bytes as it lies (`%r_sg_rstride`) and the step's first byte within it (`%r_sg_rfirst`).
-    match stored {
+    // The row's bytes as it lies (`%r_sg_rstride`) and the step's first byte within it (`%r_sg_rfirst`), and the
+    // widest piece every row and step is made of where the 16-byte pieces do not fit: an element, or a word.
+    let unit = match stored {
         Stored::Elements(dtype) => {
             let bytes = element_bytes(dtype);
             body.push(format!("mul.lo.u32 %r_sg_rstride, {k}, {bytes};"));
             body.push(format!("mul.lo.u32 %r_sg_rfirst, {k0}, {bytes};"));
-            crate::codegen::gemm::epilogue::emit_stage_rowmajor_tile_to_smem(
-                body,
-                dtype,
-                rows,
-                tile_k,
-                threads,
-                sbase,
-                tile.raw,
-                base,
-                "%r_sg_rstride",
-                "%r_sg_rfirst",
-                row_src,
-                false,
-                tag,
-            );
+            bytes
         }
         Stored::Packed(packing) => {
             packing.emit_bytes_of(body, k, "%r_sg_rstride");
             packing.emit_bytes_of(body, k0, "%r_sg_rfirst");
-            emit_copy_packed_rows(body, rows, tile.row_bytes, threads, (sbase, tile.raw), base, row_src, tag);
+            4
         }
-    }
+    };
+    emit_copy_rows(body, rows, (tile.row_bytes, unit), threads, (sbase, tile.raw), base, row_src, tag);
 }
 
-/// The copy of `rows` packed rows of `row_bytes` bytes each (a step's words, from its first group's on: the row's
-/// `%r_sg_rfirst` byte on, rows `%r_sg_rstride` bytes apart) from `base` to `raw` bytes past `sbase`: by 16-byte
-/// `cp.async` where every piece starts at a multiple of 16 bytes (rows a whole number of pieces long, and the operand,
-/// its stride and the step's first byte on such a multiple), else word by word; each piece zero past its row's words
-/// or where the operand has no such row (`row_src`), so a piece never spans two rows.
+/// The copy of `rows` rows of `row_bytes` bytes each (a step's: the row's `%r_sg_rfirst` byte on, rows
+/// `%r_sg_rstride` bytes apart) from `base` to `raw` bytes past `sbase`: by 16-byte `cp.async` where every piece
+/// starts at a multiple of 16 bytes (rows a whole number of pieces long, and the operand, its stride and the step's
+/// first byte on such a multiple), else `unit` bytes at a time (an element, or a packed row's word); each piece zero
+/// past its row's bytes or where the operand has no such row (`row_src`), so a piece never spans two rows.
 #[allow(clippy::too_many_arguments)]
-fn emit_copy_packed_rows(
+fn emit_copy_rows(
     body: &mut Vec<String>,
     rows: u32,
-    row_bytes: u32,
+    (row_bytes, unit): (u32, u32),
     threads: u32,
     (sbase, raw): (&str, u32),
     base: &str,
@@ -844,7 +832,7 @@ fn emit_copy_packed_rows(
         for v in 0..total.div_ceil(per) {
             body.push(format!("mad.lo.u32 %r_off, %r_tid, {piece}, {};", v * per));
             body.push(format!("setp.lt.u32 %p_v, %r_off, {total};"));
-            body.push(format!("@!%p_v bra L_PK{piece}_{tag}_{v};"));
+            body.push(format!("@!%p_v bra L_RC{piece}_{tag}_{v};"));
             body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
             body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
             body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
@@ -853,7 +841,7 @@ fn emit_copy_packed_rows(
             }
             body.push("add.u32 %r_lc, %r_lc, %r_sg_rfirst;".into());
             body.push("setp.lt.u32 %p_k_in, %r_lc, %r_sg_rstride;".into());
-            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_PK{piece}R_{tag}_{v}"));
+            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_RC{piece}R_{tag}_{v}"));
             body.push("sub.u32 %r_remk, %r_sg_rstride, %r_lc;".into());
             body.push(format!("min.u32 %r_remk, %r_remk, {piece};"));
             body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
@@ -864,12 +852,17 @@ fn emit_copy_packed_rows(
             if piece == 16 {
                 body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
             } else {
+                let (ty, held) = match piece {
+                    1 => ("u8", "%r_sg_tmp"),
+                    2 => ("u16", "%uh0"),
+                    _ => ("u32", "%r_sg_tmp"),
+                };
                 body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-                body.push("mov.u32 %r_sg_tmp, 0;".into());
-                body.push("@%p_v ld.global.u32 %r_sg_tmp, [%rd_ep_ptr];".into());
-                body.push("st.shared.u32 [%r_dst], %r_sg_tmp;".into());
+                body.push(format!("mov.{} {held}, 0;", if piece == 2 { "u16" } else { "u32" }));
+                body.push(format!("@%p_v ld.global.{ty} {held}, [%rd_ep_ptr];"));
+                body.push(format!("st.shared.{ty} [%r_dst], {held};"));
             }
-            body.push(format!("L_PK{piece}_{tag}_{v}:"));
+            body.push(format!("L_RC{piece}_{tag}_{v}:"));
         }
     };
     if row_bytes.is_multiple_of(16) {
@@ -878,14 +871,14 @@ fn emit_copy_packed_rows(
         body.push("or.b32 %r_remk, %r_remk, %r_sg_rfirst;".into());
         body.push("and.b32 %r_remk, %r_remk, 15;".into());
         body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-        body.push(format!("@%p_v bra L_PKW_{tag};"));
+        body.push(format!("@%p_v bra L_RCU_{tag};"));
         pieces(body, 16);
-        body.push(format!("bra L_PKD_{tag};"));
-        body.push(format!("L_PKW_{tag}:"));
-        pieces(body, 4);
-        body.push(format!("L_PKD_{tag}:"));
+        body.push(format!("bra L_RCD_{tag};"));
+        body.push(format!("L_RCU_{tag}:"));
+        pieces(body, unit);
+        body.push(format!("L_RCD_{tag}:"));
     } else {
-        pieces(body, 4);
+        pieces(body, unit);
     }
 }
 

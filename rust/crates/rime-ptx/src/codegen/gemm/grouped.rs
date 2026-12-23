@@ -1922,7 +1922,7 @@ fn build_gmm_mma_sync(
                 if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
                     emit_issue_read_tile(
-                        body, read.stored, tile, (tile_m, tile_k), threads_per_block, psbase, "%rd_a",
+                        body, read.stored, tile, tile_m, threads_per_block, psbase, "%rd_a",
                         ("%r_K", "%r_kcoord"), a_row_src, &format!("GA_{itag}"),
                     );
                 } else {
@@ -1963,7 +1963,7 @@ fn build_gmm_mma_sync(
                 } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
                     emit_issue_read_tile(
-                        body, read.stored, tile, (tile_n, tile_k), threads_per_block, psbase, "%rd_wg",
+                        body, read.stored, tile, tile_n, threads_per_block, psbase, "%rd_wg",
                         ("%r_K", "%r_kcoord"), b_row_src, &format!("GB_{itag}"),
                     );
                 } else {

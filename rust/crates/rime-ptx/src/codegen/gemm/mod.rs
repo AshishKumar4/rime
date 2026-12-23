@@ -7820,8 +7820,9 @@ mod tests {
                         f64::from(x) * f64::from(w)
                     })
                     .sum();
-                let got = f64::from(out[r * n + c]);
-                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
+                // Every product and partial sum a multiple of 1/4 below 2^16: exact in FP32, whatever the order.
+                let got = out[r * n + c];
+                assert_eq!(got.to_bits(), (want as f32).to_bits(), "({r}, {c}): {got} != {want}");
             }
         }
     }
