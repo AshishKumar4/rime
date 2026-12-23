@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use super::partition;
+use super::{Speeds, partition};
+use crate::ahead::exposed;
 use crate::compile::{Action, Compiled, Step, Target, compile};
 use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
@@ -323,14 +324,15 @@ fn a_loop_that_sums_shares_exchanges_the_sum() {
 }
 
 /// Weights that each layer brings together are in memory for a few layers, and not all of them from the start. Those that
-/// are used again on the way back are brought together again only where there is no memory to hold them until then.
+/// are used again on the way back are brought together again only where there is no memory to hold them until then. However
+/// that is, the device waits for the first of them alone: the others come while it computes the layers before theirs.
 #[test]
 fn layers_hold_only_the_weights_they_are_about_to_use() {
     const LAYERS: usize = 12;
     let compiled = |back: bool, memory: Option<u64>| {
         let mut maker = Maker::new(1);
-        // It takes less to bring a layer's weights together than to add up its results in parts.
-        let of = (Element::F32, &[1 << 15, 4096][..]);
+        // It takes less to bring a layer's weights together than to add up its results in parts, and less than the layer.
+        let of = (Element::F32, &[1 << 16, 4096][..]);
         let mut x = maker.param(Element::F32, of.1);
         let weights: Vec<Value> = (0..LAYERS).map(|_| maker.param(Element::F32, &[4096, 4096])).collect();
         for weight in weights.iter().chain(weights.iter().rev().filter(|_| back)) {
@@ -345,6 +347,8 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
+        let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200)));
+        assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
     let (gathers, tensors, few) = compiled(false, None);
