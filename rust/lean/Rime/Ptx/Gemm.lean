@@ -1526,7 +1526,8 @@ private theorem check_gemm_scale_mode_spec
       match r with
       | .Err _ => True
       | .Ok _ =>
-        (req.scale_mode = .StepScales1x128 → req.k.val % 128 = 0) ∧
+        (req.scale_mode = .StepScales1x128 →
+          (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 128 = 0) ∧
         (req.scale_mode = .BlockScaledMxFp8 →
           (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 32 = 0) ∧
         (req.scale_mode = .BlockScaledNvFp4 →
@@ -1572,10 +1573,29 @@ private theorem check_gemm_scale_mode_spec
       | StepScales1x128 =>
         cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         all_goals
+          have htg4 :
+              (match gkk with
+               | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+               | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
+               | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ b4 =>
+                b4 = true ↔ req.kind = .GroupedTgmm ⦄ := by
+            cases hg : gkk <;> simp [← hgkk, hg]
+          apply WP.spec_bind htg4; intro b4 hb4_tg
+          have hrk : (if b4 = true then ok req.m else ok req.k) ⦃ rk =>
+              rk.val = match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val ⦄ := by
+            cases b4
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              have hntg : req.kind ≠ .GroupedTgmm := fun h => absurd (hb4_tg.mpr h) (by decide)
+              cases hkk : req.kind <;> simp [hkk] at hntg ⊢
+            · simp only [↓reduceIte, WP.spec_ok]
+              have htg1 : req.kind = .GroupedTgmm := hb4_tg.mp rfl
+              simp only [htg1]
+          apply WP.spec_bind hrk; intro depth hrk_eq
           step as ⟨b3, hb3⟩; cases b3
           · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte, WP.spec_ok]
-            have hk128 : req.k.val % 128 = 0 := by simpa [core.num.U32.is_multiple_of] using hb3
+            have hk128 : depth.val % 128 = 0 := by simpa [core.num.U32.is_multiple_of] using hb3
+            rw [hrk_eq] at hk128
             exact ⟨hk128, by simp, by simp, by simp, fun h => absurd h hnmerge⟩
       | BlockScaledMxFp8 =>
         cases family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -1693,7 +1713,7 @@ private theorem check_gemm_grouped_caps_spec (req : codegen.gemm.plan.GemmPlanRe
       | .Err _ => True
       | .Ok _ =>
         (req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) →
-          req.scale_mode ≠ .StepScales1x128 ∧ req.persistent = true ∧ req.uses_clc = false ∧
+          req.persistent = true ∧ req.uses_clc = false ∧
           (req.kind = .GroupedTgmm → req.epilogue = .Plain) ⦄ := by
   unfold codegen.gemm.plan.check_gemm_grouped_caps
   have hgk :
@@ -1715,49 +1735,32 @@ private theorem check_gemm_grouped_caps_spec (req : codegen.gemm.plan.GemmPlanRe
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     intro h; exact absurd (hb_grp.mpr h) (by decide)
   · simp only [↓reduceIte]
-    have hsm :
-        (match req.scale_mode with
-         | .None => ok (codegen.gemm.plan.GemmScaleMode.None, false)
-         | .StepScales1x128 => ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
-         | .BlockScaledMxFp8 => ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
-         | .BlockScaledNvFp4 => ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
-         | .WeightOnlyMxFp8 => ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)) ⦃ p =>
-          p.1 = req.scale_mode ∧ (p.2 = true ↔ req.scale_mode = .StepScales1x128) ⦄ := by
-      cases req.scale_mode <;> simp
-    apply WP.spec_bind hsm
-    rintro ⟨gsm, b1⟩ ⟨_, hb1_ss⟩
-    dsimp only at hb1_ss
-    show (if b1 = true then _ else _) ⦃ _ ⦄
-    cases b1
+    step as ⟨b2, _⟩
+    cases b2
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      have hnss : req.scale_mode ≠ .StepScales1x128 := fun h => absurd (hb1_ss.mpr h) (by decide)
-      step as ⟨b2, _⟩
-      cases b2
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases hp : req.persistent
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte]
-          cases hclc : req.uses_clc
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            cases hg : gkk <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-            · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
-            · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
-            · cases hep : req.epilogue <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-              cases gsm <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-              · step as ⟨bfp4, _⟩
-                cases bfp4
-                · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                  exact fun _ => ⟨hnss, fun _ => trivial⟩
-                · simp only [↓reduceIte, WP.spec_ok]
-              all_goals
-                cases req.gather_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                exact fun _ => ⟨hnss, trivial, trivial, fun _ => trivial⟩
-            · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
-            · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
-            · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
-            · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
-          · simp only [↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte, WP.spec_ok]
+      cases hp : req.persistent
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        cases hclc : req.uses_clc
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases hg : gkk <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          · exact fun _ => ⟨trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
+          · exact fun _ => ⟨trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
+          · cases hep : req.epilogue <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+            · step as ⟨bfp4, _⟩
+              cases bfp4
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                exact fun _ => ⟨trivial, trivial, fun _ => trivial⟩
+              · simp only [↓reduceIte, WP.spec_ok]
+            all_goals
+              cases req.gather_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              exact fun _ => ⟨trivial, trivial, fun _ => trivial⟩
+          · exact fun _ => ⟨trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
+          · exact fun _ => ⟨trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
+          · exact fun _ => ⟨trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
+          · exact fun _ => ⟨trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
+        · simp only [↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]
@@ -1848,7 +1851,8 @@ theorem validate_gemm_epilogue_and_scales_sound
           req.n.val % 2 = 0 ∧ req.accumulate = false ∧
           req.kind ≠ .GroupedTgmm ∧ req.kind ≠ .LinearCe ∧ req.kind ≠ .LinearCeMerge) ∧
         (req.accumulate = true → req.output_dtype ≠ .MxFp8 ∧ req.output_dtype ≠ .NvFp4) ∧
-        (req.scale_mode = .StepScales1x128 → req.k.val % 128 = 0) ∧
+        (req.scale_mode = .StepScales1x128 →
+          (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 128 = 0) ∧
         (req.scale_mode = .BlockScaledMxFp8 →
           (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 32 = 0) ∧
         (req.scale_mode = .BlockScaledNvFp4 →
@@ -1860,7 +1864,7 @@ theorem validate_gemm_epilogue_and_scales_sound
         ((req.dtype = .NvFp4 ∨ req.dtype = .MxFp4) →
           (match req.kind with | .GroupedTgmm => req.m.val | _ => req.k.val) % 2 = 0) ∧
         ((req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) →
-          req.scale_mode ≠ .StepScales1x128 ∧ req.persistent = true ∧ req.uses_clc = false ∧
+          req.persistent = true ∧ req.uses_clc = false ∧
           (req.kind = .GroupedTgmm → req.epilogue = .Plain)) ∧
         ((req.kind = .LinearCe ∨ req.kind = .LinearCeMerge) →
           req.accumulate = false ∧ req.uses_clc = false ∧

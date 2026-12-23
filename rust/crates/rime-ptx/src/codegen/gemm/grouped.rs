@@ -3544,6 +3544,15 @@ fn build_tgmm_hopper(
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
 
+    // Blockwise FP8 (`StepScales1x128`): each 128-row step's products summed apart, then added into `%f_s*` times
+    // its output rows' scales (`sfa[step][row]`) and columns' (`sfb[step][col]`), each group's rows whole steps.
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    if has_step_scales {
+        for name in ["sfa", "sfb"] {
+            body.push(format!("ld.param.u64 %rd_{name}, [p_{name}];"));
+            body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
+        }
+    }
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     let wgmma_inst = format_hopper_wgmma_ss_inst(req.dtype, tile_n, wk, &acc_tuple, "%rd_da", "%rd_db");
 
@@ -3552,10 +3561,14 @@ fn build_tgmm_hopper(
     body.push("L_TILE_LOOP:".into());
     body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
     body.push("@%p_tdone bra L_EXIT;".into());
-    emit_tgmm_tile_header(&mut body, tile_m, tile_n, splits, 1, 0);
+    // A step-scaled product's parts of a group's rows are whole steps, so no stage spans two.
+    emit_tgmm_tile_header(&mut body, tile_m, tile_n, splits, if has_step_scales { 128 } else { 1 }, 0);
 
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+        if has_step_scales {
+            body.push(format!("mov.f32 %f_s{fi}, 0f00000000;"));
+        }
     }
     body.push("mov.u32 %r_did_k, 0;".into());
     body.push("mov.u32 %r_t, %r_sstart;".into());
@@ -3580,6 +3593,11 @@ fn build_tgmm_hopper(
     );
     body.push("fence.proxy.async.shared::cta;".into());
     body.push("bar.sync 0;".into());
+    if has_step_scales {
+        for fi in 0..n_acc_regs {
+            body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+        }
+    }
     body.push("wgmma.fence.sync.aligned;".into());
     for ks in 0..k_subtiles {
         let sub_off = ks * (k_sub_stride_bytes / 16) * 128;
@@ -3603,6 +3621,9 @@ fn build_tgmm_hopper(
     }
     body.push("wgmma.commit_group.sync.aligned;".into());
     body.push("wgmma.wait_group.sync.aligned 0;".into());
+    if has_step_scales {
+        emit_promote_tgmm_step(&mut body, n_groups);
+    }
     body.push("bar.sync 0;".into());
     body.push("mov.u32 %r_did_k, 1;".into());
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
@@ -3612,6 +3633,11 @@ fn build_tgmm_hopper(
     body.push("bra L_T_LOOP;".into());
 
     body.push("L_EPILOGUE:".into());
+    if has_step_scales {
+        for fi in 0..n_acc_regs {
+            body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
+        }
+    }
     if splits > 1 {
         body.push("setp.eq.u32 %p_kdone, %r_did_k, 0;".into());
         body.push("@%p_kdone bra L_SKIP_EPILOGUE;".into());
@@ -3709,6 +3735,19 @@ fn build_tgmm_hopper(
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp"]),
     ];
+    let reg_decls = if has_step_scales {
+        let mut decls = reg_decls;
+        decls.extend([
+            PtxRegDecl::bank(PtxType::F32, "%f_s", n_acc_regs),
+            PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfb_k"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_step"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+        ]);
+        decls
+    } else {
+        reg_decls
+    };
 
     PtxKernel {
         name: kernel_name,
@@ -3726,6 +3765,56 @@ fn build_tgmm_hopper(
 }
 
 /// Ampere / Ada / SM120 `2×2` warp-grid `mma.sync` split-K `tgmm`.
+/// A grouped Hopper kernel gradient's 128-row step of blockwise FP8 (`StepScales1x128`) added into its sums: each
+/// accumulator (Table 139: output rows `g`, `g + 8` of its warp's 16 from `%r_nbase`, columns `2t`, `2t + 1` of each 8
+/// from `%r_kbase`) times its row's scale of the step (`sfa[step][row]`, `[M / 128, N]`) and its column's
+/// (`sfb[step][col]`, `[M / 128, K]`), the step the one holding the stage's first row (`%r_t / 128`, each group's rows
+/// whole steps); rows past N and columns past K add nothing.
+fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
+    body.push("shr.u32 %r_step, %r_t, 7;".into());
+    body.push("shr.u32 %r_w4, %r_tid, 5;".into());
+    body.push("and.b32 %r_ln, %r_tid, 31;".into());
+    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+    body.push("and.b32 %r_pr, %r_ln, 3;".into());
+    body.push("shl.b32 %r_pr, %r_pr, 1;".into());
+    body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_nbase;".into());
+    body.push("add.u32 %r_gr0, %r_gr0, %r_grp;".into());
+    body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
+    for (row, scale, label) in [("%r_gr0", "%f_rs0", "L_PT_R0"), ("%r_gr1", "%f_rs1", "L_PT_R1")] {
+        body.push(format!("mov.f32 {scale}, 0f00000000;"));
+        body.push(format!("setp.lt.u32 %p_m_ok, {row}, %r_N;"));
+        body.push(format!("@!%p_m_ok bra {label};"));
+        body.push("mul.wide.u32 %rd_ep_off, %r_step, %r_N;".into());
+        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {row};"));
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_ep_ptr, %rd_sfa, %rd_ep_off;".into());
+        body.push(format!("ld.global.f32 {scale}, [%rd_ep_ptr];"));
+        body.push(format!("{label}:"));
+    }
+    body.push("mul.wide.u32 %rd_ep_off, %r_step, %r_K;".into());
+    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+    body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
+    body.push("add.u32 %r_cbase, %r_kbase, %r_pr;".into());
+    for g in 0..n_groups {
+        let br = g * 4;
+        for (offset, even, odd, label) in [(g * 8, br, br + 2, format!("L_PT_C{g}_0")), (g * 8 + 1, br + 1, br + 3, format!("L_PT_C{g}_1"))] {
+            body.push(format!("add.u32 %r_gcol, %r_cbase, {offset};"));
+            body.push("mov.f32 %f_cs, 0f00000000;".into());
+            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_K;".into());
+            body.push(format!("@!%p_col_ok bra {label};"));
+            body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
+            body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
+            body.push(format!("{label}:"));
+            body.push(format!("mul.f32 %f_ep_tmp, %f{even}, %f_rs0;"));
+            body.push(format!("fma.rn.f32 %f_s{even}, %f_ep_tmp, %f_cs, %f_s{even};"));
+            body.push(format!("mul.f32 %f_ep_tmp, %f{odd}, %f_rs1;"));
+            body.push(format!("fma.rn.f32 %f_s{odd}, %f_ep_tmp, %f_cs, %f_s{odd};"));
+        }
+    }
+}
+
 fn build_tgmm_mma_sync(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -4068,11 +4157,18 @@ pub fn plan_grouped_tgmm_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    // Blockwise FP8's kernel gradient promotes its steps on Hopper's consumer (`emit_promote_tgmm_step`); the
+    // other families' are 19717's remaining part.
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+        && !matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma)
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    }
 
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family, facts)?;
 
-    let bs_tag = if is_block_scaled_in {
+    let bs_tag = if is_block_scaled_in || matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
         format!("_{}", req.scale_mode.tag())
     } else {
         String::new()
@@ -4218,6 +4314,22 @@ pub fn plan_grouped_tgmm_with_facts(
                 dtype_mask: u8_mask,
                 rank: Some(2),
                 dims: [eq_x_k, m_blocks, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            });
+        }
+        scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
+    } else if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+        // Each 128-row step's scale of each output row (`[M / 128, N]`, A's columns) and of each output column
+        // (`[M / 128, K]`, B's): a blockwise FP8 recipe's kernel gradient, each group's rows whole steps.
+        let steps = DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 };
+        params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        for columns in [DimConstraint::EqArgDim { arg: 0, dim: 1 }, DimConstraint::EqArgDim { arg: 1, dim: 1 }] {
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            arg_specs.push(FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(2),
+                dims: [steps, columns, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
         }
