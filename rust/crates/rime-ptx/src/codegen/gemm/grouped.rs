@@ -1583,7 +1583,7 @@ fn build_gmm_mma_sync(
     // The barriers' operations as the family has them: Ampere/Ada's `mbarrier` waits by test and arrives without a
     // scope (its `cp.async` writes are the generic proxy's); Blackwell's consumer parts by `try_wait.acquire`.
     let (wait_parity, arrive, copies_arrive) = if ws_cp {
-        ("mbarrier.test_wait.parity.shared.b64", "mbarrier.arrive.shared.b64 %rd_ep_ptr,", "cp.async.mbarrier.arrive.noinc.shared.b64")
+        ("mbarrier.test_wait.parity.shared.b64", "mbarrier.arrive.shared.b64 _,", "cp.async.mbarrier.arrive.noinc.shared::cta.b64")
     } else {
         (
             "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",

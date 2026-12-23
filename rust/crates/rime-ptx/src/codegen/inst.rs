@@ -670,10 +670,12 @@ impl Tcgen05Kind {
 }
 
 spelled! {
-    /// Who a memory barrier operation synchronizes: this CTA, or every CTA of the cluster.
+    /// Who a memory barrier operation synchronizes: this CTA, or every CTA of the cluster; `Plain`, this CTA in
+    /// Ampere's forms, which state no scope (`mbarrier.arrive.shared.b64`, `mbarrier.test_wait.parity.shared.b64`).
     Scope {
         Cta = "cta",
         Cluster = "cluster",
+        Plain = "plain",
     }
 }
 
@@ -1270,11 +1272,13 @@ impl<R> PtxInst<R> {
                 kind.scale_elem()
             ),
             Self::MbarInit { .. } => "mbarrier.init.shared::cta.b64".into(),
+            Self::MbarArrive { scope: Scope::Plain, .. } => "mbarrier.arrive.shared.b64".into(),
             Self::MbarArrive { scope, expect_tx, .. } => {
                 let scope = scope.text();
                 let expect = if expect_tx.is_some() { ".expect_tx" } else { "" };
                 format!("mbarrier.arrive{expect}.release.{scope}.shared::{scope}.b64")
             }
+            Self::MbarTryWait { scope: Scope::Plain, .. } => "mbarrier.test_wait.parity.shared.b64".into(),
             Self::MbarTryWait { scope, .. } => {
                 format!("mbarrier.try_wait.parity.acquire.{}.shared::cta.b64", scope.text())
             }
@@ -1813,11 +1817,17 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
 
 fn parse_mbarrier(opcode: &str, args: &mut Args) -> Option<PtxInst> {
     let rest = opcode.strip_prefix("mbarrier.")?;
-    let scope = if rest.contains(".cluster.") { Scope::Cluster } else { Scope::Cta };
+    let scope = if rest.contains(".cluster.") {
+        Scope::Cluster
+    } else if rest.contains(".cta.") {
+        Scope::Cta
+    } else {
+        Scope::Plain
+    };
     if rest.starts_with("init.") {
         return Some(PtxInst::MbarInit { addr: args.addr()?, arrivals: args.operand()? });
     }
-    if rest.starts_with("try_wait.") {
+    if rest.starts_with("try_wait.") || rest.starts_with("test_wait.") {
         return Some(PtxInst::MbarTryWait {
             scope,
             pred: args.reg()?,

@@ -3991,7 +3991,7 @@ impl<'a> Machine<'a> {
                 for lane in lanes(mask) {
                     let place = (c, w, lane);
                     let (cta, at) = match scope {
-                        Scope::Cta => (c, self.shared_addr(place, addr)?),
+                        Scope::Cta | Scope::Plain => (c, self.shared_addr(place, addr)?),
                         Scope::Cluster => self.cluster_addr(place, addr)?,
                     };
                     let tx = match expect_tx {
