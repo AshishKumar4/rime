@@ -122,7 +122,7 @@ fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) ->
             let results = want.iter().zip(&body.results).zip(&compiled.splits.1);
             for (nth, ((bytes, result), split)) in results.enumerate() {
                 let want = part(bytes, &shape(result), split.as_ref(), device);
-                assert!(found[nth] == want, "{name}: result {nth} of device {device}, split {split:?}\n{program:#?}\n{:#?}", compiled.steps);
+                if found[nth] != want { let f = |b: &[u8]| b.chunks(4).take(24).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect::<Vec<f32>>(); panic!("{name}: result {nth} of device {device}, split {split:?}\nfound {:?}\nwant {:?}\nwhole {:?}", f(&found[nth]), f(&want), f(bytes)); }
             }
         }
     }
@@ -553,7 +553,7 @@ fn gathers(steps: &[Step]) -> (u32, u32) {
 /// any number of layers. Where two layers' weights do not fit the device, the loop stays as it was.
 #[test]
 fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
-    for layers in 2..=5 {
+    for layers in [2u64, 3, 4, 5] {
         let mut maker = Maker::new(layers);
         let program = scanned(&mut maker, layers, [64, 8]);
         check(&program, &anywhere(), &mut maker, &format!("{layers} layers"));
