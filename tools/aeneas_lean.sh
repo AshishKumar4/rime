@@ -208,7 +208,8 @@ export CARGO_NET_OFFLINE=true
 staged=$(mktemp -d "$home/extract.XXXXXX")
 extracted=${DEW_EXTRACTED:-$home/extracted}
 mkdir -p "$extracted"
-trap 'rm -rf "$staged"' EXIT
+# Once no extraction still writes there.
+trap 'wait; rm -rf "$staged"' EXIT
 stale=false
 # retire PATH: PATH is not what the extraction accounts for.
 retire() {
