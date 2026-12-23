@@ -1612,6 +1612,15 @@ fn build_ws_tcgen05_kernel(
                 body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
             }
+            if setup_sfb_ptr && has_step_scales {
+                // The group's matrix's step scales: `sfb[group]`, `K / 128` rows of `N`.
+                body.push("shr.u32 %r_tmp, %r_K, 7;".into());
+                body.push("mul.wide.u32 %rd_ep_off, %r_N, %r_tmp;".into());
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {gw};"));
+                body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+            }
 
             body.push(format!("L_{role}_TILE:"));
             body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
@@ -2308,7 +2317,8 @@ fn build_ws_tcgen05_kernel(
     body.push("mov.u32 %r_turn, 0;".into());
     body.push("mov.u32 %r_tpar, 0;".into());
     emit_role_init(&mut body);
-    emit_role_begin(&mut body, "EP", "L_REJOIN", true, true, false);
+    // The epilogue reads each group's step scales of its matrix (`StepScales1x128`), so it sets their pointer.
+    emit_role_begin(&mut body, "EP", "L_REJOIN", true, true, has_step_scales);
 
     let a_lim_reg = if is_gmm { "%r_gend" } else { "%r_M" };
     body.push("add.u32 %r_grow, %r_arow, %r_lrow;".into());
@@ -2361,8 +2371,18 @@ fn build_ws_tcgen05_kernel(
 
         body.push("mov.f32 %f_rs, 0f00000000;".into());
         body.push("@!%p_row_ok bra L_SS_RS_DONE;".into());
-        body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_M;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_grow;".into());
+        // A grouped product's row scale is its A row's: a gathered row's its source row's, of `M_src`.
+        let scale_row = if has_gather {
+            body.push("mul.wide.u32 %rd_ep_off, %r_grow, 4;".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
+            body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            "%r_src_row"
+        } else {
+            "%r_grow"
+        };
+        let scale_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {scale_rows};"));
+        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {scale_row};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
         body.push("add.u64 %rd_ep_ptr, %rd_sfa, %rd_ep_off;".into());

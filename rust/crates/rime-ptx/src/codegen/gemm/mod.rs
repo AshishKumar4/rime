@@ -8040,19 +8040,19 @@ mod tests {
     }
 
     #[test]
-    fn a_grouped_gemm_promotes_blockwise_fp8_steps_on_hopper_and_ada_behavioral_ptx_eval() {
+    fn a_grouped_gemm_promotes_blockwise_fp8_steps_on_every_family_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
         // Row 19717: a routed product of E4M3 rows and matrices, each 128-deep step's sums scaled by its rows'
-        // scales (`[K / 128, M_src]`) and each matrix's columns' (`[G, K / 128, N]`), on Hopper's consumer and
-        // Ada's mma.sync stages.
+        // scales (`[K / 128, M_src]`) and each matrix's columns' (`[G, K / 128, N]`), on Hopper's consumer, Ada's
+        // mma.sync stages and Blackwell's tcgen05 epilogue.
         let base = base_stage4_req();
         let (m_out, n, k, groups) = (24u32, 16u32, 256u32, 2u32);
         let steps = (k / 128) as usize;
-        for target_sm in [TargetSm::Sm90a, TargetSm::Sm89] {
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm89, TargetSm::Sm100a] {
             let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             facts.multiprocessors = 2;
             let kernel = emit_grouped_gmm_ptx_called(

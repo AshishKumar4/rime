@@ -3136,11 +3136,6 @@ pub fn plan_grouped_gmm_called(
         plan.exec_family()
     };
     hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-    // Blockwise FP8 promotes each step on Hopper's consumer (`emit_promote_step`) and `mma.sync`'s stages
-    // (`emit_promote_mma_sync_step`); Blackwell's tcgen05 grouped kernel's promotion is 19717's remaining part.
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) && exec_family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if is_block_scaled_in || is_weight_only_mxfp8 {
