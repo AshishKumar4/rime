@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
-    Rounds, emit_attention_ptx,
+    Rounds, derive_attention_plan, emit_attention_ptx,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -823,6 +823,61 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // Absorbed MLA: queries and keys 576 wide whose leading 512 are the values, one key head for 16 query heads, as
+        // the planner tiles it: a prefill, and a decode over head-major pages of 64 keys split, each CTA a part of 256 of
+        // the values (`value_parts`) read from its keys' tile (`values_share_keys`).
+        if cluster == 1 {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let prefill = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 256,
+                seq_kv: 256,
+                num_q_heads: 16,
+                num_kv_heads: 1,
+                head_dim: 576,
+                value_dim: 512,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: true,
+            };
+            let mla = AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, values_in_key: true, ..AttentionSurface::default() };
+            let plan = derive_attention_plan(prefill, facts).unwrap_or_else(|e| panic!("plan {label}_mla: {e:?}"));
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}_mla"),
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: 576,
+                value_dim: 512,
+                stages: plan.stages,
+                softcap: false,
+                gqa_ratio: 16,
+                swizzle: plan.swizzle,
+                surface: mla,
+                ..spec.clone()
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla: {e}"));
+            check_clean_cubin(&format!("{label}_mla"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            let decode = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, seq_q: 2, seq_kv: 4096, page_size: 64, ..prefill };
+            let plan = derive_attention_plan(decode, facts).unwrap_or_else(|e| panic!("plan {label}_mla_decode: {e:?}"));
+            assert!(plan.uses_tensor_core, "{label}: MLA decodes on the forward");
+            let cache = KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: true, codes: None };
+            let spec = AttentionCodegenSpec::decoding(format!("rime_{label}_mla_decode"), sm, &decode, &plan, AttentionSurface { cache: Some(cache), ..mla });
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
+            check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
     }
 
@@ -2939,6 +2994,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -3115,6 +3171,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3182,6 +3239,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                values_in_key: false,
             },
             l4_hw,
         )
@@ -3257,6 +3315,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3319,6 +3378,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                values_in_key: false,
             },
             kv_head_major_pages: false,
         })

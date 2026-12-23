@@ -2464,6 +2464,7 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     requested_stages=0,
     requested_splits=0,
     keeps_probabilities=false,
+    values_in_key=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_attention_launch<'py>(
@@ -2491,6 +2492,7 @@ fn codegen_plan_attention_launch<'py>(
     requested_stages: u32,
     requested_splits: u32,
     keeps_probabilities: bool,
+    values_in_key: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
@@ -2517,6 +2519,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
         staged_key_bytes: 0,
+        values_in_key,
     };
     let plan =
         derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2627,6 +2630,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_splits,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
         },
         kv_head_major_pages,
     };
@@ -2763,6 +2767,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
         },
     };
     let generated = if backward {

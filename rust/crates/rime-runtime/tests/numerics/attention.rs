@@ -238,6 +238,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_splits: 0,
         keeps_probabilities: false,
         staged_key_bytes: 0,
+        values_in_key: false,
     }
 }
 
@@ -1081,6 +1082,84 @@ fn attention_takes_its_whole_surface() {
     }
 }
 
+/// Absorbed MLA on the forward: 16 query heads over one head of keys 576 wide whose leading 512 columns are the values,
+/// causal, as the planner tiles it: each CTA multiplies the whole scores by a part of 256 of the values (`value_parts`),
+/// which it reads from its keys' tile.
+#[test]
+fn attention_takes_mla_heads() {
+    const SEQ: usize = 80;
+    const HQ: usize = 16;
+    const D: usize = 576;
+    const DV: usize = 512;
+    let (gpu, mut stream, target) = device();
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+    let req = AttentionPlanRequest {
+        seq_kv: SEQ as u32,
+        num_kv_heads: 1,
+        head_dim: D as u32,
+        value_dim: DV as u32,
+        mask: AttentionMask::Causal,
+        values_in_key: true,
+        ..request(AttentionScheduleKind::PrefillForward, SEQ, HQ)
+    };
+    let plan = derive_attention_plan(req, facts).unwrap();
+    let kernel = load(
+        &gpu,
+        &emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "mla".into(),
+            target_sm: target,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: D as u32,
+            value_dim: DV as u32,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: HQ as u32,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: HQ as u32, values_in_key: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .unwrap(),
+    );
+    // `[1, S, Hq, D]` queries and `[1, S, 1, D]` keys, in multiples of 1/32.
+    let q: Vec<f32> = filled(SEQ * HQ * D, 3).iter().map(|x| x / 4.0).collect();
+    let k: Vec<f32> = filled(SEQ * D, 9).iter().map(|x| x / 4.0).collect();
+    let (qw, kw) = (wide(&q), wide(&k));
+    let scale = scale_of(D);
+    let mut want_out = vec![0.0; SEQ * HQ * DV];
+    let mut want_sums = vec![0.0; HQ * SEQ];
+    for t in 0..SEQ {
+        for h in 0..HQ {
+            let row = &qw[(t * HQ + h) * D..][..D];
+            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * D..][..D]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = logits.iter().map(|logit| (logit - peak).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            want_sums[h * SEQ + t] = (peak + total.ln()) * std::f64::consts::LOG2_E;
+            let out = &mut want_out[(t * HQ + h) * DV..][..DV];
+            for (j, weight) in weights.iter().enumerate() {
+                out.iter_mut().zip(&kw[j * D..][..DV]).for_each(|(o, v)| *o += weight / total * v);
+            }
+        }
+    }
+    let q = upload(&gpu, &mut stream, &sizes(&[1, SEQ, HQ, D]), &q);
+    let k = upload(&gpu, &mut stream, &sizes(&[1, SEQ, 1, D]), &k);
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, HQ, DV])).unwrap();
+    let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, HQ, SEQ])).unwrap());
+    let scale_log2e = Scalar::F32((scale * std::f64::consts::LOG2_E) as f32);
+    stream.run(kernel.launch(&[&q, &k], &[&output, &sums, &tail], &[scale_log2e]).unwrap()).unwrap();
+    assert_near("MLA outputs", &values(&mut stream, &output), &want_out, 0.01);
+    assert_near("MLA sums", &values(&mut stream, &sums), &want_sums, 1e-4);
+}
+
 /// A server's decode on the forward, over each cache it keeps: two batch rows of 16 query heads over 2 of keys (a tile
 /// packs a key head's 8), each row its own number of keys. Its own rows, causal; rows the batch rows choose, three
 /// queries each with sinks of each query and a carried state, split and merged; head-major pages of 64 keys with spans
@@ -1415,6 +1494,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 ..AttentionSurface::default()
             }
             .staged_key_bytes(d as u32, dv as u32),
+            values_in_key: case.values_in_key,
             ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
         };
         let plan = derive_attention_plan(req, facts).unwrap();

@@ -578,6 +578,12 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.kv_splits > 1 {
         b32s.extend(["%r_split", "%r_split_tiles"].map(String::from));
     }
+    // A forward's part of the value head (`emit_forward_heads`).
+    if spec.value_parts() > 1 {
+        b32s.extend(["%r_vpart", "%r_vpart_col", "%r_zrest"].map(String::from));
+        u64s.push("%rd_vpart_off".into());
+        preds.push("%p_vpart0".into());
+    }
     if spec.narrow_output() {
         // The output's pairs in the queries' type (`emit_output_values`).
         b32s.extend((0..8).map(|i| format!("%r_o_pk{i}")));
@@ -719,19 +725,37 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     decls
 }
 
-/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a forward CTA, and `%r_split` where the
-/// call splits its keys. The grid is `(query tiles, BH, splits)` for `[BH, S, D]` and `(query tiles, B, Hq * splits)` for
-/// `[B, S, H, D]`; a tile of packed heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads,
-/// over `(query tiles * groups, B, Hkv * splits)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from
-/// `%ctaid.x`) its first query.
+/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a forward CTA, `%r_split` where the
+/// call splits its keys, and where it splits its value head (`AttentionCodegenSpec::value_parts`) its part `%r_vpart`,
+/// that part's first column `%r_vpart_col` and whether it is the first (`%p_vpart0`, which alone writes what every part
+/// shares: the LSE and `Q'`). The grid is `(query tiles, BH, splits * parts)` for `[BH, S, D]` and `(query tiles, B,
+/// Hq * splits * parts)` for `[B, S, H, D]`, the part the fastest of the third axis after the heads; a tile of packed
+/// heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads, over `(query tiles * groups, B,
+/// Hkv * splits * parts)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from `%ctaid.x`) its first
+/// query.
 pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let heads = spec.surface.heads;
     let splits = spec.kv_splits.max(1);
+    let parts = spec.value_parts();
     let packed = spec.packed_heads > 1;
+    // The part, and the split, of what the third axis holds past the heads, `%r_zrest`.
+    let split_and_part = |body: &mut Vec<String>| {
+        body.extend([
+            format!("rem.u32 %r_vpart, %r_zrest, {parts};"),
+            format!("mul.lo.u32 %r_vpart_col, %r_vpart, {};", spec.value_part()),
+            "setp.eq.u32 %p_vpart0, %r_vpart, 0;".into(),
+        ]);
+        if splits > 1 {
+            body.push(format!("div.u32 %r_split, %r_zrest, {parts};"));
+        }
+    };
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
             body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
-            if splits > 1 {
+            if parts > 1 {
+                body.push("mov.u32 %r_zrest, %ctaid.z;".into());
+                split_and_part(body);
+            } else if splits > 1 {
                 body.push("mov.u32 %r_split, %ctaid.z;".into());
             }
             if spec.reads_rows() {
@@ -745,9 +769,12 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
             // The heads the grid's third axis counts (query heads, or key heads where they pack), then the split.
             let (axis, of) = if packed { ("%r_kv_head", heads / spec.gqa_ratio) } else { ("%r_q_head", heads) };
             body.push(format!("mov.u32 {axis}, %ctaid.z;"));
-            if splits > 1 {
-                emit_divide(body, "%r_split", axis, of);
+            if splits > 1 || parts > 1 {
+                emit_divide(body, if parts > 1 { "%r_zrest" } else { "%r_split" }, axis, of);
                 body.push(format!("rem.u32 {axis}, {axis}, {of};"));
+                if parts > 1 {
+                    split_and_part(body);
+                }
             }
             if packed {
                 // `%ctaid.x` is the tile of queries times the groups of a key head's query heads, plus the group.
@@ -2157,6 +2184,15 @@ pub(super) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
 pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
     body.extend(["ld.param.u64 %rd_sf_ptr, [ptr_initial_acc];".into(), "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into()]);
     emit_row_address(body, spec, Side::Query, dst, "%rd_sf_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), 4 * spec.value_dim);
+    emit_part_columns(body, spec, dst, 4);
+}
+
+/// Emits `dst +=` the bytes of the columns before the CTA's part of the value head (`%r_vpart_col`, of `elem` bytes
+/// each), where the forward splits it (`AttentionCodegenSpec::value_parts`).
+pub(super) fn emit_part_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, elem: u32) {
+    if spec.value_parts() > 1 {
+        body.extend([format!("mul.wide.u32 %rd_vpart_off, %r_vpart_col, {elem};"), format!("add.u64 {dst}, {dst}, %rd_vpart_off;")]);
+    }
 }
 
 /// The register a row's carried values weigh in once its sink joins them (`emit_initial_row`), `None` where they weigh 1.
@@ -2251,9 +2287,13 @@ pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     let width = if gate.per_head { 1 } else { spec.value_dim };
     body.extend(["ld.param.u64 %rd_gate_at, [ptr_gate];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
     emit_row_address(body, spec, Side::Query, "%rd_gate_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * width);
+    if !gate.per_head {
+        emit_part_columns(body, spec, "%rd_gate_row", elem);
+    }
     if gate.keeps_ungated {
         body.extend(["ld.param.u64 %rd_gate_at, [ptr_o_ungated];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
         emit_row_address(body, spec, Side::Query, "%rd_ou_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), out_row_bytes);
+        emit_part_columns(body, spec, "%rd_ou_row", out_row_bytes / spec.value_dim);
     }
 }
 
@@ -2536,7 +2576,11 @@ pub(super) fn emit_query_prologue(
             "ld.shared.v4.b32 {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}, [%r_pl_a];".into(),
             format!("mul.wide.u32 %rd_pl_ptr, %r_pl_c, {elem};"),
             "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(),
-            "st.global.v4.b32 [%rd_pl_ptr], {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3};".into(),
+            // Every part of the value head turns its queries alike; the first keeps them.
+            format!(
+                "{}st.global.v4.b32 [%rd_pl_ptr], {{%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}};",
+                if spec.value_parts() > 1 { "@%p_vpart0 " } else { "" }
+            ),
             format!("add.u32 %r_pl_c, %r_pl_c, {};", 16 / elem),
             format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
             format!("@%p_pl_loop bra L_PL_KEEP_{tag};"),

@@ -176,7 +176,8 @@ fn emit_scale_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (dst,
 /// Emits the conversion of a stage of codes that has landed (its group done and the converting threads met) into the
 /// stage's tiles: the keys' `rows` rows into `keys` as `key_layout` lays them, the values' into `values` as
 /// `value_layout` does (from the keys' codes where they hold the values, their leading columns), each code times its
-/// scale in `f32`, rounded once to the queries' type. The `lanes` threads that `lane` numbers each take 16 codes a step.
+/// scale in `f32`, rounded once to the queries' type: of the values, the CTA's part of the columns (`value_parts`, from
+/// `%r_vpart_col` on). The `lanes` threads that `lane` numbers each take 16 codes a step.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_code_convert(
     body: &mut Vec<String>,
@@ -194,10 +195,13 @@ pub(super) fn emit_code_convert(
         Some(at) => (at, dv),
         None => (stage.keys, hd),
     };
+    let parted = spec.value_parts() > 1;
     for (codes_at, pitch, width, scales_at, scale_bytes, dst, layout, what) in [
         (stage.keys, hd, hd, stage.key_scales, stage.key_scale_bytes, keys, key_layout, "K"),
-        (values_at, values_pitch, dv, stage.value_scales, stage.value_scale_bytes, values, value_layout, "V"),
+        (values_at, values_pitch, spec.value_part(), stage.value_scales, stage.value_scale_bytes, values, value_layout, "V"),
     ] {
+        // The part's columns of each row of value codes, and of its scales of each 32.
+        let part_codes = parted && what == "V";
         let chunks = width / 16;
         body.extend([
             format!("mov.u32 %r_cc, {lane};"),
@@ -211,6 +215,11 @@ pub(super) fn emit_code_convert(
             format!("add.u32 %r_cc_x, %r_cc_x, {codes_at};"),
             "shl.b32 %r_cc_tmp, %r_cc_col, 4;".into(),
             "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
+        ]);
+        if part_codes {
+            body.push("add.u32 %r_cc_x, %r_cc_x, %r_vpart_col;".into());
+        }
+        body.extend([
             "ld.shared.v4.b32 {%r_cv0, %r_cv1, %r_cv2, %r_cv3}, [%r_cc_x];".into(),
             // Their scale: the row's, or the exponent of their 32 columns.
             format!("mad.lo.u32 %r_cc_x, %r_cc_row, {scale_bytes}, {base};"),
@@ -218,18 +227,25 @@ pub(super) fn emit_code_convert(
         ]);
         match stage.codes.scales {
             CodeScales::Token => body.push("ld.shared.f32 %f_cc_s, [%r_cc_x];".into()),
-            CodeScales::Block32 => body.extend([
-                "shr.u32 %r_cc_tmp, %r_cc_col, 1;".into(),
-                "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
-                "ld.shared.u8 %r_cc_e, [%r_cc_x];".into(),
-                // `2^(e - 127)`: the exponent field, but the smallest (a subnormal's) and NaN at 0xFF.
-                "shl.b32 %r_cc_x, %r_cc_e, 23;".into(),
-                "setp.eq.u32 %p_cc_lo, %r_cc_e, 0;".into(),
-                "setp.eq.u32 %p_cc_hi, %r_cc_e, 255;".into(),
-                "selp.b32 %r_cc_x, 0x00400000, %r_cc_x, %p_cc_lo;".into(),
-                "selp.b32 %r_cc_x, 0x7FC00000, %r_cc_x, %p_cc_hi;".into(),
-                "mov.b32 %f_cc_s, %r_cc_x;".into(),
-            ]),
+            CodeScales::Block32 => {
+                // The block of 32 of the 16 codes' first column, past the part's first (a multiple of 16 too).
+                body.push("shl.b32 %r_cc_tmp, %r_cc_col, 4;".into());
+                if part_codes {
+                    body.push("add.u32 %r_cc_tmp, %r_cc_tmp, %r_vpart_col;".into());
+                }
+                body.extend([
+                    "shr.u32 %r_cc_tmp, %r_cc_tmp, 5;".into(),
+                    "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
+                    "ld.shared.u8 %r_cc_e, [%r_cc_x];".into(),
+                    // `2^(e - 127)`: the exponent field, but the smallest (a subnormal's) and NaN at 0xFF.
+                    "shl.b32 %r_cc_x, %r_cc_e, 23;".into(),
+                    "setp.eq.u32 %p_cc_lo, %r_cc_e, 0;".into(),
+                    "setp.eq.u32 %p_cc_hi, %r_cc_e, 255;".into(),
+                    "selp.b32 %r_cc_x, 0x00400000, %r_cc_x, %p_cc_lo;".into(),
+                    "selp.b32 %r_cc_x, 0x7FC00000, %r_cc_x, %p_cc_hi;".into(),
+                    "mov.b32 %f_cc_s, %r_cc_x;".into(),
+                ]);
+            }
         }
         for word in 0..4 {
             for pair in 0..2 {
