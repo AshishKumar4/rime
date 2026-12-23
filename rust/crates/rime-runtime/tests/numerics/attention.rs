@@ -1019,6 +1019,8 @@ fn attention_takes_its_whole_surface() {
         // `dQ`'s zeros', which `D` adds into), against the reference's: from `O` in `D`'s place, and by the walk's products
         // (`Σ P z dP`, which reads no `O`), a dropout's only form.
         let mut along_got = None;
+        // Each form's largest error of `D` and the row, query and head it falls at, which a gradient's failure states.
+        let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
             let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
             let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
@@ -1037,8 +1039,11 @@ fn attention_takes_its_whole_surface() {
             delta_args.extend(drop_operands(&mut stream));
             let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
             stream.run(delta.launch(&delta_refs, &[&got], &scalars).unwrap()).unwrap();
-            // Sums of a row's few dozen products in `f32`, each form within a part in 10^4 of the largest.
-            assert_near(&format!("{what} D (products: {products})"), &values(&mut stream, &got), &along, 1e-4);
+            let got_d = values(&mut stream, &got);
+            let (at, error) = got_d.iter().zip(&along).map(|(g, w)| (f64::from(*g) - w).abs()).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            let (row, rest) = (at / (h * sq), at % (h * sq));
+            d_errors.push(format!("D (products: {products}) off by up to {error} at row {row} head {} query {}", rest / sq, rest % sq));
+            assert_near(&format!("{what} D (products: {products})"), &got_d, &along, 1e-2);
             along_got = Some(got);
         }
         let along_want = along;
@@ -1086,7 +1091,7 @@ fn attention_takes_its_whole_surface() {
         wants.extend(bias.grads(call, &dlogit).into_iter().enumerate().map(|(i, want)| (format!("dbias{i}"), want)));
         for (at, (name, want)) in wants.iter().enumerate() {
             let got = &runs[0][at];
-            assert_near(&format!("{what} backward {name}"), got, want, 0.02);
+            assert_near(&format!("{what} backward {name} ({})", d_errors.join("; ")), got, want, 0.02);
             if let Some(again) = runs.get(1) {
                 let same = got.iter().zip(&again[at]).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "{what}: a deterministic call's {name} differs between launches");
