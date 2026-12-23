@@ -1929,10 +1929,42 @@ pub const fn block_scale_tmem_cols(req: GemmPlanRequest, tile_n: u32, tile_k: u3
     eff_slots * (4 + 4 * sfb_chunks)
 }
 
-/// Bytes a stage keeps for `rows` rows of `inner` elements that TMA cannot load, as they lie in global memory
+/// How an operand that TMA cannot load lies in global memory, which a stage's raw slot keeps (`gemm::staging`):
+/// as elements of a type, or packed in 32-bit words, `words` of them for each `group` of its depths
+/// (`gemm::hooked::Packing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawOperand {
+    Elements(MmaDType),
+    Packed { group: u32, words: u32 },
+}
+
+impl RawOperand {
+    /// Bytes of a row's `inner` depths as they lie: its elements', or its whole groups' words, the one group a
+    /// tile's depths lie in where they are fewer than a group's.
+    pub fn row_bytes(self, inner: u32) -> Option<u32> {
+        match self {
+            RawOperand::Elements(dtype) => dtype.checked_tile_bytes(inner),
+            RawOperand::Packed { group, words } => {
+                if group == 0 {
+                    return None;
+                }
+                let groups = match inner.checked_add(group - 1) {
+                    Some(v) => v / group,
+                    None => return None,
+                };
+                match groups.checked_mul(words) {
+                    Some(v) => v.checked_mul(4),
+                    None => None,
+                }
+            }
+        }
+    }
+}
+
+/// Bytes a stage keeps for `rows` rows of `inner` depths that TMA cannot load, as they lie in global memory
 /// (`gemm::staging`): each may start anywhere in its first 16 bytes, and four more say where.
-pub fn raw_operand_bytes(dtype: MmaDType, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
-    let row_bytes = match dtype.checked_tile_bytes(inner) {
+pub fn raw_operand_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
+    let row_bytes = match raw.row_bytes(inner) {
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
@@ -1949,13 +1981,13 @@ pub fn raw_operand_bytes(dtype: MmaDType, rows: u32, inner: u32) -> Result<u32, 
     }
 }
 
-/// The types a GEMM's operands lie in global memory as, where threads read each through an element program
+/// How a GEMM's operands lie in global memory, where threads read each through an element program
 /// (`gemm::hooked::Read`) rather than as the product's own type: such an operand is staged, never loaded by TMA,
 /// and so is a B that lies K-minor beside it (`GemmLaunchPlan::uses_tma`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GemmReads {
-    pub a: Option<MmaDType>,
-    pub b: Option<MmaDType>,
+    pub a: Option<RawOperand>,
+    pub b: Option<RawOperand>,
 }
 
 impl GemmReads {
@@ -1970,8 +2002,8 @@ struct GemmRows {
     a_tma: bool,
     b_tma: bool,
     b_n_minor: bool,
-    a_raw: MmaDType,
-    b_raw: MmaDType,
+    a_raw: RawOperand,
+    b_raw: RawOperand,
 }
 
 /// Bytes a stage keeps beside its operands for a B that TMA cannot load.
@@ -2532,7 +2564,13 @@ pub fn derive_gemm_plan_for_b(
     } else {
         a_tma
     };
-    let rows = GemmRows { a_tma, b_tma, b_n_minor, a_raw: req.dtype, b_raw: req.dtype };
+    let rows = GemmRows {
+        a_tma,
+        b_tma,
+        b_n_minor,
+        a_raw: RawOperand::Elements(req.dtype),
+        b_raw: RawOperand::Elements(req.dtype),
+    };
     plan_gemm_rows(req, facts, read_rows(rows, reads))
 }
 
