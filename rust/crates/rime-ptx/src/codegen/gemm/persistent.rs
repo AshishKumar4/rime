@@ -1894,7 +1894,7 @@ fn build_stage4_mma_sync(
                 if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
                     emit_issue_read_tile(
-                        body, read.stored, tile, (plan.tile_m, plan.tile_k), plan.threads_per_block, psbase,
+                        body, read.stored, tile, plan.tile_m, plan.threads_per_block, psbase,
                         "%rd_a", ("%r_K", "%r_kcoord"), a_row_src, &format!("MA_{itag}"),
                     );
                 } else {
@@ -1935,7 +1935,7 @@ fn build_stage4_mma_sync(
                 } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
                     emit_issue_read_tile(
-                        body, read.stored, tile, (plan.tile_n, plan.tile_k), plan.threads_per_block, psbase,
+                        body, read.stored, tile, plan.tile_n, plan.threads_per_block, psbase,
                         "%rd_b", ("%r_K", "%r_kcoord"), b_row_src, &format!("MB_{itag}"),
                     );
                 } else {
