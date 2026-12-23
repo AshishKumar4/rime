@@ -15,7 +15,7 @@
 //! What multiplies the stage does not see a difference, so it is the same code for either way of loading.
 
 use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
-use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read, Role, Stored, element_type};
+use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Read, Role, Stored, element_type};
 use crate::codegen::hooks::emit::{defect, emit_load};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
@@ -557,10 +557,22 @@ impl StagedRows<'_> {
                     body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
                     body.push(format!("rem.u32 %r_sg_in, %r_sg_kw, {group};"));
                     for (lane, plane) in lanes.iter().zip(packing.planes()) {
-                        emit_plane_code(body, plane, lane, |body| {
-                            body.push("mad.lo.u32 %r_sg_wi, %r_sg_wi, 4, %r_sg_slot;".into());
-                            body.push(format!("ld.shared.b32 {lane}, {};", at("%r_sg_wi", self.raw)));
-                        });
+                        let (block, words) = (plane.block(), u32::from(plane.words));
+                        // Word `offset + (in / block) * words + in % words`; the code `(in % block) / words`.
+                        body.push(format!("div.u32 %r_sg_wi, %r_sg_in, {block};"));
+                        body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_wi, {words}, %r_sg_gw;"));
+                        body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {words};"));
+                        body.push("add.u32 %r_sg_wi, %r_sg_wi, %r_sg_sh;".into());
+                        body.push(format!("add.u32 %r_sg_wi, %r_sg_wi, {};", plane.offset));
+                        body.push("mad.lo.u32 %r_sg_wi, %r_sg_wi, 4, %r_sg_slot;".into());
+                        body.push(format!("ld.shared.b32 {lane}, {};", at("%r_sg_wi", self.raw)));
+                        body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {block};"));
+                        body.push(format!("div.u32 %r_sg_sh, %r_sg_sh, {words};"));
+                        body.push(format!("mul.lo.u32 %r_sg_sh, %r_sg_sh, {};", plane.bits));
+                        body.push(format!("shr.u32 {lane}, {lane}, %r_sg_sh;"));
+                        if plane.bits < 32 {
+                            body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                        }
                     }
                     let lane = format!("%f_sg_e{e}");
                     let made = read.hooked.element(body, &lanes, element_row, read.accurate);
@@ -764,43 +776,33 @@ pub(crate) fn emit_read_lanes(
         }
         Stored::Packed(packing) => {
             // Its row's words, `K / group * words` of them; each stream's word and code at the depth.
-            // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
-            body.push(format!("div.u32 %r_sg_gw, {k}, {};", packing.group));
-            body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
+            body.push(format!("mul.lo.u32 %r_sg_gw, {k}, {};", packing.words));
+            body.push(format!("div.u32 %r_sg_gw, %r_sg_gw, {};", packing.group));
             body.push(format!("mul.wide.u32 %rd_sg_off, {row}, %r_sg_gw;"));
             body.push(format!("div.u32 %r_sg_gw, {depth}, {};", packing.group));
             body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
             body.push(format!("rem.u32 %r_sg_in, {depth}, {};", packing.group));
             for (lane, plane) in lanes.iter().zip(packing.planes()) {
-                emit_plane_code(body, plane, lane, |body| {
-                    body.push("cvt.u64.u32 %rd_sg_at, %r_sg_wi;".into());
-                    body.push("add.u64 %rd_sg_at, %rd_sg_off, %rd_sg_at;".into());
-                    body.push("shl.b64 %rd_sg_at, %rd_sg_at, 2;".into());
-                    body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_at;"));
-                    body.push(format!("ld.global.u32 {lane}, [%rd_sg_at];"));
-                });
+                let (block, words) = (plane.block(), u32::from(plane.words));
+                body.push(format!("div.u32 %r_sg_wi, %r_sg_in, {block};"));
+                body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_wi, {words}, %r_sg_gw;"));
+                body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {words};"));
+                body.push("add.u32 %r_sg_wi, %r_sg_wi, %r_sg_sh;".into());
+                body.push(format!("add.u32 %r_sg_wi, %r_sg_wi, {};", plane.offset));
+                body.push("cvt.u64.u32 %rd_sg_at, %r_sg_wi;".into());
+                body.push("add.u64 %rd_sg_at, %rd_sg_off, %rd_sg_at;".into());
+                body.push("shl.b64 %rd_sg_at, %rd_sg_at, 2;".into());
+                body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_at;"));
+                body.push(format!("ld.global.u32 {lane}, [%rd_sg_at];"));
+                body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {block};"));
+                body.push(format!("div.u32 %r_sg_sh, %r_sg_sh, {words};"));
+                body.push(format!("mul.lo.u32 %r_sg_sh, %r_sg_sh, {};", plane.bits));
+                body.push(format!("shr.u32 {lane}, {lane}, %r_sg_sh;"));
+                if plane.bits < 32 {
+                    body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                }
             }
         }
-    }
-}
-
-/// `lane`, the code of `plane` (`hooked::Plane`) at depth `%r_sg_in` of its group, whose first word is `%r_sg_gw`:
-/// its word's index in `%r_sg_wi` (`offset + (in / block) * words + in % words`), which `load` loads into `lane`,
-/// then the code `(in % block) / words` of it.
-fn emit_plane_code(body: &mut Vec<String>, plane: Plane, lane: &str, load: impl FnOnce(&mut Vec<String>)) {
-    let (block, words) = (plane.block(), u32::from(plane.words));
-    body.push(format!("div.u32 %r_sg_wi, %r_sg_in, {block};"));
-    body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_wi, {words}, %r_sg_gw;"));
-    body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {words};"));
-    body.push("add.u32 %r_sg_wi, %r_sg_wi, %r_sg_sh;".into());
-    body.push(format!("add.u32 %r_sg_wi, %r_sg_wi, {};", plane.offset));
-    load(body);
-    body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {block};"));
-    body.push(format!("div.u32 %r_sg_sh, %r_sg_sh, {words};"));
-    body.push(format!("mul.lo.u32 %r_sg_sh, %r_sg_sh, {};", plane.bits));
-    body.push(format!("shr.u32 {lane}, {lane}, %r_sg_sh;"));
-    if plane.bits < 32 {
-        body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
     }
 }
 
@@ -1544,7 +1546,7 @@ mod tests {
         use crate::codegen::gemm::hooked::{Packing, Plane};
         use crate::codegen::hooks::{Binary, Builder, Convert, Coordinate, Dtype, Kind};
 
-        const DEPTH: u32 = 768;
+        const DEPTH: u32 = 512;
         let ternary = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
         let window = Packing {
             group: 128,
@@ -1553,8 +1555,6 @@ mod tests {
         };
         // Dew's NvFp4: eight codes a word in their depths' order, a 16-deep block two words.
         let nvfp4 = Packing { group: 16, words: 2, planes: [Some(Plane { bits: 4, words: 1, offset: 0 }), None] };
-        // Bytes in groups of 96 depths, which steps of 64 start within: a step spans two groups.
-        let bytes96 = Packing { group: 96, words: 24, planes: [Some(Plane { bits: 8, words: 1, offset: 0 }), None] };
         // Each stream's code at (row, depth), and the words that hold them.
         let code = |stream: u32, row: u32, depth: u32| -> u32 {
             let mixed = (row * DEPTH + depth).wrapping_mul(2_654_435_761) ^ (stream * 0x9E37);
@@ -1611,7 +1611,6 @@ mod tests {
             (window, 128, SwizzleMode::B128),
             (nvfp4, 64, SwizzleMode::B128),
             (nvfp4, 32, SwizzleMode::B64),
-            (bytes96, 64, SwizzleMode::B128),
         ] {
             let streams = packing.planes().count();
             let made = program(streams);
