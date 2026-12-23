@@ -2682,11 +2682,12 @@ mod tests {
     }
 
     #[test]
-    fn a_conv_backward_at_a_training_shape_certifies_its_scratch_on_its_whole_grid() {
+    fn a_conv_at_a_training_shape_certifies_on_its_whole_grid() {
         // A gated delta rule's conv over a 4096-token row, held and streamed: past the programs the audit runs
-        // one by one, so each launch's scratch is proven on its grid whole by its addresses' affine form
+        // one by one, so each backward launch's scratch is proven on its grid whole by its addresses' affine form
         // (`machine::affine`): every program's sums and slab written, the slab read back by its writer, the
-        // sums read by the second launch.
+        // sums read by the second launch. Each piece's head sums, which only its channel blocks run, are audited
+        // in the forward and the backward alike, the key piece's blocks lying past the first programs of an axis.
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut narrow = b300;
         narrow.thread_registers = 32;
@@ -2703,6 +2704,9 @@ mod tests {
             spec.has_documents = true;
             let layout = derive_conv1d_layout(&spec, facts, true).unwrap();
             assert_eq!(layout.streamed, streamed, "{layout:?}");
+            let mut forward = spec.clone();
+            forward.req.kind = RecurrenceKernelKind::DepthwiseConv1dFwd;
+            emit_depthwise_conv1d_fwd_ptx_with_facts(forward, facts).unwrap();
             for kernel in [
                 emit_depthwise_conv1d_bwd_ptx_with_facts(spec.clone(), facts).unwrap(),
                 emit_depthwise_conv1d_bwd_sums_ptx_with_facts(spec.clone(), facts).unwrap(),
