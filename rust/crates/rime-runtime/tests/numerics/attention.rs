@@ -1033,7 +1033,8 @@ fn attention_takes_its_whole_surface() {
             delta_args.extend(drop_operands(&mut stream));
             let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
             stream.run(delta.launch(&delta_refs, &[&got], &scalars).unwrap()).unwrap();
-            assert_near(&format!("{what} D (products: {products})"), &values(&mut stream, &got), &along, 1e-2);
+            // Sums of a row's few dozen products in `f32`, each form within a part in 10^4 of the largest.
+            assert_near(&format!("{what} D (products: {products})"), &values(&mut stream, &got), &along, 1e-4);
             along_got = Some(got);
         }
         let along_want = along;
