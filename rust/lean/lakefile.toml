@@ -6,6 +6,12 @@ name = "aeneas"
 git = { url = "https://github.com/AeneasVerif/aeneas", subDir = "backends/lean" }
 rev = "b89ab1eb38812ae8d668fae9974bbb92ca3eb37f"
 
+# nvgpu-lean's formal PTX semantics: the descriptors, swizzles and copies the proofs read the kernels' operands by.
+[[require]]
+name = "nvgpu"
+git = "https://github.com/AshishKumar4/nvgpu-lean"
+rev = "9150b615eddc3b1ee41a24402d50e2e979835361"
+
 # The proofs: theorems over the extracted crates, the float model, and the audit of every guarantee.
 [[lean_lib]]
 name = "Rime"

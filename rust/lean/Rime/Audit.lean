@@ -21,6 +21,7 @@ import Rime.Canon.Keys
 import Rime.Graph.Check
 import Rime.Graph.Agree
 import Rime.Ptx.Ir
+import Rime.Ptx.Descriptors
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
 import Rime.Ptx.Rows
@@ -756,13 +757,32 @@ def guarantees : List Guarantee := [
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
   { entry := `rime_ptx.codegen.ir.encode_smem_matrix_desc,
     proof := `Rime.Ptx.encode_smem_matrix_desc_spec
-    domain := "every SMEM start, lbo, sbo, base offset and swizzle: disjoint 64-bit Hopper wgmma fields with version bit 46 clear" },
+    domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's wgmma decoder reads each field as given" },
   { entry := `rime_ptx.codegen.ir.encode_tcgen05_smem_desc,
     proof := `Rime.Ptx.encode_tcgen05_smem_desc_spec
-    domain := "every SMEM start, lbo, sbo, base offset and swizzle: disjoint 64-bit Blackwell tcgen05 fields with version bit 46 set" },
+    domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's tcgen05 decoder reads each field as given" },
   { entry := `rime_ptx.codegen.ir.encode_tcgen05_idesc_major,
     proof := `Rime.Ptx.encode_tcgen05_idesc_major_spec
     domain := "every MmaDType, tile_m, tile_n and major flags: disjoint 32-bit Blackwell instruction descriptor fields" },
+  { entry := `rime_ptx.codegen.ir.decode_smem_matrix_desc,
+    proof := `Rime.Ptx.decode_smem_matrix_desc_spec
+    domain := "every 64-bit descriptor: the start, offsets, base offset and swizzle nvgpu-lean's wgmma decoder reads" },
+  { entry := `rime_ptx.codegen.ir.decode_tcgen05_idesc,
+    proof := `Rime.Ptx.decode_tcgen05_idesc_reads_as_nv
+    domain := "every 32-bit instruction descriptor: M, N and majors as nvgpu-lean's IDesc.decode reads them, and for the block-scaled kinds as every descriptor IDesc.decodeScaled accepts" },
+  { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,
+    proof := `Rime.Ptx.k_major_swizzled_descriptor_reads_tma_rows
+    domain := "every swizzle and 16-byte start below 256 KiB: a K-major tcgen05 descriptor reads each element where a TMA copy of rows one span wide stored it"
+    runs := [`rime_ptx.codegen.ir.encode_tcgen05_smem_desc] },
+  { entry := `rime_ptx.codegen.ir.swizzle_mn_major_lbo_sbo,
+    proof := `Rime.Ptx.mn_major_descriptor_reads_tma_atoms
+    domain := "every swizzle, 16-byte start below 256 KiB and K extent whose atoms fit: an MN-major tcgen05 descriptor reads each element where the stagers and TMA copies of atoms put it"
+    runs := [`rime_ptx.codegen.ir.encode_tcgen05_smem_desc]
+    trusts := [`core.num.U32.saturating_mul] },
+  { entry := `rime_ptx.codegen.ir.core_matrix_lbo_sbo,
+    proof := `Rime.Ptx.core_matrix_descriptor_reads_core_matrices
+    domain := "every row width and 16-byte start below 256 KiB, K- or MN-major: an unswizzled tcgen05 descriptor reads each element where the core-matrix stagers put it"
+    runs := [`rime_ptx.codegen.ir.encode_tcgen05_smem_desc] },
   { entry := `rime_ptx.codegen.ir.hopper_setmaxnreg_budgets,
     proof := `Rime.Ptx.hopper_setmaxnreg_budgets_spec
     domain := "every total_wgs and prod_wgs: 8-aligned [24,40]x[24,232] budgets fitting Hopper's 65,536-register CTA pool" },

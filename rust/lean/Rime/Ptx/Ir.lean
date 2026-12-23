@@ -5,8 +5,8 @@ import Rime.Canon.Slices
 # PTX IR bitfield encoders, alignment, `setmaxnreg` budgets, and symbol validation (`rime_ptx::codegen::ir`)
 
 Unbounded Lean 4 proofs over the Aeneas-extracted certifying functions of `rime_ptx::codegen::ir`:
-- `encode_smem_matrix_desc` & `encode_tcgen05_smem_desc`: disjoint 64-bit SMEM matrix descriptor
-  bitfields (Hopper `bit 46 = 0` vs Blackwell `tcgen05` `bit 46 = 1`).
+- `encode_smem_matrix_desc` & `encode_tcgen05_smem_desc`: the 64-bit value each packs (Hopper's, and Blackwell's
+  with bit 46 set); `Rime.Ptx.Descriptors` reads them with nvgpu-lean's decoders.
 - `encode_tcgen05_idesc_major`: disjoint 32-bit Blackwell instruction descriptor bitfields across
   unscaled (`f16`/`bf16`/`tf32`/`f8f6f4`) and block-scaled (`NvFp4` `ue4m3` vs `MxFp4` `ue8m0`).
 - `checked_align_up`: panic-free exact least aligned power-of-two multiple.
@@ -65,18 +65,16 @@ theorem desc_code_spec (s : codegen.ir.SwizzleMode) :
     codegen.ir.SwizzleMode.desc_code s ⦃ c => c.val = swizzleCode s ∧ c.val < 4 ⦄ := by
   cases s <;> simp [codegen.ir.SwizzleMode.desc_code, swizzleCode]
 
-/-- `encode_smem_matrix_desc` never panics and packs every Hopper `wgmma` descriptor field into
-its exact disjoint bit range, with version bit 46 clear (`0`). -/
+theorem swizzleCode_lt (s : codegen.ir.SwizzleMode) : swizzleCode s < 4 := by cases s <;> decide
+
+/-- The value `encode_smem_matrix_desc` packs, never panicking: what each field reads as is
+`Rime.Ptx.encode_smem_matrix_desc_spec`'s, by nvgpu-lean's decoder. -/
 @[step]
-theorem encode_smem_matrix_desc_spec
+theorem encode_smem_matrix_desc_val
     (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : codegen.ir.SwizzleMode) :
     codegen.ir.encode_smem_matrix_desc start_addr lbo sbo base_off swz ⦃ d =>
-      d.val % 2 ^ 14 = (start_addr.val / 16) % 2 ^ 14 ∧
-      (d.val / 2 ^ 16) % 2 ^ 14 = (lbo.val / 16) % 2 ^ 14 ∧
-      (d.val / 2 ^ 32) % 2 ^ 14 = (sbo.val / 16) % 2 ^ 14 ∧
-      (d.val / 2 ^ 46) % 2 = 0 ∧
-      (d.val / 2 ^ 49) % 8 = base_off.val % 8 ∧
-      (d.val / 2 ^ 62) % 4 = swizzleCode swz ⦄ := by
+      d.val = start_addr.val / 16 % 2 ^ 14 + lbo.val / 16 % 2 ^ 14 * 2 ^ 16 + sbo.val / 16 % 2 ^ 14 * 2 ^ 32 +
+        base_off.val % 8 * 2 ^ 49 + swizzleCode swz * 2 ^ 62 ⦄ := by
   unfold codegen.ir.encode_smem_matrix_desc
   step*
   have h0 : start_enc.val = (start_addr.val / 16) % 2 ^ 14 := by
@@ -132,21 +130,18 @@ theorem encode_smem_matrix_desc_spec
     rw [UScalar.val_or, hi14]
     exact nat_or_shift_eq_add (by omega)
   rw [hres, hi13, hi11, hi9]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
+  omega
 
-/-- `encode_tcgen05_smem_desc` sets Blackwell version bit 46 (`1`) while preserving every other
-shared-memory descriptor bitfield identically. -/
-theorem encode_tcgen05_smem_desc_spec
+/-- The value `encode_tcgen05_smem_desc` packs: Hopper's, with version bit 46 set. -/
+theorem encode_tcgen05_smem_desc_val
     (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : codegen.ir.SwizzleMode) :
     codegen.ir.encode_tcgen05_smem_desc start_addr lbo sbo base_off swz ⦃ d =>
-      d.val % 2 ^ 14 = (start_addr.val / 16) % 2 ^ 14 ∧
-      (d.val / 2 ^ 16) % 2 ^ 14 = (lbo.val / 16) % 2 ^ 14 ∧
-      (d.val / 2 ^ 32) % 2 ^ 14 = (sbo.val / 16) % 2 ^ 14 ∧
-      (d.val / 2 ^ 46) % 2 = 1 ∧
-      (d.val / 2 ^ 49) % 8 = base_off.val % 8 ∧
-      (d.val / 2 ^ 62) % 4 = swizzleCode swz ⦄ := by
+      d.val = start_addr.val / 16 % 2 ^ 14 + lbo.val / 16 % 2 ^ 14 * 2 ^ 16 + sbo.val / 16 % 2 ^ 14 * 2 ^ 32 +
+        base_off.val % 8 * 2 ^ 49 + swizzleCode swz * 2 ^ 62 + 2 ^ 46 ⦄ := by
   unfold codegen.ir.encode_tcgen05_smem_desc
-  step as ⟨base, h0, h1, h2, hbit46, h49, h62⟩
+  step as ⟨base, hbase⟩
+  have hsw := swizzleCode_lt swz
+  have hbit46 : (base.val / 2 ^ 46) % 2 = 0 := by rw [hbase]; omega
   step as ⟨bit46, hbit46_val⟩
   have hb46 : bit46.val = 2 ^ 46 := by
     rw [hbit46_val, u64size, Nat.shiftLeft_eq]
@@ -214,8 +209,7 @@ theorem encode_tcgen05_smem_desc_spec
           rw [hq, show (base.val / 2 ^ j) * 2 ^ j = 2 ^ j * (base.val / 2 ^ j) by ring,
             Nat.mul_add_div (Nat.two_pow_pos j), Nat.div_eq_of_lt hrem_lt, Nat.add_zero]
         rw [hdiv]
-  rw [hor]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
+  rw [hor, hbase]
 
 private theorem pack_idesc_scaled
     (a_maj b_maj n_bits scale_fmt ab_bits m_bits : U32)

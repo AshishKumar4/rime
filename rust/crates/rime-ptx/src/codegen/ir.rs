@@ -481,6 +481,64 @@ pub const fn core_matrix_lbo_sbo(row_bytes: u32, mn_major: bool) -> (u32, u32) {
     if mn_major { (down, along) } else { (along, down) }
 }
 
+/// The fields `wgmma` and `tcgen05.mma` read from a shared-memory matrix descriptor, as nvgpu-lean's `Desc.decode` reads
+/// them (`Rime.Ptx.decode_smem_matrix_desc_spec`): the start, leading and stride offsets in bytes, the base offset and
+/// the swizzle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmemMatrixDesc {
+    pub start: u32,
+    pub lbo: u32,
+    pub sbo: u32,
+    /// Which 128-byte line of the swizzle's pattern the matrix starts at (bits 49..52).
+    pub base_offset: u8,
+    pub swizzle: SwizzleMode,
+}
+
+/// Reads a shared-memory matrix descriptor (`encode_smem_matrix_desc`'s and `encode_tcgen05_smem_desc`'s inverse).
+pub const fn decode_smem_matrix_desc(desc: u64) -> SmemMatrixDesc {
+    // Each offset keeps 14 bits of 16-byte units, at bits 0, 16 and 32; the swizzle is bits 62 and 63.
+    let code = desc / (1 << 62);
+    let swizzle = if code == 0 {
+        SwizzleMode::None
+    } else if code == 1 {
+        SwizzleMode::B128
+    } else if code == 2 {
+        SwizzleMode::B64
+    } else {
+        SwizzleMode::B32
+    };
+    SmemMatrixDesc {
+        start: (desc % (1 << 14) * 16) as u32,
+        lbo: (desc / (1 << 16) % (1 << 14) * 16) as u32,
+        sbo: (desc / (1 << 32) % (1 << 14) * 16) as u32,
+        base_offset: (desc / (1 << 49) % 8) as u8,
+        swizzle,
+    }
+}
+
+/// The shape and majors a `tcgen05.mma` instruction descriptor gives, as nvgpu-lean's `IDesc.decode` (and, for the
+/// block-scaled kinds, `IDesc.decodeScaled`) read them (`Rime.Ptx.decode_tcgen05_idesc_spec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tcgen05Shape {
+    pub m: u32,
+    pub n: u32,
+    pub a_mn_major: bool,
+    pub b_mn_major: bool,
+}
+
+/// Reads M, N and the majors of a `tcgen05.mma` instruction descriptor; `scaled` kinds keep M in 128-row units.
+pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
+    // M is bits 24..29 in 16-row units, or 27..29 in 128-row units for the scaled kinds; N bits 17..23 in 8-column
+    // units; the majors bits 15 and 16.
+    let m = if scaled { idesc / (1 << 27) % 4 * 128 } else { idesc / (1 << 24) % 32 * 16 };
+    Tcgen05Shape {
+        m,
+        n: idesc / (1 << 17) % 64 * 8,
+        a_mn_major: idesc / (1 << 15) % 2 == 1,
+        b_mn_major: idesc / (1 << 16) % 2 == 1,
+    }
+}
+
 /// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`)
 /// from base SMEM offset, leading/stride byte offsets, and `SwizzleMode` (all in 16-byte units).
 pub const fn encode_smem_matrix_desc(

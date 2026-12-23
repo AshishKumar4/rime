@@ -44,7 +44,7 @@ use crate::codegen::inst::{
     Access as Role, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Scope, ShflMode,
     Space, SpecialReg, Tcgen05A, Tcgen05Kind, WgmmaA,
 };
-use crate::codegen::ir::PtxType;
+use crate::codegen::ir::{PtxType, SmemMatrixDesc, decode_smem_matrix_desc, decode_tcgen05_idesc};
 use crate::codegen::pipeline::{
     Around, Batch, Columns, Completion, Knowledge, LaneRuns, LaunchStores, Loop, OverlapRule, OwnWaits,
     Pipelines, Queues, ScalarStore,
@@ -4795,24 +4795,24 @@ impl<'a> Machine<'a> {
             Tcgen05A::Tmem(at) => Err(at),
         };
         let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
-        let (bits, rows) = match kind {
-            Tcgen05Kind::F16 => (16, idesc >> 24 & 0x1f),
-            Tcgen05Kind::Tf32 => (32, idesc >> 24 & 0x1f),
-            Tcgen05Kind::F8f6f4 => (8, idesc >> 24 & 0x1f),
-            Tcgen05Kind::Mxf8f6f4 => (8, (idesc >> 27 & 3) * 8),
-            Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 => (4, (idesc >> 27 & 3) * 8),
+        let (bits, scaled) = match kind {
+            Tcgen05Kind::F16 => (16, false),
+            Tcgen05Kind::Tf32 => (32, false),
+            Tcgen05Kind::F8f6f4 => (8, false),
+            Tcgen05Kind::Mxf8f6f4 => (8, true),
+            Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 => (4, true),
         };
-        let m = rows as u32 * 16;
-        let n = (idesc >> 17 & 0x3f) as u32 * 8;
+        let shape = decode_tcgen05_idesc(idesc as u32, scaled);
+        let (m, n) = (shape.m, shape.n);
         // Every product consumes 32 bytes of K; a pair of CTAs supplies half of M and N each.
         let k = 256 / bits;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let mut spans = match a {
-            Ok(desc) => matrix_spans(desc, m / group, k, bits, idesc >> 15 & 1 == 1),
+            Ok(desc) => matrix_spans(desc, m / group, k, bits, shape.a_mn_major),
             Err(_) => Vec::new(),
         };
-        spans.extend(matrix_spans(b, n / group, k, bits, idesc >> 16 & 1 == 1));
+        spans.extend(matrix_spans(b, n / group, k, bits, shape.b_mn_major));
         // A in tensor memory holds the 32 bytes of K a product consumes in 8 columns of D's lanes.
         let a_tmem = match a {
             Err(at) => Some(self.shared_addr(place, at)?),
@@ -4862,7 +4862,7 @@ impl<'a> Machine<'a> {
         let desc = self.known(self.ctas[c].warps[w].regs.get(src, lane), "a matrix descriptor")?;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
-        let from = ((desc & 0x3fff) << 4) as u32;
+        let from = decode_smem_matrix_desc(desc).start;
         let to = self.shared_addr(place, dst)?;
         let ctas = match group {
             1 => c..c + 1,
@@ -5051,14 +5051,9 @@ const fn elem_bits(elem: Elem) -> u32 {
 /// `k` elements. Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole
 /// number of those.
 fn matrix_spans(desc: u64, mn: u32, k: u32, bits: u32, mn_major: bool) -> Vec<(u32, u32)> {
-    let field = |low: u32| ((desc >> low & 0x3fff) << 4) as u32;
-    let (start, leading, stride) = (field(0), field(16), field(32));
-    let width = match desc >> 62 {
-        0 => 16u32,
-        1 => 128,
-        2 => 64,
-        _ => 32,
-    };
+    let SmemMatrixDesc { start, lbo: leading, sbo: stride, swizzle, .. } = decode_smem_matrix_desc(desc);
+    // Without a swizzle a core matrix's row is 16 bytes wide.
+    let width = swizzle.bytes().max(16);
     // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a
     // swizzle, and along the rows with one.
     let (along, down) = if mn_major && width == 16 { (stride, leading) } else { (leading, stride) };
