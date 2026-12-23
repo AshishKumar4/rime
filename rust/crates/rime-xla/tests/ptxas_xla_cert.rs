@@ -2066,6 +2066,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(0),
                 Res(3),
                 KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                KernelArgBinding::Scratch { index: 1, byte_offset: 0 },
                 ScalarU32(2),
                 ScalarU32(512),
                 ScalarU32(512),

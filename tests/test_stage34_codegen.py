@@ -1235,16 +1235,18 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             "sm_103a", 2, 256, 2560, 4, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
         ),
         rime.codegen_emit_depthwise_conv1d_ptx(
-            "sm_100a", 2, 256, 2560, 4, backward=True, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
-        ),
-        rime.codegen_emit_depthwise_conv1d_ptx(
             "sm_103a", 2, 256, 2560, 31, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
         ),
-        rime.codegen_emit_depthwise_conv1d_ptx(
-            "sm_103a", 2, 256, 2560, 31, backward=True, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
-        ),
     ]
-    assert "red.global" not in kernels[-1]["ptx_text"]
+    # A conv backward's two launches through one scratch: the walk writes each program's sums, the second adds
+    # them, neither by atomics.
+    for sm, taps in (("sm_100a", 4), ("sm_103a", 31)):
+        backward = rime.codegen_emit_depthwise_conv1d_bwd_ptx(
+            sm, 2, 256, 2560, taps, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
+        )
+        for launch in (backward["walk"], backward["sums"]):
+            assert "red.global" not in launch["ptx_text"]
+            kernels.append(launch)
     for gen in kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]

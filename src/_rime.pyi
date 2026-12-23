@@ -2234,6 +2234,15 @@ class GeneratedKernelDict(TypedDict):
     ptx_text: str
     ptx_blake3: str
 
+class ConvScratchDict(TypedDict):
+    sums_bytes: int
+    slab_bytes: int
+
+class ConvBackwardDict(TypedDict):
+    walk: GeneratedKernelDict
+    sums: GeneratedKernelDict
+    scratch: ConvScratchDict
+
 class TmaPlanDict(TypedDict):
     rank: int
     dtype: str
@@ -2875,7 +2884,6 @@ def codegen_emit_depthwise_conv1d_ptx(
     channels: int,
     conv_width: int,
     *,
-    backward: bool = False,
     io_dtype: str = "bf16",
     has_bias: bool = True,
     has_silu: bool = True,
@@ -2888,6 +2896,25 @@ def codegen_emit_depthwise_conv1d_ptx(
     has_documents: bool = False,
     norm_eps: float = 1e-6,
 ) -> GeneratedKernelDict: ...
+def codegen_emit_depthwise_conv1d_bwd_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    conv_width: int,
+    *,
+    io_dtype: str = "bf16",
+    has_bias: bool = True,
+    has_silu: bool = True,
+    has_state_in: bool = False,
+    has_state_out: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    pieces: list[tuple[int, int, str]] | None = None,
+    has_valid: bool = False,
+    has_documents: bool = False,
+    norm_eps: float = 1e-6,
+) -> ConvBackwardDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,

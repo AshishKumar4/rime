@@ -14,7 +14,7 @@ use rime_ptx::codegen::recurrence::step::{
     plan_recurrence_step_staged_with_facts,
 };
 use rime_ptx::codegen::recurrence::conv1d::{
-    ConvPiece, conv1d_scratch_bytes, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
+    ConvPiece, ConvScratch, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
     plan_depthwise_conv1d_bwd_sums_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
@@ -270,11 +270,41 @@ impl ConvExtra {
 
 /// A conv backward's launches (`rime.depthwise_conv1d_bwd`), planned or emitted: its walk of every operand to `dx`
 /// and `dstate_in` (`emit_depthwise_conv1d_bwd_ptx`), then the sum of its programs' tap and bias sums to `dw` and
-/// `db` (`emit_depthwise_conv1d_bwd_sums_ptx_with_facts`), through one scratch buffer (`conv1d_scratch_bytes`).
+/// `db` (`emit_depthwise_conv1d_bwd_sums_ptx_with_facts`), through one scratch buffer (`ConvScratch`).
 struct ConvBackward<K> {
     walk: K,
     sums: K,
-    scratch: ScratchBufferSpec,
+    scratch: ConvScratch,
+}
+
+/// A conv backward launch's composite operands and results, its scratch views (buffer, byte offset), and
+/// whether it waits on its predecessor (PDL).
+struct ConvLaunch {
+    operands: Vec<u32>,
+    results: Vec<u32>,
+    scratch: Vec<(u32, u64)>,
+    pdl: bool,
+}
+
+/// A conv backward's scratch buffers: its sums, and a streamed walk's slab apart.
+fn conv_scratch_buffers(scratch: ConvScratch) -> Vec<ScratchBufferSpec> {
+    [scratch.sums_bytes, scratch.slab_bytes]
+        .into_iter()
+        .filter(|bytes| *bytes != 0)
+        .map(|size_bytes| ScratchBufferSpec { size_bytes, align_bytes: 16 })
+        .collect()
+}
+
+/// That a conv backward's walk reads every operand of the call (`operands`), its `arguments` the call's own:
+/// a call of more would leave its last unread.
+fn walked_whole(plan: &Stage4RecurrencePlan, arguments: usize, operands: usize) -> Result<(), XlaError> {
+    if arguments == operands {
+        return Ok(());
+    }
+    Err(XlaError::Verification(format!(
+        "{}: the backward's walk reads {arguments} operands of the call's {operands}",
+        plan.composite_name()
+    )))
 }
 
 impl Stage4RecurrencePlan {
@@ -443,14 +473,13 @@ impl Stage4RecurrencePlan {
         spec
     }
 
-    /// A conv backward's spec, the target's facts and its launches' one scratch buffer (`conv1d_scratch_bytes`).
-    fn conv_backward_parts(
-        &self,
-    ) -> Result<(DepthwiseConv1dSpec, NvidiaTargetFacts, ScratchBufferSpec), EmitError<String>> {
+    /// A conv backward's spec, the target's facts and its launches' scratch (`ConvScratch`).
+    fn conv_backward_parts(&self) -> Result<(DepthwiseConv1dSpec, NvidiaTargetFacts, ConvScratch), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = self.conv_spec();
-        let layout = derive_conv1d_layout(&spec, facts, true).map_err(|err| emit_reason(EmitError::Plan(err)))?;
-        let scratch = ScratchBufferSpec { size_bytes: conv1d_scratch_bytes(spec.req, &layout), align_bytes: 16 };
+        let planned = |err| emit_reason(EmitError::Plan(err));
+        let layout = derive_conv1d_layout(&spec, facts, true).map_err(planned)?;
+        let scratch = conv1d_scratch(spec.req, &layout).map_err(planned)?;
         Ok((spec, facts, scratch))
     }
 
@@ -471,11 +500,11 @@ impl Stage4RecurrencePlan {
         Ok(ConvBackward { walk, sums, scratch })
     }
 
-    /// A conv backward's launches' composite operands and results in order, and whether each waits on its
-    /// predecessor (PDL): its walk of every operand (each its walk's argument, `walk_operands` of them) to `dx`
-    /// (result 0) and `dstate_in` (its last), then its sums of none to `dw` (result 1) and `db` (result 2), each
-    /// through the one scratch buffer.
-    fn conv_backward_bindings(&self, walk_operands: usize) -> [(Vec<u32>, Vec<u32>, bool); 2] {
+    /// A conv backward's launches in order (`ConvLaunch`): its walk of every operand (`operands` of them, each its
+    /// walk's argument) to `dx` (result 0) and `dstate_in` (its last), writing the sums (scratch 0) and a
+    /// streamed walk's slab (scratch 1); then its sums of none, reading the sums, to `dw` (result 1) and `db`
+    /// (result 2).
+    fn conv_backward_bindings(&self, operands: usize, scratch: ConvScratch) -> [ConvLaunch; 2] {
         let mut walked = vec![0];
         if self.has_state_in {
             walked.push(2 + u32::from(self.has_bias));
@@ -484,24 +513,41 @@ impl Stage4RecurrencePlan {
         if self.has_bias {
             summed.push(2);
         }
-        [((0..walk_operands as u32).collect(), walked, self.uses_pdl), (Vec::new(), summed, false)]
+        let mut views = vec![(0, 0)];
+        if scratch.slab_bytes != 0 {
+            views.push((1, 0));
+        }
+        [
+            ConvLaunch {
+                operands: (0..operands as u32).collect(),
+                results: walked,
+                scratch: views,
+                pdl: self.uses_pdl,
+            },
+            ConvLaunch { operands: Vec::new(), results: summed, scratch: vec![(0, 0)], pdl: false },
+        ]
     }
 
-    /// A conv backward's emitted launches (`conv_backward_bindings`).
-    fn conv_backward_launches(&self, emitted: ConvBackward<GeneratedKernel>) -> Vec<Stage4LaunchInput> {
-        let [walk, sums] = self.conv_backward_bindings(emitted.walk.formal_abi.arg_specs.len());
-        [(emitted.walk, walk), (emitted.sums, sums)]
+    /// A conv backward's emitted launches (`conv_backward_bindings`) over a call of `operands`.
+    fn conv_backward_launches(
+        &self,
+        operands: usize,
+        emitted: ConvBackward<GeneratedKernel>,
+    ) -> Result<Vec<Stage4LaunchInput>, XlaError> {
+        walked_whole(self, emitted.walk.formal_abi.arg_specs.len(), operands)?;
+        let [walk, sums] = self.conv_backward_bindings(operands, emitted.scratch);
+        Ok([(emitted.walk, walk), (emitted.sums, sums)]
             .into_iter()
-            .map(|(emitted, (operand_indices, result_indices, use_pdl))| Stage4LaunchInput {
+            .map(|(emitted, launch)| Stage4LaunchInput {
                 emitted,
-                operand_indices,
-                result_indices,
-                scratch_bindings: vec![(0, 0)],
+                operand_indices: launch.operands,
+                result_indices: launch.results,
+                scratch_bindings: launch.scratch,
                 free_scalars: Vec::new(),
                 zeroed_scratch_regions: Vec::new(),
-                use_pdl,
+                use_pdl: launch.pdl,
             })
-            .collect()
+            .collect())
     }
 
     fn to_spec_and_facts(&self) -> Result<(Stage4RecurrenceSpec, NvidiaTargetFacts), EmitError<String>> {
@@ -1410,10 +1456,14 @@ fn build_recurrence_plan(
                     req.composite_name
                 )));
             };
+            // A backward's output gradients are every operand between the taps and its options (bias, `state_in`,
+            // the `state_out` cotangent, `valid`, `documents`), however many pieces it names.
+            let options = [has_bias, has_state_in, has_state_out, has_valid, has_documents];
+            let options = options.into_iter().filter(|on| *on).count();
             let outputs = if forward {
                 req.results.get(..req.results.len().saturating_sub(usize::from(has_state_out)))
             } else {
-                req.operands.get(2..2 + heads.as_ref().map_or(1, Vec::len))
+                req.operands.len().checked_sub(2 + options).and_then(|count| req.operands.get(2..2 + count))
             };
             let outputs = outputs.unwrap_or_default();
             let heads = heads.unwrap_or_else(|| vec![0; outputs.len()]);
@@ -1507,16 +1557,17 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
             }
             Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
         };
-        let bindings = plan.conv_backward_bindings(planned.walk.formal_abi.arg_specs.len());
+        walked_whole(&plan, planned.walk.formal_abi.arg_specs.len(), req.operands.len())?;
+        let bindings = plan.conv_backward_bindings(req.operands.len(), planned.scratch);
         let launch_plans: Vec<Stage4LaunchPlan<'_>> = [&planned.walk, &planned.sums]
             .into_iter()
             .zip(&bindings)
-            .map(|(kernel, (operand_indices, result_indices, _))| Stage4LaunchPlan {
+            .map(|(kernel, launch)| Stage4LaunchPlan {
                 formal_abi: &kernel.formal_abi,
                 ptx_version: kernel.isa_plan.ptx_version,
-                operand_indices,
-                result_indices,
-                scratch_bindings: &[(0, 0)],
+                operand_indices: &launch.operands,
+                result_indices: &launch.results,
+                scratch_bindings: &launch.scratch,
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
             })
@@ -1525,7 +1576,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
             req,
             target_sm,
             Vec::new(),
-            vec![planned.scratch],
+            conv_scratch_buffers(planned.scratch),
             &launch_plans,
             plan.encode()?,
             b"rime.xla.plan.stage4_recurrence.v1",
@@ -1580,8 +1631,8 @@ pub fn compile_stage4_recurrence_kernel(
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
     if matches!(plan.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd) {
         let emitted = plan.emit_conv_backward().map_err(|err| emission_failure(plan.composite_name(), err))?;
-        let scratch = vec![emitted.scratch];
-        let launches = plan.conv_backward_launches(emitted);
+        let scratch = conv_scratch_buffers(emitted.scratch);
+        let launches = plan.conv_backward_launches(req.operands.len(), emitted)?;
         return finalize_stage4_compile_launches(req, target_sm, scratch, launches, plan.composite_name());
     }
     let emitted = plan
