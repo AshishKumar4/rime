@@ -58,10 +58,10 @@ const tutorials = [
 const roadmap = [
 	{ stage: 'Stage 1', scope: 'Canonical Region DAG IR, Merkle keys, GPU/TPU hardware catalog', status: 'On main' },
 	{ stage: 'Stage 2', scope: 'Typed e-graph, in-process HiGHS MILP, checked extraction', status: 'On main' },
-	{ stage: 'Stage 3', scope: 'Async/TMA/tcgen05 schedule IR (rime-schedule)', status: 'Merging next' },
-	{ stage: 'Stage 4', scope: 'Direct PTX/CUBIN codegen across sm_80 to sm_120a (GEMM, Attention, Recurrence, Reduction)', status: 'Merging next' },
-	{ stage: 'Stage 5', scope: 'In-process librime_xla.a pass inside XLA:GPU over stablehlo.composite', status: 'Slices 5.0 and 5.1 on main; 5.2 next' },
-	{ stage: 'Stage 6', scope: 'Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime', status: 'PJRT plugin for JAX with a partitioner on main' },
+	{ stage: 'Stage 3', scope: 'Async/TMA/tcgen05 schedule IR (rime-schedule)', status: 'On main' },
+	{ stage: 'Stage 4', scope: 'Direct PTX/CUBIN codegen across sm_80 to sm_120a (GEMM, attention, recurrence, rows)', status: 'On main' },
+	{ stage: 'Stage 5', scope: 'In-process pass inside XLA:GPU over stablehlo.composite operations', status: 'On main' },
+	{ stage: 'Stage 6', scope: 'Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime', status: 'PJRT plugins for JAX, whole-step planner and GPU runtime on main' },
 ];
 ---
 
@@ -122,8 +122,7 @@ const roadmap = [
 		<section class="band">
 			<h2 class="band-title">Status and roadmap</h2>
 			<p class="band-lede">
-				APIs and wire formats still change. Here is what works on <code>main</code> today and what is
-				landing next.
+				APIs and wire formats still change. Here is what works on <code>main</code> today.
 			</p>
 			<div class="table-wrap">
 				<table class="clean-table">

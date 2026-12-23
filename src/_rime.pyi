@@ -839,11 +839,13 @@ class HookBuilder:
     """One element program (`rime_ptx::codegen::hooks`): each method returns the index of the value it makes,
     `finish` the program's canonical text, which a GEMM composite's `hook`/`prologue_a`/`prologue_b` carries."""
 
-    def __init__(self, lanes: int) -> None: ...
+    def __init__(self, lanes: int, unsigned: Sequence[int] = ...) -> None: ...
     def lane(self, lane: int) -> int: ...
     def side(self, dtype_tag: str, group: bool, row: str, col: str) -> int: ...
-    def coordinate(self, name: str) -> int: ...
+    def coordinate(self, name: str, unsigned: bool = False) -> int: ...
     def constant(self, value: float) -> int: ...
+    def integer(self, value: int) -> int: ...
+    def convert(self, op: str, a: int) -> int: ...
     def unary(self, op: str, a: int) -> int: ...
     def binary(self, op: str, a: int, b: int) -> int: ...
     def not_(self, a: int) -> int: ...
@@ -2325,10 +2327,11 @@ def codegen_emit_attention_ptx(
     rope_span: Literal["leading", "trailing"] = "leading",
     rope_rows: bool = False,
     prologue_order: Literal["norm_rope", "rope_norm"] = "norm_rope",
-    query_rope: bool = False,
-    key_rope: bool = False,
+    query_rope: bool | None = None,
+    key_rope: bool | None = None,
     keeps_prologued: bool = False,
     deterministic: bool = False,
+    delta_form: Literal["output", "products"] | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2410,6 +2413,7 @@ def codegen_emit_swiglu_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 4096,
+    up_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mhc_collapsed_norm_ptx(
     target_sm: str,
@@ -2434,6 +2438,7 @@ def codegen_emit_mhc_stream_mix_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    branch_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,
@@ -2879,6 +2884,12 @@ def codegen_emit_recurrence_step_staged_ptx(
     has_own: bool = False,
     gate_activation: str = "silu",
     norm_rounded: bool = False,
+    gates: str = "given",
+    gate_bound: float | None = None,
+    gate_limit_lo: float | None = None,
+    gate_limit_hi: float | None = None,
+    write_step: bool = False,
+    gate_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
     target_sm: str,

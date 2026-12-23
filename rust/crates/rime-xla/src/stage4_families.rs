@@ -6,11 +6,13 @@
 
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
+use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages,
-    PrefillTileConfig, QueryPrologue, Rope, RopePullback, Sinks, Rounds, decode_runs_on_forward, derive_attention_plan,
-    derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
+    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
+    GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
+    Rounds, Sinks, decode_runs_on_forward, derive_attention_plan, derive_prefill_resources,
+    emit_attention_ptx_with_facts, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -33,10 +35,10 @@ use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
     finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
-    parse_swizzle_str, planned_emission, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
+    parse_swizzle_str, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
@@ -197,6 +199,7 @@ fn parse_attention_surface(
         key_scales: attrs.take_bool("key_scales", false)?,
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
         delta: false,
+        delta_products: false,
         gate,
         query_prologue,
         rope_pullback,
@@ -349,24 +352,26 @@ fn attention_shape(
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
-/// them), a backward's output gradient, LSE and a fill's `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
+/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
 /// dropout's seed and places, a quantized call's scales, the initial state's, and a backward's zeros for the bias's
 /// gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
     // The gate, after the values.
     count += usize::from(surface.gate.is_some());
-    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros, then the zeros of the turns of one
-    // that takes turns (deterministic, or pulling the queries' rotations back) and of a deterministic one's ticket, which
-    // it returns after `dQ`'s, the keys' and the values' gradients, as it does `dQ`.
+    // A backward's output gradient, LSE and its tail (`AttentionCodegenSpec::keeps_tail`: a call of no cache's), `D` and
+    // `dQ`'s zeros, then the zeros of the turns of one that takes turns (deterministic, or pulling the queries' rotations
+    // back) and of a deterministic one's ticket, which it returns after `dQ`'s, the keys' and the values' gradients, as it
+    // does `dQ`.
     if direction == AttentionDirection::BackwardDkvDq {
-        count += 4 + usize::from(surface.fill);
+        // A products-form delta call takes no `O` where `D` would lie.
+        count += 4 + usize::from(!(surface.delta && surface.delta_products));
         count += usize::from(surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query));
         count += usize::from(surface.deterministic);
     }
     // A cache's lengths, before the spans, and its table or sources after them.
     if let Some(cache) = surface.cache {
-        count += 1 + usize::from(cache.pages.is_some() || cache.sources);
+        count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
     if let Some(spans) = surface.spans {
         count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
@@ -543,7 +548,10 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
             u8::from(cache.sources)
                 | (u8::from(pages.is_some()) << 1)
                 | (u8::from(pages.is_some_and(|p| p.head_major)) << 2)
-                | (u8::from(cache.partials) << 3),
+                | (u8::from(cache.partials) << 3)
+                | (u8::from(cache.codes.is_some()) << 4)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.kind == CodeKind::E4m3)) << 5)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.scales == CodeScales::Block32)) << 6),
         );
         if let Some(pages) = pages {
             out.extend_from_slice(&pages.size.to_le_bytes());
@@ -596,13 +604,18 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
     }
     if present & 1 != 0 {
         let v = cur.read_u8()?;
-        if v >> 4 != 0 {
+        // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 their kind and 6 their scales.
+        if v >> 7 != 0 || v & 16 == 0 && v & 96 != 0 {
             return Err(wire("cache", v));
         }
         surface.cache = Some(KeyCache {
             sources: v & 1 != 0,
             pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
             partials: v & 8 != 0,
+            codes: (v & 16 != 0).then_some(Codes {
+                kind: if v & 32 != 0 { CodeKind::E4m3 } else { CodeKind::S8 },
+                scales: if v & 64 != 0 { CodeScales::Block32 } else { CodeScales::Token },
+            }),
         });
     }
     let tiles = if present & 2 != 0 {
@@ -731,6 +744,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         key_scales: flags & 128 != 0,
         rounds,
         delta: false,
+        delta_products: false,
         gate: None,
         query_prologue: None,
         rope_pullback: None,
@@ -875,6 +889,39 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
+    fn plan_abi(
+        &self,
+        encoded_plan: &[u8],
+        device: &DeviceTarget,
+    ) -> Result<(FormalKernelAbi, (u32, u32)), EmitError<String>> {
+        let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
+            .map_err(EmitError::Plan)?;
+        match *self {
+            Self::Reduction { .. } => {
+                let spec = self.reduction_spec().ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
+                })?;
+                let planned = plan_reduction_kernel_with_facts(spec, facts)
+                    .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+            }
+            Self::Attention { .. } => {
+                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
+                })?;
+                let planned = plan_attention_with_facts(&spec, facts).map_err(emit_reason)?;
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+            }
+            Self::Recurrence { .. } => {
+                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
+                })?;
+                let planned = plan_recurrence_with_facts(&spec, facts).map_err(emit_reason)?;
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+            }
+        }
+    }
+
     fn emit_kernel(
         &self,
         encoded_plan: &[u8],
@@ -890,50 +937,10 @@ impl Stage4FamilyPlan {
                 emit_reduction_kernel_with_facts(spec, facts)
                     .map_err(emit_reason)
             }
-            Self::Attention {
-                target_sm,
-                direction,
-                dtype,
-                block_q,
-                block_kv,
-                head_dim,
-                value_dim,
-                surface,
-                stages,
-                cluster_ctas,
-                allow_nonportable_cluster,
-                uses_cta_group_2,
-                uses_pdl,
-                mask,
-                softcap,
-                gqa_ratio,
-                swizzle,
-                kv_splits,
-                packed_heads,
-                ..
-            } => {
-                let spec = AttentionCodegenSpec {
-                    symbol: self.canonical_symbol(encoded_plan),
-                    target_sm,
-                    direction,
-                    dtype,
-                    block_q,
-                    block_kv,
-                    head_dim,
-                    value_dim,
-                    stages,
-                    cluster_ctas,
-                    allow_nonportable_cluster,
-                    uses_cta_group_2,
-                    uses_pdl,
-                    mask,
-                    softcap,
-                    gqa_ratio,
-                    swizzle,
-                    surface,
-                    kv_splits,
-                    packed_heads,
-                };
+            Self::Attention { .. } => {
+                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
+                })?;
                 emit_attention_ptx_with_facts(&spec, facts).map_err(emit_reason)
             }
             Self::Recurrence { .. } => {
@@ -944,6 +951,56 @@ impl Stage4FamilyPlan {
                     .map_err(emit_reason)
             }
         }
+    }
+
+    fn attention_spec(&self, encoded_plan: &[u8]) -> Option<AttentionCodegenSpec> {
+        let Self::Attention {
+            target_sm,
+            direction,
+            dtype,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            surface,
+            stages,
+            cluster_ctas,
+            allow_nonportable_cluster,
+            uses_cta_group_2,
+            uses_pdl,
+            mask,
+            softcap,
+            gqa_ratio,
+            swizzle,
+            kv_splits,
+            packed_heads,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        Some(AttentionCodegenSpec {
+            symbol: self.canonical_symbol(encoded_plan),
+            target_sm,
+            direction,
+            dtype,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            stages,
+            cluster_ctas,
+            allow_nonportable_cluster,
+            uses_cta_group_2,
+            uses_pdl,
+            mask,
+            softcap,
+            gqa_ratio,
+            swizzle,
+            surface,
+            kv_splits,
+            packed_heads,
+        })
     }
 
     fn reduction_spec(&self) -> Option<ReductionSpec> {
@@ -1084,7 +1141,8 @@ impl Stage4FamilyPlan {
                 out.push(2);
                 out.push(match direction {
                     AttentionDirection::Forward => 0,
-                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta),
+                    // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
+                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
                 });
                 out.push(mma_dtype_to_u8(dtype));
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
@@ -1196,10 +1254,11 @@ impl Stage4FamilyPlan {
                 }
             }
             2 => {
-                let (direction, delta) = match cur.read_u8()? {
-                    0 => (AttentionDirection::Forward, false),
-                    1 => (AttentionDirection::BackwardDkvDq, false),
-                    2 => (AttentionDirection::BackwardDkvDq, true),
+                let (direction, delta, delta_products) = match cur.read_u8()? {
+                    0 => (AttentionDirection::Forward, false, false),
+                    1 => (AttentionDirection::BackwardDkvDq, false, false),
+                    2 => (AttentionDirection::BackwardDkvDq, true, false),
+                    3 => (AttentionDirection::BackwardDkvDq, true, true),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -1229,6 +1288,7 @@ impl Stage4FamilyPlan {
                 let value_dim = cur.read_u32()?;
                 let (mut surface, extended) = decode_attention_surface(&mut cur)?;
                 surface.delta = delta;
+                surface.delta_products = delta_products;
                 let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
                 if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
@@ -1382,6 +1442,14 @@ fn build_family_plan(
                 "delta" => (AttentionDirection::BackwardDkvDq, true),
                 other => return Ok(Err(format!("unsupported attention direction {other:?}"))),
             };
+            // A delta call's form: of `O` or of the walk's products (`AttentionSurface::delta_products`), where stated.
+            let products_asked = match (delta, attrs.take_str("delta_form")?) {
+                (_, None) => None,
+                (true, Some("output")) => Some(false),
+                (true, Some("products")) => Some(true),
+                (true, Some(other)) => return Ok(Err(format!("unsupported attention delta_form {other:?}"))),
+                (false, Some(_)) => return Ok(Err("delta_form describes a delta call".into())),
+            };
 
             let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
@@ -1417,8 +1485,14 @@ fn build_family_plan(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
             }
-            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`).
-            let surface = AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface };
+            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`): from `O`, or by the walk's
+            // products (`delta_form`), a dropout's form.
+            let delta_products = match (products_asked, surface.dropout.is_some()) {
+                (None, dropout) => delta && dropout,
+                (Some(false), true) => return Ok(Err("a dropout's D takes its draws, which only the walk's products see: delta_form products".into())),
+                (Some(products), _) => products,
+            };
+            let surface = AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
@@ -1506,6 +1580,7 @@ fn build_family_plan(
                         requested_stages: req_stages,
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
+                        staged_key_bytes: 0,
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
                         Ok(p) => p,
@@ -1617,6 +1692,7 @@ fn build_family_plan(
                                     key_grads: !surface.dq_only,
                                     query_grads: !surface.delta,
                                     keeps_probabilities: surface.keeps_probabilities(),
+                                    staged_key_bytes: 0,
                                 }) else {
                                     continue;
                                 };
@@ -1732,6 +1808,19 @@ fn build_family_plan(
             } else {
                 inferred_bv
             };
+            let infer_chunk_from_operands = || {
+                if !matches!(decay, DecayKind::None)
+                    && let Some(g) = req.operands.get(2).filter(|t| t.dims.len() >= 3)
+                {
+                    u32::try_from(g.dims[2]).unwrap_or(0)
+                } else if delta_rule
+                    && let Some(beta) = req.operands.get(3).filter(|t| t.dims.len() == 3)
+                {
+                    u32::try_from(beta.dims[2]).unwrap_or(0)
+                } else {
+                    0
+                }
+            };
             let requested_chunk_size = if req_chunk_size > 0 {
                 req_chunk_size
             } else if let Some(res0) = req.results.first().filter(|r| r.dims.len() == 4) {
@@ -1739,17 +1828,25 @@ fn build_family_plan(
                     RecurrenceStage::IntraChunkSolve | RecurrenceStage::ChunkOutput => {
                         u32::try_from(res0.dims[2]).unwrap_or(0)
                     }
+                    // The states' chunks name no size when a sequence ends in a tail: read C from
+                    // g (when decay != none) or beta (when delta_rule), falling back to exact
+                    // seq_len / num_chunks only when neither operand states C.
                     RecurrenceStage::InterChunkState => {
-                        let num_chunks = res0.dims[1];
-                        if num_chunks > 0 && u64::from(seq_len).is_multiple_of(num_chunks) {
-                            u32::try_from(u64::from(seq_len) / num_chunks).unwrap_or(0)
+                        let from_ops = infer_chunk_from_operands();
+                        if from_ops > 0 {
+                            from_ops
                         } else {
-                            0
+                            let num_chunks = res0.dims[1];
+                            if num_chunks > 0 && u64::from(seq_len).is_multiple_of(num_chunks) {
+                                u32::try_from(u64::from(seq_len) / num_chunks).unwrap_or(0)
+                            } else {
+                                0
+                            }
                         }
                     }
                 }
             } else {
-                0
+                infer_chunk_from_operands()
             };
             let facts = match device_facts(
                 target_sm,
@@ -1912,10 +2009,29 @@ fn decode_on_forward(
     let head_major = attrs.take_bool("kv_head_major_pages", false)?;
     let sources = attrs.take_bool("sources", false)?;
     let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
-    let requested_splits = if direct { 1 } else { attrs.take_u32("requested_splits", 0)? };
-    if let Some(form) = attrs.take_str("kv_scales")? {
-        return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
-    }
+    // A split call's count of parts, and the keys it plans them over (`seq_kv`, the cache's capacity where 0); each part's
+    // keys follow at run time from the row's own.
+    let (requested_splits, planned_keys) =
+        if direct { (1, 0) } else { (attrs.take_u32("requested_splits", 0)?, attrs.take_u32("seq_kv", 0)?) };
+    // A cache of codes (`codes`, its keys' and values' bytes `"s8"` on `u8` or `"e4m3"`) and its scales (`kv_scales`,
+    // `"token"` of `f32` or `"block32"` of `e8m0` bytes), the keys' then the values', after the table or sources.
+    let codes = match (attrs.take_str("codes")?, attrs.take_str("kv_scales")?) {
+        (None, None) => None,
+        (Some(kind), Some(scales)) => {
+            let kind = match kind {
+                "s8" => CodeKind::S8,
+                "e4m3" => CodeKind::E4m3,
+                other => return Ok(Err(format!("{name} codes {other:?}: \"s8\" or \"e4m3\""))),
+            };
+            let scales = match scales {
+                "token" => CodeScales::Token,
+                "block32" => CodeScales::Block32,
+                other => return Ok(Err(format!("{name} kv_scales {other:?}: \"token\" or \"block32\""))),
+            };
+            Some(Codes { kind, scales })
+        }
+        _ => return Ok(Err(format!("{name}: codes and kv_scales describe a cache of codes together"))),
+    };
     let value_dim_attr = attrs.take_u32("value_dim", 0)?;
     // `has_sinks` spells `sinks="head"` as the vector kernels took it.
     let has_sinks = attrs.take_bool("has_sinks", false)?;
@@ -1938,7 +2054,7 @@ fn decode_on_forward(
         return Ok(Err(format!("{name} keeps neither the ungated output nor its queries: a decode has no backward")));
     }
     let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
-    let cache = KeyCache { pages, sources, partials: !direct };
+    let cache = KeyCache { pages, sources, partials: !direct, codes };
     let dims = |at: usize| -> Option<&[u64]> { req.operands.get(at).map(|t| t.dims.as_slice()) };
     let (Some(q), Some(k)) = (dims(0), dims(1)) else {
         return Ok(Err(format!("{name} takes the queries and the cache's keys")));
@@ -1982,10 +2098,14 @@ fn decode_on_forward(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
+    let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
     // head's.
     let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && dims(gate_at).and_then(<[u64]>::last) == Some(&1), ..gate });
-    let tables_at = req.operands.len() - prologue_operands(&surface) + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
+    let Some(prologue_at) = req.operands.len().checked_sub(prologue_operands(&surface)) else {
+        return Ok(Err(format!("{name} takes its query prologue's operands last")));
+    };
+    let tables_at = prologue_at + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue {
         rope: prologue.rope.map(|rope| Rope {
             rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },
@@ -2021,6 +2141,7 @@ fn decode_on_forward(
         requested_stages: 0,
         requested_splits,
         keeps_probabilities: false,
+        staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
@@ -2093,79 +2214,22 @@ pub(crate) fn plan_stage4_family_composite_detailed(
     };
     let backend_config = plan.encode();
     let scalar_f32_bits = plan.scalar_f32_bits();
-    if let Some(spec) = plan.reduction_spec() {
-        let facts = match device_facts(
-            plan.target_sm(),
-            req.target.smem_per_block_optin,
-            req.target.sm_count,
-        ) {
-            Ok(f) => f,
-            Err(reason) => return Ok(PlanResult::declined(reason)),
-        };
-        let planned = match plan_reduction_kernel_with_facts(spec, facts) {
-            Ok(p) => p,
-            Err(reason) => {
-                return Ok(PlanResult::declined(format!(
-                    "Stage 4 {} kernel rejected: {reason:?}",
-                    plan.composite_name()
-                )));
-            }
-        };
-        return finalize_stage4_plan_abi(
-            req,
-            target_sm,
-            &planned.formal_abi,
-            planned.isa_plan.ptx_version,
-            required_output_aliases(&planned.formal_abi),
-            &scalar_f32_bits,
-            backend_config,
-            b"rime.xla.plan.stage4_families.v1",
-            plan.composite_name(),
-            results_optional,
-        );
-    }
-    if let Some(spec) = plan.recurrence_spec(&backend_config) {
-        let facts = match device_facts(
-            plan.target_sm(),
-            req.target.smem_per_block_optin,
-            req.target.sm_count,
-        ) {
-            Ok(f) => f,
-            Err(reason) => return Ok(PlanResult::declined(reason)),
-        };
-        let planned = match plan_recurrence_with_facts(&spec, facts).map_err(emit_reason) {
-            Ok(p) => p,
-            Err(EmitError::Plan(reason)) => {
-                return Ok(PlanResult::declined(format!(
-                    "Stage 4 {} kernel rejected: {reason}",
-                    plan.composite_name()
-                )));
-            }
-            Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
-        };
-        return finalize_stage4_plan_abi(
-            req,
-            target_sm,
-            &planned.formal_abi,
-            planned.isa_plan.ptx_version,
-            required_output_aliases(&planned.formal_abi),
-            &scalar_f32_bits,
-            backend_config,
-            b"rime.xla.plan.stage4_families.v1",
-            plan.composite_name(),
-            results_optional,
-        );
-    }
-    let emitted = match planned_emission(plan.emit_kernel(&backend_config, &req.target), plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanResult::declined(reason)),
+    let (formal_abi, ptx_version) = match plan.plan_abi(&backend_config, &req.target) {
+        Ok(planned) => planned,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = required_output_aliases(&emitted.formal_abi);
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
-        output_aliases,
+        &formal_abi,
+        ptx_version,
+        required_output_aliases(&formal_abi),
         &scalar_f32_bits,
         backend_config,
         b"rime.xla.plan.stage4_families.v1",
@@ -2413,6 +2477,7 @@ mod tests {
                 results: vec![
                     tensor(Dtype::F32, &[4, 256, 64], false),
                     tensor(Dtype::F32, &[4, 256], false),
+                    tensor(Dtype::F32, &[4, 256], false),
                 ],
                 attrs: vec![
                     ("direction".into(), AttrValue::Str("forward".into())),
@@ -2438,6 +2503,7 @@ mod tests {
                 ],
                 results: vec![
                     tensor(Dtype::F32, &[4, 256, 64], true),
+                    tensor(Dtype::F32, &[4, 256], true),
                     tensor(Dtype::F32, &[4, 256], true),
                 ],
                 output_aliases: Vec::new(),
@@ -2476,7 +2542,7 @@ mod tests {
             let in_key = |laid: bool| {
                 (
                     vec![tensor(Dtype::Bf16, &[4, 256, 64], laid), tensor(Dtype::Bf16, &[4, 256, 64], laid)],
-                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid)],
+                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid), tensor(Dtype::F32, &[4, 256], laid)],
                 )
             };
             let (operands, results) = in_key(false);
@@ -2507,6 +2573,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256, 64], laid),
@@ -2542,7 +2609,7 @@ mod tests {
             bwd_plan.output_aliases,
             vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }]
         );
         let bwd_compiled = compile_kernel(&CompileKernelRequest {
@@ -2584,15 +2651,16 @@ mod tests {
     fn stage4_recurrence_three_stages_tma_and_contract_rejections() {
         let b300 = target(10, 3, true, 232_448, 8);
         let a100 = target(8, 0, false, 166_912, 8);
+        // 200 tokens: three chunks of 64 and a tail of 8, the chunk output's states one of `Dk` rows a chunk.
         for (stage_name, v_dims, out_dims) in [
-            ("intra_chunk_solve", vec![4, 256, 64], vec![4, 4, 64, 64]),
-            ("inter_chunk_state", vec![4, 256, 64], vec![4, 4, 64, 64]),
-            ("chunk_output", vec![4, 256, 64], vec![4, 4, 64, 64]),
+            ("intra_chunk_solve", vec![4, 200, 64], vec![4, 4, 64, 64]),
+            ("inter_chunk_state", vec![4, 200, 64], vec![4, 4, 64, 64]),
+            ("chunk_output", vec![4, 4 * 64, 64], vec![4, 4, 64, 64]),
         ] {
             for (dev, expect_tma) in [(b300, true), (a100, false)] {
                 let ops = |laid: bool| {
                     vec![
-                        tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                        tensor(Dtype::Bf16, &[4, 200, 64], laid),
                         tensor(Dtype::Bf16, &v_dims, laid),
                         tensor(Dtype::F32, &[4, 4, 64, 64], laid),
                         tensor(Dtype::F32, &[4, 4, 64], laid),
@@ -2632,9 +2700,10 @@ mod tests {
                 .unwrap();
                 assert_eq!(compiled.launches.len(), 1);
                 assert_eq!(compiled.launches[0].tma_descriptors.len(), if expect_tma { 2 } else { 0 });
+                // The sequence's tokens, whose chunks the kernel counts.
                 assert!(compiled.launches[0]
                     .arg_bindings
-                    .contains(&KernelArgBinding::ScalarU32(4)));
+                    .contains(&KernelArgBinding::ScalarU32(200)));
                 let wire = compiled.encode().unwrap();
                 assert_eq!(CompileKernelResponse::decode(&wire).unwrap(), compiled);
             }
@@ -2652,6 +2721,7 @@ mod tests {
             ],
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64], false),
+                tensor(Dtype::F32, &[4, 256], false),
                 tensor(Dtype::F32, &[4, 256], false),
             ],
             attrs: vec![
@@ -2698,6 +2768,7 @@ mod tests {
         let gqa_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[8, 256, 64], laid),
+                tensor(Dtype::F32, &[8, 256], laid),
                 tensor(Dtype::F32, &[8, 256], laid),
             ]
         };
@@ -2786,6 +2857,7 @@ mod tests {
             vec![
                 tensor(Dtype::F32, &[4, 256, 128], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
             ]
         };
         let h100_full = RegionPlanRequest {
@@ -2846,6 +2918,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[65_536, 64, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64], laid),
+                tensor(Dtype::F32, &[65_536, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64, 64], laid),
             ]
         };
@@ -2895,6 +2968,7 @@ mod tests {
         let cl_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
             ]
         };
@@ -2950,6 +3024,7 @@ mod tests {
         let d256_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[2, 256, 256], laid),
+                tensor(Dtype::F32, &[2, 256], laid),
                 tensor(Dtype::F32, &[2, 256], laid),
             ]
         };
@@ -3135,5 +3210,174 @@ mod tests {
         assert_eq!(tight_st, 1);
         tight_req.attrs.push(("stages".into(), AttrValue::I64(2)));
         assert!(matches!(plan_region(&tight_req).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    #[test]
+    fn attention_plan_abi_matches_emitted_and_omitted_results_enforce_grid_and_c96() {
+        let b300 = target(10, 3, true, 232_448, 160);
+        let h100 = target(9, 0, true, 232_448, 132);
+        let facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+
+        // 1. Emission-free prefill attention planner matches emitted FormalKernelAbi (fwd, bwd, delta).
+        for (direction, delta, dq_only) in [
+            (AttentionDirection::Forward, false, false),
+            (AttentionDirection::BackwardDkvDq, false, false),
+            (AttentionDirection::BackwardDkvDq, true, true),
+        ] {
+            let spec = AttentionCodegenSpec {
+                symbol: "rime_test_attn_abi_parity".into(),
+                target_sm: TargetSm::Sm103a,
+                direction,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    heads: 4,
+                    dq_only,
+                    delta,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let planned = plan_attention_with_facts(&spec, facts).unwrap();
+            let emitted = emit_attention_ptx_with_facts(&spec, facts).unwrap();
+            let mut norm_emitted = emitted.formal_abi.clone();
+            norm_emitted.starts = Default::default();
+            norm_emitted.ptx_blake3 = [0u8; 32];
+            assert_eq!(planned.formal_abi, norm_emitted);
+            assert_eq!(planned.isa_plan.ptx_version, emitted.module.ptx_version);
+        }
+
+        // 2. SM103a chunked recurrence C=96 with omitted chunk_size and omitted results infers
+        // C=96 from g[4, 2, 96] when decay != none.
+        let c96_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::F32, &[4, 2, 96], false),
+            ],
+            results: Vec::new(),
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let c96_dims = crate::plan::plan_composite_output_dims(&c96_req)
+            .unwrap()
+            .expect("C=96 omitted-results recurrence should infer chunk_size=96 from g");
+        assert_eq!(
+            c96_dims,
+            vec![Some(vec![
+                Some(vec![(0, 0)]),
+                Some(vec![(0, 1)]),
+                Some(vec![]),
+                Some(vec![]),
+            ])]
+        );
+
+        // 2b. SM103a chunked recurrence C=96 with decay=none, delta_rule=true, dummy g[1],
+        // beta[4, 2, 96], and explicit results out[4, 2, 64, 64] infers C=96 from beta.
+        let c96_delta_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::F32, &[4, 2, 96], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[4, 2, 64, 64], false)],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("none".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(c96_delta_plan) = plan_region(&c96_delta_req).unwrap() else {
+            panic!("C=96 decay=none delta_rule=true should infer chunk_size=96 from beta");
+        };
+        let Stage4FamilyPlan::Recurrence { chunk_size: c96_delta_cs, .. } =
+            Stage4FamilyPlan::decode(&c96_delta_plan.backend_config).unwrap()
+        else {
+            panic!("expected Recurrence plan");
+        };
+        assert_eq!(c96_delta_cs, 96);
+
+        // 2c. SM103a chunked recurrence T=96, decay=none, delta_rule=false, dummy g[1],
+        // H[1, 2, 64, 64] with omitted chunk_size preserves exact-divisor C=48 inference.
+        let c48_nodelta_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 96, 64], false),
+                tensor(Dtype::Bf16, &[1, 96, 64], false),
+                tensor(Dtype::F32, &[1], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[1, 2, 64, 64], false)],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("none".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(c48_nodelta_plan) = plan_region(&c48_nodelta_req).unwrap() else {
+            panic!("T=96 decay=none delta_rule=false should infer exact-divisor chunk_size=48");
+        };
+        let Stage4FamilyPlan::Recurrence { chunk_size: c48_nodelta_cs, .. } =
+            Stage4FamilyPlan::decode(&c48_nodelta_plan.backend_config).unwrap()
+        else {
+            panic!("expected Recurrence plan");
+        };
+        assert_eq!(c48_nodelta_cs, 48);
+
+        // 3. H100 cluster_ctas=2 with Sq=192 and explicit block_q=64 produces grid.x=3 which
+        // splits the 2-CTA cluster; omitted-results planning must decline via abi.rs grid check.
+        let split_cluster_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+            ],
+            results: Vec::new(),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("none".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("block_q".into(), AttrValue::I64(64)),
+                ("block_kv".into(), AttrValue::I64(64)),
+                ("stages".into(), AttrValue::I64(2)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert_eq!(
+            crate::plan::plan_composite_output_dims(&split_cluster_req).unwrap(),
+            None,
+            "omitted-results plan must reject split cluster grid.x=3 for cluster_ctas=2"
+        );
     }
 }

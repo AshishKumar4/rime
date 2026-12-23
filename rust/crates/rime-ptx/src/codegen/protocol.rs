@@ -27,6 +27,7 @@ use std::thread::{self, Scope};
 
 use rime_facts::TargetSm;
 
+use crate::codegen::audit_dump;
 use crate::codegen::abi::{
     BufferStarts, CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, CertifiedLaunch,
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
@@ -222,7 +223,8 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         | DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
             Some((arg_dim(arg, dim), div.into()))
         }
-        DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
+        DimConstraint::MulDivArgDim { arg, dim, mul, div }
+        | DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
             Some((arg_dim(arg, dim), u64::from(div).div_ceil(mul.into())))
         }
         DimConstraint::EqRetDim { ret, dim } => Some((
@@ -400,6 +402,9 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
                 }
                 (DimConstraint::MulDivArgDim { mul, div, .. }, Some(Some(v))) => {
                     v * u64::from(mul) / u64::from(div)
+                }
+                (DimConstraint::CeilDivMulArgDim { div, mul, .. }, Some(Some(v))) => {
+                    v.div_ceil(div.into()) * u64::from(mul)
                 }
                 (DimConstraint::LogicalDivArgDim { arg, dim, div }, Some(Some(v))) => {
                     v * pack_of(abi, arg_dim(arg, dim)) / u64::from(div)
@@ -1244,7 +1249,10 @@ impl Audit<'_> {
     fn run_shapes(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
         let mut planned = Vec::new();
         let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
-        self.clusters += Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage)?;
+        audit_dump::batch("sweep")?;
+        let ran = Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage);
+        audit_dump::verdict(&ran)?;
+        self.clusters += ran?;
         for plan in &planned {
             for (target, _) in &plan.owes {
                 if let OwedTarget::Scratch(s) = *target {
@@ -1287,6 +1295,7 @@ impl Audit<'_> {
             let mut clusters = origins.iter().map(|&origin| Run { launch, index, origin });
             runs.extend(clusters.next().into_iter().chain(steals).chain(clusters));
         }
+        audit_dump::runs(&runs)?;
         let failed = Queue::run(program, &runs, before, coverage);
         // Launches are judged in their order, whichever ended first.
         for (index, plan) in planned.iter().enumerate() {
@@ -1432,7 +1441,10 @@ impl Audit<'_> {
     /// Runs `moved`, and raises `starts` to what the kernel then needs. Whether any needs more.
     fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
-        Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage)?;
+        audit_dump::batch("alignment")?;
+        let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
+        audit_dump::verdict(&ran)?;
+        ran?;
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
         let needs = moves.filter(|(buffer, _)| !self.looks[*buffer]).chain(coverage.needs);
         let mut raised = false;
@@ -4231,6 +4243,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
         emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")

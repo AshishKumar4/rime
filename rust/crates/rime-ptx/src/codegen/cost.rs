@@ -490,6 +490,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         }
     }
 

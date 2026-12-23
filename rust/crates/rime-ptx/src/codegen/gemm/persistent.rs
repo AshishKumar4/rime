@@ -14,7 +14,9 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Read, Role, epilogue_element};
+use crate::codegen::gemm::hooked::{
+    Declared, Element, Extents, Hooked, Hooks, Read, Role, epilogue_element,
+};
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
@@ -26,12 +28,13 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
 };
-use crate::codegen::gemm::ring::{
-    build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
+use crate::codegen::gemm::ring::{build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop};
+use crate::codegen::gemm::staging::{
+    Coords, FETCH_LANES, Fragment, ReadTile, Staging, emit_issue_read_tile, emit_read_fragment, stage_atom_bytes,
+    stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
-use crate::codegen::gemm::staging::{Coords, FETCH_LANES, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
@@ -268,8 +271,10 @@ fn build_stage4_gemm_abi_and_params(
         MmaDType::F8E4M3 | MmaDType::F8E5M2 => 16,
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
-    let k_dim_rule = match req.scale_mode {
-        GemmScaleMode::None => {
+    // A packed operand's K is the planned one (`Hooks::packed_depth`).
+    let k_dim_rule = match (hooks.packed_depth(req), req.scale_mode) {
+        (Some(planned), _) => planned,
+        (None, GemmScaleMode::None) => {
             if plan.uses_tma {
                 DimConstraint::LogicalMultipleOf(tma_k_align)
             } else if req.dtype.is_block_scaled_fp4() {
@@ -278,11 +283,11 @@ fn build_stage4_gemm_abi_and_params(
                 d_any
             }
         }
-        GemmScaleMode::StepScales1x128 => DimConstraint::LogicalMultipleOf(128),
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8 => {
+        (None, GemmScaleMode::StepScales1x128) => DimConstraint::LogicalMultipleOf(128),
+        (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
             DimConstraint::LogicalMultipleOf(32)
         }
-        GemmScaleMode::BlockScaledNvFp4 => DimConstraint::LogicalMultipleOf(64),
+        (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
     };
     let b_dims = if spec.b_kn {
         let n_rule = if plan.b_uses_tma {
@@ -292,10 +297,15 @@ fn build_stage4_gemm_abi_and_params(
         };
         [DimConstraint::EqArgDim { arg: 0, dim: 1 }, n_rule, d_any, d_any, d_any]
     } else {
-        [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, d_any]
+        // B read through a program spans K as it lies (`hooked::Stored::depth_rule`).
+        let b_k = match hooks.b {
+            Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
+            None => DimConstraint::EqArgDim { arg: 0, dim: 1 },
+        };
+        [d_any, b_k, d_any, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
-    let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| mma_dtype_mask(read.stored));
+    let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| read.stored.buffer_mask());
     let b_same_as_a = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
     let mut arg_specs = vec![
         FormalBufferSpec {
@@ -511,13 +521,14 @@ fn build_stage4_gemm_abi_and_params(
         let cols = Extent { arg: 1, dim: b_n_dim, div: if is_swiglu { 2 } else { 1 } };
         hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
     }
-    // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`).
+    // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
+    // however B lies (packed words, or as [K, N]).
     if let Some(read) = hooks.a {
         let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
-        let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(1, 1 - b_n_dim), groups };
+        let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
 
@@ -1376,8 +1387,12 @@ fn build_stage4_mma_sync(
     let hooked = hooks.epilogue();
     let uses_tma = plan.uses_tma;
     let req = spec.req;
+    // Operands read through programs (`hooked::Read`): A's rows span M, B's its N.
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, req.accurate);
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
+    // An operand read through its program lies in its stage as its copy (`plan::gemm_stages`), B's after A's.
+    let a_region = a_read.map_or(a_bytes, |read| copy_bytes(read.stored.raw(), plan.tile_m, plan.tile_k).unwrap_or(a_bytes));
     let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
     let atom_bytes = if uses_tma {
         tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k)
@@ -1577,9 +1592,23 @@ fn build_stage4_mma_sync(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
+    // Operands read through programs lie copied as stored, each its stage's region (`staging::ReadTile`), and the
+    // products' fragments are made from the copies, element by element, through their programs
+    // (`staging::emit_read_fragment`).
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, plan.tile_k, 0));
+    let b_tile = b_read.map(|read| ReadTile::of(read.stored, plan.tile_k, a_region));
+    let a_row_src = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
+    let b_row_src = if is_swiglu {
+        TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+    } else {
+        TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
+    };
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
+        if a_read.is_some() || b_read.is_some() {
+            body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
+        }
         if has_step_scales {
                 for mi in 0..m_atoms {
                     body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
@@ -1627,7 +1656,7 @@ fn build_stage4_mma_sync(
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                             }
                             emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                            let b_base_off = a_bytes + b_blk_off;
+                            let b_base_off = a_region + b_blk_off;
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
@@ -1724,17 +1753,26 @@ fn build_stage4_mma_sync(
                                 &format!("sa_{ks}_{mi}"),
                             );
                         }
-                        let a_in_atom = mi * 16 * atom_bytes + sub_off;
-                        body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
-                        if a_in_atom > 0 {
-                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+                        if let (Some(read), Some(tile)) = (a_read, a_tile) {
+                            body.push(format!("mad.lo.u32 %r_fr_first, %r_wmi, {warp_m}, {};", mi * 16));
+                            emit_read_fragment(
+                                body, read, tile, req.dtype, Fragment::A, (sbase, "%r_fr_first"), ks * mk,
+                                ("%r_K", "%r_kcoord"), a_row_src, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
+                                &format!("A{ks}_{mi}"),
+                            );
+                        } else {
+                            let a_in_atom = mi * 16 * atom_bytes + sub_off;
+                            body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
+                            if a_in_atom > 0 {
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+                            }
+                            emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
+                            if a_blk_off > 0 {
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
+                            }
+                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
+                            body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
                         }
-                        emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
-                        if a_blk_off > 0 {
-                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
-                        }
-                        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
-                        body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
                         for ni in 0..n_atoms {
                             if is_block_scaled_in {
                                 // PTX §9.7.16.3 Figure 47 (`threadB = 0`): lane `4 * n` (quad `n`).
@@ -1768,16 +1806,24 @@ fn build_stage4_mma_sync(
                                     &format!("sb_{ks}_{mi}_{ni}"),
                                 );
                             }
-                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in_atom > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                            if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                                body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
+                                emit_read_fragment(
+                                    body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
+                                    ("%r_K", "%r_kcoord"), b_row_src, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
+                                );
+                            } else {
+                                let b_in_atom = ni * 8 * atom_bytes + sub_off;
+                                body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                                if b_in_atom > 0 {
+                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                                }
+                                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
+                                let b_base_off = a_region + b_blk_off;
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             }
-                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                            let b_base_off = a_bytes + b_blk_off;
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             let fbase = (mi * n_atoms + ni) * 4;
                             let d_reg = format!("{{%f{fbase},%f{},%f{},%f{}}}", fbase + 1, fbase + 2, fbase + 3);
                             if is_mxfp8 {
@@ -1800,6 +1846,7 @@ fn build_stage4_mma_sync(
                 }
             }
     };
+
 
     if uses_tma {
         body.push("mov.u32 %r_kidx, 0;".into());
@@ -1837,41 +1884,35 @@ fn build_stage4_mma_sync(
             false,
             "%r_bars",
             stage_stride,
-            "%r_kt",
+            ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k))),
             "DM",
             |body, pk, psbase, _pbar, itag| {
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
                 body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
-                emit_stage_rowmajor_tile_to_smem(
-                    body,
-                    req.dtype,
-                    plan.tile_m,
-                    plan.tile_k,
-                    plan.threads_per_block,
-                    psbase,
-                    0,
-                    "%rd_a",
-                    "%r_kbytes",
-                    "%r_koff",
-                    TileRowSource::Direct {
-                        base_row: "%r_arow",
-                        row_lim: "%r_M",
-                    },
-                    false,
-                    &format!("MA_{itag}"),
-                );
-                let b_row_src = if is_swiglu {
-                    TileRowSource::SwigluHalves {
-                        base_out_col: "%r_bcol",
-                        ldo: "%r_ldo",
-                        warp_n,
-                    }
+                // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
+                if let (Some(read), Some(tile)) = (a_read, a_tile) {
+                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
+                    emit_issue_read_tile(
+                        body, read.stored, tile, plan.tile_m, plan.threads_per_block, psbase,
+                        "%rd_a", ("%r_K", "%r_kcoord"), a_row_src, &format!("MA_{itag}"),
+                    );
                 } else {
-                    TileRowSource::Direct {
-                        base_row: "%r_bcol",
-                        row_lim: "%r_N",
-                    }
-                };
+                    emit_stage_rowmajor_tile_to_smem(
+                        body,
+                        req.dtype,
+                        plan.tile_m,
+                        plan.tile_k,
+                        plan.threads_per_block,
+                        psbase,
+                        0,
+                        "%rd_a",
+                        "%r_kbytes",
+                        "%r_koff",
+                        a_row_src,
+                        false,
+                        &format!("MA_{itag}"),
+                    );
+                }
                 if spec.b_kn {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
                     emit_stage_kn_b_tile_to_smem(
@@ -1881,7 +1922,7 @@ fn build_stage4_mma_sync(
                         plan.tile_k,
                         plan.threads_per_block,
                         psbase,
-                        a_bytes,
+                        a_region,
                         "%rd_b",
                         "%r_N",
                         "%r_K",
@@ -1889,6 +1930,12 @@ fn build_stage4_mma_sync(
                         b_row_src,
                         false,
                         &format!("MB_{itag}"),
+                    );
+                } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
+                    emit_issue_read_tile(
+                        body, read.stored, tile, plan.tile_n, plan.threads_per_block, psbase,
+                        "%rd_b", ("%r_K", "%r_kcoord"), b_row_src, &format!("MB_{itag}"),
                     );
                 } else {
                     emit_stage_rowmajor_tile_to_smem(
@@ -1898,7 +1945,7 @@ fn build_stage4_mma_sync(
                         plan.tile_k,
                         plan.threads_per_block,
                         psbase,
-                        a_bytes,
+                        a_region,
                         "%rd_b",
                         "%r_kbytes",
                         "%r_koff",
@@ -2161,7 +2208,7 @@ fn build_stage4_mma_sync(
             "%r_bcol",
             "%r_ldo",
             "%r_pbar",
-            a_bytes,
+            a_region,
             if is_swiglu { 4 } else { 0 },
             None,
         );
@@ -2185,7 +2232,7 @@ fn build_stage4_mma_sync(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -2243,6 +2290,9 @@ fn build_stage4_mma_sync(
             ],
         ),
     ];
+    if a_read.is_some() || b_read.is_some() {
+        reg_decls = with_tile_read_registers(reg_decls);
+    }
 
     PtxKernel {
         name: kernel_name,
@@ -2302,6 +2352,7 @@ pub fn plan_stage4_gemm_hooked(
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     hooks.admitted(spec.req, spec.round_pre_act, facts)?;
+    hooks.lies(spec.b_kn)?;
     let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
@@ -2332,7 +2383,7 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    hooks.read_on(exec_family, !spec.b_kn || b_kn_swz.is_some())?;
+    hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())

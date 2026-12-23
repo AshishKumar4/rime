@@ -396,6 +396,22 @@ pub fn derive_gemm_stage_budget_with_extra(
     max_smem_bytes: u32,
     requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
+    let raw_stage = placed_stage_bytes(dtype, tile_m, tile_n, tile_k, cta_group, has_step_scales, extra_stage_bytes)?;
+    gemm_stage_budget_of(raw_stage, max_smem_bytes, requested_stages)
+}
+
+/// Bytes of a stage holding its operands' placed tiles of `dtype` (`[tile_m / cta_group, tile_k]` and
+/// `[tile_n / cta_group, tile_k]`), its `StepScales1x128` scales and `extra_stage_bytes` beside them; a tile of no
+/// rows or steps, or a CTA group other than one or two, is refused.
+pub fn placed_stage_bytes(
+    dtype: MmaDType,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
+    has_step_scales: bool,
+    extra_stage_bytes: u32,
+) -> Result<u32, GemmPlanError> {
     if cta_group == 0 || cta_group > 2 || tile_m == 0 || tile_n == 0 || tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -440,10 +456,19 @@ pub fn derive_gemm_stage_budget_with_extra(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    let raw_stage = match with_step.checked_add(extra_stage_bytes) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
+    match with_step.checked_add(extra_stage_bytes) {
+        Some(v) => Ok(v),
+        None => Err(GemmPlanError::SmemBudgetExceeded),
+    }
+}
+
+/// Stages of `raw_stage` bytes each, their stride aligned to 1024 bytes, and the shared memory of a block with its
+/// 1024-byte trailer: the requested count where it fits, else as many as fit up to `GEMM_MAX_STAGES`, two at least.
+pub fn gemm_stage_budget_of(
+    raw_stage: u32,
+    max_smem_bytes: u32,
+    requested_stages: u32,
+) -> Result<(u32, u32, u32), GemmPlanError> {
     let stage_stride = match checked_align_up(raw_stage, 1024) {
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
@@ -727,7 +752,9 @@ fn check_gemm_scale_mode(
             if !matches!(req.dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2) {
                 return Err(GemmPlanError::StepScalesRequiresFp8K128);
             }
-            if !req.k.is_multiple_of(128) {
+            // The steps run along the contraction: a kernel gradient's rows, every other kind's depth.
+            let depth = if matches!(req.kind, GemmKernelKind::GroupedTgmm) { req.m } else { req.k };
+            if !depth.is_multiple_of(128) {
                 return Err(GemmPlanError::StepScalesRequiresFp8K128);
             }
             Ok(())
@@ -790,9 +817,6 @@ fn check_gemm_scale_mode(
 fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     if !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm) {
         return Ok(());
-    }
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.output_dtype.is_block_quant() {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -1933,10 +1957,62 @@ pub const fn block_scale_tmem_cols(req: GemmPlanRequest, tile_n: u32, tile_k: u3
     eff_slots * (4 + 4 * sfb_chunks)
 }
 
-/// Bytes a stage keeps for `rows` rows of `inner` elements that TMA cannot load, as they lie in global memory
+/// How an operand that TMA cannot load lies in global memory, which a stage's raw slot keeps (`gemm::staging`):
+/// as elements of a type, or packed in 32-bit words, `words` of them for each `group` of its depths
+/// (`gemm::hooked::Packing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawOperand {
+    Elements(MmaDType),
+    Packed { group: u32, words: u32 },
+}
+
+impl RawOperand {
+    /// Bytes of a row's `inner` depths as they lie: its elements', or its whole groups' words, the one group a
+    /// tile's depths lie in where they are fewer than a group's.
+    pub fn row_bytes(self, inner: u32) -> Option<u32> {
+        match self {
+            RawOperand::Elements(dtype) => dtype.checked_tile_bytes(inner),
+            RawOperand::Packed { group, words } => {
+                if group == 0 {
+                    return None;
+                }
+                if inner == 0 {
+                    return None;
+                }
+                // The words a step of `inner` depths reads from wherever it starts: its own whole groups' where it
+                // holds whole groups, one group's where it lies within one, else as many groups' as its depths reach
+                // from a start as late as a group's last depth, `ceil((group - 1 + inner) / group)`.
+                let (past_whole, past_one) = (inner % group, group % inner);
+                if past_whole == 0 {
+                    return packed_bytes(inner / group, words);
+                }
+                if past_one == 0 {
+                    return packed_bytes(1, words);
+                }
+                match (group - 1).checked_mul(2) {
+                    Some(slack) => match inner.checked_add(slack) {
+                        Some(reach) => packed_bytes(reach / group, words),
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        }
+    }
+}
+
+/// Bytes of `groups` groups of `words` words each, or None past `u32`.
+const fn packed_bytes(groups: u32, words: u32) -> Option<u32> {
+    match groups.checked_mul(words) {
+        Some(w) => w.checked_mul(4),
+        None => None,
+    }
+}
+
+/// Bytes a stage keeps for `rows` rows of `inner` depths that TMA cannot load, as they lie in global memory
 /// (`gemm::staging`): each may start anywhere in its first 16 bytes, and four more say where.
-pub fn raw_operand_bytes(dtype: MmaDType, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
-    let row_bytes = match dtype.checked_tile_bytes(inner) {
+pub fn raw_operand_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
+    let row_bytes = match raw.row_bytes(inner) {
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
@@ -1953,13 +2029,31 @@ pub fn raw_operand_bytes(dtype: MmaDType, rows: u32, inner: u32) -> Result<u32, 
     }
 }
 
-/// The types a GEMM's operands lie in global memory as, where threads read each through an element program
+/// Bytes of a tile of `rows` rows of `inner` depths copied as it lies, rows back to back from the step's first
+/// depth (an `mma.sync` stage's operand, `staging::emit_copy_rows`): its placed tile's where it lies as the
+/// product's elements.
+pub fn copy_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
+    let row_bytes = match raw.row_bytes(inner) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    let bytes = match rows.checked_mul(row_bytes) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    match checked_align_up(bytes, 16) {
+        Some(v) => Ok(v),
+        None => Err(GemmPlanError::SmemBudgetExceeded),
+    }
+}
+
+/// How a GEMM's operands lie in global memory, where threads read each through an element program
 /// (`gemm::hooked::Read`) rather than as the product's own type: such an operand is staged, never loaded by TMA,
 /// and so is a B that lies K-minor beside it (`GemmLaunchPlan::uses_tma`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GemmReads {
-    pub a: Option<MmaDType>,
-    pub b: Option<MmaDType>,
+    pub a: Option<RawOperand>,
+    pub b: Option<RawOperand>,
 }
 
 impl GemmReads {
@@ -1974,8 +2068,8 @@ struct GemmRows {
     a_tma: bool,
     b_tma: bool,
     b_n_minor: bool,
-    a_raw: MmaDType,
-    b_raw: MmaDType,
+    a_raw: RawOperand,
+    b_raw: RawOperand,
 }
 
 /// Bytes a stage keeps beside its operands for a B that TMA cannot load.
@@ -2058,7 +2152,7 @@ fn gemm_tile_k(
         return Ok(tile_k);
     }
     let two_stages = GemmPlanRequest { requested_stages: 2, ..req };
-    match gemm_stages(two_stages, exec_family, facts, tile, loaded.a_tma, raw_bytes) {
+    match gemm_stages(two_stages, exec_family, facts, tile, loaded, raw_bytes) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -2154,6 +2248,7 @@ fn gemm_raw_bytes(
     if stages_rows(req, exec_family) {
         raw_stage_bytes(req, loaded, local_m, local_n, tile_k)
     } else {
+        // An `mma.sync` stage's operands are their copies as they lie (`gemm_stages`), no raw slot beside them.
         Ok(0)
     }
 }
@@ -2243,6 +2338,54 @@ fn gemm_tmem(
     }
 }
 
+/// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
+/// (`gemm_stage_budget_of`), each stage `ring_stage_bytes`.
+#[allow(clippy::too_many_arguments)]
+fn gemm_ring(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
+    loaded: GemmRows,
+    extra: u32,
+    requested_stages: u32,
+) -> Result<(u32, u32, u32), GemmPlanError> {
+    let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
+    gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, requested_stages)
+}
+
+/// Bytes of a stage, `extra` beside its operands: an unscaled `mma.sync` stage holds its operands' copies as they lie
+/// (`copy_bytes`), whose fragments are made from them (`staging::emit_read_fragment` for one read through its program),
+/// whatever the product's elements; every other stage its operands' placed tiles (`placed_stage_bytes`).
+#[allow(clippy::too_many_arguments)]
+fn ring_stage_bytes(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
+    loaded: GemmRows,
+    extra: u32,
+) -> Result<u32, GemmPlanError> {
+    if stages_rows(req, exec_family) || !matches!(req.scale_mode, GemmScaleMode::None) || cta_group != 1 {
+        return placed_stage_bytes(req.dtype, tile_m, tile_n, tile_k, cta_group, req.scale_mode.is_per_step(), extra);
+    }
+    let a = copy_bytes(loaded.a_raw, tile_m, tile_k)?;
+    let b = copy_bytes(loaded.b_raw, tile_n, tile_k)?;
+    let copies = match a.checked_add(b) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    match copies.checked_add(extra) {
+        Some(v) => Ok(v),
+        None => Err(GemmPlanError::SmemBudgetExceeded),
+    }
+}
+
 /// Stages, bytes from one to the next, and shared memory of a block, with `raw_bytes` in each stage beside the operands.
 #[allow(clippy::question_mark)]
 fn gemm_stages(
@@ -2250,10 +2393,11 @@ fn gemm_stages(
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32, u32),
-    uses_tma: bool,
+    loaded: GemmRows,
     raw_bytes: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group) = tile;
+    let uses_tma = loaded.a_tma;
     let scale_bytes = block_scale_smem_bytes_per_stage(req, exec_family, uses_tma, tile_n, tile_k);
     let extra_bytes = match scale_bytes.checked_add(raw_bytes) {
         Some(v) => v,
@@ -2269,15 +2413,19 @@ fn gemm_stages(
     } else {
         req.requested_stages
     };
-    let (stages, stage_bytes, smem_bytes) = derive_gemm_stage_budget_with_extra(
-        req.dtype,
+    if tile_k == 0 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let (stages, stage_bytes, smem_bytes) = gemm_ring(
+        req,
+        exec_family,
+        facts,
         tile_m,
         tile_n,
         tile_k,
         cta_group,
-        req.scale_mode.is_per_step(),
+        loaded,
         extra_bytes,
-        facts.max_smem_bytes,
         requested_stages,
     )?;
     let summary_bytes = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
@@ -2344,7 +2492,7 @@ fn plan_gemm_rows(
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
     let (stages, stage_stride_bytes, smem_bytes) =
-        gemm_stages(req, exec_family, facts, tile, loaded.a_tma, raw_bytes)?;
+        gemm_stages(req, exec_family, facts, tile, loaded, raw_bytes)?;
     let (splits, active_ctas, grid_block_n) =
         gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 
@@ -2536,7 +2684,13 @@ pub fn derive_gemm_plan_for_b(
     } else {
         a_tma
     };
-    let rows = GemmRows { a_tma, b_tma, b_n_minor, a_raw: req.dtype, b_raw: req.dtype };
+    let rows = GemmRows {
+        a_tma,
+        b_tma,
+        b_n_minor,
+        a_raw: RawOperand::Elements(req.dtype),
+        b_raw: RawOperand::Elements(req.dtype),
+    };
     plan_gemm_rows(req, facts, read_rows(rows, reads))
 }
 
