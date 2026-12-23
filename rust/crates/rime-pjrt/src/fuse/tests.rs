@@ -402,7 +402,7 @@ impl Maker {
         self.program.bodies.len() - 1
     }
 
-    fn like(&mut self, value: Value) -> Value {
+    pub(crate) fn like(&mut self, value: Value) -> Value {
         let Shape { element, dims } = self.shape(value);
         self.value(element, &dims)
     }
