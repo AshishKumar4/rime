@@ -114,7 +114,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     uses_tma: bool,
     bars_reg: &str,
     stage_stride: u32,
-    kt_reg: &str,
+    (kt_reg, steps): (&str, Option<u32>),
     tag: &str,
     mut emit_issue_stage: FIssue,
     mut emit_compute_stage: FCompute,
@@ -123,9 +123,9 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
     let prefetch_depth = stages.saturating_sub(1);
-    if std::env::var_os("RIME_COV_DEBUG").is_some() {
-        eprintln!("RING {tag} stages={stages} stride={stage_stride} cp={uses_cp_async} tma={uses_tma}");
-    }
+    // Whether the loop issues the steps past those its prologue issued: never where the launch's steps are known
+    // (`steps`, a depth its ABI pins) and the prologue's reach them all.
+    let refills = |issued: u32| steps.is_none_or(|kt| kt > issued);
 
     if uses_cp_async && !uses_tma && prefetch_depth > 0 {
         // Pure `cp.async` ring (Ampere/Ada, skinny `mxfp8_w`): reset stage indices per tile so
@@ -158,11 +158,13 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push("bar.sync 0;".into());
         emit_compute_stage(body, "%r_kidx", "%r_sbase");
         emit_slot_release(body, false);
-        body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
-        body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
-        body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
-        emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
-        body.push(format!("L_REF_COM_{tag}:"));
+        if refills(stages) {
+            body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
+            body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
+            body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
+            emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
+            body.push(format!("L_REF_COM_{tag}:"));
+        }
         body.push("cp.async.commit_group;".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
@@ -207,20 +209,22 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     if prefetch_depth > 0 {
         body.push(format!("add.u32 %r_pk, %r_kidx, {prefetch_depth};"));
         body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
-        body.push(format!("@!%p_pref bra L_NO_PREF_{tag};"));
-        body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
-        if uses_tma {
-            body.push("shl.b32 %r_boff, %r_pstage, 3;".into());
-            body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
+        if refills(prefetch_depth) {
+            body.push(format!("@!%p_pref bra L_NO_PREF_{tag};"));
+            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+            if uses_tma {
+                body.push("shl.b32 %r_boff, %r_pstage, 3;".into());
+                body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
+            }
+            emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
+            if uses_cp_async {
+                body.push("cp.async.commit_group;".into());
+            }
+            body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+            body.push(format!("L_NO_PREF_{tag}:"));
         }
-        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
-        if uses_cp_async {
-            body.push("cp.async.commit_group;".into());
-        }
-        body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
-        body.push(format!("L_NO_PREF_{tag}:"));
     } else {
         body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
         if uses_tma {

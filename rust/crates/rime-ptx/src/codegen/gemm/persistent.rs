@@ -1884,7 +1884,7 @@ fn build_stage4_mma_sync(
             false,
             "%r_bars",
             stage_stride,
-            "%r_kt",
+            ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k))),
             "DM",
             |body, pk, psbase, _pbar, itag| {
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).

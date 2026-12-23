@@ -1456,15 +1456,6 @@ impl Audit<'_> {
             .zip(shape)
             .map(|(dim, extent)| (dim.at, dim.size(*extent)))
             .collect();
-        if std::env::var_os("RIME_COV_DEBUG").is_some() {
-            eprintln!(
-                "COV shape {:?} sizes {:?} tiles {:?} missed {:?}",
-                shape,
-                sizes.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
-                self.free.iter().map(|d| (d.stated_tile(), d.in_grid)).collect::<Vec<_>>(),
-                self.missed().map(|pc| self.program.place(pc).to_string())
-            );
-        }
         let Some([args, rets]) = solve(self.abi, &sizes) else {
             return Ok(());
         };
