@@ -21,6 +21,7 @@ import Rime.Canon.Keys
 import Rime.Graph.Check
 import Rime.Graph.Agree
 import Rime.Ptx.Ir
+import Rime.Ptx.Descriptors
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
 import Rime.Ptx.Rows
@@ -756,10 +757,10 @@ def guarantees : List Guarantee := [
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
   { entry := `rime_ptx.codegen.ir.encode_smem_matrix_desc,
     proof := `Rime.Ptx.encode_smem_matrix_desc_spec
-    domain := "every SMEM start, lbo, sbo, base offset and swizzle: disjoint 64-bit Hopper wgmma fields with version bit 46 clear" },
+    domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's wgmma decoder reads each field as given" },
   { entry := `rime_ptx.codegen.ir.encode_tcgen05_smem_desc,
     proof := `Rime.Ptx.encode_tcgen05_smem_desc_spec
-    domain := "every SMEM start, lbo, sbo, base offset and swizzle: disjoint 64-bit Blackwell tcgen05 fields with version bit 46 set" },
+    domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's tcgen05 decoder reads each field as given" },
   { entry := `rime_ptx.codegen.ir.encode_tcgen05_idesc_major,
     proof := `Rime.Ptx.encode_tcgen05_idesc_major_spec
     domain := "every MmaDType, tile_m, tile_n and major flags: disjoint 32-bit Blackwell instruction descriptor fields" },
