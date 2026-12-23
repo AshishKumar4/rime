@@ -5511,7 +5511,7 @@ def codegen.attention.plan.check_decode_caps
       codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::ir::checked_align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 644:0-652:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 690:0-698:1
     Visibility: public -/
 def codegen.ir.checked_align_up
   (val : Std.U32) (align : Std.U32) : Result (Option Std.U32) := do
@@ -17600,8 +17600,85 @@ def codegen.ir.core_matrix_lbo_sbo
   then ok (down, along)
   else ok (along, down)
 
+/-- [rime_ptx::codegen::ir::decode_smem_matrix_desc]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 495:0-507:1
+    Visibility: public -/
+def codegen.ir.decode_smem_matrix_desc
+  (desc : Std.U64) : Result codegen.ir.SmemMatrixDesc := do
+  let i ← lift (desc &&& 16383#u64)
+  let i1 ← i <<< 4#i32
+  let i2 ← lift (UScalar.cast .U32 i1)
+  let i3 ← desc >>> 16#i32
+  let i4 ← lift (i3 &&& 16383#u64)
+  let i5 ← i4 <<< 4#i32
+  let i6 ← lift (UScalar.cast .U32 i5)
+  let i7 ← desc >>> 32#i32
+  let i8 ← lift (i7 &&& 16383#u64)
+  let i9 ← i8 <<< 4#i32
+  let i10 ← lift (UScalar.cast .U32 i9)
+  let i11 ← desc >>> 62#i32
+  match i11 with
+  | 0#uscalar =>
+    ok
+      {
+        start := i2,
+        lbo := i6,
+        sbo := i10,
+        swizzle := codegen.ir.SwizzleMode.None
+      }
+  | 1#uscalar =>
+    ok
+      {
+        start := i2,
+        lbo := i6,
+        sbo := i10,
+        swizzle := codegen.ir.SwizzleMode.B128
+      }
+  | 2#uscalar =>
+    ok
+      {
+        start := i2,
+        lbo := i6,
+        sbo := i10,
+        swizzle := codegen.ir.SwizzleMode.B64
+      }
+  | _ =>
+    ok
+      {
+        start := i2,
+        lbo := i6,
+        sbo := i10,
+        swizzle := codegen.ir.SwizzleMode.B32
+      }
+
+/-- [rime_ptx::codegen::ir::decode_tcgen05_idesc]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 520:0-528:1
+    Visibility: public -/
+def codegen.ir.decode_tcgen05_idesc
+  (idesc : Std.U32) (scaled : Bool) : Result codegen.ir.Tcgen05Shape := do
+  let m ←
+    if scaled
+    then
+      do
+      let i ← idesc >>> 27#i32
+      let i1 ← lift (i &&& 3#u32)
+      i1 * 128#u32
+    else
+      do
+      let i ← idesc >>> 24#i32
+      let i1 ← lift (i &&& 31#u32)
+      i1 * 16#u32
+  let i ← idesc >>> 17#i32
+  let i1 ← lift (i &&& 63#u32)
+  let i2 ← i1 * 8#u32
+  let i3 ← idesc >>> 15#i32
+  let i4 ← lift (i3 &&& 1#u32)
+  let i5 ← idesc >>> 16#i32
+  let i6 ← lift (i5 &&& 1#u32)
+  ok { m, n := i2, a_mn_major := (i4 = 1#u32), b_mn_major := (i6 = 1#u32) }
+
 /-- [rime_ptx::codegen::ir::encode_smem_matrix_desc]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 486:0-499:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 532:0-545:1
     Visibility: public -/
 def codegen.ir.encode_smem_matrix_desc
   (start_addr_bytes : Std.U32) (leading_dim_bytes : Std.U32)
@@ -17632,7 +17709,7 @@ def codegen.ir.encode_smem_matrix_desc
   ok (i13 ||| i14)
 
 /-- [rime_ptx::codegen::ir::encode_tcgen05_smem_desc]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 503:0-517:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 549:0-563:1
     Visibility: public -/
 def codegen.ir.encode_tcgen05_smem_desc
   (start_addr_bytes : Std.U32) (leading_dim_bytes : Std.U32)
@@ -17647,7 +17724,7 @@ def codegen.ir.encode_tcgen05_smem_desc
   ok (i ||| i1)
 
 /-- [rime_ptx::codegen::ir::encode_tcgen05_idesc_major]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 543:0-576:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 589:0-622:1
     Visibility: public -/
 def codegen.ir.encode_tcgen05_idesc_major
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -17712,7 +17789,7 @@ def codegen.ir.encode_tcgen05_idesc_major
     ok (i10 ||| m_bits)
 
 /-- [rime_ptx::codegen::ir::align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 655:0-660:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 701:0-706:1
     Visibility: public -/
 def codegen.ir.align_up
   (val : Std.U32) (align : Std.U32) : Result Std.U32 := do
@@ -17725,7 +17802,7 @@ def codegen.ir.align_up
     ok (i1 &&& i2)
 
 /-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 666:0-699:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 712:0-745:1
     Visibility: public -/
 def codegen.ir.hopper_setmaxnreg_budgets
   (total_wgs : Std.U32) (prod_wgs : Std.U32) :
@@ -17771,7 +17848,7 @@ def codegen.ir.hopper_setmaxnreg_budgets
     else ok (prod_dec, raw_cons)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop0.body
@@ -17800,7 +17877,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop0
@@ -17810,7 +17887,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop1.body
@@ -17839,7 +17916,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop1
@@ -17849,7 +17926,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop2.body
@@ -17878,7 +17955,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop2
@@ -17888,7 +17965,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop3.body
@@ -17917,7 +17994,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 738:4-744:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 784:4-790:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop3
@@ -17927,7 +18004,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 722:0-746:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 768:0-792:1
     Visibility: public -/
 def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
   let bytes ← core.str.Str.as_bytes «name»

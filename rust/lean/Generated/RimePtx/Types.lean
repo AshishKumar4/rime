@@ -777,6 +777,24 @@ structure codegen.gemm.plan.GemmRows where
   b_tma : Bool
   b_n_minor : Bool
 
+/-- [rime_ptx::codegen::ir::SmemMatrixDesc]
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 487:0-492:1
+    Visibility: public -/
+structure codegen.ir.SmemMatrixDesc where
+  start : Std.U32
+  lbo : Std.U32
+  sbo : Std.U32
+  swizzle : codegen.ir.SwizzleMode
+
+/-- [rime_ptx::codegen::ir::Tcgen05Shape]
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 512:0-517:1
+    Visibility: public -/
+structure codegen.ir.Tcgen05Shape where
+  m : Std.U32
+  n : Std.U32
+  a_mn_major : Bool
+  b_mn_major : Bool
+
 /-- [rime_ptx::codegen::legalize::IsaRequest]
     Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 108:0-125:1
     Visibility: public -/

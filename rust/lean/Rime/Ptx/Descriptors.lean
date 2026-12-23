@@ -118,7 +118,7 @@ theorem k_major_core_matrices (start rb : Nat) (t : NV.Async.Wgmma.InType) (mn k
   obtain ⟨hpos, hfill⟩ := bytes_fill_a_chunk t
   have hchunk : 16 / (t.bits / 8) * (t.bits / 8) = 16 := by rw [Nat.mul_comm]; exact hfill
   have hmod : k % (16 / (t.bits / 8)) * (t.bits / 8) = k * (t.bits / 8) % 16 := by
-    have h := Nat.mul_mod_mul_right k (16 / (t.bits / 8)) (t.bits / 8)
+    have h := Nat.mul_mod_mul_right (t.bits / 8) k (16 / (t.bits / 8))
     rw [hchunk] at h
     exact h.symm
   have hdiv : k / (16 / (t.bits / 8)) = k * (t.bits / 8) / 16 := by
@@ -139,7 +139,7 @@ theorem mn_major_core_matrices (start rows : Nat) (t : NV.Async.Wgmma.InType) (m
   obtain ⟨hpos, hfill⟩ := bytes_fill_a_chunk t
   have hchunk : 16 / (t.bits / 8) * (t.bits / 8) = 16 := by rw [Nat.mul_comm]; exact hfill
   have hmod : mn % (16 / (t.bits / 8)) * (t.bits / 8) = mn * (t.bits / 8) % 16 := by
-    have h := Nat.mul_mod_mul_right mn (16 / (t.bits / 8)) (t.bits / 8)
+    have h := Nat.mul_mod_mul_right (t.bits / 8) mn (16 / (t.bits / 8))
     rw [hchunk] at h
     exact h.symm
   have hdiv : mn / (16 / (t.bits / 8)) = mn * (t.bits / 8) / 16 := by
@@ -238,7 +238,7 @@ theorem mn_major_swizzled_reads_atoms_of_rows (start rows : Nat) (s : NV.Async.S
   obtain ⟨hpos, hfill⟩ := bytes_fill_a_chunk t
   have hchunk : 16 / (t.bits / 8) * (t.bits / 8) = 16 := by rw [Nat.mul_comm]; exact hfill
   have hmod : mn % (16 / (t.bits / 8)) * (t.bits / 8) = mn * (t.bits / 8) % 16 := by
-    have h := Nat.mul_mod_mul_right mn (16 / (t.bits / 8)) (t.bits / 8)
+    have h := Nat.mul_mod_mul_right (t.bits / 8) mn (16 / (t.bits / 8))
     rw [hchunk] at h
     exact h.symm
   have hdiv : mn / (16 / (t.bits / 8)) = mn * (t.bits / 8) / 16 := by
@@ -249,8 +249,28 @@ theorem mn_major_swizzled_reads_atoms_of_rows (start rows : Nat) (s : NV.Async.S
   · unfold NV.Async.Wgmma.Desc.addrOf
     simp only [NV.Async.Swizzle.span, beq_iff_eq, reduceCtorEq, Bool.false_eq_true, ↓reduceIte, Nat.zero_mod,
       Nat.sub_zero, Nat.mod_self, Nat.mul_zero, Nat.add_zero, ← Nat.div_div_eq_div_mul, hmod, hdiv]
-    simp only [Nat.div_div_eq_div_mul, Nat.reduceMul]
+    simp only [Nat.div_div_eq_div_mul, Nat.reduceMul, Nat.reduceDiv]
     congr 1
     omega
+
+/-- The audit reads a descriptor's fields as nvgpu-lean's `wgmma` decoder does. -/
+theorem decode_smem_matrix_desc_spec (d : Std.U64) :
+    codegen.ir.decode_smem_matrix_desc d ⦃ r =>
+      (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).start = r.start.val ∧
+      (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).lbo = r.lbo.val ∧
+      (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).sbo = r.sbo.val ∧
+      (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).swizzle = nvSwizzle r.swizzle ⦄ := by
+  unfold codegen.ir.decode_smem_matrix_desc
+  step*
+
+/-- The audit reads M, N and the majors of a `tcgen05.mma` instruction descriptor as nvgpu-lean's decoders do. -/
+theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
+    codegen.ir.decode_tcgen05_idesc d scaled ⦃ r =>
+      (if scaled then (d.val >>> 27 % 2 ^ 2) <<< 7 else (NV.Async.Tcgen05.IDesc.decode d.val).m) = r.m.val ∧
+      (NV.Async.Tcgen05.IDesc.decode d.val).n = r.n.val ∧
+      (NV.Async.Tcgen05.IDesc.decode d.val).transA = r.a_mn_major ∧
+      (NV.Async.Tcgen05.IDesc.decode d.val).transB = r.b_mn_major ⦄ := by
+  unfold codegen.ir.decode_tcgen05_idesc
+  step*
 
 end Rime.Ptx
