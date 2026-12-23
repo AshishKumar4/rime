@@ -165,19 +165,15 @@ fn gemm_work(
     })
 }
 
-/// Predicted seconds of a dense launch of `plan`, which `facts`' planner derived for `req`. `None` for the
-/// kinds whose rows are routed or split, which `gemm_work` does not describe.
-pub fn gemm_plan_seconds(
+fn gemm_launch_geometry(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
-) -> Result<Option<f64>, GemmPlanError> {
+) -> Option<(Work, (i64, i64, u32, u32))> {
     if req.kind != GemmKernelKind::Dense {
-        return Ok(None);
+        return None;
     }
-    let Some(work) = gemm_work(req, plan, facts.family) else {
-        return Ok(None);
-    };
+    let work = gemm_work(req, plan, facts.family)?;
     let programs = i64::from(req.m.div_ceil(plan.tile_m))
         * i64::from(req.n.div_ceil(plan.tile_n))
         * i64::from(plan.splits.max(1))
@@ -185,21 +181,45 @@ pub fn gemm_plan_seconds(
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let resident = i64::from(by_threads.min(by_memory).max(1));
-    let launch = (programs, resident, plan.threads_per_block, plan.smem_bytes);
+    Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
+}
+
+/// Predicted seconds of a dense launch of `plan`, which `facts`' planner derived for `req`. `None` for the
+/// kinds whose rows are routed or split, which `gemm_work` does not describe.
+pub fn gemm_plan_seconds(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, GemmPlanError> {
+    let Some((work, launch)) = gemm_launch_geometry(req, plan, facts) else {
+        return Ok(None);
+    };
     quoted(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
 }
 
-/// `req` with the tile whose plan has the lowest price, of those the planner allows. Sides that `req` states stay, and at
-/// the same price so does the planner's own tile, which is also the answer for kinds that have no price. The planner's
-/// error stands only where no tile is legal.
+/// Within-group candidate rank key (lower is better) for a dense launch of `plan`.
+pub fn gemm_plan_rank_key(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, GemmPlanError> {
+    let Some((work, launch)) = gemm_launch_geometry(req, plan, facts) else {
+        return Ok(None);
+    };
+    ranked(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
+}
+
+/// `req` with the tile whose plan has the lowest rank key, of those the planner allows. Sides that `req` states stay, and
+/// at the same rank key so does the planner's own tile, which is also the answer for kinds that have no price. The
+/// planner's error stands only where no tile is legal.
 pub fn cheapest_gemm_request(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
 ) -> Result<GemmPlanRequest, GemmPlanError> {
     let own = derive_gemm_plan(req, *facts);
     let mut least = match &own {
-        Ok(plan) => match gemm_plan_seconds(&req, plan, facts)? {
-            Some(price) => price,
+        Ok(plan) => match gemm_plan_rank_key(&req, plan, facts)? {
+            Some(key) => key,
             None => return Ok(req),
         },
         Err(_) => f64::INFINITY,
@@ -229,9 +249,9 @@ pub fn cheapest_gemm_request(
                     ..req
                 };
                 let Ok(plan) = derive_gemm_plan(asked, *facts) else { continue };
-                let price = gemm_plan_seconds(&asked, &plan, facts)?;
-                if let Some(price) = price.filter(|price| *price < least) {
-                    (least, best) = (price, Ok(asked));
+                let key = gemm_plan_rank_key(&asked, &plan, facts)?;
+                if let Some(key) = key.filter(|key| *key < least) {
+                    (least, best) = (key, Ok(asked));
                 }
             }
         }
@@ -318,19 +338,15 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     Some(work)
 }
 
-/// Predicted seconds of a prefill forward launch of `plan`, which `facts`' planner derived for `req`. `None` for the other
-/// kinds, which `attention_work` does not describe.
-pub fn attention_plan_seconds(
+fn attention_launch_geometry(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
-) -> Result<Option<f64>, AttentionPlanError> {
+) -> Option<(Work, (i64, i64, u32, u32))> {
     if req.kind != AttentionScheduleKind::PrefillForward {
-        return Ok(None);
+        return None;
     }
-    let Some(work) = attention_work(req, plan) else {
-        return Ok(None);
-    };
+    let work = attention_work(req, plan)?;
     let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
         * i64::from(req.batch)
         * i64::from(req.num_q_heads)
@@ -339,21 +355,45 @@ pub fn attention_plan_seconds(
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
     let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
-    let launch = (programs, resident, plan.threads_per_block, plan.smem_bytes);
+    Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
+}
+
+/// Predicted seconds of a prefill forward launch of `plan`, which `facts`' planner derived for `req`. `None` for the other
+/// kinds, which `attention_work` does not describe.
+pub fn attention_plan_seconds(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry(req, plan, facts) else {
+        return Ok(None);
+    };
     quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
 }
 
-/// `req` with the prefill forward tile whose plan has the lowest price, of those the planner allows. What `req` states
-/// stays, and at the same price so does the planner's own tile, which is also the answer for the kinds that have no price.
-/// The planner's error stands only where no tile is legal.
+/// Within-group candidate rank key (lower is better) for a prefill forward launch of `plan`.
+pub fn attention_plan_rank_key(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry(req, plan, facts) else {
+        return Ok(None);
+    };
+    ranked(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+}
+
+/// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
+/// stays, and at the same rank key so does the planner's own tile, which is also the answer for the kinds that have no
+/// price. The planner's error stands only where no tile is legal.
 pub fn cheapest_attention_request(
     req: AttentionPlanRequest,
     facts: &NvidiaTargetFacts,
 ) -> Result<AttentionPlanRequest, AttentionPlanError> {
     let own = derive_attention_plan(req, *facts);
     let mut least = match &own {
-        Ok(plan) => match attention_plan_seconds(&req, plan, facts)? {
-            Some(price) => price,
+        Ok(plan) => match attention_plan_rank_key(&req, plan, facts)? {
+            Some(key) => key,
             None => return Ok(req),
         },
         Err(_) => f64::INFINITY,
@@ -373,8 +413,8 @@ pub fn cheapest_attention_request(
                     ..req
                 };
                 let Ok(plan) = derive_attention_plan(tile, *facts) else { break };
-                if let Some(price) = attention_plan_seconds(&tile, &plan, facts)?.filter(|price| *price < least) {
-                    (least, best) = (price, Ok(tile));
+                if let Some(key) = attention_plan_rank_key(&tile, &plan, facts)?.filter(|key| *key < least) {
+                    (least, best) = (key, Ok(tile));
                 }
                 if req.requested_stages > 0 {
                     break;
