@@ -4778,10 +4778,13 @@ private theorem raw_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
         split <;> simp only [WP.spec_ok]
     · simp only [↓reduceIte, WP.spec_ok]
 
+/-- `raw_slot_bytes` never panics: sizes that do not fit are refused. -/
 @[step]
-private theorem mma_dtype_eq_spec (a b : codegen.ir.MmaDType) :
-    codegen.ir.MmaDType.Insts.CoreCmpPartialEqMmaDType.eq a b ⦃ _ => True ⦄ := by
-  simp [codegen.ir.MmaDType.Insts.CoreCmpPartialEqMmaDType.eq, WP.spec_ok]
+private theorem raw_slot_bytes_spec (raw : codegen.gemm.plan.RawOperand) (placed : codegen.ir.MmaDType)
+    (rows tile_k : Std.U32) :
+    codegen.gemm.plan.raw_slot_bytes raw placed rows tile_k ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.raw_slot_bytes
+  step*
 
 @[step]
 private theorem gemm_raw_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)

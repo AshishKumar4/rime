@@ -762,14 +762,12 @@ pub(crate) struct ReadTile {
 
 impl ReadTile {
     /// Where `read`'s tile of `(rows, tile_k)` lies in a stage whose placed tile starts at `placed` bytes, its raw slot
-    /// at `slot`: in place where it lies as the product's elements, else in the slot.
+    /// at `slot`: in its placed tile's place where its rows fit there, else in the slot (`plan::raw_slot_bytes`).
     pub(crate) fn of(read: Stored, placed_dtype: MmaDType, tile_k: u32, (placed, slot): (u32, u32)) -> Self {
-        match read {
-            Stored::Elements(stored) if stored == placed_dtype => {
-                Self { raw: placed, row_bytes: tile_k * element_bytes(stored) }
-            }
-            stored => Self { raw: slot, row_bytes: stored.raw().row_bytes(tile_k).unwrap_or(0) },
-        }
+        let row_bytes = read.raw().row_bytes(tile_k).unwrap_or(0);
+        // In its placed tile's place where it fits there, else in its raw slot (`plan::raw_slot_bytes`).
+        let raw = if row_bytes <= tile_k * element_bytes(placed_dtype) { placed } else { slot };
+        Self { raw, row_bytes }
     }
 }
 
