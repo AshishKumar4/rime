@@ -2339,8 +2339,8 @@ def codegen_emit_attention_ptx(
     rope_span: Literal["leading", "trailing"] = "leading",
     rope_rows: bool = False,
     prologue_order: Literal["norm_rope", "rope_norm"] = "norm_rope",
-    query_rope: bool = False,
-    key_rope: bool = False,
+    query_rope: bool | None = None,
+    key_rope: bool | None = None,
     keeps_prologued: bool = False,
     deterministic: bool = False,
 ) -> GeneratedKernelDict: ...

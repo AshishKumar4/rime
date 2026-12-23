@@ -476,62 +476,71 @@ const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-/// A decode's, split or direct: the cache (its pages, rows the batch rows choose, values in the keys), and on the
-/// prefill forward the surface `rime.attention` takes (`stage4_families::decode_on_forward`); a direct call takes no
-/// splits nor `seq_kv`, which the bridge leaves unconsumed and refuses.
-const ATTENTION_DECODE_ATTRS: &[AttrSpec] = &[
-    req_str("mask", MASK_NAMES),
-    opt_u32_inferred("window_size"),
-    req_f64("scale"),
-    opt_bool("softcap", false),
-    opt_f64_none("softcap_val"),
-    opt_u32("page_size", 0),
-    opt_bool("kv_head_major_pages", false),
-    opt_bool("sources", false),
-    opt_bool("has_sinks", false),
-    opt_u32("requested_block_kv", 0),
-    opt_u32("requested_splits", 0),
-    opt_u32("seq_kv", 0),
-    opt_u32("value_dim", 0),
-    opt_str("values", "value", &["value", "key"]),
-    opt_str_none("kv_scales", &["token", "block32"]),
-    opt_str("layout", "bhsd", &["bhsd", "bshd"]),
-    opt_u32("heads", 0),
-    opt_bool("spans", false),
-    opt_u32("runs", 1),
-    opt_bool("ids", false),
-    opt_bool("bits", false),
-    opt_str_none("sinks", &["head", "query"]),
-    opt_str_none("initial", &["carried", "carried_values"]),
-    opt_str("grads", "all", &["all", "dq"]),
-    opt_str_none("bias", &["key", "dense", "separable", "band"]),
-    opt_bool("bias_grads", false),
-    opt_f64_none("fill"),
-    opt_f64_none("dropout"),
-    opt_bool("drop_queries", false),
-    opt_bool("drop_keys", false),
-    opt_bool("query_scales", false),
-    opt_bool("key_scales", false),
-    opt_f64_none("rounds"),
-    // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
-    // their rotations, and a deterministic backward.
-    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
-    opt_f64_none("output_scale"),
-    opt_bool("keeps_ungated", false),
-    opt_bool("query_norm", false),
-    opt_f64_none("query_norm_eps"),
-    opt_bool("key_norm", false),
-    opt_str_none("rope", &["half", "interleaved"]),
-    opt_str_none("rope_span", &["leading", "trailing"]),
-    opt_u32("rotary_dim", 0),
-    opt_bool_inferred("query_rope"),
-    opt_bool_inferred("key_rope"),
-    opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
-    opt_bool("keeps_prologued", false),
-    opt_bool("deterministic", false),
-    opt_bool("accurate", false),
-    opt_bool("uses_pdl", false),
-];
+/// The attributes of a decode on the prefill forward (`stage4_families::decode_on_forward`) or the vector kernels: the
+/// cache (its pages, rows the batch rows choose, values in the keys, codes), the surface `rime.attention` takes, and the
+/// split call's own after them.
+macro_rules! decode_attrs {
+    ($($own:expr),* $(,)?) => {
+        &[
+            req_str("mask", MASK_NAMES),
+            opt_u32_inferred("window_size"),
+            req_f64("scale"),
+            opt_bool("softcap", false),
+            opt_f64_none("softcap_val"),
+            opt_u32("page_size", 0),
+            opt_bool("kv_head_major_pages", false),
+            opt_bool("sources", false),
+            opt_bool("has_sinks", false),
+            opt_u32("requested_block_kv", 0),
+            opt_u32("value_dim", 0),
+            opt_str("values", "value", &["value", "key"]),
+            opt_str_none("kv_scales", &["token", "block32"]),
+            opt_str("layout", "bhsd", &["bhsd", "bshd"]),
+            opt_u32("heads", 0),
+            opt_bool("spans", false),
+            opt_u32("runs", 1),
+            opt_bool("ids", false),
+            opt_bool("bits", false),
+            opt_str_none("sinks", &["head", "query"]),
+            opt_str_none("initial", &["carried", "carried_values"]),
+            opt_str("grads", "all", &["all", "dq"]),
+            opt_str_none("bias", &["key", "dense", "separable", "band"]),
+            opt_bool("bias_grads", false),
+            opt_f64_none("fill"),
+            opt_f64_none("dropout"),
+            opt_bool("drop_queries", false),
+            opt_bool("drop_keys", false),
+            opt_bool("query_scales", false),
+            opt_bool("key_scales", false),
+            opt_f64_none("rounds"),
+            // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
+            // their rotations, and a deterministic backward.
+            opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+            opt_f64_none("output_scale"),
+            opt_bool("keeps_ungated", false),
+            opt_bool("query_norm", false),
+            opt_f64_none("query_norm_eps"),
+            opt_bool("key_norm", false),
+            opt_str_none("rope", &["half", "interleaved"]),
+            opt_str_none("rope_span", &["leading", "trailing"]),
+            opt_u32("rotary_dim", 0),
+            opt_bool_inferred("query_rope"),
+            opt_bool_inferred("key_rope"),
+            opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
+            opt_bool("keeps_prologued", false),
+            opt_bool("deterministic", false),
+            opt_bool("accurate", false),
+            opt_bool("uses_pdl", false),
+            $($own,)*
+        ]
+    };
+}
+
+/// A direct decode's.
+const ATTENTION_DECODE_DIRECT_ATTRS: &[AttrSpec] = decode_attrs!();
+
+/// A split decode's: its count of parts and the keys it plans them over. Its sinks and carried state are its merge's.
+const ATTENTION_DECODE_SPLIT_ATTRS: &[AttrSpec] = decode_attrs!(opt_u32("requested_splits", 0), opt_u32("seq_kv", 0));
 
 /// A merge's: the sinks and carried state it folds in, and the gate of its output.
 const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
@@ -1089,15 +1098,21 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::AttentionPrefill,
         version: COMPOSITE_VERSION,
         attrs: ATTENTION_PREFILL_ATTRS,
+        // The guards read `direction` as the bridge does (`fwd` and `bwd` its aliases; `delta` the backward's `D` alone, on
+        // its layout), and `query_rope`/`key_rope` as inferred where unset (on with a rope: the queries', and a
+        // backward's keys').
         operands: &[
             req_slot("q"),
             req_slot("k"),
             opt_slot("v", "values != key"),
-            opt_slot("dout", "direction == backward"),
-            opt_slot("lse", "direction == backward"),
-            opt_slot("lse_tail", "direction == backward && fill != none"),
-            opt_slot("d_scratch", "direction == backward"),
-            opt_slot("dq_init", "direction == backward"),
+            opt_slot("gate", "gate != none"),
+            opt_slot("dout", "(direction == backward || direction == bwd || direction == delta)"),
+            opt_slot("lse", "(direction == backward || direction == bwd || direction == delta)"),
+            opt_slot("lse_tail", "(direction == backward || direction == bwd || direction == delta) && fill != none"),
+            opt_slot("d_scratch", "(direction == backward || direction == bwd || direction == delta)"),
+            opt_slot("dq_init", "(direction == backward || direction == bwd || direction == delta)"),
+            opt_slot("turns_init", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
+            opt_slot("ticket_init", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
             opt_slot("span_starts", "spans"),
             opt_slot("span_ends", "spans"),
             opt_slot("span_q_ids", "spans && ids"),
@@ -1113,19 +1128,30 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dropout_keys", "dropout != none && drop_keys"),
             opt_slot("query_scales", "query_scales"),
             opt_slot("key_scales", "key_scales"),
-            opt_slot("sinks", "direction == forward && sinks != none"),
-            opt_slot("initial_m", "direction == forward && initial != none"),
-            opt_slot("initial_l", "direction == forward && initial != none"),
-            opt_slot("initial_o", "direction == forward && initial == carried_values"),
-            opt_slot("dbias_init", "direction == backward && bias_grads"),
-            opt_slot("dbias_k_init", "direction == backward && bias_grads && bias == separable"),
+            opt_slot("sinks", "(direction == forward || direction == fwd) && sinks != none"),
+            opt_slot("initial_m", "(direction == forward || direction == fwd) && initial != none"),
+            opt_slot("initial_l", "(direction == forward || direction == fwd) && initial != none"),
+            opt_slot("initial_o", "(direction == forward || direction == fwd) && initial == carried_values"),
+            opt_slot("query_norm", "(direction == forward || direction == fwd) && query_norm"),
+            opt_slot("query_cos", "rope != none && query_rope != false"),
+            opt_slot("query_sin", "rope != none && query_rope != false"),
+            opt_slot("key_cos", "(direction == backward || direction == bwd) && rope != none && key_rope != false"),
+            opt_slot("key_sin", "(direction == backward || direction == bwd) && rope != none && key_rope != false"),
+            opt_slot("dbias_init", "(direction == backward || direction == bwd) && bias_grads"),
+            opt_slot("dbias_k_init", "(direction == backward || direction == bwd) && bias_grads && bias == separable"),
         ],
         results: &[
             req_slot("out_or_dq"),
-            opt_slot("lse_or_dk", "direction == forward || grads != dq"),
-            opt_slot("dv_or_lse_tail", "(direction == forward && fill != none) || (direction == backward && grads != dq)"),
-            opt_slot("dbias", "direction == backward && bias_grads"),
-            opt_slot("dbias_k", "direction == backward && bias_grads && bias == separable"),
+            opt_slot("lse_or_dk", "(direction == forward || direction == fwd) || (direction == backward || direction == bwd) && grads != dq"),
+            opt_slot("dv_or_lse_tail", "(direction == forward || direction == fwd) && fill != none || (direction == backward || direction == bwd) && grads != dq"),
+            opt_slot("ungated", "(direction == forward || direction == fwd) && keeps_ungated"),
+            opt_slot("q_prologued", "(direction == forward || direction == fwd) && keeps_prologued"),
+            opt_slot("dout_ungated", "direction == delta && gate != none"),
+            opt_slot("dgate", "direction == delta && gate != none"),
+            opt_slot("turns", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
+            opt_slot("ticket", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
+            opt_slot("dbias", "(direction == backward || direction == bwd) && bias_grads"),
+            opt_slot("dbias_k", "(direction == backward || direction == bwd) && bias_grads && bias == separable"),
         ],
     },
     CompositeSchema {
@@ -1146,14 +1172,22 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
-        attrs: ATTENTION_DECODE_ATTRS,
+        attrs: ATTENTION_DECODE_SPLIT_ATTRS,
         operands: &[
             req_slot("q"),
             req_slot("k"),
-            req_slot("v"),
+            opt_slot("v", "values != key"),
+            opt_slot("span_starts", "spans"),
+            opt_slot("span_ends", "spans"),
+            opt_slot("query_ids", "spans && ids"),
+            opt_slot("key_ids", "spans && ids"),
+            opt_slot("key_bits", "spans && bits"),
             req_slot("kv_lens"),
             opt_slot("page_table", "page_size > 0"),
-            opt_slot("sinks", "has_sinks"),
+            opt_slot("sources", "sources"),
+            opt_slot("query_norm", "query_norm"),
+            opt_slot("query_cos", "rope && query_rope"),
+            opt_slot("query_sin", "rope && query_rope"),
         ],
         results: &[req_slot("partial_o"), req_slot("partial_lse")],
     },
@@ -1162,23 +1196,49 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
         attrs: ATTENTION_DECODE_MERGE_ATTRS,
-        operands: &[req_slot("partial_o"), req_slot("partial_lse")],
+        operands: &[
+            req_slot("partial_o"),
+            req_slot("partial_lse"),
+            opt_slot("sinks", "sinks"),
+            opt_slot("carried_m", "initial"),
+            opt_slot("carried_l", "initial"),
+            opt_slot("carried_acc", "initial == carried_values"),
+            opt_slot("gate", "gate"),
+        ],
         results: &[req_slot("out"), req_slot("lse")],
     },
     CompositeSchema {
         name: COMPOSITE_ATTENTION_DECODE_DIRECT,
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
-        attrs: ATTENTION_DECODE_ATTRS,
+        attrs: ATTENTION_DECODE_DIRECT_ATTRS,
         operands: &[
             req_slot("q"),
             req_slot("k"),
-            req_slot("v"),
+            opt_slot("v", "values != key"),
+            opt_slot("gate", "gate"),
+            opt_slot("span_starts", "spans"),
+            opt_slot("span_ends", "spans"),
+            opt_slot("query_ids", "spans && ids"),
+            opt_slot("key_ids", "spans && ids"),
+            opt_slot("key_bits", "spans && bits"),
             req_slot("kv_lens"),
             opt_slot("page_table", "page_size > 0"),
-            opt_slot("sinks", "has_sinks"),
+            opt_slot("sources", "sources"),
+            opt_slot("sinks", "sinks || has_sinks"),
+            opt_slot("carried_m", "initial"),
+            opt_slot("carried_l", "initial"),
+            opt_slot("carried_acc", "initial == carried_values"),
+            opt_slot("query_norm", "query_norm"),
+            opt_slot("query_cos", "rope && query_rope"),
+            opt_slot("query_sin", "rope && query_rope"),
         ],
-        results: &[req_slot("out"), req_slot("lse")],
+        results: &[
+            req_slot("out"),
+            req_slot("lse"),
+            opt_slot("ungated", "keeps_ungated"),
+            opt_slot("q_prologued", "keeps_prologued"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_QSA_ATTENTION_FWD,
@@ -1654,6 +1714,7 @@ mod tests {
                 return match vals.get(k).and_then(|v| v.as_ref()) {
                     None => want != "none",
                     Some(AttrValue::Str(s)) => s != want,
+                    Some(AttrValue::Bool(b)) => b.to_string() != want,
                     Some(AttrValue::F64(_)) => want == "none",
                     other => panic!("unexpected != {atom}: {other:?}"),
                 };
@@ -1916,6 +1977,52 @@ mod tests {
                 td(Dtype::F32, &[1, 4, 128]),
                 td(Dtype::F32, &[1, 4, 128]),
             ],
+        );
+        // A forward by its alias, gated and prologued, keeping both; and a backward's `D` alone.
+        let attention = |direction: &str, more: &[(&str, AttrValue)]| -> Vec<(String, AttrValue)> {
+            let mut attrs: Vec<(String, AttrValue)> = vec![
+                ("direction".into(), AttrValue::Str(direction.into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("heads".into(), AttrValue::I64(4)),
+            ];
+            attrs.extend(more.iter().map(|(k, v)| ((*k).to_string(), v.clone())));
+            attrs
+        };
+        let rows = |dtype: Dtype| td(dtype, &[4, 128, 64]);
+        check_admitted(
+            COMPOSITE_ATTENTION,
+            attention("fwd", &[
+                ("gate", AttrValue::Str("sigmoid".into())),
+                ("keeps_ungated", AttrValue::Bool(true)),
+                ("query_norm", AttrValue::Bool(true)),
+                ("rope", AttrValue::Str("half".into())),
+                ("keeps_prologued", AttrValue::Bool(true)),
+            ]),
+            vec![
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                td(Dtype::F32, &[64]),
+                td(Dtype::F32, &[1, 128, 32]),
+                td(Dtype::F32, &[1, 128, 32]),
+            ],
+            vec![rows(Dtype::F32), td(Dtype::F32, &[4, 128]), rows(Dtype::F32), rows(Dtype::Bf16)],
+        );
+        check_admitted(
+            COMPOSITE_ATTENTION,
+            attention("delta", &[]),
+            vec![
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                td(Dtype::F32, &[4, 128]),
+                rows(Dtype::F32),
+                td(Dtype::F32, &[4, 128]),
+            ],
+            vec![td(Dtype::F32, &[4, 128])],
         );
     }
 }

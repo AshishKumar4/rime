@@ -498,15 +498,16 @@ pub fn emit_subwarp_max_u32(
 
 /// Emits warp-butterfly + shared-memory cross-warp reduction of `val_reg` into `out_reg`
 /// (broadcast to every thread in the CTA via `smem_base + slot_offset`), with WAR-safe barrier.
-pub fn emit_block_reduce_f32(
+fn emit_block_reduce_f32_inner(
     body: &mut Vec<String>,
-    val_reg: &str,
-    out_reg: &str,
+    regs: (&str, &str),
     op: ReduceOp,
     warps: u32,
     slot_offset: u32,
     tag: &str,
+    trailing_barrier: bool,
 ) {
+    let (val_reg, out_reg) = regs;
     let op_inst = op.inst();
     let identity_hex = op.identity_hex();
     emit_warp_reduce_f32(body, val_reg, out_reg, op);
@@ -519,8 +520,6 @@ pub fn emit_block_reduce_f32(
         body.push(format!("L_{tag}_skip_sstore:"));
         body.push("bar.sync 0;".into());
 
-        body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-        body.push(format!("@!%p_w0 bra L_{tag}_after_w0;"));
         body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
         body.push(format!("mov.f32 %f_wacc, {identity_hex};"));
         body.push(format!("@!%p_inw bra L_{tag}_skip_wload;"));
@@ -539,19 +538,49 @@ pub fn emit_block_reduce_f32(
                 body.push(format!("{op_inst} %f_wacc, %f_wacc, %f_shfl;"));
             }
         }
-        body.push(format!("@!%p_lane0 bra L_{tag}_after_w0;"));
-        body.push(format!("add.u32 %r_saddr, %r_smem_base, {slot_offset};"));
-        body.push("st.shared.f32 [%r_saddr], %f_wacc;".into());
-        body.push(format!("L_{tag}_after_w0:"));
-        body.push("bar.sync 0;".into());
-        body.push(format!("add.u32 %r_saddr, %r_smem_base, {slot_offset};"));
-        body.push(format!("ld.shared.f32 {out_reg}, [%r_saddr];"));
-        body.push("bar.sync 0;".into());
+        if warp_pow2 < 32 {
+            body.push("mov.b32 %b_shfl_in, %f_wacc;".into());
+            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+            body.push(format!("mov.b32 {out_reg}, %b_shfl_out;"));
+        } else {
+            body.push(format!("mov.f32 {out_reg}, %f_wacc;"));
+        }
+        if trailing_barrier {
+            body.push("bar.sync 0;".into());
+        }
     } else {
         // `shfl.sync` carries no SMEM ordering; emit `bar.warp.sync` so cross-lane SMEM
         // ownership changes (e.g. v4 staging -> scalar cvar/FP8 pass) are ordered on Volta+.
         body.push("bar.warp.sync 0xffffffff;".into());
     }
+}
+
+/// Emits a warp-level butterfly reduction followed by cross-warp reduction across all warps,
+/// ending with a barrier so callers may reuse `slot_offset` immediately.
+pub fn emit_block_reduce_f32(
+    body: &mut Vec<String>,
+    val_reg: &str,
+    out_reg: &str,
+    op: ReduceOp,
+    warps: u32,
+    slot_offset: u32,
+    tag: &str,
+) {
+    emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, true);
+}
+
+/// One-barrier variant of `emit_block_reduce_f32` when the caller's next shared-memory write
+/// targets a disjoint slot.
+pub fn emit_block_reduce_f32_disjoint(
+    body: &mut Vec<String>,
+    val_reg: &str,
+    out_reg: &str,
+    op: ReduceOp,
+    warps: u32,
+    slot_offset: u32,
+    tag: &str,
+) {
+    emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, false);
 }
 
 /// Emits Blackwell 128×4 block-scale tile byte offset (`mosaic_sm100.scale_tile_place`):
@@ -688,17 +717,17 @@ pub fn emit_f32_order_key_u32(body: &mut Vec<String>, dst_u32: &str, src_f32: &s
     body.push(format!("selp.u32 {dst_u32}, 0xffffffff, {dst_u32}, %p_ok_nan;"));
 }
 
-/// Emits 5-step warp butterfly argmax over `(key_reg: u32, idx_reg: u32)` with deterministic
-/// lowest-index tie breaking (`(k1 > k2) || (k1 == k2 && i1 < i2)`).
-/// Uses scratch `%b_shfl_in`, `%b_shfl_out`, `%p_gt`, `%p_eq`, `%p_lti`.
-pub fn emit_warp_argmax_key_idx(
+fn emit_warp_argmax_inner(
     body: &mut Vec<String>,
-    key_reg: &str,
-    idx_reg: &str,
-    peer_key_reg: &str,
-    peer_idx_reg: &str,
+    key_idx: (&str, &str),
+    peer_key_idx: (&str, &str),
+    payload: Option<(&str, &str)>,
+    deltas: &[u32],
+    broadcast_lane0: bool,
 ) {
-    for delta in [16u32, 8, 4, 2, 1] {
+    let (key_reg, idx_reg) = key_idx;
+    let (peer_key_reg, peer_idx_reg) = peer_key_idx;
+    for &delta in deltas {
         body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
         body.push(format!(
             "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
@@ -709,6 +738,13 @@ pub fn emit_warp_argmax_key_idx(
             "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
         ));
         body.push(format!("mov.b32 {peer_idx_reg}, %b_shfl_out;"));
+        if let Some((val_reg, peer_val_reg)) = payload {
+            body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
+            body.push(format!(
+                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+            ));
+            body.push(format!("mov.b32 {peer_val_reg}, %b_shfl_out;"));
+        }
         body.push(format!("setp.gt.u32 %p_gt, {peer_key_reg}, {key_reg};"));
         body.push(format!("setp.eq.u32 %p_eq, {peer_key_reg}, {key_reg};"));
         body.push(format!("setp.lt.u32 %p_lti, {peer_idx_reg}, {idx_reg};"));
@@ -716,7 +752,64 @@ pub fn emit_warp_argmax_key_idx(
         body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
         body.push(format!("selp.u32 {key_reg}, {peer_key_reg}, {key_reg}, %p_gt;"));
         body.push(format!("selp.u32 {idx_reg}, {peer_idx_reg}, {idx_reg}, %p_gt;"));
+        if let Some((val_reg, peer_val_reg)) = payload {
+            body.push(format!("selp.f32 {val_reg}, {peer_val_reg}, {val_reg}, %p_gt;"));
+        }
     }
+    if broadcast_lane0 {
+        body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+        body.push(format!("mov.b32 {key_reg}, %b_shfl_out;"));
+        body.push(format!("mov.b32 %b_shfl_in, {idx_reg};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+        body.push(format!("mov.b32 {idx_reg}, %b_shfl_out;"));
+        if let Some((val_reg, _)) = payload {
+            body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
+            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+            body.push(format!("mov.b32 {val_reg}, %b_shfl_out;"));
+        }
+    }
+}
+
+/// Emits 5-step warp butterfly argmax over `(key_reg: u32, idx_reg: u32)` with deterministic
+/// lowest-index tie breaking (`(k1 > k2) || (k1 == k2 && i1 < i2)`).
+/// Uses scratch `%b_shfl_in`, `%b_shfl_out`, `%p_gt`, `%p_eq`, `%p_lti`.
+pub fn emit_warp_argmax_key_idx(
+    body: &mut Vec<String>,
+    key_reg: &str,
+    idx_reg: &str,
+    peer_key_reg: &str,
+    peer_idx_reg: &str,
+) {
+    emit_warp_argmax_inner(
+        body,
+        (key_reg, idx_reg),
+        (peer_key_reg, peer_idx_reg),
+        None,
+        &[16, 8, 4, 2, 1],
+        false,
+    );
+}
+
+/// Emits warp butterfly argmax over `(key_reg: u32, idx_reg: u32, val_reg: f32)` across the given
+/// power-of-two butterfly `deltas`, carrying the winning float payload alongside `(key, idx)`.
+/// When `broadcast_lane0` is true (e.g. `deltas` covers only `0..warp_pow2 < 32`), broadcasts lane
+/// 0's winning triple to all 32 lanes via `shfl.sync.idx.b32`.
+pub fn emit_warp_argmax_key_idx_val(
+    body: &mut Vec<String>,
+    cur: (&str, &str, &str),
+    peer: (&str, &str, &str),
+    deltas: &[u32],
+    broadcast_lane0: bool,
+) {
+    emit_warp_argmax_inner(
+        body,
+        (cur.0, cur.1),
+        (peer.0, peer.1),
+        Some((cur.2, peer.2)),
+        deltas,
+        broadcast_lane0,
+    );
 }
 
 /// Emission-free ISA plan, launch shape, PTX parameter signature, and formal launch ABI shared
