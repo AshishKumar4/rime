@@ -534,11 +534,13 @@ fn row_launch_work(
             let elem = f64::from(spec.io_dtype.element_bytes());
             let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
             let is_gated = spec.gate_form.is_gated();
+            let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
             let red_count = if is_ln { 2.0 } else { 1.0 };
             if !backward {
                 let out_elem = match spec.epilogue {
                     RowNormEpilogue::Plain => elem,
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1.0,
+                    RowNormEpilogue::StatsOnly => 0.0,
                 };
                 let res_reads = match spec.residual {
                     ResidualMode::None => 0.0,
@@ -557,9 +559,13 @@ fn row_launch_work(
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
                     + r * if is_ln { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
-                let reread = match base.cache_tier {
-                    RowCacheTier::Streaming => elems * elem * if spec.gate_form.is_gate_first() { 2.0 } else { 1.0 },
-                    RowCacheTier::SmemStaged { .. } => 0.0,
+                let reread = if is_stats_only {
+                    0.0
+                } else {
+                    match base.cache_tier {
+                        RowCacheTier::Streaming => elems * elem * if spec.gate_form.is_gate_first() { 2.0 } else { 1.0 },
+                        RowCacheTier::SmemStaged { .. } => 0.0,
+                    }
                 };
                 let l2_bytes = device_bytes + reread + if spec.has_weight { elems * elem } else { 0.0 };
                 let stage_traffic = match base.cache_tier {
@@ -605,8 +611,8 @@ fn row_launch_work(
                     i64::from(rows)
                 };
                 let has_inject = matches!(spec.residual, ResidualMode::Injected);
-                let reads = 2.0 * elems * elem
-                    + r * if is_ln { 8.0 } else { 4.0 }
+                let reads = (if is_stats_only { 1.0 } else { 2.0 }) * elems * elem
+                    + r * if is_ln || is_stats_only { 8.0 } else { 4.0 }
                     + if spec.has_weight { f64::from(spec.weight_period) * c * elem } else { 0.0 }
                     + if is_gated { elems * elem } else { 0.0 }
                     + if spec.has_stream_cotangent { elems * elem } else { 0.0 }
@@ -628,8 +634,12 @@ fn row_launch_work(
                     + partial_gmem;
                 let device_bytes = reads + writes;
                 let l2_bytes = device_bytes
-                    + (2.0 + f64::from(u8::from(is_gated)) + f64::from(u8::from(spec.has_weight))) * elems * elem;
-                let passes = red_count + f64::from(u8::from(has_inject));
+                    + if is_stats_only {
+                        0.0
+                    } else {
+                        (2.0 + f64::from(u8::from(is_gated)) + f64::from(u8::from(spec.has_weight))) * elems * elem
+                    };
+                let passes = (if is_stats_only { 0.0 } else { red_count }) + f64::from(u8::from(has_inject));
                 let work = Work {
                     device_bytes,
                     l2_bytes,

@@ -3452,4 +3452,225 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn row_norm_stats_only_fwd_and_bwd_match_f64_reference() {
+        // Row 19640: StatsOnly emits per-stream `inv_rms` (and `stream` when residual != None)
+        // without materializing normed output; backward consumes `inv_rms` and `d_inv_rms`.
+        let rows = 8usize;
+        let cols = 64usize;
+        let group = 4u32;
+        let eps = 1e-6f32;
+
+        // 1. Injected residual seam (GatedResidual hc_norm shape): (x, branch, inject) -> (stream, inv_rms).
+        let fwd_inj = emit_row_norm_fwd_ptx(RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Injected,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: group,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        assert_eq!(fwd_inj.formal_abi.ret_specs.len(), 2);
+
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 29 + 7) % 61) as f32 - 30.0) * 0.05)))
+            .collect();
+        let branch: Vec<f32> = (0..(rows / group as usize) * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 19 + 3) % 43) as f32 - 21.0) * 0.04)))
+            .collect();
+        let inject: Vec<f32> = (0..rows).map(|r| 0.25 + 0.1 * (r as f32)).collect();
+        let res_fwd = run_ptx_grid(
+            &fwd_inj.ptx_text,
+            [rows as u32, 1],
+            fwd_inj.threads_per_block,
+            fwd_inj.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stream", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_branch", ParamVal::Buf(3)),
+                ("p_inject", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![
+                bf16_bytes(&x),
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * 4],
+                bf16_bytes(&branch),
+                f32_bytes(&inject),
+            ],
+        );
+        let got_stream = read_bf16s(&res_fwd.buffers[1]);
+        let got_inv = read_f32s(&res_fwd.buffers[2]);
+
+        let mut ref_stream = vec![0.0f64; rows * cols];
+        let mut ref_inv = vec![0.0f64; rows];
+        for r in 0..rows {
+            let b = r / group as usize;
+            let mut sum_sq = 0.0f64;
+            for c in 0..cols {
+                let s = (x[r * cols + c] as f64) + (inject[r] as f64) * (branch[b * cols + c] as f64);
+                ref_stream[r * cols + c] = s;
+                let s_bf16 = bf16_to_f32(f32_to_bf16(s as f32)) as f64;
+                assert!(
+                    (got_stream[r * cols + c] as f64 - s_bf16).abs() <= 1e-2,
+                    "stream[{r},{c}] mismatch"
+                );
+                sum_sq += s * s;
+            }
+            ref_inv[r] = 1.0 / (sum_sq / (cols as f64) + eps as f64).sqrt();
+            assert!(
+                (got_inv[r] as f64 - ref_inv[r]).abs() <= 2e-2 * ref_inv[r],
+                "inv_rms[{r}] mismatch: got {} exp {}",
+                got_inv[r],
+                ref_inv[r]
+            );
+        }
+
+        // 2. StatsOnly backward with d_stream + injected branch -> (dx, dinject).
+        let bwd_inj = emit_row_norm_bwd_ptx(RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Injected,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: group,
+            has_stream_cotangent: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        let d_inv: Vec<f32> = (0..rows).map(|r| -0.7 + 0.23 * (r as f32)).collect();
+        let d_stream: Vec<f32> = (0..rows * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 5) % 53) as f32 - 26.0) * 0.03)))
+            .collect();
+        let res_bwd = run_ptx_grid(
+            &bwd_inj.ptx_text,
+            [rows as u32, 1],
+            bwd_inj.threads_per_block,
+            bwd_inj.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_dy", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_ds", ParamVal::Buf(3)),
+                ("p_branch", ParamVal::Buf(4)),
+                ("p_dx", ParamVal::Buf(5)),
+                ("p_dinject", ParamVal::Buf(6)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                res_fwd.buffers[1].clone(),
+                f32_bytes(&d_inv),
+                res_fwd.buffers[2].clone(),
+                bf16_bytes(&d_stream),
+                bf16_bytes(&branch),
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * 4],
+            ],
+        );
+        let got_dx = read_bf16s(&res_bwd.buffers[5]);
+        let got_dinj = read_f32s(&res_bwd.buffers[6]);
+        for r in 0..rows {
+            let b = r / group as usize;
+            let inv = got_inv[r] as f64;
+            let coeff = -(inv * inv * inv / (cols as f64)) * (d_inv[r] as f64);
+            let mut exp_dinj = 0.0f64;
+            for c in 0..cols {
+                let exp_dx = (d_stream[r * cols + c] as f64) + coeff * (got_stream[r * cols + c] as f64);
+                assert!(
+                    (got_dx[r * cols + c] as f64 - exp_dx).abs() <= 2e-2 * exp_dx.abs().max(1.0),
+                    "dx[{r},{c}] mismatch: got {} exp {exp_dx}",
+                    got_dx[r * cols + c]
+                );
+                exp_dinj += exp_dx * (branch[b * cols + c] as f64);
+            }
+            assert!(
+                (got_dinj[r] as f64 - exp_dinj).abs() <= 3e-2 * exp_dinj.abs().max(1.0),
+                "dinject[{r}] mismatch: got {} exp {exp_dinj}",
+                got_dinj[r]
+            );
+        }
+
+        // 3. ResidualMode::None returns only `(inv_rms,)` and rejects invalid weight/layernorm combos.
+        let fwd_plain = emit_row_norm_fwd_ptx(RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        assert_eq!(fwd_plain.formal_abi.ret_specs.len(), 1);
+        assert!(emit_row_norm_fwd_ptx(RowNormSpec {
+            has_weight: true,
+            ..RowNormSpec {
+                target_sm: TargetSm::Sm103a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::Bf16,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::StatsOnly,
+                has_weight: false,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: cols as u32,
+            }
+        }).is_err());
+    }
 }

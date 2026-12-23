@@ -1247,6 +1247,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     let epi = match epilogue {
         "plain" => RowNormEpilogue::Plain,
         "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
+        "stats_only" => RowNormEpilogue::StatsOnly,
         other => return Err(val_err(format!("unknown RowNormEpilogue {other:?}"))),
     };
     let spec = RowNormSpec {
