@@ -2755,7 +2755,8 @@ mod tests {
             false,
         );
         assert!(gemv1.use_pdl);
-        assert_eq!(gemv1.grid_dims, [16, 4, 1]);
+        // On the tensor cores: a gated pair's 32 output columns a block (64 of W's rows), its 4 rows one block of 16.
+        assert_eq!(gemv1.grid_dims, [8, 1, 1]);
         assert_eq!(
             Stage4GemmPlan::decode(&gemv1_plan.backend_config)
                 .unwrap()
