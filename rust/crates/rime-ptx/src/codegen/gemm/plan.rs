@@ -2398,9 +2398,6 @@ fn gemm_stages(
     raw_bytes: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group) = tile;
-    if tile_k == 0 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     let uses_tma = loaded.a_tma;
     let scale_bytes = block_scale_smem_bytes_per_stage(req, exec_family, uses_tma, tile_n, tile_k);
     let extra_bytes = match scale_bytes.checked_add(raw_bytes) {
@@ -2417,6 +2414,9 @@ fn gemm_stages(
     } else {
         req.requested_stages
     };
+    if tile_k == 0 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let (stages, stage_bytes, smem_bytes) = gemm_ring(
         req,
         exec_family,
