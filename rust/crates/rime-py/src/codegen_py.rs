@@ -2515,9 +2515,9 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
     };
-    // A decode of a type tensor cores take runs on the prefill forward, planned as the bridge plans it.
+    // A decode the forward's tiles take runs on the prefill forward, planned as the bridge plans it.
     let on_forward = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv)
-        && decode_runs_on_forward(req.dtype);
+        && decode_runs_on_forward(facts.family, req.dtype, req.head_dim, req.value_dim);
     let plan = if on_forward { derive_decode_forward_plan(req, facts) } else { derive_attention_plan(req, facts) }
         .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);

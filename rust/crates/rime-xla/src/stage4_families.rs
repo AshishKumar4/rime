@@ -15,7 +15,7 @@ use rime_ptx::codegen::attention::{
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::NvidiaIsaFamily;
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, isa_family_for};
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
@@ -39,7 +39,7 @@ use crate::stage4_bridge::{
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -661,6 +661,8 @@ impl Stage4FamilyPlan {
                 softcap,
                 gqa_ratio,
                 swizzle,
+                kv_splits,
+                packed_heads,
                 ..
             } => {
                 let spec = AttentionCodegenSpec {
@@ -1606,10 +1608,22 @@ fn build_family_plan(
 /// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward: where tensor
 /// cores take its queries' type (`derive_decode_forward_plan`); the vector kernels take the rest.
 pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
-    matches!(
+    let decode = matches!(
         req.composite_name.as_str(),
         crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
-    ) && req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)).is_some_and(decode_runs_on_forward)
+    );
+    let head = |at: usize| req.operands.get(at).and_then(|t| t.dims.get(3)).and_then(|&d| u32::try_from(d).ok());
+    // Values in the keys are their leading columns, no wider than the keys.
+    let values_in_key = req.attrs.iter().any(|(key, value)| key == "values" && matches!(value, AttrValue::Str(s) if s == "key"));
+    let (Some(dtype), Some(head_dim), Some(value_dim), Some(family)) = (
+        req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)),
+        head(0),
+        if values_in_key { head(0) } else { head(2) },
+        check_plan_target(req).ok().and_then(|sm| isa_family_for(sm).ok()),
+    ) else {
+        return false;
+    };
+    decode && decode_runs_on_forward(family, dtype, head_dim, value_dim)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the

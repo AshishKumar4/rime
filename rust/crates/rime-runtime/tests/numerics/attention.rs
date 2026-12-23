@@ -1160,7 +1160,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 (Some(pages), _) => {
                     let (size, per_row) = (pages.size as usize, CAP / pages.size as usize);
                     let pool = B * per_row + 1;
-                    let table: Vec<i32> = (0..B * per_row).map(|j| ((j * 7 + 3) % pool) as i32).collect();
+                    let table: Vec<i32> = (0..B * per_row).map(|j| (B * per_row - j) as i32).collect();
                     let mut laid = filled(pool * size * HKV * width, 13);
                     for (row, key, head) in iproduct(B, CAP, HKV) {
                         let (page, within) = (table[row * per_row + key / size] as usize, key % size);

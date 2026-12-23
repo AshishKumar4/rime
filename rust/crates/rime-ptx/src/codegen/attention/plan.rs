@@ -458,10 +458,12 @@ fn plan_attention_decode(
     })
 }
 
-/// Whether a decode call (`DecodeDirect` or `DecodeSplitKv`) of `dtype` runs on the prefill forward over a cache, as
-/// tensor cores take its type (`derive_decode_forward_plan`); the vector kernels take the rest (`derive_attention_plan`).
-pub fn decode_runs_on_forward(dtype: MmaDType) -> bool {
+/// Whether a decode call (`DecodeDirect` or `DecodeSplitKv`) runs on the prefill forward over a cache
+/// (`derive_decode_forward_plan`): where tensor cores take its type and the forward's tiles its heads. The vector kernels
+/// (`derive_attention_plan`) take the rest: fp32, and heads past the forward's tiles (MLA's 576 and 512).
+pub fn decode_runs_on_forward(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
+        && validate_prefill_tiles(family, false, dtype, 64, 16, head_dim, value_dim, false).is_ok()
 }
 
 /// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
