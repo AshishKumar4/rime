@@ -2032,6 +2032,63 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             );
         }
 
+        // A 256-expert MoE's grouped products at a 35B lab model's widths (hidden 2048, expert width 512): the
+        // gate and up halves under SwiGLU with rows gathered by their routes, the down projection, and each
+        // matrix's gradient, in BF16 and in MXFP8, each planned once as Rime plans it and spilling nothing.
+        let moe = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 256, m: 65_536, ..base_req };
+        // Block-scaled MXFP8 multiplies on Blackwell's datacenter tensor cores alone.
+        let blackwell = matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a);
+        let moe_inputs = [
+            ("bf16", MmaDType::Bf16, GemmScaleMode::None),
+            ("mxfp8", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8),
+        ];
+        for (format, dtype, scale_mode) in moe_inputs {
+            for (label, gather_mode, epilogue, n, k) in [
+                ("gate_up", GemmGatherMode::GatheredRows, GemmEpilogue::SwigluPacked, 1024, 2048),
+                ("down", GemmGatherMode::None, GemmEpilogue::Plain, 2048, 512),
+            ] {
+                let req = GemmPlanRequest { dtype, scale_mode, gather_mode, epilogue, n, k, ..moe };
+                let spec = GroupedGemmSpec {
+                    target_sm: sm,
+                    req,
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                match emit_grouped_gmm_ptx(spec) {
+                    Ok(kernel) => {
+                        let name = kernel.module.kernels[0].name.clone();
+                        let label = format!("lab_moe_{format}_{label}");
+                        check_clean_cubin(&label, &kernel, sm, &name, ptxas, &scratch, &mut report);
+                    }
+                    Err(error) if scale_mode != GemmScaleMode::None && !blackwell => {
+                        eprintln!("[LAB MOE] {format} {label} on {sm}: {error:?}");
+                    }
+                    Err(error) => report.failures.push(format!("lab_moe_{format}_{label} ({sm}): {error:?}")),
+                }
+                let gradient = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm,
+                    gather_mode: GemmGatherMode::None,
+                    epilogue: GemmEpilogue::Plain,
+                    output_dtype: GemmOutputDType::F32,
+                    ..req
+                };
+                let spec = GroupedGemmSpec { req: gradient, ..spec };
+                match emit_grouped_tgmm_ptx(spec) {
+                    Ok(kernel) => {
+                        let name = kernel.module.kernels[0].name.clone();
+                        let label = format!("lab_moe_{format}_{label}_gradient");
+                        check_clean_cubin(&label, &kernel, sm, &name, ptxas, &scratch, &mut report);
+                    }
+                    Err(error) if scale_mode != GemmScaleMode::None && !blackwell => {
+                        eprintln!("[LAB MOE] {format} {label} gradient on {sm}: {error:?}");
+                    }
+                    Err(error) => report.failures.push(format!("lab_moe_{format}_{label}_gradient ({sm}): {error:?}")),
+                }
+            }
+        }
+
         if matches!(sm, TargetSm::Sm90a) {
             // Non-16-bit Hopper WGMMA (`F8E4M3` GMM/TGMM and `Tf32` LinearCe) must emit the exact
             // 3-scale-operand WGMMA form (no trailing `0, 0` transpose flags).
