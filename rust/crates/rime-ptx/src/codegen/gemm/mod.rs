@@ -8223,6 +8223,7 @@ mod tests {
                 vec![a.clone(), w.clone(), offsets, f32_bytes(&vec![999.0; (m_out * n) as usize]), f32_bytes(&sfa), f32_bytes(&sfb)],
             );
             let out = read_f32s(&res.buffers[3]);
+            eprintln!("DBG {target_sm:?} grid {grid_x} threads {} smem {} rules {:?} col0 {:?}", kernel.threads_per_block, kernel.smem_bytes, kernel.formal_abi.grid_rules, (0..m_out as usize).map(|r| out[r * n as usize]).collect::<Vec<_>>());
             for r in 0..m_out as usize {
                 let g = usize::from(r >= 10);
                 for c in 0..n as usize {

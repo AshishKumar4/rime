@@ -9,7 +9,7 @@ export DEW_REQUIRE_PTXAS=1 PYO3_PYTHON="$RUNNER_TEMP/venv/bin/python"
 status=0
 step() { echo "::group::$1"; shift; "$@" || { echo "STEP FAILED: $*"; status=1; }; echo "::endgroup::"; }
 sh tools/rust_toolchain.sh rustup component add clippy
-FILTER=blockwise_fp8_steps
+FILTER=a_grouped_gemm_promotes_blockwise_fp8_steps
 true
 if [ -n "$FILTER" ]; then
   step "focused" timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib --no-fail-fast -- "$FILTER" --nocapture
