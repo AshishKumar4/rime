@@ -5010,7 +5010,7 @@ def codegen.attention.plan.CUDA_MAX_GRID_YZ : Std.U32 := 65535#u32
 def codegen.attention.plan.CUDA_MAX_GRID_X : Std.U32 := 2147483647#u32
 
 /-- [rime_ptx::codegen::attention::plan::derive_attention_gqa_ratio]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 156:0-168:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 161:0-173:1
     Visibility: public -/
 def codegen.attention.plan.derive_attention_gqa_ratio
   (num_q_heads : Std.U32) (num_kv_heads : Std.U32) :
@@ -5040,7 +5040,7 @@ def codegen.attention.plan.derive_attention_gqa_ratio
             codegen.attention.plan.AttentionPlanError.InvalidGqaRatio)
 
 /-- [rime_ptx::codegen::attention::plan::validate_paged_kv_alignment]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 172:0-184:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 177:0-189:1
     Visibility: public -/
 def codegen.attention.plan.validate_paged_kv_alignment
   (page_size : Std.U32) (block_kv : Std.U32) :
@@ -5072,7 +5072,7 @@ def codegen.attention.plan.validate_paged_kv_alignment
 def codegen.gemm.plan.PARTS_MERGED_AT_ONCE : Std.U32 := 8#u32
 
 /-- [rime_ptx::codegen::attention::plan::derive_decode_kv_splits]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 188:0-206:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 193:0-211:1
     Visibility: public -/
 def codegen.attention.plan.derive_decode_kv_splits
   (batch : Std.U32) (num_kv_heads : Std.U32) (seq_kv : Std.U32)
@@ -5319,7 +5319,7 @@ def codegen.ir.MmaDType.is_block_scaled_fp4
   | codegen.ir.MmaDType.MxFp4 => ok true
 
 /-- [rime_ptx::codegen::attention::plan::check_attention_request]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 208:0-231:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 213:0-236:1 -/
 def codegen.attention.plan.check_attention_request
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -5396,7 +5396,7 @@ def codegen.attention.plan.check_attention_request
                   codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::overlapped_stages]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 236:0-247:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 241:0-252:1 -/
 def codegen.attention.plan.overlapped_stages
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) :
   Result Std.U32
@@ -5411,7 +5411,7 @@ def codegen.attention.plan.overlapped_stages
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 2#u32
 
 /-- [rime_ptx::codegen::attention::plan::check_decode_caps]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 249:0-276:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 254:0-281:1 -/
 def codegen.attention.plan.check_decode_caps
   (req : codegen.attention.plan.AttentionPlanRequest) :
   Result (core.result.Result Unit codegen.attention.plan.AttentionPlanError)
@@ -5597,7 +5597,7 @@ def codegen.ir.checked_align_up
         ok (some i3)
 
 /-- [rime_ptx::codegen::attention::plan::derive_decode_gqa_group_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 280:0-325:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 285:0-330:1
     Visibility: public -/
 def codegen.attention.plan.derive_decode_gqa_group_tile
   (gqa_ratio : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
@@ -5678,7 +5678,7 @@ def codegen.attention.plan.derive_decode_gqa_group_tile
                       else ok (core.result.Result.Ok (g_blk, v4))
 
 /-- [rime_ptx::codegen::attention::plan::compute_scalar_scratch_smem]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 327:0-358:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 332:0-363:1 -/
 def codegen.attention.plan.compute_scalar_scratch_smem
   (dqk_mult : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
   (max_smem_bytes : Std.U32) :
@@ -5721,7 +5721,7 @@ def codegen.attention.plan.compute_scalar_scratch_smem
             else ok (core.result.Result.Ok v4)
 
 /-- [rime_ptx::codegen::attention::plan::decode_default_block_kv]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 360:0-384:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 365:0-389:1 -/
 def codegen.attention.plan.decode_default_block_kv
   (page_size : Std.U32) (prefer_64 : Bool) : Result Std.U32 := do
   if page_size > 0#u32
@@ -5781,7 +5781,7 @@ def codegen.attention.plan.decode_default_block_kv
        else ok 32#u32
 
 /-- [rime_ptx::codegen::attention::plan::decode_merge_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 490:0-498:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 495:0-503:1
     Visibility: public -/
 def codegen.attention.plan.decode_merge_smem_bytes
   (splits : Std.U32) : Result (Option Std.U32) := do
@@ -5795,7 +5795,7 @@ def codegen.attention.plan.decode_merge_smem_bytes
     | some bytes => codegen.ir.checked_align_up bytes 16#u32
 
 /-- [rime_ptx::codegen::attention::plan::decode_splits]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 388:0-429:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 393:0-434:1 -/
 def codegen.attention.plan.decode_splits
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (block_kv : Std.U32)
@@ -5881,7 +5881,7 @@ def codegen.attention.plan.decode_splits
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_decode]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 431:0-471:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 436:0-476:1 -/
 def codegen.attention.plan.plan_attention_decode
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -6027,7 +6027,7 @@ def codegen.ir.MmaDType.tcgen05_k
   | codegen.ir.MmaDType.MxFp4 => ok 64#u32
 
 /-- [rime_ptx::codegen::attention::plan::warpgroups_hold]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1302:0-1308:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1307:0-1313:1 -/
 def codegen.attention.plan.warpgroups_hold
   (is_hopper : Bool) (is_bwd : Bool) (rows : Std.U32) : Result Bool := do
   if rows = 64#u32
@@ -6040,7 +6040,7 @@ def codegen.attention.plan.warpgroups_hold
     else ok false
 
 /-- [rime_ptx::codegen::attention::plan::blackwell_rows_hold]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1289:0-1299:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1294:0-1304:1 -/
 def codegen.attention.plan.blackwell_rows_hold
   (rows : Std.U32) (is_bwd : Bool) (uses_cta_group_2 : Bool) :
   Result Bool
@@ -6058,7 +6058,7 @@ def codegen.attention.plan.blackwell_rows_hold
            else ok false
 
 /-- [rime_ptx::codegen::attention::plan::validate_prefill_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1312:37-1393:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1317:37-1398:1
     Visibility: public -/
 def codegen.attention.plan.validate_prefill_tiles
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -6423,7 +6423,7 @@ def codegen.attention.plan.validate_prefill_tiles
         codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::attention::plan::decode_runs_on_forward]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 476:0-486:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 481:0-491:1
     Visibility: public -/
 def codegen.attention.plan.decode_runs_on_forward
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -6452,7 +6452,7 @@ def codegen.attention.plan.decode_runs_on_forward
   | codegen.ir.MmaDType.MxFp4 => ok false
 
 /-- [rime_ptx::codegen::attention::plan::decode_rows]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 503:0-511:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 508:0-516:1 -/
 def codegen.attention.plan.decode_rows
   (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio : Std.U32)
   (seq_q : Std.U32) :
@@ -6484,7 +6484,7 @@ def codegen.attention.plan.decode_rows
     else ok 64#u32
 
 /-- [rime_ptx::codegen::attention::plan::decode_tile_rows]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 515:0-517:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 520:0-522:1 -/
 def codegen.attention.plan.decode_tile_rows
   (req : codegen.attention.plan.AttentionPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio : Std.U32) :
@@ -6495,7 +6495,7 @@ def codegen.attention.plan.decode_tile_rows
   else codegen.attention.plan.decode_rows family gqa_ratio req.seq_q
 
 /-- [rime_ptx::codegen::attention::plan::decode_packed_heads]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 523:4-525:5
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 528:4-530:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.attention.plan.decode_packed_heads_loop.body
@@ -6512,7 +6512,7 @@ def codegen.attention.plan.decode_packed_heads_loop.body
   else ok (done packed)
 
 /-- [rime_ptx::codegen::attention::plan::decode_packed_heads]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 523:4-525:5
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 528:4-530:5
     Visibility: public -/
 @[rust_loop]
 def codegen.attention.plan.decode_packed_heads_loop
@@ -6523,7 +6523,7 @@ def codegen.attention.plan.decode_packed_heads_loop
     packed
 
 /-- [rime_ptx::codegen::attention::plan::decode_packed_heads]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 521:0-527:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 526:0-532:1
     Visibility: public -/
 @[reducible]
 def codegen.attention.plan.decode_packed_heads
@@ -6531,7 +6531,7 @@ def codegen.attention.plan.decode_packed_heads
   codegen.attention.plan.decode_packed_heads_loop gqa_ratio rows
 
 /-- [rime_ptx::codegen::attention::plan::decode_pages_line_up]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 531:0-535:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 536:0-540:1
     Visibility: public -/
 def codegen.attention.plan.decode_pages_line_up
   (page_size : Std.U32) (block_kv : Std.U32) : Result Bool := do
@@ -6582,8 +6582,27 @@ def codegen.ir.MmaDType.checked_tile_bytes
          ok (some i4)
     else ok none
 
+/-- [rime_ptx::codegen::attention::plan::key_tile_sets]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1403:0-1409:1 -/
+def codegen.attention.plan.key_tile_sets
+  (family : codegen.legalize.NvidiaIsaFamily) (stages : Std.U32)
+  (staged : Std.U32) :
+  Result Std.U32
+  := do
+  let converts_in_step ←
+    match family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+  if converts_in_step
+  then if staged > 0#u32
+       then ok 1#u32
+       else ok stages
+  else ok stages
+
 /-- [rime_ptx::codegen::attention::plan::splits_key_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1181:0-1184:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1186:0-1189:1
     Visibility: public -/
 def codegen.attention.plan.splits_key_tile
   (block_kv : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
@@ -6604,7 +6623,7 @@ def codegen.attention.plan.splits_key_tile
   else ok false
 
 /-- [rime_ptx::codegen::attention::plan::owns_probability_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1167:0-1177:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1172:0-1182:1
     Visibility: public -/
 def codegen.attention.plan.owns_probability_tile
   (family : codegen.legalize.NvidiaIsaFamily) (block_kv : Std.U32)
@@ -6633,7 +6652,7 @@ def codegen.attention.plan.owns_probability_tile
   else ok false
 
 /-- [rime_ptx::codegen::attention::plan::checked_aligned_tile_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1093:0-1102:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1098:0-1107:1 -/
 def codegen.attention.plan.checked_aligned_tile_bytes
   (dtype : codegen.ir.MmaDType) (elems : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
@@ -6652,7 +6671,7 @@ def codegen.attention.plan.checked_aligned_tile_bytes
     | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::attention::plan::compute_prefill_smem_for_cfg]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1395:0-1524:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1411:0-1557:1 -/
 def codegen.attention.plan.compute_prefill_smem_for_cfg
   (cfg : codegen.attention.plan.PrefillTileConfig) (local_q : Std.U32)
   (local_kv : Std.U32) (local_dv : Std.U32) (pv_k : Std.U32) :
@@ -6828,50 +6847,82 @@ def codegen.attention.plan.compute_prefill_smem_for_cfg
                     ok (core.result.Result.Err
                       codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                   | some v6 =>
-                    let o7 ← lift (U32.checked_mul v6 cfg.stages)
+                    let i ←
+                      codegen.attention.plan.key_tile_sets cfg.family
+                        cfg.stages cfg.staged_key_bytes
+                    let o7 ← lift (U32.checked_mul v6 i)
                     match o7 with
                     | none =>
                       ok (core.result.Result.Err
                         codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                     | some v7 =>
-                      let o8 ← lift (U32.checked_add v7 val)
+                      let o8 ←
+                        lift (U32.checked_mul local_kv cfg.staged_key_bytes)
                       match o8 with
                       | none =>
                         ok (core.result.Result.Err
                           codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                       | some v8 =>
-                        let o9 ← lift (U32.checked_mul cfg.stages 16#u32)
+                        let o9 ← codegen.ir.checked_align_up v8 1024#u32
                         match o9 with
                         | none =>
                           ok (core.result.Result.Err
                             codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                         | some v9 =>
-                          let o10 ← lift (U32.checked_add v9 128#u32)
+                          let o10 ← lift (U32.checked_mul v9 cfg.stages)
                           match o10 with
                           | none =>
                             ok (core.result.Result.Err
                               codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                           | some v10 =>
-                            let o11 ←
-                              codegen.ir.checked_align_up v10 1024#u32
+                            let o11 ← lift (U32.checked_add v7 v10)
                             match o11 with
                             | none =>
                               ok (core.result.Result.Err
                                 codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
                             | some v11 =>
-                              let o12 ← lift (U32.checked_add v8 v11)
+                              let o12 ← lift (U32.checked_add v11 val)
                               match o12 with
                               | none =>
                                 ok (core.result.Result.Err
                                   codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                              | some v12 => ok (core.result.Result.Ok v12)
+                              | some v12 =>
+                                let o13 ←
+                                  lift (U32.checked_mul cfg.stages 16#u32)
+                                match o13 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                                | some v13 =>
+                                  let o14 ←
+                                    lift (U32.checked_add v13 128#u32)
+                                  match o14 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                                  | some v14 =>
+                                    let o15 ←
+                                      codegen.ir.checked_align_up v14 1024#u32
+                                    match o15 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                                    | some v15 =>
+                                      let o16 ←
+                                        lift (U32.checked_add v12 v15)
+                                      match o16 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+                                      | some v16 =>
+                                        ok (core.result.Result.Ok v16)
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         Std.U32 (core.convert.FromSame
         codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::backward_columns]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1191:0-1211:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1196:0-1216:1
     Visibility: public -/
 def codegen.attention.plan.backward_columns
   (block_kv : Std.U32) (head_dim : Std.U32) (value_dim : Std.U32)
@@ -6905,7 +6956,7 @@ def codegen.attention.plan.backward_columns
     else ok (some (block_kv, false))
 
 /-- [rime_ptx::codegen::attention::plan::blackwell_prefill_lookahead]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1129:0-1152:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1134:0-1157:1
     Visibility: public -/
 def codegen.attention.plan.blackwell_prefill_lookahead
   (consumers : Std.U32) (block_kv : Std.U32) (head_dim : Std.U32)
@@ -6931,7 +6982,7 @@ def codegen.attention.plan.blackwell_prefill_lookahead
                      else ok 1#u32
 
 /-- [rime_ptx::codegen::attention::plan::blackwell_prefill_consumers]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1122:0-1124:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1127:0-1129:1
     Visibility: public -/
 def codegen.attention.plan.blackwell_prefill_consumers
   (local_q : Std.U32) : Result Std.U32 := do
@@ -6940,7 +6991,7 @@ def codegen.attention.plan.blackwell_prefill_consumers
   else ok 1#u32
 
 /-- [rime_ptx::codegen::attention::plan::derive_prefill_tmem]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1216:37-1285:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1221:37-1290:1 -/
 def codegen.attention.plan.derive_prefill_tmem
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) (one_tile : Bool)
   (local_q : Std.U32) (block_kv : Std.U32) (head_dim : Std.U32)
@@ -7080,7 +7131,7 @@ def codegen.attention.plan.derive_prefill_tmem
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::attention::plan::prefill_pv_k]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1104:0-1118:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1109:0-1123:1 -/
 def codegen.attention.plan.prefill_pv_k
   (is_blackwell_dc : Bool) (is_bwd : Bool) (dtype : codegen.ir.MmaDType)
   (block_kv : Std.U32) :
@@ -7101,7 +7152,7 @@ def codegen.attention.plan.prefill_pv_k
   else ok (core.result.Result.Ok block_kv)
 
 /-- [rime_ptx::codegen::attention::plan::derive_prefill_resources]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1528:0-1585:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1561:0-1618:1
     Visibility: public -/
 def codegen.attention.plan.derive_prefill_resources
   (cfg : codegen.attention.plan.PrefillTileConfig) :
@@ -7417,7 +7468,7 @@ def codegen.attention.plan.derive_prefill_resources
         codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::attention::plan::walks_one_key_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1156:0-1162:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1161:0-1167:1
     Visibility: public -/
 def codegen.attention.plan.walks_one_key_tile
   (is_bwd : Bool) (mask : codegen.attention.AttentionMask) (block_q : Std.U32)
@@ -7438,12 +7489,12 @@ def codegen.attention.plan.walks_one_key_tile
     else ok false
 
 /-- [rime_ptx::codegen::attention::plan::try_prefill_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1587:37-1625:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1620:37-1660:1 -/
 def codegen.attention.plan.try_prefill_candidate
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
   (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
   (block_q : Std.U32) (block_kv : Std.U32) (head_dim : Std.U32)
-  (value_dim : Std.U32) (stages : Std.U32) (keeps : Bool) :
+  (value_dim : Std.U32) (stages : Std.U32) (keeps : Bool) (staged : Std.U32) :
   Result (core.result.Result codegen.attention.plan.PrefillResources
     codegen.attention.plan.AttentionPlanError)
   := do
@@ -7470,7 +7521,8 @@ def codegen.attention.plan.try_prefill_candidate
           one_tile := b,
           key_grads := true,
           query_grads := true,
-          keeps_probabilities := keeps
+          keeps_probabilities := keeps,
+          staged_key_bytes := staged
         }
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
@@ -7500,7 +7552,7 @@ def codegen.attention.plan.try_prefill_candidate
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_kv]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1627:0-1676:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1662:0-1711:1 -/
 def codegen.attention.plan.pick_prefill_kv
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -7514,7 +7566,7 @@ def codegen.attention.plan.pick_prefill_kv
     let r ←
       codegen.attention.plan.try_prefill_candidate facts is_bwd req.dtype
         req.mask block_q req.requested_block_kv req.head_dim req.value_dim
-        stages req.keeps_probabilities
+        stages req.keeps_probabilities req.staged_key_bytes
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -7530,7 +7582,7 @@ def codegen.attention.plan.pick_prefill_kv
       let r ←
         codegen.attention.plan.try_prefill_candidate facts true req.dtype
           req.mask block_q 64#u32 req.head_dim req.value_dim stages
-          req.keeps_probabilities
+          req.keeps_probabilities req.staged_key_bytes
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -7544,28 +7596,28 @@ def codegen.attention.plan.pick_prefill_kv
       let r ←
         codegen.attention.plan.try_prefill_candidate facts false req.dtype
           req.mask block_q 64#u32 req.head_dim req.value_dim stages
-          req.keeps_probabilities
+          req.keeps_probabilities req.staged_key_bytes
       match r with
       | core.result.Result.Ok res => ok (core.result.Result.Ok (64#u32, res))
       | core.result.Result.Err first_err =>
         let r1 ←
           codegen.attention.plan.try_prefill_candidate facts false req.dtype
             req.mask block_q 32#u32 req.head_dim req.value_dim stages
-            req.keeps_probabilities
+            req.keeps_probabilities req.staged_key_bytes
         match r1 with
         | core.result.Result.Ok res => ok (core.result.Result.Ok (32#u32, res))
         | core.result.Result.Err _ =>
           let r2 ←
             codegen.attention.plan.try_prefill_candidate facts false 
               req.dtype req.mask block_q 16#u32 req.head_dim req.value_dim
-              stages req.keeps_probabilities
+              stages req.keeps_probabilities req.staged_key_bytes
           match r2 with
           | core.result.Result.Ok res =>
             ok (core.result.Result.Ok (16#u32, res))
           | core.result.Result.Err _ => ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_rows]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1710:0-1723:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1745:0-1758:1 -/
 def codegen.attention.plan.pick_prefill_rows
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (rows : Std.U32)
@@ -7589,7 +7641,7 @@ def codegen.attention.plan.pick_prefill_rows
     | core.result.Result.Err _ => ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1678:0-1707:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1713:0-1742:1 -/
 def codegen.attention.plan.pick_prefill_for_stages
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -7673,7 +7725,7 @@ def codegen.attention.plan.pick_prefill_for_stages
             residual
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1735:4-1746:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1770:4-1781:1 -/
 @[rust_loop_body]
 def codegen.attention.plan.pick_prefill_loop.body
   (ask : codegen.attention.plan.AttentionScheduleKind)
@@ -7681,7 +7733,7 @@ def codegen.attention.plan.pick_prefill_loop.body
   (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
   (am : codegen.attention.AttentionMask) (b : Bool) (b1 : Bool) (b2 : Bool)
   (b3 : Bool) (b4 : Bool) (b5 : Bool) (i8 : Std.U32) (i9 : Std.U32)
-  (stages : Std.U32) (i10 : Std.U32)
+  (i10 : Std.U32) (stages : Std.U32) (i11 : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (asked : Bool)
   (stages1 : Std.U32) :
   Result (ControlFlow Std.U32 (core.result.Result (Std.U32 × Std.U32 ×
@@ -7708,10 +7760,11 @@ def codegen.attention.plan.pick_prefill_loop.body
         accurate := b3,
         uses_pdl := b4,
         keeps_probabilities := b5,
-        requested_block_q := i8,
-        requested_block_kv := i9,
+        staged_key_bytes := i8,
+        requested_block_q := i9,
+        requested_block_kv := i10,
         requested_stages := stages,
-        requested_splits := i10
+        requested_splits := i11
       } facts is_bwd stages1
   match r with
   | core.result.Result.Ok t =>
@@ -7727,7 +7780,7 @@ def codegen.attention.plan.pick_prefill_loop.body
            ok (cont stages2)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1735:4-1746:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1770:4-1781:1 -/
 @[rust_loop]
 def codegen.attention.plan.pick_prefill_loop
   (stages : Std.U32) (ask : codegen.attention.plan.AttentionScheduleKind)
@@ -7735,7 +7788,7 @@ def codegen.attention.plan.pick_prefill_loop
   (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
   (am : codegen.attention.AttentionMask) (b : Bool) (b1 : Bool) (b2 : Bool)
   (b3 : Bool) (b4 : Bool) (b5 : Bool) (i8 : Std.U32) (i9 : Std.U32)
-  (stages1 : Std.U32) (i10 : Std.U32)
+  (i10 : Std.U32) (stages1 : Std.U32) (i11 : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (asked : Bool) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32 ×
     codegen.attention.plan.PrefillResources)
@@ -7743,12 +7796,12 @@ def codegen.attention.plan.pick_prefill_loop
   := do
   loop
     (fun stages2 => codegen.attention.plan.pick_prefill_loop.body ask md i i1
-      i2 i3 i4 i5 i6 i7 am b b1 b2 b3 b4 b5 i8 i9 stages1 i10 facts is_bwd
+      i2 i3 i4 i5 i6 i7 am b b1 b2 b3 b4 b5 i8 i9 i10 stages1 i11 facts is_bwd
       asked stages2)
     stages
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1727:0-1746:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1762:0-1781:1 -/
 def codegen.attention.plan.pick_prefill
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) :
@@ -7768,11 +7821,12 @@ def codegen.attention.plan.pick_prefill
     req.batch req.seq_q req.seq_kv req.num_q_heads req.num_kv_heads
     req.head_dim req.value_dim req.page_size req.mask req.softcap req.has_sinks
     req.has_doc_ids req.accurate req.uses_pdl req.keeps_probabilities
-    req.requested_block_q req.requested_block_kv req.requested_stages
-    req.requested_splits facts1 is_bwd (req.requested_stages > 0#u32)
+    req.staged_key_bytes req.requested_block_q req.requested_block_kv
+    req.requested_stages req.requested_splits facts1 is_bwd
+    (req.requested_stages > 0#u32)
 
 /-- [rime_ptx::codegen::attention::plan::pick_decode_key_tile]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 551:4-559:5 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 556:4-564:5 -/
 @[rust_loop_body]
 def codegen.attention.plan.pick_decode_key_tile_loop.body
   (ask : codegen.attention.plan.AttentionScheduleKind)
@@ -7780,7 +7834,7 @@ def codegen.attention.plan.pick_decode_key_tile_loop.body
   (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
   (am : codegen.attention.AttentionMask) (b : Bool) (b1 : Bool) (b2 : Bool)
   (b3 : Bool) (b4 : Bool) (b5 : Bool) (i8 : Std.U32) (i9 : Std.U32)
-  (i10 : Std.U32) (page_size : Std.U32)
+  (i10 : Std.U32) (i11 : Std.U32) (page_size : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (found : core.result.Result (Std.U32 × Std.U32 × Std.U32 ×
   codegen.attention.plan.PrefillResources)
@@ -7816,10 +7870,11 @@ def codegen.attention.plan.pick_decode_key_tile_loop.body
             accurate := b3,
             uses_pdl := b4,
             keeps_probabilities := b5,
-            requested_block_q := i8,
+            staged_key_bytes := i8,
+            requested_block_q := i9,
             requested_block_kv := block_kv,
-            requested_stages := i9,
-            requested_splits := i10
+            requested_stages := i10,
+            requested_splits := i11
           } facts false
       else ok found
     match found1 with
@@ -7830,7 +7885,7 @@ def codegen.attention.plan.pick_decode_key_tile_loop.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::attention::plan::pick_decode_key_tile]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 551:4-559:5 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 556:4-564:5 -/
 @[rust_loop]
 def codegen.attention.plan.pick_decode_key_tile_loop
   (ask : codegen.attention.plan.AttentionScheduleKind)
@@ -7838,7 +7893,7 @@ def codegen.attention.plan.pick_decode_key_tile_loop
   (i3 : Std.U32) (i4 : Std.U32) (i5 : Std.U32) (i6 : Std.U32) (i7 : Std.U32)
   (am : codegen.attention.AttentionMask) (b : Bool) (b1 : Bool) (b2 : Bool)
   (b3 : Bool) (b4 : Bool) (b5 : Bool) (i8 : Std.U32) (i9 : Std.U32)
-  (i10 : Std.U32) (page_size : Std.U32)
+  (i10 : Std.U32) (i11 : Std.U32) (page_size : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (found : core.result.Result (Std.U32 × Std.U32 × Std.U32 ×
   codegen.attention.plan.PrefillResources)
@@ -7850,12 +7905,12 @@ def codegen.attention.plan.pick_decode_key_tile_loop
   loop
     (fun (found1, block_kv1) =>
       codegen.attention.plan.pick_decode_key_tile_loop.body ask md i i1 i2 i3
-      i4 i5 i6 i7 am b b1 b2 b3 b4 b5 i8 i9 i10 page_size facts found1
+      i4 i5 i6 i7 am b b1 b2 b3 b4 b5 i8 i9 i10 i11 page_size facts found1
       block_kv1)
     (found, block_kv)
 
 /-- [rime_ptx::codegen::attention::plan::pick_decode_key_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 540:0-564:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 545:0-569:1 -/
 def codegen.attention.plan.pick_decode_key_tile
   (tile_req : codegen.attention.plan.AttentionPlanRequest)
   (page_size : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -7882,8 +7937,9 @@ def codegen.attention.plan.pick_decode_key_tile
         tile_req.value_dim tile_req.page_size tile_req.mask tile_req.softcap
         tile_req.has_sinks tile_req.has_doc_ids tile_req.accurate
         tile_req.uses_pdl tile_req.keeps_probabilities
-        tile_req.requested_block_q tile_req.requested_stages
-        tile_req.requested_splits page_size facts (core.result.Result.Err
+        tile_req.staged_key_bytes tile_req.requested_block_q
+        tile_req.requested_stages tile_req.requested_splits page_size facts
+        (core.result.Result.Err
         codegen.attention.plan.AttentionPlanError.InvalidPageAlignment)
         block_kv
     match found with
@@ -8025,7 +8081,7 @@ def codegen.gemm.plan.derive_gemm_swizzle
             else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::attention::plan::plan_decode_forward]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 573:0-643:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 578:0-648:1 -/
 def codegen.attention.plan.plan_decode_forward
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -8187,7 +8243,7 @@ def codegen.attention.plan.plan_decode_forward
             codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::plan_decode_merge]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 647:0-694:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 652:0-699:1 -/
 def codegen.attention.plan.plan_decode_merge
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32)
@@ -8264,7 +8320,7 @@ def codegen.attention.plan.plan_decode_merge
                   })
 
 /-- [rime_ptx::codegen::attention::plan::check_qsa_caps]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 696:0-724:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 701:0-729:1 -/
 def codegen.attention.plan.check_qsa_caps
   (req : codegen.attention.plan.AttentionPlanRequest) :
   Result (core.result.Result Unit codegen.attention.plan.AttentionPlanError)
@@ -8474,7 +8530,7 @@ def codegen.attention.plan.check_qsa_caps
       codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_valid_block_q]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 726:0-732:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 731:0-737:1 -/
 def codegen.attention.plan.qsa_tc_valid_block_q
   (is_blackwell_dc : Bool) (is_bwd : Bool) (block_q : Std.U32) :
   Result Bool
@@ -8487,7 +8543,7 @@ def codegen.attention.plan.qsa_tc_valid_block_q
   | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_valid_block_kv]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 734:0-746:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 739:0-751:1 -/
 def codegen.attention.plan.qsa_tc_valid_block_kv
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
   (block_kv : Std.U32) :
@@ -8520,7 +8576,7 @@ def codegen.attention.plan.qsa_tc_valid_block_kv
   | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_doc_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 748:0-754:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 753:0-759:1 -/
 def codegen.attention.plan.qsa_tc_doc_bytes
   (has_doc_ids : Bool) (block_q : Std.U32) (block_kv : Std.U32)
   (stages : Std.U32) :
@@ -8535,7 +8591,7 @@ def codegen.attention.plan.qsa_tc_doc_bytes
   else ok (some 0#u32)
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 757:0-830:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 762:0-835:1 -/
 def codegen.attention.plan.qsa_tc_smem_bytes
   (req : codegen.attention.plan.AttentionPlanRequest) (is_blackwell_dc : Bool)
   (is_bwd : Bool) (block_q : Std.U32) (block_kv : Std.U32) (stages : Std.U32) :
@@ -8629,7 +8685,7 @@ def codegen.attention.plan.qsa_tc_smem_bytes
     | core.result.Result.Err _ => ok none
 
 /-- [rime_ptx::codegen::attention::plan::qsa_requests_scalar]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 832:0-837:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 837:0-842:1 -/
 def codegen.attention.plan.qsa_requests_scalar
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   match req.requested_block_q with
@@ -8640,7 +8696,7 @@ def codegen.attention.plan.qsa_requests_scalar
     | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_requests_explicit_tc]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 839:0-844:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 844:0-849:1 -/
 def codegen.attention.plan.qsa_requests_explicit_tc
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   if 64#u32 <= req.requested_block_q
@@ -8650,7 +8706,7 @@ def codegen.attention.plan.qsa_requests_explicit_tc
        else ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_allows_auto_tc]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 846:0-851:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 851:0-856:1 -/
 def codegen.attention.plan.qsa_allows_auto_tc
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   match req.requested_block_q with
@@ -8663,7 +8719,7 @@ def codegen.attention.plan.qsa_allows_auto_tc
   | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_qsa_scalar]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 853:0-882:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 858:0-887:1 -/
 def codegen.attention.plan.plan_attention_qsa_scalar
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32)
@@ -8707,7 +8763,7 @@ def codegen.attention.plan.plan_attention_qsa_scalar
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::try_qsa_tensor_core]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 888:0-956:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 893:0-961:1 -/
 def codegen.attention.plan.try_qsa_tensor_core
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -8811,7 +8867,7 @@ def codegen.attention.plan.try_qsa_tensor_core
     else ok none
 
 /-- [rime_ptx::codegen::attention::plan::pick_qsa_tc_for_bq]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 958:0-983:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 963:0-988:1 -/
 def codegen.attention.plan.pick_qsa_tc_for_bq
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (bq : Std.U32)
@@ -8852,7 +8908,7 @@ def codegen.attention.plan.pick_qsa_tc_for_bq
                 ok (some (bq, 64#u32, sm, tm))
 
 /-- [rime_ptx::codegen::attention::plan::pick_qsa_tc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 985:0-1002:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 990:0-1007:1 -/
 def codegen.attention.plan.pick_qsa_tc_tile
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -8910,7 +8966,7 @@ def codegen.attention.plan.pick_qsa_tc_tile
         { facts with family := nif } is_bwd 64#u32 stages
 
 /-- [rime_ptx::codegen::attention::plan::pick_qsa_tc]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1006:0-1019:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1011:0-1024:1 -/
 def codegen.attention.plan.pick_qsa_tc
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) :
@@ -8931,7 +8987,7 @@ def codegen.attention.plan.pick_qsa_tc
     ok (some (full, bq, bkv, smem, tmem))
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_qsa]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1021:0-1091:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1026:0-1096:1 -/
 def codegen.attention.plan.plan_attention_qsa
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -9057,7 +9113,7 @@ def codegen.attention.plan.plan_attention_qsa
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::check_prefill_caps]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1748:0-1772:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1783:0-1807:1 -/
 def codegen.attention.plan.check_prefill_caps
   (req : codegen.attention.plan.AttentionPlanRequest) (is_bwd : Bool) :
   Result (core.result.Result Unit codegen.attention.plan.AttentionPlanError)
@@ -9096,7 +9152,7 @@ def codegen.attention.plan.check_prefill_caps
         else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_prefill]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1774:0-1803:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1809:0-1838:1 -/
 def codegen.attention.plan.plan_attention_prefill
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -9164,7 +9220,7 @@ def codegen.attention.plan.plan_attention_prefill
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::derive_vector_decode_plan]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1807:0-1818:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1842:0-1853:1
     Visibility: public -/
 def codegen.attention.plan.derive_vector_decode_plan
   (req : codegen.attention.plan.AttentionPlanRequest)
@@ -9201,7 +9257,7 @@ def codegen.attention.plan.derive_vector_decode_plan
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::derive_attention_plan]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1822:0-1853:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1857:0-1888:1
     Visibility: public -/
 def codegen.attention.plan.derive_attention_plan
   (req : codegen.attention.plan.AttentionPlanRequest)
