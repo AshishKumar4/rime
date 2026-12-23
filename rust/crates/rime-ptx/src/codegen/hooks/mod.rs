@@ -126,14 +126,6 @@ pub enum Axis {
 impl Axis {
     pub const EACH: Self = Self::Block(1);
 
-    /// Whether it names coordinates at all, as its canonical text does (`parse`): runs and periods of some.
-    pub const fn valid(self) -> bool {
-        match self {
-            Self::Broadcast => true,
-            Self::Block(span) | Self::Periodic(span) => span > 0,
-        }
-    }
-
     fn tag(self) -> String {
         match self {
             Self::Broadcast => "-".into(),
@@ -144,7 +136,8 @@ impl Axis {
         }
     }
 
-    /// Whether it names coordinates at all: runs and periods of some, a run's member among its values.
+    /// Whether it names coordinates at all, as its canonical text does (`parse`): runs and periods of some, a
+    /// run's member among its values.
     pub const fn valid(self) -> bool {
         match self {
             Self::Broadcast => true,
