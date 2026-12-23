@@ -13,7 +13,7 @@ use rime_ptx::codegen::attention::qsa::{
     plan_qsa_attention_bwd_with_facts, plan_qsa_attention_fwd_with_facts,
 };
 use rime_ptx::codegen::attention::{
-    AttentionMask, AttentionPlanRequest, AttentionScheduleKind, Carried, DecodeMergeSpec,
+    AttentionMask, AttentionPlanRequest, AttentionScheduleKind, Carried, DecodeMergeSpec, Gate, GateAct,
     FlashDecodeSpec, QsaAttentionSpec, Sinks, emit_decode_merge_ptx_with_facts, emit_flash_decode_direct_ptx_with_facts,
     emit_flash_decode_split_kv_ptx_with_facts, plan_decode_merge_with_facts,
     emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
@@ -127,6 +127,8 @@ pub struct Stage4AttentionPlan {
     /// A merge's: the rows' sinks and carried state it folds (`DecodeMergeSpec`).
     pub merge_sinks: Option<Sinks>,
     pub merge_carried: Option<Carried>,
+    /// A merge's gate of its output.
+    pub merge_gate: Option<Gate>,
 }
 
 impl Stage4AttentionPlan {
@@ -188,6 +190,7 @@ impl Stage4AttentionPlan {
                 heads: self.num_q_heads,
                 sinks: self.merge_sinks,
                 carried: self.merge_carried,
+                gate: self.merge_gate,
                 accurate: self.accurate,
                 uses_pdl: self.uses_pdl,
             }),
@@ -277,7 +280,7 @@ impl Stage4AttentionPlan {
                     // Heads lay out the states it folds, whole groups of the rows; without any, one stands for all.
                     || self.num_q_heads == 0
                     || !self.batch.is_multiple_of(self.num_q_heads)
-                    || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none()
+                    || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none() && self.merge_gate.is_none()
                 {
                     return Err(XlaError::Wire(
                         "DecodeMerge plan carries unsupported decode/QSA-only fields".into(),
@@ -285,8 +288,8 @@ impl Stage4AttentionPlan {
                 }
                 Ok(())
             }
-            _ if self.merge_sinks.is_some() || self.merge_carried.is_some() => {
-                Err(XlaError::Wire("only a DecodeMerge plan folds sinks and a carried state".into()))
+            _ if self.merge_sinks.is_some() || self.merge_carried.is_some() || self.merge_gate.is_some() => {
+                Err(XlaError::Wire("only a DecodeMerge plan folds sinks, a carried state and a gate".into()))
             }
             Stage4AttentionKind::DecodeSplitKv => {
                 if self.has_doc_ids
@@ -368,8 +371,8 @@ impl Stage4AttentionPlan {
         }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
-        // A trailer of flags where any is set: bit 0 head-major pages (the one a v4 plan had), bits 1-2 the merge's sinks
-        // and bits 3-4 its carried state.
+        // A trailer of flags where any is set: bit 0 head-major pages (the one a v4 plan had), bits 1-2 the merge's sinks,
+        // bits 3-4 its carried state and bit 5 its gate, whose activation and scale follow.
         let sinks: u8 = match self.merge_sinks {
             None => 0,
             Some(Sinks::Head) => 1,
@@ -380,9 +383,18 @@ impl Stage4AttentionPlan {
             Some(Carried { values: false }) => 1,
             Some(Carried { values: true }) => 2,
         };
-        let trailer = u8::from(self.kv_head_major_pages) | (sinks << 1) | (carried << 3);
+        let trailer = u8::from(self.kv_head_major_pages) | (sinks << 1) | (carried << 3) | (u8::from(self.merge_gate.is_some()) << 5);
         if trailer != 0 {
             out.push(trailer);
+        }
+        if let Some(gate) = self.merge_gate {
+            out.push(match gate.act {
+                GateAct::Sigmoid => 1,
+                GateAct::Silu => 2,
+                GateAct::Softplus => 3,
+                GateAct::Softplus2 => 4,
+            } | (u8::from(gate.per_head) << 4));
+            out.extend_from_slice(&gate.scale.to_le_bytes());
         }
         Ok(out)
     }
@@ -441,7 +453,17 @@ impl Stage4AttentionPlan {
             2 => Some(Carried { values: true }),
             v => return Err(XlaError::Wire(format!("unknown merge carried state {v}"))),
         };
-        if trailer >> 5 != 0 {
+        let merge_gate = if trailer & 32 != 0 {
+            let v = cur.read_u8()?;
+            if v >> 5 != 0 || !(1..=4).contains(&(v & 15)) {
+                return Err(XlaError::Wire(format!("unknown merge gate {v}")));
+            }
+            let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
+            Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: false, scale: cur.read_u32()? })
+        } else {
+            None
+        };
+        if trailer >> 6 != 0 {
             return Err(XlaError::Wire(format!("unknown Stage4AttentionPlan trailer flags {trailer}")));
         }
         cur.finish()?;
@@ -472,6 +494,7 @@ impl Stage4AttentionPlan {
             sm_count,
             merge_sinks,
             merge_carried,
+            merge_gate,
         };
         plan.validate_kind_fields()?;
         Ok(plan)
@@ -625,6 +648,7 @@ fn build_attention_plan(
                 sm_count: req.target.sm_count,
                 merge_sinks: None,
                 merge_carried: None,
+                merge_gate: None,
             }
         }
         COMPOSITE_ATTENTION_DECODE_MERGE => {
@@ -642,7 +666,21 @@ fn build_attention_plan(
                 Some("carried_values") => Some(Carried { values: true }),
                 Some(other) => return Ok(Err(format!("unsupported merge initial state {other:?}"))),
             };
-            let count = 2 + usize::from(merge_sinks.is_some()) + merge_carried.map_or(0, |carried| 2 + usize::from(carried.values));
+            // Then the gate of its output (`gate`, `output_scale`): `[B, Sq, Hq, Dv]` or one a head, in the output's type.
+            let act = match attrs.take_str("gate")? {
+                None => None,
+                Some("sigmoid") => Some(GateAct::Sigmoid),
+                Some("silu") => Some(GateAct::Silu),
+                Some("softplus") => Some(GateAct::Softplus),
+                Some("softplus2") => Some(GateAct::Softplus2),
+                Some(other) => return Ok(Err(format!("unsupported merge gate {other:?}"))),
+            };
+            let scale = attrs.take_opt_f32("output_scale")?;
+            if act.is_none() && scale.is_some() {
+                return Ok(Err("rime.attention_decode_merge output_scale describes a gate: set gate".into()));
+            }
+            let states = 2 + usize::from(merge_sinks.is_some()) + merge_carried.map_or(0, |carried| 2 + usize::from(carried.values));
+            let count = states + usize::from(act.is_some());
             if req.operands.len() != count || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
@@ -654,8 +692,15 @@ fn build_attention_plan(
                 (Some(Sinks::Head), _) => req.operands[2].dims.first().copied(),
                 (Some(Sinks::Query), _) => req.operands[2].dims.get(2).copied(),
                 (None, Some(_)) => req.operands[2].dims.get(1).copied(),
+                (None, None) if act.is_some() => req.operands[2].dims.get(2).copied(),
                 (None, None) => Some(1),
             };
+            let merge_gate = act.map(|act| Gate {
+                act,
+                per_head: req.operands[states].dims.last() == Some(&1) && req.operands[0].dims.last() != Some(&1),
+                scale: scale.unwrap_or(1.0).to_bits(),
+                keeps_ungated: false,
+            });
             let Some(heads) = heads_raw.and_then(|h| u32::try_from(h).ok()).filter(|&h| h > 0) else {
                 return Ok(Err("decode merge sinks or carried state hold no heads".into()));
             };
@@ -715,6 +760,7 @@ fn build_attention_plan(
                 sm_count: req.target.sm_count,
                 merge_sinks,
                 merge_carried,
+                merge_gate,
             }
         }
         COMPOSITE_QSA_ATTENTION_FWD | COMPOSITE_QSA_ATTENTION_BWD => {
@@ -812,6 +858,7 @@ fn build_attention_plan(
                 sm_count: req.target.sm_count,
                 merge_sinks: None,
                 merge_carried: None,
+                merge_gate: None,
             }
         }
         other => {
@@ -1232,6 +1279,7 @@ mod tests {
                 sm_count: 0,
                 merge_sinks: None,
                 merge_carried: None,
+                merge_gate: None,
             }
             .to_plan_request(),
             kv_head_major_pages: false,

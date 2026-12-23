@@ -29,7 +29,8 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    Carried, KeyCache, KeySpans, Pages, Sinks, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
+    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest,
+    AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -264,6 +265,20 @@ fn codegen_emit_gemm_ptx<'py>(
     partials=false,
     kv_splits=1,
     packed_heads=1,
+    gate=None,
+    gate_per_head=false,
+    output_scale=1.0,
+    keeps_ungated=false,
+    query_norm_eps=None,
+    rope=None,
+    rotary_dim=0,
+    rope_span="leading",
+    rope_rows=false,
+    prologue_order="norm_rope",
+    query_rope=false,
+    key_rope=false,
+    keeps_prologued=false,
+    deterministic=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -317,6 +332,20 @@ fn codegen_emit_attention_ptx<'py>(
     partials: bool,
     kv_splits: u32,
     packed_heads: u32,
+    gate: Option<&str>,
+    gate_per_head: bool,
+    output_scale: f32,
+    keeps_ungated: bool,
+    query_norm_eps: Option<f32>,
+    rope: Option<&str>,
+    rotary_dim: u32,
+    rope_span: &str,
+    rope_rows: bool,
+    prologue_order: &str,
+    query_rope: bool,
+    key_rope: bool,
+    keeps_prologued: bool,
+    deterministic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -387,12 +416,74 @@ fn codegen_emit_attention_ptx<'py>(
         query_scales,
         key_scales,
         rounds: rounds.map(Rounds::of),
+        delta: false,
+        gate: match gate {
+            None => None,
+            Some(act) => Some(Gate {
+                act: match act {
+                    "sigmoid" => GateAct::Sigmoid,
+                    "silu" => GateAct::Silu,
+                    "softplus" => GateAct::Softplus,
+                    "softplus2" => GateAct::Softplus2,
+                    other => return Err(val_err(format!("unknown attention gate {other:?}"))),
+                },
+                per_head: gate_per_head,
+                scale: output_scale.to_bits(),
+                keeps_ungated,
+            }),
+        },
+        query_prologue: None,
+        rope_pullback: None,
+        deterministic,
     };
-    let dir = match direction {
-        "forward" | "fwd" => AttentionDirection::Forward,
-        "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
+    // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
+    let rotation = match rope {
+        None => None,
+        Some(pairing) => Some(Rope {
+            rotary_dim: if rotary_dim == 0 { head_dim } else { rotary_dim },
+            interleaved: match pairing {
+                "interleaved" => true,
+                "half" => false,
+                other => return Err(val_err(format!("unknown attention rope {other:?}"))),
+            },
+            trailing: match rope_span {
+                "leading" => false,
+                "trailing" => true,
+                other => return Err(val_err(format!("unknown attention rope_span {other:?}"))),
+            },
+            rows: rope_rows,
+        }),
+    };
+    let rope_first = match prologue_order {
+        "norm_rope" => false,
+        "rope_norm" => true,
+        other => return Err(val_err(format!("unknown attention prologue_order {other:?}"))),
+    };
+    let surface = if direction == "forward" || direction == "fwd" {
+        let query = query_norm_eps.is_some() || query_rope;
+        AttentionSurface {
+            query_prologue: query.then_some(QueryPrologue {
+                norm_eps: query_norm_eps.map(f32::to_bits),
+                rope: rotation.filter(|_| query_rope),
+                rope_first,
+                keeps: keeps_prologued,
+            }),
+            ..surface
+        }
+    } else {
+        AttentionSurface {
+            rope_pullback: rotation.filter(|_| query_rope || key_rope).map(|rope| RopePullback { rope, query: query_rope, key: key_rope }),
+            ..surface
+        }
+    };
+    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`).
+    let (dir, delta) = match direction {
+        "forward" | "fwd" => (AttentionDirection::Forward, false),
+        "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
+        "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
+
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
     if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
         return Err(val_err("sliding_window mask requires window_size >= 1"));
@@ -415,7 +506,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface,
+        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
         kv_splits,
         packed_heads,
     };
@@ -2520,6 +2611,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             heads: num_q_heads,
             sinks: has_sinks.then_some(Sinks::Head),
             carried: None,
+            gate: None,
             accurate,
             uses_pdl,
         })

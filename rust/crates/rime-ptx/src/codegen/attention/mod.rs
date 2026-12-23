@@ -40,7 +40,10 @@ pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
     emit_qsa_attention_fwd_ptx, emit_qsa_attention_fwd_ptx_with_facts,
 };
-pub use surface::{AttentionLayout, AttentionSurface, Bias, Carried, Dropout, KeySpans, KeyCache, Pages, Rounds, Sinks};
+pub use surface::{
+    AttentionLayout, AttentionSurface, Bias, Carried, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope,
+    RopePullback, Rounds, Sinks,
+};
 
 use rime_facts::TargetSm;
 
@@ -406,6 +409,7 @@ impl AttentionCodegenSpec {
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
             key_grads: !self.surface.dq_only,
+            query_grads: !self.surface.delta,
             keeps_probabilities: self.surface.keeps_probabilities(),
         })
         .map_err(|err| self.plan_error(err))?;
@@ -419,6 +423,10 @@ impl AttentionCodegenSpec {
             let v_swz = effective_local_swizzle(self.dtype, local_dv, self.swizzle);
             check_tma_swizzle_row(self.target_sm, self.dtype, local_dv, v_swz)?;
         }
+        // A delta call's walk stages neither `P` nor `dS`, which make no gradient here: where a thread holds two rows,
+        // their tiles close the layout (`bwd`), which it leaves out.
+        let smem_bytes =
+            if self.surface.delta && !is_blackwell_dc { res.smem_bytes - 2 * bwd::products_tile_bytes(self) } else { res.smem_bytes };
         // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
         let tile_m = if is_blackwell_dc && !is_bwd {
             self.block_q / blackwell_prefill_consumers(local_q)
@@ -432,7 +440,7 @@ impl AttentionCodegenSpec {
             tile_n: self.block_kv,
             tile_k: self.head_dim,
             stages: self.stages,
-            smem_bytes: res.smem_bytes,
+            smem_bytes,
             tmem_columns: res.tmem_columns,
             threads_per_block: res.threads_per_block,
             cluster_ctas: self.cluster_ctas,
@@ -445,12 +453,18 @@ impl AttentionCodegenSpec {
         };
         Ok((
             req,
-            res.smem_bytes,
+            smem_bytes,
             res.tmem_columns,
             res.threads_per_block,
             uses_tma,
         ))
     }
+}
+
+/// Whether `rope` turns pairs of a head `head_dim` wide: of its channels, whole groups of four pairs (a pullback turns
+/// four at a time, 16 bytes of each side), at least one.
+fn rope_fits(rope: surface::Rope, head_dim: u32) -> bool {
+    rope.rotary_dim >= 8 && rope.rotary_dim.is_multiple_of(8) && rope.rotary_dim <= head_dim
 }
 
 /// Legalizes `spec` for its target's facts and emits native FlashAttention PTX.
@@ -518,6 +532,8 @@ pub fn plan_attention_with_facts(
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
         || surface.starts_with_state() && !forward
+        // A delta call makes `D` alone: a backward's walk of `dQ`'s rows, no gradient of the keys or the bias.
+        || surface.delta && (forward || !surface.dq_only || surface.bias_grads)
         || matches!(surface.bias, Some(Bias::Band { width: 0, .. }))
         || surface.bias_grads && (forward || surface.bias.is_none())
         // A quantized call's forward alone; its rounded weights are every key's, which no dropout takes, a bound below
@@ -527,6 +543,25 @@ pub fn plan_attention_with_facts(
             let bound = f32::from_bits(rounds.bound);
             surface.dropout.is_some() || !(bound.is_finite() && bound >= 1.0) || !rounds.codes_exact_in(spec.dtype)
         })
+        // A gate is a whole forward's (a split call's merge takes it) or its delta call's; its scale is finite. A dropout's
+        // delta call walks the output gradient through the gate that a gated delta call returns.
+        || surface.gate.is_some_and(|gate| {
+            !(forward && !spec.writes_partials() || surface.delta && surface.dropout.is_none())
+                || gate.keeps_ungated && !forward
+                || !f32::from_bits(gate.scale).is_finite()
+        })
+        // A query prologue is a forward's, which returns what it multiplied only where one launch makes the output.
+        || surface.query_prologue.is_some_and(|prologue| {
+            !forward
+                || prologue.keeps && spec.writes_partials()
+                || prologue.norm_eps.is_some_and(|eps| f32::from_bits(eps).is_nan() || f32::from_bits(eps) < 0.0)
+                || prologue.rope.is_some_and(|rope| !rope_fits(rope, spec.head_dim))
+        })
+        // A pullback of rotations is a backward's of its gradients.
+        || surface.rope_pullback.is_some_and(|back| {
+            forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
+        })
+        || surface.deterministic && forward
     {
         return Err(AttentionPlanError::InvalidDimensions.into());
     }
@@ -586,6 +621,55 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
+    // A delta call without a dropout forms `D` from `O` on a 128-thread non-TMA forward-shaped grid.
+    if normalized_spec.surface.delta && normalized_spec.surface.dropout.is_none() {
+        use crate::codegen::abi::GridDimRule;
+
+        let (family, _) = normalized_spec.tile_family().map_err(AttentionPlanError::Legalize)?;
+        let (delta_smem, delta_tmem) = bwd::attention_delta_resources(&normalized_spec, family);
+        let delta_req = IsaRequest {
+            target_sm: normalized_spec.target_sm,
+            mma_dtype: normalized_spec.dtype,
+            tile_m: normalized_spec.block_q,
+            tile_n: normalized_spec.block_kv.min(normalized_spec.block_q),
+            tile_k: normalized_spec.value_dim,
+            stages: 1,
+            smem_bytes: delta_smem,
+            tmem_columns: delta_tmem,
+            threads_per_block: 128,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_tma: false,
+            uses_mma: true,
+            uses_cta_group_2: false,
+            uses_clc: false,
+            uses_pdl: normalized_spec.uses_pdl,
+        };
+        let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
+            .map_err(AttentionPlanError::Legalize)?;
+        let mut formal_abi =
+            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, 128, false)
+                .map_err(EmitError::<AttentionPlanError>::Internal)?;
+        let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
+            normalized_spec.surface.heads
+        } else {
+            1
+        };
+        formal_abi.grid_rules = [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: normalized_spec.block_q, mul: 1 },
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(heads),
+        ];
+        return Ok(PlannedAttentionKernel {
+            isa_plan: delta_plan,
+            formal_abi,
+            smem_bytes: delta_smem,
+            tmem_columns: delta_tmem,
+            threads_per_block: 128,
+            uses_tma: false,
+            normalized_spec,
+        });
+    }
     let formal_abi = build_attention_formal_abi(
         &normalized_spec,
         &plan,
@@ -610,11 +694,14 @@ pub fn emit_attention_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_attention_with_facts(spec, facts)?;
+    // A delta call without a dropout forms `D` from `O`; with one, the backward's own walk does (`bwd`).
+    if planned.normalized_spec.surface.delta && planned.normalized_spec.surface.dropout.is_none() {
+        return emit_attention_delta_ptx(planned, facts);
+    }
     let spec = &planned.normalized_spec;
     let plan = planned.isa_plan;
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
-
     let kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             build_blackwell_tcgen05_attn_kernel(spec, &plan, tmem_columns, threads_per_block)
@@ -647,6 +734,30 @@ pub fn emit_attention_ptx_with_facts(
         AttentionDirection::BackwardDkvDq => Emitter::AttentionBackward,
     };
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
+}
+
+/// Emits a delta call without a dropout (`AttentionSurface::delta`): each query row's `D = rowsum(dO ∘ O)` by the
+/// backward's own `dP` product, added into the other terms the call passes, so that a row whose softmax one key holds
+/// has `D` bitwise that key's `dP`. It takes the backward's operands as a delta call lays them, by pointer, and walks the
+/// queries a tile at a time, as a forward's grid.
+fn emit_attention_delta_ptx(
+    planned: PlannedAttentionKernel,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let spec = &planned.normalized_spec;
+    let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
+    let (kernel, smem_bytes, tmem_columns) =
+        bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
+    debug_assert_eq!(smem_bytes, planned.smem_bytes);
+    debug_assert_eq!(tmem_columns, planned.tmem_columns);
+    certify_kernel(
+        Emitter::AttentionBackward,
+        facts,
+        planned.isa_plan,
+        tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 fn build_attention_formal_abi(
@@ -731,6 +842,11 @@ fn build_attention_formal_abi(
         });
         2
     };
+    // The gate, after the values: of each output column, or one a head (`Gate::per_head`).
+    let gate = surface.gate.map(|gate| {
+        args.push(rows_like(in_mask, q, Dim::Fixed(if gate.per_head { 1 } else { spec.value_dim }), Some(q)));
+        (args.len() - 1) as u8
+    });
     // Statistics of each query and head: `[BH, Sq]`, or `[B, Hq, Sq]`.
     let stats = if tokens {
         buffer(f32_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, Dim::Fixed(heads), Dim::EqArgDim { arg: q, dim: 1 }], None)
@@ -769,17 +885,30 @@ fn build_attention_formal_abi(
             roles.push(Role::DeviceRet(2));
             rets.push(stats);
         }
+        // The output before its gate, and the queries the products took.
+        if surface.gate.is_some_and(|gate| gate.keeps_ungated) {
+            roles.push(Role::DeviceRet(rets.len() as u8));
+            rets.push(rets[0]);
+        }
+        if surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
+            roles.push(Role::DeviceRet(rets.len() as u8));
+            rets.push(rows_like(in_mask, q, Dim::Fixed(spec.head_dim), Some(q)));
+        }
         (rets, Vec::new())
     } else {
         let d_out = args.len() as u8;
         args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)));
         args.extend(std::iter::repeat_n(stats, 2 + tail));
+        // A delta call passes `O` where `D` lies and the other terms where `dQ`'s zeros do, into which `D` adds up.
+        if surface.delta {
+            args[d_out as usize + 2 + tail] = out_rows(f32_mask, spec.value_dim);
+        }
         let dq_init = args.len() as u8;
-        args.push(out_rows(f32_mask, spec.head_dim));
+        args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
         roles.extend((d_out + 1..dq_init).map(Role::DeviceArg));
         roles.push(Role::DeviceRet(0));
-        let mut rets = vec![out_rows(f32_mask, spec.head_dim)];
+        let mut rets = vec![if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) }];
         if !surface.dq_only {
             roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
             rets.extend([
@@ -787,7 +916,28 @@ fn build_attention_formal_abi(
                 rows_like(f32_mask, k, Dim::Fixed(spec.value_dim), None),
             ]);
         }
-        (rets, vec![AliasRule { arg_index: dq_init, ret_index: 0, required: true }])
+        // A gated delta call's output gradient through the gate, and the gate's.
+        if let Some(gate) = surface.gate {
+            roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
+            rets.extend([
+                rows_like(in_mask, q, Dim::Fixed(spec.value_dim), Some(q)),
+                rows_like(in_mask, q, Dim::Fixed(if gate.per_head { 1 } else { spec.value_dim }), Some(q)),
+            ]);
+        }
+        // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries, and a deterministic
+        // one's ticket, each counted up from an operand of zeros that is its storage and returned, as `dQ` is.
+        let mut aliases = vec![AliasRule { arg_index: dq_init, ret_index: 0, required: true }];
+        let turns = buffer(i32_mask, &stats.dims[..stats.rank.unwrap_or(0) as usize], None);
+        let ticket = buffer(i32_mask, &[Dim::Fixed(1)], None);
+        for (takes, counter) in [(bwd::takes_turns(spec), turns), (surface.deterministic, ticket)] {
+            if takes {
+                aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: rets.len() as u8, required: true });
+                roles.push(Role::DeviceRet(rets.len() as u8));
+                rets.push(counter);
+                args.push(counter);
+            }
+        }
+        (rets, aliases)
     };
     // The surface's operands, in the order of its parameters (`surface_params`).
     let batch = if tokens || heads == 1 {
@@ -805,6 +955,9 @@ fn build_attention_formal_abi(
         Some(pages) => Dim::MulDivArgDim { arg: table, dim: 1, mul: pages.size as u16, div: 1 },
         None => Dim::EqArgDim { arg: k, dim: 1 },
     };
+    if let Some(gate) = gate {
+        roles.push(Role::DeviceArg(gate));
+    }
     // The spans' bounds before a cache's lengths: an audit's bounds `[start, end)` lead the integer operands.
     let mut extra = Vec::new();
     if let Some(spans) = surface.spans {
@@ -898,7 +1051,27 @@ fn build_attention_formal_abi(
             initial.push(out_rows(f32_mask, spec.value_dim));
         }
     }
-    for operand in places.into_iter().chain(initial) {
+    // The query prologue's norm weight and tables, or the tables a backward turns its gradients back by.
+    let rows_of = |rope: surface::Rope| if rope.rows { batch } else { Dim::Fixed(1) };
+    let mut prologue = Vec::new();
+    if let Some(query) = surface.query_prologue {
+        if query.norm_eps.is_some() {
+            prologue.push(buffer(f32_mask, &[Dim::Fixed(spec.head_dim)], None));
+        }
+        if let Some(rope) = query.rope {
+            let table = buffer(f32_mask, &[rows_of(rope), seq_q, Dim::Fixed(rope.rotary_dim / 2)], None);
+            prologue.extend([table, table]);
+        }
+    }
+    if let Some(back) = surface.rope_pullback {
+        for (side, seq) in [(back.query, seq_q), (back.key, seq_kv)] {
+            if side {
+                let table = buffer(f32_mask, &[rows_of(back.rope), seq, Dim::Fixed(back.rope.rotary_dim / 2)], None);
+                prologue.extend([table, table]);
+            }
+        }
+    }
+    for operand in places.into_iter().chain(initial).chain(prologue) {
         roles.push(Role::DeviceArg(args.len() as u8));
         args.push(operand);
     }
@@ -1063,6 +1236,12 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             if spec.surface.fill {
                 params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
+            if spec.surface.gate.is_some_and(|gate| gate.keeps_ungated) {
+                params.push(PtxParam { name: "ptr_o_ungated".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
+            if spec.surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
+                params.push(PtxParam { name: "ptr_q_prologued".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
         }
         AttentionDirection::BackwardDkvDq => {
             if uses_tma {
@@ -1079,6 +1258,16 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             if !spec.surface.dq_only {
                 params.push(PtxParam { name: "ptr_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
                 params.push(PtxParam { name: "ptr_dv".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
+            if spec.surface.gate.is_some() {
+                params.push(PtxParam { name: "ptr_do_eff".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+                params.push(PtxParam { name: "ptr_dgate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
+            if bwd::takes_turns(spec) {
+                params.push(PtxParam { name: "ptr_turns".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
+            if spec.surface.deterministic {
+                params.push(PtxParam { name: "ptr_ticket".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
         }
     }
@@ -1495,12 +1684,10 @@ fn emit_two_row_o_epilogue(
             let (r_even, r_odd) = (g * 4 + first, g * 4 + first + 1);
             body.extend([
                 format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8),
-                format!("mul.wide.u32 %rd_off, %r_col_cur, {};", if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 }),
-                "add.u64 %rd_ptr, %rd_bh_off, %rd_off;".into(),
                 format!("mul.f32 %f_o{r_even}, %f_o{r_even}, {inv_l};"),
                 format!("mul.f32 %f_o{r_odd}, %f_o{r_odd}, {inv_l};"),
             ]);
-            emit_output_values(body, spec, "%rd_ptr", 0, &[format!("%f_o{r_even}"), format!("%f_o{r_odd}")], "");
+            emit_output_values(body, spec, "%rd_bh_off", (Some("%r_col_cur"), 0), &[format!("%f_o{r_even}"), format!("%f_o{r_odd}")], "");
         }
         body.push(format!("{lbl}:"));
     }
@@ -1628,33 +1815,54 @@ fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
     } else {
         let elem = if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 };
         surface::emit_row_address(body, spec, Side::Query, dst, base, (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * spec.value_dim);
+        surface::emit_gate_rows(body, spec, row, elem * spec.value_dim);
     }
 }
 
-/// Emits the store of the output's columns from `col` on, the values in `regs` (an even count), at row address `addr`
-/// under `pred` (`""` none): `f32`, or pairs in the queries' type where the output is narrow (`narrow_output`).
-fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, addr: &str, col: u32, regs: &[String], pred: &str) {
-    let at = |bytes: u32| if bytes == 0 { format!("[{addr}]") } else { format!("[{addr} + {bytes}]") };
-    let store = |body: &mut Vec<String>, ty: &str, unit: u32, first: u32, words: &[String]| {
-        for (k, chunk) in words.chunks(4).enumerate() {
-            let place = at(first + (k as u32) * 4 * unit);
-            body.push(match chunk.len() {
-                4 => format!("{pred}st.global.v4.{ty} {place}, {{{}}};", chunk.join(", ")),
-                2 => format!("{pred}st.global.v2.{ty} {place}, {{{}}};", chunk.join(", ")),
-                _ => format!("{pred}st.global.{ty} {place}, {};", chunk[0]),
-            });
+/// Emits the store of the output's columns from `col` on (`col_reg` a register holding it, else the immediate `col`), the
+/// values in `regs` (an even count), of the row at `row` under `pred` (`""` none): `f32`, or pairs in the queries' type
+/// where the output is narrow (`narrow_output`). A gated output stores them before its gate where the forward keeps them
+/// (`%rd_ou_row`), then gated (`surface::emit_gate_values`).
+fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &str, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
+    let elem = if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 };
+    let store = |body: &mut Vec<String>, row: &str| {
+        let addr = match col_reg {
+            Some(reg) => {
+                body.extend([format!("mul.wide.u32 %rd_o_at, {reg}, {elem};"), format!("add.u64 %rd_o_at, %rd_o_at, {row};")]);
+                "%rd_o_at".to_string()
+            }
+            None => row.to_string(),
+        };
+        let first = if col_reg.is_some() { 0 } else { col * elem };
+        let at = |bytes: u32| if bytes == 0 { format!("[{addr}]") } else { format!("[{addr} + {bytes}]") };
+        let put = |body: &mut Vec<String>, ty: &str, words: &[String]| {
+            for (k, chunk) in words.chunks(4).enumerate() {
+                let place = at(first + (k as u32) * 16);
+                body.push(match chunk.len() {
+                    4 => format!("{pred}st.global.v4.{ty} {place}, {{{}}};", chunk.join(", ")),
+                    2 => format!("{pred}st.global.v2.{ty} {place}, {{{}}};", chunk.join(", ")),
+                    _ => format!("{pred}st.global.{ty} {place}, {};", chunk[0]),
+                });
+            }
+        };
+        if !spec.narrow_output() {
+            put(body, "f32", regs);
+            return;
         }
+        let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+        let words: Vec<String> = (0..regs.len() / 2).map(|i| format!("%r_o_pk{i}")).collect();
+        for (word, pair) in words.iter().zip(regs.chunks(2)) {
+            body.push(format!("{cvt} {word}, {}, {};", pair[1], pair[0]));
+        }
+        put(body, "b32", &words);
     };
-    if !spec.narrow_output() {
-        store(body, "f32", 4, 4 * col, regs);
-        return;
+    if let Some(gate) = spec.surface.gate.filter(|_| !spec.writes_partials()) {
+        if gate.keeps_ungated {
+            store(body, "%rd_ou_row");
+        }
+        surface::emit_gate_values(body, spec, (col_reg, col), regs, pred);
     }
-    let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
-    let words: Vec<String> = (0..regs.len() / 2).map(|i| format!("%r_o_pk{i}")).collect();
-    for (word, pair) in words.iter().zip(regs.chunks(2)) {
-        body.push(format!("{cvt} {word}, {}, {};", pair[1], pair[0]));
-    }
-    store(body, "b32", 4, 2 * col, &words);
+    store(body, row);
 }
 
 /// Emits the forward's way to its keys and values: their tensor maps, or the addresses of a cache's rows it gathers.
@@ -1879,7 +2087,11 @@ fn build_blackwell_tcgen05_attn_kernel(
     let s_full_off = kv_empty_off + 8 * spec.stages;
     let p_full_off = s_full_off + 8 * slots;
     let o_full_off = p_full_off + 8 * slots;
-    let tmem_slot_off = o_full_off + 8 * consumers;
+    // A query prologue's barriers: its rows ready for the products and, in a pair, the queries landed in both CTAs.
+    let prologue = spec.surface.query_prologue.is_some();
+    let q_ready_off = o_full_off + 8 * consumers;
+    let q_landed_off = q_ready_off + 8;
+    let tmem_slot_off = q_ready_off + if prologue { 8 * cta_group } else { 0 };
     // 8 bytes a warp for the spans' reach.
     let slots_off = align_up(tmem_slot_off + 4, 8);
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
@@ -2023,6 +2235,13 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     let p_arrivals = if pair { "%r_softmax_warps" } else { "4" };
     body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + 0], {loaders};"));
+    if prologue {
+        // Every softmax warp of the pair hands over its rows; the leader's products tell each CTA its queries landed.
+        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {q_ready_off}], {};", 4 * consumers * cta_group));
+        if pair {
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {q_landed_off}], 1;"));
+        }
+    }
     // A gathered stage is full once each lane of the load warp's copies have landed.
     let kv_arrivals = if gathers { "32" } else { loaders };
     for s in 0..spec.stages {
@@ -2173,6 +2392,20 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     body.push("mov.u32 %r_bar, %r_smem32;".into());
     wait(&mut body, "%r_bar", "0", "MMA_Q", true);
+    if prologue {
+        // The queries are here in both CTAs of a pair: each one's softmax takes its prologue, then the products start.
+        if pair {
+            body.extend([
+                format!("add.u32 %r_bar, %r_smem32, {q_landed_off};"),
+                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
+                "cvt.u64.u32 %rd_peer_bar, %r_bar;".into(),
+                "mapa.shared::cluster.u64 %rd_peer_bar, %rd_peer_bar, 1;".into(),
+                "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_peer_bar];".into(),
+            ]);
+        }
+        body.push(format!("add.u32 %r_bar, %r_smem32, {q_ready_off};"));
+        wait(&mut body, "%r_bar", "0", "MMA_QP", true);
+    }
     body.extend([
         format!("mov.u32 %r_idesc_qk, {idesc_qk};"),
         format!("mov.u32 %r_idesc_pv, {idesc_pv};"),
@@ -2502,6 +2735,26 @@ fn build_blackwell_tcgen05_attn_kernel(
         format!("add.u32 %r_obar, %r_obar, {o_full_off};"),
         "setp.eq.u32 %p_l0, %r_lane, 0;".into(),
     ]);
+    if prologue {
+        // The rows' prologue once the queries have landed, then each warp hands its rows to the products.
+        if pair {
+            body.push(format!("add.u32 %r_pl_tile, %r_smem32, {q_landed_off};"));
+            wait(&mut body, "%r_pl_tile", "0", "SM_QL", true);
+        } else {
+            wait(&mut body, "%r_smem32", "0", "SM_Q", false);
+        }
+        body.extend([format!("mad.lo.u32 %r_pl_local, %r_g, {rows}, %r_local_q;"), format!("add.u32 %r_pl_tile, %r_smem32, {q_off};")]);
+        let tile = surface::QueryTile::Atoms { pitch: local_q, swizzle: spec.swizzle };
+        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%p_active_warp"), "SM");
+        body.extend([
+            "fence.proxy.async.shared::cta;".into(),
+            "bar.warp.sync 0xffffffff;".into(),
+            "@!%p_l0 bra L_SM_QP_ARRIVED;".into(),
+            format!("add.u32 %r_bar, %r_smem32, {q_ready_off};"),
+        ]);
+        arrive_on_leader(&mut body, "%r_bar");
+        body.push("L_SM_QP_ARRIVED:".into());
+    }
     surface::emit_initial_row(&mut body, spec, &row0, ("%f_m", "%f_l", "%f_sf_al0"), "SM");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "SM");
     surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
@@ -2792,7 +3045,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     emit_output_row_address(&mut body, spec, &row0, "%rd_out", "%rd_off");
 
     let o_regs: Vec<String> = (0..16).map(|i| format!("%f_o{i}")).collect();
-    let store_o = |body: &mut Vec<String>, chunk: u32| emit_output_values(body, spec, "%rd_out", chunk * 16, &o_regs, "@%p_in_q ");
+    let store_o = |body: &mut Vec<String>, chunk: u32| emit_output_values(body, spec, "%rd_out", (None, chunk * 16), &o_regs, "@%p_in_q ");
     for chunk in 0..o_chunks {
         // Without a tile of keys the output holds nothing, unless a carried sum of values is there.
         if !carried {
@@ -3260,6 +3513,20 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_smem32 + 0], 0;".into(),
         "@!%p_arr bra L_H_WAIT_Q;".into(),
     ]);
+    if spec.surface.query_prologue.is_some() {
+        // The first 64 threads of each consumer warpgroup take its 64 rows' prologue, which every consumer then waits for.
+        body.extend([
+            "and.b32 %r_pl_local, %r_tid, 127;".into(),
+            "setp.lt.u32 %p_pl_act, %r_pl_local, 64;".into(),
+            "shr.u32 %r_pl_t, %r_tid, 7;".into(),
+            "sub.u32 %r_pl_t, %r_pl_t, 1;".into(),
+            "mad.lo.u32 %r_pl_local, %r_pl_t, 64, %r_pl_local;".into(),
+            format!("add.u32 %r_pl_tile, %r_smem32, {q_off};"),
+        ]);
+        let tile = surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle };
+        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%p_pl_act"), "H");
+        body.extend(["fence.proxy.async.shared::cta;".into(), format!("bar.sync 1, {};", 128 * consumers)]);
+    }
     // Consumer warpgroup row coordinates: wgmma Table-139 (`warp = (tid - 128) >> 5`, `group = lane >> 2`),
     // holding TWO independent rows of the tile per thread, the second 8 past the first (`emit_query_row`).
     body.extend([
@@ -3840,11 +4107,17 @@ fn build_mma_sync_attn_kernel(
         }
     };
     let step = |body: &mut Vec<String>| {
-        if uses_tma {
-            // The queries load beside the first key tiles.
+        if uses_tma || spec.surface.query_prologue.is_some() {
+            // The queries load beside the first key tiles; their prologue, a row a thread, before any product reads them.
             body.push("setp.ne.u32 %p_done, %r_kidx, 0;".into());
             body.push("@%p_done bra L_QUERIES_HERE;".into());
             await_queries(body, "FIRST");
+            if spec.surface.query_prologue.is_some() {
+                body.push(format!("setp.lt.u32 %p_pl_act, %r_tid, {};", spec.block_q));
+                let tile = if uses_tma { surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle } } else { surface::QueryTile::Rows };
+                surface::emit_query_prologue(body, spec, ("%r_q_addr", tile), ("%r_tid", "%p_pl_act"), "MS");
+                body.push("bar.sync 0;".into());
+            }
             body.push("L_QUERIES_HERE:".into());
         }
         position(body, "%r_kidx", "%r_kv");
@@ -4160,6 +4433,7 @@ mod tests {
             heads: req.num_q_heads,
             sinks: None,
             carried: None,
+            gate: None,
             accurate: req.accurate,
             uses_pdl: req.uses_pdl,
         }

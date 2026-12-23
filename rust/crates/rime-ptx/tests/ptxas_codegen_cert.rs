@@ -11,7 +11,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
-    QsaAttentionSpec, Sinks,
+    Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, emit_attention_ptx,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -657,6 +657,37 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
+            // A gated output kept ungated too, over queries normed then turned in their trailing half, kept as well; a
+            // gate of each head over queries turned in pairs.
+            (
+                "gated_prologue",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 0.5f32.to_bits(), keeps_ungated: true }),
+                    query_prologue: Some(QueryPrologue {
+                        norm_eps: Some(1e-6f32.to_bits()),
+                        rope: Some(Rope { rotary_dim: hd / 2, interleaved: false, trailing: true, rows: true }),
+                        rope_first: false,
+                        keeps: true,
+                    }),
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "gated_head",
+                AttentionSurface {
+                    heads: 8,
+                    gate: Some(Gate { act: GateAct::Softplus2, per_head: true, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                    query_prologue: Some(QueryPrologue {
+                        norm_eps: None,
+                        rope: Some(Rope { rotary_dim: hd, interleaved: true, trailing: false, rows: false }),
+                        rope_first: true,
+                        keeps: false,
+                    }),
+                    ..AttentionSurface::default()
+                },
+            ),
             (
                 "carried",
                 AttentionSurface {
@@ -892,6 +923,81 @@ ptxas: &Path, version: Version) -> Report {
                     bias: Some(Bias::Separable),
                     bias_grads: true,
                     dropout: Some(Dropout::of_rate(0.1, true, true)),
+                    ..AttentionSurface::default()
+                },
+            ),
+            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk with a dropout.
+            (
+                "delta",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                    fill: true,
+                    dq_only: true,
+                    delta: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "delta_dropped",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    bias: Some(Bias::Separable),
+                    dropout: Some(Dropout::of_rate(0.1, true, true)),
+                    dq_only: true,
+                    delta: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            // A gated delta call's output gradient through the gate and the gate's own, of each column and of each head.
+            (
+                "delta_gated",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    gate: Some(Gate { act: GateAct::Silu, per_head: false, scale: 0.75f32.to_bits(), keeps_ungated: false }),
+                    dq_only: true,
+                    delta: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "delta_gated_head",
+                AttentionSurface {
+                    heads: 8,
+                    gate: Some(Gate { act: GateAct::Softplus, per_head: true, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                    dq_only: true,
+                    delta: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            // `dQ` and `dK` turned back by their rotations, the trailing half of each head; `dQ`'s partials in the order of
+            // their key tiles.
+            (
+                "rotations",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    rope_pullback: Some(RopePullback {
+                        rope: Rope { rotary_dim: hd / 2, interleaved: false, trailing: true, rows: true },
+                        query: true,
+                        key: true,
+                    }),
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "deterministic",
+                AttentionSurface {
+                    heads: 8,
+                    deterministic: true,
+                    rope_pullback: Some(RopePullback {
+                        rope: Rope { rotary_dim: hd, interleaved: true, trailing: false, rows: false },
+                        query: true,
+                        key: false,
+                    }),
                     ..AttentionSurface::default()
                 },
             ),
@@ -2805,6 +2911,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             heads: 32,
             sinks: Some(Sinks::Query),
             carried: Some(Carried { values: true }),
+            gate: None,
             accurate: false,
             uses_pdl: pdl,
         })

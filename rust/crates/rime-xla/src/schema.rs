@@ -394,7 +394,7 @@ const REDUCTION_ATTRS: &[AttrSpec] = &[
 ];
 
 const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
-    req_str("direction", &["forward", "fwd", "backward", "bwd"]),
+    req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
     req_str("mask", MASK_NAMES),
     opt_u32_inferred("window_size"),
     req_f64("scale"),
@@ -430,6 +430,22 @@ const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
     opt_bool("query_scales", false),
     opt_bool("key_scales", false),
     opt_f64_none("rounds"),
+    // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
+    // their rotations, and a deterministic backward.
+    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+    opt_f64_none("output_scale"),
+    opt_bool("keeps_ungated", false),
+    opt_bool("query_norm", false),
+    opt_f64_none("query_norm_eps"),
+    opt_bool("key_norm", false),
+    opt_str_none("rope", &["half", "interleaved"]),
+    opt_str_none("rope_span", &["leading", "trailing"]),
+    opt_u32("rotary_dim", 0),
+    opt_bool_inferred("query_rope"),
+    opt_bool_inferred("key_rope"),
+    opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
+    opt_bool("keeps_prologued", false),
+    opt_bool("deterministic", false),
     opt_bool("uses_pdl", false),
 ];
 
@@ -470,14 +486,32 @@ const ATTENTION_DECODE_ATTRS: &[AttrSpec] = &[
     opt_bool("query_scales", false),
     opt_bool("key_scales", false),
     opt_f64_none("rounds"),
+    // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
+    // their rotations, and a deterministic backward.
+    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+    opt_f64_none("output_scale"),
+    opt_bool("keeps_ungated", false),
+    opt_bool("query_norm", false),
+    opt_f64_none("query_norm_eps"),
+    opt_bool("key_norm", false),
+    opt_str_none("rope", &["half", "interleaved"]),
+    opt_str_none("rope_span", &["leading", "trailing"]),
+    opt_u32("rotary_dim", 0),
+    opt_bool_inferred("query_rope"),
+    opt_bool_inferred("key_rope"),
+    opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
+    opt_bool("keeps_prologued", false),
+    opt_bool("deterministic", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
-/// A merge's: the sinks and carried state it folds in.
+/// A merge's: the sinks and carried state it folds in, and the gate of its output.
 const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
     opt_str_none("sinks", &["head", "query"]),
     opt_str_none("initial", &["carried", "carried_values"]),
+    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
+    opt_f64_none("output_scale"),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
