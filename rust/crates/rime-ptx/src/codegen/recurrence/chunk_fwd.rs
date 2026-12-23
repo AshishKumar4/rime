@@ -2093,7 +2093,7 @@ fn plan_chunk_wu_bwd_internal(
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let decays = matches!(req.decay, DecayKind::PerHead);
     let mut params = vec![pointer("p_k"), pointer("p_v"), pointer("p_beta")];
-    let tokens = |width: u32, same: Option<u8>, mask: u32| FormalBufferSpec {
+    let tokens = |width: u32, same: Option<u8>, mask: u16| FormalBufferSpec {
         dtype_mask: mask, rank: Some(3), dims: [eq_bh, eq_t, fixed(width), any, any], same_dtype_as_arg: same,
     };
     let gates = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, any, any, any], same_dtype_as_arg: None };
