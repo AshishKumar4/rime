@@ -105,15 +105,19 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
 /// was read from (`mov.u64 r, <param>; cvta.param.u64 r, r;`).
 pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> Result<(), String> {
     let Ok(stmts) = kernel.body.stmts() else { return Ok(()) };
-    let box_bytes = |param: &str| -> Result<u64, String> {
+    let box_bytes = |param: &str, dims: usize| -> Result<u64, String> {
         let index = kernel.params.iter().position(|p| p.name == param).ok_or_else(|| format!("no parameter {param}"))?;
         let tma = abi
             .tma_expectations
             .iter()
             .find(|tma| usize::from(tma.param_index) == index)
             .ok_or_else(|| format!("parameter {param} has no tensor map in the ABI"))?;
+        let rank = usize::from(tma.rank);
+        if !(1..=tma.box_dim.len()).contains(&rank) || rank != dims {
+            return Err(format!("{param}'s map has rank {rank}, its load {dims} coordinates"));
+        }
         let inner = tma.data_type.inner_box_bytes(tma.box_dim[0]).map_err(|e| format!("{param}'s inner box: {e:?}"))?;
-        tma.box_dim[1..usize::from(tma.rank)]
+        tma.box_dim[1..rank]
             .iter()
             .try_fold(inner, |bytes, &extent| bytes.checked_mul(u64::from(extent)))
             .ok_or_else(|| format!("{param}'s box overflows"))
@@ -123,7 +127,11 @@ pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> R
 
 /// Whether each transaction producer among `rings` expects the bytes its loads move, each its map's box
 /// (`box_bytes` of the parameter it was read from).
-fn expected_bytes(stmts: &[PtxStmt], rings: &[Ring], box_bytes: &dyn Fn(&str) -> Result<u64, String>) -> Result<(), String> {
+fn expected_bytes(
+    stmts: &[PtxStmt],
+    rings: &[Ring],
+    box_bytes: &dyn Fn(&str, usize) -> Result<u64, String>,
+) -> Result<(), String> {
     for ring in rings {
         let Ring::WarpSpecialized(side) = ring else { continue };
         let WsRole::Producer { arrival: OwnedArrival::Transactions(expected), .. } = &side.role else { continue };
@@ -137,34 +145,42 @@ fn expected_bytes(stmts: &[PtxStmt], rings: &[Ring], box_bytes: &dyn Fn(&str) ->
     Ok(())
 }
 
-/// The bytes the TMA loads within `span` move, each its map's box (`box_bytes` of the parameter it was read from).
+/// The bytes the TMA loads within `span` move, each its map's box (`box_bytes` of the parameter it was read from, at
+/// the load's dimensionality).
 fn transaction_bytes(
     stmts: &[PtxStmt],
     (start, end): (usize, usize),
-    box_bytes: &dyn Fn(&str) -> Result<u64, String>,
+    box_bytes: &dyn Fn(&str, usize) -> Result<u64, String>,
 ) -> Result<u64, String> {
-    stmts[start..=end].iter().enumerate().try_fold(0u64, |moved, (at, stmt)| {
-        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, .. }, .. } = stmt else { return Ok(moved) };
-        let param = map_parameter(stmts, start + at, map.as_str())?;
-        moved.checked_add(box_bytes(&param)?).ok_or_else(|| "its loads' bytes overflow".to_owned())
+    stmts[start..=end].iter().try_fold(0u64, |moved, stmt| {
+        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, coords, .. }, .. } = stmt else { return Ok(moved) };
+        let param = map_parameter(stmts, start, map.as_str())?;
+        moved.checked_add(box_bytes(&param, coords.len())?).ok_or_else(|| "its loads' bytes overflow".to_owned())
     })
 }
 
-/// The parameter the tensor map in `register` at `at` was read from: its last write `cvta.param.u64 r, r`, and the
-/// one before it `mov.u64 r, <param>`.
-fn map_parameter(stmts: &[PtxStmt], at: usize, register: &str) -> Result<String, String> {
-    let write = |before: usize| {
-        (0..before).rev().find(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, register)))
-    };
-    let converted = write(at).filter(|&i| stmts[i] == stmt_of(&format!("cvta.param.u64 {register}, {register};")));
-    let read = converted.and_then(write).and_then(|i| match &stmts[i] {
-        PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::MovU64, srcs, .. } } => match srcs.as_slice() {
-            [Operand::Symbol(param)] => Some(param.clone()),
-            _ => None,
-        },
+/// The parameter the tensor map in `register` was read from, for a producer whose loop starts at `start`: the
+/// register's only writes in the kernel are `mov.u64 r, <param>` and `cvta.param.u64 r, r` right after it, both before
+/// the loop, and no branch passes them on the way to it.
+fn map_parameter(stmts: &[PtxStmt], start: usize, register: &str) -> Result<String, String> {
+    let writes: Vec<usize> =
+        (0..stmts.len()).filter(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, register))).collect();
+    let param = match writes[..] {
+        [read, converted] if converted == read + 1 && converted < start && !bypassed(stmts, read, start) => {
+            let cvta = stmts[converted] == stmt_of(&format!("cvta.param.u64 {register}, {register};"));
+            match &stmts[read] {
+                PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::MovU64, srcs, .. } } if cvta => {
+                    match srcs.as_slice() {
+                        [Operand::Symbol(param)] => Some(param.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
         _ => None,
-    });
-    read.ok_or_else(|| format!("its tensor map {register} is read from no parameter"))
+    };
+    param.ok_or_else(|| format!("its tensor map {register} is not read from one parameter alone before its loop"))
 }
 
 /// One element of a ring's template.
@@ -426,12 +442,7 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
     let writes = |register: &str| -> Vec<usize> {
         (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Op { inst, .. } if defines(inst, register))).collect()
     };
-    let bypassed = |from: usize, to: usize| {
-        stmts[..from].iter().any(|stmt| {
-            matches!(stmt, PtxStmt::Op { inst: PtxInst::Bra { target }, .. }
-                if stmts[from + 1..=to].iter().any(|s| matches!(s, PtxStmt::Label(l) if l == target)))
-        })
-    };
+    let bypassed = |from: usize, to: usize| bypassed(stmts, from, to);
     for (template, &(start, _)) in templates.iter().zip(&spans) {
         if !template.elected {
             continue;
@@ -566,6 +577,14 @@ fn synchronizes(inst: &PtxInst) -> bool {
                 | PtxInst::SetMaxNReg { .. }
                 | PtxInst::Ret
         )
+}
+
+/// Whether a branch before `from` reaches a label after it, up to `to`: a path past the statement at `from`.
+fn bypassed(stmts: &[PtxStmt], from: usize, to: usize) -> bool {
+    stmts[..from].iter().any(|stmt| {
+        matches!(stmt, PtxStmt::Op { inst: PtxInst::Bra { target }, .. }
+            if stmts[from + 1..=to].iter().any(|s| matches!(s, PtxStmt::Label(l) if l == target)))
+    })
 }
 
 /// Each backward branch as (its target's position, its own).
@@ -809,7 +828,7 @@ mod tests {
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
         };
-        let kernel = |loads: &[&str]| {
+        let kernel = |loads: &[&str], extra: &[&str]| {
             let mut body: Vec<String> = [
                 "mov.u64 %rd_tmap_a, tmap_a;",
                 "cvta.param.u64 %rd_tmap_a, %rd_tmap_a;",
@@ -821,24 +840,32 @@ mod tests {
             WsRing::start(&mut body);
             let side = ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(12288), |body, _, _, _| {
                 body.extend(loads.iter().map(|map| load(map)));
+                body.extend(extra.iter().map(|line| (*line).to_owned()));
             });
             body.extend(["L_P_NEXT:".to_owned(), "ret;".to_owned()]);
             (parsed(&body), vec![side])
         };
-        let boxes = |param: &str| match param {
-            "tmap_a" => Ok(8192u64),
-            "tmap_w" => Ok(4096),
-            other => Err(format!("no box for {other}")),
+        let boxes = |param: &str, dims: usize| match (param, dims) {
+            ("tmap_a", 2) => Ok(8192u64),
+            ("tmap_w", 2) => Ok(4096),
+            (other, _) => Err(format!("no {dims}-dimensional box for {other}")),
         };
-        let (moved, rings) = kernel(&["%rd_tmap_a", "%rd_tmap_w"]);
+        let (moved, rings) = kernel(&["%rd_tmap_a", "%rd_tmap_w"], &[]);
         expected_bytes(&moved, &rings, &boxes).expect("the loads move the expected bytes");
-        for (what, loads) in [
-            ("a deleted load", &["%rd_tmap_a"][..]),
-            ("a doubled load", &["%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w"][..]),
-            ("a map read from no parameter", &["%rd_tmap_a", "%rd_other"][..]),
+        for (what, loads, extra) in [
+            ("a deleted load", &["%rd_tmap_a"][..], &[][..]),
+            ("a doubled load", &["%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w"][..], &[][..]),
+            ("a map read from no parameter", &["%rd_tmap_a", "%rd_other"][..], &[][..]),
+            ("a map rewritten in the loop", &["%rd_tmap_a", "%rd_tmap_w"][..], &["mov.u64 %rd_tmap_a, %rd_tmap_w;"][..]),
         ] {
-            let (stmts, rings) = kernel(loads);
+            let (stmts, rings) = kernel(loads, extra);
             assert!(expected_bytes(&stmts, &rings, &boxes).is_err(), "{what} was not refused");
         }
+        // A branch past a map's read, on the way to the loop.
+        let mut skipped = moved.clone();
+        skipped.insert(0, stmt("@%p_row bra L_READ;"));
+        let at = skipped.iter().position(|s| *s == stmt("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;")).expect("the read");
+        skipped.insert(at + 1, stmt("L_READ:"));
+        assert!(expected_bytes(&skipped, &rings, &boxes).is_err(), "a branch past a map's read was not refused");
     }
 }
