@@ -45,7 +45,7 @@ pub use linear_ce::{
     emit_linear_ce_merge_ptx, emit_linear_ce_merge_ptx_with_facts, plan_linear_ce_fwd_with_facts,
     plan_linear_ce_merge_with_facts,
 };
-pub use hooked::{Hooks, Read};
+pub use hooked::{Hooks, Packing, Plane, Read, Stored};
 pub use persistent::{
     Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_overwrite,
     emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_with_facts,
@@ -53,7 +53,7 @@ pub use persistent::{
 pub use plan::{
     GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
     GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmReads, GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
+    GemmPlanRequest, GemmReads, GemmScaleMode, RawOperand, derive_blackwell_tmem_turns, derive_gemm_plan,
     derive_gemm_stage_budget, derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
     derive_gemm_tma_box_mn, derive_planar_snake_band,
     derive_tcgen05_halves_swizzle, next_tmem_pow2,
