@@ -490,6 +490,19 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
     }
 }
 
+/// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`: one
+/// warpgroup's, Blackwell's product of 128 and 64 elsewhere, or two warpgroups of Hopper where the packed queries need
+/// them.
+const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32 {
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && gqa_ratio as u64 * seq_q as u64 > 64
+    {
+        128
+    } else {
+        64
+    }
+}
+
 /// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
 /// the largest power of two that divides the group up to `rows`.
 pub const fn decode_packed_heads(gqa_ratio: u32, rows: u32) -> u32 {
@@ -519,21 +532,22 @@ fn pick_decode_key_tile(
     if tile_req.requested_block_kv > 0 {
         return pick_prefill(tile_req, facts, false);
     }
-    if page_size >= 8 && page_size.is_multiple_of(8) {
-        let mut block_kv = 128;
-        while block_kv >= 16 {
-            let tried = if decode_pages_line_up(page_size, block_kv) {
-                pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false)
-            } else {
-                Err(AttentionPlanError::InvalidPageAlignment)
-            };
-            if let Ok(found) = tried {
-                return Ok(found);
-            }
-            block_kv /= 2;
+    // From 128 keys down to 16, until one is found.
+    let mut found = Err(AttentionPlanError::InvalidPageAlignment);
+    let mut block_kv = if page_size >= 8 && page_size.is_multiple_of(8) { 128 } else { 0 };
+    while block_kv >= 16 {
+        if decode_pages_line_up(page_size, block_kv) {
+            found = pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false);
         }
+        block_kv = match found {
+            Ok(_) => 0,
+            Err(_) => block_kv / 2,
+        };
     }
-    pick_prefill(tile_req, facts, false)
+    match found {
+        Ok(tile) => Ok(tile),
+        Err(_) => pick_prefill(tile_req, facts, false),
+    }
 }
 
 /// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
@@ -549,19 +563,11 @@ fn plan_decode_forward(
     gqa_ratio: u32,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
-    if req.has_doc_ids || direct && req.requested_splits > 1 {
+    let parts_of_direct = direct && req.requested_splits > 1;
+    if req.has_doc_ids || parts_of_direct {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    // One warpgroup's rows: Blackwell's product of 128, else 64, or two warpgroups of Hopper where the packed queries
-    // need them.
-    let hopper_pair = gqa_ratio as u64 * req.seq_q as u64 > 64;
-    let rows = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && hopper_pair
-    {
-        128
-    } else {
-        64
-    };
+    let rows = decode_rows(facts.family, gqa_ratio, req.seq_q);
     let packed = decode_packed_heads(gqa_ratio, rows);
     // A cache's queries sit at the ends of their rows' keys, so that no window walks one tile (`output_over_scores`):
     // the tile's resources are those of a walk over every key.

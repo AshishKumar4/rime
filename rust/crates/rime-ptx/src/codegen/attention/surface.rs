@@ -344,10 +344,7 @@ impl AttentionCodegenSpec {
     /// Whether a cache's tiles of keys gather their rows one at a time: from pages that no box of a tensor map places,
     /// of fewer than 8 keys or not lined up with the tiles.
     pub(super) fn gathers_keys(&self) -> bool {
-        self.surface.cache.and_then(|cache| cache.pages).is_some_and(|pages| {
-            let (size, tile) = (pages.size, self.block_kv);
-            !(size.is_multiple_of(tile) || tile.is_multiple_of(size) && size.is_multiple_of(8))
-        })
+        self.surface.cache.and_then(|cache| cache.pages).is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
     }
 
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
