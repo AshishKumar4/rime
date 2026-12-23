@@ -2312,6 +2312,7 @@ def codegen_emit_attention_ptx(
     head_major_pages: bool = False,
     sources: bool = False,
     cache: bool = False,
+    partials: bool = False,
     kv_splits: int = 1,
     packed_heads: int = 1,
     gate: Literal["sigmoid", "silu", "softplus", "softplus2"] | None = None,

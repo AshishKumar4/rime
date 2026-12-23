@@ -9,7 +9,8 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages,
-    PrefillTileConfig, QueryPrologue, Rope, RopePullback, Sinks, Rounds, decode_runs_on_forward, derive_attention_plan, derive_decode_forward_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
+    PrefillTileConfig, QueryPrologue, Rope, RopePullback, Sinks, Rounds, decode_runs_on_forward, derive_attention_plan,
+    derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -448,7 +449,10 @@ fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv
 }
 
 /// `surface` on the wire, after the plan's fixed fields.
-fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
+/// Encodes `surface` as a v4 plan holds it: its starting state in one byte (none, sinks of each head or query, a carried
+/// state with or without values, then those of sinks beside a carried state), whose high bit says that the plan's
+/// extensions follow it (`encode_attention_extensions`), which the cache is one of.
+fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extended: bool) {
     out.push(match surface.layout {
         AttentionLayout::Bhsd => 0,
         AttentionLayout::Bshd => 1,
@@ -461,16 +465,16 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
             out.extend_from_slice(&spans.runs.to_le_bytes());
         }
     }
-    out.push(match surface.sinks {
-        None => 0,
-        Some(Sinks::Head) => 1,
-        Some(Sinks::Query) => 2,
-    });
-    out.push(match surface.carried {
-        None => 0,
-        Some(Carried { values: false }) => 1,
-        Some(Carried { values: true }) => 2,
-    });
+    let start: u8 = match (surface.sinks, surface.carried) {
+        (None, None) => 0,
+        (Some(Sinks::Head), None) => 1,
+        (Some(Sinks::Query), None) => 2,
+        (None, Some(Carried { values: false })) => 3,
+        (None, Some(Carried { values: true })) => 4,
+        (Some(Sinks::Head), Some(Carried { values })) => 5 + u8::from(values),
+        (Some(Sinks::Query), Some(Carried { values })) => 7 + u8::from(values),
+    };
+    out.push(start | (u8::from(extended) << 7));
     out.push(
         u8::from(surface.values_in_key)
             | (u8::from(surface.accurate) << 1)
@@ -503,59 +507,154 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
     }
     // The bound of a rounded call's codes, 0 where it rounds none (no bound is 0).
     out.extend_from_slice(&surface.rounds.map_or(0, |rounds| rounds.bound).to_le_bytes());
-    // A cache: whether the batch rows choose its rows, and its pages' size and order.
-    match surface.cache {
-        None => out.push(0),
-        Some(cache) => {
-            let pages = cache.pages;
-            out.push(1 | (u8::from(cache.sources) << 1) | (u8::from(pages.is_some()) << 2) | (u8::from(pages.is_some_and(|p| p.head_major)) << 3));
-            if let Some(pages) = pages {
-                out.extend_from_slice(&pages.size.to_le_bytes());
-            }
+}
+
+/// Whether an attention plan carries extensions past a v4 plan's last field: a cache, splits or packed heads, a gate, a
+/// query prologue, a pullback of rotations or ordered adds.
+fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
+    surface.cache.is_some()
+        || kv_splits != 1
+        || packed_heads != 1
+        || surface.gate.is_some()
+        || surface.query_prologue.is_some()
+        || surface.rope_pullback.is_some()
+        || surface.deterministic
+}
+
+/// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: a byte of which follow (bit 0
+/// the cache, bit 1 the splits and packed heads, bit 2 the gate, bit 3 the query prologue, bit 4 the pullback of
+/// rotations, bit 5 ordered adds), then each that does: the cache (whether the batch rows choose its rows, its pages'
+/// size and order, whether it writes partials); the splits and packed heads; the gate (its activation, each head's and
+/// kept ungated, and its scale); the query prologue (whether it norms, rotates, rotates first and keeps, the norm's
+/// epsilon and the rotation); the pullback (of which sides, and the rotation).
+fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) {
+    let tiles = kv_splits != 1 || packed_heads != 1;
+    out.push(
+        u8::from(surface.cache.is_some())
+            | (u8::from(tiles) << 1)
+            | (u8::from(surface.gate.is_some()) << 2)
+            | (u8::from(surface.query_prologue.is_some()) << 3)
+            | (u8::from(surface.rope_pullback.is_some()) << 4)
+            | (u8::from(surface.deterministic) << 5),
+    );
+    if let Some(cache) = surface.cache {
+        let pages = cache.pages;
+        out.push(
+            u8::from(cache.sources)
+                | (u8::from(pages.is_some()) << 1)
+                | (u8::from(pages.is_some_and(|p| p.head_major)) << 2)
+                | (u8::from(cache.partials) << 3),
+        );
+        if let Some(pages) = pages {
+            out.extend_from_slice(&pages.size.to_le_bytes());
         }
     }
-    // The gate: its activation (0 none), each head's and kept ungated, and its scale.
-    match surface.gate {
-        None => out.push(0),
-        Some(gate) => {
-            out.push(match gate.act {
-                GateAct::Sigmoid => 1,
-                GateAct::Silu => 2,
-                GateAct::Softplus => 3,
-                GateAct::Softplus2 => 4,
-            } | (u8::from(gate.per_head) << 4) | (u8::from(gate.keeps_ungated) << 5));
-            out.extend_from_slice(&gate.scale.to_le_bytes());
-        }
+    if tiles {
+        out.extend_from_slice(&kv_splits.to_le_bytes());
+        out.extend_from_slice(&packed_heads.to_le_bytes());
+    }
+    if let Some(gate) = surface.gate {
+        out.push(match gate.act {
+            GateAct::Sigmoid => 1,
+            GateAct::Silu => 2,
+            GateAct::Softplus => 3,
+            GateAct::Softplus2 => 4,
+        } | (u8::from(gate.per_head) << 4) | (u8::from(gate.keeps_ungated) << 5));
+        out.extend_from_slice(&gate.scale.to_le_bytes());
     }
     let rope = |out: &mut Vec<u8>, rope: Rope| {
         out.push(u8::from(rope.interleaved) | (u8::from(rope.trailing) << 1) | (u8::from(rope.rows) << 2));
         out.extend_from_slice(&rope.rotary_dim.to_le_bytes());
     };
-    // The query prologue: whether it norms, rotates (first) and keeps; the norm's epsilon and the rotation.
-    match surface.query_prologue {
-        None => out.push(0),
-        Some(prologue) => {
-            out.push(1 | (u8::from(prologue.norm_eps.is_some()) << 1) | (u8::from(prologue.rope.is_some()) << 2) | (u8::from(prologue.rope_first) << 3) | (u8::from(prologue.keeps) << 4));
-            if let Some(eps) = prologue.norm_eps {
-                out.extend_from_slice(&eps.to_le_bytes());
-            }
-            if let Some(r) = prologue.rope {
-                rope(out, r);
-            }
+    if let Some(prologue) = surface.query_prologue {
+        out.push(
+            u8::from(prologue.norm_eps.is_some())
+                | (u8::from(prologue.rope.is_some()) << 1)
+                | (u8::from(prologue.rope_first) << 2)
+                | (u8::from(prologue.keeps) << 3),
+        );
+        if let Some(eps) = prologue.norm_eps {
+            out.extend_from_slice(&eps.to_le_bytes());
+        }
+        if let Some(r) = prologue.rope {
+            rope(out, r);
         }
     }
-    // The backward's pullback of its rotations: of which sides, and the rotation; then whether it is deterministic.
-    match surface.rope_pullback {
-        None => out.push(0),
-        Some(back) => {
-            out.push(1 | (u8::from(back.query) << 1) | (u8::from(back.key) << 2));
-            rope(out, back.rope);
-        }
+    if let Some(back) = surface.rope_pullback {
+        out.push(u8::from(back.query) | (u8::from(back.key) << 1));
+        rope(out, back.rope);
     }
-    out.push(u8::from(surface.deterministic));
 }
 
-fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface, XlaError> {
+/// Decodes what `encode_attention_extensions` encodes into `surface`, and the splits and packed heads: each present only
+/// where it differs from a v4 plan's.
+fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
+    let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
+    let present = cur.read_u8()?;
+    if present == 0 || present >> 6 != 0 {
+        return Err(wire("extensions", present));
+    }
+    if present & 1 != 0 {
+        let v = cur.read_u8()?;
+        if v >> 4 != 0 {
+            return Err(wire("cache", v));
+        }
+        surface.cache = Some(KeyCache {
+            sources: v & 1 != 0,
+            pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
+            partials: v & 8 != 0,
+        });
+    }
+    let tiles = if present & 2 != 0 {
+        let (kv_splits, packed_heads) = (cur.read_u32()?, cur.read_u32()?);
+        if kv_splits == 1 && packed_heads == 1 {
+            return Err(XlaError::Wire("non-canonical attention plan: splits and packed heads of a v4 plan".into()));
+        }
+        (kv_splits, packed_heads)
+    } else {
+        (1, 1)
+    };
+    if present & 4 != 0 {
+        let v = cur.read_u8()?;
+        if v >> 6 != 0 || !(1..=4).contains(&(v & 15)) {
+            return Err(wire("gate", v));
+        }
+        let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
+        surface.gate = Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: v & 32 != 0, scale: cur.read_u32()? });
+    }
+    let rope = |cur: &mut PlanCursor<'_>| -> Result<Rope, XlaError> {
+        let v = cur.read_u8()?;
+        if v >> 3 != 0 {
+            return Err(wire("rope", v));
+        }
+        Ok(Rope { interleaved: v & 1 != 0, trailing: v & 2 != 0, rows: v & 4 != 0, rotary_dim: cur.read_u32()? })
+    };
+    if present & 8 != 0 {
+        let v = cur.read_u8()?;
+        if v >> 4 != 0 {
+            return Err(wire("query prologue", v));
+        }
+        surface.query_prologue = Some(QueryPrologue {
+            norm_eps: if v & 1 != 0 { Some(cur.read_u32()?) } else { None },
+            rope: if v & 2 != 0 { Some(rope(cur)?) } else { None },
+            rope_first: v & 4 != 0,
+            keeps: v & 8 != 0,
+        });
+    }
+    if present & 16 != 0 {
+        let v = cur.read_u8()?;
+        if v >> 2 != 0 {
+            return Err(wire("rope pullback", v));
+        }
+        surface.rope_pullback = Some(RopePullback { query: v & 1 != 0, key: v & 2 != 0, rope: rope(cur)? });
+    }
+    surface.deterministic = present & 32 != 0;
+    Ok(tiles)
+}
+
+/// Decodes what `encode_attention_surface` encodes, and whether the plan's extensions follow it; its cache is the
+/// extensions'.
+fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurface, bool), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let layout = match cur.read_u8()? {
         0 => AttentionLayout::Bhsd,
@@ -568,17 +667,19 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         v if v & 1 == 1 && v >> 3 == 0 => Some(KeySpans { runs: cur.read_u32()?, ids: v & 2 != 0, bits: v & 4 != 0 }),
         v => return Err(wire("spans", v)),
     };
-    let sinks = match cur.read_u8()? {
-        0 => None,
-        1 => Some(Sinks::Head),
-        2 => Some(Sinks::Query),
-        v => return Err(wire("sinks", v)),
-    };
-    let carried = match cur.read_u8()? {
-        0 => None,
-        1 => Some(Carried { values: false }),
-        2 => Some(Carried { values: true }),
-        v => return Err(wire("carried state", v)),
+    let start = cur.read_u8()?;
+    let extended = start & 0x80 != 0;
+    let (sinks, carried) = match start & 0x7f {
+        0 => (None, None),
+        1 => (Some(Sinks::Head), None),
+        2 => (Some(Sinks::Query), None),
+        3 => (None, Some(Carried { values: false })),
+        4 => (None, Some(Carried { values: true })),
+        v @ 5..=8 => (
+            Some(if v < 7 { Sinks::Head } else { Sinks::Query }),
+            Some(Carried { values: (v - 5) % 2 == 1 }),
+        ),
+        v => return Err(wire("starting state", v)),
     };
     let flags = cur.read_u8()?;
     let form = cur.read_u8()?;
@@ -612,55 +713,13 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         0 => None,
         bound => Some(Rounds { bound }),
     };
-    let cache = match cur.read_u8()? {
-        0 => None,
-        v if v & 1 == 1 && v >> 4 == 0 => Some(KeyCache {
-            sources: v & 2 != 0,
-            pages: if v & 4 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 8 != 0 }) } else { None },
-        }),
-        v => return Err(wire("cache", v)),
-    };
-    let gate = match cur.read_u8()? {
-        0 => None,
-        v if v >> 6 == 0 && (1..=4).contains(&(v & 15)) => {
-            let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
-            Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: v & 32 != 0, scale: cur.read_u32()? })
-        }
-        v => return Err(wire("gate", v)),
-    };
-    let rope = |cur: &mut PlanCursor<'_>| -> Result<Rope, XlaError> {
-        let v = cur.read_u8()?;
-        if v >> 3 != 0 {
-            return Err(wire("rope", v));
-        }
-        Ok(Rope { interleaved: v & 1 != 0, trailing: v & 2 != 0, rows: v & 4 != 0, rotary_dim: cur.read_u32()? })
-    };
-    let query_prologue = match cur.read_u8()? {
-        0 => None,
-        v if v & 1 == 1 && v >> 5 == 0 => Some(QueryPrologue {
-            norm_eps: if v & 2 != 0 { Some(cur.read_u32()?) } else { None },
-            rope: if v & 4 != 0 { Some(rope(cur)?) } else { None },
-            rope_first: v & 8 != 0,
-            keeps: v & 16 != 0,
-        }),
-        v => return Err(wire("query prologue", v)),
-    };
-    let rope_pullback = match cur.read_u8()? {
-        0 => None,
-        v if v & 1 == 1 && v >> 3 == 0 => Some(RopePullback { query: v & 2 != 0, key: v & 4 != 0, rope: rope(cur)? }),
-        v => return Err(wire("rope pullback", v)),
-    };
-    let deterministic = match cur.read_u8()? {
-        v @ (0 | 1) => v == 1,
-        v => return Err(wire("deterministic", v)),
-    };
-    Ok(AttentionSurface {
+    Ok((AttentionSurface {
         layout,
         heads,
         spans,
         sinks,
         carried,
-        cache,
+        cache: None,
         values_in_key: flags & 1 != 0,
         accurate: flags & 2 != 0,
         dq_only: flags & 4 != 0,
@@ -672,11 +731,11 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         key_scales: flags & 128 != 0,
         rounds,
         delta: false,
-        gate,
-        query_prologue,
-        rope_pullback,
-        deterministic,
-    })
+        gate: None,
+        query_prologue: None,
+        rope_pullback: None,
+        deterministic: false,
+    }, extended))
 }
 
 pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
@@ -1045,12 +1104,14 @@ impl Stage4FamilyPlan {
                     push_u32(&mut out, sc);
                 }
                 push_u32(&mut out, value_dim);
-                encode_attention_surface(&mut out, surface);
+                let extended = attention_extended(&surface, kv_splits, packed_heads);
+                encode_attention_surface(&mut out, surface, extended);
                 if let Some(fill) = fill_bits {
                     push_u32(&mut out, fill);
                 }
-                push_u32(&mut out, kv_splits);
-                push_u32(&mut out, packed_heads);
+                if extended {
+                    encode_attention_extensions(&mut out, &surface, kv_splits, packed_heads);
+                }
             }
             Self::Recurrence {
                 stage,
@@ -1163,12 +1224,14 @@ impl Stage4FamilyPlan {
                 let softcap_val_bits = if softcap { Some(cur.read_u32()?) } else { None };
                 validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
                 let value_dim = cur.read_u32()?;
-                let surface = AttentionSurface { delta, ..decode_attention_surface(&mut cur)? };
+                let (mut surface, extended) = decode_attention_surface(&mut cur)?;
+                surface.delta = delta;
                 let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
                 if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
                 }
-                let (kv_splits, packed_heads) = (cur.read_u32()?, cur.read_u32()?);
+                let (kv_splits, packed_heads) =
+                    if extended { decode_attention_extensions(&mut cur, &mut surface)? } else { (1, 1) };
                 Self::Attention {
                     target_sm,
                     direction,
@@ -1796,7 +1859,8 @@ fn build_family_plan(
 }
 
 /// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward: where tensor
-/// cores take its queries' type (`derive_decode_forward_plan`); the vector kernels take the rest.
+/// cores take its queries' type (`decode_runs_on_forward`, as `derive_attention_plan` routes it); the vector kernels take
+/// the rest.
 pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     let decode = matches!(
         req.composite_name.as_str(),
@@ -1849,10 +1913,17 @@ fn decode_on_forward(
         return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
     }
     let value_dim_attr = attrs.take_u32("value_dim", 0)?;
-    let ParsedSurface { surface, bias, fill } = match parse_attention_surface(attrs, AttentionDirection::Forward)? {
+    // `has_sinks` spells `sinks="head"` as the vector kernels took it.
+    let has_sinks = attrs.take_bool("has_sinks", false)?;
+    let ParsedSurface { mut surface, bias, fill } = match parse_attention_surface(attrs, AttentionDirection::Forward)? {
         Ok(parsed) => parsed,
         Err(reason) => return Ok(Err(reason)),
     };
+    match (has_sinks, surface.sinks) {
+        (false, _) => {}
+        (true, None) => surface.sinks = Some(Sinks::Head),
+        (true, Some(_)) => return Ok(Err(format!("{name} takes has_sinks or sinks, not both"))),
+    }
     if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
         return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
     }
@@ -1863,7 +1934,7 @@ fn decode_on_forward(
         return Ok(Err(format!("{name} keeps neither the ungated output nor its queries: a decode has no backward")));
     }
     let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
-    let cache = KeyCache { pages, sources };
+    let cache = KeyCache { pages, sources, partials: !direct };
     let dims = |at: usize| -> Option<&[u64]> { req.operands.get(at).map(|t| t.dims.as_slice()) };
     let (Some(q), Some(k)) = (dims(0), dims(1)) else {
         return Ok(Err(format!("{name} takes the queries and the cache's keys")));
@@ -1950,8 +2021,9 @@ fn decode_on_forward(
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    let plan = match derive_decode_forward_plan(plan_req, facts) {
-        Ok(plan) => plan,
+    let plan = match derive_attention_plan(plan_req, facts) {
+        Ok(plan) if plan.uses_tensor_core => plan,
+        Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
         Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
     };
     Ok(Ok(Stage4FamilyPlan::Attention {

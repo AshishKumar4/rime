@@ -378,30 +378,30 @@ impl Stage4AttentionPlan {
         }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
-        out.push(match self.merge_sinks {
+        // A trailer of flags where any is set: bit 0 head-major pages (the one a v4 plan had), bits 1-2 the merge's sinks,
+        // bits 3-4 its carried state and bit 5 its gate, whose activation and scale follow.
+        let sinks: u8 = match self.merge_sinks {
             None => 0,
             Some(Sinks::Head) => 1,
             Some(Sinks::Query) => 2,
-        });
-        out.push(match self.merge_carried {
+        };
+        let carried: u8 = match self.merge_carried {
             None => 0,
             Some(Carried { values: false }) => 1,
             Some(Carried { values: true }) => 2,
-        });
-        match self.merge_gate {
-            None => out.push(0),
-            Some(gate) => {
-                out.push(match gate.act {
-                    GateAct::Sigmoid => 1,
-                    GateAct::Silu => 2,
-                    GateAct::Softplus => 3,
-                    GateAct::Softplus2 => 4,
-                } | (u8::from(gate.per_head) << 4));
-                out.extend_from_slice(&gate.scale.to_le_bytes());
-            }
+        };
+        let trailer = u8::from(self.kv_head_major_pages) | (sinks << 1) | (carried << 3) | (u8::from(self.merge_gate.is_some()) << 5);
+        if trailer != 0 {
+            out.push(trailer);
         }
-        if self.kv_head_major_pages {
-            out.push(1);
+        if let Some(gate) = self.merge_gate {
+            out.push(match gate.act {
+                GateAct::Sigmoid => 1,
+                GateAct::Silu => 2,
+                GateAct::Softplus => 3,
+                GateAct::Softplus2 => 4,
+            } | (u8::from(gate.per_head) << 4));
+            out.extend_from_slice(&gate.scale.to_le_bytes());
         }
         Ok(out)
     }
@@ -439,37 +439,40 @@ impl Stage4AttentionPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let merge_sinks = match cur.read_u8()? {
+        // The trailer of flags, present where any is set (`encode`).
+        let trailer = match cur.remaining() {
+            0 => 0,
+            _ => match cur.read_u8()? {
+                0 => return Err(XlaError::Wire("non-canonical Stage4AttentionPlan empty trailer".into())),
+                v => v,
+            },
+        };
+        let kv_head_major_pages = trailer & 1 != 0;
+        let merge_sinks = match (trailer >> 1) & 3 {
             0 => None,
             1 => Some(Sinks::Head),
             2 => Some(Sinks::Query),
             v => return Err(XlaError::Wire(format!("unknown merge sinks {v}"))),
         };
-        let merge_carried = match cur.read_u8()? {
+        let merge_carried = match (trailer >> 3) & 3 {
             0 => None,
             1 => Some(Carried { values: false }),
             2 => Some(Carried { values: true }),
             v => return Err(XlaError::Wire(format!("unknown merge carried state {v}"))),
         };
-        let merge_gate = match cur.read_u8()? {
-            0 => None,
-            v if v >> 5 == 0 && (1..=4).contains(&(v & 15)) => {
-                let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
-                Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: false, scale: cur.read_u32()? })
+        let merge_gate = if trailer & 32 != 0 {
+            let v = cur.read_u8()?;
+            if v >> 5 != 0 || !(1..=4).contains(&(v & 15)) {
+                return Err(XlaError::Wire(format!("unknown merge gate {v}")));
             }
-            v => return Err(XlaError::Wire(format!("unknown merge gate {v}"))),
-        };
-        let kv_head_major_pages = if cur.remaining() > 0 {
-            let v = cur.read_bool()?;
-            if !v {
-                return Err(XlaError::Wire(
-                    "non-canonical Stage4AttentionPlan kv_head_major_pages=false trailer".into(),
-                ));
-            }
-            true
+            let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
+            Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: false, scale: cur.read_u32()? })
         } else {
-            false
+            None
         };
+        if trailer >> 6 != 0 {
+            return Err(XlaError::Wire(format!("unknown Stage4AttentionPlan trailer flags {trailer}")));
+        }
         cur.finish()?;
         let plan = Self {
             target_sm,
@@ -1012,7 +1015,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
         };
-        rime_ptx::codegen::attention::derive_decode_forward_plan(req, facts).unwrap().kv_splits
+        rime_ptx::codegen::attention::derive_attention_plan(req, facts).unwrap().kv_splits
     }
 
     #[test]

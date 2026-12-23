@@ -1,6 +1,6 @@
 //! Stage 4 vector FlashDecoding (split, direct and their merge) across every NVIDIA generation (`sm_80`..`sm_120a`).
-//! Tensor cores decode on the prefill forward over a cache (`AttentionSurface::cache`, planned by
-//! `derive_decode_forward_plan`); these kernels take what no tensor core multiplies, as `f32`.
+//! Tensor cores decode on the prefill forward over a cache (`AttentionSurface::cache`, where `derive_attention_plan` plans
+//! on it, `AttentionCodegenSpec::decoding`); these kernels take what no tensor core multiplies, as `f32`.
 //!
 //! - **Vectorized `LDG.E.128` KV-Once GQA-Packed (including absorbed MLA `576/512`):**
 //!   Stages `g_blk = plan.gqa_group_tile` (`1..=16`) query heads into SMEM ONCE and streams each
@@ -24,7 +24,7 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
-    AttentionScheduleKind, derive_attention_plan,
+    AttentionScheduleKind, decode_merge_smem_bytes, derive_vector_decode_plan,
 };
 use crate::codegen::attention::{
     AttentionMask, Carried, Gate, Sinks, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32, surface,
@@ -220,7 +220,7 @@ fn plan_flash_decode_core(
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let plan = derive_attention_plan(spec.req, facts)?;
+    let plan = derive_vector_decode_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
@@ -1248,12 +1248,17 @@ pub fn plan_decode_merge_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     let (splits, dv, heads) = (spec.splits, spec.value_dim, spec.heads);
-    if splits == 0 || dv == 0 || heads == 0 {
+    // The ABI divides the rows by the heads, a 16-bit factor; a step's parts lie within 32-bit offsets of each other.
+    if splits == 0
+        || dv == 0
+        || heads == 0
+        || heads > u32::from(u16::MAX)
+        || dv.checked_mul(4 * PARTS_MERGED_AT_ONCE).is_none()
+    {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     let threads = 128u32;
-    // A weight a split, then the carried values'.
-    let smem_bytes = (splits + 1).checked_mul(4).ok_or(AttentionPlanError::SmemBudgetExceeded)?.next_multiple_of(16);
+    let smem_bytes = decode_merge_smem_bytes(splits).ok_or(AttentionPlanError::SmemBudgetExceeded)?;
     if smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
