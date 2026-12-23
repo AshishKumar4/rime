@@ -960,6 +960,11 @@ fn build_attention_formal_abi(
         roles.push(Role::ScalarU32);
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: k, dim: u8::from(pages.head_major) });
     }
+    // The rows of a cache the batch rows choose from.
+    if surface.cache.is_some_and(|cache| cache.sources) {
+        roles.push(Role::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: k, dim: 0 });
+    }
 
     // Each map's box: `rows` rows of a head `inner` wide; the queries' of the heads a tile packs, and a head-major
     // pool's of a page.
@@ -1130,6 +1135,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
     }
     if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
         params.push(PtxParam { name: "pool_pages".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    }
+    if spec.surface.cache.is_some_and(|cache| cache.sources) {
+        params.push(PtxParam { name: "pool_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     }
     params
 }
