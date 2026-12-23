@@ -1969,6 +1969,84 @@ mod tests {
     }
 
     #[test]
+    fn rime_gemm_takes_f32_operands_in_tf32_with_b_either_way() {
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let a100 = target(8, 0, false, 166_912, 108, 4);
+        for tgt in [b300, h100, a100] {
+            for (b_dims, layout) in [([256u64, 128u64], "nk"), ([128, 256], "kn")] {
+                let (plan, compiled) = plan_and_compile(
+                    COMPOSITE_STAGE4_GEMM,
+                    tgt,
+                    vec![tensor(Dtype::F32, &[192, 128], false), tensor(Dtype::F32, &b_dims, false)],
+                    vec![tensor(Dtype::F32, &[192, 256], false)],
+                    vec![("b_layout".into(), AttrValue::Str(layout.into()))],
+                    false,
+                );
+                let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
+                assert_eq!(decoded.req.dtype, MmaDType::Tf32, "{tgt:?} {layout}");
+                assert_eq!(decoded.b_kn, layout == "kn", "{tgt:?} {layout}");
+                assert!(compiled.entry_symbol.contains("tf32"), "{}", compiled.entry_symbol);
+            }
+        }
+    }
+
+    #[test]
+    fn a_gemm_composites_hook_program_binds_its_sides_and_further_outputs() {
+        use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index, Unary};
+
+        // silu(acc + bias[col]) as the output, the biased sum in f32 a further output.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let bias = b.side(HookDtype::F32, Index::COL).unwrap();
+        let sum = b.binary(Binary::Add, acc, bias).unwrap();
+        let act = b.unary(Unary::Silu, sum).unwrap();
+        b.output(act, HookDtype::Bf16).unwrap();
+        b.output(sum, HookDtype::F32).unwrap();
+        let text = b.finish().unwrap().canonical();
+        let hook = vec![("hook".into(), AttrValue::Str(text.clone()))];
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        for tgt in [h100, b300] {
+            let (plan, compiled) = plan_and_compile(
+                COMPOSITE_STAGE4_GEMM,
+                tgt,
+                vec![
+                    tensor(Dtype::Bf16, &[256, 128], false),
+                    tensor(Dtype::Bf16, &[512, 128], false),
+                    tensor(Dtype::F32, &[512], false),
+                ],
+                vec![tensor(Dtype::Bf16, &[256, 512], false), tensor(Dtype::F32, &[256, 512], false)],
+                hook.clone(),
+                false,
+            );
+            let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.hook.as_ref().map(|program| program.canonical()), Some(text.clone()));
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            assert!(compiled.entry_symbol.contains("_hk"), "{}", compiled.entry_symbol);
+            assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(2)));
+            assert!(compiled.arg_bindings.contains(&KernelArgBinding::Result(1)));
+
+            let (_, grouped) = plan_and_compile(
+                COMPOSITE_GROUPED_GMM,
+                tgt,
+                vec![
+                    tensor(Dtype::Bf16, &[256, 128], false),
+                    tensor(Dtype::Bf16, &[4, 512, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                    tensor(Dtype::F32, &[512], false),
+                ],
+                vec![tensor(Dtype::Bf16, &[256, 512], false), tensor(Dtype::F32, &[256, 512], false)],
+                hook.clone(),
+                false,
+            );
+            assert!(grouped.entry_symbol.contains("_hk"), "{}", grouped.entry_symbol);
+            assert!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(3)));
+            assert!(grouped.arg_bindings.contains(&KernelArgBinding::Result(1)));
+        }
+    }
+
+    #[test]
     fn stage4_dense_gemm_blackwell_hopper_ampere_tma_swiglu_mxfp8_nvfp4_and_accumulate() {
         let b300 = target(10, 3, true, 232_448, 148, 8);
         let h100 = target(9, 0, true, 232_448, 132, 6);
