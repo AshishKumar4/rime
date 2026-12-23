@@ -2,7 +2,9 @@
 //! family's registers (`emit`), in registers of the program's own which its kernel has declared where it is
 //! certified (`declared`), each output an FP32 register the family stores as its output's type.
 
-use super::{Axis, Binary, Compare, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value};
+use super::{
+    Axis, Binary, Bits, Compare, Convert, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value,
+};
 use crate::codegen::inst::{PtxStmt, Reg};
 use crate::codegen::ir::{PtxKernel, PtxRegDecl, PtxType};
 
@@ -56,9 +58,11 @@ const B_SIDE_ADDRESS: &str = "%hkb";
 pub const KEPT: &str = "%hkc";
 /// A pair of halves as one word, the type `cvt` packs FP8 pairs to and from.
 const PAIR: &str = "%hkw";
+/// A program's unsigned values (`Kind::U32`).
+const INTEGER: &str = "%hki";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 13] = [
+const BANKS: [(&str, PtxType); 14] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -72,6 +76,7 @@ const BANKS: [(&str, PtxType); 13] = [
     (B_SIDE_ADDRESS, PtxType::U64),
     (KEPT, PtxType::F32),
     (PAIR, PtxType::B32),
+    (INTEGER, PtxType::U32),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body
@@ -110,6 +115,7 @@ fn value(program: &Program, at: Value) -> String {
     match program.kind(at) {
         Kind::F32 => format!("{VALUE}{}", at.index()),
         Kind::Pred => format!("{PREDICATE}{}", at.index()),
+        Kind::U32 => format!("{INTEGER}{}", at.index()),
     }
 }
 
@@ -147,7 +153,11 @@ pub fn emit(
         let of = |operand: Value| value(program, operand);
         match *node {
             Node::Lane(lane) => {
-                body.push(format!("mov.f32 {dst}, {};", site.lanes[usize::from(lane)]))
+                let source = site.lanes[usize::from(lane)];
+                body.push(match program.lane_kind(lane) {
+                    Kind::U32 => format!("mov.b32 {dst}, {source};"),
+                    Kind::F32 | Kind::Pred => format!("mov.f32 {dst}, {source};"),
+                });
             }
             Node::Side(side) => emit_side(body, program, site, side, &dst),
             Node::Coordinate(coordinate) => {
@@ -159,7 +169,34 @@ pub fn emit(
                 body.push(format!("mov.u32 {INDEX}0, {source};"));
                 body.push(format!("cvt.rn.f32.u32 {dst}, {INDEX}0;"));
             }
+            Node::Index(coordinate) => {
+                let source = match coordinate {
+                    Coordinate::Row => site.row,
+                    Coordinate::Col => site.col,
+                    Coordinate::Group => site.group.unwrap_or("0"),
+                };
+                body.push(format!("mov.u32 {dst}, {source};"));
+            }
             Node::Constant(bits) => body.push(format!("mov.f32 {dst}, 0f{bits:08X};")),
+            Node::Integer(bits) => body.push(format!("mov.u32 {dst}, 0x{bits:08X};")),
+            Node::Bits(op, a, b) => {
+                let op = match op {
+                    Bits::And => "and.b32",
+                    Bits::Or => "or.b32",
+                    Bits::Xor => "xor.b32",
+                    Bits::Shl => "shl.b32",
+                    Bits::Shr => "shr.u32",
+                    Bits::Add => "add.u32",
+                    Bits::Sub => "sub.u32",
+                    Bits::Mul => "mul.lo.u32",
+                };
+                body.push(format!("{op} {dst}, {}, {};", of(a), of(b)));
+            }
+            Node::Convert(op, a) => body.push(match op {
+                Convert::ToF32 => format!("cvt.rn.f32.u32 {dst}, {};", of(a)),
+                Convert::ToU32 => format!("cvt.rzi.u32.f32 {dst}, {};", of(a)),
+                Convert::FromBits | Convert::ToBits => format!("mov.b32 {dst}, {};", of(a)),
+            }),
             Node::Unary(op, a) => emit_unary(body, op, &of(a), &dst, site.accurate),
             Node::Binary(op, a, b) => {
                 let (a, b) = (of(a), of(b));
@@ -180,15 +217,18 @@ pub fn emit(
                 body.push(line);
             }
             Node::Compare(op, a, b) => {
+                let unsigned = program.kind(a) == Kind::U32;
                 let test = match op {
                     Compare::Lt => "lt",
                     Compare::Le => "le",
                     Compare::Gt => "gt",
                     Compare::Ge => "ge",
                     Compare::Eq => "eq",
+                    Compare::Ne if unsigned => "ne",
                     Compare::Ne => "neu",
                 };
-                body.push(format!("setp.{test}.f32 {dst}, {}, {};", of(a), of(b)));
+                let ty = if unsigned { "u32" } else { "f32" };
+                body.push(format!("setp.{test}.{ty} {dst}, {}, {};", of(a), of(b)));
             }
             Node::Logic(op, a, b) => {
                 let op = match op {
@@ -199,7 +239,8 @@ pub fn emit(
             }
             Node::Not(a) => body.push(format!("not.pred {dst}, {};", of(a))),
             Node::Select(p, a, b) => {
-                body.push(format!("selp.f32 {dst}, {}, {}, {};", of(a), of(b), of(p)))
+                let ty = if program.kind(a) == Kind::U32 { "b32" } else { "f32" };
+                body.push(format!("selp.{ty} {dst}, {}, {}, {};", of(a), of(b), of(p)))
             }
             Node::Round(dtype, a) => emit_round(body, dtype, &of(a), &dst),
         }
@@ -283,6 +324,9 @@ pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst
             body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
             body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
         }
+        Dtype::U8 => body.push(format!("ld.global.u8 {dst}, [{address}];")),
+        Dtype::U16 => body.push(format!("ld.global.u16 {dst}, [{address}];")),
+        Dtype::U32 => body.push(format!("ld.global.u32 {dst}, [{address}];")),
     }
 }
 
@@ -320,8 +364,10 @@ fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
 /// `dst`, `a` rounded to nearest even in `dtype` (an FP8 type's largest where it is past it), read back.
 fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
-        // A mask's type no rounding takes (`Builder::round`).
-        Dtype::F32 | Dtype::Pred => body.push(format!("mov.f32 {dst}, {a};")),
+        // A mask's or an unsigned type, which no rounding takes (`Builder::round`).
+        Dtype::F32 | Dtype::Pred | Dtype::U8 | Dtype::U16 | Dtype::U32 => {
+            body.push(format!("mov.f32 {dst}, {a};"));
+        }
         Dtype::Bf16 => {
             body.push(format!("cvt.rn.bf16.f32 {HALF}0, {a};"));
             body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));
@@ -692,5 +738,75 @@ mod tests {
         assert_eq!(&got[..4], &[10.0, 10.0, 20.0, 30.0]);
         assert!(got[4].is_nan());
         assert_eq!(got[5], 40.0);
+    }
+
+    #[test]
+    fn an_unsigned_program_decodes_packed_codes_bit_for_bit() {
+        // A BitNet b1.58 2-bit code as Dew decodes it (`formats.ternary_code_value`): nz = (c ^ c >> 1) & 1,
+        // neg = (c >> 1) & nz, its bits (neg << 31) | nz * 0x3f800000.
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let one = b.integer(1).unwrap();
+        let high = b.bits(Bits::Shr, code, one).unwrap();
+        let mixed = b.bits(Bits::Xor, code, high).unwrap();
+        let nz = b.bits(Bits::And, mixed, one).unwrap();
+        let neg = b.bits(Bits::And, high, nz).unwrap();
+        let thirty_one = b.integer(31).unwrap();
+        let sign = b.bits(Bits::Shl, neg, thirty_one).unwrap();
+        let unit = b.integer(0x3F80_0000).unwrap();
+        let magnitude = b.bits(Bits::Mul, nz, unit).unwrap();
+        let bits = b.bits(Bits::Or, sign, magnitude).unwrap();
+        let value = b.convert(Convert::FromBits, bits).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let ternary = b.finish().unwrap();
+        assert_eq!(Program::parse(&ternary.canonical()).unwrap(), ternary);
+        let codes: Vec<f32> = (0..4_u32).map(f32::from_bits).collect();
+        let bits_of = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+        let got = run(&ternary, 1, 4, &codes, Vec::new(), false);
+        assert_eq!(bits_of(&got), bits_of(&[0.0, 1.0, -1.0, 0.0]));
+
+        // An E2M1 code by its fields, as the GEMV decodes one: the magnitude's exponent and mantissa, zero and
+        // one half where the magnitude is 0 or 1, its sign bit 3's; the selects and comparisons unsigned.
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let [one, seven, eight, twenty_two, twenty_three, twenty_eight, bias, zero] =
+            [1, 7, 8, 22, 23, 28, 126, 0].map(|value| b.integer(value).unwrap());
+        let magnitude = b.bits(Bits::And, code, seven).unwrap();
+        let sign = b.bits(Bits::And, code, eight).unwrap();
+        let sign = b.bits(Bits::Shl, sign, twenty_eight).unwrap();
+        let exponent = b.bits(Bits::Shr, magnitude, one).unwrap();
+        let exponent = b.bits(Bits::Add, exponent, bias).unwrap();
+        let exponent = b.bits(Bits::Shl, exponent, twenty_three).unwrap();
+        let mantissa = b.bits(Bits::And, magnitude, one).unwrap();
+        let mantissa = b.bits(Bits::Shl, mantissa, twenty_two).unwrap();
+        let normal = b.bits(Bits::Or, exponent, mantissa).unwrap();
+        let is_zero = b.compare(Compare::Eq, magnitude, zero).unwrap();
+        let half = b.integer(0x3F00_0000).unwrap();
+        let small = b.select(is_zero, zero, half).unwrap();
+        let below = b.compare(Compare::Le, magnitude, one).unwrap();
+        let unsigned = b.select(below, small, normal).unwrap();
+        let bits = b.bits(Bits::Or, unsigned, sign).unwrap();
+        let value = b.convert(Convert::FromBits, bits).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let e2m1 = b.finish().unwrap();
+        assert_eq!(Program::parse(&e2m1.canonical()).unwrap(), e2m1);
+        assert!(e2m1.canonical().starts_with("h1 l1 u0;"));
+        let codes: Vec<f32> = (0..16_u32).map(f32::from_bits).collect();
+        let got = run(&e2m1, 1, 16, &codes, Vec::new(), false);
+        let table = [0.0_f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let want: Vec<f32> = (0..16).map(|code| if code < 8 { table[code] } else { -table[code - 8] }).collect();
+        assert_eq!(bits_of(&got), bits_of(&want));
+
+        // FP32 to unsigned and back: toward zero, clamped, NaN to zero; the column as an unsigned value.
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let truncated = b.convert(Convert::ToU32, x).unwrap();
+        let col = b.index(Coordinate::Col).unwrap();
+        let sum = b.bits(Bits::Add, truncated, col).unwrap();
+        let value = b.convert(Convert::ToF32, sum).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let program = b.finish().unwrap();
+        let got = run(&program, 1, 4, &[5.0e9, 3.7, -1.5, f32::NAN], Vec::new(), false);
+        assert_eq!(got, [4_294_967_296.0, 4.0, 2.0, 3.0]);
     }
 }
