@@ -106,7 +106,7 @@ impl Alike<'_> {
         for Work { reads, writes, doing } in &frame.work {
             let found = match doing {
                 Doing::Node(node) => self.node(node, reads),
-                Doing::Loops(_) => vec![self.of(reads); writes.len()],
+                Doing::Loops(_) | Doing::Sort(_) => vec![self.of(reads); writes.len()],
                 // Threads of a kernel may add up floats in any order.
                 Doing::Kernel(_) => vec![(0..self.devices).collect(); writes.len()],
                 Doing::Exchange(what) => {

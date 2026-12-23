@@ -4,7 +4,8 @@
 //! ([`frames`]). On a device that runs Rime's kernels,
 //! composites Rime knows and plain matrix products become kernels of their own, and all else loops that are as few as
 //! there need to be ([`fuse`](crate::fuse)). A value that updates another is computed where that is, if nothing needs
-//! the other any more. [`rime_graph`] then finds which operations need their order and packs what only they see, and
+//! the other any more, and what is made long before it is needed is held only as long as it takes ([`ahead`]). [`rime_graph`]
+//! then finds which operations need their order and packs what only they see, and
 //! its checker accepts the plan before anything runs by it.
 
 use std::collections::{BTreeSet, HashMap};
@@ -12,21 +13,21 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
-use rime_xla::loops::Loops;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
-use crate::composed::for_loops;
+use crate::ahead;
+use crate::composed::for_kernels;
 use crate::eval::literal;
 use crate::exchange::Exchange;
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
 use crate::fuse::Fuser;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, Plain};
 use crate::number::Element;
 use crate::options::Options;
-use crate::partition::{Local, partition};
+use crate::partition::{Local, Speeds, partition};
 use crate::program::{Node, Op, Program, Shape, Value};
 use crate::sharding::Split;
 
@@ -38,6 +39,8 @@ pub struct Target {
     pub device: Option<DeviceTarget>,
     /// Devices that programs can run on.
     pub devices: Vec<i64>,
+    /// Bytes of memory that a program can have on each, with its arguments and results. `None` where nobody has to care.
+    pub memory: Option<u64>,
 }
 
 /// A program ready to run.
@@ -133,8 +136,8 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     }
     let fingerprint = to_hex(&fingerprint(&program, options, target));
     let mut local = partition(&program, options, target.device.as_ref())?;
-    if target.device.is_some() {
-        for_loops(&mut local.program);
+    if let Some(device) = &target.device {
+        for_kernels(&mut local.program, device)?;
     }
     let (mut without, mut refused) = (BTreeSet::new(), BTreeSet::new());
     let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut refused)?;
@@ -153,11 +156,7 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
         }
         same = fuser.same;
     }
-    let mut compiled = place(local, main, same, target.device.as_ref(), fingerprint)?;
-    compiled.plan = rime_graph::plan(&compiled.graph).map_err(|why| match why {
-        rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
-        _ => Error::internal(format!("the program has no plan: {why}")),
-    })?;
+    let compiled = place(local, main, same, target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
@@ -173,7 +172,7 @@ struct Placer<'p> {
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
     /// Kernels by what they compute.
-    kernels: HashMap<Loops, Arc<Kernel>>,
+    kernels: HashMap<Plain, Arc<Kernel>>,
     /// Tensors that loops have for the time of a turn.
     inside: BTreeSet<usize>,
 }
@@ -363,7 +362,8 @@ impl Placer<'_> {
             Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => Action::Launch(kernel),
-            Doing::Loops(loops) => Action::Launch(self.kernel(*loops)?),
+            Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let elements = reads.iter().map(|value| self.program.values[*value].element).collect();
                 // It takes no tensor twice, and none that the caller gives.
@@ -458,14 +458,14 @@ impl Placer<'_> {
         Step { action: Action::Loop { until, own, steps: turn }, reads, writes }
     }
 
-    /// The kernel for `loops`, made once.
-    fn kernel(&mut self, loops: Loops) -> Result<Arc<Kernel>, Error> {
-        if let Some(kernel) = self.kernels.get(&loops) {
+    /// The kernel for `plain`, made once.
+    fn kernel(&mut self, plain: Plain) -> Result<Arc<Kernel>, Error> {
+        if let Some(kernel) = self.kernels.get(&plain) {
             return Ok(Arc::clone(kernel));
         }
         let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
-        let kernel = Arc::new(Kernel::for_loops(&loops, device)?);
-        self.kernels.insert(loops, Arc::clone(&kernel));
+        let kernel = Arc::new(Kernel::for_plain(plain.clone(), device)?);
+        self.kernels.insert(plain, Arc::clone(&kernel));
         Ok(kernel)
     }
 
@@ -494,6 +494,42 @@ impl Placer<'_> {
         found.retain(|access| self.tensors[access.tensor].shape.bytes() > 0);
         found
     }
+
+    /// What `steps` do with each tensor, and the plan of that.
+    fn plan(&self, steps: &[Step]) -> Result<(rime_graph::Program, Plan), Error> {
+        let ops = steps.iter().map(|step| self.accesses(step)).collect();
+        let graph = rime_graph::Program { tensors: self.memory.clone(), ops };
+        let plan = rime_graph::plan(&graph).map_err(|why| match why {
+            rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
+            _ => Error::internal(format!("the program has no plan: {why}")),
+        })?;
+        Ok((graph, plan))
+    }
+
+    /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
+    /// the program has more than `most` bytes on the device otherwise; and their plan.
+    fn held(&mut self, mut steps: Vec<Step>, most: Option<u64>) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
+        let speeds = Speeds::of(self.device);
+        let first = steps.clone();
+        ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
+        let (graph, plan) = self.plan(&steps)?;
+        let outside = self.tensors.iter().zip(&self.memory).filter(|(_, memory)| matches!(memory, Memory::Elsewhere));
+        let outside: u64 = outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum();
+        if most.is_none_or(|most| outside.saturating_add(plan.bytes) <= most) {
+            return Ok((steps, graph, plan));
+        }
+        let mut again = first;
+        if ahead::remake(&mut again, &mut self.tensors, &mut self.memory, &speeds) {
+            ahead::share(&mut again, None, &self.tensors, &self.memory, &speeds);
+            let (own, less) = self.plan(&again)?;
+            if less.bytes < plan.bytes {
+                return Ok((again, own, less));
+            }
+            self.tensors.truncate(graph.tensors.len());
+            self.memory.truncate(graph.tensors.len());
+        }
+        Ok((steps, graph, plan))
+    }
 }
 
 /// Gives `main` its arguments and results, and all that it computes a place.
@@ -501,13 +537,13 @@ fn place(
     local: Local,
     mut main: Frame,
     same: HashMap<Value, Value>,
-    device: Option<&DeviceTarget>,
+    target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let Local { program, inputs: input_splits, outputs: output_splits, .. } = local;
     let mut placer = Placer {
         program: &program,
-        device,
+        device: target.device.as_ref(),
         same,
         tensors: Vec::new(),
         memory: Vec::new(),
@@ -548,11 +584,13 @@ fn place(
     let outputs = goals.iter().map(|goal| goal.tensor).collect();
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
-    let ops = steps.iter().map(|step| placer.accesses(step)).collect();
-    let Placer { tensors, memory, .. } = placer;
-    let graph = rime_graph::Program { tensors: memory, ops };
-    let bound = rime_graph::Bound { tensors: Vec::new(), bytes: 0 };
-    let plan = Plan { waits: Vec::new(), offsets: Vec::new(), bytes: 0, bound };
+    let (steps, graph, plan) = if target.device.is_some() {
+        placer.held(steps, target.memory)?
+    } else {
+        let (graph, plan) = placer.plan(&steps)?;
+        (steps, graph, plan)
+    };
+    let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint })
 }

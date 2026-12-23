@@ -151,7 +151,10 @@ impl Cuda {
                 devices[other].kind, devices[0].kind
             )));
         }
-        let target = Target { device: Some(first), devices: (0..count as i64).collect() };
+        // The driver, code and what other programs hold take some, which nobody can say beforehand.
+        let whole: Vec<u64> = devices.iter().map(|device| device.gpu.total_memory()).collect::<Result<_, _>>().map_err(failed)?;
+        let memory = whole.into_iter().min().map(|bytes| bytes - bytes / 16);
+        let target = Target { device: Some(first), devices: (0..count as i64).collect(), memory };
         Ok(Self { target, devices, order: Arc::default() })
     }
 

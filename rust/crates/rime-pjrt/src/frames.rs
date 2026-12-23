@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rime_xla::loops::Loops;
+use rime_xla::loops::{Loops, Sort};
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
@@ -39,6 +39,8 @@ pub(crate) enum Doing {
     Node(Node),
     Kernel(Arc<Kernel>),
     Loops(Box<Loops>),
+    /// One pass of a sort.
+    Sort(Box<Sort>),
     /// Each of what it writes is what this device gets of what it reads at that place. All of a tensor is one row of
     /// elements here: parts of or for other devices lie one after the other.
     Exchange(Exchange),
@@ -73,7 +75,7 @@ impl Work {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
-            Doing::Node(_) | Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Choose { .. } => Vec::new(),
+            Doing::Node(_) | Doing::Sort(_) | Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Choose { .. } => Vec::new(),
         }
     }
 
@@ -487,6 +489,8 @@ pub(crate) fn name_of(program: &Program, node: &Node) -> String {
     let op = match &node.op {
         Op::Unary(op) => format!("{op:?}").to_lowercase(),
         Op::Binary(op) => format!("{op:?}").to_lowercase(),
+        // A pass of one, and all the program has is that.
+        Op::Merge { .. } => "sort".into(),
         _ => op,
     };
     format!("{op} of ({}) into ({})", shapes(&node.operands), shapes(&node.results))
