@@ -4259,8 +4259,9 @@ fn build_mma_sync_attn_kernel(
     if !uses_tma {
         body.push("cp.async.wait_group 0;".into());
     }
-    // A tile of queries no key reaches still keeps `Q'`, which the first step's prologue would have written.
-    if spec.surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
+    // A tile of queries no key reaches (its spans' or its cache's) still keeps `Q'`, which the first step's prologue would
+    // have written.
+    if spec.surface.query_prologue.is_some_and(|prologue| prologue.keeps) && (spec.surface.spans.is_some() || spec.surface.cache.is_some()) {
         body.extend(["setp.ne.u32 %p_done, %r_kv_tiles, 0;".into(), "@%p_done bra L_PL_WALKED;".into(), "bar.sync 0;".into()]);
         body.push(format!("setp.lt.u32 %p_pl_act, %r_tid, {};", spec.block_q));
         let tile = if uses_tma { surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle } } else { surface::QueryTile::Rows };
