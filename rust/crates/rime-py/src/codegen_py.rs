@@ -2446,7 +2446,6 @@ fn codegen_plan_attention_launch<'py>(
     requested_stages: u32,
     requested_splits: u32,
     keeps_probabilities: bool,
-    staged_key_bytes: 0,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
