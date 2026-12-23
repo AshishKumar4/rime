@@ -4266,32 +4266,49 @@ private theorem gemv_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) (block_
   · cases req.gather_mode <;> simp only [WP.spec_ok]
   intro b _
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  intro dense _
+  · cases req.dtype <;> simp only [WP.spec_ok]
+  intro own_type _
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · cases dense
+  · cases req.scale_mode <;> simp only [WP.spec_ok]
+  intro unscaled _
+  apply WP.spec_bind (core.num.U32.is_multiple_of.spec req.k 8#u32)
+  intro b1 _
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases b1
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
-      apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-      · cases req.dtype <;> simp only [WP.spec_ok]
-      intro b1 _
-      cases b1
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]
-        apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-        · cases req.scale_mode <;> simp only [WP.spec_ok]
-        intro b2 _
-        cases b2
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte]
-          apply WP.spec_bind (core.num.U32.is_multiple_of.spec req.k 8#u32)
-          intro b3 _
-          cases b3
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]
-            exact WP.spec_mono (core.num.U32.is_multiple_of.spec block_k 64#u32) (fun _ _ => trivial)
-  intro tensor _
+      exact WP.spec_mono (core.num.U32.is_multiple_of.spec block_k 64#u32) (fun _ _ => trivial)
+  intro whole_words _
   split_ifs <;> simp only [WP.spec_ok]
+
+/-- A vector product's rows hold only at 1, 16 or 32. -/
+@[step]
+private theorem gemv_rows_hold_spec (req : codegen.gemm.plan.GemmPlanRequest) (rows : Std.U32) :
+    codegen.gemm.plan.gemv_rows_hold req rows ⦃ b =>
+      b = true → rows.val = 1 ∨ rows.val = 16 ∨ rows.val = 32 ⦄ := by
+  unfold codegen.gemm.plan.gemv_rows_hold
+  cases h1 : (rows != 1#u32)
+  · have hv : rows.val = 1 := by
+      have : rows = 1#u32 := by simpa using h1
+      rw [this]; rfl
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    split_ifs <;> simp only [WP.spec_ok] <;> first | (intro _; omega) | omega
+  · simp only [↓reduceIte]
+    cases h16 : (rows != 16#u32)
+    · have hv : rows.val = 16 := by
+        have : rows = 16#u32 := by simpa using h16
+        rw [this]; rfl
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      split_ifs <;> simp only [WP.spec_ok] <;> first | (intro _; omega) | omega
+    · simp only [↓reduceIte]
+      cases h32 : (rows != 32#u32)
+      · have hv : rows.val = 32 := by
+          have : rows = 32#u32 := by simpa using h32
+          rw [this]; rfl
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        split_ifs <;> simp only [WP.spec_ok] <;> first | (intro _; omega) | omega
+      · simp only [↓reduceIte, WP.spec_ok]
+        first | (intro h; cases h) | trivial
 
 /-- A vector product's block is 16 columns on the FMA lanes, 32 or 64 on the tensor cores. -/
 @[step]
@@ -4304,7 +4321,7 @@ private theorem gemv_tile_n_spec (rows : Std.U32) (paired : Bool) :
     simp only [↓reduceIte, WP.spec_ok]
     exact ⟨fun _ => by decide, fun h => absurd (by decide) h⟩
   · have hne : rows.val ≠ 1 := fun h => h1 (UScalar.eq_of_val_eq (by simpa using h))
-    rw [if_neg h1]
+    rw [ite_eq_right h1]
     cases paired
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       exact ⟨fun h => absurd h hne, fun _ => Or.inr (by decide)⟩
@@ -4318,7 +4335,7 @@ private theorem gemv_registers_spec (rows block_k : Std.U32) (paired : Bool)
     codegen.gemm.plan.gemv_registers rows block_k paired ⦃ r => 1 ≤ r.val ⦄ := by
   unfold codegen.gemm.plan.gemv_registers
   by_cases h1 : rows = 1#u32
-  · rw [if_pos h1]
+  · rw [ite_eq_left h1]
     apply WP.spec_bind (Pₘ := fun (c : Std.U32) => c.val ≤ 8)
     · cases paired
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
@@ -4327,9 +4344,11 @@ private theorem gemv_registers_spec (rows block_k : Std.U32) (paired : Bool)
     step as ⟨i, hi⟩
     step as ⟨i1, hi1⟩
     step as ⟨i2, hi2⟩
+    step as ⟨i3, hi3⟩
+    step as ⟨i4, hi4⟩
     step as ⟨r, hr⟩
     omega
-  · rw [if_neg h1]
+  · rw [ite_eq_right h1]
     step as ⟨runs, hruns⟩
     step as ⟨fragments, hfr⟩
     have hruns4 : runs.val ≤ 4 := by omega
@@ -4339,6 +4358,9 @@ private theorem gemv_registers_spec (rows block_k : Std.U32) (paired : Bool)
     step as ⟨i2, hi2⟩
     step as ⟨i3, hi3⟩
     step as ⟨i4, hi4⟩
+    step as ⟨i5, hi5⟩
+    step as ⟨i6, hi6⟩
+    step as ⟨i7, hi7⟩
     step as ⟨r, hr⟩
     omega
 
@@ -4359,9 +4381,9 @@ private theorem gemv_resident_spec (facts : codegen.legalize.NvidiaTargetFacts) 
   · split_ifs <;> simp only [WP.spec_ok]
   intro resident _
   by_cases h0 : resident = 0#u32
-  · rw [if_pos h0]
+  · rw [ite_eq_left h0]
     exact (WP.spec_ok _).mpr (by decide)
-  · rw [if_neg h0]
+  · rw [ite_eq_right h0]
     have : resident.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq (by simpa using h))
     exact (WP.spec_ok _).mpr (by omega)
 
@@ -4388,12 +4410,9 @@ private theorem plan_splitk_gemv_spec
       step as ⟨q, hq⟩
       omega
   intro out_n hout_n_pos
+  step as ⟨_, _⟩
   apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-  · split_ifs <;> first
-      | (simp only [WP.spec_ok]; done)
-      | (apply WP.spec_bind (gemv_rows_spec req 64#u32)
-         intro _ _
-         split_ifs <;> simp only [WP.spec_ok])
+  · split_ifs <;> simp only [WP.spec_ok]
   intro block_k _
   step as ⟨takes, htakes⟩
   by_cases htk : takes = true
@@ -4470,7 +4489,7 @@ private theorem plan_splitk_gemv_spec
     exact Nat.mul_pos (by omega) (by omega)
   step with gemv_registers_spec rows block_k paired (by omega) hbk256 as ⟨regs, hregs⟩
   step with gemv_resident_spec facts codegen.gemm.plan.GEMV_THREADS regs
-    (by simp [codegen.gemm.plan.GEMV_THREADS]) (by omega) as ⟨resident, _⟩
+    (by unfold codegen.gemm.plan.GEMV_THREADS; decide) (by omega) as ⟨resident, _⟩
   apply WP.spec_bind (Pₘ := fun (s : Std.U32) =>
     1 ≤ s.val ∧ (req.requested_splits.val > 0 → s = req.requested_splits))
   · by_cases hasked : req.requested_splits > 0#u32
