@@ -1339,8 +1339,10 @@ fn build_blackwell_tcgen05_rec_kernel(
         "mov.u32 %r_bh, %ctaid.y;".into(),
         format!("mov.u32 %r_csize, {};", spec.chunk_size),
         "ld.param.u32 %r_seq, [seq_len];".into(),
-        format!("add.u32 %r_nchunks, %r_seq, {};", spec.chunk_size - 1),
+        // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
+        "sub.u32 %r_nchunks, %r_seq, 1;".into(),
         format!("div.u32 %r_nchunks, %r_nchunks, {};", spec.chunk_size),
+        "add.u32 %r_nchunks, %r_nchunks, 1;".into(),
         "ld.param.u64 %rd_g, [ptr_g];".into(),
         "cvta.to.global.u64 %rd_g, %rd_g;".into(),
         "ld.param.u64 %rd_out, [ptr_out];".into(),
@@ -1951,8 +1953,10 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "mad.lo.u32 %r_row0, %r_cons_warp, 16, %r_group;".into(),
         "add.u32 %r_row1, %r_row0, 8;".into(),
         "ld.param.u32 %r_seq, [seq_len];".into(),
-        format!("add.u32 %r_nchunks, %r_seq, {};", spec.chunk_size - 1),
+        // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
+        "sub.u32 %r_nchunks, %r_seq, 1;".into(),
         format!("div.u32 %r_nchunks, %r_nchunks, {};", spec.chunk_size),
+        "add.u32 %r_nchunks, %r_nchunks, 1;".into(),
         "ld.param.u64 %rd_g, [ptr_g];".into(),
         "cvta.to.global.u64 %rd_g, %rd_g;".into(),
         "ld.param.u64 %rd_out, [ptr_out];".into(),
@@ -2451,8 +2455,10 @@ fn build_mma_sync_rec_kernel(
         "mad.lo.u32 %r_row0, %r_warp, 16, %r_group;".into(),
         "add.u32 %r_row1, %r_row0, 8;".into(),
         "ld.param.u32 %r_seq, [seq_len];".into(),
-        format!("add.u32 %r_nchunks, %r_seq, {};", spec.chunk_size - 1),
+        // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
+        "sub.u32 %r_nchunks, %r_seq, 1;".into(),
         format!("div.u32 %r_nchunks, %r_nchunks, {};", spec.chunk_size),
+        "add.u32 %r_nchunks, %r_nchunks, 1;".into(),
         "ld.param.u64 %rd_g, [ptr_g];".into(),
         "cvta.to.global.u64 %rd_g, %rd_g;".into(),
         "ld.param.u64 %rd_out, [ptr_out];".into(),
@@ -3258,11 +3264,14 @@ mod tests {
         );
 
         // Shared single-source-of-truth plan -> emit -> FULL FormalKernelAbi launch validation
-        // across SMs, unpadded divisor T=192 -> C=64, asymmetric K/V TMA swizzles (Dk=128, Dv=32
-        // and Dk=128, Dv=8 -> v_swizzle=None), and non-pow2 value_block=96 on Hopper.
+        // across SMs, T=192 -> C=64 and tails of T=101 and T=37 (its last chunk masked), asymmetric K/V TMA
+        // swizzles (Dk=128, Dv=32 and Dk=128, Dv=8 -> v_swizzle=None), and non-pow2 value_block=96 on Hopper.
         for (sm, kind, stage, seq_len, dk, dv, exp_c, exp_vb, exp_kswz, exp_vswz) in [
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048u32, 128u32, 128u32, 64u32, 128u32, SwizzleMode::B128, SwizzleMode::B128),
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 192, 128, 128, 64, 128, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 101, 128, 128, 64, 128, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm90a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 101, 64, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm80, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 37, 64, 64, 64, 64, SwizzleMode::None, SwizzleMode::None),
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 128, 32, 64, 32, SwizzleMode::B128, SwizzleMode::B64),
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 8, 64, 8, SwizzleMode::B128, SwizzleMode::None),
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 64, 384, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
@@ -3293,7 +3302,6 @@ mod tests {
             assert_eq!(p.value_block, exp_vb);
             assert_eq!(p.swizzle, exp_kswz);
             assert_eq!(p.v_swizzle, exp_vswz);
-            assert_eq!(seq_len % p.chunk_size, 0);
             assert_eq!(dv % p.value_block, 0);
             let emitted = emit_recurrence_ptx(&RecurrenceCodegenSpec {
                 symbol: format!("rec_rt_{}_{}_{}_{}", sm.ptx_arch_name().unwrap(), kind.tag(), seq_len, dv),
@@ -3316,7 +3324,7 @@ mod tests {
 
             // Exercise full ABI + TMA descriptor acceptance on the EXACT requested shape!
             let bh = u64::from(step_req.batch) * u64::from(step_req.num_heads);
-            let nchunks = u64::from(seq_len / p.chunk_size);
+            let nchunks = u64::from(seq_len.div_ceil(p.chunk_size));
             let v_seq = if matches!(stage, RecurrenceStage::ChunkOutput) {
                 nchunks * u64::from(p.key_dim)
             } else {
@@ -3378,7 +3386,7 @@ mod tests {
                     crate::codegen::tma::KernelParamBinding::TmaInput { arg_index: 1, spec: v_tma },
                     crate::codegen::tma::KernelParamBinding::DeviceArg(2),
                     crate::codegen::tma::KernelParamBinding::DeviceRet(0),
-                    crate::codegen::tma::KernelParamBinding::ScalarU32(nchunks as u32),
+                    crate::codegen::tma::KernelParamBinding::ScalarU32(seq_len),
                     crate::codegen::tma::KernelParamBinding::DeviceArg(3),
                 ]
             } else {
@@ -3387,7 +3395,7 @@ mod tests {
                     crate::codegen::tma::KernelParamBinding::DeviceArg(1),
                     crate::codegen::tma::KernelParamBinding::DeviceArg(2),
                     crate::codegen::tma::KernelParamBinding::DeviceRet(0),
-                    crate::codegen::tma::KernelParamBinding::ScalarU32(nchunks as u32),
+                    crate::codegen::tma::KernelParamBinding::ScalarU32(seq_len),
                     crate::codegen::tma::KernelParamBinding::DeviceArg(3),
                 ]
             };

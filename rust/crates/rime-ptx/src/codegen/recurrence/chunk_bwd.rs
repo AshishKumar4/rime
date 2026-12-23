@@ -660,7 +660,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         PtxParam { name: "p_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(c), DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
@@ -862,8 +862,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     body.push("ld.param.u32 %r_BH, [p_bh];".into());
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
-    body.push(format!("add.u32 %r_NC, %r_T, {};", c - 1));
+    // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
+    body.push("sub.u32 %r_NC, %r_T, 1;".into());
     body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
+    body.push("add.u32 %r_NC, %r_NC, 1;".into());
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
@@ -1642,7 +1644,7 @@ fn plan_chunk_bwd_wy_key_internal(
         PtxParam { name: "p_dh_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(c), DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
@@ -1837,8 +1839,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("ld.param.u32 %r_BH, [p_bh];".into());
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
-    body.push(format!("add.u32 %r_NC, %r_T, {};", c - 1));
+    // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
+    body.push("sub.u32 %r_NC, %r_T, 1;".into());
     body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
+    body.push("add.u32 %r_NC, %r_NC, 1;".into());
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
