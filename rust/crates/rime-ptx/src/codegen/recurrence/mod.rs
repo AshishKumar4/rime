@@ -5512,6 +5512,146 @@ mod tests {
     }
 
     #[test]
+    fn a_chunked_backward_over_a_tail_is_its_zero_padded_sequences_on_every_family() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid};
+        use crate::codegen::reduction::ReductionIoDType;
+
+        // A sequence of 101 tokens, a chunk of 64 and a tail of 37: both backward kernels over it give, on its
+        // tokens, the bits they give over the same sequence padded to 128 with zero queries, keys, WY rows and
+        // cotangents and its last exponent held on; its last token's decay gradient is the padded run's over
+        // that token and the rows past it, which hold its exponent.
+        let (dk, dv, c, t, padded) = (64usize, 64usize, 64usize, 101usize, 128usize);
+        let value = |i: usize, salt: usize| ((i * 7 + salt * 13) % 9) as f32 / 8.0 - 0.5;
+        let rows = |n: usize, width: usize, salt: usize, live: usize| -> Vec<f32> {
+            (0..n * width).map(|i| if i / width < live { value(i, salt) } else { 0.0 }).collect()
+        };
+        // The chunk's cumulative base-2 log decay of a head, its tokens past the sequence's last holding it.
+        let exponents = |n: usize| -> Vec<f32> {
+            (0..n).map(|i| -(((i.min(t - 1) % c) + 1) as f32) / 64.0).collect()
+        };
+        let chunks = padded / c;
+        let states: Vec<f32> = (0..chunks * dk * dv).map(|i| value(i, 5) / 4.0).collect();
+        let final_cotangent: Vec<f32> = (0..dk * dv).map(|i| value(i, 6)).collect();
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
+            let run = |n: usize| {
+                let req = RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                    dtype: MmaDType::Bf16,
+                    decay: DecayKind::PerHead,
+                    delta_rule: true,
+                    batch: 1,
+                    seq_len: n as u32,
+                    num_heads: 1,
+                    key_dim: dk as u32,
+                    value_dim: dv as u32,
+                    conv_width: 0,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: true,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: true,
+                    uses_pdl: false,
+                    requested_chunk_size: c as u32,
+                    requested_value_block: dv as u32,
+                };
+                let (q, k, w, dout, v_new) = (rows(n, dk, 1, t), rows(n, dk, 2, t), rows(n, dk, 3, t),
+                                              rows(n, dv, 4, t), rows(n, dv, 7, t));
+                let g = exponents(n);
+                let spec = |kind| ChunkRecurrenceBwdSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
+                };
+                let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
+                let carried = run_ptx_grid(
+                    &first.ptx_text,
+                    [1, 1],
+                    first.threads_per_block,
+                    first.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_do", ParamVal::Buf(2)),
+                        ("p_w", ParamVal::Buf(3)),
+                        ("p_g", ParamVal::Buf(4)),
+                        ("p_dh_final", ParamVal::Buf(5)),
+                        ("p_dh_chunks", ParamVal::Buf(6)),
+                        ("p_dh0", ParamVal::Buf(7)),
+                        ("p_dv_new", ParamVal::Buf(8)),
+                        ("p_bh", ParamVal::U32(1)),
+                        ("p_seq", ParamVal::U32(n as u32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q),
+                        bf16_bytes(&k),
+                        bf16_bytes(&dout),
+                        bf16_bytes(&w),
+                        f32_bytes(&g),
+                        f32_bytes(&final_cotangent),
+                        vec![0u8; chunks * dk * dv * 4],
+                        vec![0u8; dk * dv * 4],
+                        vec![0u8; n * dv * 2],
+                    ],
+                );
+                let second = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap();
+                let pulled = run_ptx_grid(
+                    &second.ptx_text,
+                    [chunks as u32, 1],
+                    second.threads_per_block,
+                    second.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_v_new", ParamVal::Buf(2)),
+                        ("p_do", ParamVal::Buf(3)),
+                        ("p_h_chunks", ParamVal::Buf(4)),
+                        ("p_dh_chunks", ParamVal::Buf(5)),
+                        ("p_dv_new", ParamVal::Buf(6)),
+                        ("p_g", ParamVal::Buf(7)),
+                        ("p_dq", ParamVal::Buf(8)),
+                        ("p_dk", ParamVal::Buf(9)),
+                        ("p_dw", ParamVal::Buf(10)),
+                        ("p_dg", ParamVal::Buf(11)),
+                        ("p_bh", ParamVal::U32(1)),
+                        ("p_seq", ParamVal::U32(n as u32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q),
+                        bf16_bytes(&k),
+                        bf16_bytes(&v_new),
+                        bf16_bytes(&dout),
+                        f32_bytes(&states),
+                        carried.buffers[6].clone(),
+                        carried.buffers[8].clone(),
+                        f32_bytes(&g),
+                        vec![0u8; n * dk * 2],
+                        vec![0u8; n * dk * 2],
+                        vec![0u8; n * dk * 2],
+                        vec![0u8; n * 4],
+                    ],
+                );
+                (carried, pulled)
+            };
+            let ((tail_carry, tail_pull), (pad_carry, pad_pull)) = (run(t), run(padded));
+            for (label, buffer) in [("dH_chunks", 6usize), ("dH_0", 7)] {
+                assert_eq!(read_f32s(&tail_carry.buffers[buffer]), read_f32s(&pad_carry.buffers[buffer]),
+                           "{sm:?} {label}");
+            }
+            assert_eq!(read_bf16s(&tail_carry.buffers[8]), read_bf16s(&pad_carry.buffers[8])[..t * dv], "{sm:?} dV_new");
+            for (label, buffer) in [("dQ", 8usize), ("dK", 9), ("dW", 10)] {
+                assert_eq!(read_bf16s(&tail_pull.buffers[buffer]), read_bf16s(&pad_pull.buffers[buffer])[..t * dk],
+                           "{sm:?} {label}");
+            }
+            let (tail_dg, pad_dg) = (read_f32s(&tail_pull.buffers[11]), read_f32s(&pad_pull.buffers[11]));
+            assert_eq!(tail_dg[..t - 1], pad_dg[..t - 1], "{sm:?} dG");
+            let held: f64 = pad_dg[t - 1..].iter().map(|&x| f64::from(x)).sum();
+            assert!((f64::from(tail_dg[t - 1]) - held).abs() <= 1e-4 * held.abs().max(1.0),
+                    "{sm:?} dG of the last token {} against the padded rows' {held}", tail_dg[t - 1]);
+        }
+    }
+
+    #[test]
     fn chunk_state_holds_key_rows_past_one_product_on_every_family() {
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_f32s, run_ptx_grid};
 
