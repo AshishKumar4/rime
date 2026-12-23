@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::{Speeds, partition};
 use crate::ahead::exposed;
-use crate::compile::{Action, Compiled, Step, Target, compile};
+use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
@@ -499,6 +499,82 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     let held = 2 * LAYERS - gathers;
     assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= held + 4, "{tensors} tensors of {gathers}");
     assert!(few < less && less < all, "{less} bytes of {all}, and {few} on the way there");
+}
+
+/// A loop of `layers` layers, each of which gathers its weights of all that devices hold in parts, as JAX's scan of a
+/// model's layers does where they are split as FSDP splits them and stay so in the loop. A layer keeps what it makes
+/// between -1 and 1, so that every sum of its products is exact, however it is added up.
+fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2]) -> Program {
+    use Element::{F32, S32};
+    let x = maker.param(F32, &[batch, width]);
+    let weights = maker.param(F32, &[layers, width, width]);
+    let state = [maker.splat(0, S32, &[], 0), x];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let counter = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, S32, &[], layers as i64);
+    let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![more];
+    let [counter, x] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let zero = maker.splat(turn, S32, &[], 0);
+    let layer = maker.op(turn, Op::DynamicSlice, &[weights, counter, zero, zero], (F32, &[1, width, width]));
+    let split = over(vec![along(&[]), along(&[DATA]), along(&[])]);
+    let layer = maker.op(turn, Op::Constrain(split), &[layer], (F32, &[1, width, width]));
+    let layer = maker.op(turn, Op::Reshape, &[layer], (F32, &[width, width]));
+    let y = maker.op(turn, dot(&[], &[(1, 0)]), &[x, layer], (F32, &[batch, width]));
+    let [low, high] = [-1, 1].map(|end| maker.splat(turn, F32, &[], end));
+    let y = maker.op(turn, Op::Clamp, &[low, y, high], (F32, &[batch, width]));
+    let one = maker.splat(turn, S32, &[], 1);
+    let next = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (S32, &[]));
+    maker.program.bodies[turn].results = vec![next, y];
+    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let mut program = maker.returns(&results[1..]);
+    program.partitions = 8;
+    program.functions[0].params[0].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+    program.functions[0].params[1].sharding = Some(over(vec![along(&[]), along(&[DATA]), along(&[])]));
+    program
+}
+
+/// How often `steps` gather, counting each turn of their loops; and how often before any loop.
+fn gathers(steps: &[Step]) -> (u32, u32) {
+    let is_gather = |step: &Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+    let mut all = 0;
+    for step in steps {
+        all += match &step.action {
+            Action::Loop { until: Until::Count(count), steps, .. } => count * gathers(steps).0,
+            _ => u32::from(is_gather(step)),
+        };
+    }
+    let first_loop = steps.iter().position(|step| matches!(step.action, Action::Loop { .. })).unwrap_or(steps.len());
+    (all, steps[..first_loop].iter().filter(|step| is_gather(step)).count() as u32)
+}
+
+/// Layers in a loop gather each layer's weights during the turn before, behind its work, and none twice or in vain, with
+/// any number of layers. Where two layers' weights do not fit the device, the loop stays as it was.
+#[test]
+fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
+    for layers in 2..=5 {
+        let mut maker = Maker::new(layers);
+        let program = scanned(&mut maker, layers, [64, 8]);
+        check(&program, &anywhere(), &mut maker, &format!("{layers} layers"));
+    }
+    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory };
+    let shape = [1 << 16, 4096];
+    for layers in [6, 7] {
+        let compiled = compile(scanned(&mut Maker::new(1), layers, shape), &anywhere(), &on(None)).expect("a program");
+        assert_eq!(gathers(&compiled.steps), (layers as u32, 1), "{layers}: {:#?}", compiled.steps);
+        let turn = compiled.steps.iter().find_map(|step| match &step.action {
+            Action::Loop { steps, .. } => Some(steps),
+            _ => None,
+        });
+        let turn = turn.expect("a loop of pairs of turns");
+        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(Some(&B200)));
+        assert!(waits < 0.5 * one, "{layers}: {waits} s of waiting in a turn, where an exchange takes {one}");
+        // One layer's weights less than the loop that gathers ahead has: it gathers in each turn, after nothing.
+        let tight = compiled.bytes() - 1;
+        let kept = compile(scanned(&mut Maker::new(1), layers, shape), &anywhere(), &on(Some(tight))).expect("a program");
+        assert_eq!(gathers(&kept.steps), (layers as u32, 0), "{layers} in {tight} bytes");
+    }
 }
 
 /// Weights that only the second of two kernels needs come while the first one runs, though no memory is of use to both.

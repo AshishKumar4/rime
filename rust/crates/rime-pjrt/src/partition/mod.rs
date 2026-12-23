@@ -31,6 +31,7 @@ use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
 
 /// What one device does, and which part it has of each argument and result, where that is not all.
+#[derive(Clone)]
 pub(crate) struct Local {
     pub(crate) program: Program,
     pub(crate) inputs: Vec<Option<Split>>,

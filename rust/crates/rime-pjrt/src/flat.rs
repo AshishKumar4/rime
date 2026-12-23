@@ -12,7 +12,7 @@ use crate::program::{Binary, Body, Compare, Composite, Function, Node, Op, Progr
 /// `program` in that form.
 pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
     let main = program.main();
-    let to = Program {
+    let mut to = Program {
         name: program.name.clone(),
         values: Vec::new(),
         functions: Vec::new(),
@@ -21,19 +21,35 @@ pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
         replicas: program.replicas,
         partitions: program.partitions,
     };
-    let mut writer = Writer { from: program, to, names: HashMap::new() };
+    let mut writer = Writer { from: program, to: &mut to, names: HashMap::new(), within: false };
     // The function comes first, and its body once it is written.
     writer.to.functions.push(Function { body: 0, ..main.clone() });
     let body = writer.body(main.body);
     writer.to.functions[0].body = body;
-    writer.to.checked()
+    to.checked()
+}
+
+/// `nodes` of `from` written again into `to`, which is `from` with more in it, each value of them a new one: those that
+/// `names` has are called so, and the others that they use from around them are themselves. Also what each is called now.
+pub(crate) fn copy(
+    from: &Program,
+    to: &mut Program,
+    nodes: &[Node],
+    names: HashMap<Value, Value>,
+) -> (Vec<Node>, HashMap<Value, Value>) {
+    let mut writer = Writer { from, to, names, within: true };
+    let mut copied = Vec::with_capacity(nodes.len());
+    writer.write(nodes, &mut copied);
+    (copied, writer.names)
 }
 
 struct Writer<'p> {
     from: &'p Program,
-    to: Program,
+    to: &'p mut Program,
     /// What the values of the program as it was are called now. Those of a function are others for each call.
     names: HashMap<Value, Value>,
+    /// Whether `to` is `from` with more in it, so that a value with no other name is itself.
+    within: bool,
 }
 
 impl Writer<'_> {
@@ -45,7 +61,12 @@ impl Writer<'_> {
     }
 
     fn named(&self, values: &[Value]) -> Vec<Value> {
-        values.iter().map(|value| self.names[value]).collect()
+        let name = |value: &Value| match self.names.get(value) {
+            Some(name) => *name,
+            None if self.within => *value,
+            None => panic!("value {value} is used before it is defined"),
+        };
+        values.iter().map(name).collect()
     }
 
     /// Writes body `of` with values of its own, and says which it is.
@@ -61,7 +82,13 @@ impl Writer<'_> {
     /// Adds the operations of body `of`, whose arguments have names, to `nodes`.
     fn nodes(&mut self, of: usize, nodes: &mut Vec<Node>) {
         let from = self.from;
-        for node in &from.bodies[of].nodes {
+        self.write(&from.bodies[of].nodes, nodes);
+    }
+
+    /// Adds `these`, whose operands have names, to `nodes`.
+    fn write(&mut self, these: &[Node], nodes: &mut Vec<Node>) {
+        let from = self.from;
+        for node in these {
             let operands = self.named(&node.operands);
             let op = match &node.op {
                 Op::Call { function } => {
@@ -116,7 +143,7 @@ impl Writer<'_> {
         let mut changes = kept.iter().map(|kept| !kept);
         self.to.bodies[body].results.retain(|_| changes.next().unwrap_or(true));
         if !same.is_empty() {
-            rename(&mut self.to, &bodies, &same);
+            rename(self.to, &bodies, &same);
         }
         let mut state = Vec::new();
         let mut ends = Vec::new();
@@ -176,10 +203,30 @@ pub(crate) fn constants(program: &Program) -> HashMap<Value, i128> {
 /// starts as, and `fixed` are the integers that are known.
 pub(crate) fn turns(
     program: &Program,
-    (condition, body): (usize, usize),
+    bodies: (usize, usize),
     inits: &[Value],
     fixed: &HashMap<Value, i128>,
 ) -> Option<u32> {
+    counted(program, bodies, inits, fixed).map(|counted| counted.turns)
+}
+
+/// How a loop counts: the place of its counter in its state, what that starts as, what each turn adds, and how many turns
+/// there are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Counted {
+    pub(crate) nth: usize,
+    pub(crate) first: i128,
+    pub(crate) step: i128,
+    pub(crate) turns: u32,
+}
+
+/// [`turns`], and how the loop counts them.
+pub(crate) fn counted(
+    program: &Program,
+    (condition, body): (usize, usize),
+    inits: &[Value],
+    fixed: &HashMap<Value, i128>,
+) -> Option<Counted> {
     let made = |body: &Body, value: Value| body.nodes.iter().find(|node| node.results.contains(&value)).cloned();
     let (condition, body) = (&program.bodies[condition], &program.bodies[body]);
     let test = made(condition, *condition.results.first()?)?;
@@ -195,10 +242,11 @@ pub(crate) fn turns(
         _ => return None,
     };
     if first >= limit {
-        return Some(0);
+        return Some(Counted { nth, first, step, turns: 0 });
     }
     // The last count is to be one that the type has, or it would start over.
     let count = if step > 0 { (limit - first + step - 1) / step } else { return None };
     let most = program.values[inits[nth]].element.most()?;
-    (first + count * step <= most).then_some(u32::try_from(count).ok()).flatten()
+    let turns = u32::try_from(count).ok().filter(|_| first + count * step <= most)?;
+    Some(Counted { nth, first, step, turns })
 }
