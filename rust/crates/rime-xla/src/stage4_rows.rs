@@ -1394,11 +1394,11 @@ fn build_rows_plan(
                 "gate_first_rounded" => GateForm::GateFirstRounded,
                 other => return Ok(Err(format!("unsupported gate_form {other:?}"))),
             };
-            let gate_activation = match attrs.take_str("gate_activation")?.unwrap_or("silu") {
-                "silu" => GateActivation::Silu,
-                "sigmoid" => GateActivation::Sigmoid,
-                other => return Ok(Err(format!("unsupported gate_activation {other:?}"))),
-            };
+            let gate_activation =
+                match GateActivation::from_str_name(attrs.take_str("gate_activation")?.unwrap_or("silu")) {
+                    Ok(activation) => activation,
+                    Err(reason) => return Ok(Err(reason)),
+                };
             let epilogue = match attrs.take_str("epilogue")?.unwrap_or("plain") {
                 "plain" => RowNormEpilogue::Plain,
                 "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
