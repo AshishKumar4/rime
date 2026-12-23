@@ -195,7 +195,9 @@ pub(crate) fn declare_formed_sides_anchoring_cols(
         .iter()
         .enumerate()
         .find_map(|(i, s)| {
-            let col_dim = u8::from(s.index.row != Axis::Broadcast);
+            // `Axis::Member` spans two dimensions along `row`, so the column dimension index is
+            // `group + row.rank()` (equivalently `s.index.rank() - 1` for rank-1 `Block(1)`/`Part`).
+            let col_dim = u8::try_from(usize::from(s.index.group) + s.index.row.rank()).ok()?;
             match s.index.col {
                 Axis::Block(1) => Some((i, 1u16, col_dim)),
                 Axis::Part { count, .. } => Some((i, count, col_dim)),
@@ -880,6 +882,170 @@ mod tests {
                     "rowsums[{r},{s}]: {} vs {}",
                     got_rowsums[r * streams + s],
                     exp_rs[s]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn formed_no_weight_member_anchor_preserves_fixed_count_and_reads_member_in_bounds() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let rows = 3usize;
+        let cols = 16usize; // C != count (= 2)
+        let streams = 2usize;
+
+        // Weightless `formed` prologue whose column anchor uses a 2-dim `Axis::Member` row axis:
+        // side 0 has shape [R, 2, C] (`Member { span: 1, at: 1, count: 2 }` × `EACH`),
+        // side 1 has shape [R, 2, C] (`Member { span: 1, at: 0, count: 2 }` × `EACH`).
+        let mut b = Builder::new(0);
+        let m1 = b.side(
+            HookDtype::Bf16,
+            Index {
+                group: false,
+                row: Axis::Member { span: 1, at: 1, count: 2 },
+                col: Axis::Block(1),
+            },
+        );
+        let m0 = b.side(
+            HookDtype::Bf16,
+            Index {
+                group: false,
+                row: Axis::Member { span: 1, at: 0, count: 2 },
+                col: Axis::Block(1),
+            },
+        );
+        b.output(m1, HookDtype::Bf16).unwrap();
+        b.output(m0, HookDtype::Bf16).unwrap();
+        let formed = b.finish().unwrap();
+
+        let spec = MhcCollapsedNormSpec {
+            target_sm: TargetSm::Sm90a,
+            io_dtype: ReductionIoDType::Bf16,
+            streams: streams as u32,
+            has_weight: false,
+            weight_offset: false,
+            after_cast: false,
+            backward: false,
+            has_read_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        };
+        let fwd_k =
+            emit_mhc_collapsed_norm_ptx_hooked(spec, Some(&formed), None, &[], facts).unwrap();
+
+        // Anchor side 0 must keep dims[1] == Fixed(2) and place AnyPos at dims[2] (`cols`).
+        let s0_spec = &fwd_k.formal_abi.arg_specs[1];
+        assert_eq!(s0_spec.rank, Some(3));
+        assert_eq!(s0_spec.dims[1], DimConstraint::Fixed(2));
+        assert_eq!(s0_spec.dims[2], DimConstraint::AnyPos);
+
+        let buf3 = |d0: u64, d1: u64, d2: u64| BufferContract {
+            dtype: BufferDType::Bf16,
+            rank: 3,
+            dims: [d0, d1, d2, 1, 1],
+        };
+        let bindings = |c: u32| {
+            vec![
+                KernelParamBinding::DeviceArg(0),
+                KernelParamBinding::DeviceArg(1),
+                KernelParamBinding::DeviceArg(2),
+                KernelParamBinding::DeviceRet(0),
+                KernelParamBinding::DeviceRet(1),
+                KernelParamBinding::DeviceRet(2),
+                KernelParamBinding::ScalarU32(rows as u32),
+                KernelParamBinding::ScalarU32(c),
+                KernelParamBinding::ScalarF32(1e-6f32.to_bits()),
+            ]
+        };
+
+        // Malformed [R, 1, 1] sides MUST be rejected (cannot pass Fixed(2) member axis).
+        assert!(
+            validate_stage4_launch_against_abi(
+                &fwd_k.formal_abi,
+                &bindings(1),
+                TargetSm::Sm90a,
+                &[
+                    buf2(BufferDType::F32, rows as u64, streams as u64),
+                    buf3(rows as u64, 1, 1),
+                    buf3(rows as u64, 1, 1),
+                ],
+                &[
+                    buf2(BufferDType::Bf16, rows as u64, 1),
+                    buf2(BufferDType::Bf16, rows as u64, 1),
+                    buf1(BufferDType::F32, rows as u64),
+                ],
+                [rows as u32, 1, 1],
+                fwd_k.formal_abi.required_block,
+                fwd_k.formal_abi.required_cluster,
+                fwd_k.smem_bytes,
+                Some(&[]),
+            )
+            .is_err()
+        );
+
+        // Well-formed [R, 2, C] with C=16 != count=2 MUST pass ABI and compute exact collapsed read.
+        validate_stage4_launch_against_abi(
+            &fwd_k.formal_abi,
+            &bindings(cols as u32),
+            TargetSm::Sm90a,
+            &[
+                buf2(BufferDType::F32, rows as u64, streams as u64),
+                buf3(rows as u64, 2, cols as u64),
+                buf3(rows as u64, 2, cols as u64),
+            ],
+            &[
+                buf2(BufferDType::Bf16, rows as u64, cols as u64),
+                buf2(BufferDType::Bf16, rows as u64, cols as u64),
+                buf1(BufferDType::F32, rows as u64),
+            ],
+            [rows as u32, 1, 1],
+            fwd_k.formal_abi.required_block,
+            fwd_k.formal_abi.required_cluster,
+            fwd_k.smem_bytes,
+            Some(&[]),
+        )
+        .unwrap();
+
+        let pre: Vec<f32> = (0..rows * streams).map(|i| 0.3 + 0.1 * (i as f32)).collect();
+        let mem: Vec<f32> = (0..rows * 2 * cols)
+            .map(|i| round_bf16((((i * 17 + 5) % 29) as f32 - 14.0) * 0.0625))
+            .collect();
+        let res = run_ptx_grid(
+            &fwd_k.ptx_text,
+            [rows as u32, 1],
+            fwd_k.threads_per_block,
+            fwd_k.smem_bytes,
+            &[
+                ("p_pre", ParamVal::Buf(0)),
+                ("p_hook_a0", ParamVal::Buf(1)),
+                ("p_hook_a1", ParamVal::Buf(1)),
+                ("p_y", ParamVal::Buf(2)),
+                ("p_read", ParamVal::Buf(3)),
+                ("p_msq", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(1e-6f32.to_bits())),
+            ],
+            vec![
+                f32_bytes(&pre),
+                bf16_bytes(&mem),
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * 4],
+            ],
+        );
+        let got_read = read_bf16s(&res.buffers[3]);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v1 = mem[(r * 2 + 1) * cols + c];
+                let v0 = mem[(r * 2) * cols + c];
+                let exp = round_bf16(pre[r * 2] * v1 + pre[r * 2 + 1] * v0);
+                assert!(
+                    (got_read[r * cols + c] - exp).abs() <= 2e-2,
+                    "member-anchored read[{r},{c}]: got {} exp {exp}",
+                    got_read[r * cols + c]
                 );
             }
         }
