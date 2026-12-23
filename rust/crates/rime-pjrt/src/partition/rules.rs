@@ -2,13 +2,14 @@
 //!
 //! A factor is a range of indices that an operation goes through. A dimension of a tensor is one factor, or several of
 //! which the last changes fastest, or none where a device needs all of it. Devices that each take a part of a factor
-//! each compute a part of the results, or something that all of them together make results of.
+//! each compute a part of the results, or something that all of them together make results of. Where that is by adding
+//! it up, it is shares of the results, and some operations can do with shares what they do with their sums.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::exchange::{Exchange, Kind};
-use crate::number::Element;
-use crate::program::{Binary, Composite, Gather, Node, Op, Program, Scatter, Shape, Value};
+use crate::exchange::{Exchange, Kind, reduced_as};
+use crate::number::{Class, Element};
+use crate::program::{Binary, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// The factors of each dimension of a tensor.
 pub(super) type Dims = Vec<Vec<usize>>;
@@ -20,6 +21,10 @@ pub(super) struct Rule {
     pub(super) results: Vec<Dims>,
     /// Of a composite that stays whole: the factor of each dimension of the values inside.
     pub(super) inside: HashMap<Value, Dims>,
+    /// What makes each result of those of devices that each fold a part.
+    pub(super) by: Vec<Binary>,
+    /// Operands whose shares, with all of the others, make shares of the results: each choice of them.
+    pub(super) shares: Vec<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,8 +37,7 @@ pub(super) struct Factor {
 pub(super) enum Role {
     /// Each device computes its part of every tensor that has the factor.
     Each,
-    /// No result has it: those of all devices are combined, each result by the operation at its place in
-    /// [`combined_by`].
+    /// No result has it: those of all devices are combined, each result by the operation at its place in [`Rule::by`].
     Fold,
     /// Along it, an element is looked up in the one device that has it, and the others have zeros.
     Look,
@@ -53,12 +57,47 @@ impl Rule {
 }
 
 /// The operations by which the results of devices that each fold a part are combined.
-pub(super) fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
+fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
     match node.op {
         Op::Reduce { body, .. } => reducers(program, body).unwrap_or_default(),
         Op::Scatter(Scatter { by: Some(by), .. }) => vec![by],
+        // The bits of what one device has with the zeros of the others.
+        Op::Gather(_) => vec![Binary::Or],
         _ => vec![Binary::Add; node.results.len()],
     }
+}
+
+/// The operands of `node` that may be shares together. What is computed of them is as exact as sums of floats are that
+/// devices add up.
+fn shares(program: &Program, node: &Node, by: &[Binary]) -> Vec<Vec<usize>> {
+    let element = |value: &Value| program.values[*value].element;
+    let to = element(&node.results[0]);
+    // What has no sum has no shares, and that of truths is none of numbers.
+    if to == Element::Pred || reduced_as(to, Binary::Add).is_none() {
+        return Vec::new();
+    }
+    let all = 0..node.operands.len();
+    match &node.op {
+        // They leave each element as it is, or move it.
+        Op::Reshape | Op::Transpose { .. } | Op::Broadcast { .. } | Op::Reverse { .. } | Op::Slice { .. } | Op::DynamicSlice
+        | Op::Unary(Unary::Negate) => vec![vec![0]],
+        Op::Convert if holds(to, element(&node.operands[0])) => vec![vec![0]],
+        Op::Binary(Binary::Divide) if to.class() == Class::Float => vec![vec![0]],
+        Op::Binary(Binary::Multiply) | Op::Dot(_) => vec![vec![0], vec![1]],
+        Op::Fma => vec![vec![0, 2], vec![1, 2]],
+        Op::Select => vec![vec![1, 2]],
+        Op::Binary(Binary::Add | Binary::Subtract) | Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
+        Op::Concatenate { .. } => vec![all.collect()],
+        // The starts of a fold count too, once.
+        Op::Reduce { .. } if !by.is_empty() && by.iter().all(|by| *by == Binary::Add) => vec![all.collect()],
+        Op::Scatter(Scatter { by: Some(Binary::Add), .. }) => vec![vec![0, 2]],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether every number of the floats `from` is one of the floats `to`.
+fn holds(to: Element, from: Element) -> bool {
+    [to, from].iter().all(|element| element.class() == Class::Float) && to.bytes() >= 4 && to.bytes() > from.bytes()
 }
 
 /// The operation that `body` combines each of its pairs of elements by, if that is all it does, and any order will do.
@@ -78,7 +117,7 @@ pub(super) fn reducers(program: &Program, body: usize) -> Option<Vec<Binary>> {
         );
         // What devices can do among each other.
         let element = program.values[*result].element;
-        (fits && any_order && crate::exchange::reduced_as(element, by).is_some()).then_some(by)
+        (fits && any_order && reduced_as(element, by).is_some()).then_some(by)
     };
     body.results.iter().enumerate().map(by).collect()
 }
@@ -164,7 +203,7 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                     j.into_iter().for_each(|j| rule.operands[1][j].push(factor));
                 }
             }
-            let adds = crate::exchange::reduced_as(outs[0].element, Binary::Add).is_some();
+            let adds = reduced_as(outs[0].element, Binary::Add).is_some();
             for (i, j) in dot.contract.iter().filter(|(i, _)| adds && splits(a[*i])) {
                 let factor = rule.factor(a[*i], Role::Fold);
                 rule.operands[0][*i].push(factor);
@@ -207,6 +246,8 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
         Op::Composite(Composite { function, .. }) => composite(&mut rule, program, *function),
         _ => {}
     }
+    rule.by = combined_by(program, node);
+    rule.shares = shares(program, node, &rule.by);
     rule
 }
 
@@ -314,7 +355,7 @@ fn looks(rule: &mut Rule, gather: &Gather, of: &Shape, starts: &Shape, to: &Shap
 fn puts(rule: &mut Rule, scatter: &Scatter, [into, starts, updates]: [&Shape; 3]) {
     let mut own: Vec<Option<usize>> = vec![None; updates.dims.len()];
     let belongs = |at: usize| scatter.to.iter().filter(|along| along.start.is_none() && along.at == Some(at)).count();
-    let reduced = scatter.by.is_some_and(|by| crate::exchange::reduced_as(into.element, by).is_some());
+    let reduced = scatter.by.is_some_and(|by| reduced_as(into.element, by).is_some());
     for (dim, at) in scatter.starts.iter().enumerate() {
         let Some(at) = at.filter(|at| updates.dims[*at] > 1) else {
             continue;
