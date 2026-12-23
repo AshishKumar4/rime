@@ -2329,6 +2329,7 @@ def codegen_emit_attention_ptx(
     key_rope: bool | None = None,
     keeps_prologued: bool = False,
     deterministic: bool = False,
+    delta_form: Literal["output", "products"] | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,

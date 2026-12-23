@@ -84,6 +84,20 @@ pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
     ]);
 }
 
+/// Emits `%rd_drow_base`, the rows of `D` the backward reads (`ptr_d_row`); a delta over the walk reads none.
+fn emit_d_rows_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if !spec.delta_walks() {
+        body.extend(["ld.param.u64 %rd_drow_base, [ptr_d_row];".into(), "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into()]);
+    }
+}
+
+/// Emits `dst`, the row's `D` at byte offset `%rd_off` (its LSE's); a delta over the walk forms it instead.
+fn emit_d_row_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str) {
+    if !spec.delta_walks() {
+        body.extend(["add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(), format!("ld.global.f32 {dst}, [%rd_ptr];")]);
+    }
+}
+
 /// Emits the turn of query tile `%r_q` of head `%r_bid_bh` at its partial (`AttentionSurface::deterministic`): its counter
 /// `%rd_turn` (of `i32 [BH, Sq]`, the tile's index), this CTA's rank among the key tiles whose static mask reaches the
 /// tile (`%r_rank`, its key tile's past the first) and their count (`%r_turns`); deterministic, thread 0 then waits until
@@ -949,11 +963,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "cvta.param.u64 %rd_tmap_do, %rd_tmap_do;".into(),
         "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
         "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        "ld.param.u64 %rd_drow_base, [ptr_d_row];".into(),
-        "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into(),
         "ld.param.u64 %rd_dq_base, [ptr_dq];".into(),
         "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into(),
     ]);
+    emit_d_rows_base(&mut body, spec);
     emit_gradient_bases(&mut body, spec);
     surface::emit_backward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
@@ -1134,9 +1147,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "shl.b64 %rd_off, %rd_off, 2;".into(),
         "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
         "ld.global.f32 %f_lse, [%rd_ptr];".into(),
-        "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
-        "ld.global.f32 %f_drow, [%rd_ptr];".into(),
     ]);
+    emit_d_row_load(&mut body, spec, "%f_drow");
     surface::emit_lse_tail_load(&mut body, spec, "0");
     body.extend([
         "L_SKIP_LSE_DROW:".into(),
@@ -2245,11 +2257,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
         "cvta.param.u64 %rd_tmap_do, %rd_tmap_do;".into(),
         "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
         "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        "ld.param.u64 %rd_drow_base, [ptr_d_row];".into(),
-        "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into(),
         "ld.param.u64 %rd_dq_base, [ptr_dq];".into(),
         "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into(),
     ]);
+    emit_d_rows_base(&mut body, spec);
     emit_gradient_bases(&mut body, spec);
     surface::emit_backward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
@@ -2301,9 +2312,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 "shl.b64 %rd_off, %rd_off, 2;".into(),
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
-                "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
-                format!("ld.global.f32 {drow_r}, [%rd_ptr];"),
             ]);
+            emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
@@ -2858,11 +2868,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
         "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
         "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        "ld.param.u64 %rd_drow_base, [ptr_d_row];".into(),
-        "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into(),
         "ld.param.u64 %rd_dq_base, [ptr_dq];".into(),
         "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into(),
     ]);
+    emit_d_rows_base(&mut body, spec);
     emit_gradient_bases(&mut body, spec);
     surface::emit_backward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
@@ -2963,9 +2972,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 "shl.b64 %rd_off, %rd_off, 2;".into(),
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
-                "add.u64 %rd_ptr, %rd_drow_base, %rd_off;".into(),
-                format!("ld.global.f32 {drow_r}, [%rd_ptr];"),
             ]);
+            emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }

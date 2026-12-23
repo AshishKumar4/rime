@@ -279,6 +279,7 @@ fn codegen_emit_gemm_ptx<'py>(
     key_rope=None,
     keeps_prologued=false,
     deterministic=false,
+    delta_form=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -346,6 +347,7 @@ fn codegen_emit_attention_ptx<'py>(
     key_rope: Option<bool>,
     keeps_prologued: bool,
     deterministic: bool,
+    delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -500,6 +502,15 @@ fn codegen_emit_attention_ptx<'py>(
         "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
+    // A delta call's form, as `rime.attention` reads it: of the walk's products where a dropout's draws need them.
+    let delta_products = match (delta, delta_form, surface.dropout.is_some()) {
+        (_, None, dropout) => delta && dropout,
+        (true, Some("output"), false) => false,
+        (true, Some("output"), true) => return Err(val_err("a dropout's D takes its draws, which only the walk's products see: delta_form products")),
+        (true, Some("products"), _) => true,
+        (true, Some(other), _) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
+        (false, Some(_), _) => return Err(val_err("delta_form describes a delta call")),
+    };
 
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
     if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
@@ -523,7 +534,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
+        surface: AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface },
         kv_splits,
         packed_heads,
     };

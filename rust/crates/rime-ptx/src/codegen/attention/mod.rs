@@ -534,6 +534,9 @@ pub fn plan_attention_with_facts(
         || surface.starts_with_state() && !forward
         // A delta call makes `D` alone: a backward's walk of `dQ`'s rows, no gradient of the keys or the bias.
         || surface.delta && (forward || !surface.dq_only || surface.bias_grads)
+        // The products form is a delta call's, and a dropout's `D` takes its draws, which only the walk's products see.
+        || surface.delta_products && !surface.delta
+        || surface.delta && surface.dropout.is_some() && !surface.delta_products
         || matches!(surface.bias, Some(Bias::Band { width: 0, .. }))
         || surface.bias_grads && (forward || surface.bias.is_none())
         // A quantized call's forward alone; its rounded weights are every key's, which no dropout takes, a bound below
@@ -543,10 +546,10 @@ pub fn plan_attention_with_facts(
             let bound = f32::from_bits(rounds.bound);
             surface.dropout.is_some() || !(bound.is_finite() && bound >= 1.0) || !rounds.codes_exact_in(spec.dtype)
         })
-        // A gate is a whole forward's (a split call's merge takes it) or its delta call's; its scale is finite. A dropout's
-        // delta call walks the output gradient through the gate that a gated delta call returns.
+        // A gate is a whole forward's (a split call's merge takes it) or its output-form delta call's; its scale is finite.
+        // A products-form delta walks the output gradient through the gate that a gated delta call returns.
         || surface.gate.is_some_and(|gate| {
-            !(forward && !spec.writes_partials() || surface.delta && surface.dropout.is_none())
+            !(forward && !spec.writes_partials() || surface.delta && !surface.delta_products)
                 || gate.keeps_ungated && !forward
                 || !f32::from_bits(gate.scale).is_finite()
         })
@@ -629,8 +632,8 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    // A delta call without a dropout forms `D` from `O` on a 128-thread non-TMA forward-shaped grid.
-    if normalized_spec.surface.delta && normalized_spec.surface.dropout.is_none() {
+    // A delta call of the output form makes `D` from `O` on a 128-thread non-TMA forward-shaped grid.
+    if normalized_spec.surface.delta && !normalized_spec.delta_walks() {
         use crate::codegen::abi::GridDimRule;
 
         let (family, _) = normalized_spec.tile_family().map_err(AttentionPlanError::Legalize)?;
@@ -702,8 +705,8 @@ pub fn emit_attention_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_attention_with_facts(spec, facts)?;
-    // A delta call without a dropout forms `D` from `O`; with one, the backward's own walk does (`bwd`).
-    if planned.normalized_spec.surface.delta && planned.normalized_spec.surface.dropout.is_none() {
+    // A delta call of the output form makes `D` from `O`; of the products form, the backward's own walk does (`bwd`).
+    if planned.normalized_spec.surface.delta && !planned.normalized_spec.delta_walks() {
         return emit_attention_delta_ptx(planned, facts);
     }
     let spec = &planned.normalized_spec;
@@ -865,8 +868,8 @@ fn build_attention_formal_abi(
     let keys_by_tma = uses_tma && !spec.gathers_keys();
     let mut roles = vec![if uses_tma { Role::TmaInput(q) } else { Role::DeviceArg(q) }];
     roles.extend([k, v].map(|arg| if keys_by_tma { Role::TmaInput(arg) } else { Role::DeviceArg(arg) }));
-    // A fill's statistics carry the part of `log2(l)` the rounded LSE lost (`lse_tail`), beside it.
-    let tail = usize::from(surface.fill);
+    // Final statistics carry the part of `log2(l)` the rounded LSE lost (`lse_tail`), beside it.
+    let tail = usize::from(spec.keeps_tail());
     let (mut rets, mut aliases) = if forward {
         roles.extend([Role::DeviceRet(0), Role::DeviceRet(1)]);
         // Split, the partials of each flattened head, query and part (`[BH, Sq, splits(, Dv)]`); a cache's whole call
@@ -888,7 +891,7 @@ fn build_attention_formal_abi(
         } else {
             vec![out_rows(f32_mask, spec.value_dim), stats]
         };
-        if surface.fill {
+        if spec.keeps_tail() {
             roles.push(Role::DeviceRet(2));
             rets.push(stats);
         }
@@ -905,10 +908,11 @@ fn build_attention_formal_abi(
     } else {
         let d_out = args.len() as u8;
         args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)));
-        args.extend(std::iter::repeat_n(stats, 2 + tail));
-        // A delta call passes `O` where `D` lies and the other terms where `dQ`'s zeros do, into which `D` adds up.
-        if surface.delta {
-            args[d_out as usize + 2 + tail] = out_rows(f32_mask, spec.value_dim);
+        args.extend(std::iter::repeat_n(stats, 1 + tail));
+        // `D`; an output-form delta call passes `O` there, and a products-form one nothing. A delta call passes the other
+        // terms where `dQ`'s zeros lie, into which `D` adds up.
+        if !spec.delta_walks() {
+            args.push(if surface.delta { out_rows(f32_mask, spec.value_dim) } else { stats });
         }
         let dq_init = args.len() as u8;
         args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
@@ -1241,7 +1245,7 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
         AttentionDirection::Forward => {
             params.push(PtxParam { name: "ptr_o".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.surface.fill {
+            if spec.keeps_tail() {
                 params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             if spec.surface.gate.is_some_and(|gate| gate.keeps_ungated) {
@@ -1258,10 +1262,12 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
                 params.push(PtxParam { name: "ptr_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.surface.fill {
+            if spec.keeps_tail() {
                 params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            if !spec.delta_walks() {
+                params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
             params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             if !spec.surface.dq_only {
                 params.push(PtxParam { name: "ptr_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1788,12 +1794,18 @@ fn emit_lse_store_regs(
     emit_stats_offset(body, spec, row);
     body.push("add.u64 %rd_lse, %rd_lse, %rd_off;".into());
     body.push("st.global.f32 [%rd_lse], %f_lse;".into());
-    // What of `log2(l)` the rounded LSE lost: all of it where a fill's logit is so large that `m + log2(l)` rounds to
-    // `m` (`m` and the LSE subtract exactly, being that close).
-    if spec.surface.fill {
+    // What of `m + log2(l)` the rounded LSE lost, exactly (Knuth's two-sum, whichever is larger): `ulp(lse)` of `log2(l)`
+    // where the peak is large (2^-18 at 46), and all of it where a fill's logit is so large that the sum rounds to `m`.
+    // A row of no keys has none.
+    if spec.keeps_tail() {
         body.extend([
             format!("sub.f32 %f_lse_tail, %f_lse, {m_reg};"),
+            "sub.f32 %f_lse_ta, %f_lse, %f_lse_tail;".into(),
+            format!("sub.f32 %f_lse_ta, {m_reg}, %f_lse_ta;"),
             "sub.f32 %f_lse_tail, %f_log_l, %f_lse_tail;".into(),
+            "add.f32 %f_lse_tail, %f_lse_ta, %f_lse_tail;".into(),
+            "testp.finite.f32 %p_lse_tf, %f_lse;".into(),
+            "selp.f32 %f_lse_tail, %f_lse_tail, 0f00000000, %p_lse_tf;".into(),
             "ld.param.u64 %rd_lse, [ptr_lse_tail];".into(),
             "cvta.to.global.u64 %rd_lse, %rd_lse;".into(),
             "add.u64 %rd_lse, %rd_lse, %rd_off;".into(),

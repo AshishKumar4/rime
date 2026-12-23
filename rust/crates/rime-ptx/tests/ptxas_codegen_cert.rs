@@ -926,7 +926,8 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
-            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk with a dropout.
+            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk, with a dropout and
+            // without (a sink's rows, whose LSE holds the sink).
             (
                 "delta",
                 AttentionSurface {
@@ -948,6 +949,19 @@ ptxas: &Path, version: Version) -> Report {
                     dropout: Some(Dropout::of_rate(0.1, true, true)),
                     dq_only: true,
                     delta: true,
+                    delta_products: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "delta_products",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    dq_only: true,
+                    delta: true,
+                    delta_products: true,
                     ..AttentionSurface::default()
                 },
             ),

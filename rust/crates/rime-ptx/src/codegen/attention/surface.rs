@@ -236,9 +236,8 @@ pub struct AttentionSurface {
     pub bias_grads: bool,
     /// The logit of every key that the static mask or the spans hide, an `f32` scalar after the cap's (Dew's `Filled`): every
     /// key is then walked, and only keys past the sequences stay out. A finite fill beyond what `f32` holds weighed by
-    /// powers of 2 (JAX's `-0.7 * finfo(f32).max`) saturates there, keeping a row of fills its mass. A forward then returns, after the LSE, what of
-    /// `log2(l)` its rounding lost (`lse_tail`, `log2(l) - (lse - m)`, all of it in a row of fills so large that
-    /// `m + log2(l)` rounds to `m`), and a backward takes it after the LSE: `P = 2^((s - lse) - lse_tail)`.
+    /// powers of 2 (JAX's `-0.7 * finfo(f32).max`) saturates there, keeping a row of fills its mass; its LSE's tail
+    /// (`AttentionCodegenSpec::keeps_tail`) then holds all of `log2(l)` where `m + log2(l)` rounds to `m`.
     pub fill: bool,
     pub dropout: Option<Dropout>,
     /// Forward only: each logit takes its query's scale (`f32 [B, H, Sq]`) before the cap and the bias (Dew's `Scaled`,
@@ -249,9 +248,13 @@ pub struct AttentionSurface {
     /// Forward only: the values take each row's probabilities rounded to codes at its maximum.
     pub rounds: Option<Rounds>,
     /// Backward only: the call's `D` in place of its gradients (`rime.attention_delta`), each row's `rowsum(dO ∘ O)` by
-    /// the backward's own `dP` product, or, with a dropout, `Σ P z dP` by its own walk, added into the other terms the
-    /// call passes in the place of `dQ`'s zeros (`O` in the place of `D`).
+    /// the backward's own `dP` product (`O` in the place of `D`), or `Σ P z dP` by its own walk (`delta_products`),
+    /// added into the other terms the call passes in the place of `dQ`'s zeros.
     pub delta: bool,
+    /// A delta call's `D` by the backward's walk, `Σ P z dP` of its exact probabilities, which reads no `O` (a dropout's
+    /// always; a gate's pullback is the output form's): every key tile's products again, for rows whose keys carry little
+    /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`.
+    pub delta_products: bool,
     /// Forward (or a split call's merge): the output's gate.
     pub gate: Option<Gate>,
     /// Forward: what it does to its queries before their products.
@@ -284,6 +287,7 @@ impl Default for AttentionSurface {
             key_scales: false,
             rounds: None,
             delta: false,
+            delta_products: false,
             gate: None,
             query_prologue: None,
             rope_pullback: None,
@@ -333,6 +337,18 @@ impl AttentionCodegenSpec {
     }
 
     /// Whether some operand gives each batch row its own: its index is then needed.
+    /// Whether a delta call forms `D` over the backward's walk (`AttentionSurface::delta_products`), reading no `O`.
+    pub(super) fn delta_walks(&self) -> bool {
+        self.surface.delta && self.surface.delta_products
+    }
+
+    /// Whether the call's statistics carry the part of `m + log2(l)` the rounded LSE lost (`lse_tail`), which its forward
+    /// returns after the LSE and its backward subtracts after it (`P = 2^((s - lse) - lse_tail)`): every call but a
+    /// cache's, whose LSE meets only a merge.
+    pub(super) fn keeps_tail(&self) -> bool {
+        self.surface.cache.is_none()
+    }
+
     pub(super) fn reads_rows(&self) -> bool {
         let s = &self.surface;
         s.layout == AttentionLayout::Bshd
@@ -569,8 +585,11 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.fill {
         f32s.extend(["%f_fill", "%f_fill_n"].map(String::from));
         preds.push("%p_valid".into());
-        // The part of `log2(l)` a fill's LSE lost (`emit_lse_store_regs`), which a backward subtracts after it.
-        f32s.push("%f_lse_tail".into());
+    }
+    // The part of `m + log2(l)` the LSE lost (`emit_lse_store_regs`), which a backward subtracts after it.
+    if spec.keeps_tail() {
+        f32s.extend(["%f_lse_tail", "%f_lse_ta"].map(String::from));
+        preds.push("%p_lse_tf".into());
         if spec.direction == AttentionDirection::BackwardDkvDq {
             u64s.push("%rd_lse_tail".into());
             f32s.extend(slots.iter().map(|slot| format!("%f_lse_tail{slot}")));
@@ -860,9 +879,9 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
             "@%p_valid max.f32 %f_fill, %f_fill, 0fFF7FFFFF;".into(),
             "@%p_valid min.f32 %f_fill, %f_fill, 0f7F7FFFFF;".into(),
         ]);
-        if spec.direction == AttentionDirection::BackwardDkvDq {
-            pointer(body, "%rd_lse_tail", "ptr_lse_tail");
-        }
+    }
+    if spec.keeps_tail() && spec.direction == AttentionDirection::BackwardDkvDq {
+        pointer(body, "%rd_lse_tail", "ptr_lse_tail");
     }
     if let Some(dropout) = spec.surface.dropout {
         // The seed's part of every word: `fmix32(fmix32(seed[0] ^ DROP_DOMAIN) ^ seed[1])`.
@@ -1686,16 +1705,16 @@ pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
     body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
 }
 
-/// A fill's backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
+/// A backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
 pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
-    if spec.surface.fill {
+    if spec.keeps_tail() {
         body.push(format!("mov.f32 %f_lse_tail{slot}, 0f00000000;"));
     }
 }
 
-/// A fill's backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
+/// A backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
 pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
-    if spec.surface.fill {
+    if spec.keeps_tail() {
         body.extend([
             "add.u64 %rd_sf_ptr, %rd_lse_tail, %rd_off;".into(),
             format!("ld.global.f32 %f_lse_tail{slot}, [%rd_sf_ptr];"),
@@ -1703,9 +1722,9 @@ pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegen
     }
 }
 
-/// A fill's backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
+/// A backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
 pub(super) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
-    if spec.surface.fill {
+    if spec.keeps_tail() {
         body.push(format!("sub.f32 {p}, {p}, %f_lse_tail{slot};"));
     }
 }

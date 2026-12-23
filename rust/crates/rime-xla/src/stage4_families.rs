@@ -199,6 +199,7 @@ fn parse_attention_surface(
         key_scales: attrs.take_bool("key_scales", false)?,
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
         delta: false,
+        delta_products: false,
         gate,
         query_prologue,
         rope_pullback,
@@ -351,18 +352,20 @@ fn attention_shape(
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
-/// them), a backward's output gradient, LSE and a fill's `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
+/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
 /// dropout's seed and places, a quantized call's scales, the initial state's, and a backward's zeros for the bias's
 /// gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
     // The gate, after the values.
     count += usize::from(surface.gate.is_some());
-    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros, then the zeros of the turns of one
-    // that takes turns (deterministic, or pulling the queries' rotations back) and of a deterministic one's ticket, which
-    // it returns after `dQ`'s, the keys' and the values' gradients, as it does `dQ`.
+    // A backward's output gradient, LSE and its tail (`AttentionCodegenSpec::keeps_tail`: a call of no cache's), `D` and
+    // `dQ`'s zeros, then the zeros of the turns of one that takes turns (deterministic, or pulling the queries' rotations
+    // back) and of a deterministic one's ticket, which it returns after `dQ`'s, the keys' and the values' gradients, as it
+    // does `dQ`.
     if direction == AttentionDirection::BackwardDkvDq {
-        count += 4 + usize::from(surface.fill);
+        // A products-form delta call takes no `O` where `D` would lie.
+        count += 4 + usize::from(!(surface.delta && surface.delta_products));
         count += usize::from(surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query));
         count += usize::from(surface.deterministic);
     }
@@ -733,6 +736,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         key_scales: flags & 128 != 0,
         rounds,
         delta: false,
+        delta_products: false,
         gate: None,
         query_prologue: None,
         rope_pullback: None,
@@ -1129,7 +1133,8 @@ impl Stage4FamilyPlan {
                 out.push(2);
                 out.push(match direction {
                     AttentionDirection::Forward => 0,
-                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta),
+                    // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
+                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
                 });
                 out.push(mma_dtype_to_u8(dtype));
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
@@ -1241,10 +1246,11 @@ impl Stage4FamilyPlan {
                 }
             }
             2 => {
-                let (direction, delta) = match cur.read_u8()? {
-                    0 => (AttentionDirection::Forward, false),
-                    1 => (AttentionDirection::BackwardDkvDq, false),
-                    2 => (AttentionDirection::BackwardDkvDq, true),
+                let (direction, delta, delta_products) = match cur.read_u8()? {
+                    0 => (AttentionDirection::Forward, false, false),
+                    1 => (AttentionDirection::BackwardDkvDq, false, false),
+                    2 => (AttentionDirection::BackwardDkvDq, true, false),
+                    3 => (AttentionDirection::BackwardDkvDq, true, true),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -1274,6 +1280,7 @@ impl Stage4FamilyPlan {
                 let value_dim = cur.read_u32()?;
                 let (mut surface, extended) = decode_attention_surface(&mut cur)?;
                 surface.delta = delta;
+                surface.delta_products = delta_products;
                 let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
                 if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
@@ -1427,6 +1434,14 @@ fn build_family_plan(
                 "delta" => (AttentionDirection::BackwardDkvDq, true),
                 other => return Ok(Err(format!("unsupported attention direction {other:?}"))),
             };
+            // A delta call's form: of `O` or of the walk's products (`AttentionSurface::delta_products`), where stated.
+            let products_asked = match (delta, attrs.take_str("delta_form")?) {
+                (_, None) => None,
+                (true, Some("output")) => Some(false),
+                (true, Some("products")) => Some(true),
+                (true, Some(other)) => return Ok(Err(format!("unsupported attention delta_form {other:?}"))),
+                (false, Some(_)) => return Ok(Err("delta_form describes a delta call".into())),
+            };
 
             let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
@@ -1462,8 +1477,14 @@ fn build_family_plan(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
             }
-            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`).
-            let surface = AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface };
+            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`): from `O`, or by the walk's
+            // products (`delta_form`), a dropout's form.
+            let delta_products = match (products_asked, surface.dropout.is_some()) {
+                (None, dropout) => delta && dropout,
+                (Some(false), true) => return Ok(Err("a dropout's D takes its draws, which only the walk's products see: delta_form products".into())),
+                (Some(products), _) => products,
+            };
+            let surface = AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
@@ -2429,6 +2450,7 @@ mod tests {
                 results: vec![
                     tensor(Dtype::F32, &[4, 256, 64], false),
                     tensor(Dtype::F32, &[4, 256], false),
+                    tensor(Dtype::F32, &[4, 256], false),
                 ],
                 attrs: vec![
                     ("direction".into(), AttrValue::Str("forward".into())),
@@ -2454,6 +2476,7 @@ mod tests {
                 ],
                 results: vec![
                     tensor(Dtype::F32, &[4, 256, 64], true),
+                    tensor(Dtype::F32, &[4, 256], true),
                     tensor(Dtype::F32, &[4, 256], true),
                 ],
                 output_aliases: Vec::new(),
@@ -2492,7 +2515,7 @@ mod tests {
             let in_key = |laid: bool| {
                 (
                     vec![tensor(Dtype::Bf16, &[4, 256, 64], laid), tensor(Dtype::Bf16, &[4, 256, 64], laid)],
-                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid)],
+                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid), tensor(Dtype::F32, &[4, 256], laid)],
                 )
             };
             let (operands, results) = in_key(false);
@@ -2523,6 +2546,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256, 64], laid),
@@ -2558,7 +2582,7 @@ mod tests {
             bwd_plan.output_aliases,
             vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }]
         );
         let bwd_compiled = compile_kernel(&CompileKernelRequest {
@@ -2671,6 +2695,7 @@ mod tests {
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64], false),
                 tensor(Dtype::F32, &[4, 256], false),
+                tensor(Dtype::F32, &[4, 256], false),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -2716,6 +2741,7 @@ mod tests {
         let gqa_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[8, 256, 64], laid),
+                tensor(Dtype::F32, &[8, 256], laid),
                 tensor(Dtype::F32, &[8, 256], laid),
             ]
         };
@@ -2804,6 +2830,7 @@ mod tests {
             vec![
                 tensor(Dtype::F32, &[4, 256, 128], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
             ]
         };
         let h100_full = RegionPlanRequest {
@@ -2864,6 +2891,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[65_536, 64, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64], laid),
+                tensor(Dtype::F32, &[65_536, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64, 64], laid),
             ]
         };
@@ -2913,6 +2941,7 @@ mod tests {
         let cl_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
             ]
         };
@@ -2968,6 +2997,7 @@ mod tests {
         let d256_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[2, 256, 256], laid),
+                tensor(Dtype::F32, &[2, 256], laid),
                 tensor(Dtype::F32, &[2, 256], laid),
             ]
         };
