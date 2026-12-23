@@ -44,8 +44,9 @@ use crate::codegen::gemm::plan::{
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, Ring, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
+    Arrival, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
 };
+use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
     Coords, FETCH_LANES, Fragment, ReadTile, SETTLE_THREADS, Staging, emit_issue_read_tile, emit_read_fragment,
     stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
