@@ -135,6 +135,7 @@ class SkuBoundsSummaryDict(TypedDict):
     smsps: int
     clock_mhz: int
     dram_bytes_per_cycle: float | None
+    l2_bytes_per_cycle: float | None
     l1_bytes_per_cycle: float | None
     sm_in_bytes_per_cycle: float | None
     tma_bytes_per_cycle: float | None

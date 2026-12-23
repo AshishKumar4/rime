@@ -3375,6 +3375,10 @@ fn facts_sku_bounds_summary<'py>(py: Python<'py>, sku: &str) -> PyResult<Bound<'
         bounds.dram.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
     )?;
     d.set_item(
+        "l2_bytes_per_cycle",
+        bounds.l2.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
         "l1_bytes_per_cycle",
         bounds.l1.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
     )?;
