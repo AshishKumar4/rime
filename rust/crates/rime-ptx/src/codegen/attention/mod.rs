@@ -846,13 +846,16 @@ fn build_attention_formal_abi(
                 rows_like(in_mask, q, Dim::Fixed(if gate.per_head { 1 } else { spec.value_dim }), Some(q)),
             ]);
         }
-        // A deterministic call's turns, a head and query tile, and its ticket.
-        if surface.deterministic {
+        // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries; a deterministic
+        // one's ticket.
+        if bwd::takes_turns(spec) {
             let turns = buffer(i32_mask, &stats.dims[..stats.rank.unwrap_or(0) as usize], None);
-            for operand in [turns, buffer(i32_mask, &[Dim::Fixed(1)], None)] {
-                roles.push(Role::DeviceArg(args.len() as u8));
-                args.push(operand);
-            }
+            roles.push(Role::DeviceArg(args.len() as u8));
+            args.push(turns);
+        }
+        if surface.deterministic {
+            roles.push(Role::DeviceArg(args.len() as u8));
+            args.push(buffer(i32_mask, &[Dim::Fixed(1)], None));
         }
         (rets, vec![AliasRule { arg_index: dq_init, ret_index: 0, required: true }])
     };
@@ -1180,8 +1183,10 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
                 params.push(PtxParam { name: "ptr_do_eff".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
                 params.push(PtxParam { name: "ptr_dgate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            if spec.surface.deterministic {
+            if bwd::takes_turns(spec) {
                 params.push(PtxParam { name: "ptr_turns".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
+            if spec.surface.deterministic {
                 params.push(PtxParam { name: "ptr_ticket".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
         }
