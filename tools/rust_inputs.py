@@ -68,8 +68,8 @@ def iter_files(root: Path, paths: tuple[str, ...], *, exclude_rust_subdirs: bool
 
 def crate_build(root: Path, crate: str) -> tuple[str, ...]:
     """What the library of workspace crate `crate` is built of: its files and those of every workspace crate it
-    depends on or names a file of (`UNBUILT` aside), any other file one of them names outside itself (`#[path]`,
-    `include!`), the workspace's manifest and lock, and the toolchain."""
+    depends on or names a file of (`UNBUILT` aside), every file one of them names by its path (`#[path]`, `include!`)
+    wherever it is, the workspace's manifest and lock, and the toolchain."""
     held = {tomllib.loads(path.read_text())["package"]["name"]: path.parent
             for path in sorted((root / RUST_ROOT / "crates").glob("*/Cargo.toml"))}
     parts: dict[str, list[str]] = {}
@@ -85,16 +85,18 @@ def crate_build(root: Path, crate: str) -> tuple[str, ...]:
                 left += [each.get("package", key) if isinstance(each, dict) else key
                          for key, each in table.get(kind, {}).items()
                          if (each.get("package", key) if isinstance(each, dict) else key) in held]
-        for path in iter_files(root, tuple(parts[name])):
-            for there in re.findall(r'"([^"\n]*\.\./[^"\n]*)"', path.read_text()) if path.suffix == ".rs" else ():
+        unread = [path for path in iter_files(root, tuple(parts[name])) if path.suffix == ".rs"]
+        while unread:
+            path = unread.pop()
+            for there in re.findall(r'"([^"\n]*/[^"\n]*\.\w+)"', path.read_text()):
                 for base in (path.parent, held[name]):
                     file = Path(os.path.normpath(base / there.lstrip("/")))
-                    if file.is_file():
-                        owners = [other for other, place in held.items() if file.is_relative_to(place)]
-                        left += owners
-                        named |= set() if owners else {os.path.relpath(file, root)}
-    return (*(part for name in sorted(parts) for part in parts[name]), *sorted(named), f"{RUST_ROOT}/Cargo.toml",
-            f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
+                    if file not in named and file.is_file():
+                        named.add(file)
+                        unread += [file] if file.suffix == ".rs" else []
+                        left += [other for other, place in held.items() if file.is_relative_to(place)]
+    return (*(part for name in sorted(parts) for part in parts[name]), *sorted(os.path.relpath(file, root) for file in named),
+            f"{RUST_ROOT}/Cargo.toml", f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
 
 
 UNBUILT = ("tests", "benches", "examples", "target")

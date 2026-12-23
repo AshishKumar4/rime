@@ -219,6 +219,10 @@ retire() {
     stale=true
   fi
 }
+# whole DIR: DIR holds the extraction its SHA256SUMS lists, every file of it and no other.
+whole() {
+  [ -s "$1/SHA256SUMS" ] && [ "$(cd "$1" && sha256sum ./*.lean 2>/dev/null)" = "$(cat "$1/SHA256SUMS")" ]
+}
 for dir in "$lean"/Generated/*/; do
   dir=${dir%/}
   [ -f "$dir/charon-args" ] || retire "$dir"
@@ -237,11 +241,13 @@ for chain in "$lean"/Generated/*/charon-args; do
   }
   digest=$(made_of)
   kept_as=$extracted/$arch-$aeneas_rev-$digest
-  # One that is not whole, as a cache cut short restores it, is made again: a template it lacked would have its models
-  # retired.
-  from=$kept_as
-  if ! (cd "$kept_as" && sha256sum --quiet -c SHA256SUMS) > /dev/null 2>&1; then
-    from=$staged/$module
+  # Taken as a copy, which no other run changes, and only if whole: a template missing of a cache cut short would have
+  # its models retired.
+  from=$staged/$module
+  mkdir -p "$from"
+  cp "$kept_as"/* "$from/" 2>/dev/null || true
+  if ! whole "$from"; then
+    rm -rf "$from"
     # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
     # `--cfg charon` turns on the crates' `#[cfg_attr(charon, charon::...)]` extraction attributes; Charon hands
     # it to rustc beside whatever flags the caller's Cargo takes (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, config).
@@ -250,20 +256,24 @@ for chain in "$lean"/Generated/*/charon-args; do
       echo "$said" >&2
       exit 1
     fi
-    mkdir -p "$staged/$module"
+    mkdir "$from"
     if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
-        -warnings-as-errors -no-progress-bar -dest "$staged/$module" "$staged/$name.llbc" 2>&1); then
+        -warnings-as-errors -no-progress-bar -dest "$from" "$staged/$name.llbc" 2>&1); then
       echo "$said" >&2
       exit 1
     fi
-    # Kept where nothing it is made of changed while it was read, and whole under its name at once, whoever else makes
-    # it.
-    if [ "$(made_of)" = "$digest" ]; then
-      whole=$(mktemp -d "$extracted/.making.XXXXXX")
-      cp "$from"/*.lean "$whole/"
-      (cd "$whole" && sha256sum ./*.lean > SHA256SUMS)
-      rm -rf "$kept_as"
-      chmod 755 "$whole" && mv -T "$whole" "$kept_as" 2>/dev/null || rm -rf "$whole"
+    if [ "$(made_of)" != "$digest" ]; then
+      echo "aeneas_lean.sh: $crate changed while it was extracted: run this again" >&2
+      exit 1
+    fi
+    (cd "$from" && sha256sum ./*.lean > SHA256SUMS)
+    # Kept whole under its name at once; another run's stays where it is whole too.
+    making=$(mktemp -d "$extracted/.making.XXXXXX")
+    cp "$from"/*.lean "$from/SHA256SUMS" "$making/"
+    chmod 755 "$making"
+    if ! mv -T "$making" "$kept_as" 2>/dev/null; then
+      whole "$kept_as" || { rm -rf "$kept_as"; mv -T "$making" "$kept_as" 2>/dev/null || true; }
+      rm -rf "$making"
     fi
   fi
   accounted="charon-args"
