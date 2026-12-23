@@ -14,7 +14,7 @@ use rime_algebra::remat::{
 };
 
 use crate::native_algebra_py::parse_milp_options;
-use crate::val_err;
+use crate::errors::val_err;
 
 const ALLOWED_SPAN_KEYS: &[&str] = &[
     "storage_group",

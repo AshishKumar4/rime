@@ -13,7 +13,7 @@ use rime_algebra::sharding::{
     simplify_singleton_group_gather,
 };
 
-use crate::val_err;
+use crate::errors::val_err;
 
 const ALLOWED_SPEC_KEYS: &[&str] = &["dims", "unreduced", "reduced"];
 

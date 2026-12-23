@@ -28,8 +28,9 @@ use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 
 use crate::algebra_py::{
     alg_err, build_price_spec, cost_to_py, parse_leaves, parse_params, parse_schedule,
-    report_to_py, val_err,
+    report_to_py,
 };
+use crate::errors::val_err;
 use crate::facts_py::{PyWork, extract_target};
 
 const _: fn() = || {
