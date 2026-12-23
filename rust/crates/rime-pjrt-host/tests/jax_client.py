@@ -82,6 +82,13 @@ same(jax.vmap(lambda x, i: (x[i], lax.dynamic_slice(x, (i,), (2,)))), x, np.arra
 for function, *args in PROGRAMS:
     same(function, *args)
 
+# Transforms of a prime length too long for its matrix, whose errors are of the size of their largest elements.
+rng = np.random.default_rng(83)
+z = (rng.standard_normal((5, 7, 6)) + 1j * rng.standard_normal((5, 7, 6))).astype(np.complex64)
+for transform in lambda z: jnp.fft.fft(jnp.resize(z, (2, 1031))), lambda z: jnp.fft.irfft(jnp.resize(z, (516,)), n=1031):
+    found, wanted = (np.asarray(jax.jit(transform)(jax.device_put(z, device))) for device in (RIME, CPU))
+    np.testing.assert_allclose(found, wanted, rtol=0, atol=64 * float(jnp.finfo(np.float32).eps) * np.abs(wanted).max())
+
 shapes = [(16, 8), (16, 8), (16, 16), (16, 32), (32, 16)]
 weights = [normal(10 + i, *shape) / 4 for i, shape in enumerate(shapes)]
 zeros = [jnp.zeros_like(w) for w in weights]

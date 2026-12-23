@@ -70,7 +70,7 @@ impl Maker<'_> {
         self.op(Op::Constant(Literal { bytes, splat: true }), &[], element, dims)
     }
 
-    fn convert(&mut self, value: Value, element: Element) -> Value {
+    pub(crate) fn convert(&mut self, value: Value, element: Element) -> Value {
         let Shape { element: from, dims } = self.shape(value);
         if from == element { value } else { self.op(Op::Convert, &[value], element, &dims) }
     }
@@ -248,46 +248,173 @@ pub(crate) enum Fourier {
     Irfft,
 }
 
+/// `e^{∓2πi·turns/whole}`, the sign that of the inverse, with whole turns taken away first so that floats of 64 bits
+/// come as near as they do.
+fn turn(turns: u128, whole: u128, inverse: bool) -> (f64, f64) {
+    let angle = std::f64::consts::TAU * (turns % whole) as f64 / whole as f64 * if inverse { 1.0 } else { -1.0 };
+    (angle.cos(), angle.sin())
+}
+
+/// The discrete Fourier transform of `x`, whose length is a power of two, in floats of 64 bits.
+fn spectrum(x: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = x.len();
+    if n == 1 {
+        return x.to_vec();
+    }
+    let even = spectrum(&x.iter().step_by(2).copied().collect::<Vec<_>>());
+    let odd = spectrum(&x.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+    let mut found = vec![(0.0, 0.0); n];
+    for k in 0..n / 2 {
+        let ((cos, sin), (re, im)) = (turn(k as u128, n as u128, false), odd[k]);
+        let turned = (re * cos - im * sin, re * sin + im * cos);
+        found[k] = (even[k].0 + turned.0, even[k].1 + turned.1);
+        found[k + n / 2] = (even[k].0 - turned.0, even[k].1 - turned.1);
+    }
+    found
+}
+
 impl Maker<'_> {
-    /// Has `result` be the transform `kind` of `value` along its last dimensions, of `lengths`: along each, the
-    /// products with the matrix of the transform of that length. A transform of real numbers makes only the first half
-    /// and one of what it would, since the rest is those turned over and conjugated; its inverse reads only those.
+    /// A constant of complex numbers of type `complex` and dimensions `dims`, `entry(at)` at each place in order.
+    fn complexes(&mut self, complex: Element, dims: &[u64], entry: impl Fn(u64) -> (f64, f64)) -> Value {
+        let count: u64 = dims.iter().product();
+        let mut bytes = vec![0; count as usize * complex.bytes()];
+        for (at, place) in bytes.chunks_exact_mut(complex.bytes()).enumerate() {
+            let (re, im) = entry(at as u64);
+            Number::Complex(re, im).write(complex, place);
+        }
+        self.op(Op::Constant(Literal { bytes, splat: false }), &[], complex, dims)
+    }
+
+    /// Of complex `value`, the products along `dim` with the matrix of `to` columns whose entries are `entry(j, k)`.
+    fn by_matrix(&mut self, value: Value, dim: usize, to: u64, entry: impl Fn(u64, u64) -> (f64, f64)) -> Value {
+        let Shape { element, mut dims } = self.shape(value);
+        let (from, rank) = (dims[dim], dims.len());
+        let matrix = self.complexes(element, &[from, to], |at| entry(at / to, at % to));
+        dims.remove(dim);
+        dims.push(to);
+        let product = self.op(Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)] }), &[value, matrix], element, &dims);
+        let mut order: Vec<usize> = (0..rank - 1).collect();
+        order.insert(dim, rank - 1);
+        self.transpose(product, order)
+    }
+
+    /// Of complex `value`, its discrete Fourier transform along `dim`, or the inverse but for the division by the
+    /// length: by the stages of the Cooley–Tukey factorisation of the length, each a transform of a prime length, with
+    /// the turns between them. One of a prime length is the product with its matrix, or where that takes more
+    /// multiplications, Bluestein's convolution by transforms of a length that is a power of two.
+    fn transform(&mut self, value: Value, dim: usize, inverse: bool) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        let n = dims[dim];
+        let Some(p) = (2..).take_while(|p| p * p <= n).find(|p| n % p == 0).or((n > 1).then_some(n)) else {
+            return value;
+        };
+        if p == n {
+            let m = (2 * n - 1).next_power_of_two();
+            // Three transforms of m, of two multiplications for each element at each of its stages, and two products.
+            let convolved = 3 * 2 * m * u64::from(m.trailing_zeros()) + 2 * m + 2 * n;
+            return if n * n <= convolved {
+                self.by_matrix(value, dim, n, |j, k| turn(u128::from(j * k), u128::from(n), inverse))
+            } else {
+                self.bluestein(value, dim, inverse)
+            };
+        }
+        let rest = n / p;
+        let mut split = dims.clone();
+        split.splice(dim..=dim, [p, rest]);
+        let split = self.reshape(value, &split);
+        let firsts = self.by_matrix(split, dim, p, |j, k| turn(u128::from(j * k), u128::from(p), inverse));
+        // What is at (k1, j2) turns by e^{∓2πi·k1·j2/n}.
+        let turns = self.complexes(element, &[p, rest], |at| turn(u128::from((at / rest) * (at % rest)), u128::from(n), inverse));
+        let inner = self.shape(firsts).dims;
+        let turns = self.op(Op::Broadcast { dims: vec![dim, dim + 1] }, &[turns], element, &inner);
+        let turned = self.binary(Binary::Multiply, firsts, turns);
+        let seconds = self.transform(turned, dim + 1, inverse);
+        // What is at (k1, k2) is the transform's k1 + p·k2.
+        let mut order: Vec<usize> = (0..inner.len()).collect();
+        order.swap(dim, dim + 1);
+        let ordered = self.transpose(seconds, order);
+        self.reshape(ordered, &dims)
+    }
+
+    /// Bluestein's transform along `dim` of length n: with c_j = e^{∓πi·j²/n}, it is c_k Σ_j x_j c_j conj(c_{k−j}), a
+    /// convolution, which transforms of a length m ≥ 2n − 1 that is a power of two compute circularly.
+    fn bluestein(&mut self, value: Value, dim: usize, inverse: bool) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        let n = dims[dim];
+        let m = (2 * n - 1).next_power_of_two();
+        let chirp = |j: u64| turn(u128::from(j) * u128::from(j), 2 * u128::from(n), inverse);
+        let along = |maker: &mut Self, of: Value, like: Value| {
+            let dims = maker.shape(like).dims;
+            maker.op(Op::Broadcast { dims: vec![dim] }, &[of], element, &dims)
+        };
+        let chirps = self.complexes(element, &[n], chirp);
+        let chirps = along(self, chirps, value);
+        let first = self.binary(Binary::Multiply, value, chirps);
+        let mut rest = dims.clone();
+        rest[dim] = m - n;
+        let zeros = self.all(element, &rest, 0);
+        let first = self.concatenate(&[first, zeros], dim);
+        // What it is convolved with is known, and so is its transform.
+        let other: Vec<(f64, f64)> = (0..m)
+            .map(|j| {
+                let at = if j < n { Some(j) } else { (m - j < n).then_some(m - j) };
+                at.map_or((0.0, 0.0), |at| (chirp(at).0, -chirp(at).1))
+            })
+            .collect();
+        let other = spectrum(&other);
+        let other = self.complexes(element, &[m], |at| other[at as usize]);
+        let first = self.transform(first, dim, false);
+        let other = along(self, other, first);
+        let both = self.binary(Binary::Multiply, first, other);
+        let convolved = self.transform(both, dim, true);
+        let convolved = self.slice(convolved, dim, (0, n));
+        let last = self.complexes(element, &[n], |k| (chirp(k).0 / m as f64, chirp(k).1 / m as f64));
+        let last = along(self, last, convolved);
+        self.binary(Binary::Multiply, convolved, last)
+    }
+
+    /// Has `result` be the transform `kind` of `value` along its last dimensions, of `lengths`. A transform of real
+    /// numbers makes only the first half and one of what it would, since the rest is those turned over and conjugated,
+    /// and its inverse reads only those, and makes the rest so.
     pub(crate) fn fourier(&mut self, kind: Fourier, lengths: &[u64], value: Value, result: Value) {
         let complex = if kind == Fourier::Irfft { self.shape(value).element } else { self.shape(result).element };
         let inverse = matches!(kind, Fourier::Ifft | Fourier::Irfft);
         let mut found = self.convert(value, complex);
         let rank = self.shape(found).dims.len();
-        for (nth, &n) in lengths.iter().enumerate() {
-            let (dim, last) = (rank - lengths.len() + nth, nth + 1 == lengths.len());
-            let half = n / 2 + 1;
-            let (from, to) = match kind {
-                Fourier::Rfft if last => (n, half),
-                Fourier::Irfft if last => (half, n),
-                _ => (n, n),
-            };
-            let mut bytes = vec![0; (from * to) as usize * complex.bytes()];
-            for (at, entry) in bytes.chunks_exact_mut(complex.bytes()).enumerate() {
-                let (j, k) = (at as u64 / to, at as u64 % to);
-                // Of the inverse of real numbers, each but the first and, where `n` is even, the middle stands for two.
-                let twice = kind == Fourier::Irfft && last && j != 0 && 2 * j != n;
-                let size = if twice { 2.0 } else { 1.0 } / if inverse { n as f64 } else { 1.0 };
-                let turn = std::f64::consts::TAU * (j * k % n) as f64 / n as f64 * if inverse { 1.0 } else { -1.0 };
-                Number::Complex(size * turn.cos(), size * turn.sin()).write(complex, entry);
+        let (n, last) = (lengths[lengths.len() - 1], rank - 1);
+        let half = self.shape(found).dims[last];
+        for dim in rank - lengths.len()..last {
+            found = self.transform(found, dim, inverse);
+        }
+        // Each row along the last dimension is then of real numbers, and the rest of it what is had turned over and
+        // conjugated.
+        if kind == Fourier::Irfft && n > half {
+            let tail = self.slice(found, rank - 1, (1, n - half + 1));
+            let Shape { dims, .. } = self.shape(tail);
+            let tail = self.op(Op::Reverse { dims: vec![rank - 1] }, &[tail], complex, &dims);
+            let part = complex.part();
+            let real = self.op(Op::Unary(Unary::Real), &[tail], part, &dims);
+            let imaginary = self.op(Op::Unary(Unary::Imag), &[tail], part, &dims);
+            let imaginary = self.unary(Unary::Negate, imaginary);
+            let conjugate = self.op(Op::Binary(Binary::Complex), &[real, imaginary], complex, &dims);
+            found = self.concatenate(&[found, conjugate], rank - 1);
+        }
+        found = self.transform(found, last, inverse);
+        let dims = self.shape(found).dims;
+        if inverse {
+            let whole: u64 = lengths.iter().product();
+            let share = self.complexes(complex, &[], |_| (1.0 / whole as f64, 0.0));
+            let share = self.spread(share, &dims);
+            found = self.binary(Binary::Multiply, found, share);
+        }
+        found = match kind {
+            Fourier::Rfft => self.slice(found, rank - 1, (0, n / 2 + 1)),
+            Fourier::Irfft => {
+                let Shape { element, dims } = self.shape(result);
+                self.op(Op::Unary(Unary::Real), &[found], element, &dims)
             }
-            let matrix = self.op(Op::Constant(Literal { bytes, splat: false }), &[], complex, &[from, to]);
-            let mut dims = self.shape(found).dims;
-            dims.remove(dim);
-            dims.push(to);
-            let product = Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)] });
-            let product = self.op(product, &[found, matrix], complex, &dims);
-            let mut order: Vec<usize> = (0..rank - 1).collect();
-            order.insert(dim, rank - 1);
-            found = self.transpose(product, order);
-        }
-        if kind == Fourier::Irfft {
-            let Shape { element, dims } = self.shape(result);
-            found = self.op(Op::Unary(Unary::Real), &[found], element, &dims);
-        }
+            _ => found,
+        };
         self.becomes(found, result);
     }
 }
@@ -303,14 +430,18 @@ pub(crate) enum Norm {
 }
 
 impl Maker<'_> {
-    /// Of `value`, the means along every dimension but `feature`.
-    fn means(&mut self, value: Value, feature: usize) -> Value {
+    /// Of `value`, the sums along every dimension but `feature`.
+    fn sums(&mut self, value: Value, feature: usize) -> Value {
         let Shape { element, dims } = self.shape(value);
         let over: Vec<usize> = (0..dims.len()).filter(|dim| *dim != feature).collect();
-        let count: u64 = over.iter().map(|dim| dims[*dim]).product();
         let zero = self.all(element, &[], 0);
         let adds = self.adds(element);
-        let sums = self.op(Op::Reduce { dims: over, body: adds }, &[value, zero], element, &[dims[feature]]);
+        self.op(Op::Reduce { dims: over, body: adds }, &[value, zero], element, &[dims[feature]])
+    }
+
+    /// Of `value`, the means along every dimension but `feature`, of `count` elements each.
+    fn means(&mut self, value: Value, feature: usize, count: u64) -> Value {
+        let sums = self.sums(value, feature);
         self.by_float(Binary::Divide, sums, count as f64)
     }
 
@@ -331,14 +462,20 @@ impl Maker<'_> {
     /// Has `results` be the batch normalisation `norm` of `operands`, along dimension `feature` of the first, as the
     /// StableHLO specification defines each.
     pub(crate) fn normalized(&mut self, norm: Norm, operands: &[Value], results: &[Value], epsilon: f64, feature: usize) {
+        // Narrower floats are summed and divided in floats of 32 bits, and only what comes out is of their type.
+        let element = self.shape(operands[0]).element;
+        let within = if element.bytes() < 4 { Element::F32 } else { element };
+        let operands: Vec<Value> = operands.iter().map(|value| self.convert(*value, within)).collect();
         let x = operands[0];
+        let Shape { dims, .. } = self.shape(x);
+        let count: u64 = dims.iter().enumerate().filter(|(dim, _)| *dim != feature).map(|(_, size)| size).product();
         let (mean, variance) = match norm {
             Norm::Training => {
-                let mean = self.means(x, feature);
+                let mean = self.means(x, feature, count);
                 let spread = self.per_feature(mean, feature, x);
                 let centered = self.binary(Binary::Subtract, x, spread);
                 let squares = self.binary(Binary::Multiply, centered, centered);
-                (mean, self.means(squares, feature))
+                (mean, self.means(squares, feature, count))
             }
             _ => (operands[if norm == Norm::Grad { 2 } else { 3 }], operands[if norm == Norm::Grad { 3 } else { 4 }]),
         };
@@ -352,27 +489,28 @@ impl Maker<'_> {
         if norm == Norm::Grad {
             let given = operands[4];
             let products = self.binary(Binary::Multiply, given, normal);
-            let [mean_given, mean_products] = [given, products].map(|value| self.means(value, feature));
-            let count = self.shape(x).dims.iter().product::<u64>() / self.shape(x).dims[feature];
-            let [offset, scales] = [mean_given, mean_products].map(|mean| self.by_float(Binary::Multiply, mean, count as f64));
-            let [mean_given, mean_products] = [mean_given, mean_products].map(|mean| self.per_feature(mean, feature, x));
+            let [offset, scales] = [given, products].map(|value| self.sums(value, feature));
+            let means = [offset, scales].map(|sums| self.by_float(Binary::Divide, sums, count as f64));
+            let [mean_given, mean_products] = means.map(|mean| self.per_feature(mean, feature, x));
             let less = self.binary(Binary::Subtract, given, mean_given);
             let along = self.binary(Binary::Multiply, normal, mean_products);
             let less = self.binary(Binary::Subtract, less, along);
             let per = self.binary(Binary::Divide, scale, spread);
             let operand = self.binary(Binary::Multiply, per, less);
-            for (found, result) in [operand, scales, offset].into_iter().zip(results) {
-                self.becomes(found, *result);
-            }
-            return;
+            return self.all_become(&[operand, scales, offset], results);
         }
         let scaled = self.binary(Binary::Multiply, scale, normal);
         let offset = self.per_feature(operands[2], feature, x);
         let found = self.binary(Binary::Add, scaled, offset);
-        self.becomes(found, results[0]);
-        if norm == Norm::Training {
-            self.becomes(mean, results[1]);
-            self.becomes(variance, results[2]);
+        self.all_become(&[found, mean, variance], results);
+    }
+
+    /// Has each of `results` be what is found for it, in its own type.
+    fn all_become(&mut self, found: &[Value], results: &[Value]) {
+        for (found, result) in found.iter().zip(results) {
+            let element = self.shape(*result).element;
+            let found = self.convert(*found, element);
+            self.becomes(found, *result);
         }
     }
 }
