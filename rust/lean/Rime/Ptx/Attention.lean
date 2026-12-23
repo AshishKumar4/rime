@@ -1646,6 +1646,17 @@ private theorem validate_prefill_tiles_spec
             · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
+/-- Whether a backward CTA holds a third tile of probabilities is decided without failing. -/
+private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaFamily)
+    (block_kv head_dim value_dim : Std.U32) (key_grads keeps : Bool) :
+    codegen.attention.plan.owns_probability_tile family block_kv head_dim value_dim key_grads keeps ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.owns_probability_tile
+  cases family <;>
+  · simp only [bind_ok]
+    apply WP.spec_bind (backward_columns_spec block_kv head_dim value_dim key_grads)
+    intro o _
+    rcases o with _ | ⟨_, _ | _⟩ <;> cases keeps <;> cases key_grads <;> simp [WP.spec_ok]
+
 @[step]
 private theorem compute_prefill_smem_for_cfg_spec
     (cfg : codegen.attention.plan.PrefillTileConfig)
@@ -1875,13 +1886,29 @@ private theorem compute_prefill_smem_for_cfg_spec
                                     | none => simp only [WP.spec_ok]
                                     | some v11 =>
                                       have hv11 := attn_u32_checked_add_some ha11
-                                      simp only [WP.spec_ok]
-                                      unfold prefillSmemBytesMin
-                                      dsimp only
-                                      simp only [↓reduceIte]
                                       rw [hv4, hr1, hr2] at hv9
                                       rw [hr3] at hv8
-                                      omega
+                                      dsimp only
+                                      -- A third tile of probabilities, where the CTA holds one, only adds to the least.
+                                      apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim
+                                        cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
+                                      intro owns _
+                                      cases owns
+                                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                                        unfold prefillSmemBytesMin
+                                        dsimp only
+                                        simp only [↓reduceIte]
+                                        omega
+                                      · simp only [↓reduceIte]
+                                        cases ha12 : U32.checked_add v11 val3 with
+                                        | none => simp only [WP.spec_ok]
+                                        | some v12 =>
+                                          have hv12 := attn_u32_checked_add_some ha12
+                                          simp only [WP.spec_ok]
+                                          unfold prefillSmemBytesMin
+                                          dsimp only
+                                          simp only [↓reduceIte]
+                                          omega
 
 @[step]
 private theorem derive_prefill_resources_spec
@@ -2079,7 +2106,7 @@ private theorem try_prefill_candidate_spec
     apply WP.spec_bind
       (derive_prefill_resources_spec
         { family := facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-          one_tile, key_grads := true } rfl)
+          one_tile, key_grads := true, keeps_probabilities := false } rfl)
     intro rr hrr
     cases rr with
     | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]

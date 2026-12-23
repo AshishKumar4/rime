@@ -20,7 +20,7 @@ use rime_ptx::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
     InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
@@ -238,6 +238,17 @@ fn codegen_emit_gemm_ptx<'py>(
     values_in_key=false,
     accurate=false,
     dq_only=false,
+    bias=None,
+    bias_rows=true,
+    bias_heads=true,
+    band_width=0,
+    band_queries=true,
+    band_origin_rows=true,
+    bias_grads=false,
+    fill=false,
+    dropout=None,
+    drop_queries=false,
+    drop_keys=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -269,9 +280,23 @@ fn codegen_emit_attention_ptx<'py>(
     values_in_key: bool,
     accurate: bool,
     dq_only: bool,
+    bias: Option<&str>,
+    bias_rows: bool,
+    bias_heads: bool,
+    band_width: u32,
+    band_queries: bool,
+    band_origin_rows: bool,
+    bias_grads: bool,
+    fill: bool,
+    dropout: Option<f64>,
+    drop_queries: bool,
+    drop_keys: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     if spans.is_none() && (span_ids || span_bits) {
         return Err(val_err("span_ids and span_bits describe spans: set spans"));
+    }
+    if dropout.is_some_and(|rate| !(0.0..1.0).contains(&rate)) {
+        return Err(val_err(format!("dropout is a rate in [0, 1), got {dropout:?}")));
     }
     let surface = AttentionSurface {
         layout: match layout {
@@ -292,6 +317,23 @@ fn codegen_emit_attention_ptx<'py>(
         values_in_key,
         accurate,
         dq_only,
+        bias: match bias {
+            None => None,
+            Some("key") => Some(Bias::Key { rows: bias_rows, heads: bias_heads }),
+            Some("dense") => Some(Bias::Dense { rows: bias_rows, heads: bias_heads }),
+            Some("separable") => Some(Bias::Separable),
+            Some("band") => Some(Bias::Band {
+                width: band_width,
+                rows: bias_rows,
+                heads: bias_heads,
+                queries: band_queries,
+                origin_rows: band_origin_rows,
+            }),
+            Some(other) => return Err(val_err(format!("unknown attention bias {other:?}"))),
+        },
+        bias_grads,
+        fill,
+        dropout: dropout.map(|rate| Dropout::of_rate(rate, drop_queries, drop_keys)),
     };
     let dir = match direction {
         "forward" | "fwd" => AttentionDirection::Forward,

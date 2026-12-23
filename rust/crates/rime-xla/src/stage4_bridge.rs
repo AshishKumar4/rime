@@ -354,10 +354,24 @@ impl<'a> AttrMap<'a> {
     }
 
     pub(crate) fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
+        Ok(self.take_opt_f32(key)?.unwrap_or(default))
+    }
+
+    pub(crate) fn take_opt_f32(&mut self, key: &str) -> Result<Option<f32>, XlaError> {
+        match self.take_opt_f64(key)? {
+            Some(v) if !(v as f32).is_finite() => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be a finite f32"),
+            }),
+            v => Ok(v.map(|v| v as f32)),
+        }
+    }
+
+    pub(crate) fn take_opt_f64(&mut self, key: &str) -> Result<Option<f64>, XlaError> {
         match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Ok(*v as f32),
-            Some(AttrValue::I64(v)) => Ok(*v as f32),
+            None => Ok(None),
+            Some(AttrValue::F64(v)) if v.is_finite() => Ok(Some(*v)),
+            Some(AttrValue::I64(v)) => Ok(Some(*v as f64)),
             Some(_) => Err(XlaError::InvalidContract {
                 composite: self.composite.into(),
                 detail: format!("attribute {key:?} must be finite float"),

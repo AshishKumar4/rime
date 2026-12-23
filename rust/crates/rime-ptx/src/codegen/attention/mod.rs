@@ -29,7 +29,7 @@ pub use decode::{
 pub use plan::{
     ATTENTION_MAX_STAGES, AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
-    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers,
+    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources,
     validate_paged_kv_alignment, validate_prefill_tiles, walks_one_key_tile,
@@ -38,7 +38,7 @@ pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
     emit_qsa_attention_fwd_ptx, emit_qsa_attention_fwd_ptx_with_facts,
 };
-pub use surface::{AttentionLayout, AttentionSurface, InitialState, KeySpans};
+pub use surface::{AttentionLayout, AttentionSurface, Bias, Dropout, InitialState, KeySpans};
 
 use rime_facts::TargetSm;
 
@@ -235,10 +235,22 @@ impl AttentionCodegenSpec {
         matches!(backward_columns(self.block_kv, self.head_dim, self.value_dim, !self.surface.dq_only), Some((_, true)))
     }
 
+    /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
+    pub(super) fn owns_probabilities(&self) -> bool {
+        owns_probability_tile(
+            NvidiaIsaFamily::BlackwellTcgen05Tmem,
+            self.block_kv,
+            self.head_dim,
+            self.value_dim,
+            !self.surface.dq_only,
+            self.surface.keeps_probabilities(self.softcap),
+        )
+    }
+
     /// The most tiles that one CTA's loop goes over: the key tiles a block of queries attends to or, backward,
     /// the query tiles that attend to a block of keys, in all heads that share it. Only a window bounds them.
     pub(super) fn most_tiles(&self) -> u32 {
-        let AttentionMask::SlidingWindow { window_size } = self.mask else {
+        let AttentionMask::SlidingWindow { window_size } = self.walk_mask() else {
             return u32::MAX;
         };
         let forward = matches!(self.direction, AttentionDirection::Forward);
@@ -321,8 +333,9 @@ impl AttentionCodegenSpec {
             value_dim: self.value_dim,
             stages: self.stages,
             cta_div,
-            one_tile: output_over_scores(is_bwd, self.mask, (self.block_q, self.block_kv), &self.surface),
+            one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
             key_grads: !self.surface.dq_only,
+            keeps_probabilities: self.surface.keeps_probabilities(self.softcap),
         })
         .map_err(|err| self.plan_error(err))?;
         let uses_tma = target_supports_tma(self.target_sm);
@@ -399,6 +412,8 @@ pub fn emit_attention_ptx_with_facts(
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
         || surface.initial.is_some() && !forward
+        || matches!(surface.bias, Some(Bias::Band { width: 0, .. }))
+        || surface.bias_grads && (forward || surface.bias.is_none())
     {
         return Err(AttentionPlanError::InvalidDimensions.into());
     }
@@ -559,7 +574,7 @@ fn build_attention_formal_abi(
     };
     let out_rows = |dtype_mask: u16, width: u32| rows_like(dtype_mask, q, Dim::Fixed(width), None);
     let mut roles = [q, k, v].map(|arg| if uses_tma { Role::TmaInput(arg) } else { Role::DeviceArg(arg) }).to_vec();
-    let (rets, aliases) = if forward {
+    let (mut rets, mut aliases) = if forward {
         roles.extend([Role::DeviceRet(0), Role::DeviceRet(1)]);
         (vec![out_rows(f32_mask, spec.value_dim), stats], Vec::new())
     } else {
@@ -601,24 +616,79 @@ fn build_attention_formal_abi(
             extra.push(buffer(i32_mask, &[batch, Dim::CeilDivArgDim { arg: k, dim: 1, div: 32 }, seq_q], None));
         }
     }
+    // The bias's operands: its own batch rows, heads and queries, or one of each that all share.
+    let own = |yes: bool, dim: Dim| if yes { dim } else { Dim::Fixed(1) };
+    let bias_terms = match surface.bias {
+        Some(Bias::Key { rows, heads: by_head }) => {
+            vec![buffer(f32_mask, &[own(rows, batch), own(by_head, Dim::Fixed(heads)), seq_kv], None)]
+        }
+        Some(Bias::Dense { rows, heads: by_head }) => {
+            vec![buffer(f32_mask, &[own(rows, batch), own(by_head, Dim::Fixed(heads)), seq_q, seq_kv], None)]
+        }
+        Some(Bias::Separable) => vec![
+            buffer(f32_mask, &[batch, Dim::Fixed(heads), seq_q], None),
+            buffer(f32_mask, &[batch, Dim::Fixed(heads), seq_kv], None),
+        ],
+        Some(Bias::Band { width, rows, heads: by_head, queries, .. }) => vec![buffer(
+            f32_mask,
+            &[own(rows, batch), own(by_head, Dim::Fixed(heads)), own(queries, seq_q), Dim::Fixed(width)],
+            None,
+        )],
+        None => Vec::new(),
+    };
+    extra.extend(bias_terms.iter().copied());
+    if let Some(Bias::Band { origin_rows, .. }) = surface.bias {
+        extra.push(buffer(i32_mask, &[own(origin_rows, batch), seq_q], None));
+    }
+    for operand in extra {
+        roles.push(Role::DeviceArg(args.len() as u8));
+        args.push(operand);
+    }
+    // The bias's gradient: results laid out as its terms, each added into an operand of zeros that is its storage.
+    if surface.bias_grads {
+        for terms in &bias_terms {
+            let ret = rets.len() as u8;
+            roles.push(Role::DeviceRet(ret));
+            rets.push(*terms);
+        }
+    }
+    // The dropout's seed and the places of the batch rows, heads, and queries and keys where they are read.
+    let mut places = Vec::new();
+    if let Some(dropout) = surface.dropout {
+        places.extend([buffer(i32_mask, &[Dim::Fixed(2)], None), buffer(i32_mask, &[batch], None), buffer(i32_mask, &[Dim::Fixed(heads)], None)]);
+        if dropout.queries {
+            places.push(buffer(i32_mask, &[seq_q], None));
+        }
+        if dropout.keys {
+            places.push(buffer(i32_mask, &[seq_kv], None));
+        }
+    }
+    let mut initial = Vec::new();
     if forward {
         match surface.initial {
-            Some(InitialState::Sinks { per_query: false }) => extra.push(buffer(f32_mask, &[Dim::Fixed(heads)], None)),
+            Some(InitialState::Sinks { per_query: false }) => initial.push(buffer(f32_mask, &[Dim::Fixed(heads)], None)),
             Some(InitialState::Sinks { per_query: true }) => {
-                extra.push(buffer(f32_mask, &[batch, seq_q, Dim::Fixed(heads)], None));
+                initial.push(buffer(f32_mask, &[batch, seq_q, Dim::Fixed(heads)], None));
             }
             Some(InitialState::Carried { values }) => {
-                extra.extend([stats, stats]);
+                initial.extend([stats, stats]);
                 if values {
-                    extra.push(out_rows(f32_mask, spec.value_dim));
+                    initial.push(out_rows(f32_mask, spec.value_dim));
                 }
             }
             None => {}
         }
     }
-    for operand in extra {
+    for operand in places.into_iter().chain(initial) {
         roles.push(Role::DeviceArg(args.len() as u8));
         args.push(operand);
+    }
+    if surface.bias_grads {
+        let first = rets.len() - bias_terms.len();
+        for (i, terms) in bias_terms.iter().enumerate() {
+            aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: (first + i) as u8, required: true });
+            args.push(*terms);
+        }
     }
     let mut scalar_rules = vec![ScalarParamRule::Any; roles.len()];
     roles.extend([Role::ScalarU32, Role::ScalarU32, Role::ScalarF32]);
@@ -628,6 +698,10 @@ fn build_attention_formal_abi(
         ScalarParamRule::Any,
     ]);
     if spec.softcap {
+        roles.push(Role::ScalarF32);
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if surface.fill {
         roles.push(Role::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
@@ -746,6 +820,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
     ]);
     if spec.softcap {
         params.push(PtxParam { name: "softcap_val".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
+    }
+    if spec.surface.fill {
+        params.push(PtxParam { name: "fill".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
     }
     params
 }
@@ -866,7 +943,7 @@ pub(super) fn emit_tile_cut_check(
 fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     body.push("mov.u32 %r_kv, 0;".into());
     body.push("mov.u32 %r_kv_end, %r_seq_kv;".into());
-    match spec.mask {
+    match spec.walk_mask() {
         AttentionMask::Full => {}
         AttentionMask::Causal => {
             body.push(format!("add.u32 %r_q_last, %r_q_row_base, {};", spec.block_q));
@@ -916,23 +993,27 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
             let r0 = g * 4;
             for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
                 let col_off = base_col + col_delta;
-                if cut {
+                if cut || spec.surface.bias.is_some() {
                     body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
                     if col_off > 0 {
                         body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
                     }
+                }
+                if cut {
                     surface::emit_key_id(body, spec, "%r_kv_tok");
                 }
                 for (q_reg, slot, s_idx, max_reg) in [
                     ("%r_q_tok", "0", top_r, "%f_row_max0"),
                     ("%r_q_tok1", "1", bot_r, "%f_row_max1"),
                 ] {
-                    body.push(format!("mul.f32 %f_s{s_idx}, %f_s{s_idx}, %f_scale;"));
-                    emit_forward_softcap(body, spec, &format!("%f_s{s_idx}"));
+                    let sr = format!("%f_s{s_idx}");
+                    body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
+                    emit_forward_softcap(body, spec, &sr);
+                    surface::emit_bias(body, spec, slot, "%r_kv_tok", &sr);
                     if cut {
                         emit_score_mask_pred(body, spec, q_reg, "%r_kv_tok");
                         surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
-                        body.push(format!("selp.f32 %f_s{s_idx}, %f_s{s_idx}, 0fFF800000, %p_mask;"));
+                        surface::emit_hide(body, spec, &sr, (q_reg, "%r_kv_tok"));
                     }
                     body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
                 }
@@ -987,6 +1068,17 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
                 body.push(format!("selp.f32 %f_s{r}, 0fFF800000, %f_s{r}, {all_masked_p};"));
                 body.push(format!("ex2.approx.f32 %f_s{r}, %f_s{r};"));
                 body.push(format!("add.f32 {sum_reg}, {sum_reg}, %f_s{r};"));
+            }
+        }
+        // The values take what the dropout keeps; the sums, every probability.
+        if spec.surface.dropout.is_some() {
+            for col_delta in 0..2u32 {
+                body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
+                body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {};", g * 8 + col_delta));
+                for (slot, r) in [("0", r0 + col_delta), ("1", r0 + 2 + col_delta)] {
+                    surface::emit_drop(body, spec, slot, "%r_kv_tok");
+                    body.push(format!("mul.f32 %f_s{r}, %f_s{r}, %f_drop;"));
+                }
             }
         }
     }
@@ -1212,7 +1304,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let p_cols = pv_k / per_col;
     // Tensor memory, as the planner counts it: warpgroup `g` has the scores of slot `b` at column `g * span + b * block_kv`,
     // then its output; where every CTA walks one tile of keys, its output lies over that tile's scores past `P`.
-    let (o_col, span) = if output_over_scores(false, spec.mask, (spec.block_q, spec.block_kv), &spec.surface) {
+    let (o_col, span) = if output_over_scores(false, spec.walk_mask(), (spec.block_q, spec.block_kv), &spec.surface) {
         (p_cols, spec.block_kv.max(p_cols + spec.value_dim))
     } else {
         (lookahead * spec.block_kv, lookahead * spec.block_kv + spec.value_dim)
@@ -1320,7 +1412,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "cvta.param.u64 %rd_tmap_v, %rd_tmap_v;".into(),
     ]);
     surface::emit_forward_heads(&mut body, spec);
-    surface::emit_span_setup(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
     if spec.softcap {
         body.push("ld.param.f32 %f_cap, [softcap_val];".into());
         body.push("mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into());
@@ -1740,6 +1832,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     surface::emit_initial_row(&mut body, spec, ("%r_q_tok", "%r_bid_bh"), ("%f_m", "%f_l"), "SM");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "SM");
+    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
     if surface::starts_with_values(spec) {
         // The carried sum of values goes where the output adds up, before the first product of values reads it.
         body.extend(["setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(), "and.pred %p_in_q, %p_in_q, %p_active_warp;".into()]);
@@ -1779,12 +1872,15 @@ fn build_blackwell_tcgen05_attn_kernel(
     let score = |body: &mut Vec<String>, sr: &str, col: u32, masked: bool| {
         body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
         emit_forward_softcap(body, spec, sr);
-        if masked {
+        if masked || spec.surface.bias.is_some() {
             body.push(format!("add.u32 %r_kv_tok, %r_kv, {col};"));
+        }
+        surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
+        if masked {
             emit_score_mask_pred(body, spec, "%r_q_tok", "%r_kv_tok");
             surface::emit_key_id(body, spec, "%r_kv_tok");
             surface::emit_span_pred(body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
-            body.push(format!("selp.f32 {sr}, {sr}, 0fFF800000, %p_mask;"));
+            surface::emit_hide(body, spec, sr, ("%r_q_tok", "%r_kv_tok"));
         }
         body.push(format!("max.f32 %f_row_max, %f_row_max, {sr};"));
     };
@@ -1864,6 +1960,12 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("ex2.approx.f32 {sr}, {sr};"),
                 format!("add.f32 %f_row_sum, %f_row_sum, {sr};"),
             ]);
+            // The values take what the dropout keeps; the sum, every probability.
+            if spec.surface.dropout.is_some() {
+                body.push(format!("add.u32 %r_kv_tok, %r_kv, {};", chunk * 16 + c));
+                surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
+                body.push(format!("mul.f32 {sr}, {sr}, %f_drop;"));
+            }
         }
         // A `tcgen05.st` holds its registers until `tcgen05.wait::st`, so each chunk packs into its own.
         let words = emit_pack_p(&mut body, spec.dtype, base, chunk * p_chunk_cols);
@@ -2274,7 +2376,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "cvta.param.u64 %rd_tmap_v, %rd_tmap_v;".into(),
     ]);
     surface::emit_forward_heads(&mut body, spec);
-    surface::emit_span_setup(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
     if spec.softcap {
         // Fold `log2(e)` into `%f_cap` once in the prologue so `(s * log2e) / (cap * log2e) == s / cap`
         // and `tanh(s / cap) * (cap * log2e)` directly feeds `ex2.approx.f32` with zero inner-loop tax.
@@ -2434,6 +2536,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_two_row_initial(&mut body, spec, o_groups, "L_H_INIT");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "H0");
     surface::emit_span_row(&mut body, spec, "1", "%r_q_tok1", "H1");
+    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
+    surface::emit_row_terms(&mut body, spec, "1", "%r_q_tok1");
     body.extend([
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
@@ -2734,7 +2838,7 @@ fn build_mma_sync_attn_kernel(
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
     ]);
     surface::emit_forward_heads(&mut body, spec);
-    surface::emit_span_setup(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
     if spec.softcap {
         body.push("ld.param.f32 %f_cap, [softcap_val];".into());
         body.push("mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into());
@@ -2747,6 +2851,8 @@ fn build_mma_sync_attn_kernel(
     emit_two_row_initial(&mut body, spec, o_n_tiles, "L_MMA_INIT");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "M0");
     surface::emit_span_row(&mut body, spec, "1", "%r_q_tok1", "M1");
+    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
+    surface::emit_row_terms(&mut body, spec, "1", "%r_q_tok1");
     if uses_tma {
         body.extend([
             "mov.u64 %rd_tmap_q, tmap_q;".into(),
