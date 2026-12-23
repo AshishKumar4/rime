@@ -413,17 +413,43 @@ jobs:
           restore-keys: |
             rime-kani-miri-
 
-      - name: Run every harness of every crate
+      # A crate whose harnesses passed is kept by what they check: the crate's own build (tools/rust_inputs.py's
+      # `crate-digest`), its features and Kani's version (tools/kani.sh). A run checks again only the crates that moved.
+      - name: Restore the crates whose harnesses passed
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/kani-passed
+          key: rime-kani-passed-${{ github.run_id }}
+          restore-keys: |
+            rime-kani-passed-
+
+      - name: Run every harness of every crate that moved
         # Two at a time, for a checker can take half the runner's memory; one past ten minutes fails by name.
         run: |
           set -euo pipefail
+          passed=~/.cache/dew/kani-passed
+          mkdir -p "$passed"
           for crate in rime-facts rime-canon rime-algebra rime-schedule rime-ptx rime-xla rime-ffi; do
             features=""
             # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
             [ "$crate" = rime-algebra ] && features="--features kani-pure"
+            kept="$passed/$crate-$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh | tr -d '\n')-${features#--features }"
+            if [ -e "$kept" ]; then
+              echo "$crate: its harnesses passed on this build already"
+              continue
+            fi
             sh tools/kani.sh --manifest-path rust/Cargo.toml -p "$crate" $features \
               -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
+            touch "$kept"
           done
+
+      # A red run's passed crates too.
+      - name: Keep the crates whose harnesses passed
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/kani-passed
+          key: rime-kani-passed-${{ github.run_id }}
 
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
         if: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && (!inputs.job || inputs.job == 'all') }}
