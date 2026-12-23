@@ -2543,13 +2543,11 @@ fn read_rows(rows: GemmRows, reads: GemmReads) -> GemmRows {
     let beside = !rows.b_n_minor;
     let staged_a = reads.a.is_some() || (beside && reads.b.is_some());
     let staged_b = reads.b.is_some() || (beside && reads.a.is_some());
-    let a_raw = match reads.a {
-        Some(stored) => stored,
-        None => rows.a_raw,
-    };
-    let b_raw = match reads.b {
-        Some(stored) => stored,
-        None => rows.b_raw,
-    };
-    GemmRows { a_tma: rows.a_tma && !staged_a, b_tma: rows.b_tma && !staged_b, b_n_minor: rows.b_n_minor, a_raw, b_raw }
+    GemmRows {
+        a_tma: rows.a_tma && !staged_a,
+        b_tma: rows.b_tma && !staged_b,
+        b_n_minor: rows.b_n_minor,
+        a_raw: reads.a.unwrap_or(rows.a_raw),
+        b_raw: reads.b.unwrap_or(rows.b_raw),
+    }
 }
