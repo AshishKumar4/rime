@@ -330,6 +330,7 @@ version = "0.1.11"
 dependencies = [
  "rime-canon",
  "rime-facts",
+ "rime-fs",
  "rime-ptx",
  "thiserror",
 ]
