@@ -43,12 +43,13 @@ permissions:
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to about eight:
 # a run of main takes eight at most, and then the runtime's three; a branch's takes four. Each branch's runs are apart
-# from every other branch's, and a newer run of a branch, main included, ends an older one: only the newest commit of
-# main is checked on every platform. A run of one job is apart from runs of all, so it ends none of them; a release's
+# from every other branch's. A run of one job is apart from runs of all, so it ends none of them; a release's
 # run is apart from all.
 concurrency:
   group: ${{ startsWith(github.ref, 'refs/tags/v') && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  cancel-in-progress: true
+  # A run of main that has started finishes, the newest commit's waiting behind it in place of any older one: a main that
+  # moves faster than its matrix runs still has every run it starts finish. A newer run of a branch ends an older one.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # A branch's run builds and tests on Linux alone. Main's, releases' and a full run's build, test and package on every
@@ -296,6 +297,13 @@ jobs:
           assert type(target).__module__ == "rime._rime"
           assert pickle.loads(pickle.dumps(target)) == target
           assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx_text"]
+          # Every public name has its sources' digest, and nothing else has one.
+          import importlib.resources, json
+          parts = json.loads((importlib.resources.files("rime") / "parts.json").read_text())
+          public = {name for module in (rime, rime._rime) for name in dir(module) if not name.startswith("_")}
+          bundled = (Path(rime.__file__).parent / "librime_xla.so").is_file()
+          assert parts["format"] == 1 and set(parts["files"]) == ({"librime_xla.so"} if bundled else set())
+          assert set(parts["names"]) == public, sorted(set(parts["names"]) ^ public)
           plan_ok = rime.codegen_plan_xla_composite(
               "sm_103a", "rime.row_norm_fwd",
               [("bf16", [64, 128]), ("bf16", [128])], [("bf16", [64, 128]), ("f32", [64])],
