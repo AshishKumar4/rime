@@ -1259,7 +1259,7 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     spec: DepthwiseConv1dSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
-    let planned = plan_depthwise_conv1d_bwd_with_facts(spec, facts)?;
+    let planned = plan_depthwise_conv1d_bwd_with_facts(spec.clone(), facts)?;
     let plan = planned
         .launch_plan
         .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;

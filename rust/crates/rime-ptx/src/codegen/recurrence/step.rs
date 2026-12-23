@@ -2360,11 +2360,12 @@ fn plan_recurrence_step_staged_internal(
     if !matches!(spec.state_dtype, ReductionIoDType::Bf16 | ReductionIoDType::F32) {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
+    // An output norm needs its output; a gate activation or a rounded norm is the gated norm's.
     if spec.has_gated_rmsnorm && !spec.has_output {
-        return Err(EmitError::Internal("a staged step's output norm needs its output (`has_output`)".into()));
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !spec.has_gated_rmsnorm && (spec.gate_activation != GateActivation::Silu || spec.norm_rounded) {
-        return Err(EmitError::Internal("a gate activation or a rounded norm is a staged step's gated norm's".into()));
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     let req = spec.req;
     let hv = req.num_heads;
