@@ -1,0 +1,51 @@
+name: GEMM quick
+on:
+  push:
+    branches: ["scratch/gemm-quick*", "scratch/gemm-ptx-*"]
+permissions:
+  contents: read
+jobs:
+  gemm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/rust
+            ~/.rustup/toolchains
+          key: quick-none
+          restore-keys: quick-
+      - name: ptxas
+        run: |
+          set -euo pipefail
+          uv venv --seed -p 3.12 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" nvidia-cuda-nvcc==13.4.92
+          ptxas=$("$RUNNER_TEMP/venv/bin/python" -c 'import importlib.util, pathlib; s = importlib.util.find_spec("nvidia.cu13"); print(next(pathlib.Path(l) / "bin" / "ptxas" for l in s.submodule_search_locations if (pathlib.Path(l) / "bin" / "ptxas").is_file()))')
+          "$ptxas" --version
+          echo "DEW_PTXAS=$ptxas" >> "$GITHUB_ENV"
+          echo "DEW_REQUIRE_PTXAS=1" >> "$GITHUB_ENV"
+          echo "PYO3_PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+          echo "DEW_RUST_HOME=$HOME/.cache/dew/rust" >> "$GITHUB_ENV"
+      - run: sh tools/rust_toolchain.sh rustup component add clippy
+      - name: Clippy
+        if: ${{ !startsWith(github.ref_name, 'scratch/gemm-ptx-') }}
+        run: sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml -p rime-ptx -p rime-xla -p rime-py --all-targets --locked -- -D warnings
+      - name: rime-ptx GEMM, staging and hooks tests
+        if: ${{ always() && !startsWith(github.ref_name, 'scratch/gemm-ptx-') }}
+        run: timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib --no-fail-fast -- codegen::gemm codegen::hooks
+      - name: rime-xla GEMM tests
+        if: ${{ always() && !startsWith(github.ref_name, 'scratch/gemm-ptx-') }}
+        run: timeout --signal=KILL 900 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-xla --release --locked --lib --no-fail-fast -- stage4_gemm
+      - name: ptxas certification
+        if: ${{ always() && !startsWith(github.ref_name, 'scratch/gemm-ptx-') }}
+        run: timeout --signal=KILL 1800 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --test ptxas_codegen_cert -- --nocapture
+      - name: PTX digests
+        if: ${{ always() && startsWith(github.ref_name, 'scratch/gemm-ptx-') }}
+        run: timeout --signal=KILL 3300 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --test scratch_gemm_ptx_digests -- --nocapture
