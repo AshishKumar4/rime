@@ -312,9 +312,11 @@ theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
   simp only [NV.Async.Tcgen05.IDesc.decode, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
   refine ⟨?_, ?_, ?_, ?_⟩
   · rw [hmv]
-  · rw [hn, hi2, hi1, hi']; norm_num
-  · simp [hone, ha, hi5, hi4', Bool.eq_iff_iff]
-  · simp [hone, hb, hi8, hi7', Bool.eq_iff_iff]
+  · rw [hn, hi2, hi1, hi']
+  · simp [hone, ha, hi5, hi4']
+    rcases Nat.mod_two_eq_zero_or_one (d.val / 32768) with h | h <;> simp [h]
+  · simp [hone, hb, hi8, hi7']
+    rcases Nat.mod_two_eq_zero_or_one (d.val / 65536) with h | h <;> simp [h]
 
 /-- The swizzle nvgpu-lean's `wgmma` decoder names for each value of bits 62 and 63. -/
 def nvOfCode : Nat → NV.Async.Swizzle
@@ -396,9 +398,10 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
   have hcode : d.val / 2 ^ 62 % 2 ^ 2 = code.val := by rw [hc]; omega
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · simp only [Nat.shiftLeft_eq]; rw [hi4v, hi3, hi2, hi1']; omega
-  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1']; omega
-  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1']; omega
-  · rw [hi18v, hi17, hi16, hi15']; omega
+  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1']
+  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1']
+  · show d.val / 2 ^ 49 % 2 ^ 3 = i18.val
+    rw [hi15'] at hi16; omega
   · rw [hcode, hswv]
     rcases (show code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 by omega) with h | h | h | h <;>
       rw [h] <;> rfl
