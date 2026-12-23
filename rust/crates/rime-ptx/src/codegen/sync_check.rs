@@ -105,6 +105,11 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
 /// was read from (`mov.u64 r, <param>; cvta.param.u64 r, r;`).
 pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> Result<(), String> {
     let Ok(stmts) = kernel.body.stmts() else { return Ok(()) };
+    if kernel.body.rings().is_empty() {
+        return Ok(());
+    }
+    // The ABI's own rules first: one map a TMA parameter, each of rank 1 to 5 with no zero extent.
+    abi.validate_self()?;
     let box_bytes = |param: &str, dims: usize| -> Result<u64, String> {
         let index = kernel.params.iter().position(|p| p.name == param).ok_or_else(|| format!("no parameter {param}"))?;
         let tma = abi
@@ -113,7 +118,7 @@ pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> R
             .find(|tma| usize::from(tma.param_index) == index)
             .ok_or_else(|| format!("parameter {param} has no tensor map in the ABI"))?;
         let rank = usize::from(tma.rank);
-        if !(1..=tma.box_dim.len()).contains(&rank) || rank != dims {
+        if rank != dims {
             return Err(format!("{param}'s map has rank {rank}, its load {dims} coordinates"));
         }
         let inner = tma.data_type.inner_box_bytes(tma.box_dim[0]).map_err(|e| format!("{param}'s inner box: {e:?}"))?;
