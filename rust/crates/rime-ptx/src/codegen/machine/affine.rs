@@ -1,26 +1,27 @@
 //! Exact symbolic per-store affine verifier for scratch buffers on large or open-shape launches.
 //!
-//! Proves memory safety, access permissions, cross-cluster race freedom, and (for uninitialized
-//! producer scratches) complete coverage across every cluster in `[0, counts[0]) x [0, counts[1])
-//! x [0, counts[2])`:
+//! Proves memory safety, natural alignment, access permissions, cross-cluster race freedom
+//! (write-write and read-write), and (for uninitialized producer scratches) complete coverage
+//! across every cluster in `[0, counts[0]) x [0, counts[1]) x [0, counts[2])`:
 //! - Every CTA/thread of cluster `(0, 0, 0)` is evaluated symbolically over cluster indices
 //!   `(ix, iy, iz)`. Every finite-width intermediate (`u32`, `s32`, `u64`) on a cluster-dependent
-//!   address path is range-checked across the full certified cluster bounds `[0, max_counts[a])`
-//!   to rule out wrap-around.
-//! - Unknown backward branches and non-reconverging unknown forward branches stop crediting stores
-//!   immediately and reject any unverified scratch access in the skipped/unreached code.
-//! - Every *possible* scratch access (unconditional or under an unknown guard/branch) is checked
-//!   for writability, wrap-free bounds across all clusters, read-before-write initialization, and
-//!   (for writable scratches) strict membership in the cluster's own disjoint tile.
-//! - For uninitialized producer scratches (`must_cover == true`), the unconditional must-write
-//!   stores must share one common cluster stride `[Sx, Sy, Sz]`, merge into one contiguous
-//!   cluster footprint `[a0, a0 + W)`, and partition `[0, buffer.bytes)` with zero gaps and zero
+//!   address path is range-checked across `[0, max_counts[a])` to rule out wrap-around.
+//! - Unknown exits, non-reconverging forward branches, and unknown backward branches stop
+//!   crediting immediately and reject any scratch access statically reachable from their target or
+//!   fallthrough (including revisited loop bodies).
+//! - Every *possible* scratch access (unconditional or conditional/diamond) is checked for
+//!   writability, affine alignment, wrap-free bounds (against `max_idx` on axes where the scratch
+//!   size does not grow), read-before-write initialization, and cross-cluster write-write and
+//!   read-write race freedom.
+//! - For uninitialized producer scratches (`must_cover == true`), unconditional must-write stores
+//!   must share one common cluster stride `[Sx, Sy, Sz]`, merge into one contiguous cluster
+//!   footprint `[a0, a0 + W)`, and partition `[0, buffer.bytes)` with zero gaps and zero
 //!   cross-cluster overlap (`abs_s == covered` at every active axis).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
-use super::{Constant, Launch, ParamValue, Program, reg_of, special_value};
+use super::{Constant, Launch, Op, ParamValue, Program, reg_of, special_value};
 use crate::codegen::inst::{PtxInst, ScalarOp, Space, SpecialReg};
 use crate::codegen::machine::values::eval_scalar;
 
@@ -33,13 +34,24 @@ pub(crate) enum AffineScope {
     Concrete,
     /// Proves safety/coverage across all launches admitted by the ABI: dynamic `%nctaid` axes and
     /// non-`Fixed` scalar parameters evaluate to `Unknown`, and every finite-width intermediate
-    /// is range-checked across `max_counts` (exact for `Fixed` axes, full `u32` grid ceiling
-    /// for dynamic axes).
+    /// is range-checked across `max_counts` (exact for `Fixed` axes, exact CUDA grid ceiling or
+    /// clamp max for dynamic axes).
     AbiWide {
         fixed_axes: [bool; 3],
         max_counts: [u64; 3],
         fixed_params: Vec<bool>,
     },
+}
+
+/// Scratch buffer target verified by [`verify_affine_scratch_coverage`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScratchTarget {
+    pub(crate) scratch: usize,
+    pub(crate) buffer: usize,
+    pub(crate) must_cover: bool,
+    /// Per grid axis, whether this scratch buffer's byte length does NOT grow with that axis
+    /// (so bounds must hold against `max_idx[a]` even under `AbiWide`).
+    pub(crate) size_fixed_on_axis: [bool; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +91,25 @@ enum GuardState {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AffineSpan {
+    base: i128,
+    width: i128,
+    coeff: [i128; 3],
+}
+
+type ScratchSpans = HashMap<usize, Vec<AffineSpan>>;
+
+#[derive(Debug, Clone, Copy)]
+struct GlobalAccess {
+    base_reg: u32,
+    offset: i64,
+    bytes: u32,
+    align: u32,
+    write: bool,
+    reads_prior: bool,
+}
+
 /// Exact `[min, max]` of `base + ix*coeff[0] + iy*coeff[1] + iz*coeff[2]` over
 /// `0 <= ia <= max_idx[a]`. Returns `None` on `i128` overflow.
 fn affine_bounds(base: i128, coeff: [i128; 3], max_idx: [i128; 3]) -> Option<(i128, i128)> {
@@ -96,19 +127,6 @@ fn affine_bounds(base: i128, coeff: [i128; 3], max_idx: [i128; 3]) -> Option<(i1
 
 fn fits_range(base: i128, coeff: [i128; 3], max_idx: [i128; 3], min_v: i128, max_v: i128) -> bool {
     affine_bounds(base, coeff, max_idx).is_some_and(|(lo, hi)| lo >= min_v && hi <= max_v)
-}
-
-fn eval_sym_addr(base_reg: Sym, offset: i64, max_idx: [i128; 3]) -> Sym {
-    let Sym::Affine { buf: Some(b), base, coeff } = base_reg else {
-        return Sym::Unknown;
-    };
-    let Some(new_base) = base.checked_add(i128::from(offset)) else {
-        return Sym::Unknown;
-    };
-    if !fits_range(new_base, coeff, max_idx, 0, i128::from(u64::MAX)) {
-        return Sym::Unknown;
-    }
-    Sym::Affine { buf: Some(b), base: new_base, coeff }
 }
 
 fn scale_affine(base: i128, coeff: [i128; 3], factor: i128) -> Option<(i128, [i128; 3])> {
@@ -139,20 +157,63 @@ fn add_affine(
     ))
 }
 
+fn eval_affine_mul_add(
+    a: Sym,
+    b: Sym,
+    addend: Option<Sym>,
+    in_limit: i128,
+    out_limit: i128,
+    max_idx: [i128; 3],
+) -> Sym {
+    let (Sym::Affine { buf: None, base: ab, coeff: ac }, Sym::Affine { buf: None, base: bb, coeff: bc }) =
+        (a, b)
+    else {
+        return Sym::Unknown;
+    };
+    if !fits_range(ab, ac, max_idx, 0, in_limit) || !fits_range(bb, bc, max_idx, 0, in_limit) {
+        return Sym::Unknown;
+    }
+    let prod = if ac == [0, 0, 0] {
+        scale_affine(bb, bc, ab)
+    } else if bc == [0, 0, 0] {
+        scale_affine(ab, ac, bb)
+    } else {
+        None
+    };
+    let Some((pb, pc)) = prod else {
+        return Sym::Unknown;
+    };
+    let (rb, rc) = match addend {
+        None => (pb, pc),
+        Some(Sym::Affine { buf: None, base: cb, coeff: cc })
+            if fits_range(cb, cc, max_idx, 0, out_limit) =>
+        {
+            let Some(sum) = add_affine(pb, pc, cb, cc, 1) else {
+                return Sym::Unknown;
+            };
+            sum
+        }
+        Some(_) => return Sym::Unknown,
+    };
+    if fits_range(rb, rc, max_idx, 0, out_limit) {
+        Sym::Affine { buf: None, base: rb, coeff: rc }
+    } else {
+        Sym::Unknown
+    }
+}
+
 fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 3]) -> Sym {
     let get = |i: usize| srcs.get(i).map_or(Sym::Unknown, |&r| regs[r as usize]);
-    let a = get(0);
-    let b = get(1);
-    let c = get(2);
+    let (a, b, c) = (get(0), get(1), get(2));
 
     if matches!(
         op,
         ScalarOp::SelpF32 | ScalarOp::SelpU16 | ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpB64
     ) {
-        if let Some(pred) = c.is_const_int() {
-            return if pred != 0 { a } else { b };
-        }
-        return if a == b { a } else { Sym::Unknown };
+        return match c.is_const_int() {
+            Some(pred) => if pred != 0 { a } else { b },
+            None => if a == b { a } else { Sym::Unknown },
+        };
     }
 
     if srcs.iter().all(|&r| regs[r as usize].is_const_int().is_some()) {
@@ -170,29 +231,22 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 3])
 
     match op {
         ScalarOp::MovU64 | ScalarOp::MovB64 | ScalarOp::CvtaGlobalU64 | ScalarOp::CvtaParamU64 => a,
-        ScalarOp::MovB32 | ScalarOp::MovF32 | ScalarOp::MovS32 | ScalarOp::MovU32 | ScalarOp::CvtU32U64 => {
-            let Sym::Affine { buf: None, base, coeff } = a else {
-                return Sym::Unknown;
-            };
-            if fits_range(base, coeff, max_idx, 0, u32_max) { a } else { Sym::Unknown }
-        }
-        ScalarOp::CvtU64U32 => {
-            let Sym::Affine { buf: None, base, coeff } = a else {
-                return Sym::Unknown;
-            };
-            if fits_range(base, coeff, max_idx, 0, u32_max) { a } else { Sym::Unknown }
-        }
-        ScalarOp::CvtS32U32 | ScalarOp::CvtU32S32 => {
-            let Sym::Affine { buf: None, base, coeff } = a else {
-                return Sym::Unknown;
-            };
-            if fits_range(base, coeff, max_idx, 0, i32_max) { a } else { Sym::Unknown }
-        }
+        ScalarOp::MovB32
+        | ScalarOp::MovF32
+        | ScalarOp::MovS32
+        | ScalarOp::MovU32
+        | ScalarOp::CvtU32U64
+        | ScalarOp::CvtU64U32 => match a {
+            Sym::Affine { buf: None, base, coeff } if fits_range(base, coeff, max_idx, 0, u32_max) => a,
+            _ => Sym::Unknown,
+        },
+        ScalarOp::CvtS32U32 | ScalarOp::CvtU32S32 => match a {
+            Sym::Affine { buf: None, base, coeff } if fits_range(base, coeff, max_idx, 0, i32_max) => a,
+            _ => Sym::Unknown,
+        },
         ScalarOp::AddU32 | ScalarOp::SubU32 => {
-            let (
-                Sym::Affine { buf: None, base: ab, coeff: ac },
-                Sym::Affine { buf: None, base: bb, coeff: bc },
-            ) = (a, b)
+            let (Sym::Affine { buf: None, base: ab, coeff: ac }, Sym::Affine { buf: None, base: bb, coeff: bc }) =
+                (a, b)
             else {
                 return Sym::Unknown;
             };
@@ -200,77 +254,18 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 3])
                 return Sym::Unknown;
             }
             let sign = if matches!(op, ScalarOp::AddU32) { 1 } else { -1 };
-            let Some((rb, rc)) = add_affine(ab, ac, bb, bc, sign) else {
-                return Sym::Unknown;
-            };
-            if fits_range(rb, rc, max_idx, 0, u32_max) {
-                Sym::Affine { buf: None, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
+            match add_affine(ab, ac, bb, bc, sign) {
+                Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, u32_max) => {
+                    Sym::Affine { buf: None, base: rb, coeff: rc }
+                }
+                _ => Sym::Unknown,
             }
         }
-        ScalarOp::MulLoU32 | ScalarOp::MulWideU32 => {
-            let (
-                Sym::Affine { buf: None, base: ab, coeff: ac },
-                Sym::Affine { buf: None, base: bb, coeff: bc },
-            ) = (a, b)
-            else {
-                return Sym::Unknown;
-            };
-            if !fits_range(ab, ac, max_idx, 0, u32_max) || !fits_range(bb, bc, max_idx, 0, u32_max) {
-                return Sym::Unknown;
-            }
-            let prod = if ac == [0, 0, 0] {
-                scale_affine(bb, bc, ab)
-            } else if bc == [0, 0, 0] {
-                scale_affine(ab, ac, bb)
-            } else {
-                None
-            };
-            let Some((rb, rc)) = prod else {
-                return Sym::Unknown;
-            };
-            let limit = if matches!(op, ScalarOp::MulLoU32) { u32_max } else { u64_max };
-            if fits_range(rb, rc, max_idx, 0, limit) {
-                Sym::Affine { buf: None, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
-            }
-        }
-        ScalarOp::MadLoU32 => {
-            let (
-                Sym::Affine { buf: None, base: ab, coeff: ac },
-                Sym::Affine { buf: None, base: bb, coeff: bc },
-                Sym::Affine { buf: None, base: cb, coeff: cc },
-            ) = (a, b, c)
-            else {
-                return Sym::Unknown;
-            };
-            if !fits_range(ab, ac, max_idx, 0, u32_max)
-                || !fits_range(bb, bc, max_idx, 0, u32_max)
-                || !fits_range(cb, cc, max_idx, 0, u32_max)
-            {
-                return Sym::Unknown;
-            }
-            let prod = if ac == [0, 0, 0] {
-                scale_affine(bb, bc, ab)
-            } else if bc == [0, 0, 0] {
-                scale_affine(ab, ac, bb)
-            } else {
-                None
-            };
-            let Some((pb, pc)) = prod else {
-                return Sym::Unknown;
-            };
-            let Some((rb, rc)) = add_affine(pb, pc, cb, cc, 1) else {
-                return Sym::Unknown;
-            };
-            if fits_range(rb, rc, max_idx, 0, u32_max) {
-                Sym::Affine { buf: None, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
-            }
-        }
+        ScalarOp::MulLoU32 => eval_affine_mul_add(a, b, None, u32_max, u32_max, max_idx),
+        ScalarOp::MulWideU32 => eval_affine_mul_add(a, b, None, u32_max, u64_max, max_idx),
+        ScalarOp::MadLoU32 => eval_affine_mul_add(a, b, Some(c), u32_max, u32_max, max_idx),
+        ScalarOp::MulLoU64 => eval_affine_mul_add(a, b, None, u64_max, u64_max, max_idx),
+        ScalarOp::MadLoU64 => eval_affine_mul_add(a, b, Some(c), u64_max, u64_max, max_idx),
         ScalarOp::ShlB32 | ScalarOp::ShlB64 => {
             let (Sym::Affine { buf: None, base: ab, coeff: ac }, Some(shift_bits)) =
                 (a, b.is_const_int())
@@ -283,13 +278,11 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 3])
             if shift >= width || !fits_range(ab, ac, max_idx, 0, limit) {
                 return Sym::Unknown;
             }
-            let Some((rb, rc)) = scale_affine(ab, ac, 1i128 << shift) else {
-                return Sym::Unknown;
-            };
-            if fits_range(rb, rc, max_idx, 0, limit) {
-                Sym::Affine { buf: None, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
+            match scale_affine(ab, ac, 1i128 << shift) {
+                Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, limit) => {
+                    Sym::Affine { buf: None, base: rb, coeff: rc }
+                }
+                _ => Sym::Unknown,
             }
         }
         ScalarOp::AddU64 | ScalarOp::SubU64 => {
@@ -312,83 +305,84 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 3])
                 return Sym::Unknown;
             }
             let sign = if is_add { 1 } else { -1 };
-            let Some((rb, rc)) = add_affine(ab, ac, bb, bc, sign) else {
-                return Sym::Unknown;
-            };
-            if fits_range(rb, rc, max_idx, 0, u64_max) {
-                Sym::Affine { buf: res_buf, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
-            }
-        }
-        ScalarOp::MulLoU64 => {
-            let (
-                Sym::Affine { buf: None, base: ab, coeff: ac },
-                Sym::Affine { buf: None, base: bb, coeff: bc },
-            ) = (a, b)
-            else {
-                return Sym::Unknown;
-            };
-            if !fits_range(ab, ac, max_idx, 0, u64_max) || !fits_range(bb, bc, max_idx, 0, u64_max) {
-                return Sym::Unknown;
-            }
-            let prod = if ac == [0, 0, 0] {
-                scale_affine(bb, bc, ab)
-            } else if bc == [0, 0, 0] {
-                scale_affine(ab, ac, bb)
-            } else {
-                None
-            };
-            let Some((rb, rc)) = prod else {
-                return Sym::Unknown;
-            };
-            if fits_range(rb, rc, max_idx, 0, u64_max) {
-                Sym::Affine { buf: None, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
-            }
-        }
-        ScalarOp::MadLoU64 => {
-            let (
-                Sym::Affine { buf: None, base: ab, coeff: ac },
-                Sym::Affine { buf: None, base: bb, coeff: bc },
-                Sym::Affine { buf: None, base: cb, coeff: cc },
-            ) = (a, b, c)
-            else {
-                return Sym::Unknown;
-            };
-            if !fits_range(ab, ac, max_idx, 0, u64_max)
-                || !fits_range(bb, bc, max_idx, 0, u64_max)
-                || !fits_range(cb, cc, max_idx, 0, u64_max)
-            {
-                return Sym::Unknown;
-            }
-            let prod = if ac == [0, 0, 0] {
-                scale_affine(bb, bc, ab)
-            } else if bc == [0, 0, 0] {
-                scale_affine(ab, ac, bb)
-            } else {
-                None
-            };
-            let Some((pb, pc)) = prod else {
-                return Sym::Unknown;
-            };
-            let Some((rb, rc)) = add_affine(pb, pc, cb, cc, 1) else {
-                return Sym::Unknown;
-            };
-            if fits_range(rb, rc, max_idx, 0, u64_max) {
-                Sym::Affine { buf: None, base: rb, coeff: rc }
-            } else {
-                Sym::Unknown
+            match add_affine(ab, ac, bb, bc, sign) {
+                Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, u64_max) => {
+                    Sym::Affine { buf: res_buf, base: rb, coeff: rc }
+                }
+                _ => Sym::Unknown,
             }
         }
         _ => Sym::Unknown,
     }
 }
 
+/// Evaluates one non-branch, non-global-memory data operation (`Scalar`, `Load Param`, `Pack`,
+/// `Unpack`, or default unknown defs). Shared by both unconditional execution and unknown-branch
+/// diamond auditing.
+fn eval_data_op(
+    op: &Op,
+    regs: &mut [Sym],
+    launch: &Launch,
+    fixed_params: Option<&[bool]>,
+    max_idx: [i128; 3],
+) {
+    match &op.inst {
+        PtxInst::Scalar { op: sop, dst, .. } => {
+            regs[*dst as usize] = eval_sym_scalar(*sop, &op.srcs, regs, max_idx);
+        }
+        PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+            regs[dst[0] as usize] = match regs[reg_of(&addr.base) as usize] {
+                Sym::Param(idx) if addr.offset == 0 => match launch.params.get(idx).map(|(_, v)| v) {
+                    Some(ParamValue::Buffer(b)) => Sym::Affine {
+                        buf: Some(*b),
+                        base: 0,
+                        coeff: [0, 0, 0],
+                    },
+                    Some(ParamValue::Word(w)) => {
+                        if fixed_params.is_none_or(|fp| fp.get(idx) == Some(&true)) {
+                            Sym::const_u64(*w)
+                        } else {
+                            Sym::Unknown
+                        }
+                    }
+                    _ => Sym::Unknown,
+                },
+                _ => Sym::Unknown,
+            };
+        }
+        PtxInst::Pack { dst, srcs } => {
+            let bits = 32 / srcs.len() as u32;
+            let low = (1u64 << bits) - 1;
+            let mut out = Some(0u64);
+            for (i, &r) in srcs.iter().enumerate() {
+                if let Some(v) = regs[r as usize].is_const_int() {
+                    out = out.map(|acc| acc | ((v & low) << (bits * i as u32)));
+                } else {
+                    out = None;
+                    break;
+                }
+            }
+            regs[*dst as usize] = out.map_or(Sym::Unknown, Sym::const_u64);
+        }
+        PtxInst::Unpack { dst, src } => {
+            let bits = 32 / dst.len() as u32;
+            let low = (1u64 << bits) - 1;
+            let src_const = regs[*src as usize].is_const_int();
+            for (i, &r) in dst.iter().enumerate() {
+                regs[r as usize] = src_const
+                    .map_or(Sym::Unknown, |v| Sym::const_u64((v >> (bits * i as u32)) & low));
+            }
+        }
+        _ => {
+            for &def in &op.defs {
+                regs[def as usize] = Sym::Unknown;
+            }
+        }
+    }
+}
+
 /// Whether `program.ops[pc + 1..join]` is a strictly loop-free, self-contained forward diamond
-/// with no `ret` and no branch jumping backward or past `join`, guaranteeing both arms of an
-/// unknown forward branch at `pc` reconverge at `join`.
+/// with no `ret` and no branch jumping backward or past `join`.
 fn region_reconverges(program: &Program<'_>, pc: usize, join: usize) -> bool {
     if join <= pc || join > program.ops.len() {
         return false;
@@ -401,6 +395,60 @@ fn region_reconverges(program: &Program<'_>, pc: usize, join: usize) -> bool {
         }
     }
     true
+}
+
+fn inst_global_base(inst: &PtxInst<u32>) -> Option<u32> {
+    match inst {
+        PtxInst::Load { space: Space::Global, addr, .. }
+        | PtxInst::Store { space: Space::Global, addr, .. }
+        | PtxInst::RedGlobal { addr, .. }
+        | PtxInst::AtomGlobalCas { addr, .. } => Some(reg_of(&addr.base)),
+        PtxInst::CpAsync { src, .. } => Some(reg_of(&src.base)),
+        _ => None,
+    }
+}
+
+/// Rejects any scratch-derived global access statically reachable in the CFG from `seeds`
+/// (including revisited loop bodies via backward branches and any tail past an unknown exit).
+fn reject_reachable_scratch_accesses(
+    program: &Program<'_>,
+    seeds: &[usize],
+    may_scratch: &[bool],
+    reason: &str,
+) -> Result<(), String> {
+    let mut visited = vec![false; program.ops.len()];
+    let mut work = VecDeque::new();
+    for &seed in seeds {
+        if seed < program.ops.len() && !visited[seed] {
+            visited[seed] = true;
+            work.push_back(seed);
+        }
+    }
+    while let Some(at) = work.pop_front() {
+        let op = &program.ops[at];
+        if let Some(base) = inst_global_base(&op.inst)
+            && may_scratch[base as usize]
+        {
+            return Err(format!("unverified scratch access at `{}` {reason}", program.text(at)));
+        }
+        let mut enqueue = |next: usize| {
+            if next < program.ops.len() && !visited[next] {
+                visited[next] = true;
+                work.push_back(next);
+            }
+        };
+        match &op.inst {
+            PtxInst::Ret => {}
+            PtxInst::Bra { .. } => {
+                enqueue(op.target);
+                if op.guard.is_some() {
+                    enqueue(at + 1);
+                }
+            }
+            _ => enqueue(at + 1),
+        }
+    }
+    Ok(())
 }
 
 /// Computes static provenance: which registers may ever hold a pointer derived from any scratch
@@ -431,9 +479,7 @@ pub(super) fn compute_may_point_to_scratch(
                 }
                 PtxInst::Load { space: Space::Shared | Space::Global, .. } => mem_tainted,
                 PtxInst::Store { space: Space::Shared | Space::Global, src, .. } => {
-                    if !mem_tainted
-                        && src.iter().any(|s| may_scratch[reg_of(s) as usize])
-                    {
+                    if !mem_tainted && src.iter().any(|s| may_scratch[reg_of(s) as usize]) {
                         mem_tainted = true;
                         grew = true;
                     }
@@ -458,174 +504,229 @@ pub(super) fn compute_may_point_to_scratch(
     may_scratch
 }
 
-fn eval_param_load(
-    base: Sym,
-    offset: i64,
-    launch: &Launch,
-    fixed_params: Option<&[bool]>,
-) -> Sym {
-    match base {
-        Sym::Param(idx) if offset == 0 => match launch.params.get(idx).map(|(_, v)| v) {
-            Some(ParamValue::Buffer(b)) => Sym::Affine {
-                buf: Some(*b),
-                base: 0,
-                coeff: [0, 0, 0],
-            },
-            Some(ParamValue::Word(w)) => {
-                let is_fixed = fixed_params.is_none_or(|fp| fp.get(idx) == Some(&true));
-                if is_fixed { Sym::const_u64(*w) } else { Sym::Unknown }
-            }
-            _ => Sym::Unknown,
-        },
-        _ => Sym::Unknown,
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct GlobalAccess {
-    base_reg: u32,
-    offset: i64,
-    bytes: u32,
-    write: bool,
-    reads_prior: bool,
-}
-
-fn classify_global_access(inst: &PtxInst<u32>) -> Option<GlobalAccess> {
+fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAccess> {
     match inst {
-        PtxInst::Load { space: Space::Global, ty, addr, dst } => Some(GlobalAccess {
-            base_reg: reg_of(&addr.base),
-            offset: addr.offset,
-            bytes: ty.bytes() * dst.len() as u32,
-            write: false,
-            reads_prior: true,
-        }),
-        PtxInst::Store { space: Space::Global, ty, addr, src } => Some(GlobalAccess {
-            base_reg: reg_of(&addr.base),
-            offset: addr.offset,
-            bytes: ty.bytes() * src.len() as u32,
-            write: true,
-            reads_prior: false,
-        }),
-        PtxInst::RedGlobal { op, addr, src } => Some(GlobalAccess {
-            base_reg: reg_of(&addr.base),
-            offset: addr.offset,
-            bytes: op.bytes() * src.len() as u32,
-            write: true,
-            reads_prior: true,
-        }),
-        PtxInst::AtomGlobalCas { ty, addr, .. } => Some(GlobalAccess {
-            base_reg: reg_of(&addr.base),
-            offset: addr.offset,
-            bytes: ty.bytes(),
-            write: true,
-            reads_prior: true,
-        }),
-        PtxInst::CpAsync { src, .. } => Some(GlobalAccess {
-            base_reg: reg_of(&src.base),
-            offset: src.offset,
-            bytes: 16,
-            write: false,
-            reads_prior: true,
-        }),
+        PtxInst::Load { space: Space::Global, ty, addr, dst } => {
+            let bytes = ty.bytes() * dst.len() as u32;
+            Some(GlobalAccess {
+                base_reg: reg_of(&addr.base),
+                offset: addr.offset,
+                bytes,
+                align: bytes,
+                write: false,
+                reads_prior: true,
+            })
+        }
+        PtxInst::Store { space: Space::Global, ty, addr, src } => {
+            let bytes = ty.bytes() * src.len() as u32;
+            Some(GlobalAccess {
+                base_reg: reg_of(&addr.base),
+                offset: addr.offset,
+                bytes,
+                align: bytes,
+                write: true,
+                reads_prior: false,
+            })
+        }
+        PtxInst::RedGlobal { op, addr, src } => {
+            let bytes = op.bytes() * src.len() as u32;
+            Some(GlobalAccess {
+                base_reg: reg_of(&addr.base),
+                offset: addr.offset,
+                bytes,
+                align: bytes,
+                write: true,
+                reads_prior: true,
+            })
+        }
+        PtxInst::AtomGlobalCas { ty, addr, .. } => {
+            let bytes = ty.bytes();
+            Some(GlobalAccess {
+                base_reg: reg_of(&addr.base),
+                offset: addr.offset,
+                bytes,
+                align: bytes,
+                write: true,
+                reads_prior: true,
+            })
+        }
+        PtxInst::CpAsync { src, src_bytes, .. } => {
+            let bytes = match src_bytes {
+                None => 16,
+                Some(op) => match regs[reg_of(op) as usize].is_const_int() {
+                    Some(0) => return None,
+                    Some(n) if n <= 16 => n as u32,
+                    _ => 16,
+                },
+            };
+            Some(GlobalAccess {
+                base_reg: reg_of(&src.base),
+                offset: src.offset,
+                bytes,
+                align: 16,
+                write: false,
+                reads_prior: true,
+            })
+        }
         _ => None,
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct AffineSpan {
-    base: i128,
-    width: i128,
-    coeff: [i128; 3],
-}
-
-type ScratchSpans = HashMap<usize, Vec<AffineSpan>>;
-
-/// Validates a global access (whether unconditional or conditional) against scratch buffer
-/// permissions, wrap-free bounds over all clusters, and read-before-write initialization,
-/// recording any writable scratch access in `may_writes` for cross-cluster race checking.
-#[allow(clippy::too_many_arguments)]
-fn check_scratch_access(
-    access: GlobalAccess,
-    regs: &[Sym],
-    may_scratch: &[bool],
-    scratch_set: &HashSet<usize>,
-    launch: &Launch,
+struct CheckCtx<'a> {
+    launch: &'a Launch,
+    may_scratch: &'a [bool],
+    targets: HashMap<usize, ScratchTarget>,
     fixed_axes: [bool; 3],
     max_idx: [i128; 3],
     concrete_idx: [i128; 3],
-    thread_written: &ScratchSpans,
-    may_writes: &mut ScratchSpans,
-    stmt_text: &str,
-) -> Result<Option<(usize, AffineSpan)>, String> {
-    let base_sym = regs[access.base_reg as usize];
-    let addr_sym = eval_sym_addr(base_sym, access.offset, max_idx);
-    match addr_sym {
-        Sym::Affine { buf: Some(b), base, coeff } if scratch_set.contains(&b) => {
-            let total = i128::from(access.bytes);
-            let buf = &launch.buffers[b];
-            if access.write && !buf.writable {
-                return Err(format!(
-                    "scratch access at `{stmt_text}` writes read-only buffer {b}"
-                ));
-            }
-            let buf_bytes = i128::from(buf.bytes);
-            if !(0..3).all(|a| fixed_axes[a] || coeff[a] >= 0) {
-                return Err(format!(
-                    "scratch access at `{stmt_text}` has negative stride on a dynamic grid axis"
-                ));
-            }
-            let wide_ok = affine_bounds(base, coeff, max_idx).is_some_and(|(lo, hi)| {
-                lo >= 0 && hi.checked_add(total).is_some_and(|e| e <= i128::from(u64::MAX))
-            });
-            let concrete_ok = affine_bounds(base, coeff, concrete_idx)
-                .is_some_and(|(lo, hi)| lo >= 0 && hi + total <= buf_bytes);
-            if !wide_ok || !concrete_ok {
-                return Err(format!(
-                    "scratch access at `{stmt_text}` may exceed bounds of buffer {b} ({buf_bytes} B)"
-                ));
-            }
-            if access.reads_prior && !buf.initialized {
-                let covered_by_self = thread_written.get(&b).is_some_and(|written| {
-                    written.iter().any(|w| {
-                        w.coeff == coeff && w.base <= base && base + total <= w.base + w.width
-                    })
-                });
-                if !covered_by_self {
+    may_writes: ScratchSpans,
+    may_reads: ScratchSpans,
+    max_aligns: HashMap<usize, u32>,
+}
+
+impl CheckCtx<'_> {
+    /// Validates a global access (unconditional or conditional) against scratch permissions,
+    /// natural affine alignment, wrap-free bounds (against `max_idx` on axes where the scratch
+    /// size does not grow), and read-before-write initialization, recording reads and writes for
+    /// cross-cluster race checking.
+    fn check_access(
+        &mut self,
+        access: GlobalAccess,
+        regs: &[Sym],
+        thread_written: &ScratchSpans,
+        stmt_text: &str,
+    ) -> Result<Option<(usize, AffineSpan)>, String> {
+        let addr_sym = match regs[access.base_reg as usize] {
+            Sym::Affine { buf: Some(b), base, coeff } => match base.checked_add(i128::from(access.offset)) {
+                Some(new_base) if fits_range(new_base, coeff, self.max_idx, 0, i128::from(u64::MAX)) => {
+                    Sym::Affine { buf: Some(b), base: new_base, coeff }
+                }
+                _ => Sym::Unknown,
+            },
+            _ => Sym::Unknown,
+        };
+        match addr_sym {
+            Sym::Affine { buf: Some(b), base, coeff } if self.targets.contains_key(&b) => {
+                let target = self.targets[&b];
+                let total = i128::from(access.bytes);
+                let align = i128::from(access.align);
+                let buf = &self.launch.buffers[b];
+                if access.write && !buf.writable {
+                    return Err(format!("scratch access at `{stmt_text}` writes read-only buffer {b}"));
+                }
+                if align > 1
+                    && (base.rem_euclid(align) != 0
+                        || (0..3).any(|a| self.max_idx[a] > 0 && coeff[a].rem_euclid(align) != 0))
+                {
                     return Err(format!(
-                        "scratch access at `{stmt_text}` may read uninitialized buffer {b}"
+                        "scratch access at `{stmt_text}` is not {align}-byte aligned across all clusters"
                     ));
                 }
+                if !(0..3).all(|a| self.fixed_axes[a] || coeff[a] >= 0) {
+                    return Err(format!(
+                        "scratch access at `{stmt_text}` has negative stride on a dynamic grid axis"
+                    ));
+                }
+                let buf_bytes = i128::from(buf.bytes);
+                let bound_idx: [i128; 3] = std::array::from_fn(|a| {
+                    if target.size_fixed_on_axis[a] { self.max_idx[a] } else { self.concrete_idx[a] }
+                });
+                let wide_ok = affine_bounds(base, coeff, self.max_idx).is_some_and(|(lo, hi)| {
+                    lo >= 0 && hi.checked_add(total).is_some_and(|e| e <= i128::from(u64::MAX))
+                });
+                let buf_ok = affine_bounds(base, coeff, bound_idx)
+                    .is_some_and(|(lo, hi)| lo >= 0 && hi + total <= buf_bytes);
+                if !wide_ok || !buf_ok {
+                    return Err(format!(
+                        "scratch access at `{stmt_text}` may exceed bounds of buffer {b} ({buf_bytes} B)"
+                    ));
+                }
+                if access.reads_prior && !buf.initialized {
+                    let covered_by_self = thread_written.get(&b).is_some_and(|written| {
+                        written.iter().any(|w| {
+                            w.coeff == coeff && w.base <= base && base + total <= w.base + w.width
+                        })
+                    });
+                    if !covered_by_self {
+                        return Err(format!(
+                            "scratch access at `{stmt_text}` may read uninitialized buffer {b}"
+                        ));
+                    }
+                }
+                let span = AffineSpan { base, width: total, coeff };
+                if access.write {
+                    self.may_writes.entry(b).or_default().push(span);
+                }
+                if access.reads_prior {
+                    self.may_reads.entry(b).or_default().push(span);
+                }
+                let entry = self.max_aligns.entry(b).or_insert(1);
+                *entry = (*entry).max(access.align);
+                Ok(Some((b, span)))
             }
-            let span = AffineSpan { base, width: total, coeff };
-            if access.write {
-                may_writes.entry(b).or_default().push(span);
-            }
-            Ok(Some((b, span)))
-        }
-        Sym::Affine { buf: Some(_), .. } => Ok(None),
-        _ => {
-            if may_scratch[access.base_reg as usize] {
-                Err(format!(
-                    "scratch access at `{stmt_text}` has non-affine or wrapping address"
-                ))
-            } else {
-                Ok(None)
+            Sym::Affine { buf: Some(_), .. } => Ok(None),
+            _ => {
+                if self.may_scratch[access.base_reg as usize] {
+                    Err(format!("scratch access at `{stmt_text}` has non-affine or wrapping address"))
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
 }
 
-/// Proves memory safety, access permissions, cross-cluster race freedom, and (where `must_cover`
-/// is true) complete disjoint tiling of `[0, buffer.bytes)` for each `(scratch_idx, buf, must_cover)`
-/// entry across all clusters in `[0, counts[0]) x [0, counts[1]) x [0, counts[2])`.
+/// Checks that every possible read of a multi-cluster writable scratch stays inside the reading
+/// cluster's own disjoint write slab `[slab_lo, slab_hi)` at `write_stride`, or is provably
+/// disjoint from the union of all clusters' writes.
+fn check_reads_race_free(
+    scratch: usize,
+    reads: &[AffineSpan],
+    write_stride: [i128; 3],
+    slab_lo: i128,
+    slab_hi: i128,
+    fixed_axes: [bool; 3],
+    concrete_idx: [i128; 3],
+) -> Result<(), String> {
+    let w_range = affine_bounds(slab_lo, write_stride, concrete_idx).and_then(|(lo, _)| {
+        affine_bounds(slab_hi, write_stride, concrete_idx).map(|(_, hi)| (lo, hi))
+    });
+    let all_fixed = fixed_axes == [true; 3];
+    let non_neg_write = (0..3).all(|a| write_stride[a] >= 0);
+    for r in reads {
+        let own_slab = r.coeff == write_stride && r.base >= slab_lo && r.base + r.width <= slab_hi;
+        if own_slab {
+            continue;
+        }
+        let disjoint_from_all_writes = if all_fixed {
+            w_range.zip(affine_bounds(r.base, r.coeff, concrete_idx)).is_some_and(
+                |((w_lo, w_hi), (r_lo, r_hi))| r_hi + r.width <= w_lo || r_lo >= w_hi,
+            )
+        } else {
+            r.coeff == [0, 0, 0] && r.base + r.width <= slab_lo && non_neg_write
+        };
+        if !disjoint_from_all_writes {
+            return Err(format!(
+                "scratch {scratch} read [{}, +{}) with stride {:?} may race with another cluster's write slab [{slab_lo}, {slab_hi}) stride {:?}",
+                r.base, r.width, r.coeff, write_stride
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Proves memory safety, affine alignment, access permissions, cross-cluster race freedom
+/// (write-write and read-write), and (where `must_cover` is true) complete disjoint tiling of
+/// `[0, buffer.bytes)` across all clusters. Returns the maximum alignment required per scratch
+/// buffer index.
 pub(crate) fn verify_affine_scratch_coverage(
     program: &Program<'_>,
     launch: &Launch,
-    scratches: &[(usize, usize, bool)],
+    scratches: &[ScratchTarget],
     scope: &AffineScope,
-) -> Result<(), String> {
+) -> Result<HashMap<usize, u32>, String> {
     if scratches.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
     let counts: [u64; 3] = std::array::from_fn(|a| u64::from(launch.grid[a] / launch.cluster[a]));
     if counts.contains(&0) {
@@ -643,10 +744,20 @@ pub(crate) fn verify_affine_scratch_coverage(
     let max_idx: [i128; 3] = max_counts.map(|c| i128::from(c - 1));
     let concrete_idx: [i128; 3] = counts.map(|c| i128::from(c - 1));
 
-    let scratch_set: HashSet<usize> = scratches.iter().map(|&(_, b, _)| b).collect();
+    let scratch_set: HashSet<usize> = scratches.iter().map(|t| t.buffer).collect();
     let may_scratch = compute_may_point_to_scratch(program, launch, &scratch_set);
+    let mut ctx = CheckCtx {
+        launch,
+        may_scratch: &may_scratch,
+        targets: scratches.iter().map(|t| (t.buffer, *t)).collect(),
+        fixed_axes,
+        max_idx,
+        concrete_idx,
+        may_writes: HashMap::new(),
+        may_reads: HashMap::new(),
+        max_aligns: HashMap::new(),
+    };
     let mut must_writes: ScratchSpans = HashMap::new();
-    let mut may_writes: ScratchSpans = HashMap::new();
 
     let threads: u32 = launch.block.iter().product();
     let mut local_ctas = Vec::new();
@@ -663,7 +774,7 @@ pub(crate) fn verify_affine_scratch_coverage(
         for tid in 0..threads {
             let mut regs = vec![Sym::Unknown; program.n_regs];
             for &(reg, ref constant) in &program.constants {
-                let sym = match constant {
+                regs[reg as usize] = match constant {
                     Constant::Bits(bits) => Sym::const_u64(*bits),
                     Constant::Symbol(name) => {
                         if let Some(idx) = launch.params.iter().position(|(p, _)| p == name) {
@@ -696,7 +807,6 @@ pub(crate) fn verify_affine_scratch_coverage(
                         )),
                     },
                 };
-                regs[reg as usize] = sym;
             }
 
             let mut thread_written: ScratchSpans = HashMap::new();
@@ -711,55 +821,23 @@ pub(crate) fn verify_affine_scratch_coverage(
                 let guard_state = match &op.guard {
                     None => GuardState::True,
                     Some(g) => match regs[g.pred as usize].is_const_int() {
-                        Some(v) => {
-                            if (v != 0) ^ g.negated {
-                                GuardState::True
-                            } else {
-                                GuardState::False
-                            }
-                        }
+                        Some(v) => if (v != 0) ^ g.negated { GuardState::True } else { GuardState::False },
                         None => GuardState::Unknown,
                     },
                 };
                 match guard_state {
-                    GuardState::False => {
-                        pc += 1;
-                    }
+                    GuardState::False => pc += 1,
                     GuardState::Unknown => match &op.inst {
                         PtxInst::Ret => {
-                            // Remaining instructions may still be executed by non-exiting lanes/CTAs;
-                            // reject if any later op touches a scratch buffer without verified bounds.
-                            for tail_pc in pc + 1..program.ops.len() {
-                                if let Some(acc) = classify_global_access(&program.ops[tail_pc].inst)
-                                    && may_scratch[acc.base_reg as usize]
-                                {
-                                    return Err(format!(
-                                        "unverified scratch access at `{}` past unknown exit `{}`",
-                                        program.text(tail_pc),
-                                        program.text(pc),
-                                    ));
-                                }
-                            }
+                            reject_reachable_scratch_accesses(
+                                program,
+                                &[pc + 1],
+                                &may_scratch,
+                                &format!("reachable past unknown exit `{}`", program.text(pc)),
+                            )?;
                             break;
                         }
-                        PtxInst::Bra { .. } if op.target > pc => {
-                            if !region_reconverges(program, pc, op.target) {
-                                for rem_pc in pc + 1..program.ops.len() {
-                                    if let Some(acc) =
-                                        classify_global_access(&program.ops[rem_pc].inst)
-                                        && may_scratch[acc.base_reg as usize]
-                                    {
-                                        return Err(format!(
-                                            "unverified scratch access at `{}` past non-reconverging branch `{}`",
-                                            program.text(rem_pc),
-                                            program.text(pc),
-                                        ));
-                                    }
-                                }
-                                break;
-                            }
-                            // Check every possible scratch access inside the diamond without
-                            // crediting any store for coverage or initialization.
+                        PtxInst::Bra { .. } if op.target > pc && region_reconverges(program, pc, op.target) => {
                             let mut branch_regs = regs.clone();
                             let mut pending_forgets: Vec<(usize, Range<usize>)> = Vec::new();
                             for inner_pc in pc + 1..op.target {
@@ -773,53 +851,30 @@ pub(crate) fn verify_affine_scratch_coverage(
                                     }
                                 }
                                 let inner = &program.ops[inner_pc];
-                                if let Some(acc) = classify_global_access(&inner.inst) {
-                                    check_scratch_access(
+                                if let Some(acc) = classify_global_access(&inner.inst, &branch_regs) {
+                                    ctx.check_access(
                                         acc,
                                         &branch_regs,
-                                        &may_scratch,
-                                        &scratch_set,
-                                        launch,
-                                        fixed_axes,
-                                        max_idx,
-                                        concrete_idx,
                                         &thread_written,
-                                        &mut may_writes,
                                         &program.text(inner_pc),
                                     )?;
                                 }
-                                match &inner.inst {
-                                    PtxInst::Bra { .. } => {
-                                        if inner.guard.is_none() {
-                                            for op_in in &program.ops[pc + 1..inner_pc] {
-                                                for &def in &op_in.defs {
-                                                    branch_regs[def as usize] = Sym::Unknown;
-                                                }
+                                if matches!(&inner.inst, PtxInst::Bra { .. }) {
+                                    if inner.guard.is_none() {
+                                        for op_in in &program.ops[pc + 1..inner_pc] {
+                                            for &def in &op_in.defs {
+                                                branch_regs[def as usize] = Sym::Unknown;
                                             }
-                                            pending_forgets.push((inner.target, pc + 1..inner.target));
-                                        } else {
-                                            pending_forgets
-                                                .push((inner.target, inner_pc + 1..inner.target));
                                         }
+                                        pending_forgets.push((inner.target, pc + 1..inner.target));
+                                    } else {
+                                        pending_forgets.push((inner.target, inner_pc + 1..inner.target));
                                     }
-                                    PtxInst::Scalar { op: sop, dst, .. } if inner.guard.is_none() => {
-                                        branch_regs[*dst as usize] =
-                                            eval_sym_scalar(*sop, &inner.srcs, &branch_regs, max_idx);
-                                    }
-                                    PtxInst::Load { space: Space::Param, dst, addr, .. }
-                                        if inner.guard.is_none() =>
-                                    {
-                                        branch_regs[dst[0] as usize] = eval_param_load(
-                                            branch_regs[reg_of(&addr.base) as usize],
-                                            addr.offset,
-                                            launch,
-                                            fixed_params,
-                                        );
-                                    }
-                                    _ => {
-                                        for &def in &inner.defs {
-                                            branch_regs[def as usize] = Sym::Unknown;
-                                        }
+                                } else if inner.guard.is_none() {
+                                    eval_data_op(inner, &mut branch_regs, launch, fixed_params, max_idx);
+                                } else {
+                                    for &def in &inner.defs {
+                                        branch_regs[def as usize] = Sym::Unknown;
                                     }
                                 }
                             }
@@ -831,37 +886,17 @@ pub(crate) fn verify_affine_scratch_coverage(
                             pc = op.target;
                         }
                         PtxInst::Bra { .. } => {
-                            // Unknown backward branch may iterate arbitrarily or take an exit on a
-                            // later turn: never assume fall-through, stop crediting, and reject any
-                            // unverified scratch access after it.
-                            for tail_pc in pc + 1..program.ops.len() {
-                                if let Some(acc) = classify_global_access(&program.ops[tail_pc].inst)
-                                    && may_scratch[acc.base_reg as usize]
-                                {
-                                    return Err(format!(
-                                        "unverified scratch access at `{}` past unknown loop backedge `{}`",
-                                        program.text(tail_pc),
-                                        program.text(pc),
-                                    ));
-                                }
-                            }
+                            reject_reachable_scratch_accesses(
+                                program,
+                                &[op.target, pc + 1],
+                                &may_scratch,
+                                &format!("reachable from unknown branch `{}`", program.text(pc)),
+                            )?;
                             break;
                         }
                         _ => {
-                            if let Some(acc) = classify_global_access(&op.inst) {
-                                check_scratch_access(
-                                    acc,
-                                    &regs,
-                                    &may_scratch,
-                                    &scratch_set,
-                                    launch,
-                                    fixed_axes,
-                                    max_idx,
-                                    concrete_idx,
-                                    &thread_written,
-                                    &mut may_writes,
-                                    &program.text(pc),
-                                )?;
+                            if let Some(acc) = classify_global_access(&op.inst, &regs) {
+                                ctx.check_access(acc, &regs, &thread_written, &program.text(pc))?;
                             }
                             for &def in &op.defs {
                                 regs[def as usize] = Sym::Unknown;
@@ -871,61 +906,13 @@ pub(crate) fn verify_affine_scratch_coverage(
                     },
                     GuardState::True => match &op.inst {
                         PtxInst::Ret => break,
-                        PtxInst::Bra { .. } => {
-                            pc = op.target;
-                        }
-                        PtxInst::Scalar { op: sop, dst, .. } => {
-                            regs[*dst as usize] = eval_sym_scalar(*sop, &op.srcs, &regs, max_idx);
-                            pc += 1;
-                        }
-                        PtxInst::Load { space: Space::Param, dst, addr, .. } => {
-                            regs[dst[0] as usize] = eval_param_load(
-                                regs[reg_of(&addr.base) as usize],
-                                addr.offset,
-                                launch,
-                                fixed_params,
-                            );
-                            pc += 1;
-                        }
-                        PtxInst::Pack { dst, srcs } => {
-                            let bits = 32 / srcs.len() as u32;
-                            let low = (1u64 << bits) - 1;
-                            let mut out = Some(0u64);
-                            for (i, &r) in srcs.iter().enumerate() {
-                                if let Some(v) = regs[r as usize].is_const_int() {
-                                    out = out.map(|acc| acc | ((v & low) << (bits * i as u32)));
-                                } else {
-                                    out = None;
-                                    break;
-                                }
-                            }
-                            regs[*dst as usize] = out.map_or(Sym::Unknown, Sym::const_u64);
-                            pc += 1;
-                        }
-                        PtxInst::Unpack { dst, src } => {
-                            let bits = 32 / dst.len() as u32;
-                            let low = (1u64 << bits) - 1;
-                            let src_const = regs[*src as usize].is_const_int();
-                            for (i, &r) in dst.iter().enumerate() {
-                                regs[r as usize] = src_const.map_or(Sym::Unknown, |v| {
-                                    Sym::const_u64((v >> (bits * i as u32)) & low)
-                                });
-                            }
-                            pc += 1;
-                        }
+                        PtxInst::Bra { .. } => pc = op.target,
                         _ => {
-                            if let Some(acc) = classify_global_access(&op.inst)
-                                && let Some((b, span)) = check_scratch_access(
+                            if let Some(acc) = classify_global_access(&op.inst, &regs)
+                                && let Some((b, span)) = ctx.check_access(
                                     acc,
                                     &regs,
-                                    &may_scratch,
-                                    &scratch_set,
-                                    launch,
-                                    fixed_axes,
-                                    max_idx,
-                                    concrete_idx,
                                     &thread_written,
-                                    &mut may_writes,
                                     &program.text(pc),
                                 )?
                                 && acc.write
@@ -934,9 +921,7 @@ pub(crate) fn verify_affine_scratch_coverage(
                                 must_writes.entry(b).or_default().push(span);
                                 thread_written.entry(b).or_default().push(span);
                             }
-                            for &def in &op.defs {
-                                regs[def as usize] = Sym::Unknown;
-                            }
+                            eval_data_op(op, &mut regs, launch, fixed_params, max_idx);
                             pc += 1;
                         }
                     },
@@ -946,8 +931,10 @@ pub(crate) fn verify_affine_scratch_coverage(
     }
 
     let multi_cluster = counts[0] > 1 || counts[1] > 1 || counts[2] > 1;
-    for &(s, buf, must_cover) in scratches {
+    for target in scratches {
+        let (s, buf, must_cover) = (target.scratch, target.buffer, target.must_cover);
         let total_bytes = i128::from(launch.buffers[buf].bytes);
+        let mut cluster_write_slab: Option<([i128; 3], i128, i128)> = None;
         if must_cover {
             let Some(list) = must_writes.get(&buf) else {
                 return Err(format!(
@@ -959,7 +946,6 @@ pub(crate) fn verify_affine_scratch_coverage(
             for span in list {
                 by_stride.entry(span.coeff).or_default().push((span.base, span.base + span.width));
             }
-            let mut winning: Option<([i128; 3], i128, i128)> = None;
             for (coeff, mut intervals) in by_stride {
                 if intervals.is_empty() {
                     continue;
@@ -975,13 +961,10 @@ pub(crate) fn verify_affine_scratch_coverage(
                     }
                     end0 = end0.max(end);
                 }
-                if !contiguous {
+                if !contiguous || end0 <= a0 {
                     continue;
                 }
                 let width = end0 - a0;
-                if width <= 0 {
-                    continue;
-                }
                 let mut axis_ok = true;
                 let mut min_start = a0;
                 let mut max_end = end0;
@@ -1011,8 +994,6 @@ pub(crate) fn verify_affine_scratch_coverage(
                 let mut covered = width as u128;
                 let mut disjoint_exact = true;
                 for (count, abs_s) in active {
-                    // Exact equality (`abs_s == covered`) proves both zero gaps and zero
-                    // cross-cluster write-write overlap.
                     if abs_s != covered {
                         disjoint_exact = false;
                         break;
@@ -1024,20 +1005,17 @@ pub(crate) fn verify_affine_scratch_coverage(
                     covered = next;
                 }
                 if disjoint_exact && covered == total_bytes as u128 {
-                    winning = Some((coeff, a0, end0));
+                    cluster_write_slab = Some((coeff, a0, end0));
                     break;
                 }
             }
-            let Some((win_coeff, a0, end0)) = winning else {
+            let Some((win_coeff, a0, end0)) = cluster_write_slab else {
                 return Err(format!(
                     "uninitialized producer scratch {s} lacks a disjoint, wrap-free, common-stride affine tiling of all {total_bytes} B on grid {:?}",
                     launch.grid
                 ));
             };
-            // Every possible write (including conditional may-writes) to scratch `s` must stay
-            // inside this cluster's own disjoint slab `[a0, end0)` at `win_coeff`, proving zero
-            // cross-cluster write-write races.
-            if multi_cluster && let Some(all_w) = may_writes.get(&buf) {
+            if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
                 for w in all_w {
                     if w.coeff != win_coeff || w.base < a0 || w.base + w.width > end0 {
                         return Err(format!(
@@ -1047,9 +1025,7 @@ pub(crate) fn verify_affine_scratch_coverage(
                     }
                 }
             }
-        } else if multi_cluster && let Some(all_w) = may_writes.get(&buf) {
-            // Writable initialized scratch on a multi-cluster grid: verify all may-writes share
-            // one non-overlapping cluster stride so distinct clusters cannot race on the same byte.
+        } else if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
             let stride = all_w[0].coeff;
             let mut min_b = all_w[0].base;
             let mut max_e = all_w[0].base + all_w[0].width;
@@ -1089,8 +1065,16 @@ pub(crate) fn verify_affine_scratch_coverage(
                 };
                 span = next;
             }
+            cluster_write_slab = Some((stride, min_b, max_e));
+        }
+
+        if multi_cluster
+            && let Some((write_stride, slab_lo, slab_hi)) = cluster_write_slab
+            && let Some(reads) = ctx.may_reads.get(&buf)
+        {
+            check_reads_race_free(s, reads, write_stride, slab_lo, slab_hi, fixed_axes, concrete_idx)?;
         }
     }
 
-    Ok(())
+    Ok(ctx.max_aligns)
 }

@@ -29,15 +29,15 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     BufferStarts, CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, CertifiedLaunch,
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, logical_pack_factor,
+    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
+    GridDimRule, ScalarParamRule, ScratchFactor, logical_pack_factor,
 };
 use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    AffineScope, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run, Watch,
-    verify_affine_scratch_coverage,
+    AffineScope, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run,
+    ScratchTarget, Watch, verify_affine_scratch_coverage,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -487,9 +487,8 @@ struct Planned {
     origins: Vec<[u32; 3]>,
     /// The buffers it has to write every byte of, each with its slot in `launch.buffers`.
     owes: Vec<(OwedTarget, usize)>,
-    /// Scratches verified by symbolic per-store affine range/stride/race prover:
-    /// `(scratch_index, buffer_index, must_cover)`.
-    affine_scratches: Vec<(usize, usize, bool)>,
+    /// Scratches verified by symbolic per-store affine range/stride/race prover.
+    affine_scratches: Vec<ScratchTarget>,
     /// Scope controlling which grid axes and scalar params are symbolically universal.
     affine_scope: AffineScope,
     /// Its operands, for diagnostics.
@@ -613,10 +612,46 @@ fn build_launch(
     })
 }
 
-/// Verifies that a concrete bound launch unconditionally writes every byte of every uninitialized
-/// producer scratch (`writes_output && !needs_initialized`) without finite-width wrap-around.
-/// Uses exhaustive simulation for `<= FULL_SCRATCH_CLUSTERS` clusters and exact symbolic
-/// per-store affine range/stride tiling for larger grids.
+fn scratch_size_fixed_on_axis(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> [bool; 3] {
+    let has_dynamic_tensor_factor = spec.size_factors.iter().any(|f| match *f {
+        ScratchFactor::ArgDim { arg, dim } | ScratchFactor::CeilDivArgDim { arg, dim, .. } => {
+            !matches!(
+                abi.arg_specs.get(usize::from(arg)).and_then(|s| s.dims.get(usize::from(dim))),
+                Some(DimConstraint::Fixed(_))
+            )
+        }
+        ScratchFactor::RetDim { ret, dim } => !matches!(
+            abi.ret_specs.get(usize::from(ret)).and_then(|s| s.dims.get(usize::from(dim))),
+            Some(DimConstraint::Fixed(_))
+        ),
+        _ => false,
+    });
+    std::array::from_fn(|a| {
+        !has_dynamic_tensor_factor
+            && !spec
+                .size_factors
+                .iter()
+                .any(|f| matches!(f, ScratchFactor::GridDim(ax) if usize::from(*ax) == a))
+    })
+}
+
+fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize) -> Vec<ScratchTarget> {
+    abi.scratch_specs
+        .iter()
+        .enumerate()
+        .map(|(s, spec)| ScratchTarget {
+            scratch: s,
+            buffer: scratch_base + s,
+            must_cover: spec.writes_output && !spec.needs_initialized,
+            size_fixed_on_axis: scratch_size_fixed_on_axis(abi, spec),
+        })
+        .collect()
+}
+
+/// Verifies scratch safety, natural alignment, cross-cluster race freedom (write-write and
+/// read-write), and (for uninitialized producer scratches) complete coverage for a concrete
+/// bound launch. Uses exhaustive simulation for `<= FULL_SCRATCH_CLUSTERS` clusters and exact
+/// symbolic per-store affine verification for larger grids.
 pub fn verify_launch_scratch_coverage(
     kernel: &PtxKernel,
     abi: &FormalKernelAbi,
@@ -625,16 +660,11 @@ pub fn verify_launch_scratch_coverage(
     rets: &[BufferContract],
     free_scalars: &[KernelParamBinding],
 ) -> Result<(), String> {
-    let scratch_base = args.len() + rets.len();
-    let uninit_scratches: Vec<(usize, usize, bool)> = abi
-        .scratch_specs
-        .iter()
-        .enumerate()
-        .map(|(s, spec)| (s, scratch_base + s, spec.writes_output && !spec.needs_initialized))
-        .collect();
-    if !uninit_scratches.iter().any(|&(_, _, must_cover)| must_cover) {
+    if abi.scratch_specs.is_empty() {
         return Ok(());
     }
+    let scratch_base = args.len() + rets.len();
+    let targets = scratch_targets(abi, scratch_base);
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
     let certified = abi
@@ -656,11 +686,8 @@ pub fn verify_launch_scratch_coverage(
             }
         }
         let mut coverage = Coverage::new(&program, launch.smem_bytes);
-        let owed: Vec<usize> = uninit_scratches
-            .iter()
-            .filter(|&&(_, _, must_cover)| must_cover)
-            .map(|&(_, b, _)| b)
-            .collect();
+        let owed: Vec<usize> =
+            targets.iter().filter(|t| t.must_cover).map(|t| t.buffer).collect();
         coverage.begin(std::iter::once((&launch, owed)));
         let runs: Vec<Run<'_>> = origins
             .iter()
@@ -670,14 +697,38 @@ pub fn verify_launch_scratch_coverage(
             return Err(why);
         }
         coverage.end(0);
-        for &(s, buf, must_cover) in &uninit_scratches {
-            if must_cover && let Some(byte) = coverage.strict_unwritten(0, buf) {
-                return Err(format!("nothing writes byte {byte} of scratch {s}"));
+        if let Some((buf, byte)) = coverage.scratch_race(0) {
+            return Err(format!("cross-cluster data race on byte {byte} of scratch buffer {buf}"));
+        }
+        for target in &targets {
+            if target.must_cover
+                && let Some(byte) = coverage.strict_unwritten(0, target.buffer)
+            {
+                return Err(format!(
+                    "nothing writes byte {byte} of scratch {}",
+                    target.scratch
+                ));
             }
         }
         Ok(())
     } else {
-        verify_affine_scratch_coverage(&program, &launch, &uninit_scratches, &AffineScope::Concrete)
+        let aligns =
+            verify_affine_scratch_coverage(&program, &launch, &targets, &AffineScope::Concrete)?;
+        for target in &targets {
+            if let Some(&need) = aligns.get(&target.buffer) {
+                let certified_align = u32::from(
+                    abi.starts.scratches.get(target.scratch).copied().unwrap_or(0),
+                )
+                .max(abi.scratch_specs[target.scratch].min_align);
+                if need > certified_align {
+                    return Err(format!(
+                        "scratch {} requires {need}-byte alignment, exceeding ABI alignment {certified_align}",
+                        target.scratch
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1047,9 +1098,9 @@ impl Audit<'_> {
                     self.checked_scratches[s] = true;
                 }
             }
-            for &(s, _, must_cover) in &plan.affine_scratches {
-                if must_cover {
-                    self.checked_scratches[s] = true;
+            for target in &plan.affine_scratches {
+                if target.must_cover {
+                    self.checked_scratches[target.scratch] = true;
                 }
             }
         }
@@ -1091,6 +1142,11 @@ impl Audit<'_> {
                 return Err(describe(why.clone()));
             }
             coverage.end(index);
+            if let Some((buf, byte)) = coverage.scratch_race(index) {
+                return Err(describe(format!(
+                    "cross-cluster data race on byte {byte} of scratch buffer {buf}"
+                )));
+            }
             for (target, buffer) in &plan.owes {
                 let missing = match target {
                     OwedTarget::Result(_) => coverage.unwritten(index, *buffer),
@@ -1108,13 +1164,16 @@ impl Audit<'_> {
                 }
             }
             if !plan.affine_scratches.is_empty() {
-                verify_affine_scratch_coverage(
+                let aligns = verify_affine_scratch_coverage(
                     program,
                     &plan.launch,
                     &plan.affine_scratches,
                     &plan.affine_scope,
                 )
                 .map_err(describe)?;
+                for (buf, align) in aligns {
+                    coverage.note_need(buf, align);
+                }
             }
         }
         Ok(runs.len())
@@ -1170,6 +1229,11 @@ impl Audit<'_> {
                 starts[buffer] = starts[buffer].max(moves.bytes);
             } else if moves.bytes > elements[buffer] {
                 wide[buffer].extend(moves.launches);
+            }
+        }
+        for (&buffer, &need) in &self.coverage.needs {
+            if buffer < starts.len() {
+                starts[buffer] = starts[buffer].max(need);
             }
         }
         // Each alone starts past a multiple of 16 bytes, everywhere it may.
@@ -1364,15 +1428,11 @@ impl Audit<'_> {
         )?;
         let grid = launch.grid;
         let cluster = launch.cluster;
-        let has_uninit_producer_scratch = abi
-            .scratch_specs
-            .iter()
-            .any(|s| s.writes_output && !s.needs_initialized);
         let total_clusters = u64::from(grid[0] / cluster[0])
             * u64::from(grid[1] / cluster[1])
             * u64::from(grid[2] / cluster[2]);
         let run_all_clusters =
-            has_uninit_producer_scratch && total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS);
+            !abi.scratch_specs.is_empty() && total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS);
         let along = |axis: usize| -> Vec<u32> {
             let clusters = grid[axis] / cluster[axis];
             (0..clusters)
@@ -1407,13 +1467,12 @@ impl Audit<'_> {
             AffineScope::AbiWide { fixed_axes, fixed_params, .. }
                 if fixed_axes.contains(&false) || fixed_params.contains(&false)
         );
-        for (s, spec) in abi.scratch_specs.iter().enumerate() {
-            let must_cover = spec.writes_output && !spec.needs_initialized;
-            if must_cover && every {
-                owes.push((OwedTarget::Scratch(s), scratch_base + s));
+        for target in scratch_targets(abi, scratch_base) {
+            if target.must_cover && every {
+                owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
             if !every || has_open_abi {
-                affine_scratches.push((s, scratch_base + s, must_cover));
+                affine_scratches.push(target);
             }
         }
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
@@ -2558,11 +2617,147 @@ mod tests {
         );
 
         // Complete valid tile PLUS an extra `@ctaid.x == 3` cross-CTA racing store to byte 0
-        // must be rejected (write-write race with CTA 0).
+        // must be rejected on BOTH large (`Fixed(128)`) and small closed (`Fixed(4)`) grids.
         let extra_race_body = extra_oob_body.replace("[%rd1 + 65536]", "[%rd1]");
         assert!(
-            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, extra_race_body).is_err(),
-            "extra @ctaid.x==3 cross-CTA racing scratch store must be rejected"
+            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, extra_race_body.clone()).is_err(),
+            "extra @ctaid.x==3 cross-CTA racing scratch store must be rejected on large grids"
+        );
+        let small_race_err = audit_of(TargetSm::Sm90a, &params, &abi, extra_race_body)
+            .expect_err("extra @ctaid.x==3 cross-CTA racing scratch store must fail on 4-CTA grid");
+        assert!(small_race_err.contains("cross-cluster data race"), "{small_race_err}");
+
+        // Revisited loop backedge OOB on `Fixed(128)`: first pass writes valid full tile, then
+        // advances `%rd5 += 65536` and CTA 3 loops a second time -> OOB on revisit must fail.
+        let revisit_oob_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            mov.u32 %r5, 0;
+            L_REV:
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            add.u64 %rd5, %rd5, 65536;
+            add.u32 %r5, %r5, 1;
+            setp.eq.u32 %p1, %r1, 3;
+            setp.lt.u32 %p2, %r5, 2;
+            and.pred %p3, %p1, %p2;
+            @%p3 bra L_REV;
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, revisit_oob_body.into()).is_err(),
+            "loop revisit allowing CTA 3 to store OOB on turn 2 must be rejected"
+        );
+
+        // Unsampled CTA misaligned scratch store (`@ctaid.x == 3 st.global.v2.f32 [%rd5 + 4]`):
+        // in bounds inside thread's tile, yet misaligned by 4 bytes -> must be rejected.
+        let misaligned_cta3_body = extra_oob_body.replace(
+            "@%p1 st.global.f32 [%rd1 + 65536], %f0;",
+            "@%p1 st.global.v2.f32 [%rd5 + 4], {%f0, %f1};",
+        );
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, misaligned_cta3_body).is_err(),
+            "misaligned store on unsampled CTA 3 must be rejected"
+        );
+
+        // Read-write cross-cluster race on initialized writable scratch (`needs_initialized=true,
+        // writes_output=true`): every CTA reads `scratch[0]` then writes its own 512B tile,
+        // racing with CTA 0's write on BOTH `Fixed(128)` (affine) and `Fixed(4)` (exhaustive).
+        let mut init_rw_fixed128_abi = fixed128_abi.clone();
+        init_rw_fixed128_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536, true, true);
+        let mut init_rw_small_abi = abi.clone();
+        init_rw_small_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
+        let rw_race_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            ld.global.f32 %f4, [%rd1];
+            add.f32 %f0, %f0, %f4;
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &init_rw_fixed128_abi, rw_race_body.into()).is_err(),
+            "cross-cluster read-write race on Fixed(128) initialized writable scratch must fail"
+        );
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &init_rw_small_abi, rw_race_body.into()).is_err(),
+            "cross-cluster read-write race on 4-CTA initialized writable scratch must fail"
+        );
+
+        // Fixed-size scratch (`65536 B`) on clamped dynamic grid (`max = 256 > sweep 65`):
+        // batch=129 writes past 65536 B even though swept launches (<=65) fit -> must be rejected.
+        let mut fixed_clamped256_abi = dyn_abi.clone();
+        fixed_clamped256_abi.grid_rules[0] =
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 256 };
+        fixed_clamped256_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536, true, true);
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, write_body_u64.into())
+                .is_err(),
+            "fixed 65536 B scratch under clamped grid max=256 overruns at batch=129 and must fail"
+        );
+
+        // `cp.async` tail copies (`src_bytes = 0` zero-fill and `src_bytes = 4` final 4 valid
+        // bytes at a 16-byte-aligned address) on a `Fixed(128)` initialized scratch must pass.
+        let mut cp_async_abi = fixed128_abi.clone();
+        cp_async_abi.smem_bytes = 256;
+        cp_async_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536 - 12, true, false);
+        let cp_async_tail_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 1;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            add.u64 %rd4, %rd1, %rd3;
+            add.u64 %rd5, %rd4, 496;
+            mov.u32 %r6, 0;
+            mov.u32 %r7, 16;
+            cp.async.cg.shared.global [%r6], [%rd5], 16, 4;
+            cp.async.cg.shared.global [%r7], [%rd5 + 16], 16, 0;
+            cp.async.commit_group;
+            cp.async.wait_group 0;
+            ld.shared.f32 %f4, [%r6];
+            L_DONE:
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p1, %r0, 32;
+            @%p1 bra L_END;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd6, %r0, 16;
+            add.u64 %rd3, %rd3, %rd6;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_END: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &cp_async_abi, cp_async_tail_body.into()).is_ok(),
+            "cp.async tail copy (src_bytes=4 at 65520 in 65524 B + src_bytes=0 zero-fill) must pass"
         );
 
         // Overlapping strides (each CTA writes 1024 B at stride 512 B into 66048 B -> adjacent

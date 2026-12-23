@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(crate) use affine::{AffineScope, verify_affine_scratch_coverage};
+pub(crate) use affine::{AffineScope, ScratchTarget, verify_affine_scratch_coverage};
 pub(crate) use followers::{Run, Watch};
 #[cfg(test)]
 pub(crate) use values::eval_scalar;
@@ -896,6 +896,25 @@ impl Bytes {
         let at = word * 64 + self.words[word].trailing_ones() as usize;
         (at < self.len).then_some(at)
     }
+
+    fn first_intersection(&self, other: &Self) -> Option<usize> {
+        for (i, (&a, &b)) in self.words.iter().zip(&other.words).enumerate() {
+            let both = a & b;
+            if both != 0 {
+                let at = i * 64 + both.trailing_zeros() as usize;
+                if at < self.len.min(other.len) {
+                    return Some(at);
+                }
+            }
+        }
+        None
+    }
+
+    fn or_with(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a |= b;
+        }
+    }
 }
 
 /// How far a launch got in its loops: the most any cluster did.
@@ -950,10 +969,36 @@ pub(crate) struct Moves {
 }
 
 #[derive(Debug, Clone, Default)]
+struct ScratchClusterAccess {
+    any_written: Bytes,
+    any_read: Bytes,
+    race: Option<usize>,
+}
+
+impl ScratchClusterAccess {
+    fn empty(len: usize) -> Self {
+        Self { any_written: Bytes::none_of(len), any_read: Bytes::none_of(len), race: None }
+    }
+
+    fn merge(&mut self, written: &Bytes, read: &Bytes, prior_race: Option<usize>) {
+        if self.race.is_none() {
+            self.race = prior_race
+                .or_else(|| self.any_written.first_intersection(written))
+                .or_else(|| self.any_written.first_intersection(read))
+                .or_else(|| self.any_read.first_intersection(written));
+        }
+        self.any_written.or_with(written);
+        self.any_read.or_with(read);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct LaunchCoverage {
     rounds: Rounds,
     /// Bytes written, for each buffer that it has to write all of.
     written: Vec<Option<Bytes>>,
+    /// Per scratch buffer, union of all clusters' reads and writes plus any detected cross-cluster race.
+    scratch_access: Vec<Option<ScratchClusterAccess>>,
     /// A store happened only for data-dependent lanes, so `written` is a lower bound.
     conditional_store: bool,
     stores: LaunchStores,
@@ -977,9 +1022,18 @@ impl Coverage {
     pub(crate) fn begin<'l>(&mut self, launches: impl IntoIterator<Item = (&'l Launch, Vec<usize>)>) {
         self.before += self.launches.len();
         let launches = launches.into_iter().map(|(launch, owed)| {
-            let buffers = launch.buffers.iter().enumerate();
-            let written = buffers.map(|(i, buffer)| owed.contains(&i).then(|| Bytes::none_in(buffer))).collect();
-            LaunchCoverage { written, ..LaunchCoverage::default() }
+            let written = launch
+                .buffers
+                .iter()
+                .enumerate()
+                .map(|(i, buffer)| owed.contains(&i).then(|| Bytes::none_in(buffer)))
+                .collect();
+            let scratch_access = launch
+                .buffers
+                .iter()
+                .map(|b| b.is_scratch.then(|| ScratchClusterAccess::empty((b.first + b.bytes) as usize)))
+                .collect();
+            LaunchCoverage { written, scratch_access, ..LaunchCoverage::default() }
         });
         self.launches = launches.collect();
     }
@@ -988,6 +1042,13 @@ impl Coverage {
     pub(crate) fn apart(&self) -> Self {
         let written = |launch: &LaunchCoverage| -> Vec<Option<Bytes>> {
             launch.written.iter().map(|bytes| bytes.as_ref().map(|bytes| Bytes::none_of(bytes.len))).collect()
+        };
+        let scratch_access = |launch: &LaunchCoverage| -> Vec<Option<ScratchClusterAccess>> {
+            launch
+                .scratch_access
+                .iter()
+                .map(|slot| slot.as_ref().map(|s| ScratchClusterAccess::empty(s.any_written.len)))
+                .collect()
         };
         let launches = self.launches.iter();
         Self {
@@ -998,7 +1059,13 @@ impl Coverage {
             needs: BTreeMap::new(),
             moved: vec![None; self.moved.len()],
             before: self.before,
-            launches: launches.map(|l| LaunchCoverage { written: written(l), ..LaunchCoverage::default() }).collect(),
+            launches: launches
+                .map(|l| LaunchCoverage {
+                    written: written(l),
+                    scratch_access: scratch_access(l),
+                    ..LaunchCoverage::default()
+                })
+                .collect(),
         }
     }
 
@@ -1014,6 +1081,11 @@ impl Coverage {
             for (written, other) in launch.written.iter_mut().flatten().zip(other.written.into_iter().flatten()) {
                 written.words.iter_mut().zip(other.words).for_each(|(words, other)| *words |= other);
             }
+            for (slot, other_slot) in launch.scratch_access.iter_mut().zip(other.scratch_access) {
+                if let (Some(acc), Some(other_acc)) = (slot, other_slot) {
+                    acc.merge(&other_acc.any_written, &other_acc.any_read, other_acc.race);
+                }
+            }
             launch.stores.add(other.stores, &sets);
         }
     }
@@ -1023,6 +1095,15 @@ impl Coverage {
         let launch = &mut self.launches[index];
         self.rounds = launch.rounds;
         self.pipelines.stores.end_launch(std::mem::take(&mut launch.stores));
+    }
+
+    /// First `(buffer_index, byte_offset)` where two distinct clusters raced on a scratch buffer.
+    pub(crate) fn scratch_race(&self, index: usize) -> Option<(usize, usize)> {
+        self.launches[index]
+            .scratch_access
+            .iter()
+            .enumerate()
+            .find_map(|(buf, slot)| slot.as_ref()?.race.map(|byte| (buf, byte)))
     }
 
     /// The first byte of `buffer` that nothing in launch `index` wrote, unless what it wrote depends on data.
@@ -1044,7 +1125,7 @@ impl Coverage {
         }
     }
 
-    fn note_need(&mut self, buffer: usize, bytes: u32) {
+    pub(crate) fn note_need(&mut self, buffer: usize, bytes: u32) {
         let most = self.needs.entry(buffer).or_insert(bytes);
         *most = bytes.max(*most);
     }
@@ -1513,6 +1594,9 @@ pub(crate) struct Machine<'a> {
     conditional_store: bool,
     /// Per result that has to be zeroed before anything is added to it, what this cluster wrote of it.
     unzeroed: Vec<Option<Bytes>>,
+    /// Per scratch buffer, every byte this cluster may write or read (for cross-cluster race detection).
+    scratch_writes: Vec<Option<Bytes>>,
+    scratch_reads: Vec<Option<Bytes>>,
     /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
     may_scratch: Vec<bool>,
     /// The statement being executed.
@@ -1586,6 +1670,12 @@ impl<'a> Machine<'a> {
             .filter(|(_, b)| b.is_scratch)
             .map(|(i, _)| i)
             .collect();
+        let scratch_writes: Vec<Option<Bytes>> = launch
+            .buffers
+            .iter()
+            .map(|b| b.is_scratch.then(|| Bytes::none_of((b.first + b.bytes) as usize)))
+            .collect();
+        let scratch_reads = scratch_writes.clone();
         let may_scratch = if scratch_set.is_empty() {
             Vec::new()
         } else {
@@ -1613,9 +1703,16 @@ impl<'a> Machine<'a> {
             phases: 0,
             conditional_store: false,
             unzeroed,
+            scratch_writes,
+            scratch_reads,
             may_scratch,
             pc: 0,
         };
+        if !scratch_set.is_empty() {
+            // Run each cluster independently so exact per-cluster scratch read/write sets are
+            // recorded for cross-cluster race detection.
+            machine.followers.keep(0);
+        }
         machine.set_constants();
         loop {
             let mut progress = false;
@@ -3446,6 +3543,18 @@ impl<'a> Machine<'a> {
             launch.rounds = launch.rounds.most(rounds);
             launch.conditional_store |= self.conditional_store;
         }
+        if self.launch.pending_tiles.is_empty() {
+            let launch = &mut self.coverage.launches[self.index];
+            for (slot, (w, r)) in launch
+                .scratch_access
+                .iter_mut()
+                .zip(self.scratch_writes.iter().zip(&self.scratch_reads))
+            {
+                if let (Some(acc), Some(w), Some(r)) = (slot, w, r) {
+                    acc.merge(w, r, None);
+                }
+            }
+        }
     }
 
     /// Notes how the asynchronous work overlapped; the most batches in one trip.
@@ -4548,10 +4657,36 @@ impl<'a> Machine<'a> {
         })
     }
 
+    fn note_scratch_span(&mut self, buffer: usize, offset: usize, bytes: u32, write: bool, read: bool) {
+        if write && let Some(w) = &mut self.scratch_writes[buffer] {
+            w.insert(offset..offset + bytes as usize);
+        }
+        if read && let Some(r) = &mut self.scratch_reads[buffer] {
+            r.insert(offset..offset + bytes as usize);
+        }
+    }
+
+    fn note_scratch_reach(
+        &mut self,
+        buffer: usize,
+        mask: u32,
+        at: &[u64; LANES],
+        bytes: u32,
+        write: bool,
+        read: bool,
+    ) {
+        if write && let Some(w) = &mut self.scratch_writes[buffer] {
+            w.insert_lanes(mask, at, bytes);
+        }
+        if read && let Some(r) = &mut self.scratch_reads[buffer] {
+            r.insert_lanes(mask, at, bytes);
+        }
+    }
+
     /// Checks alignment (`check_global_aligned` + `note_move`), bounds (`global_place`),
     /// writability (`write`), initialization (`!write || adds`), and rejects unresolved
-    /// scratch-derived addresses. Does not credit coverage or initialization; unconditional
-    /// writes call [`Self::global_must_write`].
+    /// scratch-derived addresses. Records per-cluster scratch reads/writes for cross-cluster
+    /// race detection. Does not credit coverage; unconditional writes call [`Self::global_must_write`].
     fn check_global_access(
         &mut self,
         base_reg: u32,
@@ -4577,6 +4712,9 @@ impl<'a> Machine<'a> {
             }
             if !write || adds {
                 self.check_initialized(buffer, offset, bytes, adds)?;
+            }
+            if self.launch.buffers[buffer].is_scratch {
+                self.note_scratch_span(buffer, offset, bytes, write, !write || adds);
             }
         }
         Ok(place)
@@ -4640,6 +4778,9 @@ impl<'a> Machine<'a> {
             .filter(|reach| self.unzeroed[reach.buffer].is_none())
         {
             self.note_move(reach.buffer, total);
+            if self.launch.buffers[reach.buffer].is_scratch {
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, false, true);
+            }
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             words = self.launch.buffers[reach.buffer].words.is_some();
@@ -4699,6 +4840,9 @@ impl<'a> Machine<'a> {
         });
         if let Some(reach) = reach {
             self.note_move(reach.buffer, total);
+            if self.launch.buffers[reach.buffer].is_scratch {
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, true, adds);
+            }
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             self.mark(reach.buffer, mask, &reach.at, total);
@@ -4868,6 +5012,9 @@ impl<'a> Machine<'a> {
             .filter(|reach| self.unzeroed[reach.buffer].is_none());
         if let (Some(reach), Some(size)) = (&reach, size) {
             self.note_move(reach.buffer, 16);
+            if self.launch.buffers[reach.buffer].is_scratch {
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, false, true);
+            }
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
         } else {
             self.part_ways((c, w), mask, src);

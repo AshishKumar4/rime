@@ -1606,12 +1606,7 @@ pub(crate) fn finalize_stage4_compile_launches(
     let mut emitted_list = Vec::with_capacity(launch_inputs.len());
     for (li, (input, evaluated)) in launch_inputs.into_iter().zip(evaluated_all).enumerate() {
         let emitted = input.emitted;
-        if emitted
-            .formal_abi
-            .scratch_specs
-            .iter()
-            .any(|s| s.writes_output && !s.needs_initialized)
-        {
+        if !emitted.formal_abi.scratch_specs.is_empty() {
             let kernel = emitted.module.kernels.first().ok_or_else(|| {
                 XlaError::Verification(format!(
                     "Stage 4 {composite_name} launch {li} has empty PTX module"
