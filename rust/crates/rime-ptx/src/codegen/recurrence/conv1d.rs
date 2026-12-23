@@ -1402,8 +1402,8 @@ fn emit_streamed_backward(
             body.push(format!("add.f32 {d}, {d}, {c};"));
         }
     }
-    emit_token_ptr(body, "%rd_dx", "%r_t", channels, "%rd_c", 4);
-    emit_lanes_store(body, lanes.dx, ReductionIoDType::F32, "%p_dy");
+    emit_token_ptr(body, "%rd_dx", "%r_t", channels, "%rd_c", eb);
+    emit_lanes_store(body, lanes.dx, spec.io_dtype, "%p_dy");
     body.push("add.u32 %r_r, %r_r, 1;".into());
     body.push(format!("setp.lt.u32 %p_more, %r_r, {tokens};"));
     body.push("@%p_more bra L_D;".into());
@@ -1510,8 +1510,8 @@ fn emit_streamed_backward(
             }
         }
         body.push("cvt.u64.u32 %rd_k, %r_i;".into());
-        emit_slot_ptr(body, "%rd_dsin", "%rd_k", channels, "%rd_c", 4);
-        emit_lanes_store(body, lanes.dx, ReductionIoDType::F32, "%p_st");
+        emit_slot_ptr(body, "%rd_dsin", "%rd_k", channels, "%rd_c", eb);
+        emit_lanes_store(body, lanes.dx, spec.io_dtype, "%p_st");
         body.push("add.u32 %r_i, %r_i, 1;".into());
         body.push(format!("setp.lt.u32 %p_more, %r_i, {hist};"));
         body.push("@%p_more bra L_S;".into());
@@ -1520,7 +1520,7 @@ fn emit_streamed_backward(
 
 /// Emits a causal depthwise conv1d backward's walk (`ConvLayout`), the first of its two launches: from `x [B, T,
 /// C]`, fp32 `w [C, K]` and each piece's output gradient `dy [B, T, width]` (its output's dtype), the input's
-/// gradient `dx [B, T, C]` fp32 and, with `state_in`, its gradient `[B, K - 1, C]` fp32, the
+/// gradient `dx [B, T, C]` and, with `state_in`, its gradient `[B, K - 1, C]`, each in the input's dtype, the
 /// `state_out` cotangent `[B, K - 1, C]` read where the conv has one; and each program's tap and bias sums to
 /// its scratch (`ConvScratch`), which `emit_depthwise_conv1d_bwd_sums_ptx` adds.
 pub fn emit_depthwise_conv1d_bwd_ptx(
@@ -1647,9 +1647,10 @@ fn conv1d_bwd_planned(
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(spec_);
     };
-    ret("p_dx", FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_t, fixed_c, d_any, d_any], same_dtype_as_arg: None });
+    // The input's and `state_in`'s gradients in their own dtype, rounded once from the walk's fp32 sums.
+    ret("p_dx", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_t, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
     if req.has_state_in {
-        ret("p_dstate_in", FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: None });
+        ret("p_dstate_in", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
     }
     // Its programs' sums, written whole; a streamed walk's slab, written whole and read back.
     let scratch = conv1d_scratch(req, &layout)?;
@@ -1850,8 +1851,8 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
                 body.push(format!("add.f32 {d}, {d}, {c};"));
             }
         }
-        emit_token_ptr(&mut body, "%rd_dx", "%r_t", channels, "%rd_c", 4);
-        emit_lanes_store(&mut body, &dx, ReductionIoDType::F32, "%p_dy");
+        emit_token_ptr(&mut body, "%rd_dx", "%r_t", channels, "%rd_c", eb);
+        emit_lanes_store(&mut body, &dx, spec.io_dtype, "%p_dy");
         body.push("L_PAST:".into());
         // The later tokens' gradients one along, this token's first; the window one back.
         for v in 0..vec as usize {
@@ -1916,8 +1917,8 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
                         body.push(format!("add.f32 {d}, {d}, {c};"));
                     }
                 }
-                emit_slot_ptr(&mut body, "%rd_dsin", &i.to_string(), channels, "%rd_c", 4);
-                emit_lanes_store(&mut body, &dx, ReductionIoDType::F32, "%p_st");
+                emit_slot_ptr(&mut body, "%rd_dsin", &i.to_string(), channels, "%rd_c", eb);
+                emit_lanes_store(&mut body, &dx, spec.io_dtype, "%p_st");
             }
         }
         // The program's sums, each its compensated total, a row of its block's channels a slot (`ConvScratch`).
@@ -2163,8 +2164,15 @@ pub(crate) fn run_conv_backward(
     facts: NvidiaTargetFacts,
     operands: Vec<(&str, Vec<u8>)>,
 ) -> ([Vec<f32>; 4], ConvLayout) {
-    use crate::codegen::machine::launch::{ParamVal, read_f32s, run_ptx_grid_3d};
+    use crate::codegen::machine::launch::{ParamVal, f16_to_f32, read_bf16s, read_f32s, run_ptx_grid_3d};
     let req = spec.req;
+    let eb = spec.io_dtype.element_bytes() as usize;
+    // The input's and `state_in`'s gradients as the walk writes them, in the input's dtype.
+    let read_io = |bytes: &[u8]| match spec.io_dtype {
+        ReductionIoDType::F32 => read_f32s(bytes),
+        ReductionIoDType::Bf16 => read_bf16s(bytes),
+        ReductionIoDType::F16 => bytes.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes(*b))).collect(),
+    };
     let (rows, length, channels, taps) =
         (req.batch as usize, req.seq_len as usize, req.value_dim as usize, req.conv_width as usize);
     let layout = derive_conv1d_layout(spec, facts, true).unwrap();
@@ -2174,8 +2182,8 @@ pub(crate) fn run_conv_backward(
     let scratch = conv1d_scratch(req, &layout).unwrap();
     let mut named: Vec<(&str, Vec<u8>)> = operands;
     named.extend([
-        ("p_dx", vec![0xAA; rows * length * channels * 4]),
-        ("p_dstate_in", vec![0xAA; held * 4]),
+        ("p_dx", vec![0xAA; rows * length * channels * eb]),
+        ("p_dstate_in", vec![0xAA; held * eb]),
         ("p_scratch", vec![0xAA; scratch.sums_bytes as usize]),
     ]);
     if layout.streamed {
@@ -2218,8 +2226,8 @@ pub(crate) fn run_conv_backward(
         ],
     );
     let grads = [
-        read_f32s(&walked.buffers[dx]),
-        read_f32s(&walked.buffers[dsin]),
+        read_io(&walked.buffers[dx]),
+        read_io(&walked.buffers[dsin]),
         read_f32s(&summed.buffers[1]),
         read_f32s(&summed.buffers[2]),
     ];
@@ -2660,10 +2668,13 @@ mod tests {
             let (got, layout) = run_backward(&spec, b300, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
             assert_eq!(layout.streamed, taps == 48, "{layout:?}");
             assert!(layout.spans > 1 || layout.streamed || length < taps, "the walk crosses spans: {layout:?}");
-            for (name, (got, want)) in ["dx", "dstate_in", "dw", "db"].iter().zip(got.iter().zip(&want)) {
+            // The input's and `state_in`'s gradients each rounded once to bf16, half its unit of its value.
+            for (index, (name, (got, want))) in ["dx", "dstate_in", "dw", "db"].iter().zip(got.iter().zip(&want)).enumerate() {
                 let scale = want.iter().fold(1.0f64, |most, v| most.max(v.abs()));
+                let rounded = if index < 2 { 2f64.powi(-8) } else { 0.0 };
                 for (i, (g, r)) in got.iter().zip(want).enumerate() {
-                    assert!((f64::from(*g) - r).abs() <= 1e-4 * scale, "taps {taps}: {name}[{i}] {g} != {r}");
+                    let bound = 1e-4 * scale + rounded * r.abs();
+                    assert!((f64::from(*g) - r).abs() <= bound, "taps {taps}: {name}[{i}] {g} != {r}");
                 }
             }
             // The same conv streamed for want of registers, a register file's share holding one streamed channel

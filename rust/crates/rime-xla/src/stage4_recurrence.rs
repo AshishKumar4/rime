@@ -1955,10 +1955,10 @@ mod tests {
                 tensor(Dtype::Bf16, &[2, 23, 256]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[2, 64, 256]),
+                tensor(Dtype::Bf16, &[2, 64, 256]),     // dx, the input's dtype
                 tensor(Dtype::F32, &[256, 24]),
                 tensor(Dtype::F32, &[256]),
-                tensor(Dtype::F32, &[2, 23, 256]),
+                tensor(Dtype::Bf16, &[2, 23, 256]),     // dstate_in
             ],
             attrs: vec![
                 ("has_bias".into(), AttrValue::Bool(true)),
