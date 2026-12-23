@@ -1867,7 +1867,9 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             }
         }
     }
-    // 3. The queries in place to `Q[i] 2^g[i(, d)]`, which meet the entering state.
+    // 3. The queries in place to `Q[i] 2^g[i(, d)]`, which meet the entering state, once every warp has read them
+    //    for the scores.
+    body.push("bar.sync 0;".into());
     if decays {
         emit_each_element(&mut body, c, dk, "QD", |body| {
             if by_key {
