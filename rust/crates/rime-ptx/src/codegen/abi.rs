@@ -371,6 +371,9 @@ pub enum DimConstraint {
     /// Exact `val == ceil(logical(arg[arg].dim[dim]) / div)` (e.g., tiled block-scale K tiles
     /// `ceil((K / blk) / 4)` working uniformly for packed `U8` FP4 and `F8E4M3Fn` inputs).
     LogicalCeilDivArgDim { arg: u8, dim: u8, div: u16 },
+    /// Exact `val == ceil(arg[arg].dim[dim] / div) * mul` (e.g., a chunked recurrence's states
+    /// `[BH, ceil(T / C) * Dk, Bv]`, a state of `Dk` rows each chunk of a sequence ending in a tail).
+    CeilDivMulArgDim { arg: u8, dim: u8, div: u16, mul: u16 },
 }
 
 /// Formal contract on one operand or result buffer.
@@ -750,6 +753,11 @@ impl FormalKernelAbi {
                             return Err("DimConstraint::LogicalCeilDivArgDim out of range".into());
                         }
                     }
+                    DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
+                        if arg >= n_args || dim >= 5 || div == 0 || mul == 0 {
+                            return Err("DimConstraint::CeilDivMulArgDim out of range".into());
+                        }
+                    }
                     DimConstraint::AnyPos => {}
                 }
             }
@@ -879,6 +887,13 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
             out.push(arg);
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
+        }
+        DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
+            out.push(16);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&div.to_le_bytes());
+            out.extend_from_slice(&mul.to_le_bytes());
         }
     }
 }
@@ -1211,6 +1226,12 @@ impl<'a> AbiCursor<'a> {
                 arg: self.read_u8()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
+            }),
+            16 => Ok(DimConstraint::CeilDivMulArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                div: self.read_u16()?,
+                mul: self.read_u16()?,
             }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
@@ -1850,6 +1871,10 @@ fn dim_rule_holds(
             ceil_quotient(logical_extent_of(args, arg, dim, subbyte_fp4), div as u64),
             extent,
         ),
+        DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => equals(
+            times(ceil_quotient(extent_of(args, arg, dim), div as u64), mul as u64),
+            extent,
+        ),
     }
 }
 
@@ -2480,6 +2505,64 @@ pub fn validate_runtime_buffers(
                     "overlapping runtime result buffers ret[{r1}] ({:#x}) and ret[{r2}] ({:#x})",
                     ret_addrs[r1], ret_addrs[r2]
                 ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates operand buffer contracts and operand-determined grid/cluster rules against `abi` when
+/// results are omitted at trace time, reusing [`buffer_violation`] and [`eval_grid_rule`] and
+/// deferring only result-dependent constraints (`DimConstraint::EqRetDim`, `GridDimRule::EqRetDim`).
+pub fn check_operands_and_grid_against_abi(
+    abi: &FormalKernelAbi,
+    args: &[BufferContract],
+) -> Result<(), AbiError> {
+    if args.len() != abi.arg_specs.len() {
+        return Err(AbiError::Arity {
+            args: args.len() as u32,
+            rets: 0,
+            expected_args: abi.arg_specs.len() as u32,
+            expected_rets: abi.ret_specs.len() as u32,
+        });
+    }
+    for (a, (&buf, &spec)) in args.iter().zip(&abi.arg_specs).enumerate() {
+        let mut deferred_spec = spec;
+        for d in &mut deferred_spec.dims {
+            if matches!(d, DimConstraint::EqRetDim { .. }) {
+                *d = DimConstraint::AnyPos;
+            }
+        }
+        if let Some(violation) =
+            buffer_violation(BufferRef::Arg(a as u8), buf, deferred_spec, args, &[], abi.subbyte_fp4)
+        {
+            return Err(violation);
+        }
+    }
+    let limits = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
+    for axis in 0..3 {
+        let rule = abi.grid_rules[axis];
+        if matches!(rule, GridDimRule::EqRetDim { .. }) {
+            continue;
+        }
+        let cluster = abi.required_cluster[axis];
+        match eval_grid_rule(rule, args, &[]) {
+            None => return Err(AbiError::GridUndefined { axis: axis as u8, rule }),
+            Some(extent) => {
+                if extent == 0 || extent > limits[axis] as u64 {
+                    return Err(AbiError::GridOutOfRange {
+                        axis: axis as u8,
+                        extent,
+                        max: limits[axis],
+                    });
+                }
+                if !positive_multiple(Some(extent), cluster as u64) {
+                    return Err(AbiError::GridSplitsCluster {
+                        axis: axis as u8,
+                        extent,
+                        cluster,
+                    });
+                }
             }
         }
     }

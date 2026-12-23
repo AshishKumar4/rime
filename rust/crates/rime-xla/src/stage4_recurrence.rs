@@ -10,7 +10,8 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx_with_facts,
+    ConvChannelOrder, GateLaw, RecurrenceStagedStepSpec, StagedReadout, StepGates,
+    emit_recurrence_step_staged_ptx_with_facts,
     plan_recurrence_step_staged_with_facts,
 };
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
@@ -156,12 +157,14 @@ pub struct StagedStepExtra {
     pub has_own: bool,
     pub gate_activation: GateActivation,
     pub norm_rounded: bool,
+    /// Where the decay and the write gate come from (`RecurrenceStagedStepSpec::gates`).
+    pub gates: StepGates,
 }
 
 impl StagedStepExtra {
     /// The trailer byte of the options past the flags byte (`encode`'s, zero where every one is its default):
     /// bit 0 the write gate, bit 1 the own weight, bit 2 a sigmoid gate, bit 3 the rounded norm, bits 4-5 the
-    /// readout.
+    /// readout, bit 6 a gates trailer (`encode_gates`) after the output's dtype.
     fn options(&self) -> u8 {
         let readout = match self.readout {
             StagedReadout::After => 0u8,
@@ -173,6 +176,48 @@ impl StagedStepExtra {
             | (u8::from(self.gate_activation == GateActivation::Sigmoid) << 2)
             | (u8::from(self.norm_rounded) << 3)
             | (readout << 4)
+            | (u8::from(self.gates != StepGates::Given) << 6)
+    }
+
+    /// The gates trailer: its form (1 a law, 2 rated) and a law's flags (bit 0 a bound, bit 1 a lower limit, bit 2
+    /// its step the write gate, bit 3 an upper limit), its pre-activations' dtype and those bits in turn.
+    fn encode_gates(&self, out: &mut Vec<u8>) {
+        match self.gates {
+            StepGates::Given => {}
+            StepGates::Rated => out.push(2),
+            StepGates::Law(law) => {
+                out.push(1);
+                out.push(
+                    u8::from(law.bound_bits.is_some())
+                        | (u8::from(law.lower_bits.is_some()) << 1)
+                        | (u8::from(law.write_step) << 2)
+                        | (u8::from(law.upper_bits.is_some()) << 3),
+                );
+                out.push(io_dtype_to_u8(law.dtype));
+                for bits in [law.bound_bits, law.lower_bits, law.upper_bits].into_iter().flatten() {
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn decode_gates(cur: &mut PlanCursor<'_>) -> Result<StepGates, XlaError> {
+        match cur.read_u8()? {
+            2 => Ok(StepGates::Rated),
+            1 => {
+                let flags = cur.read_u8()?;
+                if flags & !15 != 0 {
+                    return Err(XlaError::Wire(format!("unknown RecurrentStepStaged gate-law flags {flags:#x}")));
+                }
+                let dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let mut read = |bit: u8| -> Result<Option<u32>, XlaError> {
+                    if flags & bit != 0 { cur.read_u32().map(Some) } else { Ok(None) }
+                };
+                let (bound_bits, lower_bits, upper_bits) = (read(1)?, read(2)?, read(8)?);
+                Ok(StepGates::Law(GateLaw { bound_bits, lower_bits, upper_bits, write_step: flags & 4 != 0, dtype }))
+            }
+            other => Err(XlaError::Wire(format!("unknown RecurrentStepStaged gates form {other}"))),
+        }
     }
 }
 
@@ -456,6 +501,7 @@ impl Stage4RecurrencePlan {
                     has_own: st.has_own,
                     gate_activation: st.gate_activation,
                     norm_rounded: st.norm_rounded,
+                    gates: st.gates,
                 })
             }
             Stage4RecurrenceKind::RecurrentBackward => {
@@ -601,6 +647,7 @@ impl Stage4RecurrencePlan {
             if st.options() != 0 || st.out_dtype != self.io_dtype {
                 out.push(st.options());
                 out.push(io_dtype_to_u8(st.out_dtype));
+                st.encode_gates(&mut out);
             }
         } else if let Some(conv) = &self.conv {
             // A conv forward's options, a trailer where it has any (a plain conv's plan ends as before).
@@ -686,11 +733,12 @@ impl Stage4RecurrencePlan {
             } else {
                 (0, io_dtype)
             };
-            if options & 0xC0 != 0 {
+            if options & 0x80 != 0 {
                 return Err(XlaError::Wire(format!(
                     "unknown RecurrentStepStaged option bits {options:#x}"
                 )));
             }
+            let gates = if options & 0x40 != 0 { StagedStepExtra::decode_gates(&mut cur)? } else { StepGates::Given };
             let readout = match (options >> 4) & 3 {
                 0 => StagedReadout::After,
                 1 => StagedReadout::Before,
@@ -731,6 +779,7 @@ impl Stage4RecurrencePlan {
                         GateActivation::Silu
                     },
                     norm_rounded: (options & 8) != 0,
+                    gates,
                 }),
             )
         } else {
@@ -932,6 +981,14 @@ fn build_recurrence_plan(
             let has_write_gate = attrs.take_bool("has_write_gate", false)?;
             let has_own = attrs.take_bool("has_own", false)?;
             let norm_rounded = attrs.take_bool("norm_rounded", false)?;
+            // The decay and write gate: given, rated, or formed in the launch by the gate law from their
+            // pre-activations (`gate_bound`, `gate_limit_lo` and `_hi` each where its end is closed, `write_step`),
+            // read in the first gate operand's dtype (`StepGates::from_options`, past the state below).
+            let gates_form = attrs.take_str("gates")?.unwrap_or("given").to_owned();
+            let gate_bound = attrs.take_opt_f32("gate_bound")?;
+            let gate_lower = attrs.take_opt_f32("gate_limit_lo")?;
+            let gate_upper = attrs.take_opt_f32("gate_limit_hi")?;
+            let write_step = attrs.take_bool("write_step", false)?;
             let readout = match StagedReadout::from_str_name(attrs.take_str("readout")?.unwrap_or("after")) {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -980,6 +1037,22 @@ fn build_recurrence_plan(
             let Some(state_dtype) = wire_dtype_to_io_dtype(st_op.dtype) else {
                 return Ok(Err("unsupported state_in dtype for rime.recurrence_step_staged".into()));
             };
+            // A law's pre-activations, the first operand past the state (its decay's, else its write gate's).
+            let preact = (gates_form == "law")
+                .then(|| req.operands.get(state_idx + 1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)))
+                .flatten();
+            let gates = match StepGates::from_options(
+                &gates_form,
+                gate_bound,
+                gate_lower,
+                gate_upper,
+                write_step,
+                preact,
+                io_dtype,
+            ) {
+                Ok(gates) => gates,
+                Err(reason) => return Ok(Err(format!("rime.recurrence_step_staged: {reason}"))),
+            };
             let hist_dtype = if has_conv {
                 let Some(hd) = req.operands.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype))
                 else {
@@ -1019,8 +1092,7 @@ fn build_recurrence_plan(
             };
             let ow_idx = state_idx
                 + 1
-                + usize::from(!matches!(decay, DecayKind::None))
-                + usize::from(delta_rule || has_write_gate)
+                + gates.operands(!matches!(decay, DecayKind::None), delta_rule || has_write_gate)
                 + usize::from(has_skip)
                 + usize::from(has_own)
                 + usize::from(has_active)
@@ -1123,6 +1195,7 @@ fn build_recurrence_plan(
                     has_own,
                     gate_activation,
                     norm_rounded,
+                    gates,
                 }),
                 conv: None,
             }
@@ -2003,6 +2076,44 @@ mod tests {
         assert_eq!(wy_compiled.grid_dims, [4, 4, 1]);
         assert!(wy_compiled.use_pdl);
 
+        // Both phases over 101 tokens, a chunk of 64 and a tail of 37: two chunks of states and of their
+        // adjoints, planned and compiled through the ABI (row 19716).
+        let tailed = |tensors: &[TensorDesc]| -> Vec<TensorDesc> {
+            tensors
+                .iter()
+                .map(|each| {
+                    let dims = match each.dims.as_slice() {
+                        [bh, 256, rest @ ..] => [&[*bh, 101][..], rest].concat(),
+                        [bh, 4, rest @ ..] => [&[*bh, 2][..], rest].concat(),
+                        dims => dims.to_vec(),
+                    };
+                    tensor(each.dtype, &dims)
+                })
+                .collect()
+        };
+        let dqdh_tail = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
+            composite_version: 1,
+            target: b300,
+            operands: tailed(&dqdh_vb64_req.operands),
+            results: tailed(&dqdh_vb64_req.results),
+            attrs: dqdh_vb64_req.attrs[..4].to_vec(),
+            has_inplace_accumulator: true,
+        };
+        let wy_tail = RegionPlanRequest {
+            operands: tailed(&wy_req.operands),
+            results: tailed(&wy_req.results),
+            ..wy_req.clone()
+        };
+        // The dq/dh walk a program a sequence (its chunks in turn); the WY/key backward a program a chunk (x) of a
+        // sequence (y): 101 tokens two chunks.
+        for (req, grid) in [(&dqdh_tail, [4, 1, 1]), (&wy_tail, [2, 4, 1])] {
+            let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+                panic!("expected {} over a tail accepted", req.composite_name);
+            };
+            assert_eq!(compile_planned(req, &plan).grid_dims, grid, "{}", req.composite_name);
+        }
+
         // 3. Reject dead attrs (`has_state_in` on step_pool, `has_state_out` on chunk_bwd_wy_key),
         //    invalid typed encodes (including non-zero chunk/value_block on non-chunk kinds),
         //    and malformed raw RXR4 wire bytes independently.
@@ -2144,6 +2255,17 @@ mod tests {
             ("has_write_gate".into(), AttrValue::Bool(true)),
             ("gate_first".into(), AttrValue::Bool(true)),
             ("norm_rounded".into(), AttrValue::Bool(true)),
+            // Its gates formed in the launch: the softplus step of `dt + dt_bias` held above its lower limit (its
+            // upper open, Mamba-2's default), its write gate.
+            ("gates".into(), AttrValue::Str("law".into())),
+            ("gate_limit_lo".into(), AttrValue::F64(0.001)),
+            ("write_step".into(), AttrValue::Bool(true)),
+        ]);
+        // `dt`'s pre-activation in the tokens' dtype, `A_log` and `dt_bias` a head's, no write gate apart.
+        mamba2_req.operands.splice(5..7, [
+            tensor(Dtype::Bf16, &[2, 4, 4]),
+            tensor(Dtype::F32, &[4]),
+            tensor(Dtype::F32, &[4]),
         ]);
         mamba2_req.results[0] = tensor(Dtype::F32, &[2, 4, 4, 128]);
         let rwkv6_req = RegionPlanRequest {
@@ -2171,7 +2293,7 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        for (req, tags) in [(&mamba2_req, &["_c4_vkq", "_wg", "_gfn", "_rnd", "_of32"][..]),
+        for (req, tags) in [(&mamba2_req, &["_c4_vkq", "_wg", "_gl", "ws", "_gfn", "_rnd", "_of32"][..]),
                             (&rwkv6_req, &["_before", "_own", "_last", "_of32"][..])] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
                 panic!("rime.recurrence_step_staged {tags:?} must be accepted");
@@ -2183,6 +2305,17 @@ mod tests {
                 assert!(compiled.entry_symbol.contains(tag), "{tag} not in {}", compiled.entry_symbol);
             }
         }
+        // A given decay stating a law's options at their defaults is accepted, and one stating a law's bound
+        // refused, as every entry reads them (`StepGates::from_options`).
+        let mut stated = staged_req.clone();
+        stated.attrs.extend([
+            ("gates".into(), AttrValue::Str("given".into())),
+            ("write_step".into(), AttrValue::Bool(false)),
+        ]);
+        assert!(matches!(plan_region(&stated).unwrap(), PlanOutcome::Accepted(_)));
+        let mut lawless = stated.clone();
+        lawless.attrs.push(("gate_bound".into(), AttrValue::F64(-5.0)));
+        assert!(matches!(plan_region(&lawless).unwrap(), PlanOutcome::Declined(_)));
         // A plan whose options are all their defaults ends at the flags' trailer, as one before them did.
         assert_eq!(decoded_staged.staged.unwrap().out_dtype, decoded_staged.io_dtype);
         let mut defaulted = staged_plan.backend_config.clone();

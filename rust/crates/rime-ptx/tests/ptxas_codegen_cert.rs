@@ -969,7 +969,8 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
-            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk with a dropout.
+            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk, with a dropout and
+            // without (a sink's rows, whose LSE holds the sink).
             (
                 "delta",
                 AttentionSurface {
@@ -991,6 +992,19 @@ ptxas: &Path, version: Version) -> Report {
                     dropout: Some(Dropout::of_rate(0.1, true, true)),
                     dq_only: true,
                     delta: true,
+                    delta_products: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "delta_products",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    dq_only: true,
+                    delta: true,
+                    delta_products: true,
                     ..AttentionSurface::default()
                 },
             ),
@@ -1237,15 +1251,18 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        // 2. SwiGLU packed Fwd + Bwd (fast & accurate).
-        for (tag, backward, accurate) in [
-            ("rows_swiglu_packed_fwd", false, false),
-            ("rows_swiglu_packed_bwd_acc", true, true),
+        // 2. SwiGLU packed Fwd + Bwd (fast & accurate) and mixed-dtype apart (f32 gate / bf16 up).
+        for (tag, io_dtype, up_dtype, layout, backward, accurate) in [
+            ("rows_swiglu_packed_fwd", ReductionIoDType::Bf16, ReductionIoDType::Bf16, SwigluLayout::Packed, false, false),
+            ("rows_swiglu_packed_bwd_acc", ReductionIoDType::Bf16, ReductionIoDType::Bf16, SwigluLayout::Packed, true, true),
+            ("rows_swiglu_mixed_f32_bf16_fwd", ReductionIoDType::F32, ReductionIoDType::Bf16, SwigluLayout::Apart, false, false),
+            ("rows_swiglu_mixed_f32_bf16_bwd", ReductionIoDType::F32, ReductionIoDType::Bf16, SwigluLayout::Apart, true, false),
         ] {
             let g = emit_swiglu_ptx(SwigluSpec {
                 target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                layout: SwigluLayout::Packed,
+                io_dtype,
+                up_dtype,
+                layout,
                 backward,
                 accurate,
                 uses_pdl: pdl,
@@ -1281,13 +1298,16 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        for (tag, backward) in [
-            ("rows_memblend_fwd", false),
-            ("rows_memblend_bwd", true),
+        for (tag, branch_dtype, backward) in [
+            ("rows_memblend_fwd", ReductionIoDType::Bf16, false),
+            ("rows_memblend_bwd", ReductionIoDType::Bf16, true),
+            ("rows_memblend_f32br_fwd", ReductionIoDType::F32, false),
+            ("rows_memblend_f32br_bwd", ReductionIoDType::F32, true),
         ] {
             let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                branch_dtype,
                 kind: StreamMixKind::MemoryBlend,
                 streams: 4,
                 backward,
@@ -1303,7 +1323,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         for (tag, dim, backward) in [
             ("rows_sinkhorn_h4_i20_fwd", 4u32, false),
             ("rows_sinkhorn_h4_i20_bwd", 4u32, true),
-            ("rows_sinkhorn_h8_i20_bwd", 8u32, true),
+            ("rows_sinkhorn_h12_i20_bwd", 12u32, true),
         ] {
             let g = emit_sinkhorn_ptx(SinkhornSpec {
                 target_sm: sm,
@@ -2909,7 +2929,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             page_size: 16,
             mask: AttentionMask::SlidingWindow { window_size: 4096 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: pdl,
@@ -2928,7 +2948,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
         })
         .unwrap();
         check_clean_cubin(
-            "attn_s4_decode_split_paged_sink_cap",
+            "attn_s4_decode_split_paged_cap",
             &sp,
             sm,
             &sp.module.kernels[0].name,
@@ -2973,6 +2993,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..base_req
             },
         })
@@ -3024,6 +3045,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..base_req
             },
         })
@@ -3083,7 +3105,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             page_size: 16,
             mask: AttentionMask::Causal,
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: true,
@@ -3119,6 +3141,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 128,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..mla576_req
             },
         })

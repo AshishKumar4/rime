@@ -50,7 +50,7 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
 };
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
@@ -275,10 +275,11 @@ fn codegen_emit_gemm_ptx<'py>(
     rope_span="leading",
     rope_rows=false,
     prologue_order="norm_rope",
-    query_rope=false,
-    key_rope=false,
+    query_rope=None,
+    key_rope=None,
     keeps_prologued=false,
     deterministic=false,
+    delta_form=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -342,10 +343,11 @@ fn codegen_emit_attention_ptx<'py>(
     rope_span: &str,
     rope_rows: bool,
     prologue_order: &str,
-    query_rope: bool,
-    key_rope: bool,
+    query_rope: Option<bool>,
+    key_rope: Option<bool>,
     keeps_prologued: bool,
     deterministic: bool,
+    delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -460,7 +462,24 @@ fn codegen_emit_attention_ptx<'py>(
         "rope_norm" => true,
         other => return Err(val_err(format!("unknown attention prologue_order {other:?}"))),
     };
-    let surface = if direction == "forward" || direction == "fwd" {
+    // As `rime.attention` reads them (`stage4_families::parse_attention_edges`): a rope turns the queries, and a backward's
+    // keys too, unless told otherwise; a forward takes its keys prologued, and a backward its queries.
+    let forward = direction == "forward" || direction == "fwd";
+    let query_rope = query_rope.unwrap_or(rotation.is_some());
+    let key_rope = key_rope.unwrap_or(rotation.is_some() && !forward);
+    if rotation.is_none() && (query_rope || key_rope) {
+        return Err(val_err("query_rope and key_rope describe rope"));
+    }
+    if forward && key_rope {
+        return Err(val_err("a forward takes its keys prologued: the caller normalizes and rotates them"));
+    }
+    if !forward && (query_norm_eps.is_some() || keeps_prologued) {
+        return Err(val_err("a backward takes the prologued queries; the norm's pullback is the caller's"));
+    }
+    if gate.is_none() && (output_scale != 1.0 || keeps_ungated) {
+        return Err(val_err("output_scale and keeps_ungated describe a gate: set gate"));
+    }
+    let surface = if forward {
         let query = query_norm_eps.is_some() || query_rope;
         AttentionSurface {
             query_prologue: query.then_some(QueryPrologue {
@@ -483,6 +502,15 @@ fn codegen_emit_attention_ptx<'py>(
         "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
         "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
+    };
+    // A delta call's form, as `rime.attention` reads it: of the walk's products where a dropout's draws need them.
+    let delta_products = match (delta, delta_form, surface.dropout.is_some()) {
+        (_, None, dropout) => delta && dropout,
+        (true, Some("output"), false) => false,
+        (true, Some("output"), true) => return Err(val_err("a dropout's D takes its draws, which only the walk's products see: delta_form products")),
+        (true, Some("products"), _) => true,
+        (true, Some(other), _) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
+        (false, Some(_), _) => return Err(val_err("delta_form describes a delta call")),
     };
 
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
@@ -507,7 +535,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
+        surface: AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface },
         kv_splits,
         packed_heads,
     };
@@ -1289,6 +1317,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=4096,
+    up_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_swiglu_ptx<'py>(
@@ -1301,10 +1330,17 @@ fn codegen_emit_swiglu_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    up_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let gate_dtype = parse_io_dtype(io_dtype)?;
+    let up_dtype = match up_dtype {
+        Some(dt) => parse_io_dtype(dt)?,
+        None => gate_dtype,
+    };
     let spec = SwigluSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: gate_dtype,
+        up_dtype,
         layout: if packed {
             SwigluLayout::Packed
         } else {
@@ -1381,6 +1417,7 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    branch_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1393,15 +1430,22 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    branch_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "memory_blend" => StreamMixKind::MemoryBlend,
         "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
         other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
     };
+    let io_dt = parse_io_dtype(io_dtype)?;
+    let branch_dt = match branch_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io_dt,
+    };
     let spec = MhcStreamMixSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: io_dt,
+        branch_dtype: branch_dt,
         kind: mk,
         streams,
         backward,
@@ -2987,6 +3031,12 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     has_own=false,
     gate_activation="silu",
     norm_rounded=false,
+    gates="given",
+    gate_bound=None,
+    gate_limit_lo=None,
+    gate_limit_hi=None,
+    write_step=false,
+    gate_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -3029,9 +3079,25 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     has_own: bool,
     gate_activation: &str,
     norm_rounded: bool,
+    gates: &str,
+    gate_bound: Option<f32>,
+    gate_limit_lo: Option<f32>,
+    gate_limit_hi: Option<f32>,
+    write_step: bool,
+    gate_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
+    let gates = StepGates::from_options(
+        gates,
+        gate_bound,
+        gate_limit_lo,
+        gate_limit_hi,
+        write_step,
+        gate_dtype.map(parse_io_dtype).transpose()?,
+        io,
+    )
+    .map_err(val_err)?;
     let out = match out_dtype {
         Some(s) => parse_io_dtype(s)?,
         None => io,
@@ -3098,6 +3164,7 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         has_own,
         gate_activation,
         norm_rounded,
+        gates,
     };
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;

@@ -478,10 +478,24 @@ pub fn emit_attention_ptx(
 }
 
 /// Emits FlashAttention PTX planned for the device `facts` describe.
-pub fn emit_attention_ptx_with_facts(
+/// Emission-free Stage 4 prefill attention plan carrying legalized ISA metadata and formal ABI.
+#[derive(Debug, Clone)]
+pub struct PlannedAttentionKernel {
+    pub isa_plan: LegalizedIsaPlan,
+    pub formal_abi: crate::codegen::abi::FormalKernelAbi,
+    pub smem_bytes: u32,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub uses_tma: bool,
+    pub normalized_spec: AttentionCodegenSpec,
+}
+
+/// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
+/// without generating or verifying PTX text.
+pub fn plan_attention_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, EmitError<AttentionPlanError>> {
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
@@ -522,6 +536,9 @@ pub fn emit_attention_ptx_with_facts(
         || surface.starts_with_state() && !forward
         // A delta call makes `D` alone: a backward's walk of `dQ`'s rows, no gradient of the keys or the bias.
         || surface.delta && (forward || !surface.dq_only || surface.bias_grads)
+        // The products form is a delta call's, and a dropout's `D` takes its draws, which only the walk's products see.
+        || surface.delta_products && !surface.delta
+        || surface.delta && surface.dropout.is_some() && !surface.delta_products
         || matches!(surface.bias, Some(Bias::Band { width: 0, .. }))
         || surface.bias_grads && (forward || surface.bias.is_none())
         // A quantized call's forward alone; its rounded weights are every key's, which no dropout takes, a bound below
@@ -531,10 +548,10 @@ pub fn emit_attention_ptx_with_facts(
             let bound = f32::from_bits(rounds.bound);
             surface.dropout.is_some() || !(bound.is_finite() && bound >= 1.0) || !rounds.codes_exact_in(spec.dtype)
         })
-        // A gate is a whole forward's (a split call's merge takes it) or its delta call's; its scale is finite. A dropout's
-        // delta call walks the output gradient through the gate that a gated delta call returns.
+        // A gate is a whole forward's (a split call's merge takes it) or its output-form delta call's; its scale is finite.
+        // A products-form delta walks the output gradient through the gate that a gated delta call returns.
         || surface.gate.is_some_and(|gate| {
-            !(forward && !spec.writes_partials() || surface.delta && surface.dropout.is_none())
+            !(forward && !spec.writes_partials() || surface.delta && !surface.delta_products)
                 || gate.keeps_ungated && !forward
                 || !f32::from_bits(gate.scale).is_finite()
         })
@@ -550,6 +567,14 @@ pub fn emit_attention_ptx_with_facts(
             forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
         })
         || surface.deterministic && forward
+        // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
+        // gradient that CTAs of several rows, heads or key tiles share has no order.
+        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
+        // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
+        || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
+        // The gate's, the query prologue's and the delta pass's loads and stores are of 16-bit elements.
+        || spec.dtype.element_bits() == 8
+            && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.delta || surface.rope_pullback.is_some())
         // A cache of codes takes them into queries of 16 bits, block scales in whole blocks of 32 columns, and scales of no
         // other quantized form.
         || surface.codes().is_some_and(|codes| {
@@ -570,50 +595,133 @@ pub fn emit_attention_ptx_with_facts(
     } else {
         spec.swizzle
     };
-    let spec = &AttentionCodegenSpec { stages: spec.stages.min(spec.most_tiles()), swizzle, ..spec.clone() };
-    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
+    let normalized_spec = AttentionCodegenSpec {
+        stages: spec.stages.min(spec.most_tiles()),
+        swizzle,
+        ..spec.clone()
+    };
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq)
+        && normalized_spec.cluster_ctas > 1
+    {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
-                ctas: spec.cluster_ctas,
+                ctas: normalized_spec.cluster_ctas,
                 max: 1,
             },
         )
         .into());
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
-        spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
+        normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
     // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
     // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(spec.direction, AttentionDirection::Forward)
+        && matches!(normalized_spec.direction, AttentionDirection::Forward)
     {
-        align_up(spec.block_kv, spec.dtype.tcgen05_k())
+        align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
     } else {
-        spec.block_kv
+        normalized_spec.block_kv
     };
     let pv_req = IsaRequest {
-        tile_n: spec.value_dim,
+        tile_n: normalized_spec.value_dim,
         tile_k: pv_k,
         ..req
     };
     legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
-    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) {
-        for width in [spec.head_dim, spec.value_dim] {
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
+        for width in [normalized_spec.head_dim, normalized_spec.value_dim] {
             let dk_dv_req = IsaRequest {
-                tile_m: spec.block_kv,
+                tile_m: normalized_spec.block_kv,
                 tile_n: width,
-                tile_k: spec.block_q,
+                tile_k: normalized_spec.block_q,
                 ..req
             };
-            legalize_nvidia_request_with_facts(dk_dv_req, facts).map_err(AttentionPlanError::Legalize)?;
+            legalize_nvidia_request_with_facts(dk_dv_req, facts)
+                .map_err(AttentionPlanError::Legalize)?;
         }
     }
+    // A delta call of the output form makes `D` from `O` on a 128-thread non-TMA forward-shaped grid.
+    if normalized_spec.surface.delta && !normalized_spec.delta_walks() {
+        use crate::codegen::abi::GridDimRule;
 
-    // A delta call without a dropout forms `D` from `O`; with one, the backward's own walk does (`bwd`).
-    if spec.surface.delta && spec.surface.dropout.is_none() {
-        return emit_attention_delta_ptx(spec, facts);
+        let (family, _) = normalized_spec.tile_family().map_err(AttentionPlanError::Legalize)?;
+        let (delta_smem, delta_tmem) = bwd::attention_delta_resources(&normalized_spec, family);
+        let delta_req = IsaRequest {
+            target_sm: normalized_spec.target_sm,
+            mma_dtype: normalized_spec.dtype,
+            tile_m: normalized_spec.block_q,
+            tile_n: normalized_spec.block_kv.min(normalized_spec.block_q),
+            tile_k: normalized_spec.value_dim,
+            stages: 1,
+            smem_bytes: delta_smem,
+            tmem_columns: delta_tmem,
+            threads_per_block: 128,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_tma: false,
+            uses_mma: true,
+            uses_cta_group_2: false,
+            uses_clc: false,
+            uses_pdl: normalized_spec.uses_pdl,
+        };
+        let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
+            .map_err(AttentionPlanError::Legalize)?;
+        let mut formal_abi =
+            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, 128, false)
+                .map_err(EmitError::<AttentionPlanError>::Internal)?;
+        let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
+            normalized_spec.surface.heads
+        } else {
+            1
+        };
+        formal_abi.grid_rules = [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: normalized_spec.block_q, mul: 1 },
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(heads),
+        ];
+        return Ok(PlannedAttentionKernel {
+            isa_plan: delta_plan,
+            formal_abi,
+            smem_bytes: delta_smem,
+            tmem_columns: delta_tmem,
+            threads_per_block: 128,
+            uses_tma: false,
+            normalized_spec,
+        });
     }
+    let formal_abi = build_attention_formal_abi(
+        &normalized_spec,
+        &plan,
+        smem_bytes,
+        threads_per_block,
+        uses_tma,
+    )
+    .map_err(EmitError::<AttentionPlanError>::Internal)?;
+    Ok(PlannedAttentionKernel {
+        isa_plan: plan,
+        formal_abi,
+        smem_bytes,
+        tmem_columns,
+        threads_per_block,
+        uses_tma,
+        normalized_spec,
+    })
+}
+
+pub fn emit_attention_ptx_with_facts(
+    spec: &AttentionCodegenSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_attention_with_facts(spec, facts)?;
+    // A delta call of the output form makes `D` from `O`; of the products form, the backward's own walk does (`bwd`).
+    if planned.normalized_spec.surface.delta && !planned.normalized_spec.delta_walks() {
+        return emit_attention_delta_ptx(planned, facts);
+    }
+    let spec = &planned.normalized_spec;
+    let plan = planned.isa_plan;
+    let tmem_columns = planned.tmem_columns;
+    let threads_per_block = planned.threads_per_block;
     let kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             build_blackwell_tcgen05_attn_kernel(spec, &plan, tmem_columns, threads_per_block)
@@ -641,19 +749,11 @@ pub fn emit_attention_ptx_with_facts(
         }
     };
 
-    let formal_abi = build_attention_formal_abi(
-        spec,
-        &plan,
-        smem_bytes,
-        threads_per_block,
-        uses_tma,
-    )
-    .map_err(EmitError::<AttentionPlanError>::Internal)?;
     let emitter = match spec.direction {
         AttentionDirection::Forward => Emitter::AttentionForward,
         AttentionDirection::BackwardDkvDq => Emitter::AttentionBackward,
     };
-    certify_kernel(emitter, facts, plan, tmem_columns, kernel, formal_abi)
+    certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
 /// Emits a delta call without a dropout (`AttentionSurface::delta`): each query row's `D = rowsum(dO ∘ O)` by the
@@ -661,41 +761,23 @@ pub fn emit_attention_ptx_with_facts(
 /// has `D` bitwise that key's `dP`. It takes the backward's operands as a delta call lays them, by pointer, and walks the
 /// queries a tile at a time, as a forward's grid.
 fn emit_attention_delta_ptx(
-    spec: &AttentionCodegenSpec,
+    planned: PlannedAttentionKernel,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    use crate::codegen::abi::GridDimRule;
-
+    let spec = &planned.normalized_spec;
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let (kernel, smem_bytes, tmem_columns) = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
-    let req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.dtype,
-        tile_m: spec.block_q,
-        tile_n: spec.block_kv.min(spec.block_q),
-        tile_k: spec.value_dim,
-        stages: 1,
-        smem_bytes,
+    let (kernel, smem_bytes, tmem_columns) =
+        bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
+    debug_assert_eq!(smem_bytes, planned.smem_bytes);
+    debug_assert_eq!(tmem_columns, planned.tmem_columns);
+    certify_kernel(
+        Emitter::AttentionBackward,
+        facts,
+        planned.isa_plan,
         tmem_columns,
-        threads_per_block: 128,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: true,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: spec.uses_pdl,
-    };
-    let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
-    let mut formal_abi = build_attention_formal_abi(spec, &plan, smem_bytes, 128, false)
-        .map_err(EmitError::<AttentionPlanError>::Internal)?;
-    let heads = if spec.surface.layout == AttentionLayout::Bshd { spec.surface.heads } else { 1 };
-    formal_abi.grid_rules = [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: spec.block_q, mul: 1 },
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::Fixed(heads),
-    ];
-    certify_kernel(Emitter::AttentionBackward, facts, plan, tmem_columns, kernel, formal_abi)
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 fn build_attention_formal_abi(
@@ -805,8 +887,8 @@ fn build_attention_formal_abi(
     let keys_by_tma = uses_tma && !spec.gathers_keys();
     let mut roles = vec![if uses_tma { Role::TmaInput(q) } else { Role::DeviceArg(q) }];
     roles.extend([k, v].map(|arg| if keys_by_tma { Role::TmaInput(arg) } else { Role::DeviceArg(arg) }));
-    // A fill's statistics carry the part of `log2(l)` the rounded LSE lost (`lse_tail`), beside it.
-    let tail = usize::from(surface.fill);
+    // Final statistics carry the part of `log2(l)` the rounded LSE lost (`lse_tail`), beside it.
+    let tail = usize::from(spec.keeps_tail());
     let (mut rets, mut aliases) = if forward {
         roles.extend([Role::DeviceRet(0), Role::DeviceRet(1)]);
         // Split, the partials of each flattened head, query and part (`[BH, Sq, splits(, Dv)]`); a cache's whole call
@@ -814,11 +896,10 @@ fn build_attention_formal_abi(
         let mut rets = if spec.writes_partials() {
             let bh = if tokens { Dim::MulDivArgDim { arg: q, dim: 0, mul: heads16, div: 1 } } else { Dim::EqArgDim { arg: q, dim: 0 } };
             let parts = Dim::Fixed(spec.kv_splits);
-            // The partials' columns are the values' (their last), or the keys' leading ones.
-            let columns = if surface.values_in_key {
-                Dim::Fixed(spec.value_dim)
-            } else {
-                Dim::EqArgDim { arg: v, dim: if tokens || !own_rows { 3 } else { 2 } }
+            // The partials' columns are the values' (their last axis, whatever their layout), or the keys' leading ones.
+            let columns = match args[usize::from(v)].rank {
+                Some(rank) if !surface.values_in_key => Dim::EqArgDim { arg: v, dim: rank - 1 },
+                _ => Dim::Fixed(spec.value_dim),
             };
             vec![
                 buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts, columns], None),
@@ -829,7 +910,7 @@ fn build_attention_formal_abi(
         } else {
             vec![out_rows(f32_mask, spec.value_dim), stats]
         };
-        if surface.fill {
+        if spec.keeps_tail() {
             roles.push(Role::DeviceRet(2));
             rets.push(stats);
         }
@@ -846,10 +927,11 @@ fn build_attention_formal_abi(
     } else {
         let d_out = args.len() as u8;
         args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)));
-        args.extend(std::iter::repeat_n(stats, 2 + tail));
-        // A delta call passes `O` where `D` lies and the other terms where `dQ`'s zeros do, into which `D` adds up.
-        if surface.delta {
-            args[d_out as usize + 2 + tail] = out_rows(f32_mask, spec.value_dim);
+        args.extend(std::iter::repeat_n(stats, 1 + tail));
+        // `D`; an output-form delta call passes `O` there, and a products-form one nothing. A delta call passes the other
+        // terms where `dQ`'s zeros lie, into which `D` adds up.
+        if !spec.delta_walks() {
+            args.push(if surface.delta { out_rows(f32_mask, spec.value_dim) } else { stats });
         }
         let dq_init = args.len() as u8;
         args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
@@ -1092,14 +1174,15 @@ fn build_attention_formal_abi(
         let [inner, _, rows, ..] = head_rows.box_dim;
         Ok::<_, String>(crate::codegen::abi::FormalTmaExpectation { box_dim: [inner, spec.packed_heads, rows, 1, 1], ..head_rows })
     };
-    let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| {
-        if pages.is_some_and(|pages| pages.head_major) {
+    let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| match pages {
+        Some(Pages { head_major: true, .. }) => {
             let page_rows = derive_expected_tma_spec(param, 3, rows, inner, spec.dtype, swizzle)?;
             let [inner, rows, ..] = page_rows.box_dim;
             Ok(crate::codegen::abi::FormalTmaExpectation { rank: 4, box_dim: [inner, rows, 1, 1, 1], ..page_rows })
-        } else {
-            map(param, rows, inner, swizzle)
         }
+        // A page-major pool `[P, size, Hkv, W]` lies as `[B, S, H, W]` rows do, whatever the queries' layout.
+        Some(_) => derive_expected_head_tma_spec(param, rows, inner, spec.dtype, swizzle),
+        None => map(param, rows, inner, swizzle),
     };
     let mut tma_expectations = Vec::new();
     if uses_tma {
@@ -1198,7 +1281,7 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
         AttentionDirection::Forward => {
             params.push(PtxParam { name: "ptr_o".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.surface.fill {
+            if spec.keeps_tail() {
                 params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             if spec.surface.gate.is_some_and(|gate| gate.keeps_ungated) {
@@ -1215,10 +1298,12 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
                 params.push(PtxParam { name: "ptr_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.surface.fill {
+            if spec.keeps_tail() {
                 params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            if !spec.delta_walks() {
+                params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
             params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             if !spec.surface.dq_only {
                 params.push(PtxParam { name: "ptr_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1745,12 +1830,18 @@ fn emit_lse_store_regs(
     emit_stats_offset(body, spec, row);
     body.push("add.u64 %rd_lse, %rd_lse, %rd_off;".into());
     body.push("st.global.f32 [%rd_lse], %f_lse;".into());
-    // What of `log2(l)` the rounded LSE lost: all of it where a fill's logit is so large that `m + log2(l)` rounds to
-    // `m` (`m` and the LSE subtract exactly, being that close).
-    if spec.surface.fill {
+    // What of `m + log2(l)` the rounded LSE lost, exactly (Knuth's two-sum, whichever is larger): `ulp(lse)` of `log2(l)`
+    // where the peak is large (2^-18 at 46), and all of it where a fill's logit is so large that the sum rounds to `m`.
+    // A row of no keys has none.
+    if spec.keeps_tail() {
         body.extend([
             format!("sub.f32 %f_lse_tail, %f_lse, {m_reg};"),
+            "sub.f32 %f_lse_ta, %f_lse, %f_lse_tail;".into(),
+            format!("sub.f32 %f_lse_ta, {m_reg}, %f_lse_ta;"),
             "sub.f32 %f_lse_tail, %f_log_l, %f_lse_tail;".into(),
+            "add.f32 %f_lse_tail, %f_lse_ta, %f_lse_tail;".into(),
+            "testp.finite.f32 %p_lse_tf, %f_lse;".into(),
+            "selp.f32 %f_lse_tail, %f_lse_tail, 0f00000000, %p_lse_tf;".into(),
             "ld.param.u64 %rd_lse, [ptr_lse_tail];".into(),
             "cvta.to.global.u64 %rd_lse, %rd_lse;".into(),
             "add.u64 %rd_lse, %rd_lse, %rd_off;".into(),
@@ -2817,7 +2908,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         body.extend([format!("mad.lo.u32 %r_pl_local, %r_g, {rows}, %r_local_q;"), format!("add.u32 %r_pl_tile, %r_smem32, {q_off};")]);
         let tile = surface::QueryTile::Atoms { pitch: local_q, swizzle: spec.swizzle };
-        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%p_active_warp"), "SM");
+        // The tile's row, and the block's (`%r_q_r0`), the second CTA's of a pair past the first's.
+        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%r_q_r0", "%p_active_warp"), "SM");
         body.extend([
             "fence.proxy.async.shared::cta;".into(),
             "bar.warp.sync 0xffffffff;".into(),
@@ -3633,7 +3725,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("add.u32 %r_pl_tile, %r_smem32, {q_off};"),
         ]);
         let tile = surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle };
-        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%p_pl_act"), "H");
+        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%r_pl_local", "%p_pl_act"), "H");
         body.extend(["fence.proxy.async.shared::cta;".into(), format!("bar.sync 1, {};", 128 * consumers)]);
     }
     // Consumer warpgroup row coordinates: wgmma Table-139 (`warp = (tid - 128) >> 5`, `group = lane >> 2`),
@@ -4235,7 +4327,7 @@ fn build_mma_sync_attn_kernel(
             if spec.surface.query_prologue.is_some() {
                 body.push(format!("setp.lt.u32 %p_pl_act, %r_tid, {};", spec.block_q));
                 let tile = if uses_tma { surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle } } else { surface::QueryTile::Rows };
-                surface::emit_query_prologue(body, spec, ("%r_q_addr", tile), ("%r_tid", "%p_pl_act"), "MS");
+                surface::emit_query_prologue(body, spec, ("%r_q_addr", tile), ("%r_tid", "%r_tid", "%p_pl_act"), "MS");
                 body.push("bar.sync 0;".into());
             }
             body.push("L_QUERIES_HERE:".into());
@@ -4386,6 +4478,14 @@ fn build_mma_sync_attn_kernel(
     await_queries(&mut body, "LAST");
     if !uses_tma {
         body.push("cp.async.wait_group 0;".into());
+    }
+    // A tile of queries no key reaches still keeps `Q'`, which the first step's prologue would have written.
+    if spec.surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
+        body.extend(["setp.ne.u32 %p_done, %r_kv_tiles, 0;".into(), "@%p_done bra L_PL_WALKED;".into(), "bar.sync 0;".into()]);
+        body.push(format!("setp.lt.u32 %p_pl_act, %r_tid, {};", spec.block_q));
+        let tile = if uses_tma { surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle } } else { surface::QueryTile::Rows };
+        surface::emit_query_prologue(&mut body, spec, ("%r_q_addr", tile), ("%r_tid", "%r_tid", "%p_pl_act"), "ME");
+        body.push("L_PL_WALKED:".into());
     }
     emit_two_row_o_epilogue(&mut body, spec, o_n_tiles, "L_MMA");
     body.push("bar.sync 0;".into());
@@ -4967,7 +5067,7 @@ mod tests {
             page_size: 16,
             mask: AttentionMask::SlidingWindow { window_size: 4096 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: true,
@@ -4979,6 +5079,10 @@ mod tests {
             staged_key_bytes: 0,
         };
         let p_dec = derive_attention_plan(dec_req, b300).unwrap();
+        // A split call's sinks join at its merge, on the forward and the vector kernels alike.
+        for planned in [derive_attention_plan, derive_vector_decode_plan] {
+            assert_eq!(planned(AttentionPlanRequest { has_sinks: true, ..dec_req }, b300).unwrap_err(), AttentionPlanError::InvalidSplitCount);
+        }
         assert_eq!(p_dec.gqa_ratio, 8);
         assert!(p_dec.gqa_packed_q);
         assert!(p_dec.kv_splits >= 8);
@@ -5167,6 +5271,7 @@ mod tests {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 uses_pdl: pdl,
                 ..dec_req
             };
@@ -5189,6 +5294,7 @@ mod tests {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 uses_pdl: pdl,
                 ..dec_req
             };
@@ -5490,7 +5596,7 @@ mod tests {
             page_size: page_size as u32,
             mask: AttentionMask::SlidingWindow { window_size: 6 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: true,
             uses_pdl: false,
@@ -5508,10 +5614,11 @@ mod tests {
             kv_head_major_pages: false,
         })
         .unwrap();
-        let merge_k = emit_decode_merge_ptx(merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeMerge,
-                ..dec_req
-            }))
+        // The merge folds the heads' sinks after the parts.
+        let merge_k = emit_decode_merge_ptx(DecodeMergeSpec {
+            sinks: Some(Sinks::Head),
+            ..merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest { kind: AttentionScheduleKind::DecodeMerge, ..dec_req })
+        })
         .unwrap();
 
         let q: Vec<f32> = (0..batch * sq * hq * dqk)
@@ -5544,9 +5651,8 @@ mod tests {
                 ("p_v", ParamVal::Buf(2)),
                 ("p_kv_lens", ParamVal::Buf(3)),
                 ("p_page_table", ParamVal::Buf(4)),
-                ("p_sinks", ParamVal::Buf(5)),
-                ("p_po", ParamVal::Buf(6)),
-                ("p_plse", ParamVal::Buf(7)),
+                ("p_po", ParamVal::Buf(5)),
+                ("p_plse", ParamVal::Buf(6)),
                 ("p_batch", ParamVal::U32(batch as u32)),
                 ("p_seq_q", ParamVal::U32(sq as u32)),
                 ("p_kv_stride", ParamVal::U32(page_size as u32)),
@@ -5561,7 +5667,6 @@ mod tests {
                 f32_bytes(&v_pages),
                 s32_bytes(&kv_lens),
                 s32_bytes(&page_table),
-                f32_bytes(&sinks),
                 vec![0u8; batch * hq * sq * splits * dv * 4],
                 vec![0u8; batch * hq * sq * splits * 4],
             ],
@@ -5577,14 +5682,16 @@ mod tests {
                 ("p_plse", ParamVal::Buf(1)),
                 ("p_out", ParamVal::Buf(2)),
                 ("p_lse", ParamVal::Buf(3)),
+                ("p_sinks", ParamVal::Buf(4)),
                 ("p_bh", ParamVal::U32((batch * hq) as u32)),
                 ("p_seq_q", ParamVal::U32(sq as u32)),
             ],
             vec![
+                split_res.buffers[5].clone(),
                 split_res.buffers[6].clone(),
-                split_res.buffers[7].clone(),
                 vec![0u8; batch * hq * sq * dv * 4],
                 vec![0u8; batch * hq * sq * 4],
+                f32_bytes(&sinks),
             ],
         );
         let dec_out = read_f32s(&merge_res.buffers[2]);
@@ -6126,11 +6233,16 @@ mod tests {
         }
         let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
         nan_plse[0] = 1.0;
+        let plain = emit_decode_merge_ptx(merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeMerge,
+            ..dec_req
+        }))
+        .unwrap();
         let nan_mrg = run_ptx_grid(
-            &merge_k.ptx_text,
+            &plain.ptx_text,
             [(batch * hq) as u32, sq as u32],
-            merge_k.threads_per_block,
-            merge_k.smem_bytes,
+            plain.threads_per_block,
+            plain.smem_bytes,
             &[
                 ("p_po", ParamVal::Buf(0)),
                 ("p_plse", ParamVal::Buf(1)),
@@ -6539,8 +6651,8 @@ mod tests {
             }
         }
 
-        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32, on the forward and the merge after it;
-        //    tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
+        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32 on the forward, whose merge walks no keys and
+        //    takes the split's parts whatever its tile; tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
         {
             let facts103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             for kind in [
@@ -6548,35 +6660,37 @@ mod tests {
                 AttentionScheduleKind::DecodeDirect,
                 AttentionScheduleKind::DecodeMerge,
             ] {
-                let p = derive_attention_plan(
-                    AttentionPlanRequest {
-                        kind,
-                        dtype: MmaDType::Bf16,
-                        batch: 1,
-                        seq_q: 1,
-                        seq_kv: 384,
-                        num_q_heads: 32,
-                        num_kv_heads: 4,
-                        head_dim: 128,
-                        value_dim: 128,
-                        page_size: 96,
-                        mask: AttentionMask::Full,
-                        softcap: false,
-                        has_sinks: false,
-                        has_doc_ids: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        requested_block_q: 0,
-                        requested_block_kv: 0,
-                        requested_stages: 0,
-                        requested_splits: 0,
-                        keeps_probabilities: false,
-                        staged_key_bytes: 0,
-                    },
-                    facts103,
-                )
-                .unwrap();
-                assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+                let request = AttentionPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 1,
+                    seq_kv: 384,
+                    num_q_heads: 32,
+                    num_kv_heads: 4,
+                    head_dim: 128,
+                    value_dim: 128,
+                    page_size: 96,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                    keeps_probabilities: false,
+                    staged_key_bytes: 0,
+                };
+                let p = derive_attention_plan(request, facts103).unwrap();
+                if kind == AttentionScheduleKind::DecodeMerge {
+                    let split = derive_attention_plan(AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..request }, facts103).unwrap();
+                    assert_eq!((p.block_kv, p.kv_splits), (1, split.kv_splits));
+                } else {
+                    assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+                }
             }
             let tight = NvidiaTargetFacts { max_smem_bytes: 49_152, ..facts103 };
             for req_bq in [0u32, 64] {
