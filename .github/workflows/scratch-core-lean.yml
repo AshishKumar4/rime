@@ -1,0 +1,56 @@
+name: Core lean extract
+on:
+  push:
+    branches: ["scratch/rime-core-lean"]
+permissions:
+  contents: read
+concurrency:
+  group: core-lean
+  cancel-in-progress: true
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/aeneas-*
+            ~/.cache/dew/verify/elan
+            ~/.cache/dew/verify/lake-packages
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+            rust/lean/.lake/build
+          key: rime-lean-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-lean-
+      - name: Install OCaml build dependencies when Aeneas is not cached
+        run: |
+          set -euo pipefail
+          if ! compgen -G "$HOME/.cache/dew/verify/aeneas-build-*/aeneas" >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
+          fi
+      - name: Extract and build Lean
+        id: lean
+        run: |
+          set +e
+          sh tools/aeneas_lean.sh --write
+          rc=$?
+          git diff rust/lean/Generated > lean-gen.patch
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lean-gen-patch
+          path: lean-gen.patch
+          retention-days: 1
+      - name: Fail if Lean build failed
+        if: steps.lean.outputs.rc != '0'
+        run: exit ${{ steps.lean.outputs.rc }}
