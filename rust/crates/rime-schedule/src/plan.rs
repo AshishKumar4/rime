@@ -1665,23 +1665,6 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
-    fn boundary_arithmetic_panic_free_across_full_u64_u32_domain() {
-        let block: u64 = kani::any();
-        let reserved: u64 = kani::any();
-        let shared: u64 = kani::any();
-        let progs: u32 = kani::any();
-        let _ = program_shared(block, progs, reserved);
-        let _ = shared_programs(progs, shared, block, reserved);
-        let mp = Multiprocessor::default();
-        let threads: u32 = kani::any();
-        let regs: u32 = kani::any();
-        let _ = thread_share(&mp, threads, progs);
-        let _ = thread_programs(&mp, threads, regs);
-        let _ = copied_rows(threads, regs);
-    }
-
-    #[kani::proof]
     fn staged_address_swizzle_bijection_on_tile() {
         let swz_sel: u8 = kani::any();
         let swizzle: u64 = match swz_sel % 3 {

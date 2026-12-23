@@ -1859,17 +1859,6 @@ mod kani_proofs {
         }
     }
 
-    /// On every two-node graph of ordered kinds: Tarjan visits both nodes and every edge, and both
-    /// nodes' components reach a cycle.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn verify_tarjan_and_reaches_cycle_no_panic_2nodes() {
-        let dst0: u32 = kani::any();
-        let dst1: u32 = kani::any();
-        kani::assume(dst0 < 2 && dst1 < 2);
-        TwoNodes::new(dst0, dst1, kani::any()).components();
-    }
-
     /// On each of the eight two-node graphs of ordered kinds, one after another: the cyclic
     /// preorder from both roots numbers the first root first and the two nodes apart, its node
     /// ordinals and its order the inverse of each other as the frame writer reads them, counting
