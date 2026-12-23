@@ -638,16 +638,21 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => {
                 out.push(4);
                 out.push(io_dtype_to_u8(spec.io_dtype));
-                out.push(io_dtype_to_u8(spec.branch_dtype));
                 out.push(match spec.kind {
                     StreamMixKind::MemoryBlend => 0,
                     StreamMixKind::MhcResidualMix => 1,
                 });
-                let flags: u8 = u8::from(spec.backward) | (u8::from(spec.uses_pdl) << 1);
+                let mixed_br = spec.branch_dtype != spec.io_dtype;
+                let flags: u8 = u8::from(spec.backward)
+                    | (u8::from(spec.uses_pdl) << 1)
+                    | (u8::from(mixed_br) << 2);
                 out.push(flags);
                 push_u32(&mut out, spec.streams);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+                if mixed_br {
+                    out.push(io_dtype_to_u8(spec.branch_dtype));
+                }
             }
             Self::Sinkhorn { spec, eps_bits } => {
                 out.push(5);
@@ -972,19 +977,30 @@ impl Stage4RowsPlan {
             }
             4 => {
                 let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-                let branch_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let kind = match cur.read_u8()? {
                     0 => StreamMixKind::MemoryBlend,
                     1 => StreamMixKind::MhcResidualMix,
                     v => return Err(XlaError::Wire(format!("unknown StreamMixKind {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 2) != 0 {
+                if (flags >> 3) != 0 {
                     return Err(XlaError::Wire(format!("unknown MhcStreamMix flags {flags:#x}")));
                 }
                 let streams = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
+                let branch_dtype = if (flags & (1 << 2)) != 0 {
+                    let dt = io_dtype_from_u8(cur.read_u8()?)?;
+                    if dt == io_dtype {
+                        return Err(XlaError::Wire(
+                            "non-canonical MhcStreamMix mixed branch flag with equal branch_dtype"
+                                .into(),
+                        ));
+                    }
+                    dt
+                } else {
+                    io_dtype
+                };
                 Self::MhcStreamMix {
                     spec: MhcStreamMixSpec {
                         target_sm,

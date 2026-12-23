@@ -3001,7 +3001,7 @@ mod tests {
             sk12_fwd.threads_per_block,
             sk12_fwd.smem_bytes,
             &[
-                ("p_in", ParamVal::Buf(0)),
+                ("p_logits", ParamVal::Buf(0)),
                 ("p_out", ParamVal::Buf(1)),
                 ("p_rows", ParamVal::U32(1)),
                 ("p_eps", ParamVal::F32(1e-6)),
