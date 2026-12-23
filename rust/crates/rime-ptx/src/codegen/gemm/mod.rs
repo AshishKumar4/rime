@@ -7714,6 +7714,119 @@ mod tests {
     }
 
     #[test]
+    fn a_dense_mma_sync_gemm_makes_both_fragments_through_programs_behavioral_ptx_eval() {
+        use crate::codegen::hooks::{Binary, Bits, Builder, Convert, Dtype, Index, Kind};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_to_f32, e4m3fn_to_f32, f32_bytes, f32_to_bf16, f32_to_e4m3fn_satfinite, read_f32s,
+            run_ptx_grid,
+        };
+
+        // A lying as E4M3 bytes read as twice itself; B packed one sign bit a depth, five words to 128 depths (a
+        // spare word each group, so a 64-deep step's row is 20 bytes and the second group's starts unaligned), each
+        // bit +1 or -1 times its N row's scale: both fragments made through their programs, on an A100.
+        let doubled = {
+            let mut b = Builder::new(1);
+            let lane = b.lane(0).unwrap();
+            let two = b.constant(2.0).unwrap();
+            let made = b.binary(Binary::Mul, lane, two).unwrap();
+            b.output(made, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let signs = {
+            let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+            let code = b.lane(0).unwrap();
+            let one = b.integer(1).unwrap();
+            let negative = b.bits(Bits::Xor, code, one).unwrap();
+            let thirty_one = b.integer(31).unwrap();
+            let sign = b.bits(Bits::Shl, negative, thirty_one).unwrap();
+            let unit = b.integer(0x3F80_0000).unwrap();
+            let bits = b.bits(Bits::Or, sign, unit).unwrap();
+            let value = b.convert(Convert::FromBits, bits).unwrap();
+            let scale = b.side(Dtype::F32, Index::ROW).unwrap();
+            let scaled = b.binary(Binary::Mul, value, scale).unwrap();
+            b.output(scaled, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let packing = Packing { group: 128, words: 5, planes: [Some(Plane { bits: 1, words: 1, offset: 0 }), None] };
+        let (m, n, k) = (40usize, 24usize, 512usize);
+        let mut req = base_stage4_req();
+        req.m = m as u32;
+        req.n = n as u32;
+        req.k = k as u32;
+        req.output_dtype = GemmOutputDType::F32;
+        req.persistent = false;
+        req.uses_pdl = false;
+        req.requested_tile_m = 64;
+        req.requested_tile_n = 32;
+        req.requested_tile_k = 64;
+        let kernel = emit_stage4_gemm_ptx_hooked(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm80,
+                req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
+            Hooks {
+                a: Some(Read { stored: Stored::Elements(MmaDType::F8E4M3), program: &doubled }),
+                b: Some(Read { stored: Stored::Packed(packing), program: &signs }),
+                ..Hooks::default()
+            },
+        )
+        .unwrap();
+        let codes: Vec<u8> = (0..m * k).map(|i| f32_to_e4m3fn_satfinite(((i * 7 + 2) % 13) as f32 - 6.0)).collect();
+        let sign = |row: usize, depth: usize| (row * 5 + depth * 3 + depth / 7) % 2 == 1;
+        let mut words = vec![0_u32; n * (k / 128) * 5];
+        for row in 0..n {
+            for depth in 0..k {
+                if sign(row, depth) {
+                    let (group, within) = (depth / 128, depth % 128);
+                    words[(row * (k / 128) + group) * 5 + within / 32] |= 1 << (within % 32);
+                }
+            }
+        }
+        let scales: Vec<f32> = (0..n).map(|row| 0.5 + row as f32 * 0.25).collect();
+        // One 64 x 32 tile holds the whole product.
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [1, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_hook_b0", ParamVal::Buf(3)),
+            ],
+            vec![
+                codes.clone(),
+                words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                f32_bytes(&vec![999.0; m * n]),
+                f32_bytes(&scales),
+            ],
+        );
+        let out = read_f32s(&res.buffers[2]);
+        for r in 0..m {
+            for c in 0..n {
+                let want: f64 = (0..k)
+                    .map(|depth| {
+                        let x = bf16_to_f32(f32_to_bf16(2.0 * e4m3fn_to_f32(codes[r * k + depth])));
+                        let w = bf16_to_f32(f32_to_bf16(if sign(c, depth) { scales[c] } else { -scales[c] }));
+                        f64::from(x) * f64::from(w)
+                    })
+                    .sum();
+                let got = f64::from(out[r * n + c]);
+                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
+            }
+        }
+    }
+
+    #[test]
     fn a_grouped_gemm_multiplies_a_banks_matrices_from_its_first_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{

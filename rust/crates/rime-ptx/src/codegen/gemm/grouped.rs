@@ -1706,15 +1706,15 @@ fn build_gmm_mma_sync(
     // copies, element by element, through their programs (`staging::emit_read_fragment`).
     let a_raw_bytes =
         a_read.map_or(0, |read| raw_slot_bytes(read.stored.raw(), req.dtype, tile_m, tile_k).unwrap_or(0));
-    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, tile_k, (0, a_bytes + b_bytes)));
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, (tile_m, tile_k), (0, a_bytes + b_bytes)));
     let b_tile =
-        b_read.map(|read| ReadTile::of(read.stored, req.dtype, tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
-    let a_read_rows = if has_gather {
+        b_read.map(|read| ReadTile::of(read.stored, req.dtype, (tile_n, tile_k), (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
+    let a_row_src = if has_gather {
         TileRowSource::Gathered { base_row: "%r_arow", row_lim: "%r_gend", gather_ptr: "%rd_gath", m_src: "%r_M_src" }
     } else {
         TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_gend" }
     };
-    let b_read_rows = if is_gated {
+    let b_row_src = if is_gated {
         TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
     } else {
         TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
@@ -1790,7 +1790,7 @@ fn build_gmm_mma_sync(
                         body.push(format!("mad.lo.u32 %r_fr_first, %r_wmi, {warp_m}, {};", mi * 16));
                         emit_read_fragment(
                             body, read, tile, req.dtype, Fragment::A, (sbase, "%r_fr_first"), ks * mk,
-                            ("%r_K", "%r_kcoord"), a_read_rows, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
+                            ("%r_K", "%r_kcoord"), a_row_src, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
                             &format!("A{ks}_{mi}"),
                         );
                     } else {
@@ -1842,7 +1842,7 @@ fn build_gmm_mma_sync(
                             body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
                             emit_read_fragment(
                                 body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
-                                ("%r_K", "%r_kcoord"), b_read_rows, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
+                                ("%r_K", "%r_kcoord"), b_row_src, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
                             );
                         } else {
                             let b_in = ni * 8 * atom_bytes_w + b_sub;
@@ -1918,19 +1918,6 @@ fn build_gmm_mma_sync(
             "GM",
             |body, pk, psbase, _pbar, itag| {
                 body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
-                let a_row_src = if has_gather {
-                    TileRowSource::Gathered {
-                        base_row: "%r_arow",
-                        row_lim: "%r_gend",
-                        gather_ptr: "%rd_gath",
-                        m_src: "%r_M_src",
-                    }
-                } else {
-                    TileRowSource::Direct {
-                        base_row: "%r_arow",
-                        row_lim: "%r_gend",
-                    }
-                };
                 // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
                 if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
@@ -1955,18 +1942,6 @@ fn build_gmm_mma_sync(
                         &format!("GA_{itag}"),
                     );
                 }
-                let b_row_src = if is_gated {
-                    TileRowSource::SwigluHalves {
-                        base_out_col: "%r_bcol",
-                        ldo: "%r_ldo",
-                        warp_n,
-                    }
-                } else {
-                    TileRowSource::Direct {
-                        base_row: "%r_bcol",
-                        row_lim: "%r_N",
-                    }
-                };
                 if spec.b_kn {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
                     emit_stage_kn_b_tile_to_smem(
