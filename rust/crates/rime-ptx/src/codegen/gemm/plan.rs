@@ -2193,6 +2193,21 @@ fn gemm_grid(
     Ok((splits, active_ctas, band))
 }
 
+/// Bytes of an `mma.sync` stage's raw slot for an operand of `rows` rows lying as `raw`, whose products read `placed`
+/// elements: none where its copy's rows fit in its placed tile's (`RawOperand::row_bytes` against the placed row),
+/// its fragments made from the copy where it lies (`staging::ReadTile`).
+pub(crate) fn raw_slot_bytes(raw: RawOperand, placed: MmaDType, rows: u32, tile_k: u32) -> Result<u32, GemmPlanError> {
+    let copied = match raw.row_bytes(tile_k) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    let placed_row = match placed.checked_tile_bytes(tile_k) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    if copied <= placed_row { Ok(0) } else { raw_operand_bytes(raw, rows, tile_k) }
+}
+
 /// Bytes a stage keeps for operands staged by threads: none where TMA loads them, and grouped `tgmm` and
 /// `mma.sync` kernels put them in place at once.
 fn gemm_raw_bytes(
@@ -2206,17 +2221,11 @@ fn gemm_raw_bytes(
     if stages_rows(req, exec_family) {
         raw_stage_bytes(req, loaded, local_m, local_n, tile_k)
     } else {
-        // An operand read through its program on threads' tiles (mma.sync) lying other than as the product's
-        // elements lies in a raw slot as stored, A's then B's, copied as the other is, and is made the product's
-        // elements once the copy lands.
-        let a = match loaded.a_raw {
-            RawOperand::Elements(dtype) if dtype == req.dtype => 0,
-            raw => raw_operand_bytes(raw, local_m, tile_k)?,
-        };
-        let b = match loaded.b_raw {
-            RawOperand::Elements(dtype) if dtype == req.dtype => 0,
-            raw => raw_operand_bytes(raw, local_n, tile_k)?,
-        };
+        // An operand read through its program on threads' tiles (mma.sync) is copied as stored, as the other is,
+        // and its fragments made from the copy: in its placed tile's place where it fits there, else in a raw
+        // slot after the placed tiles, A's then B's.
+        let a = raw_slot_bytes(loaded.a_raw, req.dtype, local_m, tile_k)?;
+        let b = raw_slot_bytes(loaded.b_raw, req.dtype, local_n, tile_k)?;
         match a.checked_add(b) {
             Some(v) => Ok(v),
             None => Err(GemmPlanError::SmemBudgetExceeded),

@@ -36,12 +36,12 @@ use crate::codegen::gemm::epilogue::{
     validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, Stored, epilogue_element};
+use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, epilogue_element};
 use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
+    GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_slot_bytes,
 };
 use crate::codegen::gemm::ring::{
     build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
@@ -1703,10 +1703,8 @@ fn build_gmm_mma_sync(
     // Operands read through programs lie copied as stored (`staging::ReadTile`: in place where stored as the product's
     // elements, else in raw slots after the placed tiles, A's then B's), and the products' fragments are made from the
     // copies, element by element, through their programs (`staging::emit_read_fragment`).
-    let a_raw_bytes = a_read.map_or(0, |read| match read.stored {
-        Stored::Elements(stored) if stored == req.dtype => 0,
-        stored => raw_operand_bytes(stored.raw(), tile_m, tile_k).unwrap_or(0),
-    });
+    let a_raw_bytes =
+        a_read.map_or(0, |read| raw_slot_bytes(read.stored.raw(), req.dtype, tile_m, tile_k).unwrap_or(0));
     let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, tile_k, (0, a_bytes + b_bytes)));
     let b_tile =
         b_read.map(|read| ReadTile::of(read.stored, req.dtype, tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
