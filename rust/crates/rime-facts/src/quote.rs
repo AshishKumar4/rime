@@ -36,6 +36,13 @@ pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic:
     Ok(estimate.mu_seconds.max(physics))
 }
 
+/// What a planner ranks `launches` by among the other candidates of one decision, the lowest first: comparable within
+/// that group only, so a plan's seconds, summed or compared across decisions, are its [`quote`]. The calibration ranks
+/// by its quote.
+pub fn rank_key(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
+    quote(sku, family, launches, analytic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

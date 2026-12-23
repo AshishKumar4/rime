@@ -211,6 +211,7 @@ const DECAY_NAMES: &[&str] = &["none", "per_head", "per_key_dim"];
 const MASK_NAMES: &[&str] = &["full", "causal", "sliding_window"];
 const CONV_ORDER_NAMES: &[&str] = &["qkv", "vqk", "kqv", "qvk", "kvq", "vkq"];
 const STAGED_READOUT_NAMES: &[&str] = &["after", "before", "apart"];
+const STEP_GATES_NAMES: &[&str] = &["given", "law", "rated"];
 const GEMM_SCALE_MODES: &[&str] = &[
     "none", "unscaled", "step_scales", "step_scales_1x128", "step128",
     "mxfp8", "block_scaled_mxfp8", "nvfp4", "block_scaled_nvfp4", "mxfp8_w", "weight_only_mxfp8",
@@ -697,6 +698,11 @@ const RECURRENCE_STEP_STAGED_ATTRS: &[AttrSpec] = &[
     opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
     opt_str("conv_order", "vqk", CONV_ORDER_NAMES),
     opt_u32("key_heads", 0),
+    opt_str("gates", "given", STEP_GATES_NAMES),
+    opt_f64_none("gate_bound"),
+    opt_f64_none("gate_limit_lo"),
+    opt_f64_none("gate_limit_hi"),
+    opt_bool("write_step", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1282,8 +1288,12 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("taps_or_v"),
             opt_slot("conv_bias", "conv_width >= 2 && has_bias"),
             req_slot("state_in"),
-            opt_slot("decay", "decay != none"),
-            opt_slot("beta", "delta_rule || has_write_gate"),
+            opt_slot("decay", "decay != none && gates == given"),
+            opt_slot("gate_preact", "decay != none && gates == law"),
+            opt_slot("log_a", "decay != none && gates == law"),
+            opt_slot("gate_bias", "decay != none && gates == law"),
+            opt_slot("rate", "decay != none && gates == rated"),
+            opt_slot("beta", "(delta_rule || has_write_gate) && !write_step"),
             opt_slot("skip", "has_skip"),
             opt_slot("own", "has_own"),
             opt_slot("active", "has_active"),

@@ -49,7 +49,7 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
 };
 use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
@@ -2820,6 +2820,12 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     has_own=false,
     gate_activation="silu",
     norm_rounded=false,
+    gates="given",
+    gate_bound=None,
+    gate_limit_lo=None,
+    gate_limit_hi=None,
+    write_step=false,
+    gate_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -2862,9 +2868,25 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     has_own: bool,
     gate_activation: &str,
     norm_rounded: bool,
+    gates: &str,
+    gate_bound: Option<f32>,
+    gate_limit_lo: Option<f32>,
+    gate_limit_hi: Option<f32>,
+    write_step: bool,
+    gate_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
+    let gates = StepGates::from_options(
+        gates,
+        gate_bound,
+        gate_limit_lo,
+        gate_limit_hi,
+        write_step,
+        gate_dtype.map(parse_io_dtype).transpose()?,
+        io,
+    )
+    .map_err(val_err)?;
     let out = match out_dtype {
         Some(s) => parse_io_dtype(s)?,
         None => io,
@@ -2931,6 +2953,7 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         has_own,
         gate_activation,
         norm_rounded,
+        gates,
     };
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;
