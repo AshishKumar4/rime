@@ -1668,6 +1668,14 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
     Ok(plan_stage4_recurrence_composite_detailed(req, false)?.outcome)
 }
 
+/// The plan declining `req` where it asks for an in-place accumulator its launches alias no operand for
+/// (`output_aliases` empty), the one statement every recurrence launch plan reads; None where it plans on.
+fn inplace_declined(req: &RegionPlanRequest, output_aliases: &[OutputAlias], name: &str) -> Option<PlanResult> {
+    (req.has_inplace_accumulator && output_aliases.is_empty()).then(|| {
+        PlanResult::declined(format!("in-place state aliasing unsupported for {name} with current launch plan"))
+    })
+}
+
 pub(crate) fn plan_stage4_recurrence_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
@@ -1692,6 +1700,11 @@ pub(crate) fn plan_stage4_recurrence_composite_detailed(
             Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
         };
         walked_whole(&plan, planned.walk.formal_abi.arg_specs.len(), req.operands.len())?;
+        // Its two launches write fresh gradients, no operand aliased: an in-place request declined as any other
+        // kernel's without the alias it asks for (`inplace_declined`).
+        if let Some(declined) = inplace_declined(req, &[], plan.composite_name()) {
+            return Ok(declined);
+        }
         let bindings = plan.conv_backward_bindings(req.operands.len(), planned.scratch);
         let launch_plans: Vec<Stage4LaunchPlan<'_>> = [&planned.walk, &planned.sums]
             .into_iter()
@@ -1737,11 +1750,8 @@ pub(crate) fn plan_stage4_recurrence_composite_detailed(
             });
         }
     }
-    if req.has_inplace_accumulator && output_aliases.is_empty() {
-        return Ok(PlanResult::declined(format!(
-            "in-place state aliasing unsupported for {} with current launch plan",
-            plan.composite_name()
-        )));
+    if let Some(declined) = inplace_declined(req, &output_aliases, plan.composite_name()) {
+        return Ok(declined);
     }
     let backend_config = plan.encode()?;
     finalize_stage4_plan_abi(
@@ -2107,6 +2117,10 @@ mod tests {
         let PlanOutcome::Accepted(c_bwd_plan) = plan_region(&c_bwd_req).unwrap() else {
             panic!("expected depthwise_conv1d_bwd accepted");
         };
+        // Its launches alias no operand: an in-place request is declined, as every recurrence kernel's.
+        let mut c_bwd_inplace = c_bwd_req.clone();
+        c_bwd_inplace.has_inplace_accumulator = true;
+        assert!(matches!(plan_region(&c_bwd_inplace).unwrap(), PlanOutcome::Declined(_)));
         assert_eq!(c_bwd_plan.scratch_buffers.len(), 1);
         let c_bwd_launches = compile_planned_launches(&c_bwd_req, &c_bwd_plan);
         assert_eq!(c_bwd_launches.len(), 2);
