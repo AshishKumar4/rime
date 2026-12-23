@@ -11,7 +11,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec,
-    emit_attention_ptx,
+    Rounds, emit_attention_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -641,7 +641,7 @@ ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
         // Each form a call states beside its tiles: tokens' heads, spans of runs, ids and bits, a start of sinks or a
-        // carried state, narrower values, IEEE division.
+        // carried state, narrower values, IEEE division, a quantized call's scales and codes.
         for (form, surface) in [
             (
                 "surface",
@@ -682,6 +682,20 @@ ptxas: &Path, version: Version) -> Report {
                     heads: 8,
                     bias: Some(Bias::Separable),
                     dropout: Some(Dropout::of_rate(0.1, true, true)),
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "quantized",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                    initial: Some(InitialState::Sinks { per_query: false }),
+                    bias: Some(Bias::Key { rows: false, heads: true }),
+                    query_scales: true,
+                    key_scales: true,
+                    rounds: Some(Rounds::of(127.5)),
                     ..AttentionSurface::default()
                 },
             ),

@@ -21,7 +21,7 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
+    InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -247,6 +247,9 @@ fn codegen_emit_gemm_ptx<'py>(
     dropout=None,
     drop_queries=false,
     drop_keys=false,
+    query_scales=false,
+    key_scales=false,
+    rounds=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -289,6 +292,9 @@ fn codegen_emit_attention_ptx<'py>(
     dropout: Option<f64>,
     drop_queries: bool,
     drop_keys: bool,
+    query_scales: bool,
+    key_scales: bool,
+    rounds: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if spans.is_none() && (span_ids || span_bits) {
         return Err(val_err("span_ids and span_bits describe spans: set spans"));
@@ -344,6 +350,9 @@ fn codegen_emit_attention_ptx<'py>(
         bias_grads,
         fill,
         dropout: dropout.map(|rate| Dropout::of_rate(rate, drop_queries, drop_keys)),
+        query_scales,
+        key_scales,
+        rounds: rounds.map(Rounds::of),
     };
     let dir = match direction {
         "forward" | "fwd" => AttentionDirection::Forward,

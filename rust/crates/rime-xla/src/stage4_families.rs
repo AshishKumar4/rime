@@ -9,7 +9,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Dropout, InitialState, KeySpans, PrefillTileConfig,
-    derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
+    Rounds, derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -102,8 +102,9 @@ struct AttentionShape {
 /// What a `rime.attention` call states beyond its tiles: `layout` (`"bhsd"`, `"bshd"`), `heads`, `spans` with `runs`,
 /// `ids` and `bits`, `sinks` (`"head"`, `"query"`) or `initial` (`"carried"`, `"carried_values"`), `values` (`"key"`: the
 /// keys' leading `value_dim` columns), `accurate`, `grads` (`"dq"`), `bias` (`"key"`, `"dense"`, `"separable"`,
-/// `"band"`) with `bias_grads`, `fill` (the hidden keys' logit), and `dropout` (its rate, in `[0, 1)`) with
-/// `drop_queries` and `drop_keys` (whether the call passes the places of its queries and keys).
+/// `"band"`) with `bias_grads`, `fill` (the hidden keys' logit), `dropout` (its rate, in `[0, 1)`) with
+/// `drop_queries` and `drop_keys` (whether the call passes the places of its queries and keys), and a quantized
+/// forward's `query_scales`, `key_scales` (whether it passes them) and `rounds` (the bound of its weights' codes).
 fn parse_attention_surface(
     attrs: &mut AttrMap<'_>,
     direction: AttentionDirection,
@@ -181,6 +182,9 @@ fn parse_attention_surface(
         bias_grads,
         fill: fill.is_some(),
         dropout: rate.map(|rate| Dropout::of_rate(rate, drop_queries, drop_keys)),
+        query_scales: attrs.take_bool("query_scales", false)?,
+        key_scales: attrs.take_bool("key_scales", false)?,
+        rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -251,7 +255,8 @@ fn attention_shape(
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
 /// them), a backward's output gradient, LSE and a fill's `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
-/// dropout's seed and places, the initial state's, and a backward's zeros for the bias's gradients.
+/// dropout's seed and places, a quantized call's scales, the initial state's, and a backward's zeros for the bias's
+/// gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
     // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros.
@@ -266,6 +271,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     if let Some(dropout) = surface.dropout {
         count += 3 + usize::from(dropout.queries) + usize::from(dropout.keys);
     }
+    count += usize::from(surface.query_scales) + usize::from(surface.key_scales);
     count += match surface.initial {
         None => 0,
         Some(InitialState::Sinks { .. }) => 1,
@@ -360,7 +366,9 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
             | (u8::from(surface.dq_only) << 2)
             | (u8::from(surface.bias_grads) << 3)
             | (u8::from(surface.fill) << 4)
-            | (u8::from(surface.dropout.is_some()) << 5),
+            | (u8::from(surface.dropout.is_some()) << 5)
+            | (u8::from(surface.query_scales) << 6)
+            | (u8::from(surface.key_scales) << 7),
     );
     // The bias's form, then which of its axes are its own, then a band's width.
     let own = |rows: bool, heads: bool, queries: bool, origins: bool| {
@@ -382,6 +390,8 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
         out.extend_from_slice(&dropout.keep_above.to_le_bytes());
         out.extend_from_slice(&dropout.scale.to_le_bytes());
     }
+    // The bound of a rounded call's codes, 0 where it rounds none (no bound is 0).
+    out.extend_from_slice(&surface.rounds.map_or(0, |rounds| rounds.bound).to_le_bytes());
 }
 
 fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface, XlaError> {
@@ -406,9 +416,6 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         v => return Err(wire("initial state", v)),
     };
     let flags = cur.read_u8()?;
-    if flags >> 6 != 0 {
-        return Err(wire("surface flags", flags));
-    }
     let form = cur.read_u8()?;
     let axes = if form == 0 { 0 } else { cur.read_u8()? };
     if axes >> 4 != 0 {
@@ -436,6 +443,10 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
     } else {
         None
     };
+    let rounds = match cur.read_u32()? {
+        0 => None,
+        bound => Some(Rounds { bound }),
+    };
     Ok(AttentionSurface {
         layout,
         heads,
@@ -448,6 +459,9 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         bias_grads: flags & 8 != 0,
         fill: flags & 16 != 0,
         dropout,
+        query_scales: flags & 64 != 0,
+        key_scales: flags & 128 != 0,
+        rounds,
     })
 }
 

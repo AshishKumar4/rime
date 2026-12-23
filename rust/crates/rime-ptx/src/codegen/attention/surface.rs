@@ -78,6 +78,41 @@ impl Dropout {
     }
 }
 
+/// Probabilities rounded to codes at each row's maximum (Dew's `Hooks.rounds`, over a quantized call's codes): a first walk
+/// over the keys finds each row's largest logit, and the values take `min(round(bound * p), floor(bound))` of each
+/// probability `p` at it (rounded half to even) while the sums take `p`. `bound` holds the bits of the `f32` bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rounds {
+    pub bound: u32,
+}
+
+impl Rounds {
+    /// The rounding to codes of at most `bound`, as Dew's `f32` arithmetic takes it.
+    pub fn of(bound: f64) -> Self {
+        Self { bound: (bound as f32).to_bits() }
+    }
+
+    /// The largest code, `floor(bound)`, as `f32` bits.
+    fn top(self) -> u32 {
+        f32::from_bits(self.bound).floor().to_bits()
+    }
+
+    /// Whether every code from 0 to `floor(bound)` stays exact as `P` packs it for the product with the values, in
+    /// `dtype`: up to `2^(p + 1)` for `p` bits of mantissa.
+    pub(super) fn codes_exact_in(self, dtype: crate::codegen::ir::MmaDType) -> bool {
+        use crate::codegen::ir::MmaDType;
+        let mantissa = match dtype {
+            MmaDType::Bf16 => 7,
+            MmaDType::F16 => 10,
+            MmaDType::Tf32 => 10,
+            MmaDType::F8E4M3 => 3,
+            MmaDType::F8E5M2 => 2,
+            MmaDType::NvFp4 | MmaDType::MxFp4 => 1,
+        };
+        f32::from_bits(self.top()) <= (1u32 << (mantissa + 1)) as f32
+    }
+}
+
 /// Dew's `DROP_DOMAIN`, which the seed's first word is hashed with.
 const DROP_DOMAIN: u32 = 0x6A09_E667;
 
@@ -106,6 +141,13 @@ pub struct AttentionSurface {
     /// `m + log2(l)` rounds to `m`), and a backward takes it after the LSE: `P = 2^((s - lse) - lse_tail)`.
     pub fill: bool,
     pub dropout: Option<Dropout>,
+    /// Forward only: each logit takes its query's scale (`f32 [B, H, Sq]`) before the cap and the bias (Dew's `Scaled`,
+    /// over a quantized call's codes).
+    pub query_scales: bool,
+    /// Forward only: each logit takes its key's scale (`f32 [B, H, Skv]`), as it takes its query's.
+    pub key_scales: bool,
+    /// Forward only: the values take each row's probabilities rounded to codes at its maximum.
+    pub rounds: Option<Rounds>,
 }
 
 impl Default for AttentionSurface {
@@ -122,6 +164,9 @@ impl Default for AttentionSurface {
             bias_grads: false,
             fill: false,
             dropout: None,
+            query_scales: false,
+            key_scales: false,
+            rounds: None,
         }
     }
 }
@@ -136,6 +181,12 @@ impl AttentionSurface {
     /// the dropout, where a fill gives hidden keys probabilities or a dropout drops some, in a backward that makes `dV`.
     pub fn keeps_probabilities(&self) -> bool {
         self.bias_grads && !self.dq_only && (self.fill || self.dropout.is_some())
+    }
+
+    /// Whether the forward is a quantized call's: its operands' scales, or its probabilities rounded to codes, which a
+    /// backward does not take (Dew differentiates such a call straight through).
+    pub fn quantized(&self) -> bool {
+        self.query_scales || self.key_scales || self.rounds.is_some()
     }
 }
 
@@ -211,6 +262,12 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
         if dropout.keys {
             params.push(pointer("ptr_drop_keys"));
         }
+    }
+    if spec.surface.query_scales {
+        params.push(pointer("ptr_query_scales"));
+    }
+    if spec.surface.key_scales {
+        params.push(pointer("ptr_key_scales"));
     }
     let forward = spec.direction == AttentionDirection::Forward;
     match spec.surface.initial {
@@ -338,6 +395,22 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         b32s.extend(slots.iter().map(|slot| format!("%r_drop_w{slot}")));
         f32s.push("%f_drop".into());
         preds.push("%p_drop".into());
+    }
+    if spec.surface.query_scales {
+        f32s.extend(slots.iter().map(|slot| format!("%f_qs{slot}")));
+    }
+    if spec.surface.key_scales {
+        u64s.push("%rd_ks".into());
+        f32s.push("%f_ks".into());
+    }
+    if spec.surface.query_scales || spec.surface.key_scales {
+        preds.push("%p_sc".into());
+    }
+    if spec.surface.rounds.is_some() {
+        // The first walk's peaks, which the second's maxima start from (`emit_walk_position`).
+        f32s.extend(slots.iter().map(|slot| format!("%f_peak{slot}")));
+        b32s.extend(["%r_kv_wrap", "%r_kv_shift", "%r_walk", "%r_peak_tx"].map(String::from));
+        preds.push("%p_peak".into());
     }
     if spec.surface.spans.is_some() || spec.surface.initial.is_some() {
         preds.push("%p_sf_in".into());
@@ -724,6 +797,7 @@ fn emit_bias_head(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str
 /// (`%r_bias_o{slot}`).
 pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str) {
     emit_drop_row(body, spec, slot, q_tok);
+    emit_scale_row(body, spec, slot, q_tok);
     let Some(bias) = spec.surface.bias else {
         return;
     };
@@ -807,6 +881,97 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
         Bias::Dense { .. } | Bias::Band { .. } => {
             moved(body, &format!("%rd_dbias_row{slot}"), (&format!("%rd_bias_row{slot}"), "%rd_bias"), "%rd_dbias");
         }
+    }
+}
+
+/// Emits a quantized call's scales of row slot `slot` (query `q_tok`) of head `%r_bid_bh` (`b * H + h` in both layouts):
+/// its query's into `%f_qs{slot}`, 0 past the queries, and once the pointer to its head's keys' (`%rd_ks`).
+fn emit_scale_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str) {
+    if spec.surface.query_scales {
+        body.extend([
+            "mul.wide.u32 %rd_sf, %r_bid_bh, %r_seq_q;".into(),
+            format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+            "ld.param.u64 %rd_sf_ptr, [ptr_query_scales];".into(),
+            "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into(),
+            "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
+            format!("mov.f32 %f_qs{slot}, 0f00000000;"),
+            format!("setp.lt.u32 %p_sc, {q_tok}, %r_seq_q;"),
+            format!("@%p_sc ld.global.f32 %f_qs{slot}, [%rd_sf_ptr];"),
+        ]);
+    }
+    if spec.surface.key_scales && slot == "0" {
+        body.extend([
+            "mul.wide.u32 %rd_sf, %r_bid_bh, %r_seq_kv;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+            "ld.param.u64 %rd_ks, [ptr_key_scales];".into(),
+            "cvta.to.global.u64 %rd_ks, %rd_ks;".into(),
+            "add.u64 %rd_ks, %rd_ks, %rd_sf;".into(),
+        ]);
+    }
+}
+
+/// Emits key `kv_tok`'s scale into `%f_ks`, 0 past the keys, where a quantized call scales its keys.
+pub(super) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
+    if spec.surface.key_scales {
+        body.extend([
+            "mov.f32 %f_ks, 0f00000000;".into(),
+            format!("setp.lt.u32 %p_sc, {kv_tok}, %r_seq_kv;"),
+            format!("mul.wide.u32 %rd_sf, {kv_tok}, 4;"),
+            "add.u64 %rd_sf_ptr, %rd_ks, %rd_sf;".into(),
+            "@%p_sc ld.global.f32 %f_ks, [%rd_sf_ptr];".into(),
+        ]);
+    }
+}
+
+/// Multiplies score `s` of row slot `slot` by its query's scale and its key's (`emit_key_scale`), before the cap.
+pub(super) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, s: &str) {
+    if spec.surface.query_scales {
+        body.push(format!("mul.f32 {s}, {s}, %f_qs{slot};"));
+    }
+    if spec.surface.key_scales {
+        body.push(format!("mul.f32 {s}, {s}, %f_ks;"));
+    }
+}
+
+/// A call that rounds its probabilities walks its keys twice, the first walk finding each row's peak logit. The walk's
+/// coordinate `%r_walk` runs over `[%r_kv, %r_kv_end + W)`, `W` the keys' tiles, and a coordinate before `%r_kv_wrap`
+/// is the first walk's; this widens `%r_kv_end` to the walk's end. A call that does not round walks `[%r_kv, %r_kv_end)`.
+pub(super) fn emit_double_walk(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if spec.surface.rounds.is_none() {
+        return;
+    }
+    let block_kv = spec.block_kv;
+    body.extend([
+        "max.u32 %r_kv_shift, %r_kv_end, %r_kv;".into(),
+        "sub.u32 %r_kv_shift, %r_kv_shift, %r_kv;".into(),
+        format!("add.u32 %r_kv_shift, %r_kv_shift, {};", block_kv - 1),
+        format!("div.u32 %r_kv_shift, %r_kv_shift, {block_kv};"),
+        format!("mul.lo.u32 %r_kv_shift, %r_kv_shift, {block_kv};"),
+        "add.u32 %r_kv_wrap, %r_kv, %r_kv_shift;".into(),
+        "add.u32 %r_kv_end, %r_kv_end, %r_kv_shift;".into(),
+    ]);
+}
+
+/// Emits the keys' position `at` of walk coordinate `walk` (`emit_double_walk`), with `%p_peak` where its tile is the
+/// first walk's.
+pub(super) fn emit_walk_position(body: &mut Vec<String>, walk: &str, at: &str) {
+    body.extend([
+        format!("setp.lt.u32 %p_peak, {walk}, %r_kv_wrap;"),
+        format!("selp.u32 {at}, 0, %r_kv_shift, %p_peak;"),
+        format!("sub.u32 {at}, {walk}, {at};"),
+    ]);
+}
+
+/// Emits `codes = min(round(bound * p), floor(bound))` of probability `p`, in place, where the call rounds them.
+pub(super) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSpec, p: &str) {
+    if let Some(rounds) = spec.surface.rounds {
+        body.extend([
+            format!("mul.f32 {p}, {p}, 0f{:08X};", rounds.bound),
+            format!("cvt.rni.f32.f32 {p}, {p};"),
+            format!("min.f32 {p}, {p}, 0f{:08X};", rounds.top()),
+        ]);
     }
 }
 

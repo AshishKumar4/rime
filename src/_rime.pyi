@@ -2302,6 +2302,9 @@ def codegen_emit_attention_ptx(
     dropout: float | None = None,
     drop_queries: bool = False,
     drop_keys: bool = False,
+    query_scales: bool = False,
+    key_scales: bool = False,
+    rounds: float | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
