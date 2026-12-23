@@ -1362,7 +1362,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 "%r_hf_addr", "%r_h16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol", "%r_lrow", "%r_tmp",
                 "%r_grp", "%r_clane", "%r_c2", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow",
                 "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i", "%r_lr", "%r_lc", "%r_lcb", "%r_dr", "%r_dc",
-                "%r_idx", "%r_soff", "%r_saddr", "%r_cvt", "%r_load_dst", "%r_cp", "%r_src_sz", "%r_ring", "%r_kidx",
+                "%r_idx", "%r_soff", "%r_saddr", "%r_cvt", "%r_load_dst", "%r_cp", "%r_src_sz", "%r_ring", "%r_kidx", "%r_par",
                 "%r_stage", "%r_sbase", "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db",
                 "%r_ar", "%r_ac", "%r_br", "%r_ld",
             ],
