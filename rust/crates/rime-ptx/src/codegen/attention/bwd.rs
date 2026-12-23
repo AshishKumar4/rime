@@ -125,11 +125,8 @@ pub(super) fn emit_turn_wait(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             }
         }
     }
-    let j = if spec.splits_key_gradients() { "%r_tk_j" } else { "%r_bid_kv_blk" };
-    if j == "%r_tk_j" {
-        body.push("shr.u32 %r_tk_j, %r_bid_kv_blk, 1;".into());
-    }
-    body.extend([format!("sub.u32 %r_rank, {j}, %r_tk_first;"), "sub.u32 %r_turns, %r_turns, %r_tk_first;".into()]);
+    // `%r_bid_kv_blk` is the tile of keys, where two CTAs split it as where one takes it whole.
+    body.extend(["sub.u32 %r_rank, %r_bid_kv_blk, %r_tk_first;".into(), "sub.u32 %r_turns, %r_turns, %r_tk_first;".into()]);
     if spec.surface.deterministic {
         body.extend([
             "setp.ne.u32 %p_tk, %r_tid, 0;".into(),
@@ -262,7 +259,7 @@ pub(super) fn turn_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     }
     vec![
         PtxRegDecl::named(PtxType::U32, &[
-            "%r_tk_x", "%r_tk_y", "%r_tk_z", "%r_tk_s", "%r_tk_j", "%r_tk_first", "%r_tk_last", "%r_tq", "%r_rank", "%r_turns",
+            "%r_tk_x", "%r_tk_y", "%r_tk_z", "%r_tk_s", "%r_tk_first", "%r_tk_last", "%r_tq", "%r_rank", "%r_turns",
             "%r_rt_tok", "%r_rt_b", "%r_rt_t", "%r_rt_p", "%r_rt_a", "%r_rt_bc",
         ]),
         PtxRegDecl::named(PtxType::U64, &["%rd_tk", "%rd_turn", "%rd_rt_row", "%rd_rt_cs", "%rd_rt_cos", "%rd_rt_ptr", "%rd_rt_a", "%rd_rt_b"]),
