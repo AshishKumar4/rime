@@ -3797,8 +3797,10 @@ private theorem plan_decode_forward_spec
           step as ⟨i12, hi12⟩
           step as ⟨i13, hi13⟩
           have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
+          have hseq : req.seq_kv.val ≤ U32.max := by scalar_tac
+          have htiles_fit : i13.val + 1 ≤ U32.max := by omega
           step as ⟨tiles, _⟩
-          clear hi13_le
+          clear hi13_le htiles_fit hseq
           apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
           intro wave _
           apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
