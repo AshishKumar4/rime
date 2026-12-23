@@ -1576,6 +1576,21 @@ fn build_gmm_mma_sync(
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let a_uses_tma = plan.uses_tma && !has_gather;
     let w_uses_tma = plan.b_uses_tma;
+    // A warpgroup of its own copies the operands with `cp.async` (`plan::copies_beside`), streaming a CTA's tiles
+    // through the ring without draining it between them; the other multiplies.
+    let ws_cp = !w_uses_tma && plan.threads_per_block == 256;
+    let copy_threads = if ws_cp { 128 } else { plan.threads_per_block };
+    // The barriers' operations as the family has them: Ampere/Ada's `mbarrier` waits by test and arrives without a
+    // scope (its `cp.async` writes are the generic proxy's); Blackwell's consumer parts by `try_wait.acquire`.
+    let (wait_parity, arrive, copies_arrive) = if ws_cp {
+        ("mbarrier.test_wait.parity.shared.b64", "mbarrier.arrive.shared.b64 _,", "cp.async.mbarrier.arrive.noinc.shared::cta.b64")
+    } else {
+        (
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+            "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            "cp.async.mbarrier.arrive.noinc.shared::cta.b64",
+        )
+    };
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
     let tile_k = plan.tile_k;
@@ -1715,10 +1730,11 @@ fn build_gmm_mma_sync(
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push("shl.b32 %r_t16, %r_tid, 4;".into());
     body.push(format!("add.u32 %r_bars, %r_smem, {bar_off};"));
-    if w_uses_tma {
+    if w_uses_tma || ws_cp {
         let ebar_off = bar_off + stages * 8;
-        // TMA's, and two of each thread that copies gathered rows: for its copies, and for what it wrote itself.
-        let full_arrivals: u32 = if a_uses_tma { 1 } else { 1 + 2 * 64 };
+        // TMA's, and two of each thread that copies (gathered rows beside TMA, or every operand's): for its copies,
+        // and for what it wrote itself.
+        let full_arrivals: u32 = if ws_cp { 2 * copy_threads } else if a_uses_tma { 1 } else { 1 + 2 * 64 };
         body.push(format!("add.u32 %r_ebars, %r_smem, {ebar_off};"));
         body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
         body.push("@!%p_t0 bra L_MBAR_DONE;".into());
@@ -1730,7 +1746,9 @@ fn build_gmm_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_ebars + {off}], 1;"));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
+        if !ws_cp {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.push("bar.sync 0;".into());
     }
     if let Some(unit_sf) = req.dtype.unit_scale_word() {
@@ -1739,12 +1757,12 @@ fn build_gmm_mma_sync(
     }
 
     body.push("shr.u32 %r_w, %r_tid, 5;".into());
-    if w_uses_tma {
-        // Warp-specialized `sm_120a` TMA grouped GEMM: warps 0..3 run `ldmatrix` + `mma.sync` +
-        // epilogue; warp 4 lane 0 continuously prefetches TMA stages across group/tile boundaries
-        // (with warps 6..7 staging gathered `A` via `cp.async.mbarrier.arrive.noinc` when needed).
+    if w_uses_tma || ws_cp {
+        // Warp-specialized grouped GEMM: warps 0..3 run `ldmatrix` + `mma.sync` + epilogue; on `sm_120a` warp 4 lane 0
+        // continuously prefetches TMA stages across group/tile boundaries (with warps 6..7 staging gathered `A` via
+        // `cp.async.mbarrier.arrive.noinc` when needed), elsewhere warps 4..7 copy every stage that way.
         body.push("setp.ge.u32 %p_prod, %r_w, 4;".into());
-        body.push("@%p_prod bra L_SM120_PROD;".into());
+        body.push(format!("@%p_prod bra {};", if ws_cp { "L_CP_PROD" } else { "L_SM120_PROD" }));
     }
     body.push("shr.u32 %r_wmi, %r_w, 1;".into());
     body.push("and.b32 %r_wni, %r_w, 1;".into());
@@ -2016,7 +2034,77 @@ fn build_gmm_mma_sync(
     };
 
 
-    if w_uses_tma {
+    // A stage's copies of A's tile and W's, issued by whoever copies (`copy_threads` of them): the block's own ring,
+    // or the copying warpgroup beside the multiplying one (`ws_cp`).
+    let mut issue_stage = |body: &mut Vec<String>, pk: &str, psbase: &str, _pbar: &str, itag: &str| {
+        body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
+        // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
+        if let (Some(read), Some(tile)) = (a_read, a_tile) {
+            body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
+            emit_issue_read_tile(
+                body, read.stored, tile, tile_m, copy_threads, psbase, "%rd_a",
+                ("%r_K", "%r_kcoord"), a_row_src, &format!("GA_{itag}"),
+            );
+        } else {
+            emit_stage_rowmajor_tile_to_smem(
+                body,
+                req.dtype,
+                tile_m,
+                tile_k,
+                copy_threads,
+                psbase,
+                0,
+                "%rd_a",
+                "%r_kbytes",
+                "%r_koff",
+                a_row_src,
+                false,
+                &format!("GA_{itag}"),
+            );
+        }
+        if spec.b_kn {
+            body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
+            emit_stage_kn_b_tile_to_smem(
+                body,
+                req.dtype,
+                tile_n,
+                tile_k,
+                copy_threads,
+                psbase,
+                a_region,
+                "%rd_wg",
+                "%r_N",
+                "%r_K",
+                "%r_kcoord",
+                b_row_src,
+                false,
+                &format!("GB_{itag}"),
+            );
+        } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
+            body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
+            emit_issue_read_tile(
+                body, read.stored, tile, tile_n, copy_threads, psbase, "%rd_wg",
+                ("%r_K", "%r_kcoord"), b_row_src, &format!("GB_{itag}"),
+            );
+        } else {
+            emit_stage_rowmajor_tile_to_smem(
+                body,
+                req.dtype,
+                tile_n,
+                tile_k,
+                copy_threads,
+                psbase,
+                a_region,
+                "%rd_wg",
+                "%r_kbytes",
+                "%r_koff",
+                b_row_src,
+                false,
+                &format!("GB_{itag}"),
+            );
+        }
+    };
+    if w_uses_tma || ws_cp {
         body.push("mov.u32 %r_kidx, 0;".into());
         body.push("L_WS_CK:".into());
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
@@ -2025,17 +2113,16 @@ fn build_gmm_mma_sync(
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_fbar, %r_bars, %r_boff;".into());
         body.push("L_WS_SPIN_F:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;"
-                .into(),
-        );
+        body.push(format!("{wait_parity} %p_wait, [%r_fbar], %r_par;"));
         body.push("@!%p_wait bra L_WS_SPIN_F;".into());
         emit_compute_stage(&mut body, "%r_kidx", "%r_sbase");
-        body.push("fence.proxy.async.shared::cta;".into());
+        if !ws_cp {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.push("bar.sync 1, 128;".into());
         body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
         body.push("add.u32 %r_fbar, %r_ebars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+        body.push(format!("{arrive} [%r_fbar];"));
         body.push("L_WS_SKIP_E:".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
@@ -2054,74 +2141,7 @@ fn build_gmm_mma_sync(
             stage_stride,
             ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k))),
             "GM",
-            |body, pk, psbase, _pbar, itag| {
-                body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
-                // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
-                if let (Some(read), Some(tile)) = (a_read, a_tile) {
-                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
-                    emit_issue_read_tile(
-                        body, read.stored, tile, tile_m, threads_per_block, psbase, "%rd_a",
-                        ("%r_K", "%r_kcoord"), a_row_src, &format!("GA_{itag}"),
-                    );
-                } else {
-                    emit_stage_rowmajor_tile_to_smem(
-                        body,
-                        req.dtype,
-                        tile_m,
-                        tile_k,
-                        threads_per_block,
-                        psbase,
-                        0,
-                        "%rd_a",
-                        "%r_kbytes",
-                        "%r_koff",
-                        a_row_src,
-                        false,
-                        &format!("GA_{itag}"),
-                    );
-                }
-                if spec.b_kn {
-                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
-                    emit_stage_kn_b_tile_to_smem(
-                        body,
-                        req.dtype,
-                        tile_n,
-                        tile_k,
-                        threads_per_block,
-                        psbase,
-                        a_region,
-                        "%rd_wg",
-                        "%r_N",
-                        "%r_K",
-                        "%r_kcoord",
-                        b_row_src,
-                        false,
-                        &format!("GB_{itag}"),
-                    );
-                } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
-                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
-                    emit_issue_read_tile(
-                        body, read.stored, tile, tile_n, threads_per_block, psbase, "%rd_wg",
-                        ("%r_K", "%r_kcoord"), b_row_src, &format!("GB_{itag}"),
-                    );
-                } else {
-                    emit_stage_rowmajor_tile_to_smem(
-                        body,
-                        req.dtype,
-                        tile_n,
-                        tile_k,
-                        threads_per_block,
-                        psbase,
-                        a_region,
-                        "%rd_wg",
-                        "%r_kbytes",
-                        "%r_koff",
-                        b_row_src,
-                        false,
-                        &format!("GB_{itag}"),
-                    );
-                }
-            },
+            &mut issue_stage,
             emit_compute_stage,
         );
     }
@@ -2232,6 +2252,79 @@ fn build_gmm_mma_sync(
         hooked.as_ref(),
         call.scatter,
     );
+    if ws_cp {
+        body.push("bra L_EXIT;".into());
+        // The copying warpgroup (`ws_cp`): its own walk of the CTA's groups, tiles and steps, each stage copied once its
+        // slot is empty and completed on its full barrier by every copier, for its copies and for what it wrote.
+        body.push("L_CP_PROD:".into());
+        body.push("sub.u32 %r_tid, %r_tid, 128;".into());
+        body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+        body.push("mov.u32 %r_g, 0;".into());
+        body.push("mov.u32 %r_gtile_base, 0;".into());
+        body.push("mov.u32 %r_my_tile, %r_cx;".into());
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_par, 0;".into());
+        body.push("L_CPG_LOOP:".into());
+        body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
+        body.push("@%p_gdone bra L_EXIT;".into());
+        body.push("mul.wide.u32 %rd_ep_off, %r_g, 4;".into());
+        body.push("add.u64 %rd_ep_ptr, %rd_off, %rd_ep_off;".into());
+        body.push("ld.global.u32 %r_gstart, [%rd_ep_ptr];".into());
+        body.push("ld.global.u32 %r_gend, [%rd_ep_ptr + 4];".into());
+        body.push("setp.ge.u32 %p_empty, %r_gstart, 0x80000000;".into());
+        body.push("selp.u32 %r_gstart, 0, %r_gstart, %p_empty;".into());
+        body.push("setp.ge.u32 %p_empty, %r_gend, 0x80000000;".into());
+        body.push("selp.u32 %r_gend, 0, %r_gend, %p_empty;".into());
+        body.push("min.u32 %r_gstart, %r_gstart, %r_M_out;".into());
+        body.push("min.u32 %r_gend, %r_gend, %r_M_out;".into());
+        body.push("setp.ge.u32 %p_empty, %r_gstart, %r_gend;".into());
+        body.push("@%p_empty bra L_CPG_NEXT;".into());
+        body.push("sub.u32 %r_glen, %r_gend, %r_gstart;".into());
+        body.push(format!("add.u32 %r_gtm, %r_glen, {};", tile_m - 1));
+        body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
+        body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
+        body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
+        emit_bank_group(&mut body, first);
+        body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
+        body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
+        body.push("L_CPT_LOOP:".into());
+        body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
+        body.push("@%p_tdone bra L_CPG_ADV;".into());
+        body.push("sub.u32 %r_ltile, %r_my_tile, %r_gtile_base;".into());
+        emit_planar_snake_coords(&mut body, "%r_ltile", "%r_gtm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
+        body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
+        body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_CPK_LOOP:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_CPT_NEXT;".into());
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push("add.u32 %r_pbar, %r_ebars, %r_boff;".into());
+        body.push("xor.b32 %r_epar, %r_par, 1;".into());
+        body.push("L_CP_SPIN_E:".into());
+        body.push(format!("{wait_parity} %p_wait, [%r_pbar], %r_epar;"));
+        body.push("@!%p_wait bra L_CP_SPIN_E;".into());
+        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
+        issue_stage(&mut body, "%r_kidx", "%r_psbase", "%r_pbar", "CP");
+        body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
+        body.push(format!("{copies_arrive} [%r_pbar];"));
+        body.push(format!("{arrive} [%r_pbar];"));
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_CPK_LOOP;".into());
+        body.push("L_CPT_NEXT:".into());
+        body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
+        body.push("bra L_CPT_LOOP;".into());
+        body.push("L_CPG_ADV:".into());
+        body.push("mov.u32 %r_gtile_base, %r_gtile_end;".into());
+        body.push("L_CPG_NEXT:".into());
+        body.push("add.u32 %r_g, %r_g, 1;".into());
+        body.push("bra L_CPG_LOOP;".into());
+    }
     if w_uses_tma {
         body.push("bra L_EXIT;".into());
 
@@ -3136,17 +3229,17 @@ pub fn plan_grouped_gmm_called(
         plan.exec_family()
     };
     hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-    // A packed operand pins K, and the mma.sync ring drains at each of a CTA's tiles before it fills for the next:
-    // the protocol audit, which sees every such launch at the pinned depth, rejects that bubble (row 19773) until
-    // the ring carries the next tile's first steps.
-    if matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
-        if hooks.packed_depth(req).is_some() {
-            return Err(GemmPlanError::ProgramUnfit.into());
-        }
-        // Blockwise FP8's 128-deep steps give the audit the same deep multi-tile launches.
-        if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-        }
+    // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
+    // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
+    // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
+    let own_ring = matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        && !plan.b_uses_tma
+        && plan.threads_per_block < 256;
+    if own_ring && hooks.packed_depth(req).is_some() {
+        return Err(GemmPlanError::ProgramUnfit.into());
+    }
+    if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 

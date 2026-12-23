@@ -2374,7 +2374,7 @@ mod tests {
             &[buf2(Bt::Bf16, 128, 128), buf3(Bt::Bf16, 2, 128, 128), buf1(Bt::S32, 3)],
             &[buf2(Bt::Bf16, 128, 128)],
             [plan_g.active_ctas, 1, 1],
-            [128, 1, 1],
+            [plan_g.threads_per_block, 1, 1],
             [1, 1, 1],
             gmm.smem_bytes,
             Some(&[]),
@@ -2389,7 +2389,7 @@ mod tests {
                     &[buf2(Bt::Bf16, 128, 128), buf3(Bt::Bf16, 2, 128, 128), buf1(Bt::S32, bad_off)],
                     &[buf2(Bt::Bf16, 128, 128)],
                     [plan_g.active_ctas, 1, 1],
-                    [128, 1, 1],
+                    [plan_g.threads_per_block, 1, 1],
                     [1, 1, 1],
                     gmm.smem_bytes,
                     Some(&[]),
@@ -7662,14 +7662,7 @@ mod tests {
                     sm80,
                     GroupedCall { hooks: Hooks { b: Some(Read { stored, program }), ..Hooks::default() }, ..GroupedCall::default() },
                 );
-                // A packed W pins K, which the mma.sync ring declines until it carries a CTA's next tile (row 19773).
-                let kernel = match (format, kernel) {
-                    ("e4m3", kernel) => kernel.unwrap(),
-                    (_, declined) => {
-                        assert!(matches!(declined, Err(EmitError::Plan(GemmPlanError::ProgramUnfit))), "sm80 {format}");
-                        continue;
-                    }
-                };
+                let kernel = kernel.unwrap();
                 let grid_x = match kernel.formal_abi.grid_rules[0] {
                     GridDimRule::Fixed(count) => count,
                     _ => 1,
@@ -8183,14 +8176,7 @@ mod tests {
                 facts,
                 GroupedCall::default(),
             );
-            // Ada's mma.sync ring drains at each of a CTA's tiles, which its 128-deep steps expose (row 19773).
-            let kernel = match (target_sm, kernel) {
-                (TargetSm::Sm89, declined) => {
-                    assert!(matches!(declined, Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))));
-                    continue;
-                }
-                (_, kernel) => kernel.unwrap(),
-            };
+            let kernel = kernel.unwrap();
             let grid_x = match kernel.formal_abi.grid_rules[0] {
                 GridDimRule::Fixed(count) => count,
                 _ => 1,
