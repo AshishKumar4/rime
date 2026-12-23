@@ -22,7 +22,7 @@ use super::pbqp::Choices;
 use super::rules::{Dims, Floats, Role, Rule, rule, shares};
 use crate::Error;
 use crate::exchange::reduced_as;
-use crate::flat::{constants, turns};
+use crate::flat::{constants, counted, steady, turns};
 use crate::number::Element;
 use crate::program::{Binary, Body, Dot, Node, Op, Program, Shape, Value};
 use crate::sharding::{Axis, Grid, Sharding};
@@ -81,6 +81,10 @@ pub(super) struct Class {
     barred: BTreeSet<usize>,
     /// How often it is another. As often, at most, it is exchanged.
     times: f64,
+    /// Of a value that a turn of a loop computes of nothing but its count and what the loop leaves as it is: that loop's
+    /// turn, and how many turns it takes. Such a value is gathered during the turn before ([`crate::next`]), so that
+    /// only the first exchange of it and what the turn's own work does not hide are waited for.
+    ahead: Option<(usize, f64)>,
 }
 
 /// An operation, and how often it is done.
@@ -240,6 +244,7 @@ impl Layout {
             may_share,
             barred: barred.clone(),
             times,
+            ahead: None,
         });
         self.classes.len() - 1
     }
@@ -370,10 +375,26 @@ impl Layout {
     }
 
     /// Splits everything that is open at the least cost.
-    pub(super) fn settle(&mut self, grid: &Grid, speeds: &Speeds) -> Result<(), Again> {
+    /// Whether a loop's turn computes something of its count alone.
+    pub(super) fn has_steady(&self) -> bool {
+        self.classes.iter().any(|class| class.ahead.is_some())
+    }
+
+    pub(super) fn settle(&mut self, grid: &Grid, speeds: &Speeds, hoist: bool) -> Result<(), Again> {
         let reach = self.reach(grid)?;
         let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
-        let costs = Costs { grid, speeds };
+        // What a turn of each loop does besides what it computes of its count alone, which is what hides the exchanges of
+        // that: all devices' work, split evenly, the same however it ends up split, so that there is one sum to make least.
+        let mut hidden: HashMap<usize, f64> = HashMap::new();
+        let whole = Costs { grid, speeds, hoist, hidden: HashMap::new() };
+        for site in &self.sites {
+            let results = &site.tensors[site.rule.operands.len()..];
+            if results.iter().any(|class| self.classes[*class].ahead.is_none()) {
+                let work = whole.work(site, &vec![Vec::new(); site.rule.factors.len()]) / f64::from(grid.devices);
+                *hidden.entry(site.place.0).or_default() += if work.is_finite() { work } else { 0.0 };
+            }
+        }
+        let costs = Costs { hidden, ..whole };
         loop {
             let mut better = false;
             for axis in &used {
@@ -462,6 +483,14 @@ impl Layout {
             choices.add(vec![0.0; held.len()]);
             now.push(held.iter().position(|held| *held == self.classes[class].held).unwrap_or_default());
         }
+        // How often an exchange of `class` that takes `seconds` is waited for, where it is done `times` times.
+        let waited = |class: &Class, times: f64, seconds: f64| match class.ahead {
+            Some((turn, count)) if seconds > 0.0 => {
+                let hidden = costs.hidden.get(&turn).copied().unwrap_or_default();
+                times / count * (1.0 + (count - 1.0) * (1.0 - hidden / seconds).max(0.0))
+            }
+            _ => times,
+        };
         let mut overs = Vec::with_capacity(self.sites.len());
         for site in &self.sites {
             let can = |factor: &usize| {
@@ -493,8 +522,11 @@ impl Layout {
                 choices.pair(one, *class, |by, to| {
                     let theirs = &held[*class][to];
                     let (from, to) = if nth < inputs { (theirs, &own[by]) } else { (&own[by], theirs) };
-                    let times = if nth < inputs { self.classes[*class].times.min(site.times) } else { site.times };
-                    times * costs.exchange(bytes, from, to)
+                    // What is made before a loop is exchanged there once for all its turns, if that may be.
+                    let once = self.classes[*class].times.min(site.times);
+                    let times = if nth < inputs && costs.hoist { once } else { site.times };
+                    let seconds = costs.exchange(bytes, from, to);
+                    waited(&self.classes[*class], times, seconds) * seconds
                 });
             }
             overs.push(all);
@@ -636,6 +668,12 @@ impl Reader<'_> {
                     }
                     self.body(layout, *condition, barred, times * count)?;
                     self.body(layout, *body, barred, times * count)?;
+                    if let Some(counted) = counted(program, (*condition, *body), &node.operands, &self.fixed) {
+                        for value in steady(&program.bodies[*body], counted.nth) {
+                            let class = layout.class(program, value, barred, times * count);
+                            layout.classes[class].ahead = Some((*body, count));
+                        }
+                    }
                     for (result, arg) in inside[1].results.iter().zip(&inside[1].args) {
                         let from = layout.class(program, *result, barred, times * count);
                         layout.flow(from, layout.of[arg]);
@@ -727,6 +765,10 @@ fn products(dot: &Dot, a: &Shape, to: &Shape) -> f64 {
 struct Costs<'c> {
     grid: &'c Grid,
     speeds: &'c Speeds,
+    /// Whether what is made before a loop and used in its turns may be exchanged once before it, or is exchanged in each.
+    hoist: bool,
+    /// By the turn of each loop, the seconds of its work that hide what it exchanges of its count alone.
+    hidden: HashMap<usize, f64>,
 }
 
 impl Costs<'_> {

@@ -135,7 +135,40 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
     }
     let fingerprint = to_hex(&fingerprint(&program, options, target));
-    let mut local = partition(&program, options, target.device.as_ref())?;
+    let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
+    // Loops that gather for their next turns hold two turns' worth: where that does not fit, they stay as they are. Where
+    // that does not fit either, what was gathered whole before a loop is gathered in each turn.
+    let mut least: Option<Compiled> = None;
+    for hoist in [true, false] {
+        let local = partition(&program, options, target.device.as_ref(), hoist)?;
+        let steady = local.steady;
+        let mut tries = Vec::with_capacity(2);
+        if target.device.is_some() {
+            let mut ahead = local.clone();
+            if crate::next::ahead(&mut ahead)? {
+                tries.push(ahead);
+            }
+        }
+        tries.push(local);
+        for local in tries {
+            let compiled = finish(local, target, fingerprint.clone())?;
+            if fits(&compiled) {
+                return Ok(compiled);
+            }
+            if least.as_ref().is_none_or(|least| compiled.bytes() < least.bytes()) {
+                least = Some(compiled);
+            }
+        }
+        // Only where a loop's exchanges could be in each turn is there another way to try.
+        if target.device.is_none() || !steady {
+            break;
+        }
+    }
+    least.ok_or_else(|| Error::internal("no program was compiled"))
+}
+
+/// [`compile`] once the program is what each device does.
+pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
     if let Some(device) = &target.device {
         for_kernels(&mut local.program, device)?;
     }
@@ -495,9 +528,7 @@ impl Placer<'_> {
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
         let (graph, plan) = self.plan(&steps)?;
-        let outside = self.tensors.iter().zip(&self.memory).filter(|(_, memory)| matches!(memory, Memory::Elsewhere));
-        let outside: u64 = outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum();
-        if most.is_none_or(|most| outside.saturating_add(plan.bytes) <= most) {
+        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan) <= most) {
             return Ok((steps, graph, plan));
         }
         let mut again = first;
@@ -511,6 +542,19 @@ impl Placer<'_> {
             self.memory.truncate(graph.tensors.len());
         }
         Ok((steps, graph, plan))
+    }
+}
+
+/// The bytes that a program of `tensors` in `memory` has on a device by `plan`: its arguments and results, and the plan's.
+fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
+    let outside = tensors.iter().zip(memory).filter(|(_, memory)| matches!(memory, Memory::Elsewhere));
+    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
+}
+
+impl Compiled {
+    /// The bytes it has on a device.
+    pub(crate) fn bytes(&self) -> u64 {
+        footprint(&self.tensors, &self.graph.tensors, &self.plan)
     }
 }
 
