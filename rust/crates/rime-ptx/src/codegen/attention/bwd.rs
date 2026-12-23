@@ -551,12 +551,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * spec.head_dim).unwrap_or(0);
     let raw_v_tile = spec.dtype.checked_tile_bytes(spec.block_kv * spec.value_dim).unwrap_or(0);
     let (q_slot, do_slot) = query_slots(spec);
-    let p_bytes = align_up(
-        spec.dtype
-            .checked_tile_bytes(spec.block_q * spec.block_kv)
-            .unwrap_or(0),
-        1024,
-    );
+    let p_bytes = products_tile_bytes(spec);
     let p_swizzle = effective_local_swizzle(spec.dtype, spec.block_kv, spec.swizzle);
     let d_swizzle = effective_local_swizzle(spec.dtype, spec.head_dim, spec.swizzle);
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_dim, spec.swizzle);
@@ -957,6 +952,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 Some("%p_active_q"),
             );
         }
+        // A delta call keeps `P` itself there, which its sum of `P z dP` takes.
         emit_store_8_elems_swizzled(
             &mut body,
             spec.dtype,
@@ -966,7 +962,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%r_ds_addr",
             "%r_local_q",
             col_base,
-            "%f_s",
+            if spec.surface.delta { "%f_p" } else { "%f_s" },
             Some(ds_rows),
         );
     }
@@ -1101,6 +1097,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "shl.b64 %rd_off, %rd_off, 2;".into(),
             "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
             "@%p_load_q red.global.add.f32 [%rd_ptr], %f_dsum0;".into(),
+            // A tile has been walked: the next one toggles the phases of the products it waits for.
+            "setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into(),
             "bra L_DELTA_STEPPED;".into(),
         ]);
     }
@@ -1863,12 +1861,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * spec.head_dim).unwrap_or(0);
     let raw_v_tile = spec.dtype.checked_tile_bytes(spec.block_kv * spec.value_dim).unwrap_or(0);
     let (q_slot, do_slot) = query_slots(spec);
-    let p_bytes = align_up(
-        spec.dtype
-            .checked_tile_bytes(spec.block_q * spec.block_kv)
-            .unwrap_or(0),
-        1024,
-    );
+    let p_bytes = products_tile_bytes(spec);
     let p_swizzle = effective_local_swizzle(spec.dtype, spec.block_kv, spec.swizzle);
     let d_swizzle = effective_local_swizzle(spec.dtype, spec.head_dim, spec.swizzle);
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_dim, spec.swizzle);
@@ -2491,12 +2484,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let raw_q_tile = spec.dtype.checked_tile_bytes(spec.block_q * spec.head_dim).unwrap_or(0);
     let raw_do_tile = spec.dtype.checked_tile_bytes(spec.block_q * spec.value_dim).unwrap_or(0);
     let (q_slot, do_slot) = query_slots(spec);
-    let p_bytes = align_up(
-        spec.dtype
-            .checked_tile_bytes(spec.block_q * spec.block_kv)
-            .unwrap_or(0),
-        1024,
-    );
+    let p_bytes = products_tile_bytes(spec);
     let row_bytes = spec.dtype.checked_tile_bytes(spec.head_dim).unwrap_or(0);
     let v_row_bytes = spec.dtype.checked_tile_bytes(spec.value_dim).unwrap_or(0);
     // The values' rows in memory: the keys' where the values are their leading columns.
@@ -2922,6 +2910,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         .concat()),
         body: body.into(),
     }
+}
+
+/// The bytes of a backward's tile of `P` or `dS` (`[block_q, block_kv]`), each staged for the products of gradients.
+pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
+    align_up(spec.dtype.checked_tile_bytes(spec.block_q * spec.block_kv).unwrap_or(0), 1024)
 }
 
 /// The kernel of a delta call without a dropout for the backward `spec` on `family`, its `params` the call's
