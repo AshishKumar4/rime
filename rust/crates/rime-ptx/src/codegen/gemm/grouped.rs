@@ -1580,6 +1580,17 @@ fn build_gmm_mma_sync(
     // through the ring without draining it between them; the other multiplies.
     let ws_cp = !w_uses_tma && plan.threads_per_block == 256;
     let copy_threads = if ws_cp { 128 } else { plan.threads_per_block };
+    // The barriers' operations as the family has them: Ampere/Ada's `mbarrier` waits by test and arrives without a
+    // scope (its `cp.async` writes are the generic proxy's); Blackwell's consumer parts by `try_wait.acquire`.
+    let (wait_parity, arrive, copies_arrive) = if ws_cp {
+        ("mbarrier.test_wait.parity.shared.b64", "mbarrier.arrive.shared.b64 %rd_ep_ptr,", "cp.async.mbarrier.arrive.noinc.shared.b64")
+    } else {
+        (
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+            "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            "cp.async.mbarrier.arrive.noinc.shared::cta.b64",
+        )
+    };
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
     let tile_k = plan.tile_k;
@@ -1735,7 +1746,9 @@ fn build_gmm_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_ebars + {off}], 1;"));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
+        if !ws_cp {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.push("bar.sync 0;".into());
     }
     if let Some(unit_sf) = req.dtype.unit_scale_word() {
@@ -2100,17 +2113,16 @@ fn build_gmm_mma_sync(
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_fbar, %r_bars, %r_boff;".into());
         body.push("L_WS_SPIN_F:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;"
-                .into(),
-        );
+        body.push(format!("{wait_parity} %p_wait, [%r_fbar], %r_par;"));
         body.push("@!%p_wait bra L_WS_SPIN_F;".into());
         emit_compute_stage(&mut body, "%r_kidx", "%r_sbase");
-        body.push("fence.proxy.async.shared::cta;".into());
+        if !ws_cp {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.push("bar.sync 1, 128;".into());
         body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
         body.push("add.u32 %r_fbar, %r_ebars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+        body.push(format!("{arrive} [%r_fbar];"));
         body.push("L_WS_SKIP_E:".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
@@ -2291,13 +2303,13 @@ fn build_gmm_mma_sync(
         body.push("add.u32 %r_pbar, %r_ebars, %r_boff;".into());
         body.push("xor.b32 %r_epar, %r_par, 1;".into());
         body.push("L_CP_SPIN_E:".into());
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_pbar], %r_epar;".into());
+        body.push(format!("{wait_parity} %p_wait, [%r_pbar], %r_epar;"));
         body.push("@!%p_wait bra L_CP_SPIN_E;".into());
         body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
         issue_stage(&mut body, "%r_kidx", "%r_psbase", "%r_pbar", "CP");
         body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
-        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pbar];".into());
+        body.push(format!("{copies_arrive} [%r_pbar];"));
+        body.push(format!("{arrive} [%r_pbar];"));
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
