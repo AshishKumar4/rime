@@ -200,7 +200,7 @@ pub fn emit(
             Node::Unary(op, a) => emit_unary(body, op, &of(a), &dst, site.accurate),
             Node::Binary(op, a, b) => {
                 let (a, b) = (of(a), of(b));
-                body.push(match op {
+                let line = match op {
                     Binary::Add => format!("add.f32 {dst}, {a}, {b};"),
                     Binary::Sub => format!("sub.f32 {dst}, {a}, {b};"),
                     Binary::Mul => format!("mul.f32 {dst}, {a}, {b};"),
@@ -213,7 +213,8 @@ pub fn emit(
                         body.push(format!("setp.nan.f32 {SCRATCH_PREDICATE}0, {a}, {b};"));
                         format!("selp.f32 {dst}, 0f7FFFFFFF, {dst}, {SCRATCH_PREDICATE}0;")
                     }
-                });
+                };
+                body.push(line);
             }
             Node::Compare(op, a, b) => {
                 let unsigned = program.kind(a) == Kind::U32;

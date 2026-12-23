@@ -10,8 +10,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmKernelKind, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
-    RawOperand,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
+    GemmScaleMode, RawOperand,
 };
 use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
 use crate::codegen::hooks::{Dtype, Extent, Kind, Program};
@@ -265,10 +265,14 @@ impl<'a> Hooks<'a> {
     }
 
     /// Whether the kernel takes its programs on a target of `facts` at the sites the product `req` names: an
-    /// element's group read where the kernel is grouped alone, FP8 made where the target converts to it, and each
-    /// fitting the product (`Hooked::fits`, `Read::fits`).
+    /// element's group read where the kernel is grouped alone (a grouped GEMM, or a GEMV over routed experts),
+    /// FP8 made where the target converts to it, and each fitting the product (`Hooked::fits`, `Read::fits`).
     pub fn admitted(&self, req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(), GemmPlanError> {
-        let grouped = matches!(req.kind, GemmKernelKind::GroupedGmm);
+        let grouped = match req.kind {
+            GemmKernelKind::GroupedGmm => true,
+            GemmKernelKind::SplitKGemv => req.groups > 1 || req.gather_mode == GemmGatherMode::GatheredRows,
+            _ => false,
+        };
         let programs = self.epilogue.into_iter().chain([self.a, self.b].into_iter().flatten().map(|read| read.program));
         for program in programs {
             if (program.reads_group() && !grouped) || (program.makes_fp8() && !facts.supports_fp8) {
