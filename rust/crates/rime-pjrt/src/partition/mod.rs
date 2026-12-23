@@ -71,9 +71,14 @@ pub(crate) fn partition(program: &Program, options: &Options, device: Option<&De
 
 /// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices.
 fn one_order(program: &mut Program) -> Result<(), Error> {
-    let names_any = |sharding: &&Sharding| sharding.axes().next().is_some();
     // One that names no axes is for devices in any order.
-    let order = said(program).into_iter().find(names_any).map(|sharding| sharding.devices.clone()).unwrap_or_default();
+    let mut orders = said(program).into_iter().filter(|sharding| sharding.axes().next().is_some()).map(|sharding| &sharding.devices);
+    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+    let mut manual = nodes.filter_map(|node| match &node.op {
+        Op::Manual { inputs, outputs, manual, .. } if !manual.is_empty() => Some(order_of(inputs, outputs)),
+        _ => None,
+    });
+    let order = orders.next().cloned().or_else(|| manual.next()).unwrap_or_default();
     let devices = program.partitions;
     let refused = || Error::unimplemented("shardings over meshes that have the same devices in orders that share no axes");
     let ordered = |sharding: &mut Sharding| -> Result<(), Error> {
@@ -87,16 +92,21 @@ fn one_order(program: &mut Program) -> Result<(), Error> {
         match &mut node.op {
             Op::Constrain(sharding) => ordered(sharding)?,
             Op::Manual { inputs, outputs, manual, .. } => {
-                // Its axes are of the mesh that its shardings are over.
-                let all = || inputs.iter().chain(&*outputs);
-                let own = all().find(names_any).or_else(|| all().next()).map(|sharding| sharding.devices.clone());
-                *manual = moved(manual, (&own.unwrap_or_default(), &order), devices).ok_or_else(refused)?;
+                *manual = moved(manual, (&order_of(inputs, outputs), &order), devices).ok_or_else(refused)?;
                 inputs.iter_mut().chain(outputs).try_for_each(ordered)?;
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// The device of each number in the mesh that the shardings `inputs` and `outputs` are over, and so the axes along which
+/// devices do something by themselves.
+fn order_of(inputs: &[Sharding], outputs: &[Sharding]) -> Vec<u32> {
+    let mut all = inputs.iter().chain(outputs);
+    let first = all.clone().next();
+    all.find(|sharding| sharding.axes().next().is_some()).or(first).map(|sharding| sharding.devices.clone()).unwrap_or_default()
 }
 
 /// All shardings that `program` has.
