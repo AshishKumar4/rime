@@ -22,7 +22,7 @@ use rime_facts::TargetSm;
 
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, emit_apply_epilogue_input_scales_f32,
-    emit_apply_gated_input_scales_f32, emit_epilogue_elem_f32, emit_epilogue_load_f32,
+    emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem,
@@ -32,6 +32,8 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::grouped::{
     GroupedGemmSpec, emit_gmm_tma_atoms, emit_tgmm_tile_header, emit_tgmm_transpose_stage,
 };
+use crate::codegen::gemm::hooked::{Element, Hooked, epilogue_element};
+use crate::codegen::hooks::Program;
 use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -465,6 +467,36 @@ pub(crate) fn emit_coalesced_row_stores(
     }
 }
 
+/// A gated pair's element: the program where one runs, guarded to the output's bounds (it stores its further
+/// outputs at the element), its lanes the gate's and up's registers, its result left in the gate's; else the
+/// fused pair in place.
+#[allow(clippy::too_many_arguments)]
+fn emit_gated_element(
+    body: &mut Vec<String>,
+    req: GemmPlanRequest,
+    round_pre_act: bool,
+    hooked: Option<&Hooked<'_>>,
+    element: Element<'_>,
+    (gate, up): (&str, &str),
+    column: u32,
+    skip: &str,
+) {
+    match hooked {
+        None => emit_gated_pair_f32(
+            body, req.epilogue, req.output_dtype, gate, up, gate, round_pre_act, req.accurate,
+        ),
+        Some(hooked) => {
+            body.push(format!("add.u32 {}, %r_dcol, {column};", element.col));
+            body.push(format!("setp.lt.u32 %p_col_ok, {}, {};", element.col, element.cols));
+            body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
+            body.push(format!("@!%p_store bra {skip};"));
+            let out = hooked.element(body, &[gate, up], element, req.accurate);
+            body.push(format!("mov.f32 {gate}, {out};"));
+            body.push(format!("{skip}:"));
+        }
+    }
+}
+
 /// Emits the shared chunked Blackwell `tcgen05` epilogue (drain width `<= 128` columns) for BOTH
 /// dense `rime.gemm` and ragged `rime.grouped_gmm`, firing `on_tmem_released` immediately after
 /// the **last** chunk's `tcgen05.wait::ld` and BEFORE that chunk's epilogue math & global stores.
@@ -480,6 +512,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     local_n: u32,
     dense_split_k: bool,
     from_step_acc: bool,
+    hooked: Option<&Hooked<'_>>,
+    element: Element<'_>,
     mut on_tmem_released: FRelease,
 ) where
     FRelease: FnMut(&mut Vec<String>),
@@ -539,10 +573,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 emit_apply_epilogue_input_scales_f32(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
-                emit_epilogue_elem_f32(
-                    body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                    bias_ptr, res_ptr, None, "%r_grow", "%r_c1", "%r_ldo",
+                let out = epilogue_element(
+                    body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, None,
                 );
+                if out != reg {
+                    body.push(format!("mov.f32 {reg}, {out};"));
+                }
             }
             let regs: Vec<String> = (0..32u32).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
@@ -569,10 +605,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 emit_apply_epilogue_input_scales_f32(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
-                emit_epilogue_elem_f32(
-                    body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                    bias_ptr, res_ptr, None, "%r_grow", "%r_c1", "%r_ldo",
+                let out = epilogue_element(
+                    body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, None,
                 );
+                if out != reg {
+                    body.push(format!("mov.f32 {reg}, {out};"));
+                }
             }
             let regs: Vec<String> = (0..16u32).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
@@ -611,9 +649,10 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         );
                         body.push(format!("L_BSWQSC_{p}_{b}_{c}:"));
                     }
-                    emit_gated_pair_f32(
-                        body, req.epilogue, req.output_dtype, &g_reg, &u_reg, &g_reg,
-                        round_pre_act, req.accurate,
+                    let column = out_seg + seg_off + c;
+                    emit_gated_element(
+                        body, req, round_pre_act, hooked, element, (&g_reg, &u_reg), column,
+                        &format!("L_BSWQH_{p}_{b}_{c}"),
                     );
                 }
                 body.push(format!("add.u32 %r_gcol, %r_dcol, {};", out_seg + seg_off));
@@ -676,9 +715,10 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         );
                         body.push(format!("L_EPSWSC_{p}_{seg_off}_{c}:"));
                     }
-                    emit_gated_pair_f32(
-                        body, req.epilogue, req.output_dtype, &g_reg, &u_reg, &g_reg,
-                        round_pre_act, req.accurate,
+                    let column = out_seg + seg_off + c;
+                    emit_gated_element(
+                        body, req, round_pre_act, hooked, element, (&g_reg, &u_reg), column,
+                        &format!("L_EPSWH_{p}_{seg_off}_{c}"),
                     );
                 }
                 body.push(format!("add.u32 %r_gcol, %r_dcol, {};", out_seg + seg_off));
@@ -701,7 +741,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     } else if !from_step_acc {
         let needs_elem_ops = epilogue_scales.has_input_scales()
             || !matches!(req.epilogue, GemmEpilogue::Plain)
-            || req.accumulate;
+            || req.accumulate
+            || hooked.is_some();
         let chunk = derive_drain_chunk_cols_capped(
             plan.tile_n,
             if needs_elem_ops { 16 } else { 32 },
@@ -761,10 +802,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 emit_apply_epilogue_input_scales_f32(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
-                emit_epilogue_elem_f32(
-                    body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                    bias_ptr, res_ptr, acc_in_ptr, "%r_grow", "%r_c1", "%r_ldo",
+                let out = epilogue_element(
+                    body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
                 );
+                if out != reg {
+                    body.push(format!("mov.f32 {reg}, {out};"));
+                }
                 body.push(format!("L_EPM_{i}:"));
             }
         }
@@ -807,7 +850,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             }
             let needs_elem_ops = epilogue_scales.has_input_scales()
                 || !matches!(req.epilogue, GemmEpilogue::Plain)
-                || req.accumulate;
+                || req.accumulate
+                || hooked.is_some();
             if needs_elem_ops {
                 for c in 0..chunk {
                     let reg = format!("%f{c}");
@@ -818,10 +862,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     emit_apply_epilogue_input_scales_f32(
                         body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                     );
-                    emit_epilogue_elem_f32(
-                        body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                        bias_ptr, res_ptr, acc_in_ptr, "%r_grow", "%r_c1", "%r_ldo",
+                    let out = epilogue_element(
+                        body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
                     );
+                    if out != reg {
+                        body.push(format!("mov.f32 {reg}, {out};"));
+                    }
                     body.push(format!("L_EPM_{ch}_{c}:"));
                 }
             }
@@ -976,9 +1022,19 @@ fn build_ws_tcgen05_kernel(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
     let req = cfg.req;
     let is_gmm = cfg.is_gmm;
+    let hooked = hook.map(Hooked::new);
+    // An element of the output: its row, column and group, the extents the program's sides are laid over.
+    let element = Element {
+        row: "%r_grow",
+        col: "%r_c1",
+        group: is_gmm.then_some("%r_g"),
+        rows: if is_gmm { "%r_M_out" } else { "%r_M" },
+        cols: "%r_ldo",
+    };
     let has_gather = is_gmm && matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let a_uses_tma = plan.uses_tma && !has_gather;
     let b_uses_tma = plan.b_uses_tma;
@@ -1184,6 +1240,9 @@ fn build_ws_tcgen05_kernel(
     emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    if let Some(hooked) = &hooked {
+        hooked.loads(&mut body);
+    }
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -2362,6 +2421,8 @@ fn build_ws_tcgen05_kernel(
             local_n,
             cfg.dense_split_k,
             true,
+            hooked.as_ref(),
+            element,
             |_| {},
         );
     } else {
@@ -2395,6 +2456,8 @@ fn build_ws_tcgen05_kernel(
             local_n,
             cfg.dense_split_k,
             false,
+            hooked.as_ref(),
+            element,
             |body| emit_ep_tmem_release(body, "L_EP_REL_DONE"),
         );
 
@@ -2533,6 +2596,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     dense_split_k: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
         WsTcgen05Config {
@@ -2549,6 +2613,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
         plan,
         kernel_name,
         params,
+        hook,
     )
 }
 
@@ -2559,6 +2624,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
         WsTcgen05Config {
@@ -2575,6 +2641,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
         plan,
         kernel_name,
         params,
+        hook,
     )
 }
 

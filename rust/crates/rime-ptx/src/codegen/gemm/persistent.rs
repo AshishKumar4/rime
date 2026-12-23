@@ -19,8 +19,7 @@ use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
-    emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
-    emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
+    emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
@@ -569,16 +568,10 @@ fn build_stage4_blackwell_tcgen05(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
     let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    build_ws_tcgen05_dense_kernel(
-        spec,
-        plan,
-        b_kn_swz,
-        dense_split_k,
-        kernel_name,
-        params,
-    )
+    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, kernel_name, params, hook)
 }
 
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
@@ -2352,14 +2345,9 @@ pub fn emit_stage4_gemm_ptx_hooked(
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family)?;
     let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hook)?;
     let kernel = match exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => match hook {
-            None => build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params),
-            Some(_) => {
-                return Err(EmitError::Internal(
-                    "a dense GEMM's element program on Blackwell's tcgen05 kernel is not yet run by it".into(),
-                ));
-            }
-        },
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hook)
+        }
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_stage4_hopper_wgmma(spec, plan, b_kn_swz, kernel_name, params, hook)
         }

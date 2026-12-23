@@ -28,8 +28,8 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout, emit_apply_epilogue_input_scales_f32,
-    emit_apply_gated_input_scales_f32, emit_epilogue_elem_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
+    emit_apply_gated_input_scales_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
+    emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
@@ -564,17 +564,6 @@ fn build_gmm_abi_and_params(
     Ok((params, abi))
 }
 
-/// Blackwell Datacenter (`sm_100a`/`sm_103a`) `tcgen05.mma.cta_group::{1,2}` + double-buffered
-/// TMEM + 3D TMA `W[G, N, K]` + 2D TMA / gathered core-matrix `A` MoE grouped GEMM (`gmm`).
-fn build_gmm_blackwell(
-    spec: GroupedGemmSpec,
-    plan: GemmLaunchPlan,
-    b_kn_swz: Option<SwizzleMode>,
-    kernel_name: String,
-    params: Vec<PtxParam>,
-) -> PtxKernel {
-    build_ws_tcgen05_gmm_kernel(spec, plan, b_kn_swz, kernel_name, params)
-}
 
 /// Hopper (`sm_90a`) warp-specialized `setmaxnreg` + 3D TMA `W[G, N, K]` + 2D TMA / gathered
 /// producer `A` + `wgmma.mma_async` MoE grouped GEMM (`gmm`).
@@ -2149,7 +2138,9 @@ fn build_gmm_weight_only_mxfp8(
     supports_fp8: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hook: Option<&Program>,
 ) -> PtxKernel {
+    let hooked = hook.map(Hooked::new);
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
@@ -2207,6 +2198,9 @@ fn build_gmm_weight_only_mxfp8(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    if let Some(hooked) = &hooked {
+        hooked.loads(&mut body);
+    }
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -2486,13 +2480,11 @@ fn build_gmm_weight_only_mxfp8(
             emit_apply_gated_input_scales_f32(
                 &mut body, &gr, &ur, "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
             );
-            emit_gated_pair_f32(
-                &mut body, req.epilogue, req.output_dtype, &gr, &ur, "%f_ep_tmp",
-                spec.round_pre_act, req.accurate,
+            let element = Element { row: r_reg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+            let out = epilogue_element(
+                &mut body, req, spec.round_pre_act, hooked.as_ref(), &[&gr, &ur], element, None, None, None,
             );
-            emit_epilogue_store_f32(
-                &mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo",
-            );
+            emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo");
             body.push(format!("L_WME_G_{sub}:"));
         }
     } else {
@@ -2510,13 +2502,13 @@ fn build_gmm_weight_only_mxfp8(
                 emit_apply_epilogue_input_scales_f32(
                     &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                 );
-                emit_epilogue_elem_f32(
-                    &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
-                    bias_ptr, res_ptr, acc_in_ptr, r_reg, "%r_gcol", "%r_ldo",
+                let element =
+                    Element { row: r_reg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                let out = epilogue_element(
+                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr,
+                    acc_in_ptr,
                 );
-                emit_epilogue_store_f32(
-                    &mut body, &reg, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo",
-                );
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo");
                 body.push(format!("L_WME_{ni}_{sub}:"));
             }
         }
@@ -2697,22 +2689,17 @@ pub fn emit_grouped_gmm_ptx_hooked(
     );
 
     let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz, hook)?;
-    let kernel = match (is_weight_only_mxfp8, exec_family, hook) {
-        (true, _, None) => build_gmm_weight_only_mxfp8(spec, plan, facts.supports_fp8, kernel_name, params),
-        (false, NvidiaIsaFamily::BlackwellTcgen05Tmem, None) => {
-            build_gmm_blackwell(spec, plan, b_kn_swz, kernel_name, params)
-        }
-        (false, NvidiaIsaFamily::HopperWgmmaTma, _) => {
-            build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, hook)
-        }
-        (false, NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync, _) => {
-            build_gmm_mma_sync(spec, plan, kernel_name, params, hook)
-        }
-        (_, family, Some(_)) => {
-            return Err(EmitError::Internal(format!(
-                "a grouped GEMM's element program on {family:?}{} is not yet run by its kernel",
-                if is_weight_only_mxfp8 { " (weight-only MXFP8)" } else { "" },
-            )));
+    let kernel = if is_weight_only_mxfp8 {
+        build_gmm_weight_only_mxfp8(spec, plan, facts.supports_fp8, kernel_name, params, hook)
+    } else {
+        match exec_family {
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                build_ws_tcgen05_gmm_kernel(spec, plan, b_kn_swz, kernel_name, params, hook)
+            }
+            NvidiaIsaFamily::HopperWgmmaTma => build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params, hook),
+            NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+                build_gmm_mma_sync(spec, plan, kernel_name, params, hook)
+            }
         }
     };
     certify_kernel(Emitter::GroupedGmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)

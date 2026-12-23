@@ -1990,8 +1990,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             b.output(sum, hk::Dtype::F32).unwrap();
             b.finish().unwrap()
         };
-        // Blackwell's tcgen05 kernels (`gemm::ring`) do not run a program yet.
-        if !matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+        {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let hooked_req = GemmPlanRequest {
                 epilogue: GemmEpilogue::GegluPacked,
