@@ -45,7 +45,7 @@ const LN2_F32_HEX: &str = "0f3F317218";
 fn emit_q_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     body.push("mov.u32 %r_q, 0;".into());
     body.push("mov.u32 %r_q_end, %r_seq_q;".into());
-    match spec.mask {
+    match spec.walk_mask() {
         AttentionMask::Full => {}
         AttentionMask::Causal => {
             // Only q_tok >= kv_base can attend to this KV block; round down to block_q.
@@ -560,8 +560,15 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let d_swizzle = effective_local_swizzle(spec.dtype, spec.head_dim, spec.swizzle);
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_dim, spec.swizzle);
     let split = spec.splits_key_gradients();
+    let keys_too = !spec.surface.dq_only;
+    // The bias's gradient reads the probabilities from a buffer where `dS`'s hold the cap's derivative (`raw_p`), and from
+    // `dS`'s otherwise. That buffer is `P`'s unless `P` holds the dropped probabilities that `dV` takes in this CTA; then
+    // they have one of their own (`own_p`).
+    let raw_p = spec.surface.bias_grads && spec.softcap;
+    let own_p = spec.owns_probabilities();
+    let dropout = spec.surface.dropout.is_some();
 
-    // SMEM layout: [barriers + tmem_slot + the spans' reach (1024B) | K | V | stages x (Q | dO) | P | dS]
+    // SMEM layout: [barriers + tmem_slot + the spans' reach (1024B) | K | V | stages x (Q | dO) | P | dS | own P]
     let kv_bar_off = 0u32;
     let s_bar_off = 8u32;
     let dp_bar_off = 16u32;
@@ -583,6 +590,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     };
     let p_off = q_off + ring.stage_stride * ring.stages;
     let ds_off = p_off + p_bytes;
+    let own_off = ds_off + p_bytes;
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let s_col_chunks = (spec.block_kv / 8).max(1);
@@ -638,7 +646,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     ]);
     emit_gradient_bases(&mut body, spec);
     surface::emit_backward_heads(&mut body, spec);
-    surface::emit_span_setup(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
     emit_softcap_constants(&mut body, spec);
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),
@@ -648,6 +656,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("add.u32 %r_q_slots, %r_smem32, {q_off};"),
         format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
+        format!("add.u32 %r_own_addr, %r_smem32, {own_off};"),
+        "rcp.approx.f32 %f_inv_scale_ln, %f_scale_ln;".into(),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {kv_bar_off}], 1;"),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {s_bar_off}], 1;"),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {dp_bar_off}], 1;"),
@@ -694,16 +704,22 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "%p_active_kv",
         "%r_lane",
     );
-    // The rows whose `P` (for `dV`) and scaled `P` (for `dS`) this CTA keeps.
-    let (p_rows, ds_rows) = if split {
+    // The rows whose `P` (for `dV`, and the bias's gradient) and scaled `P` (for `dS`) this CTA keeps.
+    let (p_rows, ds_rows) = if split && !raw_p {
         body.extend([
             "and.pred %p_p_rows, %p_active_q, %p_values;".into(),
             "and.pred %p_ds_rows, %p_active_q, %p_keys;".into(),
         ]);
         ("%p_p_rows", "%p_ds_rows")
+    } else if split {
+        body.push("and.pred %p_ds_rows, %p_active_q, %p_keys;".into());
+        ("%p_active_q", "%p_ds_rows")
     } else {
         ("%p_active_q", "%p_active_q")
     };
+    if surface::bias_sums_columns(spec) {
+        surface::emit_lane_columns(&mut body);
+    }
     // Waits for the products of the tile before into the gradients of the keys, toggling the phase where `toggle`: `dV`
     // and `dK`, or where each tile of keys takes two CTAs, the one that this CTA holds.
     let wait_key_grads = |body: &mut Vec<String>, toggle: bool, tag: &str| {
@@ -815,7 +831,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"),
     ]);
     let repeats = spec.most_tiles() > 1;
-    let keys_too = !spec.surface.dq_only;
     if repeats {
         // `dV` and `dK` of the tile before have read its stage, `P` and `dS`, which this one rewrites; a backward of the
         // queries alone has only `dQ`, which the tile before waited for, and refills the stage once `dP` has read it.
@@ -849,6 +864,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "L_SKIP_LSE_DROW:".into(),
     ]);
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "BWD");
+    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
     surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
 
     emit_mbarrier_wait_phase(&mut body, s_bar_off, "%r_iter_phase", false, "S");
@@ -876,12 +892,14 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     spec.surface.accurate,
                 );
             }
+            surface::emit_bias(&mut body, spec, "0", "%r_kv_tok", &format!("%f_s{c}"));
             emit_score_mask_pred(&mut body, spec, "%r_q_tok", "%r_kv_tok");
             surface::emit_key_id(&mut body, spec, "%r_kv_tok");
             surface::emit_span_pred(&mut body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
+            let stands = surface::emit_hide_backward(&mut body, spec, &format!("%f_s{c}"), ("%r_q_tok", "%r_kv_tok"));
             body.push(format!("sub.f32 %f_p{c}, %f_s{c}, %f_lse;"));
             body.push(format!("ex2.approx.f32 %f_p{c}, %f_p{c};"));
-            body.push(format!("selp.f32 %f_p{c}, %f_p{c}, 0f00000000, %p_mask;"));
+            body.push(format!("selp.f32 %f_p{c}, %f_p{c}, 0f00000000, {stands};"));
             if spec.softcap {
                 body.push(format!("mul.f32 %f_s{c}, %f_p{c}, %f_dcap;"));
                 body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale_ln;"));
@@ -889,8 +907,20 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 body.push(format!("mul.f32 %f_s{c}, %f_p{c}, %f_scale_ln;"));
             }
             body.push(format!("selp.f32 %f_s{c}, %f_s{c}, 0f00000000, %p_mask;"));
+            // `dV` takes what the dropout keeps, where this CTA makes it; the keys' CTA of a tile that two share keeps
+            // the probabilities whole for the bias's gradient.
+            if dropout && keys_too {
+                surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
+                if own_p {
+                    body.push(format!("mov.f32 %f_pu{c}, %f_p{c};"));
+                }
+                if split && raw_p {
+                    body.push("selp.f32 %f_drop, %f_drop, 0f3F800000, %p_values;".into());
+                }
+                body.push(format!("mul.f32 %f_p{c}, %f_p{c}, %f_drop;"));
+            }
         }
-        if keys_too {
+        if keys_too || raw_p {
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
@@ -902,6 +932,20 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 col_base,
                 "%f_p",
                 Some(p_rows),
+            );
+        }
+        if own_p {
+            emit_store_8_elems_swizzled(
+                &mut body,
+                spec.dtype,
+                p_swizzle,
+                spec.block_q,
+                spec.block_kv,
+                "%r_own_addr",
+                "%r_local_q",
+                col_base,
+                "%f_pu",
+                Some("%p_active_q"),
             );
         }
         emit_store_8_elems_swizzled(
@@ -950,7 +994,20 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // The scores and `dP` were the last to read this tile's queries and output gradient.
         load_tile(&mut body, "L_REFILLED");
     }
-    // Step 4: dS = P_scaled * (dP - D_row) -> overwrite smem_ds (swizzled).
+    // Step 4: dS = P_scaled * (dP - D_row) -> overwrite smem_ds (swizzled); the bias's gradient takes the logits'
+    // gradients `P (dP - D_row)`, of `P` itself, into `%f_pu`. Each chunk's go to memory once its `dS` is stored; the
+    // last chunk's once the barrier that hands tensor memory back has passed and the products that follow are issued.
+    let bias_grads = spec.surface.bias_grads;
+    if surface::bias_sums_rows(spec) {
+        body.push("mov.f32 %f_grow0, 0f00000000;".into());
+    }
+    let add_bias_grads = |body: &mut Vec<String>, col_base: u32| {
+        body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col_base};"));
+        surface::emit_bias_grad_points(body, spec, "0", "%r_kv_tok", "%f_pu");
+        if surface::bias_sums_columns(spec) {
+            surface::emit_bias_grad_columns(body, "%r_kv_tok", "%f_pu");
+        }
+    };
     for chunk in 0..s_col_chunks {
         let col_base = chunk * 8;
         emit_load_8_elems_swizzled(
@@ -965,6 +1022,20 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%f_p",
             Some("%p_active_q"),
         );
+        if raw_p {
+            emit_load_8_elems_swizzled(
+                &mut body,
+                spec.dtype,
+                p_swizzle,
+                spec.block_q,
+                spec.block_kv,
+                if own_p { "%r_own_addr" } else { "%r_p_addr" },
+                "%r_local_q",
+                col_base,
+                "%f_pu",
+                Some("%p_active_q"),
+            );
+        }
         body.extend([
             format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {col_base};"),
             "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
@@ -972,7 +1043,28 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         ]);
         for c in 0..8u32 {
             body.push(format!("setp.eq.f32 %p_m2, %f_p{c}, 0f00000000;"));
+            // `dP` of what the dropout keeps.
+            if dropout {
+                body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {};", col_base + c));
+                surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
+                body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_drop;"));
+            }
             body.push(format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"));
+            if bias_grads {
+                // A hidden key's logit, and a row the CTA lacks, take no gradient.
+                let g = format!("%f_pu{c}");
+                if !raw_p {
+                    body.push(format!("mul.f32 {g}, %f_p{c}, %f_inv_scale_ln;"));
+                }
+                body.extend([
+                    format!("mul.f32 {g}, {g}, %f_s{c};"),
+                    format!("selp.f32 {g}, 0f00000000, {g}, %p_m2;"),
+                    format!("selp.f32 {g}, {g}, 0f00000000, %p_active_q;"),
+                ]);
+                if surface::bias_sums_rows(spec) {
+                    body.push(format!("add.f32 %f_grow0, %f_grow0, {g};"));
+                }
+            }
             body.push(format!("mul.f32 %f_s{c}, %f_p{c}, %f_s{c};"));
             body.push(format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"));
         }
@@ -988,6 +1080,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%f_s",
             Some("%p_active_q"),
         );
+        if bias_grads && chunk + 1 < s_col_chunks {
+            add_bias_grads(&mut body, col_base);
+        }
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
@@ -1056,6 +1151,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         );
     }
     body.push("setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into());
+    if bias_grads {
+        add_bias_grads(&mut body, (s_col_chunks - 1) * 8);
+        if surface::bias_sums_rows(spec) {
+            surface::emit_bias_grad_row(&mut body, "0", "%r_q_tok", "%f_grow0", "%p_load_q");
+        }
+    }
     emit_mbarrier_wait_phase(&mut body, dq_bar_off, "%r_iter_phase", false, "DQ");
     body.push("tcgen05.fence::after_thread_sync;".into());
     surface::emit_row_address(
@@ -1284,6 +1385,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     "%r_do_addr",
                     "%r_p_addr",
                     "%r_ds_addr",
+                    "%r_own_addr",
                     "%r_tmem_row",
                     "%r_tmem_dk_row",
                     "%r_tmem_dv_row",
@@ -1329,6 +1431,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 &[
                     "%f_scale",
                     "%f_scale_ln",
+                    "%f_inv_scale_ln",
                     "%f_cap",
                     "%f_inv_cap",
                     "%f_sc_z",
@@ -1341,7 +1444,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     "%f_dcap",
                 ],
             ),
-        ]]
+        ], if spec.surface.bias_grads { vec![PtxRegDecl::bank(PtxType::F32, "%f_pu", 8)] } else { Vec::new() }]
         .concat()),
         body: body.into(),
     }
@@ -1407,7 +1510,21 @@ fn emit_two_row_bwd_p_and_ds_stage(
     body.push("shl.b32 %r_kv_col, %r_col_lane, 1;".into());
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
         surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}"));
+        surface::emit_row_terms(body, spec, slot, q_tok);
         surface::emit_span_bits(body, spec, slot, "%r_kv_base", Some("%r_kv_col"));
+    }
+    // A column's eight lanes share `%r_col_lane`, which the first four lead; a row's four lanes share a group, which
+    // its first leads.
+    let (columns, rows) = (surface::bias_sums_columns(spec), surface::bias_sums_rows(spec));
+    if columns {
+        body.push("setp.lt.u32 %p_lead, %r_lane, 4;".into());
+    }
+    if rows {
+        body.extend([
+            "setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into(),
+            "mov.f32 %f_grow0, 0f00000000;".into(),
+            "mov.f32 %f_grow1, 0f00000000;".into(),
+        ]);
     }
     for g in 0..s_groups {
         let base_col = g * 8;
@@ -1435,21 +1552,58 @@ fn emit_two_row_bwd_p_and_ds_stage(
                         spec.surface.accurate,
                     );
                 }
+                surface::emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{idx}"));
                 emit_score_mask_pred(body, spec, q_reg, "%r_kv_tok");
                 surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
+                let stands = surface::emit_hide_backward(body, spec, &format!("%f_s{idx}"), (q_reg, "%r_kv_tok"));
                 body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
                 body.push("ex2.approx.f32 %f_p_val, %f_p_val;".into());
-                body.push("selp.f32 %f_p_val, %f_p_val, 0f00000000, %p_mask;".into());
+                body.push(format!("selp.f32 %f_p_val, %f_p_val, 0f00000000, {stands};"));
+                // `dP` of what the dropout keeps; `dV` takes the probabilities it keeps.
+                if spec.surface.dropout.is_some() {
+                    surface::emit_drop(body, spec, slot, "%r_kv_tok");
+                    body.push(format!("mul.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
+                }
                 body.push(format!("sub.f32 %f_ds_val, %f_dp{idx}, {drow_reg};"));
                 body.push("mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into());
+                if spec.surface.bias_grads {
+                    // A hidden key's logit takes no gradient.
+                    body.push("selp.f32 %f_g, %f_ds_val, 0f00000000, %p_mask;".into());
+                    surface::emit_bias_grad_point(body, spec, slot, "%r_kv_tok", "%f_g");
+                    if columns {
+                        body.push(if slot == "0" {
+                            "mov.f32 %f_gsum, %f_g;".into()
+                        } else {
+                            "add.f32 %f_gsum, %f_gsum, %f_g;".into()
+                        });
+                    }
+                    if rows {
+                        body.push(format!("add.f32 %f_grow{slot}, %f_grow{slot}, %f_g;"));
+                    }
+                }
                 if spec.softcap {
                     body.push("mul.f32 %f_ds_val, %f_ds_val, %f_dcap;".into());
                 }
                 body.push("mul.f32 %f_ds_val, %f_ds_val, %f_scale_ln;".into());
                 body.push("selp.f32 %f_ds_val, %f_ds_val, 0f00000000, %p_mask;".into());
-                body.push(format!("mov.f32 %f_s{idx}, %f_p_val;"));
+                if spec.surface.dropout.is_some() {
+                    body.push(format!("mul.f32 %f_s{idx}, %f_p_val, %f_drop;"));
+                } else {
+                    body.push(format!("mov.f32 %f_s{idx}, %f_p_val;"));
+                }
                 body.push(format!("mov.f32 %f_dp{idx}, %f_ds_val;"));
             }
+            if columns {
+                surface::emit_lane_sum(body, "%f_gsum", &[4, 8, 16]);
+                surface::emit_bias_grad_column(body, "%r_kv_tok", "%f_gsum", "%p_lead");
+            }
+        }
+    }
+    if rows {
+        for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
+            let sum = format!("%f_grow{slot}");
+            surface::emit_lane_sum(body, &sum, &[1, 2]);
+            surface::emit_bias_grad_row(body, slot, q_tok, &sum, "%p_lead_row");
         }
     }
     // `P` is read only by the gradient of the values.
@@ -1750,7 +1904,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
     ]);
     emit_gradient_bases(&mut body, spec);
     surface::emit_backward_heads(&mut body, spec);
-    surface::emit_span_setup(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
     emit_softcap_constants(&mut body, spec);
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),
@@ -2333,7 +2487,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     ]);
     emit_gradient_bases(&mut body, spec);
     surface::emit_backward_heads(&mut body, spec);
-    surface::emit_span_setup(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
     emit_softcap_constants(&mut body, spec);
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec,
+    AttentionScheduleKind, AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec,
     emit_attention_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -665,6 +665,27 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
+            (
+                "band_fill",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    fill: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "dropped",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    bias: Some(Bias::Separable),
+                    dropout: Some(Dropout::of_rate(0.1, true, true)),
+                    ..AttentionSurface::default()
+                },
+            ),
         ] {
             let label = format!("{label}_{form}");
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
@@ -771,6 +792,47 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
+            (
+                "separable",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    bias: Some(Bias::Separable),
+                    bias_grads: true,
+                    fill: true,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "alibi",
+                AttentionSurface {
+                    heads: 8,
+                    bias: Some(Bias::Key { rows: false, heads: true }),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "dense",
+                AttentionSurface {
+                    heads: 8,
+                    bias: Some(Bias::Dense { rows: true, heads: false }),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "dropped",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    bias: Some(Bias::Separable),
+                    bias_grads: true,
+                    dropout: Some(Dropout::of_rate(0.1, true, true)),
+                    ..AttentionSurface::default()
+                },
+            ),
         ] {
             let label = format!("{label}_{form}");
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
@@ -811,6 +873,12 @@ ptxas: &Path, version: Version) -> Report {
         };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        // Capped, with a dropout and the gradient of a separable bias: the keys' CTA keeps the probabilities whole.
+        let label = format!("{label}_dropped");
+        let surface = AttentionSurface { bias: Some(Bias::Separable), bias_grads: true, dropout: Some(Dropout::of_rate(0.1, false, false)), ..spec.surface };
+        let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), softcap: true, surface, ..spec };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
     report
 }

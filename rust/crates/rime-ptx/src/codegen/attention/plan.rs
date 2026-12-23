@@ -134,6 +134,9 @@ pub struct PrefillTileConfig {
     pub one_tile: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
+    /// Backward: whether the bias's gradient reads the probabilities before the dropout beside the dropped ones that `dV`
+    /// takes (`owns_probability_tile`): a capped call with dropout and the bias's gradient.
+    pub keeps_probabilities: bool,
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -1112,6 +1115,22 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
 /// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail. Where its 512 columns hold not all
 /// three, one CTA of a tile accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient
 /// at the start and the tail past the wider.
+/// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
+/// reads the probabilities before the dropout (`keeps`) and `P` holds the dropped ones of the `dV` that the CTA makes. A
+/// tile of keys that two CTAs share leaves `dV` to the other, whose `P` is its own.
+pub const fn owns_probability_tile(
+    family: NvidiaIsaFamily,
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
+    keeps: bool,
+) -> bool {
+    let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let split = matches!(backward_columns(block_kv, head_dim, value_dim, key_grads), Some((_, true)));
+    keeps && key_grads && blackwell && !split
+}
+
 pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
@@ -1374,9 +1393,25 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        match s2.checked_add(p2) {
-            Some(v) => Ok(v),
-            None => Err(AttentionPlanError::SmemBudgetExceeded),
+        let s3 = match s2.checked_add(p2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let owns = owns_probability_tile(
+            cfg.family,
+            cfg.block_kv,
+            cfg.head_dim,
+            cfg.value_dim,
+            cfg.key_grads,
+            cfg.keeps_probabilities,
+        );
+        if owns {
+            match s3.checked_add(p_bytes) {
+                Some(v) => Ok(v),
+                None => Err(AttentionPlanError::SmemBudgetExceeded),
+            }
+        } else {
+            Ok(s3)
         }
     } else {
         let k_elems = match local_kv.checked_mul(cfg.head_dim) {
@@ -1515,6 +1550,7 @@ pub fn derive_prefill_resources(
         cta_div: 1,
         one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
         key_grads: true,
+        keeps_probabilities: false,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
