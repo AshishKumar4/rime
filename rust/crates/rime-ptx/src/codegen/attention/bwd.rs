@@ -220,33 +220,61 @@ pub(super) fn emit_rope_pullback_rows(body: &mut Vec<String>, spec: &AttentionCo
         "add.u64 %rd_rt_cs, %rd_rt_cs, %rd_rt_ptr;".into(),
         "mov.u32 %r_rt_p, 0;".into(),
         format!("L_RT_PAIR_{tag}:"),
+        // Four pairs a step, 16 bytes at a time: their angles, and their elements, side by side where pairs interleave
+        // and four apart in each half where they do not.
+        "mul.wide.u32 %rd_rt_ptr, %r_rt_p, 4;".into(),
+        "add.u64 %rd_rt_a, %rd_rt_ptr, %rd_rt_cos;".into(),
+        "ld.global.v4.f32 {%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}, [%rd_rt_a];".into(),
+        "add.u64 %rd_rt_a, %rd_rt_ptr, %rd_rt_cs;".into(),
+        "ld.global.v4.f32 {%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}, [%rd_rt_a];".into(),
     ]);
-    if rope.interleaved {
-        body.extend([format!("mad.lo.u32 %r_rt_a, %r_rt_p, 2, {start};"), "add.u32 %r_rt_bc, %r_rt_a, 1;".into()]);
+    // `(a_k, b_k)`: the elements of pair `k`, at `%rd_rt_a` and `%rd_rt_b`.
+    let (firsts, seconds): ([String; 4], [String; 4]) = if rope.interleaved {
+        body.extend([
+            format!("mad.lo.u32 %r_rt_a, %r_rt_p, 2, {start};"),
+            "mul.wide.u32 %rd_rt_a, %r_rt_a, 4;".into(),
+            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_row;".into(),
+            "add.u64 %rd_rt_b, %rd_rt_a, 16;".into(),
+            "ld.global.v4.f32 {%f_rt_a0, %f_rt_b0, %f_rt_a1, %f_rt_b1}, [%rd_rt_a];".into(),
+            "ld.global.v4.f32 {%f_rt_a2, %f_rt_b2, %f_rt_a3, %f_rt_b3}, [%rd_rt_b];".into(),
+        ]);
+        (std::array::from_fn(|k| format!("%f_rt_a{k}")), std::array::from_fn(|k| format!("%f_rt_b{k}")))
     } else {
-        body.extend([format!("add.u32 %r_rt_a, %r_rt_p, {start};"), format!("add.u32 %r_rt_bc, %r_rt_a, {half};")]);
+        body.extend([
+            format!("add.u32 %r_rt_a, %r_rt_p, {start};"),
+            "mul.wide.u32 %rd_rt_a, %r_rt_a, 4;".into(),
+            "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_row;".into(),
+            format!("add.u64 %rd_rt_b, %rd_rt_a, {};", 4 * half),
+            "ld.global.v4.f32 {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3}, [%rd_rt_a];".into(),
+            "ld.global.v4.f32 {%f_rt_b0, %f_rt_b1, %f_rt_b2, %f_rt_b3}, [%rd_rt_b];".into(),
+        ]);
+        (std::array::from_fn(|k| format!("%f_rt_a{k}")), std::array::from_fn(|k| format!("%f_rt_b{k}")))
+    };
+    // `(c a + s b, c b - s a)`, back into the places of `a` and `b`.
+    for k in 0..4 {
+        let (a, b) = (&firsts[k], &seconds[k]);
+        body.extend([
+            format!("mul.f32 %f_rt_x, {b}, %f_rt_s{k};"),
+            format!("fma.rn.f32 %f_rt_x, {a}, %f_rt_c{k}, %f_rt_x;"),
+            format!("mul.f32 %f_rt_y, {a}, %f_rt_s{k};"),
+            "neg.f32 %f_rt_y, %f_rt_y;".into(),
+            format!("fma.rn.f32 {b}, {b}, %f_rt_c{k}, %f_rt_y;"),
+            format!("mov.f32 {a}, %f_rt_x;"),
+        ]);
     }
+    body.extend(if rope.interleaved {
+        [
+            "st.global.v4.f32 [%rd_rt_a], {%f_rt_a0, %f_rt_b0, %f_rt_a1, %f_rt_b1};".to_string(),
+            "st.global.v4.f32 [%rd_rt_b], {%f_rt_a2, %f_rt_b2, %f_rt_a3, %f_rt_b3};".to_string(),
+        ]
+    } else {
+        [
+            "st.global.v4.f32 [%rd_rt_a], {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3};".to_string(),
+            "st.global.v4.f32 [%rd_rt_b], {%f_rt_b0, %f_rt_b1, %f_rt_b2, %f_rt_b3};".to_string(),
+        ]
+    });
     body.extend([
-        "mul.wide.u32 %rd_rt_a, %r_rt_a, 4;".into(),
-        "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_row;".into(),
-        "mul.wide.u32 %rd_rt_b, %r_rt_bc, 4;".into(),
-        "add.u64 %rd_rt_b, %rd_rt_b, %rd_rt_row;".into(),
-        "ld.global.f32 %f_rt_a, [%rd_rt_a];".into(),
-        "ld.global.f32 %f_rt_b, [%rd_rt_b];".into(),
-        "mul.wide.u32 %rd_rt_ptr, %r_rt_p, 4;".into(),
-        "add.u64 %rd_rt_ptr, %rd_rt_ptr, %rd_rt_cos;".into(),
-        "ld.global.f32 %f_rt_c, [%rd_rt_ptr];".into(),
-        "mul.wide.u32 %rd_rt_ptr, %r_rt_p, 4;".into(),
-        "add.u64 %rd_rt_ptr, %rd_rt_ptr, %rd_rt_cs;".into(),
-        "ld.global.f32 %f_rt_s, [%rd_rt_ptr];".into(),
-        "mul.f32 %f_rt_x, %f_rt_b, %f_rt_s;".into(),
-        "fma.rn.f32 %f_rt_x, %f_rt_a, %f_rt_c, %f_rt_x;".into(),
-        "mul.f32 %f_rt_y, %f_rt_a, %f_rt_s;".into(),
-        "neg.f32 %f_rt_y, %f_rt_y;".into(),
-        "fma.rn.f32 %f_rt_y, %f_rt_b, %f_rt_c, %f_rt_y;".into(),
-        "st.global.f32 [%rd_rt_a], %f_rt_x;".into(),
-        "st.global.f32 [%rd_rt_b], %f_rt_y;".into(),
-        "add.u32 %r_rt_p, %r_rt_p, 1;".into(),
+        "add.u32 %r_rt_p, %r_rt_p, 4;".into(),
         format!("setp.lt.u32 %p_rt, %r_rt_p, {half};"),
         format!("@%p_rt bra L_RT_PAIR_{tag};"),
     ]);
@@ -264,7 +292,11 @@ pub(super) fn turn_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
             "%r_rt_tok", "%r_rt_b", "%r_rt_t", "%r_rt_p", "%r_rt_a", "%r_rt_bc",
         ]),
         PtxRegDecl::named(PtxType::U64, &["%rd_tk", "%rd_ticket", "%rd_turn", "%rd_rt_row", "%rd_rt_cs", "%rd_rt_cos", "%rd_rt_ptr", "%rd_rt_a", "%rd_rt_b"]),
-        PtxRegDecl::named(PtxType::F32, &["%f_rt_a", "%f_rt_b", "%f_rt_c", "%f_rt_s", "%f_rt_x", "%f_rt_y"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_rt_x", "%f_rt_y"]),
+        PtxRegDecl::bank(PtxType::F32, "%f_rt_a", 4),
+        PtxRegDecl::bank(PtxType::F32, "%f_rt_b", 4),
+        PtxRegDecl::bank(PtxType::F32, "%f_rt_c", 4),
+        PtxRegDecl::bank(PtxType::F32, "%f_rt_s", 4),
         PtxRegDecl::named(PtxType::Pred, &["%p_tk", "%p_tk_row", "%p_rt"]),
     ]
 }

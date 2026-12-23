@@ -460,12 +460,13 @@ impl AttentionCodegenSpec {
     }
 }
 
-/// Legalizes `spec` for its target's facts and emits native FlashAttention PTX.
-/// Whether `rope` turns pairs of a head `head_dim` wide: an even count of its channels, at least one pair.
+/// Whether `rope` turns pairs of a head `head_dim` wide: of its channels, whole groups of four pairs (a pullback turns
+/// four at a time, 16 bytes of each side), at least one.
 fn rope_fits(rope: surface::Rope, head_dim: u32) -> bool {
-    rope.rotary_dim >= 2 && rope.rotary_dim.is_multiple_of(2) && rope.rotary_dim <= head_dim
+    rope.rotary_dim >= 8 && rope.rotary_dim.is_multiple_of(8) && rope.rotary_dim <= head_dim
 }
 
+/// Legalizes `spec` for its target's facts and emits native FlashAttention PTX.
 pub fn emit_attention_ptx(
     spec: &AttentionCodegenSpec,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
