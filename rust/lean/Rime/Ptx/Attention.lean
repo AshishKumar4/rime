@@ -12,10 +12,12 @@ Unbounded Lean 4 proofs over all 4 Aeneas-extracted certifying planners and vali
 - `derive_attention_gqa_ratio_spec`: exact positive integer GQA divisibility `num_q_heads = g * num_kv_heads`
   and `num_q_heads ≤ 65535` (no CUDA `grid.z` or `u16` ABI truncation).
 - `validate_paged_kv_alignment_spec`: exact paged-KV block alignment (`page_size | block_kv` or `block_kv | page_size`).
+- `derive_vector_decode_plan_sound`: the vector kernels' decode plans, as `AttentionPlanOk`.
 - `derive_decode_kv_splits_spec`: panic-free FlashDecoding Split-KV wave sizing: what is asked for, or the fewest splits of
   least time (`Rime.Facts.split_parts_spec`).
 - `derive_attention_plan_sound`: end-to-end certified `AttentionLaunchPlan` invariants across
-  DecodeSplitKv / DecodeMerge / QsaForward / QsaBackward / PrefillForward / PrefillBackward,
+  DecodeSplitKv / DecodeDirect (on the prefill forward where it takes them, `DecodeForwardOk`, else the vector kernels) /
+  DecodeMerge (of the parts its split takes) / QsaForward / QsaBackward / PrefillForward / PrefillBackward,
   preserving exact GQA quotient, exact requested `head_dim`/`value_dim`, CUDA grid bounds,
   exact per-family tile constraints (`PrefillFamilyTilesOk`), exact Blackwell prefill TMEM
   sufficiency (`needed ≤ tmem_columns ≤ 512`), and exact layout-size SMEM lower/upper bounds
@@ -3530,6 +3532,328 @@ private theorem pick_prefill_spec
           exact ⟨by omega, by omega⟩
   · exact h1
 
+/-- Where a decode runs (`decode_runs_on_forward`) is decided without failing. -/
+@[step]
+private theorem decode_runs_on_forward_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (head_dim value_dim : Std.U32) :
+    codegen.attention.plan.decode_runs_on_forward family dtype head_dim value_dim ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.decode_runs_on_forward
+  cases dtype
+  all_goals dsimp only
+  all_goals first
+    | (simp only [WP.spec_ok]; done)
+    | (step as ⟨r, _⟩
+       cases r <;> simp only [WP.spec_ok])
+
+/-- Whether pages line up with a tile of keys (`decode_pages_line_up`) is decided without failing. -/
+@[step]
+private theorem decode_pages_line_up_spec (page_size block_kv : Std.U32) :
+    codegen.attention.plan.decode_pages_line_up page_size block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.decode_pages_line_up
+  split
+  · simp only [WP.spec_ok]
+  · step as ⟨b, _⟩
+    split
+    · simp only [WP.spec_ok]
+    · step as ⟨b1, _⟩
+      split
+      · apply WP.spec_mono (core.num.U32.is_multiple_of.spec page_size 8#u32)
+        intro _ _
+        trivial
+      · simp only [WP.spec_ok]
+
+/-- A decode's tile packs at least one query head and at most its rows (`decode_packed_heads`). -/
+@[step]
+private theorem decode_packed_heads_spec (gqa_ratio rows : Std.U32) (hrows : 1 ≤ rows.val) :
+    codegen.attention.plan.decode_packed_heads gqa_ratio rows ⦃ p => 1 ≤ p.val ∧ p.val ≤ rows.val ⦄ := by
+  unfold codegen.attention.plan.decode_packed_heads codegen.attention.plan.decode_packed_heads_loop
+  apply loop.spec_decr_nat (fun (p : Std.U32) => p.val) (fun p => 1 ≤ p.val ∧ p.val ≤ rows.val)
+  · intro p ⟨h1, hle⟩
+    unfold codegen.attention.plan.decode_packed_heads_loop.body
+    split
+    · rename_i hgt
+      have hgt' : 1 < p.val := by scalar_tac
+      step as ⟨b, _⟩
+      split
+      · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
+      · step as ⟨p1, hp1⟩
+        try simp only [WP.spec_ok]
+        try simp only [and_assoc]
+        exact ⟨by omega, by omega, by omega⟩
+    · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
+  · exact ⟨hrows, le_refl _⟩
+
+/-- A decode's tile of keys (`pick_decode_key_tile`) is a forward tile of the request's (`pick_prefill`), at least one
+stage deep. -/
+@[step]
+private theorem pick_decode_key_tile_spec
+    (tile_req : codegen.attention.plan.AttentionPlanRequest) (page_size : Std.U32)
+    (facts : codegen.legalize.NvidiaTargetFacts) :
+    codegen.attention.plan.pick_decode_key_tile tile_req page_size facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t => 1 ≤ t.1.val ∧
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities t.2.1 t.2.2.1
+            tile_req.head_dim tile_req.value_dim t.1 t.2.2.2 ⦄ := by
+  unfold codegen.attention.plan.pick_decode_key_tile
+  split
+  · exact pick_prefill_spec tile_req facts false
+  · have hstart :
+        (if page_size >= 8#u32 then
+           do
+           let b ← core.num.U32.is_multiple_of page_size 8#u32
+           if b then ok 128#u32 else ok 0#u32
+         else ok 0#u32) ⦃ _ => True ⦄ := by
+      split
+      · step as ⟨b, _⟩
+        split <;> simp only [WP.spec_ok]
+      · simp only [WP.spec_ok]
+    apply WP.spec_bind hstart
+    intro block_kv _
+    apply WP.spec_bind (Pₘ := fun (found : core.result.Result (Std.U32 × Std.U32 × Std.U32 ×
+        codegen.attention.plan.PrefillResources) codegen.attention.plan.AttentionPlanError) =>
+      match found with
+      | .Err _ => True
+      | .Ok t => 1 ≤ t.1.val ∧
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities t.2.1 t.2.2.1
+            tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
+    · unfold codegen.attention.plan.pick_decode_key_tile_loop
+      apply loop.spec_decr_nat
+        (fun (s : core.result.Result (Std.U32 × Std.U32 × Std.U32 × codegen.attention.plan.PrefillResources)
+            codegen.attention.plan.AttentionPlanError × Std.U32) => s.2.val)
+        (fun s => match s.1 with
+          | .Err _ => True
+          | .Ok t => 1 ≤ t.1.val ∧
+              PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities t.2.1 t.2.2.1
+                tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
+      · rintro ⟨found, bkv⟩ hinv
+        unfold codegen.attention.plan.pick_decode_key_tile_loop.body
+        dsimp only at hinv ⊢
+        split
+        · rename_i hge
+          step as ⟨b6, _⟩
+          apply WP.spec_bind (Pₘ := fun (f : core.result.Result (Std.U32 × Std.U32 × Std.U32 ×
+              codegen.attention.plan.PrefillResources) codegen.attention.plan.AttentionPlanError) =>
+            match f with
+            | .Err _ => True
+            | .Ok t => 1 ≤ t.1.val ∧
+                PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities t.2.1 t.2.2.1
+                  tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
+          · split
+            · exact pick_prefill_spec _ facts false
+            · exact (WP.spec_ok _).mpr hinv
+          · intro found1 hfound1
+            cases found1 with
+            | Ok t =>
+              simp only [WP.spec_ok]
+              have h0 : (0#u32 : Std.U32).val < bkv.val := by scalar_tac
+              refine ⟨?_, ?_⟩ <;> first | exact hfound1 | exact h0 | omega
+            | Err e =>
+              dsimp only
+              have h16 : 16 ≤ bkv.val := by scalar_tac
+              step as ⟨bkv1, hbkv1⟩
+              try simp only [WP.spec_ok]
+              refine ⟨?_, ?_⟩ <;> first | trivial | omega
+        · exact (WP.spec_ok _).mpr hinv
+      · trivial
+    · intro found hfound
+      cases found with
+      | Ok t => exact (WP.spec_ok _).mpr hfound
+      | Err _ => exact pick_prefill_spec tile_req facts false
+
+/-- A decode's tile has one warpgroup's rows or two (`decode_rows`). -/
+@[step]
+private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q : Std.U32) :
+    codegen.attention.plan.decode_rows family gqa_ratio seq_q ⦃ r => 64 ≤ r.val ∧ r.val ≤ 128 ⦄ := by
+  unfold codegen.attention.plan.decode_rows
+  have hfit : (UScalar.cast .U64 gqa_ratio).val * (UScalar.cast .U64 seq_q).val ≤ U64.max := by
+    have h1 : (UScalar.cast .U64 gqa_ratio).val ≤ U32.max := by scalar_tac
+    have h2 : (UScalar.cast .U64 seq_q).val ≤ U32.max := by scalar_tac
+    rw [U32.max_eq, U64.max_eq] at *
+    have := Nat.mul_le_mul h1 h2; omega
+  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  all_goals first
+    | scalar_tac
+    | (step as ⟨i2, _⟩
+       split <;> simp only [WP.spec_ok] <;> scalar_tac)
+
+/-- A decode on the prefill forward (`plan_decode_forward`) of a `DecodeSplitKv` or `DecodeDirect` call: every invariant
+of `AttentionPlanOk`, the decode's own in `DecodeForwardOk`. -/
+private theorem plan_decode_forward_spec
+    (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (gqa : Std.U32)
+    (hkind : req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect)
+    (hsq_pos : req.seq_q.val > 0) (hskv_pos : req.seq_kv.val > 0)
+    (hhd_pos : req.head_dim.val > 0) (hvd_pos : req.value_dim.val > 0)
+    (hq_lo : 1 ≤ req.num_q_heads.val) (hq_hi : req.num_q_heads.val ≤ 65535)
+    (hgqa_eq : gqa.val = req.num_q_heads.val / req.num_kv_heads.val)
+    (hgqa_ge1 : gqa.val ≥ 1) (hgqa_mod : req.num_q_heads.val % req.num_kv_heads.val = 0)
+    (hpdl_ok : req.uses_pdl = true → facts.supports_pdl = true) :
+    codegen.attention.plan.plan_decode_forward req facts gqa ⦃ r =>
+      match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
+  unfold codegen.attention.plan.plan_decode_forward
+  have hkv_pos : 1 ≤ req.num_kv_heads.val := by
+    by_contra h
+    have h0 : req.num_kv_heads.val = 0 := by omega
+    rw [h0, Nat.div_zero] at hgqa_eq
+    omega
+  have hnot_pf : req.kind ≠ .PrefillForward := by rcases hkind with h | h <;> simp [h]
+  have hnot_pb : req.kind ≠ .PrefillBackward := by rcases hkind with h | h <;> simp [h]
+  have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
+  have hnot_qf : req.kind ≠ .QsaForward := by rcases hkind with h | h <;> simp [h]
+  have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
+  apply WP.spec_bind (Pₘ := fun (d : Bool) => d = true ↔ req.kind = .DecodeDirect)
+  · cases req.kind <;> simp
+  intro direct hdirect
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · split <;> simp only [WP.spec_ok]
+  intro parts_of_direct _
+  split
+  · exact (WP.spec_ok _).mpr trivial
+  rename_i hdoc
+  have hdoc_f : req.has_doc_ids = false := by simpa using hdoc
+  split
+  · exact (WP.spec_ok _).mpr trivial
+  step as ⟨rows, hrows_lo, hrows_hi⟩
+  step as ⟨packed, hp1, hp_le⟩
+  step as ⟨i, _⟩
+  apply WP.spec_bind (pick_decode_key_tile_spec _ req.page_size facts)
+  intro r hr
+  cases r with
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Ok val =>
+    simp only [attn_try_branch_ok, bind_ok]
+    rcases val with ⟨stages, block_q, block_kv, res⟩
+    dsimp only at hr ⊢
+    obtain ⟨hst1, hcand⟩ := hr
+    have hcand' := hcand
+    obtain ⟨htiles, _, hsm_max, htp128, htp384, htp_hw, htm_hw, htm512, _⟩ := hcand'
+    have hbq_pos : block_q.val > 0 := by
+      cases hfam_c : facts.family with
+      | BlackwellTcgen05Tmem =>
+        have hq := (htiles.2.2.2.2.2.2.2.2.2.1 hfam_c).1; omega
+      | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+        have hq := (htiles.2.2.2.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
+    have hbkv_pos : block_kv.val > 0 := by have := htiles.1; omega
+    simp only [lift, bind_ok]
+    have hmul_fit : (UScalar.cast .U64 req.seq_q).val * (UScalar.cast .U64 packed).val ≤ U64.max := by
+      have h1 : (UScalar.cast .U64 req.seq_q).val ≤ U32.max := by scalar_tac
+      have h2 : (UScalar.cast .U64 packed).val ≤ U32.max := by scalar_tac
+      rw [U32.max_eq, U64.max_eq] at *
+      have := Nat.mul_le_mul h1 h2; omega
+    step as ⟨i3, hi3⟩
+    have hi3_pos : 1 ≤ i3.val := by
+      have h1 : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
+      have h2 : 1 ≤ (UScalar.cast .U64 packed).val := by scalar_tac
+      rw [hi3]; exact Nat.one_le_iff_ne_zero.mpr (Nat.mul_ne_zero (by omega) (by omega))
+    step as ⟨i4, hi4⟩
+    have hi5_pos : (UScalar.cast .U64 block_q).val ≠ 0 := by scalar_tac
+    step as ⟨i6, hi6⟩
+    have hi6_le : i6.val ≤ i4.val := by rw [hi6]; exact Nat.div_le_self _ _
+    step as ⟨q_tiles, _⟩
+    apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+    · split
+      · step as ⟨g, _⟩
+        all_goals trivial
+      · exact (WP.spec_ok _).mpr trivial
+    intro groups _
+    step as ⟨grid_x, _⟩
+    apply WP.spec_bind (Pₘ := fun (h : Std.U32) =>
+      h.val = (if 1 < packed.val then req.num_kv_heads.val else req.num_q_heads.val))
+    · split
+      · rename_i hgt
+        have : 1 < packed.val := by scalar_tac
+        simp only [WP.spec_ok, this, ↓reduceIte]
+      · rename_i hle
+        have : ¬ 1 < packed.val := by scalar_tac
+        simp only [WP.spec_ok, this, ↓reduceIte]
+    intro heads hheads
+    have hheads_pos : 1 ≤ heads.val := by rw [hheads]; split <;> omega
+    split
+    · exact (WP.spec_ok _).mpr trivial
+    split
+    · exact (WP.spec_ok _).mpr trivial
+    rename_i hbatch
+    have hbatch_le : req.batch.val ≤ 65535 := by
+      have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
+        simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
+      have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+      omega
+    split
+    · exact (WP.spec_ok _).mpr trivial
+    apply WP.spec_bind (Pₘ := fun (k : Std.U32) => 1 ≤ k.val ∧ (req.kind = .DecodeDirect → k.val = 1) ∧
+      (req.kind = .DecodeSplitKv → req.requested_splits.val > 0 → k = req.requested_splits))
+    · split
+      · rename_i hd
+        refine (WP.spec_ok _).mpr ⟨by decide, fun _ => by decide, fun hs => ?_⟩
+        have := hdirect.mp hd
+        rw [this] at hs
+        cases hs
+      · rename_i hnd
+        split
+        · rename_i hreq
+          refine (WP.spec_ok _).mpr ⟨by scalar_tac, fun hd => absurd (hdirect.mpr hd) hnd, fun _ _ => rfl⟩
+        · rename_i hreq
+          step as ⟨c1, _⟩
+          step as ⟨ctas, _⟩
+          step as ⟨i12, hi12⟩
+          step as ⟨i13, hi13⟩
+          have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
+          step as ⟨tiles, _⟩
+          step as ⟨i14, _⟩
+          apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ i14)
+          intro k hk
+          exact ⟨hk.1, fun hd => absurd (hdirect.mpr hd) hnd, fun _ hpos => absurd hpos (by scalar_tac)⟩
+    intro kv_splits ⟨hk1, hk_dir, hk_req⟩
+    step as ⟨i11, hi11⟩
+    split
+    · exact (WP.spec_ok _).mpr trivial
+    rename_i hfit
+    have hhk : heads.val * kv_splits.val ≤ 65535 := by
+      have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
+        simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
+      have hle : i11.val ≤ 65535 := by
+        have : i11.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
+        have hc : (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val = 65535 := by
+          rw [U32.cast_U64_val_eq, hyz]
+        omega
+      have hm : i11.val = min U64.max ((UScalar.cast .U64 heads).val * (UScalar.cast .U64 kv_splits).val) := hi11
+      rw [U32.cast_U64_val_eq, U32.cast_U64_val_eq, U64.max_eq] at hm
+      omega
+    have hk_le : kv_splits.val ≤ 65535 := by
+      have := Nat.le_mul_of_pos_left kv_splits.val hheads_pos
+      omega
+    apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
+    intro sm _
+    simp only [WP.spec_ok]
+    unfold AttentionPlanOk
+    dsimp only
+    refine ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
+      hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hp1, hst1, htp128, htp384, htp_hw,
+      hsm_max, htm_hw, htm512, hk1, hk_le,
+      fun hk hpos => hk_req (hk.resolve_right hnot_dm) hpos,
+      fun _ => ⟨rfl, fun h => by cases h⟩, hpdl_ok,
+      fun _ h => by cases h, fun h => False.elim (hnot_dm h),
+      fun hd => ⟨hk_dir hd, fun h => by cases h⟩,
+      fun _ _ => ⟨hdoc_f, hp1, hbatch_le, ⟨res, hcand, rfl, rfl, rfl⟩, by rw [← hheads]; exact hhk⟩,
+      fun h => False.elim (hnot_qf h), fun h => False.elim (hnot_qb h),
+      fun h => False.elim (hnot_pf h), fun h => False.elim (hnot_pb h)⟩
+
+/-- A plan of the vector kernels' (`plan_attention_decode`) for a request that asks for the splits `s` instead is one of
+the request's where these are what it asks for, if any. -/
+private theorem attention_plan_ok_of_requested_splits
+    (p : codegen.attention.plan.AttentionLaunchPlan) (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (s : Std.U32)
+    (h : AttentionPlanOk p { req with requested_splits := s } facts)
+    (hs : req.requested_splits.val > 0 → p.kv_splits = req.requested_splits) :
+    AttentionPlanOk p req facts := by
+  unfold AttentionPlanOk at h ⊢
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20, h21, h22,
+    _, hrest⟩ := h
+  exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20, h21, h22,
+    fun _ hpos => hs hpos, hrest⟩
+
 private theorem plan_attention_prefill_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
@@ -3636,14 +3960,71 @@ theorem derive_attention_plan_sound
   | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
   | Ok gqa =>
     simp only [attn_try_branch_ok, bind_ok]
-    obtain ⟨hsq_pos, hhd_pos, hvd_pos, hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hpdl_ok⟩ := hrc
+    obtain ⟨hsq_pos, hhd_pos, hvd_pos, hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hpdl_ok, hskv_pos, _⟩ := hrc
+    step as ⟨on_forward, _⟩
     cases hkind : req.kind
     · exact plan_attention_prefill_spec req facts gqa (Or.inl hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
     · exact plan_attention_prefill_spec req facts gqa (Or.inr hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+    · cases on_forward
+      · exact plan_attention_decode_spec req facts gqa (Or.inl hkind) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+      · exact plan_decode_forward_spec req facts gqa (Or.inl hkind) hsq_pos hskv_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+    · cases on_forward
+      · exact plan_attention_decode_spec req facts gqa (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+      · -- The merge of the parts its split takes: the vector merge's plan, asking for those.
+        try simp only [↓reduceIte]
+        apply WP.spec_bind (plan_decode_forward_spec { req with kind := .DecodeSplitKv } facts gqa (Or.inl rfl)
+          hsq_pos hskv_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok)
+        intro r1 hr1
+        cases r1 with
+        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok parts =>
+          simp only [attn_try_branch_ok, bind_ok]
+          have hparts : req.requested_splits.val > 0 → parts.kv_splits = req.requested_splits := by
+            unfold AttentionPlanOk at hr1
+            exact fun hpos => hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (Or.inl rfl) hpos
+          have hparts1 : 1 ≤ parts.kv_splits.val := by
+            unfold AttentionPlanOk at hr1
+            exact hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+          apply WP.spec_mono (plan_attention_decode_spec { req with requested_splits := parts.kv_splits } facts gqa
+            (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok)
+          intro r hr
+          cases r with
+          | Err _ => trivial
+          | Ok p =>
+            refine attention_plan_ok_of_requested_splits p req facts parts.kv_splits hr (fun hpos => ?_)
+            have hp := hr
+            unfold AttentionPlanOk at hp
+            rw [← hparts hpos]
+            exact hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (Or.inr hkind) (show parts.kv_splits.val > 0 by omega)
+    · cases on_forward
+      · exact plan_attention_decode_spec req facts gqa (Or.inr (Or.inr hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+      · exact plan_decode_forward_spec req facts gqa (Or.inr hkind) hsq_pos hskv_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+    · exact plan_attention_qsa_spec req facts gqa (Or.inl hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+    · exact plan_attention_qsa_spec req facts gqa (Or.inr hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+
+/-- `derive_vector_decode_plan` never panics and certifies the vector kernels' plan of a decode call (`DecodeSplitKv`,
+`DecodeMerge`, `DecodeDirect`) as `AttentionPlanOk`; it plans no other kind. -/
+theorem derive_vector_decode_plan_sound
+    (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) :
+    codegen.attention.plan.derive_vector_decode_plan req facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p => AttentionPlanOk p req facts ⦄ := by
+  unfold codegen.attention.plan.derive_vector_decode_plan
+  step as ⟨rc, hrc⟩
+  cases rc with
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Ok gqa =>
+    simp only [attn_try_branch_ok, bind_ok]
+    obtain ⟨hsq_pos, hhd_pos, hvd_pos, hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hpdl_ok, _, _⟩ := hrc
+    cases hkind : req.kind
+    · exact (WP.spec_ok _).mpr trivial
+    · exact (WP.spec_ok _).mpr trivial
     · exact plan_attention_decode_spec req facts gqa (Or.inl hkind) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
     · exact plan_attention_decode_spec req facts gqa (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
     · exact plan_attention_decode_spec req facts gqa (Or.inr (Or.inr hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
-    · exact plan_attention_qsa_spec req facts gqa (Or.inl hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
-    · exact plan_attention_qsa_spec req facts gqa (Or.inr hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+    · exact (WP.spec_ok _).mpr trivial
+    · exact (WP.spec_ok _).mpr trivial
 
 end Rime.Ptx
