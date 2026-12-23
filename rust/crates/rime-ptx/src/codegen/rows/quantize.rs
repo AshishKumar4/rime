@@ -1416,9 +1416,10 @@ pub fn emit_gather_row_ptx_with_facts(
     body.push(format!("add.u32 %r_wgt_base, %r_smem_base, {wgt_off};"));
 
     // Strided staging of all `routes` indices (+ optional weights) into SMEM for any thread count.
+    body.push(format!("mul.wide.u32 %rd_row_off, %r_t, {};", routes * 4));
     body.push("mov.u32 %r_k, %r_tid;".into());
     body.push(format!("L_tc_loop: setp.ge.u32 %p_inw, %r_k, {routes}; @%p_inw bra L_tc;"));
-    body.push(format!("mad.lo.u32 %r_off, %r_t, {routes}, %r_k; mul.wide.u32 %rd_ptr, %r_off, 4;"));
+    body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_row_off, %rd_ptr;".into());
     body.push("add.u64 %rd_tmp, %rd_tbl, %rd_ptr; ld.global.u32 %r_idx, [%rd_tmp];".into());
     body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; st.shared.u32 [%r_saddr], %r_idx;".into());
     if !is_dot && spec.has_weights {
@@ -1521,13 +1522,13 @@ pub fn emit_gather_row_ptx_with_facts(
         }
 
         let lanes = results_per_store(routes, ReductionIoDType::F32);
-        body.push(format!("mul.lo.u32 %r_off, %r_t, {routes}; mov.u32 %r_k, 0;"));
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_t, {}; add.u64 %rd_tmp, %rd_out, %rd_tmp; mov.u32 %r_k, 0;", routes * 4));
         body.push(format!("L_dw: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_exit;"));
         body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff;".into());
         for i in 0..lanes {
             body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", 4 * i));
         }
-        body.push("add.u32 %r_idx, %r_off, %r_k; mul.wide.u32 %rd_ptr, %r_idx, 4; add.u64 %rd_ptr, %rd_out, %rd_ptr;".into());
+        body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
         emit_results_store(&mut body, "%rd_ptr", lanes, ReductionIoDType::F32);
         body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_dw;"));
     } else {
@@ -1560,13 +1561,13 @@ pub fn emit_gather_row_ptx_with_facts(
 
         let lanes = results_per_store(routes, ReductionIoDType::F32);
         body.push("L_dke: setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
-        body.push(format!("mul.lo.u32 %r_off, %r_t, {routes}; mov.u32 %r_k, 0;"));
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_t, {}; add.u64 %rd_tmp, %rd_out, %rd_tmp; mov.u32 %r_k, 0;", routes * 4));
         body.push(format!("L_dw: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_exit;"));
         body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff;".into());
         for i in 0..lanes {
             body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", 4 * i));
         }
-        body.push("add.u32 %r_idx, %r_off, %r_k; mul.wide.u32 %rd_ptr, %r_idx, 4; add.u64 %rd_ptr, %rd_out, %rd_ptr;".into());
+        body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
         emit_results_store(&mut body, "%rd_ptr", lanes, ReductionIoDType::F32);
         body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_dw;"));
     }

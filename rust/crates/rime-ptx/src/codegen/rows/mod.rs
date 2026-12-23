@@ -186,10 +186,19 @@ mod tests {
         assert!(sk4_fwd.working_in_regs);
         assert_eq!(sk4_fwd.smem_bytes, 0);
         assert_eq!(sk4_fwd.per_thread_floats, 0);
+        assert_eq!(sk4_fwd.min_cta_per_sm, 2);
 
         let sk8_fwd = derive_sinkhorn_plan(8, 20, false, 4, b200).unwrap();
         assert!(sk8_fwd.working_in_regs);
         assert_eq!(sk8_fwd.smem_bytes, 0);
+        assert_eq!(sk8_fwd.min_cta_per_sm, 2);
+
+        // H=12 fwd with 256 threads keeps 144 matrix floats + 48 control regs = 192 regs/thread,
+        // which fits 1 CTA/SM (255 regs/thread) but not 2 CTAs/SM (128 regs/thread): must emit min_cta_per_sm=1.
+        let sk12_t256 = derive_sinkhorn_plan(12, 20, false, 8, b200).unwrap();
+        assert!(sk12_t256.working_in_regs);
+        assert_eq!(sk12_t256.smem_bytes, 0);
+        assert_eq!(sk12_t256.min_cta_per_sm, 1);
 
         let sk16_fwd = derive_sinkhorn_plan(16, 20, false, 4, b200).unwrap();
         assert!(!sk16_fwd.working_in_regs);

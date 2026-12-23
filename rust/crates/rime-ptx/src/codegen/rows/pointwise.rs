@@ -1005,10 +1005,10 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
             body.push("setp.lt.u32 %p_smem, %r_cols, 0;".into());
         }
         // Collaboratively cache row's pre[row, 0..S] in SMEM (works for any S within SMEM budget).
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_pre, %rd_tmp;", s_cnt * 4));
         body.push("mov.u32 %r_s, %r_tid;".into());
         body.push(format!("L_pre_lp: setp.ge.u32 %p_inw, %r_s, {s_cnt}; @%p_inw bra L_pre_done;"));
-        body.push(format!("mad.lo.u32 %r_soff, %r_row, {s_cnt}, %r_s;"));
-        body.push("mul.wide.u32 %rd_ptr, %r_soff, 4; add.u64 %rd_ptr, %rd_pre, %rd_ptr;".into());
+        body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
         body.push("ld.global.f32 %f_ps, [%rd_ptr];".into());
         body.push("shl.b32 %r_soff, %r_s, 2; add.u32 %r_saddr, %r_pre_base, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], %f_ps;".into());
@@ -1099,10 +1099,10 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
         }
         body.push("mov.u32 %r_row, %r_cta;".into());
         body.push("L_cb_row: setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_pre, %rd_tmp;", s_cnt * 4));
         body.push("mov.u32 %r_s, %r_tid;".into());
         body.push(format!("L_cb_pre_lp: setp.ge.u32 %p_inw, %r_s, {s_cnt}; @%p_inw bra L_cb_pre;"));
-        body.push(format!("mad.lo.u32 %r_soff, %r_row, {s_cnt}, %r_s;"));
-        body.push("mul.wide.u32 %rd_ptr, %r_soff, 4; add.u64 %rd_ptr, %rd_pre, %rd_ptr;".into());
+        body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
         body.push("ld.global.f32 %f_ps, [%rd_ptr];".into());
         body.push("shl.b32 %r_soff, %r_s, 2; add.u32 %r_saddr, %r_pre_base, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], %f_ps;".into());
@@ -1296,8 +1296,10 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
                     &format!("cb_dp_{s}"),
                 );
                 body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_dpn_{s};"));
-                body.push(format!("mad.lo.u32 %r_soff, %r_row, {s_cnt}, {s};"));
-                body.push("mul.wide.u32 %rd_ptr, %r_soff, 4; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;".into());
+                body.push(format!("mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;", s_cnt * 4));
+                if s > 0 {
+                    body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", s * 4));
+                }
                 body.push("st.global.f32 [%rd_ptr], %f_sum1;".into());
                 body.push(format!("L_cb_dpn_{s}:"));
             }
@@ -1375,8 +1377,8 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
 
             emit_block_reduce_f32(&mut body, "%f_acc0", "%f_sum1", ReduceOp::Sum, plan.warps_per_block, 0, "cb_dp");
             body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_sn;".into());
-            body.push(format!("mad.lo.u32 %r_soff, %r_row, {s_cnt}, %r_s_out;"));
-            body.push("mul.wide.u32 %rd_ptr, %r_soff, 4; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;".into());
+            body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_dpre, %rd_tmp;", s_cnt * 4));
+            body.push("mul.wide.u32 %rd_ptr, %r_s_out, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
             body.push("st.global.f32 [%rd_ptr], %f_sum1;".into());
             body.push("L_cb_sn: add.u32 %r_s_out, %r_s_out, 1; bra L_cb_s_outer;".into());
         }
@@ -1635,17 +1637,17 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     body.push(format!("add.u32 %r_rate_base, %r_smem_base, {};", ss * 4));
 
     // Collaboratively load row's M[S*S] and rate[S] into SMEM.
+    body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_mix, %rd_tmp;", ss * 4));
     body.push("mov.u32 %r_i, %r_tid;".into());
     body.push(format!("L_lm: setp.ge.u32 %p_done, %r_i, {ss}; @%p_done bra L_lme;"));
-    body.push(format!("mad.lo.u32 %r_off, %r_row, {ss}, %r_i;"));
-    body.push("mul.wide.u32 %rd_ptr, %r_off, 4; add.u64 %rd_ptr, %rd_mix, %rd_ptr;".into());
+    body.push("mul.wide.u32 %rd_ptr, %r_i, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
     body.push("ld.global.f32 %f_m, [%rd_ptr];".into());
     body.push("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_off; st.shared.f32 [%r_saddr], %f_m;".into());
     body.push(format!("add.u32 %r_i, %r_i, {stride}; bra L_lm; L_lme:"));
+    body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_rate, %rd_tmp;", s_cnt * 4));
     body.push("mov.u32 %r_i, %r_tid;".into());
     body.push(format!("L_lr: setp.ge.u32 %p_done, %r_i, {s_cnt}; @%p_done bra L_lre;"));
-    body.push(format!("mad.lo.u32 %r_off, %r_row, {s_cnt}, %r_i;"));
-    body.push("mul.wide.u32 %rd_ptr, %r_off, 4; add.u64 %rd_ptr, %rd_rate, %rd_ptr;".into());
+    body.push("mul.wide.u32 %rd_ptr, %r_i, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
     body.push("ld.global.f32 %f_r, [%rd_ptr];".into());
     body.push("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, %r_rate_base, %r_off; st.shared.f32 [%r_saddr], %f_r;".into());
     body.push(format!("add.u32 %r_i, %r_i, {stride}; bra L_lr; L_lre: bar.sync 0;"));
@@ -2666,7 +2668,8 @@ pub fn emit_mixed_sources_ptx_with_facts(
     }
     body.push("mul.f32 %f_sc, %f_dot, %f_inv; mul.f32 %f_sc, %f_sc, %f_fac;".into());
     if spec.has_known {
-        body.push(format!("mad.lo.u32 %r_off, %r_row, {n_src}, %r_s; mul.wide.u32 %rd_ptr, %r_off, 4; add.u64 %rd_ptr, %rd_kn, %rd_ptr;"));
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_kn, %rd_tmp;", n_src * 4));
+        body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
         body.push("ld.global.f32 %f_tmp, [%rd_ptr]; add.f32 %f_sc, %f_sc, %f_tmp;".into());
     }
     if spec.has_valid {
