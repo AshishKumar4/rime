@@ -277,8 +277,8 @@ fn codegen_emit_gemm_ptx<'py>(
     rope_span="leading",
     rope_rows=false,
     prologue_order="norm_rope",
-    query_rope=false,
-    key_rope=false,
+    query_rope=None,
+    key_rope=None,
     keeps_prologued=false,
     deterministic=false,
 ))]
@@ -344,8 +344,8 @@ fn codegen_emit_attention_ptx<'py>(
     rope_span: &str,
     rope_rows: bool,
     prologue_order: &str,
-    query_rope: bool,
-    key_rope: bool,
+    query_rope: Option<bool>,
+    key_rope: Option<bool>,
     keeps_prologued: bool,
     deterministic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -461,7 +461,24 @@ fn codegen_emit_attention_ptx<'py>(
         "rope_norm" => true,
         other => return Err(val_err(format!("unknown attention prologue_order {other:?}"))),
     };
-    let surface = if direction == "forward" || direction == "fwd" {
+    // As `rime.attention` reads them (`stage4_families::parse_attention_edges`): a rope turns the queries, and a backward's
+    // keys too, unless told otherwise; a forward takes its keys prologued, and a backward its queries.
+    let forward = direction == "forward" || direction == "fwd";
+    let query_rope = query_rope.unwrap_or(rotation.is_some());
+    let key_rope = key_rope.unwrap_or(rotation.is_some() && !forward);
+    if rotation.is_none() && (query_rope || key_rope) {
+        return Err(val_err("query_rope and key_rope describe rope"));
+    }
+    if forward && key_rope {
+        return Err(val_err("a forward takes its keys prologued: the caller normalizes and rotates them"));
+    }
+    if !forward && (query_norm_eps.is_some() || keeps_prologued) {
+        return Err(val_err("a backward takes the prologued queries; the norm's pullback is the caller's"));
+    }
+    if gate.is_none() && (output_scale != 1.0 || keeps_ungated) {
+        return Err(val_err("output_scale and keeps_ungated describe a gate: set gate"));
+    }
+    let surface = if forward {
         let query = query_norm_eps.is_some() || query_rope;
         AttentionSurface {
             query_prologue: query.then_some(QueryPrologue {
