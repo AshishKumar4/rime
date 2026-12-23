@@ -1828,9 +1828,13 @@ fn build_rows_plan(
             let streams = attrs.take_req_u32("streams")?;
             let backward = attrs.take_req_bool("backward")?;
             let branch_dtype = if backward {
-                match req.results.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
-                    Some(dt) => dt,
-                    None => return Ok(Err("unsupported result 1 dtype for mhc_stream_mix".into())),
+                if req.results.is_empty() {
+                    io_dtype
+                } else {
+                    match req.results.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                        Some(dt) => dt,
+                        None => return Ok(Err("unsupported result 1 dtype for mhc_stream_mix".into())),
+                    }
                 }
             } else {
                 match req.operands.get(3).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
@@ -1984,6 +1988,8 @@ fn build_rows_plan(
                 "gather_dot" => GatherRowKind::GatherDot,
                 other => return Ok(Err(format!("unsupported gather_row kind {other:?}"))),
             };
+            let has_weights = attrs.take_bool("has_weights", true)?;
+            let has_initial = attrs.take_bool("has_initial", false)?;
             let out_dtype = match attrs.take_str("output_dtype")? {
                 Some(s) => match parse_io_dtype_attr(s) {
                     Ok(dt) => dt,
@@ -1991,9 +1997,16 @@ fn build_rows_plan(
                 },
                 None => {
                     if matches!(kind, GatherRowKind::GatherSum) {
+                        let init_idx = 2 + usize::from(has_weights);
                         req.results
                             .first()
                             .and_then(|r| wire_dtype_to_io_dtype(r.dtype))
+                            .or_else(|| {
+                                has_initial
+                                    .then(|| req.operands.get(init_idx))
+                                    .flatten()
+                                    .and_then(|t| wire_dtype_to_io_dtype(t.dtype))
+                            })
                             .unwrap_or(io_dtype)
                     } else {
                         ReductionIoDType::F32
@@ -2012,8 +2025,8 @@ fn build_rows_plan(
                     out_dtype,
                     kind,
                     routes,
-                    has_weights: attrs.take_bool("has_weights", true)?,
-                    has_initial: attrs.take_bool("has_initial", false)?,
+                    has_weights,
+                    has_initial,
                     uses_pdl,
                     threads_per_block: threads,
                     row_width_hint: hint,
@@ -2577,6 +2590,32 @@ mod tests {
             ],
         );
         assert!(mb_bwd.entry_symbol.contains("memblend_bwd_bf16_br_f32"));
+        let mb_bwd_dims = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
+            composite_name: COMPOSITE_MHC_STREAM_MIX.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::F32, &[16, 16], false),
+                tensor(Dtype::F32, &[16, 4], false),
+            ],
+            results: Vec::new(),
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("memory_blend".into())),
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        })
+        .unwrap()
+        .expect("mb_bwd output_dims with omitted results");
+        assert_eq!(
+            mb_bwd_dims,
+            vec![
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]),
+            ]
+        );
 
         let gs_wide = plan_and_compile(
             COMPOSITE_GATHER_ROW,
@@ -2595,6 +2634,31 @@ mod tests {
             ],
         );
         assert!(gs_wide.entry_symbol.contains("gather_sum_bf16_to_f32"));
+        let gs_wide_dims = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
+            composite_name: COMPOSITE_GATHER_ROW.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 64], false),
+                tensor(Dtype::S32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[16, 64], false),
+            ],
+            results: Vec::new(),
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("gather_sum".into())),
+                ("routes".into(), AttrValue::I64(4)),
+                ("has_weights".into(), AttrValue::Bool(true)),
+                ("has_initial".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        })
+        .unwrap()
+        .expect("gs_wide output_dims with omitted results and f32 initial");
+        assert_eq!(
+            gs_wide_dims,
+            vec![Some(vec![Some(vec![(1, 0)]), Some(vec![(0, 1)])])]
+        );
 
         // 4. MoE TopKRouter (F32 [128, 64] -> weights [128, 8], indices [128, 8], scores [128, 64])
         let router = plan_and_compile(
