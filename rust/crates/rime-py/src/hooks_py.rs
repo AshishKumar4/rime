@@ -1,0 +1,157 @@
+//! PyO3 bindings for Rime's element programs (`rime_ptx::codegen::hooks`): the one `Builder` a caller's traced
+//! hook and Stage 5's HLO alike build a program through, each value it makes an index, the finished program its
+//! canonical text (`Program::canonical`), which a GEMM composite's `hook`/`prologue_a`/`prologue_b` attribute
+//! carries.
+
+use pyo3::prelude::*;
+
+use rime_ptx::codegen::hooks::{
+    Axis, Binary, Builder, Compare, Coordinate, Dtype, HookError, Index, Logic, Unary, Value,
+};
+
+use crate::val_err;
+
+fn hook_err(error: HookError) -> PyErr {
+    val_err(error.to_string())
+}
+
+fn dtype(tag: &str) -> PyResult<Dtype> {
+    Dtype::parse(tag).map_err(|_| val_err(format!("unknown hook dtype {tag:?}")))
+}
+
+/// Builds one element program; each method returns the index of the value it makes.
+#[pyclass(name = "HookBuilder")]
+struct HookBuilder {
+    builder: Option<Builder>,
+    values: Vec<Value>,
+}
+
+impl HookBuilder {
+    fn building(&mut self) -> PyResult<&mut Builder> {
+        self.builder
+            .as_mut()
+            .ok_or_else(|| val_err("a finished hook program builds no further"))
+    }
+
+    fn value(&self, at: usize) -> PyResult<Value> {
+        self.values
+            .get(at)
+            .copied()
+            .ok_or_else(|| hook_err(HookError::NoSuchValue))
+    }
+
+    fn made(&mut self, made: Result<Value, HookError>) -> PyResult<usize> {
+        self.values.push(made.map_err(hook_err)?);
+        Ok(self.values.len() - 1)
+    }
+}
+
+#[pymethods]
+impl HookBuilder {
+    /// A program of `lanes` lanes (an epilogue's accumulators, an operand's element).
+    #[new]
+    fn new(lanes: u8) -> Self {
+        Self {
+            builder: Some(Builder::new(lanes)),
+            values: Vec::new(),
+        }
+    }
+
+    fn lane(&mut self, lane: u8) -> PyResult<usize> {
+        let made = self.building()?.lane(lane);
+        self.made(made)
+    }
+
+    /// A side operand of `dtype`, by the group where `group`, its rows and columns spanned as `row` and `col`
+    /// say (`-` broadcast, `*` each, `/span` a block's, `%period` a period's).
+    fn side(&mut self, dtype_tag: &str, group: bool, row: &str, col: &str) -> PyResult<usize> {
+        let index = Index {
+            group,
+            row: Axis::parse(row).map_err(hook_err)?,
+            col: Axis::parse(col).map_err(hook_err)?,
+        };
+        let dtype = dtype(dtype_tag)?;
+        let made = self.building()?.side(dtype, index);
+        self.made(made)
+    }
+
+    /// The element's `"row"`, `"col"` or `"group"`.
+    fn coordinate(&mut self, name: &str) -> PyResult<usize> {
+        let coordinate = match name {
+            "row" => Coordinate::Row,
+            "col" => Coordinate::Col,
+            "group" => Coordinate::Group,
+            other => return Err(val_err(format!("unknown hook coordinate {other:?}"))),
+        };
+        let made = self.building()?.coordinate(coordinate);
+        self.made(made)
+    }
+
+    fn constant(&mut self, value: f32) -> PyResult<usize> {
+        let made = self.building()?.constant(value);
+        self.made(made)
+    }
+
+    fn unary(&mut self, op: &str, a: usize) -> PyResult<usize> {
+        let op = Unary::named(op).ok_or_else(|| val_err(format!("unknown hook unary {op:?}")))?;
+        let a = self.value(a)?;
+        let made = self.building()?.unary(op, a);
+        self.made(made)
+    }
+
+    /// A binary operation (`add` ... `max`), a comparison (`lt` ... `ne`, a predicate) or a logic one (`and`,
+    /// `or`) of two values, by the name its canonical text gives it.
+    fn binary(&mut self, op: &str, a: usize, b: usize) -> PyResult<usize> {
+        let (a, b) = (self.value(a)?, self.value(b)?);
+        let builder = self.building()?;
+        let made = if let Some(op) = Binary::named(op) {
+            builder.binary(op, a, b)
+        } else if let Some(op) = Compare::named(op) {
+            builder.compare(op, a, b)
+        } else if let Some(op) = Logic::named(op) {
+            builder.logic(op, a, b)
+        } else {
+            return Err(val_err(format!("unknown hook binary {op:?}")));
+        };
+        self.made(made)
+    }
+
+    fn not_(&mut self, a: usize) -> PyResult<usize> {
+        let a = self.value(a)?;
+        let made = self.building()?.not(a);
+        self.made(made)
+    }
+
+    fn select(&mut self, predicate: usize, a: usize, b: usize) -> PyResult<usize> {
+        let (predicate, a, b) = (self.value(predicate)?, self.value(a)?, self.value(b)?);
+        let made = self.building()?.select(predicate, a, b);
+        self.made(made)
+    }
+
+    /// `a` rounded to `dtype` and widened back.
+    fn round(&mut self, dtype_tag: &str, a: usize) -> PyResult<usize> {
+        let (dtype, a) = (dtype(dtype_tag)?, self.value(a)?);
+        let made = self.building()?.round(dtype, a);
+        self.made(made)
+    }
+
+    /// `a` as the program's next output, stored as `dtype`.
+    fn output(&mut self, a: usize, dtype_tag: &str) -> PyResult<()> {
+        let (dtype, a) = (dtype(dtype_tag)?, self.value(a)?);
+        self.building()?.output(a, dtype).map_err(hook_err)
+    }
+
+    /// The finished program's canonical text.
+    fn finish(&mut self) -> PyResult<String> {
+        let builder = self
+            .builder
+            .take()
+            .ok_or_else(|| val_err("a hook program is finished once"))?;
+        Ok(builder.finish().map_err(hook_err)?.canonical())
+    }
+}
+
+pub(crate) fn register_hooks(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<HookBuilder>()?;
+    Ok(())
+}

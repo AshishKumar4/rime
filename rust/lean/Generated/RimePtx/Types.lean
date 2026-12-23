@@ -723,7 +723,7 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | WeightOnlyMxFp8 : codegen.gemm.plan.GemmScaleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 201:0-219:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 201:0-223:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmPlanError where
@@ -743,12 +743,13 @@ inductive codegen.gemm.plan.GemmPlanError where
 | TmemBudgetExceeded : codegen.gemm.plan.GemmPlanError
 | SmemBudgetExceeded : codegen.gemm.plan.GemmPlanError
 | TileUnsupportedOnFamily : codegen.gemm.plan.GemmPlanError
+| ProgramUnfit : codegen.gemm.plan.GemmPlanError
 | Legalize :
   codegen.legalize.IsaLegalityError →
   codegen.gemm.plan.GemmPlanError
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 223:0-248:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 227:0-252:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmPlanRequest where
   kind : codegen.gemm.plan.GemmKernelKind
@@ -774,7 +775,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 252:0-277:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 256:0-281:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -800,12 +801,21 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
   active_ctas : Std.U32
 
+/-- [rime_ptx::codegen::gemm::plan::GemmReads]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1960:0-1963:1
+    Visibility: public -/
+structure codegen.gemm.plan.GemmReads where
+  a : Option codegen.ir.MmaDType
+  b : Option codegen.ir.MmaDType
+
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1954:0-1958:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1973:0-1979:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool
   b_n_minor : Bool
+  a_raw : codegen.ir.MmaDType
+  b_raw : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::ir::SmemMatrixDesc]
     Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 488:0-495:1

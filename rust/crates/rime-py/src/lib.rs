@@ -8,6 +8,7 @@ mod codegen_py;
 mod digests;
 mod errors;
 mod facts_py;
+mod hooks_py;
 mod native_algebra_py;
 mod online_cal_py;
 mod remat_py;
@@ -710,5 +711,6 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     sharding_py::register_sharding(m)?;
     schedule_py::register_schedule(m)?;
     codegen_py::register_codegen(m)?;
+    hooks_py::register_hooks(m)?;
     Ok(())
 }
