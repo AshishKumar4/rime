@@ -25,6 +25,7 @@
 
 pub mod chunk_bwd;
 pub mod conv1d;
+pub mod gates;
 pub mod plan;
 pub mod step;
 
@@ -5957,7 +5958,7 @@ mod tests {
             has_own: false,
             gate_activation: crate::codegen::rows::plan::GateActivation::Silu,
             norm_rounded: false,
-            gates: crate::codegen::recurrence::step::StepGates::Given,
+            gates: crate::codegen::recurrence::gates::StepGates::Given,
         };
         assert_planned_matches_emitted(
             "step_staged",

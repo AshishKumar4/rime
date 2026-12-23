@@ -48,8 +48,9 @@ use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
+use rime_ptx::codegen::recurrence::gates::StepGates;
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{

@@ -9,8 +9,9 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::recurrence::gates::{GateLaw, StepGates};
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, GateLaw, RecurrenceStagedStepSpec, StagedReadout, StepGates,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout,
     emit_recurrence_step_staged_ptx_with_facts,
     plan_recurrence_step_staged_with_facts,
 };
