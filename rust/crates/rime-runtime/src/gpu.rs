@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
-    Context, DeviceAllocation, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async, sys,
+    Context, DeviceAllocation, ForeignOwner, IntoResult, MemPool, RawDeviceBuffer, malloc_from_pool_async, sys,
 };
 use rime_ptx::codegen::tma::BufferDType;
 
@@ -64,6 +64,19 @@ impl Gpu {
 
     pub fn context(&self) -> &Arc<Context> {
         &self.context
+    }
+
+    /// The bytes of memory the device has. That is all of them and not what is free, so that what goes by it is the same
+    /// whatever else runs there; what the driver and other programs keep is for the caller to take off.
+    pub fn total_memory(&self) -> Result<u64, RuntimeError> {
+        self.context.bind_to_thread()?;
+        let (mut device, mut bytes) = (0, 0);
+        // SAFETY: the context is current on this thread, and both pointers are to values that outlive the calls.
+        unsafe {
+            sys::cuCtxGetDevice(&mut device).result()?;
+            sys::cuDeviceTotalMem_v2(&mut bytes, device).result()?;
+        }
+        Ok(bytes as u64)
     }
 
     /// The pool behind [`zeros`](Self::zeros) and [`from_host`](Self::from_host). It keeps what is

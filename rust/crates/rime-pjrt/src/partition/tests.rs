@@ -97,7 +97,9 @@ fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) ->
     let inputs: Vec<Vec<u8>> = body.args.iter().map(|arg| maker.random.tensor(&shape(arg))).collect();
     let want = run(&one, &vec![inputs.clone()]).remove(0);
     let count = options.partitions as usize;
-    let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect() };
+    // No program fits into nothing.
+    let memory = (maker.random.below(2) == 0).then_some(0);
+    let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory };
     let [defined, compiled] = [&Target::default(), &on].map(|target| {
         compile(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
     });
@@ -229,7 +231,7 @@ fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
 /// Nothing is exchanged that need not be, and results stay as they are made.
 #[test]
 fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
-    let on = Target { device: Some(B200), devices: (0..8).collect() };
+    let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
     let compiled = |weights| compile(step(&mut Maker::new(1), weights), &anywhere(), &on).expect("a program");
     let count = |found: &[Kind], is: fn(&Kind) -> bool| found.iter().filter(|kind| is(kind)).count();
     let counts = |compiled: &Compiled, nth: usize| compiled.splits.1[nth].as_ref().map(|split| split.counts.clone());
@@ -252,6 +254,38 @@ fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
     assert_eq!([0, 1, 2].map(|nth| counts(&halves, nth)), [Some(vec![1, 2]), Some(vec![2, 1]), None]);
 }
 
+/// Weights that each layer brings together are in memory for a few layers, and not all of them from the start. Those that
+/// are used again on the way back are brought together again only where there is no memory to hold them until then.
+#[test]
+fn layers_hold_only_the_weights_they_are_about_to_use() {
+    const LAYERS: usize = 12;
+    let compiled = |back: bool, memory: Option<u64>| {
+        let mut maker = Maker::new(1);
+        let of = (Element::F32, &[4096, 4096][..]);
+        let mut x = maker.param(Element::F32, of.1);
+        let weights: Vec<Value> = (0..LAYERS).map(|_| maker.param(Element::F32, of.1)).collect();
+        for weight in weights.iter().chain(weights.iter().rev().filter(|_| back)) {
+            let sum = maker.op(0, dot(&[], &[(1, 0)]), &[x, *weight], of);
+            x = maker.op(0, Op::Unary(Unary::Tanh), &[sum], of);
+        }
+        let mut program = maker.returns(&[x]);
+        program.partitions = 8;
+        program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
+        let on = Target { device: Some(B200), devices: (0..8).collect(), memory };
+        let compiled = compile(program, &anywhere(), &on).expect("a program");
+        let gathers: Vec<&Step> = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..))).collect();
+        let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
+        (gathers.len(), tensors.len(), compiled.plan.bytes)
+    };
+    let (gathers, tensors, few) = compiled(false, None);
+    assert!(gathers == LAYERS && (2..=4).contains(&tensors), "{tensors} tensors of {gathers}");
+    let (gathers, tensors, all) = compiled(true, Some(1 << 40));
+    assert_eq!((gathers, tensors), (LAYERS, LAYERS));
+    let (gathers, _, less) = compiled(true, Some(1 << 30));
+    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers), "{gathers}");
+    assert!(less < all / 2 && less < 2 * few, "{less} bytes of {all}, and {few} on the way there");
+}
+
 /// What devices do by themselves along one axis is split along the others as anything is, and what is around it as it says.
 #[test]
 fn what_devices_do_by_themselves_is_split_along_the_other_axes() {
@@ -269,7 +303,7 @@ fn what_devices_do_by_themselves_is_split_along_the_other_axes() {
     let mut program = maker.returns(&[result]);
     program.partitions = 8;
     program.functions[0].params[0].sharding = Some(over(vec![along(&[]), along(&[MODEL])]));
-    let on = Target { device: Some(B200), devices: (0..8).collect() };
+    let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
     let compiled = compile(program, &anywhere(), &on).expect("a program");
     assert!(exchanges(&compiled.steps).is_empty());
     let counts = |split: &Option<Split>| split.as_ref().map(|split| split.counts.clone());
@@ -463,7 +497,7 @@ fn a_composite_can_go_over_devices() {
     let mut program = maker.returns(&[found]);
     program.partitions = 8;
     let options = Options { partitions: 8, ..Options::default() };
-    for target in [Target::default(), Target { device: Some(B200), devices: (0..8).collect() }] {
+    for target in [Target::default(), Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() }] {
         let compiled = compile(program.clone(), &options, &target).expect("a program");
         let numbers: Vec<i32> = (0..16).collect();
         let bytes = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
@@ -478,7 +512,7 @@ fn a_composite_can_go_over_devices() {
 #[test]
 fn an_exported_program_is_split_over_a_mesh() {
     let program = Program::read(&crate::fixtures::read("sharded.1.27.3.mixed.mlirbc")).expect("a program");
-    let on = Target { device: Some(B200), devices: (0..8).collect() };
+    let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
     let compiled = compile(program, &anywhere(), &on).expect("a program for eight devices");
     assert!(compiled.splits.0.iter().any(Option::is_some));
 }
