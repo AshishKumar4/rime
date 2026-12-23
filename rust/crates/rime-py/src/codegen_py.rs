@@ -2622,9 +2622,8 @@ fn codegen_emit_flash_decode_ptx<'py>(
     };
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let generated = if merge {
-        // The merge of the split this request plans, its splits' and the sinks' that a split leaves to it.
-        let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..spec.req };
-        let splits = derive_attention_plan(split, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
+        // `derive_attention_plan` plans `DecodeMerge` from the sink-free split count and validates merge limits.
+        let splits = derive_attention_plan(spec.req, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
         emit_decode_merge_ptx(DecodeMergeSpec {
             target_sm: spec.target_sm,
             io_dtype: io,
