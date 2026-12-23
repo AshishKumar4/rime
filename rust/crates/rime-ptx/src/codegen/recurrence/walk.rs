@@ -171,7 +171,7 @@ pub fn walk_scratch(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool)
     };
     let joined = layout.spans > 1;
     Ok(WalkScratch {
-        maps_bytes: if joined { bytes(MAP_ROWS)? } else { 0 },
+        maps_bytes: if joined { bytes(u64::from(MAP_ROWS))? } else { 0 },
         states_bytes: if joined { bytes(1)? } else { 0 },
         checkpoints_bytes: if backward { bytes(u64::from(layout.turns))? } else { 0 },
     })
