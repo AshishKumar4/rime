@@ -343,12 +343,15 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       else if code = 1#u64 then ok codegen.ir.SwizzleMode.B128
       else if code = 2#u64 then ok codegen.ir.SwizzleMode.B64 else ok codegen.ir.SwizzleMode.B32) ⦃ sw =>
       nvSwizzle sw = nvOfCode code.val ⦄ := by
+    have h10 : (1#u64 : Std.U64) ≠ 0#u64 := by decide
+    have h20 : (2#u64 : Std.U64) ≠ 0#u64 := by decide
+    have h21 : (2#u64 : Std.U64) ≠ 1#u64 := by decide
     by_cases h0 : code = 0#u64
     · simp only [h0, ↓reduceIte, WP.spec_ok]; decide
     · by_cases h1 : code = 1#u64
-      · simp only [h1, ↓reduceIte, WP.spec_ok]; decide
+      · simp only [h1, h10, ↓reduceIte, WP.spec_ok]; decide
       · by_cases h2 : code = 2#u64
-        · simp only [h2, ↓reduceIte, WP.spec_ok]; decide
+        · simp only [h2, h20, h21, ↓reduceIte, WP.spec_ok]; decide
         · have hv0 : code.val ≠ 0 := fun h => h0 (by scalar_tac)
           have hv1 : code.val ≠ 1 := fun h => h1 (by scalar_tac)
           have hv2 : code.val ≠ 2 := fun h => h2 (by scalar_tac)
@@ -360,7 +363,6 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
   intro sw hswv
   step as ⟨i1, hi1⟩
   have hi1' : i1.val = 2 ^ 14 := by rw [hi1, u64size', Nat.shiftLeft_eq]; decide
-  have h16 : (16#u64 : Std.U64).val = 16 := by decide
   step as ⟨i2, hi2⟩
   have hi2lt : i2.val < 2 ^ 14 := by rw [hi2, hi1']; exact Nat.mod_lt _ (by decide)
   step as ⟨i3, hi3⟩
@@ -389,14 +391,13 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
   have hi17lt : i17.val < 8 := by rw [hi17]; exact Nat.mod_lt _ (by decide)
   step as ⟨i18, hi18⟩
   have hi18v : i18.val = i17.val := by scalar_tac
-  simp only [WP.spec_ok]
   unfold NV.Async.Wgmma.Desc.decode
   rw [f 0 14 (by decide), f 16 14 (by decide), f 32 14 (by decide), f 49 3 (by decide), f 62 2 (by decide)]
   have hcode : d.val / 2 ^ 62 % 2 ^ 2 = code.val := by rw [hc]; omega
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · simp only [Nat.shiftLeft_eq]; rw [hi4v, hi3, hi2, hi1', h16]; omega
-  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1', h16]; omega
-  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1', h16]; omega
+  · simp only [Nat.shiftLeft_eq]; rw [hi4v, hi3, hi2, hi1']; omega
+  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1']; omega
+  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1']; omega
   · rw [hi18v, hi17, hi16, hi15']; omega
   · rw [hcode, hswv]
     rcases (show code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 by omega) with h | h | h | h <;>
