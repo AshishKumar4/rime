@@ -8182,8 +8182,15 @@ mod tests {
                 },
                 facts,
                 GroupedCall::default(),
-            )
-            .unwrap();
+            );
+            // Ada's mma.sync ring drains at each of a CTA's tiles, which its 128-deep steps expose (row 19773).
+            let kernel = match (target_sm, kernel) {
+                (TargetSm::Sm89, declined) => {
+                    assert!(matches!(declined, Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))));
+                    continue;
+                }
+                (_, kernel) => kernel.unwrap(),
+            };
             let grid_x = match kernel.formal_abi.grid_rules[0] {
                 GridDimRule::Fixed(count) => count,
                 _ => 1,
