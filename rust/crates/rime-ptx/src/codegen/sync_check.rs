@@ -69,19 +69,6 @@ struct Template {
     elected: bool,
 }
 
-impl Template {
-    /// The ring's own labels: every label its template prints.
-    fn labels(&self) -> Vec<&str> {
-        self.items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Stmt(PtxStmt::Label(label)) => Some(label.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 /// `lines` as template statements, with `Issue` and `Compute` where a line names them.
 fn template(
     name: String,
@@ -329,7 +316,7 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
         let sets = writes("%p_t0");
         let elected = sets.iter().all(|&at| stmts[at] == first)
             && sets.iter().rev().find(|&&at| at < start).is_some_and(|&set| {
-                let read = writes("%r_tid").into_iter().filter(|&at| at < set).last();
+                let read = writes("%r_tid").into_iter().rfind(|&at| at < set);
                 read.is_some_and(|read| stmts[read] == thread && !bypassed(read, start) && !bypassed(set, start))
             });
         if !elected {
