@@ -231,10 +231,6 @@ struct LoopSpan {
 }
 
 impl LoopSpan {
-    fn single(base: i128, width: i128, coeff: [i128; 3]) -> Self {
-        Self { base, width, coeff, k_stride: 0, trip: 1 }
-    }
-
     fn hull_span(self) -> Option<AffineSpan> {
         let span = self.k_stride.checked_mul(self.trip - 1)?;
         let lo = self.base.checked_add(span.min(0))?;
@@ -1207,22 +1203,20 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
 
     if let Some(guard) = &latch_op.guard {
         // Form B: bottom-tested `do-while`.
-        for at in header..latch {
-            let op = &program.ops[at];
+        for (at, op) in program.ops.iter().enumerate().take(latch).skip(header) {
             match &op.inst {
                 PtxInst::Ret => return None,
-                PtxInst::Bra { .. } => {
-                    if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) {
-                        return None;
-                    }
+                PtxInst::Bra { .. }
+                    if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) =>
+                {
+                    return None;
                 }
                 _ => {}
             }
         }
         let (setp_pc, rel, width) = find_unique_setp_def(program, guard.pred, header..latch)?;
         // Ensure `setp_pc` is outside any internal forward branch diamond.
-        for at in header..setp_pc {
-            let op = &program.ops[at];
+        for op in &program.ops[header..setp_pc] {
             if matches!(&op.inst, PtxInst::Bra { .. }) && op.target > setp_pc {
                 return None;
             }
@@ -1241,8 +1235,7 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
 
     // Form A: top-tested `while` (unconditional `bra header` at `latch`).
     let mut exit_pc: Option<usize> = None;
-    for at in header..latch {
-        let op = &program.ops[at];
+    for (at, op) in program.ops.iter().enumerate().take(latch).skip(header) {
         match &op.inst {
             PtxInst::Ret => return None,
             PtxInst::Bra { .. } if op.target > latch => {
@@ -1258,8 +1251,7 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
     let exit_op = &program.ops[exit_pc];
     let guard = exit_op.guard.as_ref()?;
     // Header prefix `[header..exit_pc]` must be straight-line, unpredicated, and free of global accesses.
-    for at in header..exit_pc {
-        let op = &program.ops[at];
+    for op in &program.ops[header..exit_pc] {
         if op.guard.is_some()
             || matches!(&op.inst, PtxInst::Bra { .. } | PtxInst::Ret)
             || inst_global_base(&op.inst).is_some()
@@ -1268,14 +1260,13 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
         }
     }
     // Loop body `[exit_pc + 1..latch]` must be loop-free and reconverge within `latch`.
-    for at in exit_pc + 1..latch {
-        let op = &program.ops[at];
+    for (at, op) in program.ops.iter().enumerate().take(latch).skip(exit_pc + 1) {
         match &op.inst {
             PtxInst::Ret => return None,
-            PtxInst::Bra { .. } => {
-                if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) {
-                    return None;
-                }
+            PtxInst::Bra { .. }
+                if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) =>
+            {
+                return None;
             }
             _ => {}
         }
@@ -1361,6 +1352,9 @@ fn eval_unknown_diamond(
     Ok(())
 }
 
+type LoopPassResult = (Vec<Sym>, Sym, Sym, AccessBatch);
+type LoopGroupKey = ([i128; 3], i128, i128);
+
 /// Simulates one symbolic pass of a natural loop body `[header..latch)` with `k in 0..=k_max`,
 /// returning `(regs_after, setp_lhs, setp_rhs, recorded_accesses)`. Returns `Ok(None)` if an
 /// unsupported control-flow shape prevents summarization; returns `Err(msg)` if a verified scratch
@@ -1376,7 +1370,7 @@ fn simulate_loop_pass(
     pre_loop_written: &LoopScratchSpans,
     fixed_params: Option<&[bool]>,
     check_accesses: bool,
-) -> Result<Option<(Vec<Sym>, Sym, Sym, AccessBatch)>, String> {
+) -> Result<Option<LoopPassResult>, String> {
     let max_idx4 = ctx.max_idx4(k_max);
     let mut regs = regs_start.to_vec();
     let mut batch = AccessBatch::default();
@@ -1552,8 +1546,8 @@ fn try_summarize_fixed_loop(
         let exit_pc = info.top_exit_pc.unwrap_or(info.latch);
         let mut exit_regs = regs_1.to_vec();
         let max_idx4 = ctx.max_idx4(0);
-        for at in info.header..exit_pc {
-            eval_data_op(&program.ops[at], &mut exit_regs, ctx.launch, fixed_params, max_idx4);
+        for op in &program.ops[info.header..exit_pc] {
+            eval_data_op(op, &mut exit_regs, ctx.launch, fixed_params, max_idx4);
         }
         let guard = program.ops[exit_pc].guard.as_ref();
         let taken = guard.and_then(|g| {
@@ -1663,8 +1657,8 @@ fn try_summarize_fixed_loop(
             post_regs[r] = v;
         }
         let max_idx4 = ctx.max_idx4(0);
-        for at in info.header..exit_pc {
-            eval_data_op(&program.ops[at], &mut post_regs, ctx.launch, fixed_params, max_idx4);
+        for op in &program.ops[info.header..exit_pc] {
+            eval_data_op(op, &mut post_regs, ctx.launch, fixed_params, max_idx4);
         }
     } else {
         for r in 0..regs_after.len() {
@@ -1683,7 +1677,7 @@ fn try_summarize_fixed_loop(
 /// contiguous footprints when consecutive iterations meet or overlap across the merged cluster body.
 fn collapse_must_writes(spans: &[LoopSpan]) -> Vec<AffineSpan> {
     let mut out = Vec::new();
-    let mut grouped: BTreeMap<([i128; 3], i128, i128), Vec<(i128, i128)>> = BTreeMap::new();
+    let mut grouped: BTreeMap<LoopGroupKey, Vec<(i128, i128)>> = BTreeMap::new();
     for s in spans {
         if s.trip <= 1 || s.k_stride == 0 {
             out.push(AffineSpan { base: s.base, width: s.width, coeff: s.coeff });
