@@ -18,7 +18,8 @@ its price to that floor and NV's timing error `ε` on the family's prices:
   `(1 + ε)·(P / floor)` of any plan's run.
 
 The lower side rests on capacity facts only; `ε` enters as a hypothesis on the upper side, the timing error NV
-measures for the family's prices, and nowhere else.
+measures for the family's prices, and nowhere else. These are conditional lemmas: they certify neither that error,
+nor the emitted work a bound counts, nor that a search attains the least floor (C) takes as given.
 -/
 
 namespace Rime.Optimality
@@ -45,8 +46,9 @@ theorem kernel_gap (b : Bound) {ε P : ℚ} {T Topt : ℕ} (hε : 0 ≤ 1 + ε) 
 
 /-- (B) A planner's choice `i` among candidates `s`, priced at `price i` and measured at `T ≤ (1 + ε)·price i`, runs
 within `(1 + ε)·(price i / L)` of every candidate's run, `L` the least of the candidates' bounds: candidate `j`'s run of
-`Topt j` cycles, doing `j`'s work, is no faster than `j`'s bound, which is no less than `L`. Pruning candidates whose
-bound exceeds a priced one and timing the rest keeps the fastest among those left. -/
+`Topt j` cycles, doing `j`'s work, is no faster than `j`'s bound, which is no less than `L`. A candidate may be pruned
+only where its bound exceeds a time some other candidate is known to meet: a measured one, or a certified upper bound
+`(1 + ε)·P` of its price, never the price alone. -/
 theorem choice_gap {ι : Type*} (s : Finset ι) (b : ι → Bound) (price : ι → ℚ) {i : ι} (hi : i ∈ s) {ε : ℚ}
     {T : ℕ} (Topt : ι → ℕ) (hε : 0 ≤ 1 + ε) (hP : 0 ≤ price i)
     (hL : 0 < s.inf' ⟨i, hi⟩ fun j => (b j).cycles) (htime : (T : ℚ) ≤ (1 + ε) * price i)
