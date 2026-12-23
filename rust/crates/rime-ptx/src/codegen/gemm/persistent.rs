@@ -1194,7 +1194,7 @@ fn build_stage4_hopper_wgmma(
                                     &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                                 );
                             }
-                            let lanes = if is_swiglu { vec![reg.as_str(), &up] } else { vec![reg.as_str()] };
+                            let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
                             let element =
                                 Element { row: row_reg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                             let out = epilogue_element(
@@ -1263,7 +1263,7 @@ fn build_stage4_hopper_wgmma(
                 let out = if is_swiglu && hooked.is_none() {
                     reg
                 } else {
-                    let lanes = if is_swiglu { vec![reg.as_str(), &up] } else { vec![reg.as_str()] };
+                    let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
                     let element = Element { row: row_reg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                     epilogue_element(
                         &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, bias_ptr, res_ptr,
@@ -2000,7 +2000,7 @@ fn build_stage4_mma_sync(
                                         &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                                     );
                                 }
-                                let lanes = if is_swiglu { vec![reg.as_str(), &up] } else { vec![reg.as_str()] };
+                                let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
                                 let element =
                                     Element { row: row_reg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                                 let out = epilogue_element(
@@ -2070,7 +2070,7 @@ fn build_stage4_mma_sync(
                 let out = if is_swiglu && hooked.is_none() {
                     reg
                 } else {
-                    let lanes = if is_swiglu { vec![reg.as_str(), &up] } else { vec![reg.as_str()] };
+                    let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
                     let element = Element { row: rreg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                     epilogue_element(
                         &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, bias_ptr, res_ptr,

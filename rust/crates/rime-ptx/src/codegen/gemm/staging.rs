@@ -447,7 +447,7 @@ impl StagedRows<'_> {
                     body.push(format!("min.u32 %r_sg_kc, %r_sg_kc, {last};"));
                     let lane = format!("%f_sg_e{e}");
                     emit_widen(body, read.stored, e * stored_bytes, &lane);
-                    let made = read.hooked.element(body, &[&lane], element_row, false);
+                    let made = read.hooked.element(body, &[lane.as_str()], element_row, false);
                     body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
                 }
                 emit_narrow(body, placed, elements);

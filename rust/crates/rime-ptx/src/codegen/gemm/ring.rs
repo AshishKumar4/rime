@@ -574,7 +574,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
                 let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, None,
+                    body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, None,
                 );
                 if out != reg {
                     body.push(format!("mov.f32 {reg}, {out};"));
@@ -606,7 +606,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
                 let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, None,
+                    body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, None,
                 );
                 if out != reg {
                     body.push(format!("mov.f32 {reg}, {out};"));
@@ -803,7 +803,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
                 let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
+                    body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, acc_in_ptr,
                 );
                 if out != reg {
                     body.push(format!("mov.f32 {reg}, {out};"));
@@ -863,7 +863,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                     );
                     let out = epilogue_element(
-                        body, req, round_pre_act, hooked, &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
+                        body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, acc_in_ptr,
                     );
                     if out != reg {
                         body.push(format!("mov.f32 {reg}, {out};"));
