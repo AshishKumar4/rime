@@ -22,7 +22,7 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
     Carried, KeyCache, KeySpans, Pages, Sinks, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
-    derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
+    decode_runs_on_forward, derive_attention_plan, derive_decode_forward_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -2515,7 +2515,10 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
     };
-    let plan = derive_attention_plan(req, facts)
+    // A decode of a type tensor cores take runs on the prefill forward, planned as the bridge plans it.
+    let on_forward = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv)
+        && decode_runs_on_forward(req.dtype);
+    let plan = if on_forward { derive_decode_forward_plan(req, facts) } else { derive_attention_plan(req, facts) }
         .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;

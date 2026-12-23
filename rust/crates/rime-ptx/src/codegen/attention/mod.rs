@@ -27,11 +27,11 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    ATTENTION_MAX_STAGES, AttentionLaunchPlan,
+    AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
-    derive_decode_forward_plan, derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources,
+    decode_runs_on_forward, derive_decode_forward_plan, derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources,
     validate_paged_kv_alignment, validate_prefill_tiles, walks_one_key_tile,
 };
 pub use qsa::{
@@ -1056,7 +1056,7 @@ pub(super) fn emit_score_mask_pred(body: &mut Vec<String>, spec: &AttentionCodeg
 
 /// Branches the warp to `masked` unless each of its rows, the thread's own from `first` to `last` (their tokens and
 /// positions), sees every key of the tile at `%r_kv` inside both sequences, so that the tiles no mask cuts skip it.
-pub(super) fn emit_tile_cut_check(
+fn emit_tile_cut_check(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (first, last): (&surface::QueryRow, &surface::QueryRow),
@@ -1622,7 +1622,7 @@ fn emit_key_tile(
                 format!("add.u32 %r_kv_dst, {dst}, {};", page * per * atom_bytes),
             ]);
         }
-        surface::emit_key_place(body, spec, &at, "");
+        surface::emit_key_place(body, spec, &at);
         let outer = if per == rows { crate::codegen::recurrence::plan::tma_outer_box_dim(rows) } else { per };
         emit_tma_tile_atoms_offset(
             body,
@@ -1670,7 +1670,7 @@ fn emit_key_gather(
         "selp.u32 %r_g_row, %r_g_row, 0, %p_cp_in;".into(),
     ]);
     if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
-        surface::emit_key_place(body, spec, "%r_g_row", "");
+        surface::emit_key_place(body, spec, "%r_g_row");
         body.extend([
             "setp.lt.u32 %p_cp_pg, %r_kv_page, %r_pool_pages;".into(),
             "and.pred %p_cp_in, %p_cp_in, %p_cp_pg;".into(),
@@ -5600,7 +5600,7 @@ mod tests {
         use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
-            run_ptx_grid, run_ptx_grid_3d, s32_bytes,
+            run_ptx_grid_3d, s32_bytes,
         };
 
         let rbf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));

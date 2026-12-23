@@ -837,29 +837,26 @@ pub(super) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
 }
 
 /// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows` and `emit_key_row_address`: the
-/// page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`). `pred` prefixes each
-/// instruction (`""` for none).
-pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str, pred: &str) {
-    match spec.surface.cache {
-        Some(KeyCache { pages: Some(pages), .. }) => {
-            let size = pages.size;
-            let (page_of, within) = if size.is_power_of_two() {
-                (format!("shr.u32 %r_kv_page, {kv}, {};", size.trailing_zeros()), format!("and.b32 %r_kv_in, {kv}, {};", size - 1))
-            } else {
-                (format!("div.u32 %r_kv_page, {kv}, {size};"), format!("rem.u32 %r_kv_in, {kv}, {size};"))
-            };
-            // A tile past the row's keys may reach past its table, whose last entry stands in (its keys stay hidden).
-            body.extend([
-                format!("{pred}{page_of}"),
-                format!("{pred}{within}"),
-                format!("{pred}min.u32 %r_kv_page, %r_kv_page, %r_table_last;"),
-                format!("{pred}mul.wide.u32 %rd_sf, %r_kv_page, 4;"),
-                format!("{pred}add.u64 %rd_sf, %rd_pages, %rd_sf;"),
-                format!("{pred}ld.global.u32 %r_kv_page, [%rd_sf];"),
-            ]);
-        }
-        _ => {}
-    }
+/// page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
+pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+    let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
+        return;
+    };
+    let size = pages.size;
+    let (page_of, within) = if size.is_power_of_two() {
+        (format!("shr.u32 %r_kv_page, {kv}, {};", size.trailing_zeros()), format!("and.b32 %r_kv_in, {kv}, {};", size - 1))
+    } else {
+        (format!("div.u32 %r_kv_page, {kv}, {size};"), format!("rem.u32 %r_kv_in, {kv}, {size};"))
+    };
+    // A tile past the row's keys may reach past its table, whose last entry stands in (its keys stay hidden).
+    body.extend([
+        page_of,
+        within,
+        "min.u32 %r_kv_page, %r_kv_page, %r_table_last;".into(),
+        "mul.wide.u32 %rd_sf, %r_kv_page, 4;".into(),
+        "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
+        "ld.global.u32 %r_kv_page, [%rd_sf];".into(),
+    ]);
 }
 
 /// Emits `dst = base + (row of key `kv`) * row_bytes` for the keys or values a forward reads, which a cache lays out

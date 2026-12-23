@@ -14,8 +14,6 @@ use crate::codegen::legalize::{
 };
 use rime_facts::work::split_parts;
 
-/// Maximum attention pipeline ring stages.
-pub const ATTENTION_MAX_STAGES: u32 = 4;
 /// CUDA maximum `grid.y` / `grid.z` launch extent (`65,535`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65_535;
 /// CUDA maximum `grid.x` launch extent (`2^31 - 1`).
@@ -458,6 +456,12 @@ fn plan_attention_decode(
         page_size: req.page_size,
         swizzle: SwizzleMode::None,
     })
+}
+
+/// Whether a decode call (`DecodeDirect` or `DecodeSplitKv`) of `dtype` runs on the prefill forward over a cache, as
+/// tensor cores take its type (`derive_decode_forward_plan`); the vector kernels take the rest (`derive_attention_plan`).
+pub fn decode_runs_on_forward(dtype: MmaDType) -> bool {
+    matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
 }
 
 /// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
@@ -1603,9 +1607,6 @@ fn check_prefill_caps(
     }
     if req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
-    }
-    if req.requested_stages > ATTENTION_MAX_STAGES {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
     }
     let grid_y_heads = if is_bwd {
         req.num_kv_heads

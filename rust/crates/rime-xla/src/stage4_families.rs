@@ -9,7 +9,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, KeyCache, KeySpans, Pages, PrefillTileConfig, Sinks,
-    Rounds, derive_attention_plan, derive_decode_forward_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
+    Rounds, decode_runs_on_forward, derive_attention_plan, derive_decode_forward_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -1609,7 +1609,7 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     matches!(
         req.composite_name.as_str(),
         crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
-    ) && req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)).is_some_and(|dtype| matches!(dtype, MmaDType::Bf16 | MmaDType::F16))
+    ) && req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)).is_some_and(decode_runs_on_forward)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the

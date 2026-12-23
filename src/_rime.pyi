@@ -2638,6 +2638,24 @@ def codegen_emit_gemm_hook_epilogue_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
 ) -> dict[str, object]: ...
+class AttentionLaunchPlanDict(TypedDict):
+    family: str
+    block_q: int
+    block_kv: int
+    head_dim: int
+    value_dim: int
+    gqa_ratio: int
+    gqa_packed_q: bool
+    gqa_group_tile: int
+    uses_tensor_core: bool
+    stages: int
+    threads_per_block: int
+    smem_bytes: int
+    tmem_columns: int
+    kv_splits: int
+    page_size: int
+    swizzle: str
+
 def codegen_plan_attention_launch(
     target_sm: str,
     batch: int,
@@ -2663,7 +2681,7 @@ def codegen_plan_attention_launch(
     requested_stages: int = 0,
     requested_splits: int = 0,
     keeps_probabilities: bool = False,
-) -> dict[str, object]: ...
+) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
     batch: int,
