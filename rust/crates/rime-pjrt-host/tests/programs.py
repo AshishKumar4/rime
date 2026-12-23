@@ -19,9 +19,22 @@ def ordered(x, y):
     return [jnp.sort(x), jnp.sort(x, 0), -jnp.sort(-y), jnp.argsort(y), jnp.argsort(y, 0), pairs, *first, jnp.median(y, 1)]
 
 
+def long(keys, x):
+    """Lines of more elements than are sorted at once, with what goes along with them."""
+    places = jnp.arange(keys.size).reshape(keys.shape)
+    along = lax.sort((keys, x, x * 2, places), num_keys=1, is_stable=True)
+    both = lax.sort((keys, x, places), num_keys=2)
+    return [jnp.sort(x), along, both, lax.top_k(x, 50), lax.top_k(x, 3000)[1], jnp.argsort(keys, 0), jnp.argsort(-x.T, 0)]
+
+
+def divided(x, y):
+    """What is left of `x` after whole numbers of `y`."""
+    return [x % y, jnp.fmod(x, y), jnp.fmod(x * 1000, y), x % 0.25, jnp.fmod(x[0], jnp.array([0, jnp.inf, jnp.nan, -1e-3], x.dtype))]
+
+
 def scattered(x, i, u):
     """Rows and elements that go where `i` says, some of them to one place and some to none."""
-    ways = [x.at[i].add(u), x.at[i].max(u), x.at[i].min(u), x.at[:, i[0]].add(u[0, :, : x.shape[0]].T)]
+    ways = [x.at[i].add(u), x.at[i].max(u), x.at[i].min(u), x.at[i].mul(u), x.at[:, i[0]].add(u[0, :, : x.shape[0]].T)]
     some = [x.at[i[0], i[1]].add(u[0, :, 0]), x.at[jnp.array([4, 0, 40])].set(u[0, :3]), x.at[2, 3].set(7), x.at[1:3].add(1)]
     # Slices of two rows, one of which would have its second outside.
     slices = lax.ScatterDimensionNumbers((0, 1), (), (0,))
@@ -79,6 +92,8 @@ PROGRAMS = [
     *[(scattered, normal(62, 6, 8, dtype=dtype), places, normal(63, 2, 4, 8, dtype=dtype)) for dtype in (np.float32, np.float16)],
     *[(scattered, alike[:, :8].astype(dtype), places, alike[:2].reshape(2, 33)[:, :32].reshape(2, 4, 8).astype(dtype))
       for dtype in (np.int32, np.int8, np.uint8)],
+    (long, np.random.default_rng(68).integers(0, 300, (2, 9000)), normal(69, 2, 9000)),
+    *[(divided, normal(70, 5, 4, dtype=dtype) * 9, normal(71, 5, 4, dtype=dtype)) for dtype in (np.float32, np.float16)],
     (counted, places, normal(64, 6, 7)),
     (windows, normal(65, 3, 7, 9)),
     (convolved, normal(66, 2, 7, 6, 4), normal(67, 3, 3, 4, 8)),

@@ -11,6 +11,7 @@ use crate::Error;
 use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::eval;
 use crate::exchange::{Exchange, Kind, Peers, Room, together};
+use crate::kernel::Plain;
 use crate::number::{Number, fused};
 use crate::options::Options;
 use crate::program::{Along, Body, Function, Param};
@@ -169,6 +170,30 @@ fn launch(loops: &Loops, inputs: &[Vec<u8>], outputs: &mut [Vec<u8>]) {
     }
 }
 
+/// What a pass of a sort leaves of `inputs`, whose runs have to be in order already.
+fn sorted(sort: &Sort, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let sizes: Vec<usize> = sort.of.iter().map(|ty| ty.bytes() as usize).collect();
+    let element = |tensor: usize, at: usize| &inputs[tensor][at * sizes[tensor]..][..sizes[tensor]];
+    let part = &sort.before.parts[0];
+    let before = |a: usize, b: usize| {
+        let pairs: Vec<Vec<u8>> = (0..sizes.len()).flat_map(|nth| [element(nth, a).to_vec(), element(nth, b).to_vec()]).collect();
+        let turn = Turn { part, loops: &sort.before, inputs: &pairs, counters: Vec::new(), held: Vec::new() };
+        turn.node(part.stores[0].of).1.int() != 0
+    };
+    let mut outputs = vec![Vec::new(); sizes.len()];
+    let all: Vec<usize> = (0..(sort.lines * sort.length) as usize).collect();
+    for run in all.chunks_exact(sort.length as usize).flat_map(|line| line.chunks(sort.pass.to as usize)) {
+        let in_order = |run: &[usize]| run.is_sorted_by(|a, b| !before(*b, *a));
+        assert!(run.chunks(sort.pass.from as usize).all(in_order), "{:?} of what is in no order", sort.pass);
+        let mut run = run.to_vec();
+        run.sort_by(|a, b| before(*b, *a).cmp(&before(*a, *b)));
+        for at in run.into_iter().take(sort.pass.keep as usize) {
+            outputs.iter_mut().enumerate().for_each(|(tensor, bytes)| bytes.extend(element(tensor, at)));
+        }
+    }
+    outputs
+}
+
 /// What a device gets of `mine` by an exchange of rows of elements.
 fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &dyn Peers) -> Result<Vec<u8>, Error> {
     let group = what.group(peer.own());
@@ -221,7 +246,13 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 }
             }
             Action::Launch(kernel) => {
-                let loops = kernel.loops.as_ref().expect("loops");
+                let loops = match kernel.plain.as_ref().expect("a kernel for the program alone") {
+                    Plain::Loops(loops) => loops,
+                    Plain::Sort(sort) => {
+                        writes.iter().zip(sorted(sort, &ins)).for_each(|(to, bytes)| memory[*to] = bytes);
+                        continue;
+                    }
+                };
                 for (nth, from) in reads.iter().enumerate() {
                     let to = writes.iter().position(|to| to == from);
                     assert!(to.is_none_or(|to| loops.in_place.contains(&(to, nth))), "a kernel writes what it reads");
@@ -271,7 +302,7 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
 fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, ..Options::default() };
-    let on = Target { device: Some(B200), devices: vec![0] };
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
     let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
@@ -1060,7 +1091,7 @@ fn meeting(limit_by: Limit) -> Program {
 #[test]
 fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
     let options = Options { partitions: 4, ..Options::default() };
-    let on = Target { device: Some(B200), devices: (0..4).collect() };
+    let on = Target { device: Some(B200), devices: (0..4).collect(), ..Target::default() };
     let inputs = vec![vec![21i32.to_le_bytes().to_vec()]; 4];
     let val = |held: Held| held.iter().map(|own| i32::from_le_bytes(own[0][..].try_into().expect("a word"))).collect::<Vec<_>>();
     for (limit, want) in [

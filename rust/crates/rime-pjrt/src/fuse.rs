@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rime_xla::loops::{self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Store, Ty, has_binary, has_reduction, has_unary};
+use rime_xla::loops::{
+    self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Sort, Store, Ty, has_binary, has_reduction, has_unary,
+};
 
 use crate::frames::{Doing, Frame, Turns, Work};
 use crate::number::Element;
@@ -375,6 +377,7 @@ impl Fuser<'_> {
                 | Op::DynamicUpdateSlice
                 | Op::Gather(_)
                 | Op::Scatter(Scatter { by: None, .. })
+                | Op::Merge { .. }
         )
             || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
         let known = if moves { stored } else { ty };
@@ -383,7 +386,9 @@ impl Fuser<'_> {
             && match &node.op {
                 Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
                 Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
-                Op::Reduce { body, .. } => self.program.bodies[*body].nodes.iter().all(|node| self.fits(node)),
+                Op::Reduce { body, .. } | Op::Merge { body, .. } => {
+                    self.program.bodies[*body].nodes.iter().all(|node| self.fits(node))
+                }
                 // Starts are not only moved.
                 Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
                 Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
@@ -397,7 +402,7 @@ impl Fuser<'_> {
                 | Op::Exchange(_)
                 | Op::Manual { .. }
                 | Op::PartitionId
-                // Others stand for these here (`composed::for_loops`).
+                // Others stand for these here (`composed::for_kernels`).
                 | Op::Order(_)
                 | Op::Sort { .. }
                 | Op::Unknown(_) => false,
@@ -419,6 +424,9 @@ impl Fuser<'_> {
                 }
                 Doing::Choose { flags, frames } => {
                     Doing::Choose { flags, frames: frames.into_iter().map(|frame| self.frame(frame)).collect() }
+                }
+                Doing::Node(ref node @ Node { op: Op::Merge { body, pass }, .. }) if self.fits(node) => {
+                    Doing::Sort(Box::new(self.sort(node, body, pass)))
                 }
                 doing => doing,
             };
@@ -457,20 +465,47 @@ impl Fuser<'_> {
         Frame { args, work, results }
     }
 
+    fn shapes(&self, values: &[Value]) -> Vec<Shape> {
+        values.iter().map(|value| self.shape(*value).clone()).collect()
+    }
+
+    fn buffers(&self, values: &[Value]) -> Vec<Buffer> {
+        let shapes = values.iter().map(|value| self.shape(*value));
+        shapes.filter_map(|shape| stored(shape.element).map(|ty| Buffer { ty, count: shape.count() as u64 })).collect()
+    }
+
+    /// Has `part` compute `nodes`, all of them on scalars.
+    fn scalars(&self, part: &mut Open, nodes: &[Node]) {
+        for node in nodes {
+            let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]));
+            part.compute(node, Vec::new(), &operands, result);
+        }
+    }
+
+    /// The pass that `node` is, which merges runs of its operands as `body` has it.
+    fn sort(&self, node: &Node, body: usize, pass: loops::Pass) -> Sort {
+        let body = &self.program.bodies[body];
+        let mut part = Open::over(&[]);
+        self.scalars(&mut part, &body.nodes);
+        part.put(0, Index::default(), (body.results[0], Vec::new()));
+        // It has two elements of each tensor, whether it looks at them or not.
+        let mut writer = Writer { program: self.program, inputs: body.args.clone() };
+        let parts = vec![writer.part(part)];
+        let (inputs, outputs) = (self.buffers(&body.args), self.buffers(&body.results));
+        let before = Loops { inputs, outputs, parts, in_place: Vec::new() };
+        let shape = self.shape(node.operands[0]);
+        let length = shape.dims.last().copied().unwrap_or(1);
+        let of = self.buffers(&node.operands).into_iter().map(|buffer| buffer.ty).collect();
+        Sort { of, lines: shape.count() as u64 / length, length, pass, before }
+    }
+
     /// The work that `group` is; none where its result has the bytes of something else.
     fn finish(&mut self, group: Group) -> Option<Work> {
         let mut writer = Writer { program: self.program, inputs: group.updates.into_iter().collect() };
         let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
         let mut reads = writer.inputs;
-        let buffers = |values: &[Value]| -> Vec<Buffer> {
-            let of = |value: &Value| {
-                let shape = &self.program.values[*value];
-                stored(shape.element).map(|ty| Buffer { ty, count: shape.count() as u64 })
-            };
-            values.iter().filter_map(of).collect()
-        };
         let in_place = if group.updates.is_some() { vec![(0, 0)] } else { Vec::new() };
-        let mut loops = Loops { inputs: buffers(&reads), outputs: buffers(&group.results), parts, in_place };
+        let mut loops = Loops { inputs: self.buffers(&reads), outputs: self.buffers(&group.results), parts, in_place };
         if let Some(into) = group.updates.filter(|_| !loops.can_update(0, 0)) {
             // The update is made of elements it may be stored over, and so of the value as it is before.
             let nodes = loops.parts.iter_mut().flat_map(|part| &mut part.nodes);
@@ -522,7 +557,7 @@ impl Pass<'_, '_> {
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
-        values.iter().map(|value| self.shape(*value).clone()).collect()
+        self.fuser.shapes(values)
     }
 
     fn ask(&mut self, (group, part): (usize, usize), (value, at): At) {
@@ -812,7 +847,7 @@ impl Pass<'_, '_> {
                 part.put(nth, Index::ravel(&own, dims), (folding.out[nth], Vec::new()));
                 asks.push((*init, Vec::new()));
             }
-            self.scalars(&mut part, &folding.nodes);
+            self.fuser.scalars(&mut part, &folding.nodes);
             let group = self.group(vec![part], results);
             asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
             return;
@@ -898,17 +933,9 @@ impl Pass<'_, '_> {
         for (nth, held) in folding.held.iter().enumerate() {
             part.known.insert((*held, Vec::new()), Made::Held(nth));
         }
-        self.scalars(&mut part, &folding.nodes);
+        self.fuser.scalars(&mut part, &folding.nodes);
         scalars(out).into_iter().enumerate().for_each(|(nth, out)| part.put(nth, to.clone(), out));
         part
-    }
-
-    /// Has `part` compute `nodes`, all of them on scalars.
-    fn scalars(&self, part: &mut Open, nodes: &[Node]) {
-        for node in nodes {
-            let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]));
-            part.compute(node, Vec::new(), &operands, result);
-        }
     }
 
     /// Asks for one element of each of `inputs`, for a fold's body, and for what it starts from.

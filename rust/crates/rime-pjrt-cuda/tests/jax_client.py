@@ -305,4 +305,13 @@ jax.config.update("jax_enable_x64", True)
 wide = np.random.default_rng(50).integers(-(2**62), 2**62, (2, 41))
 same(integers_too, *wide)
 same(lambda x, y: [x + y, x * y, x / y, jnp.sqrt(jnp.abs(x)), x.sum(), x.astype(jnp.float32), jnp.floor(x)], *normal(51, 2, 41, dtype=np.float64))
+
+
+def functions(x, y):
+    size = jnp.abs(x)
+    waves = [jnp.sin(x), jnp.cos(x * 1e9), jnp.tan(x), jnp.arctan2(x, y), jnp.tanh(x), jax.nn.sigmoid(x)]
+    return [*waves, jnp.exp(x * 9), jnp.expm1(x), jnp.log(size), jnp.log1p(size), jnp.cbrt(x), size**y, x % y, jnp.fmod(x * 1e20, y)]
+
+
+same(functions, *normal(52, 2, 41, dtype=np.float64), by=1e-14)
 print("JAX", jax.__version__, "ran on", jax.devices()[0].device_kind, "with", jax.devices()[0].client.platform_version)

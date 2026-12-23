@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use rime_xla::loops::Pass;
+
 use crate::Error;
 use crate::composed::{Algorithm, Convolution, Maker, Places, Windows};
 use crate::exchange::{Exchange, Kind, together};
@@ -138,6 +140,8 @@ pub enum Op {
     /// The operands, sorted together along a dimension: `body` says of one element of each and another of each, in pairs,
     /// whether the first come before. Those that are alike stay in their order.
     Sort { dim: usize, body: usize },
+    /// One pass of a sort along the last dimension, in kernels: runs that are sorted become longer ones.
+    Merge { body: usize, pass: Pass },
     Dot(Dot),
     /// The inputs, then a start value for each; `body` combines what is so far with one more of each.
     Reduce { dims: Vec<usize>, body: usize },
@@ -1487,7 +1491,9 @@ impl Op {
         match self {
             Self::While { condition, body } => vec![*condition, *body],
             Self::Case { bodies } => bodies.clone(),
-            Self::Manual { body, .. } | Self::Reduce { body, .. } | Self::Sort { body, .. } => vec![*body],
+            Self::Manual { body, .. } | Self::Reduce { body, .. } | Self::Sort { body, .. } | Self::Merge { body, .. } => {
+                vec![*body]
+            }
             _ => Vec::new(),
         }
     }

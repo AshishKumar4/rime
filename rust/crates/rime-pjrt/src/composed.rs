@@ -6,8 +6,12 @@
 
 use std::collections::HashMap;
 
+use rime_xla::loops::sort_passes;
+use rime_xla::wire::DeviceTarget;
+
+use crate::Error;
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Value};
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -21,9 +25,13 @@ impl Maker<'_> {
         self.values[value].clone()
     }
 
-    fn op(&mut self, op: Op, operands: &[Value], element: Element, dims: &[u64]) -> Value {
+    fn value(&mut self, element: Element, dims: &[u64]) -> Value {
         self.values.push(Shape { element, dims: dims.to_vec() });
-        let result = self.values.len() - 1;
+        self.values.len() - 1
+    }
+
+    fn op(&mut self, op: Op, operands: &[Value], element: Element, dims: &[u64]) -> Value {
+        let result = self.value(element, dims);
         self.nodes.push(Node { op, operands: operands.to_vec(), results: vec![result], captures: Vec::new() });
         result
     }
@@ -118,26 +126,6 @@ impl Maker<'_> {
     /// Has `result`, a value there is, be what `value` is.
     fn becomes(&mut self, value: Value, result: Value) {
         self.nodes.push(Node { op: Op::Reshape, operands: vec![value], results: vec![result], captures: Vec::new() });
-    }
-
-    /// Adds the operations of `body`, all of them on scalars, as operations on tensors of the extents `dims`, for `args`.
-    fn inlined(&mut self, body: usize, args: &[Value], dims: &[u64]) -> Vec<Value> {
-        let Body { args: inside, nodes, results } = self.bodies[body].clone();
-        let mut names: Vec<(Value, Value)> = inside.into_iter().zip(args.iter().copied()).collect();
-        let find = |names: &[(Value, Value)], value: Value| {
-            names.iter().rev().find(|(own, _)| *own == value).map_or(value, |(_, named)| *named)
-        };
-        for node in nodes {
-            let operands: Vec<Value> = node.operands.iter().map(|value| find(&names, *value)).collect();
-            let element = self.shape(node.results[0]).element;
-            let op = match node.op {
-                Op::Constant(one) => Op::Constant(Literal { splat: true, ..one }),
-                op => op,
-            };
-            let result = self.op(op, &operands, element, dims);
-            names.push((node.results[0], result));
-        }
-        results.into_iter().map(|value| find(&names, value)).collect()
     }
 }
 
@@ -606,8 +594,9 @@ impl Maker<'_> {
 
 // --- for devices --------------------------------------------------------------------------------
 
-/// Has `program`, which is flat, without the operations that loops do not compute as they are but as others.
-pub(crate) fn for_loops(program: &mut Program) {
+/// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
+/// A sort that the device has too little memory for stays one.
+pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
     // What a sort compares by becomes a part of it, and so comes first.
     rewrite(program, &mut |maker, _, node| match node.op {
         Op::Order(op) => {
@@ -617,19 +606,28 @@ pub(crate) fn for_loops(program: &mut Program) {
         }
         _ => maker.nodes.push(node),
     });
-    rewrite(program, &mut |maker, read, node| match &node.op {
-        Op::Sort { dim, body } => {
-            let count = node.results.iter().map(|value| read.get(value).map_or(0, |ends| ends[*dim])).max();
-            maker.sort(*dim, *body, &node.operands, (&node.results, count.unwrap_or(0)));
+    let mut failed = None;
+    rewrite(program, &mut |maker, read, node| {
+        let is_made = match &node.op {
+            Op::Sort { dim, body } => match maker.sort(*dim, *body, &node, read, device) {
+                Ok(is_made) => is_made,
+                Err(why) => {
+                    failed = Some(why);
+                    true
+                }
+            },
+            Op::Scatter(scatter) => maker.scatter(scatter, &node).is_some(),
+            _ => false,
+        };
+        if !is_made {
+            maker.nodes.push(node);
         }
-        Op::Scatter(scatter) => {
-            if maker.scatter(scatter, &node).is_none() {
-                maker.nodes.push(node);
-            }
-        }
-        _ => maker.nodes.push(node),
     });
+    failed.map_or(Ok(()), Err)
 }
+
+/// Bytes that memory brings at least for one element.
+const SECTOR: u64 = 32;
 
 /// How far along each of its dimensions elements of a value are read.
 type Ends = HashMap<Value, Vec<u64>>;
@@ -699,87 +697,90 @@ impl Maker<'_> {
         self.binary(Binary::Xor, bits, turned)
     }
 
-    /// Sorts `operands` along `dim` as `less`, a body, has them, by exchanging pairs: each pass has a partner for every
-    /// element, and the lesser of two comes first. Blocks of two are sorted, then of four, and so on: of two that are, each
-    /// element meets the one as far from the middle, and then those half as far away, and so on.
+    /// Sorts what `node` does along `dim`, as `less`, a body, has it, by passes that each merge runs of the last. Whether
+    /// `device` has the memory for that.
     ///
-    /// Of the results only the first `count` along `dim` are read, and they become no longer than that takes: where blocks
-    /// have as many, the lesser half of two is in the first after one pass, and the other is left out.
-    fn sort(&mut self, dim: usize, less: usize, operands: &[Value], (results, count): (&[Value], u64)) {
-        let mut size = self.shape(operands[0]).dims[dim];
-        // Where each came from decides between those that are alike, and so keeps them in order.
-        let mut state: Vec<Value> = operands.to_vec();
-        let dims = self.shape(operands[0]).dims;
-        state.push(self.iota(if size <= i32::MAX as u64 { Element::S32 } else { Element::S64 }, &dims, dim));
-        let halves = |block: u64| std::iter::successors(Some(block / 2), |half| Some(half / 2)).take_while(|half| *half > 0);
-        let most = count.max(1).next_power_of_two();
-        let mut block = 1;
-        while block < most.min(size) {
-            for mask in std::iter::once(2 * block - 1).chain(halves(block)) {
-                state = self.exchange_pairs(dim, less, &state, mask as i64);
+    /// Of the results only the first elements along `dim` that something reads are wanted, and they become little longer
+    /// than that.
+    fn sort(&mut self, dim: usize, less: usize, node: &Node, read: &Ends, device: &DeviceTarget) -> Result<bool, Error> {
+        let mut dims = self.shape(node.operands[0]).dims;
+        let (length, last) = (dims[dim], dims.len() - 1);
+        if length <= 1 || dims.contains(&0) {
+            node.operands.iter().zip(&node.results).for_each(|(value, result)| self.becomes(*value, *result));
+            return Ok(true);
+        }
+        let ends = node.results.iter().filter_map(|value| read.get(value));
+        let wanted = ends.map(|ends| ends[dim]).max().unwrap_or(0);
+
+        // Some say what comes first, and others only go along, if anything reads them.
+        let Body { args, nodes, results } = self.bodies[less].clone();
+        let used: Vec<Value> = nodes.iter().flat_map(|node| &node.operands).chain(&results).copied().collect();
+        let says = |nth: &usize| args[2 * nth..][..2].iter().any(|arg| used.contains(arg));
+        let (mut moved, along): (Vec<usize>, Vec<usize>) = (0..node.operands.len()).partition(says);
+        let along: Vec<usize> = along.into_iter().filter(|nth| read.contains_key(&node.results[*nth])).collect();
+        let place = if length <= i32::MAX as u64 { Element::S32 } else { Element::S64 };
+        let bytes = |of: &[usize]| of.iter().map(|nth| self.shape(node.operands[*nth]).element.bytes() as u64).sum::<u64>();
+        let mut found = Vec::new();
+        for (is_fetched, bytes, fetched) in [
+            (false, bytes(&moved) + bytes(&along), 0),
+            // Only where they were goes along. Then each is fetched from a place of its own, with all that lies around it.
+            (true, bytes(&moved) + place.bytes() as u64, along.len() as u64 * SECTOR),
+        ] {
+            let passes = sort_passes(length, wanted, bytes, device).map_err(|why| Error::invalid(why.to_string()))?;
+            found.extend(passes.map(|passes| (2 * passes.len() as u64 * bytes + fetched, is_fetched, passes)));
+        }
+        let Some((_, is_fetched, passes)) = found.into_iter().min_by_key(|(bytes, ..)| *bytes) else {
+            return Ok(false);
+        };
+        if !is_fetched {
+            moved.extend(&along);
+        }
+
+        let order: Vec<usize> = (0..=last).filter(|own| *own != dim).chain([dim]).collect();
+        let back: Vec<usize> = (0..=last).map(|own| order.iter().position(|from| *from == own).unwrap_or(own)).collect();
+        dims = order.iter().map(|own| dims[*own]).collect();
+        let mut state: Vec<Value> = Vec::with_capacity(moved.len() + 1);
+        let mut pairs = Vec::with_capacity(2 * state.capacity());
+        for nth in &moved {
+            state.push(self.transpose(node.operands[*nth], order.clone()));
+            pairs.extend(&args[2 * nth..][..2]);
+        }
+        if is_fetched {
+            state.push(self.iota(place, &dims, last));
+            pairs.extend([(); 2].map(|()| self.value(place, &[])));
+        }
+        self.bodies.push(Body { args: pairs, nodes, results });
+        let body = self.bodies.len() - 1;
+        for pass in passes {
+            dims[last] = pass.left(dims[last]);
+            let results: Vec<Value> = state.iter().map(|value| self.value(self.shape(*value).element, &dims)).collect();
+            let (op, operands) = (Op::Merge { body, pass }, std::mem::replace(&mut state, results.clone()));
+            self.nodes.push(Node { op, operands, results, captures: Vec::new() });
+        }
+        for (nth, value) in moved.iter().zip(&state) {
+            let value = self.transpose(*value, back.clone());
+            self.values[node.results[*nth]].dims[dim] = dims[last];
+            self.becomes(value, node.results[*nth]);
+        }
+        if is_fetched {
+            let places = self.transpose(state[moved.len()], back);
+            for nth in along {
+                let value = self.along(node.operands[nth], dim, places);
+                self.values[node.results[nth]].dims[dim] = dims[last];
+                self.becomes(value, node.results[nth]);
             }
-            block *= 2;
         }
-        while size > most {
-            state = self.exchange_pairs(dim, less, &state, 2 * most as i64 - 1);
-            size = size / (2 * most) * most + (size % (2 * most)).min(most);
-            let own = self.iota(Element::S64, &[size], 0);
-            let blocks = self.by(Binary::Divide, own, most as i64);
-            let skipped = self.by(Binary::Multiply, blocks, most as i64);
-            let from = self.binary(Binary::Add, own, skipped);
-            state = state.into_iter().map(|value| self.taken(value, dim, from)).collect();
-            for mask in halves(most) {
-                state = self.exchange_pairs(dim, less, &state, mask as i64);
-            }
-        }
-        for (value, result) in state.into_iter().zip(results) {
-            self.values[*result].dims[dim] = size;
-            self.becomes(value, *result);
-        }
+        Ok(true)
     }
 
-    /// The elements of `value` whose numbers along `dim` are those in `places`.
-    fn taken(&mut self, value: Value, dim: usize, places: Value) -> Value {
-        let Shape { element, mut dims } = self.shape(value);
-        let from = dims.iter().enumerate().map(|(at, size)| {
-            if at == dim { Along { start: Some(0), at: None, size: 1 } } else { Along { start: None, at: Some(at), size: *size } }
+    /// The elements of `value` that `places` says along `dim`, each at its own place along all other dimensions.
+    fn along(&mut self, value: Value, dim: usize, places: Value) -> Value {
+        let (Shape { element, dims }, to) = (self.shape(value), self.shape(places).dims);
+        let from = dims.iter().enumerate().map(|(own, size)| {
+            if own == dim { Along { start: Some(0), at: None, size: 1 } } else { Along { start: None, at: Some(own), size: *size } }
         });
-        let from = from.collect();
-        dims[dim] = self.shape(places).dims[0];
-        self.op(Op::Gather(Gather { from, starts: vec![Some(dim)] }), &[value, places], element, &dims)
-    }
-
-    /// Exchanges each element with the one whose number along `dim` differs from its own in the bits `mask`, if there is
-    /// one and they are in the wrong order. The last of `state` is where each came from.
-    fn exchange_pairs(&mut self, dim: usize, less: usize, state: &[Value], mask: i64) -> Vec<Value> {
-        let dims = self.shape(state[0]).dims;
-        let line = [dims[dim]];
-        let own = self.iota(Element::S64, &line, 0);
-        // As a tensor, so that one kernel does all passes.
-        let mask = Literal { bytes: mask.to_le_bytes().to_vec(), splat: false };
-        let mask = self.op(Op::Constant(mask), &[], Element::S64, &[]);
-        let mask = self.spread(mask, &line);
-        let other = self.binary(Binary::Xor, own, mask);
-        let end = self.all(Element::S64, &line, dims[dim] as i64);
-        let (there, first) = (self.compare(Compare::Lt, other, end), self.compare(Compare::Lt, own, other));
-        let across = |maker: &mut Self, line: Value| maker.op(Op::Broadcast { dims: vec![dim] }, &[line], Element::Pred, &dims);
-        let (there, first) = (across(self, there), across(self, first));
-        let theirs: Vec<Value> = state.iter().map(|value| self.taken(*value, dim, other)).collect();
-        let (mut low, mut high) = (Vec::new(), Vec::new());
-        for (own, theirs) in state.iter().zip(&theirs) {
-            low.push(self.select(first, *own, *theirs));
-            high.push(self.select(first, *theirs, *own));
-        }
-        let count = state.len() - 1;
-        let pairs = |a: &[Value], b: &[Value]| -> Vec<Value> { (0..count).flat_map(|nth| [a[nth], b[nth]]).collect() };
-        let after = self.inlined(less, &pairs(&high, &low), &dims)[0];
-        let before = self.inlined(less, &pairs(&low, &high), &dims)[0];
-        let not_before = self.like(Op::Unary(Unary::Not), &[before]);
-        let came_after = self.compare(Compare::Lt, high[count], low[count]);
-        let alike = self.binary(Binary::And, not_before, came_after);
-        let wrong = self.binary(Binary::Or, after, alike);
-        let moves = self.binary(Binary::And, wrong, there);
-        state.iter().zip(&theirs).map(|(own, theirs)| self.select(moves, *theirs, *own)).collect()
+        let gather = Gather { from: from.collect(), starts: (0..to.len()).map(Some).collect() };
+        self.op(Op::Gather(gather), &[value, places], element, &to)
     }
 
     /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one
