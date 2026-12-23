@@ -78,9 +78,16 @@ def keyTileSets (family : codegen.legalize.NvidiaIsaFamily) (stages staged : Nat
   | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => if 0 < staged then 1 else stages
   | _ => stages
 
+/-- The staging areas of a cache of codes a forward keeps (`code_areas`): a stage each where the threads that multiply a
+stage take it into the tiles, two for a loader of its own, whose stages alternate between them. -/
+def codeAreas (family : codegen.legalize.NvidiaIsaFamily) (stages : Nat) : Nat :=
+  match family with
+  | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => stages
+  | _ => 2
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
-aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), each stage's area of the `staged` bytes
-a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward, with a third P where the CTA holds one
+aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
+bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward, with a third P where the CTA holds one
 (`owns`, `ownsProbTile`)). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages staged : Nat) (owns : Bool) : Nat :=
@@ -92,7 +99,7 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     (if owns = true then 3 else 2) * alignedTileBytesNat dtype (local_q * block_kv)
   else
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
-    stages * alignUp1024 (local_kv * staged) +
+    codeAreas family stages * alignUp1024 (local_kv * staged) +
     alignedTileBytesNat dtype (local_q * hd) +
     alignUp1024 (stages * 16 + 128)
 
@@ -1757,6 +1764,12 @@ private theorem key_tile_sets_spec (family : codegen.legalize.NvidiaIsaFamily) (
     cases family <;> simp [keyTileSets, h, h']
 
 @[step]
+private theorem code_areas_spec (family : codegen.legalize.NvidiaIsaFamily) (stages : Std.U32) :
+    codegen.attention.plan.code_areas family stages ⦃ n => n.val = codeAreas family stages.val ⦄ := by
+  unfold codegen.attention.plan.code_areas
+  cases family <;> simp [codeAreas] <;> decide
+
+@[step]
 private theorem compute_prefill_smem_for_cfg_spec
     (cfg : codegen.attention.plan.PrefillTileConfig)
     (local_q local_kv local_dv pv_k : Std.U32)
@@ -1847,7 +1860,8 @@ private theorem compute_prefill_smem_for_cfg_spec
                           rw [h1024] at ha2 ha3
                           have hva : va.val = alignUp1024 vs.val := alignUp1024_eq_of_bounds ha1 ha2 ha3
                           dsimp only
-                          cases hmt : U32.checked_mul va cfg.stages with
+                          step as ⟨areas, hareas⟩
+                          cases hmt : U32.checked_mul va areas with
                           | none => simp only [WP.spec_ok]
                           | some vt =>
                             have hvt := attn_u32_checked_mul_some hmt
@@ -1862,8 +1876,9 @@ private theorem compute_prefill_smem_for_cfg_spec
                                     alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
                                       tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
                                 rw [hv8, hkv_eq, hsets, Nat.mul_comm (alignUp1024 _)]
-                              have hstaged : vt.val = cfg.stages.val * alignUp1024 (local_kv.val * cfg.staged_key_bytes.val) := by
-                                rw [hvt, hva, hvs, Nat.mul_comm (alignUp1024 _)]
+                              have hstaged :
+                                  vt.val = codeAreas cfg.family cfg.stages.val * alignUp1024 (local_kv.val * cfg.staged_key_bytes.val) := by
+                                rw [hvt, hva, hvs, hareas, Nat.mul_comm (alignUp1024 _)]
                               cases ha9 : U32.checked_add vk val with
                               | none => simp only [WP.spec_ok]
                               | some v9 =>

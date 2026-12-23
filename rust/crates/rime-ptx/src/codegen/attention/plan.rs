@@ -1408,6 +1408,16 @@ pub(crate) fn key_tile_sets(family: NvidiaIsaFamily, stages: u32, staged: u32) -
     if converts_in_step && staged > 0 { 1 } else { stages }
 }
 
+/// The staging areas of a cache of codes (`staged` bytes a key) a forward keeps: a stage each where the threads that
+/// multiply a stage take it into the tiles (`mma.sync`, `key_tile_sets`); two for a loader of its own (Hopper's,
+/// Blackwell's), whose stages alternate between them (`codes::CodeStage::emit_area`).
+pub(crate) fn code_areas(family: NvidiaIsaFamily, stages: u32) -> u32 {
+    match family {
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => stages,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 2,
+    }
+}
+
 fn compute_prefill_smem_for_cfg(
     cfg: PrefillTileConfig,
     local_q: u32,
@@ -1516,7 +1526,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // A cache of codes lands each stage's keys past every stage's tiles (`codes::CodeStage`).
+        // A cache of codes lands its stages' keys in `code_areas` areas past every stage's tiles (`codes::CodeStage`).
         let staged_raw = match local_kv.checked_mul(cfg.staged_key_bytes) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1525,7 +1535,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let staged = match staged_stage.checked_mul(cfg.stages) {
+        let staged = match staged_stage.checked_mul(code_areas(cfg.family, cfg.stages)) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };

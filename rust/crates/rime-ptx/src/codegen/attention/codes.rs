@@ -10,12 +10,12 @@ use rime_facts::TargetSm;
 
 /// Where one stage of a cache of codes lands in its staging area: each key's row of codes, its value's unless the keys
 /// hold the values, then the keys' scales and the values'. An area is `stride` bytes, `block_kv *
-/// AttentionSurface::staged_key_bytes` aligned to 1024, and the stages' areas lie one after another from `start`, past
-/// the `key_tile_sets` sets of tiles, as the planner counts them.
+/// AttentionSurface::staged_key_bytes` aligned to 1024, and the areas (`plan::code_areas` of them) lie one after another
+/// from `start`, past the `key_tile_sets` sets of tiles, as the planner counts them.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CodeStage {
     pub codes: Codes,
-    /// Bytes from the shared memory's start to stage 0's area, and from one stage's to the next's.
+    /// Bytes from the shared memory's start to the first area, and from one area to the next.
     pub start: u32,
     pub stride: u32,
     /// Bytes from an area's start to the keys' codes, the values' (`None` in the keys), and the two scales.
@@ -44,9 +44,16 @@ impl CodeStage {
         Some(Self { codes, start, stride, keys: 0, values, key_scales, value_scales, key_scale_bytes, value_scale_bytes })
     }
 
-    /// Emits `dst =` the shared address of the area of stage `stage` (a register), from the shared memory's `smem`.
-    pub(super) fn emit_area(&self, body: &mut Vec<String>, dst: &str, stage: &str, smem: &str) {
-        body.extend([format!("mad.lo.u32 {dst}, {stage}, {}, {smem};", self.stride), format!("add.u32 {dst}, {dst}, {};", self.start)]);
+    /// Emits `dst =` the shared address of the area that a loader which takes stages into their tiles itself (`plan::code_areas`,
+    /// two areas) lands its `load`-th stage (a register) in, from the shared memory's `smem`: the stages alternate, so
+    /// that each gather overwrites the area the loader last read, right after the wait for the tiles that reading wrote,
+    /// and waits for nothing it does not need.
+    pub(super) fn emit_area(&self, body: &mut Vec<String>, dst: &str, load: &str, smem: &str) {
+        body.extend([
+            format!("and.b32 {dst}, {load}, 1;"),
+            format!("mad.lo.u32 {dst}, {dst}, {}, {smem};", self.stride),
+            format!("add.u32 {dst}, {dst}, {};", self.start),
+        ]);
     }
 }
 
