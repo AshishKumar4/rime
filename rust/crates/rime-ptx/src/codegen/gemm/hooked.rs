@@ -1,0 +1,542 @@
+//! A GEMM's element programs (`codegen::hooks`) as its kernels take them (`#![forbid(unsafe_code)]`): an
+//! epilogue's at each element of the output, its first output the element the kernel stores, every further
+//! one stored here; an operand's (`Read`) at each element of A or B as threads stage it, its one output the
+//! element the product multiplies. A program's side operands lie among the kernel's arguments and an
+//! epilogue's further outputs among its results, each a formal buffer over the extents its elements span,
+//! their addresses loaded once.
+
+use crate::codegen::abi::{
+    DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
+};
+use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
+use crate::codegen::gemm::plan::{
+    GemmEpilogue, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
+};
+use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
+use crate::codegen::hooks::{Dtype, Extent, Program};
+use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
+use crate::codegen::legalize::NvidiaIsaFamily;
+
+/// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
+pub struct Declared<'a> {
+    pub params: &'a mut Vec<PtxParam>,
+    pub param_roles: &'a mut Vec<FormalParamRole>,
+    pub scalar_rules: &'a mut Vec<ScalarParamRule>,
+    pub arg_specs: &'a mut Vec<FormalBufferSpec>,
+    pub ret_specs: &'a mut Vec<FormalBufferSpec>,
+}
+
+/// Where a GEMM's extents lie among its own buffers: its output's rows and columns (`hooks::Extent`), its
+/// groups' count as a constraint (a grouped product's, `offsets[G + 1]`'s; `AnyPos` for a dense one).
+#[derive(Debug, Clone, Copy)]
+pub struct Extents {
+    pub rows: Extent,
+    pub cols: Extent,
+    pub groups: DimConstraint,
+}
+
+/// The registers a GEMM epilogue holds at an element: its row and column, the row its outputs lie at
+/// (`stored`: the row itself, or where a grouped call scatters it, `GroupedCall::scatter`), its group's where
+/// grouped, and the extents the program's sides are laid over (`.u32` registers or immediates).
+#[derive(Debug, Clone, Copy)]
+pub struct Element<'a> {
+    pub row: &'a str,
+    pub col: &'a str,
+    pub stored: &'a str,
+    pub group: Option<&'a str>,
+    pub rows: &'a str,
+    pub cols: &'a str,
+}
+
+/// Which of a GEMM's element programs one is: the output's, A's or B's. It names the parameters and the
+/// registers that hold its sides' addresses, so that a kernel runs all three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Epilogue,
+    A,
+    B,
+}
+
+impl Role {
+    /// Its sides' parameters' and registers' prefixes.
+    const fn sides(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Epilogue => ("p_hook_s", "%hks"),
+            Self::A => ("p_hook_a", "%hka"),
+            Self::B => ("p_hook_b", "%hkb"),
+        }
+    }
+}
+
+/// An epilogue's further outputs' parameters' and registers' prefixes.
+const OUTPUT: (&str, &str) = ("p_hook_o", "%hko");
+
+/// Where a kernel that stores a row of a thread's elements at once keeps an element's further outputs: the
+/// element's column among the row's `width`, each output's row stored after it (`Hooked::store_kept`) as the
+/// kernel stores its own, so their stores coalesce as the output's do.
+#[derive(Debug, Clone, Copy)]
+pub struct Kept {
+    pub column: u32,
+    pub width: u32,
+}
+
+/// The type a kernel's row store writes a further output of `dtype` as, where it writes one: a mask and an
+/// E5M2 output are stored at each element.
+const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
+    match dtype {
+        Dtype::F32 => Some(GemmOutputDType::F32),
+        Dtype::Bf16 => Some(GemmOutputDType::Bf16),
+        Dtype::F16 => Some(GemmOutputDType::F16),
+        Dtype::F8E4M3 => Some(GemmOutputDType::F8E4M3),
+        Dtype::F8E5M2 | Dtype::Pred => None,
+    }
+}
+
+/// An operand a GEMM reads through an element program: the type it lies in global memory as, and the program,
+/// whose one lane is each element widened to FP32 and whose one output is the element the product multiplies,
+/// of the product's type. Threads stage the operand (`gemm::staging`), running it on each element; one past K
+/// is zero, whatever the program makes of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Read<'a> {
+    pub stored: MmaDType,
+    pub program: &'a Program,
+}
+
+/// What a GEMM runs beyond its product: a program at each element of its output, and at each element of A and
+/// of B as threads stage them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Hooks<'a> {
+    pub epilogue: Option<&'a Program>,
+    pub a: Option<Read<'a>>,
+    pub b: Option<Read<'a>>,
+}
+
+impl<'a> Hooks<'a> {
+    /// The types the operands it reads through programs lie as, which the plan stages them from.
+    pub fn reads(&self) -> GemmReads {
+        GemmReads {
+            a: self.a.map(|read| read.stored),
+            b: self.b.map(|read| read.stored),
+        }
+    }
+
+    pub fn epilogue(&self) -> Option<Hooked<'a>> {
+        self.epilogue
+            .map(|program| Hooked::of(program, Role::Epilogue))
+    }
+
+    /// Its programs' identity in a kernel's name: their canonical texts' digest (`Program::canonical`).
+    pub fn tag(&self) -> String {
+        let texts = [
+            self.epilogue.map(Program::canonical),
+            self.a
+                .map(|read| format!("{:?}:{}", read.stored, read.program.canonical())),
+            self.b
+                .map(|read| format!("{:?}:{}", read.stored, read.program.canonical())),
+        ];
+        if texts.iter().all(Option::is_none) {
+            return String::new();
+        }
+        let text = texts.map(Option::unwrap_or_default).join("|");
+        format!("_hk{}", &blake3::hash(text.as_bytes()).to_hex()[..12])
+    }
+
+    /// Each program's sides' addresses, and an epilogue's further outputs', loaded once where the kernel loads
+    /// its own.
+    pub fn loads(&self, body: &mut Vec<String>) {
+        let reads = [(self.a, Role::A), (self.b, Role::B)];
+        let operands = reads
+            .into_iter()
+            .filter_map(|(read, role)| read.map(|read| Hooked::of(read.program, role)));
+        for hooked in self.epilogue().into_iter().chain(operands) {
+            hooked.loads(body);
+        }
+    }
+
+    /// Whether the kernels of `family` run its operands' programs: those that stage operands as the tensor
+    /// cores read them (`gemm::staging`). An `mma.sync` kernel's fragments do not yet.
+    pub fn read_on(&self, family: NvidiaIsaFamily) -> Result<(), String> {
+        let staged = matches!(
+            family,
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+        );
+        if staged || (self.a.is_none() && self.b.is_none()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "a GEMM operand read through a program on {family:?}, whose mma.sync fragments do not yet run one"
+            ))
+        }
+    }
+
+    /// Whether its programs fit the product `req` names (`Hooked::fits`, `Read::fits`).
+    pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
+        if let Some(hooked) = self.epilogue() {
+            hooked.fits(req)?;
+        }
+        for read in [self.a, self.b].into_iter().flatten() {
+            read.fits(req)?;
+        }
+        Ok(())
+    }
+}
+
+/// The hooks type an operand element of `dtype` is.
+const fn element_type(dtype: MmaDType) -> Option<Dtype> {
+    match dtype {
+        MmaDType::Bf16 => Some(Dtype::Bf16),
+        MmaDType::F16 => Some(Dtype::F16),
+        MmaDType::Tf32 => Some(Dtype::F32),
+        MmaDType::F8E4M3 => Some(Dtype::F8E4M3),
+        MmaDType::F8E5M2 => Some(Dtype::F8E5M2),
+        _ => None,
+    }
+}
+
+impl Read<'_> {
+    /// Whether the read fits the product `req` names: an operand that lies as a whole element type, a program
+    /// of one lane and one output of the product's type, on a product its own elements scale none of.
+    pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
+        let made = self
+            .program
+            .outputs()
+            .iter()
+            .map(|output| output.dtype)
+            .collect::<Vec<_>>();
+        let kept = element_type(req.dtype);
+        if element_type(self.stored).is_none() || kept.is_none() {
+            return Err(format!(
+                "a GEMM operand read through a program lies as {:?} for a {:?} product: one of them packs its elements",
+                self.stored, req.dtype,
+            ));
+        }
+        if self.program.lanes() != 1 || made != [kept.unwrap_or(Dtype::F32)] {
+            return Err(format!(
+                "a GEMM operand's program reads {} lanes and makes {made:?}; its product multiplies one {:?}",
+                self.program.lanes(),
+                req.dtype,
+            ));
+        }
+        if req.scale_mode != GemmScaleMode::None {
+            return Err(format!(
+                "a GEMM operand's program makes the elements a {:?} product scales by blocks it would also make",
+                req.scale_mode,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A GEMM's element program, in the role its kernel runs it in.
+#[derive(Debug, Clone, Copy)]
+pub struct Hooked<'a> {
+    pub program: &'a Program,
+    pub role: Role,
+}
+
+impl<'a> Hooked<'a> {
+    pub fn of(program: &'a Program, role: Role) -> Self {
+        Self { program, role }
+    }
+
+    /// The program's sides as the kernel's next arguments (`p_hook_s{i}`, `p_hook_a{i}`, `p_hook_b{i}` by
+    /// role) and an epilogue's outputs past the first as its next results (`p_hook_o{j}`), each over `extents`
+    /// (`Program::side_specs`; an output the product's shape, of its own type).
+    pub fn declare(&self, declared: &mut Declared<'_>, extents: Extents) {
+        let (param, _) = self.role.sides();
+        for (side, spec) in self
+            .program
+            .side_specs(extents.rows, extents.cols, extents.groups)
+            .into_iter()
+            .enumerate()
+        {
+            declared.params.push(PtxParam {
+                name: format!("{param}{side}"),
+                kind: PtxParamKind::Scalar(PtxType::U64),
+            });
+            declared
+                .param_roles
+                .push(FormalParamRole::DeviceArg(declared.arg_specs.len() as u8));
+            declared.arg_specs.push(spec);
+            declared.scalar_rules.push(ScalarParamRule::Any);
+        }
+        let (rows, cols) = (extents.rows, extents.cols);
+        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
+            declared.params.push(PtxParam {
+                name: format!("{}{output}", OUTPUT.0),
+                kind: PtxParamKind::Scalar(PtxType::U64),
+            });
+            declared
+                .param_roles
+                .push(FormalParamRole::DeviceRet(declared.ret_specs.len() as u8));
+            let mut dims = [DimConstraint::AnyPos; 5];
+            dims[0] = rows.whole();
+            dims[1] = cols.whole();
+            declared.ret_specs.push(FormalBufferSpec {
+                dtype_mask: dtype_bit(made.dtype.buffer()),
+                rank: Some(2),
+                dims,
+                same_dtype_as_arg: None,
+            });
+            declared.scalar_rules.push(ScalarParamRule::Any);
+        }
+    }
+
+    /// Whether the program fits the product `req` names, as the kernel hands it its lanes and stores its first
+    /// output: one lane, or a gated pair's two (the request's fused epilogue then `Plain` or naming that pair
+    /// alone), its first output the kernel's own type (FP32 where the kernel quantizes it to blocks).
+    pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
+        let gated = req.epilogue.is_gated_packed();
+        let lanes = if gated { 2 } else { 1 };
+        let kept = match req.output_dtype {
+            GemmOutputDType::F32 | GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => Dtype::F32,
+            GemmOutputDType::Bf16 => Dtype::Bf16,
+            GemmOutputDType::F16 => Dtype::F16,
+            GemmOutputDType::F8E4M3 => Dtype::F8E4M3,
+        };
+        let first = self.program.outputs().first().map(|output| output.dtype);
+        if self.program.lanes() != lanes || !(gated || req.epilogue == GemmEpilogue::Plain) {
+            return Err(format!(
+                "a GEMM's element program reads {} lanes beside its {:?} epilogue, which hands it {lanes}",
+                self.program.lanes(),
+                req.epilogue,
+            ));
+        }
+        if first != Some(kept) {
+            return Err(format!(
+                "a GEMM's element program's first output is {first:?}, its kernel's {:?} keeps {kept:?}",
+                req.output_dtype,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Each side's and further output's address, loaded once where the kernel loads its own.
+    pub fn loads(&self, body: &mut Vec<String>) {
+        let (param, register) = self.role.sides();
+        for side in 0..self.program.sides().len() {
+            body.push(format!("ld.param.u64 {register}{side}, [{param}{side}];"));
+            body.push(format!(
+                "cvta.to.global.u64 {register}{side}, {register}{side};"
+            ));
+        }
+        let (param, register) = OUTPUT;
+        for output in 1..self.program.outputs().len() {
+            body.push(format!(
+                "ld.param.u64 {register}{output}, [{param}{output}];"
+            ));
+            body.push(format!(
+                "cvta.to.global.u64 {register}{output}, {register}{output};"
+            ));
+        }
+    }
+
+    /// The program at `element`, its lanes the accumulators `lanes` (one, or a gated pair's two): every
+    /// output past the first stored at the element (rows `element.cols` apart), the first's FP32 register
+    /// returned for the kernel's own store. A program the element cannot run is the kernel's defect.
+    pub fn element(
+        &self,
+        body: &mut Vec<String>,
+        lanes: &[&str],
+        element: Element<'_>,
+        accurate: bool,
+    ) -> String {
+        self.element_kept(body, lanes, element, accurate, None)
+    }
+
+    /// `element`, its further outputs a row store writes kept at `kept` where the kernel stores rows
+    /// (`store_kept`), the rest stored at the element.
+    pub fn element_kept(
+        &self,
+        body: &mut Vec<String>,
+        lanes: &[&str],
+        element: Element<'_>,
+        accurate: bool,
+        kept: Option<Kept>,
+    ) -> String {
+        let (_, register) = self.role.sides();
+        let sides: Vec<String> = (0..self.program.sides().len())
+            .map(|side| format!("{register}{side}"))
+            .collect();
+        let sides: Vec<&str> = sides.iter().map(String::as_str).collect();
+        let site = Site {
+            lanes,
+            row: element.row,
+            col: element.col,
+            group: element.group,
+            rows: element.rows,
+            cols: element.cols,
+            sides: &sides,
+            accurate,
+        };
+        let outputs = match emit(body, self.program, &site) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                defect(body, &error.to_string());
+                return lanes
+                    .first()
+                    .map_or_else(String::new, |lane| (*lane).to_string());
+            }
+        };
+        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
+            match (kept, row_stored(made.dtype)) {
+                (Some(kept), Some(_)) => body.push(format!(
+                    "mov.f32 {KEPT}{}, {};",
+                    kept_index(output, kept.width, kept.column),
+                    outputs[output]
+                )),
+                _ => store(
+                    body,
+                    &outputs[output],
+                    made.dtype,
+                    &format!("{}{output}", OUTPUT.1),
+                    element,
+                ),
+            }
+        }
+        outputs[0].clone()
+    }
+
+    /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the
+    /// kernel's own row store, given the row's registers, the type it writes and the output's address.
+    pub fn store_kept(
+        &self,
+        body: &mut Vec<String>,
+        width: u32,
+        mut stores: impl FnMut(&mut Vec<String>, &[String], GemmOutputDType, &str),
+    ) {
+        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
+            if let Some(dtype) = row_stored(made.dtype) {
+                let row: Vec<String> = (0..width)
+                    .map(|column| format!("{KEPT}{}", kept_index(output, width, column)))
+                    .collect();
+                stores(body, &row, dtype, &format!("{}{output}", OUTPUT.1));
+            }
+        }
+    }
+
+    /// Zero stored at `element` in each further output: a grouped product's rows past its groups
+    /// (`epilogue::emit_gmm_unrouted_tail_fill`), which no program runs at.
+    pub fn store_zeros(&self, body: &mut Vec<String>, element: Element<'_>) {
+        body.push("mov.u32 %hkr3, 0;".into());
+        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
+            emit_stored_address(body, made.dtype, &format!("{}{output}", OUTPUT.1), element);
+            let width = match made.dtype.bytes() {
+                1 => "u8",
+                2 => "u16",
+                _ => "u32",
+            };
+            body.push(format!("st.global.{width} [%hkd0], %hkr3;"));
+        }
+    }
+}
+
+/// The kept register of further output `output` (from 1) at `column` of a row of `width`.
+const fn kept_index(output: usize, width: u32, column: u32) -> u32 {
+    (output as u32 - 1) * width + column
+}
+
+/// `value` stored as `dtype` at `element`'s place in a `[rows, cols]` buffer at `base`.
+fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element: Element<'_>) {
+    emit_stored_address(body, dtype, base, element);
+    match dtype {
+        Dtype::F32 => body.push(format!("st.global.f32 [%hkd0], {value};")),
+        Dtype::Pred => {
+            body.push(format!("selp.u32 %hkr3, 1, 0, {value};"));
+            body.push("st.global.u8 [%hkd0], %hkr3;".into());
+        }
+        Dtype::Bf16 => {
+            body.push(format!("cvt.rn.bf16.f32 %hkh0, {value};"));
+            body.push("st.global.b16 [%hkd0], %hkh0;".into());
+        }
+        Dtype::F16 => {
+            body.push(format!("cvt.rn.f16.f32 %hkh0, {value};"));
+            body.push("st.global.b16 [%hkd0], %hkh0;".into());
+        }
+        Dtype::F8E4M3 | Dtype::F8E5M2 => {
+            let pair = if dtype == Dtype::F8E4M3 {
+                "e4m3x2"
+            } else {
+                "e5m2x2"
+            };
+            body.push(format!(
+                "cvt.rn.satfinite.{pair}.f32 %hkh0, {value}, {value};"
+            ));
+            body.push("mov.b32 %hkw0, {%hkh0, %hkh0};".into());
+            body.push("st.global.u8 [%hkd0], %hkw0;".into());
+        }
+    }
+}
+
+/// `%hkd0`, the address of `element`'s place (its stored row's) in a `[rows, cols]` buffer of `dtype` at `base`.
+fn emit_stored_address(body: &mut Vec<String>, dtype: Dtype, base: &str, element: Element<'_>) {
+    body.push(format!("mov.u32 %hkr0, {};", element.cols));
+    body.push(format!(
+        "mad.lo.u32 %hkr0, {}, %hkr0, {};",
+        element.stored, element.col
+    ));
+    body.push(format!("mul.wide.u32 %hkd0, %hkr0, {};", dtype.bytes()));
+    body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
+}
+
+/// One element of a GEMM's epilogue: the element program where the call gives one (`hook`, its lanes the
+/// accumulator or a gated pair's two, then the element's initial accumulator where accumulating; its further
+/// outputs kept where the kernel stores rows, `Kept`), else the fused epilogue the request names; the FP32
+/// register the kernel stores.
+#[allow(clippy::too_many_arguments)]
+pub fn epilogue_element(
+    body: &mut Vec<String>,
+    req: GemmPlanRequest,
+    round_pre_act: bool,
+    hook: Option<&Hooked<'_>>,
+    lanes: &[&str],
+    element: Element<'_>,
+    kept: Option<Kept>,
+    bias_ptr: Option<&str>,
+    res_ptr: Option<&str>,
+    acc_in_ptr: Option<&str>,
+) -> String {
+    match (hook, lanes) {
+        (Some(hooked), _) => {
+            let out = hooked.element_kept(body, lanes, element, req.accurate, kept);
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, &out, req.output_dtype, acc_in, element.stored, element.col, element.cols);
+            }
+            out
+        }
+        (None, [gate, up]) => {
+            emit_gated_pair_f32(
+                body,
+                req.epilogue,
+                req.output_dtype,
+                gate,
+                up,
+                "%f_ep_tmp",
+                round_pre_act,
+                req.accurate,
+            );
+            "%f_ep_tmp".into()
+        }
+        (None, _) => {
+            // Its sides at the product's row, the output it accumulates into at the row it lies at.
+            let reg = lanes.first().copied().unwrap_or("%f_ep_tmp");
+            emit_epilogue_elem_f32(
+                body,
+                reg,
+                req.epilogue,
+                req.output_dtype,
+                req.accurate,
+                bias_ptr,
+                res_ptr,
+                None,
+                element.row,
+                element.col,
+                element.cols,
+            );
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, reg, req.output_dtype, acc_in, element.stored, element.col, element.cols);
+            }
+            reg.to_string()
+        }
+    }
+}

@@ -9,15 +9,16 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
-    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
-    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
-    emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
-    emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts,
-    plan_grouped_gmm_with_facts, plan_grouped_tgmm_with_facts, plan_linear_ce_fwd_with_facts,
-    plan_linear_ce_merge_with_facts, plan_splitk_gemv_merge_with_facts,
-    plan_splitk_gemv_with_facts, plan_stage4_gemm_with_facts, validate_gemm_round_pre_act,
+    GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
+    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx_with_facts,
+    emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
+    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_hooked,
+    plan_grouped_gmm_called, plan_grouped_tgmm_with_facts, plan_linear_ce_fwd_with_facts,
+    plan_linear_ce_merge_with_facts, plan_splitk_gemv_merge_with_facts, plan_splitk_gemv_with_facts,
+    plan_stage4_gemm_hooked, validate_gemm_round_pre_act,
 };
+use rime_ptx::codegen::gemm::{Hooks, Read};
+use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -291,6 +292,65 @@ pub struct Stage4GemmPlan {
     pub b_kn: bool,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
+    /// The element programs a dense or grouped GEMM runs (`PlanHooks`).
+    pub hooks: PlanHooks,
+    /// Whether a grouped GEMM's matrices are a bank's from its operand `first` on (`GroupedCall::first`), its
+    /// composite's `first` attribute.
+    pub first: bool,
+    /// Whether a grouped GEMM's rows lie where its last operand `scatter` says (`GroupedCall::scatter`), its
+    /// composite's `scatter` attribute.
+    pub scatter: bool,
+}
+
+/// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
+/// attribute as `Program::canonical` text: `hook`, its epilogue's; `prologue_a` and `prologue_b`, an
+/// operand's, which lies as that operand's own type (`gemm::Read`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanHooks {
+    pub epilogue: Option<Program>,
+    pub a: Option<(MmaDType, Program)>,
+    pub b: Option<(MmaDType, Program)>,
+}
+
+impl PlanHooks {
+    pub fn hooks(&self) -> Hooks<'_> {
+        fn read(read: &Option<(MmaDType, Program)>) -> Option<Read<'_>> {
+            read.as_ref().map(|(stored, program)| Read { stored: *stored, program })
+        }
+        Hooks { epilogue: self.epilogue.as_ref(), a: read(&self.a), b: read(&self.b) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.epilogue.is_none() && self.a.is_none() && self.b.is_none()
+    }
+}
+
+/// A program's canonical text, its length first.
+fn encode_program(out: &mut Vec<u8>, program: &Program) -> Result<(), XlaError> {
+    let text = program.canonical();
+    let length = u32::try_from(text.len()).map_err(|_| XlaError::Wire("a GEMM hook program past 4 GiB".into()))?;
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn decode_program(cur: &mut PlanCursor<'_>) -> Result<Program, XlaError> {
+    let length = cur.read_u32()? as usize;
+    let bytes = (0..length).map(|_| cur.read_u8()).collect::<Result<Vec<u8>, _>>()?;
+    let text = String::from_utf8(bytes).map_err(|_| XlaError::Wire("a GEMM hook program not UTF-8".into()))?;
+    Program::parse(&text).map_err(|error| XlaError::Wire(format!("unreadable GEMM hook program: {error}")))
+}
+
+/// The product type a program's one output is, which an operand read through it is multiplied as.
+fn multiplied_as(program: &Program) -> Option<MmaDType> {
+    match program.outputs().first().map(|output| output.dtype) {
+        Some(HookDtype::Bf16) => Some(MmaDType::Bf16),
+        Some(HookDtype::F16) => Some(MmaDType::F16),
+        Some(HookDtype::F32) => Some(MmaDType::Tf32),
+        Some(HookDtype::F8E4M3) => Some(MmaDType::F8E4M3),
+        Some(HookDtype::F8E5M2) => Some(MmaDType::F8E5M2),
+        Some(HookDtype::Pred) | None => None,
+    }
 }
 
 impl Stage4GemmPlan {
@@ -307,6 +367,15 @@ impl Stage4GemmPlan {
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
+        if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
+            return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
+        }
+        if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
+            return Err("rows are scattered by rime.grouped_gmm alone".into());
+        }
+        if !self.hooks.is_empty() && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
+            return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm".into());
+        }
         validate_out_tensor_scale(
             self.req.kind,
             self.req.output_dtype,
@@ -548,25 +617,31 @@ impl Stage4GemmPlan {
         Ok(())
     }
 
-    fn to_spec_and_facts(&self) -> Result<(Stage4GemmKernelSpec, NvidiaTargetFacts), EmitError<String>> {
+    fn to_spec_and_facts(&self) -> Result<(Stage4GemmKernelSpec<'_>, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = match self.req.kind {
-            GemmKernelKind::Dense => Stage4GemmKernelSpec::Dense(Stage4GemmSpec {
-                target_sm: self.target_sm,
-                req: self.req,
-                b_kn: self.b_kn,
-                epilogue_scales: self.epilogue_scales,
-                input_tiled_scales: self.input_tiled_scales,
-                round_pre_act: self.round_pre_act,
-            }),
-            GemmKernelKind::GroupedGmm => Stage4GemmKernelSpec::GroupedGmm(GroupedGemmSpec {
-                target_sm: self.target_sm,
-                req: self.req,
-                b_kn: self.b_kn,
-                epilogue_scales: self.epilogue_scales,
-                input_tiled_scales: self.input_tiled_scales,
-                round_pre_act: self.round_pre_act,
-            }),
+            GemmKernelKind::Dense => Stage4GemmKernelSpec::Dense(
+                Stage4GemmSpec {
+                    target_sm: self.target_sm,
+                    req: self.req,
+                    b_kn: self.b_kn,
+                    epilogue_scales: self.epilogue_scales,
+                    input_tiled_scales: self.input_tiled_scales,
+                    round_pre_act: self.round_pre_act,
+                },
+                self.hooks.hooks(),
+            ),
+            GemmKernelKind::GroupedGmm => Stage4GemmKernelSpec::GroupedGmm(
+                GroupedGemmSpec {
+                    target_sm: self.target_sm,
+                    req: self.req,
+                    b_kn: self.b_kn,
+                    epilogue_scales: self.epilogue_scales,
+                    input_tiled_scales: self.input_tiled_scales,
+                    round_pre_act: self.round_pre_act,
+                },
+                GroupedCall { hooks: self.hooks.hooks(), first: self.first, scatter: self.scatter },
+            ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(GroupedGemmSpec {
                 target_sm: self.target_sm,
                 req: self.req,
@@ -610,8 +685,8 @@ impl Stage4GemmPlan {
     fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4GemmKernelSpec::Dense(s) => plan_stage4_gemm_with_facts(s, facts),
-            Stage4GemmKernelSpec::GroupedGmm(s) => plan_grouped_gmm_with_facts(s, facts),
+            Stage4GemmKernelSpec::Dense(s, hooks) => plan_stage4_gemm_hooked(s, facts, hooks),
+            Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s) => plan_grouped_tgmm_with_facts(s, facts),
             Stage4GemmKernelSpec::SplitKGemv(s) => {
                 plan_splitk_gemv_with_facts(s, facts).map_err(EmitError::Plan)
@@ -630,8 +705,8 @@ impl Stage4GemmPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4GemmKernelSpec::Dense(s) => emit_stage4_gemm_ptx_with_facts(s, facts),
-            Stage4GemmKernelSpec::GroupedGmm(s) => emit_grouped_gmm_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::Dense(s, hooks) => emit_stage4_gemm_ptx_hooked(s, facts, hooks),
+            Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s) => emit_grouped_tgmm_ptx_with_facts(s, facts),
             Stage4GemmKernelSpec::SplitKGemv(s) => emit_splitk_gemv_ptx_with_facts(s, facts),
             Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
@@ -698,7 +773,8 @@ impl Stage4GemmPlan {
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
         ) && self.req.requested_splits != 0;
-        let has_v016_ext = self.input_tiled_scales || gemm_rpa || gemm_splits;
+        let has_v016_ext =
+            self.input_tiled_scales || gemm_rpa || gemm_splits || !self.hooks.is_empty() || self.first || self.scatter;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
             out.push(self.epilogue_scales.to_mask());
@@ -706,10 +782,23 @@ impl Stage4GemmPlan {
             if has_v016_ext {
                 let flags = u8::from(self.input_tiled_scales)
                     | (u8::from(gemm_rpa) << 1)
-                    | (u8::from(gemm_splits) << 2);
+                    | (u8::from(gemm_splits) << 2)
+                    | (u8::from(self.hooks.epilogue.is_some()) << 3)
+                    | (u8::from(self.hooks.a.is_some()) << 4)
+                    | (u8::from(self.hooks.b.is_some()) << 5)
+                    | (u8::from(self.first) << 6)
+                    | (u8::from(self.scatter) << 7);
                 out.push(flags);
                 if gemm_splits {
                     out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
+                }
+                // Each program as its canonical text, an operand's after the type it lies as.
+                if let Some(program) = &self.hooks.epilogue {
+                    encode_program(&mut out, program)?;
+                }
+                for (stored, program) in [&self.hooks.a, &self.hooks.b].into_iter().flatten() {
+                    out.push(mma_dtype_to_u8(*stored));
+                    encode_program(&mut out, program)?;
                 }
             }
         }
@@ -767,6 +856,9 @@ impl Stage4GemmPlan {
                 (ReductionIoDType::F32, false, 0, false, false)
             }
         };
+        let mut hooks = PlanHooks::default();
+        let mut first = false;
+        let mut scatter = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -778,7 +870,7 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 || (flags & !0x07) != 0 {
+                if flags == 0 || (flags & !0x7f) != 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
@@ -813,6 +905,17 @@ impl Stage4GemmPlan {
                         ));
                     }
                     requested_splits = rs;
+                }
+                if (flags & 0x08) != 0 {
+                    hooks.epilogue = Some(decode_program(&mut cur)?);
+                }
+                first = (flags & 0x40) != 0;
+                scatter = (flags & 0x80) != 0;
+                for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
+                    if (flags & bit) != 0 {
+                        let stored = mma_dtype_from_u8(cur.read_u8()?)?;
+                        *read = Some((stored, decode_program(&mut cur)?));
+                    }
                 }
                 (flags & 0x01) != 0
             } else {
@@ -864,6 +967,9 @@ impl Stage4GemmPlan {
             b_kn,
             epilogue_scales,
             input_tiled_scales,
+            hooks,
+            first,
+            scatter,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -943,6 +1049,31 @@ fn build_gemm_plan(
     let plan = match kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
             let accurate = attrs.take_bool("accurate", false)?;
+            // The GEMM's element programs (`PlanHooks`), each read through its Builder.
+            let mut programs = [None, None, None];
+            for (program, name) in programs.iter_mut().zip(["hook", "prologue_a", "prologue_b"]) {
+                *program = match attrs.take_str(name)? {
+                    Some(text) if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => {
+                        match Program::parse(text) {
+                            Ok(parsed) => Some(parsed),
+                            Err(error) => return Ok(Err(format!("unreadable GEMM {name} program: {error}"))),
+                        }
+                    }
+                    Some(_) => return Ok(Err(format!("a GEMM {name} program runs in rime.gemm and rime.grouped_gmm"))),
+                    None => None,
+                };
+            }
+            let [epilogue, prologue_a, prologue_b] = programs;
+            // A grouped GEMM's matrices as a bank's, from its last operand `first` on.
+            let first = attrs.take_bool("first", false)?;
+            if first && !matches!(kind, GemmKernelKind::GroupedGmm) {
+                return Ok(Err("a bank's first matrix is read by rime.grouped_gmm alone".into()));
+            }
+            // A grouped GEMM's rows where its last operand `scatter` says.
+            let scatter = attrs.take_bool("scatter", false)?;
+            if scatter && !matches!(kind, GemmKernelKind::GroupedGmm) {
+                return Ok(Err("rows are scattered by rime.grouped_gmm alone".into()));
+            }
             let scale_mode = match attrs.take_str("scale_mode")? {
                 Some(s) => match GemmScaleMode::from_str_name(s) {
                     Ok(sm) => sm,
@@ -974,6 +1105,34 @@ fn build_gemm_plan(
                         "GEMM input_dtype {fp4:?} requires U8 packed operand, got {op_dt:?}"
                     )));
                 }
+            };
+            // An operand read through a program lies as its own type, and is multiplied as its program makes it.
+            let mut reads = [None, None];
+            for (at, (read, program)) in reads.iter_mut().zip([prologue_a, prologue_b]).enumerate() {
+                let Some(program) = program else { continue };
+                let stored = wire_dtype_to_mma_dtype(req.operands[at].dtype);
+                match (stored, multiplied_as(&program)) {
+                    (Some(stored), Some(_)) => *read = Some((stored, program)),
+                    _ => {
+                        return Ok(Err(format!(
+                            "a GEMM operand of {:?} read through a program making {:?}",
+                            req.operands[at].dtype,
+                            program.outputs().first().map(|output| output.dtype),
+                        )));
+                    }
+                }
+            }
+            let [read_a, read_b] = reads;
+            let dtype = read_a.iter().chain(&read_b).find_map(|(_, program)| multiplied_as(program)).unwrap_or(dtype);
+            let hooks = PlanHooks { epilogue, a: read_a, b: read_b };
+            // The kernel's own results, an epilogue program's further outputs after them.
+            let further = hooks.epilogue.as_ref().map_or(0, |program| program.outputs().len().saturating_sub(1));
+            let Some(own_results) = req.results.len().checked_sub(further).filter(|own| *own > 0).map(|own| &req.results[..own])
+            else {
+                return Ok(Err(format!(
+                    "a GEMM epilogue program making {further} further outputs beside {} results",
+                    req.results.len()
+                )));
             };
             if matches!(kind, GemmKernelKind::GroupedTgmm)
                 && dtype.is_block_scaled_fp4()
@@ -1138,7 +1297,11 @@ fn build_gemm_plan(
                     };
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
-                        positive_u32_dim(req.operands[1].dims[0], "G"),
+                        // A bank's matrices from `first` on: the call's groups are its offsets' (`GroupedCall`).
+                        positive_u32_dim(
+                            if first { req.operands[2].dims[0].saturating_sub(1) } else { req.operands[1].dims[0] },
+                            "G",
+                        ),
                         positive_u32_dim(w_n_raw, "N"),
                         positive_u32_dim(raw_k, "K"),
                     ) else {
@@ -1205,14 +1368,14 @@ fn build_gemm_plan(
 
             let output_dtype = match explicit_output_dtype {
                 Some(dt) => dt,
-                None => match infer_output_dtype(&req.results, n, epilogue) {
+                None => match infer_output_dtype(own_results, n, epilogue) {
                     Some(dt) => dt,
                     None => {
                         return Ok(Err(format!(
                             "cannot infer GEMM output_dtype from result[0]={:?} {:?} (results={}); specify output_dtype explicitly",
-                            req.results[0].dtype,
-                            req.results[0].dims,
-                            req.results.len()
+                            own_results[0].dtype,
+                            own_results[0].dims,
+                            own_results.len()
                         )));
                     }
                 },
@@ -1298,6 +1461,9 @@ fn build_gemm_plan(
                 b_kn,
                 epilogue_scales,
                 input_tiled_scales,
+                hooks,
+                first,
+                scatter,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1476,6 +1642,9 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hooks: PlanHooks::default(),
+                first: false,
+                scatter: false,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1617,6 +1786,9 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hooks: PlanHooks::default(),
+                first: false,
+                scatter: false,
             }
         }
         GemmKernelKind::LinearCe => {
@@ -1690,6 +1862,9 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hooks: PlanHooks::default(),
+                first: false,
+                scatter: false,
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -1746,6 +1921,9 @@ fn build_gemm_plan(
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                hooks: PlanHooks::default(),
+                first: false,
+                scatter: false,
             }
         }
     };
@@ -1759,9 +1937,11 @@ fn build_gemm_plan(
     Ok(Ok(plan))
 }
 
-enum Stage4GemmKernelSpec {
-    Dense(Stage4GemmSpec),
-    GroupedGmm(GroupedGemmSpec),
+/// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
+/// one's, its bank and scatter (`GroupedCall`).
+enum Stage4GemmKernelSpec<'a> {
+    Dense(Stage4GemmSpec, Hooks<'a>),
+    GroupedGmm(GroupedGemmSpec, GroupedCall<'a>),
     GroupedTgmm(GroupedGemmSpec),
     SplitKGemv(SplitKGemvSpec),
     SplitKGemvMerge(SplitKGemvSpec),
@@ -1927,8 +2107,9 @@ mod tests {
             attrs,
             has_inplace_accumulator,
         };
-        let PlanOutcome::Accepted(plan) = plan_region(&plan_req).expect("plan_region") else {
-            panic!("{composite} must be accepted on {tgt:?}");
+        let plan = match plan_region(&plan_req).expect("plan_region") {
+            PlanOutcome::Accepted(plan) => plan,
+            declined => panic!("{composite} must be accepted on {tgt:?}: {declined:?}"),
         };
         let comp_operands = operands
             .into_iter()
@@ -1957,6 +2138,96 @@ mod tests {
         })
         .expect("compile_kernel");
         (plan, compiled)
+    }
+
+    #[test]
+    fn rime_gemm_takes_f32_operands_in_tf32_with_b_either_way() {
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let a100 = target(8, 0, false, 166_912, 108, 4);
+        for tgt in [b300, h100, a100] {
+            for (b_dims, layout) in [([256u64, 128u64], "nk"), ([128, 256], "kn")] {
+                let (plan, compiled) = plan_and_compile(
+                    COMPOSITE_STAGE4_GEMM,
+                    tgt,
+                    vec![tensor(Dtype::F32, &[192, 128], false), tensor(Dtype::F32, &b_dims, false)],
+                    vec![tensor(Dtype::F32, &[192, 256], false)],
+                    vec![("b_layout".into(), AttrValue::Str(layout.into()))],
+                    false,
+                );
+                let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
+                assert_eq!(decoded.req.dtype, MmaDType::Tf32, "{tgt:?} {layout}");
+                assert_eq!(decoded.b_kn, layout == "kn", "{tgt:?} {layout}");
+                assert!(compiled.entry_symbol.contains("tf32"), "{}", compiled.entry_symbol);
+            }
+        }
+    }
+
+    #[test]
+    fn a_gemm_composites_hook_program_binds_its_sides_and_further_outputs() {
+        use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index, Unary};
+
+        // silu(acc + bias[col]) as the output, the biased sum in f32 a further output.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let bias = b.side(HookDtype::F32, Index::COL).unwrap();
+        let sum = b.binary(Binary::Add, acc, bias).unwrap();
+        let act = b.unary(Unary::Silu, sum).unwrap();
+        b.output(act, HookDtype::Bf16).unwrap();
+        b.output(sum, HookDtype::F32).unwrap();
+        let text = b.finish().unwrap().canonical();
+        let hook = vec![("hook".into(), AttrValue::Str(text.clone()))];
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        for tgt in [h100, b300] {
+            let (plan, compiled) = plan_and_compile(
+                COMPOSITE_STAGE4_GEMM,
+                tgt,
+                vec![
+                    tensor(Dtype::Bf16, &[256, 128], false),
+                    tensor(Dtype::Bf16, &[512, 128], false),
+                    tensor(Dtype::F32, &[512], false),
+                ],
+                vec![tensor(Dtype::Bf16, &[256, 512], false), tensor(Dtype::F32, &[256, 512], false)],
+                hook.clone(),
+                false,
+            );
+            let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.hooks.epilogue.as_ref().map(|program| program.canonical()), Some(text.clone()));
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            assert!(compiled.entry_symbol.contains("_hk"), "{}", compiled.entry_symbol);
+            assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(2)));
+            assert!(compiled.arg_bindings.contains(&KernelArgBinding::Result(1)));
+
+            // Its rows where they lie, and scattered by its last operand.
+            for scatter in [false, true] {
+                let mut operands = vec![
+                    tensor(Dtype::Bf16, &[256, 128], false),
+                    tensor(Dtype::Bf16, &[4, 512, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                    tensor(Dtype::F32, &[512], false),
+                ];
+                let mut attrs = hook.clone();
+                if scatter {
+                    operands.push(tensor(Dtype::S32, &[256], false));
+                    attrs.push(("scatter".into(), AttrValue::Bool(true)));
+                }
+                let (plan, grouped) = plan_and_compile(
+                    COMPOSITE_GROUPED_GMM,
+                    tgt,
+                    operands,
+                    vec![tensor(Dtype::Bf16, &[256, 512], false), tensor(Dtype::F32, &[256, 512], false)],
+                    attrs,
+                    false,
+                );
+                assert_eq!(Stage4GemmPlan::decode(&plan.backend_config).unwrap().scatter, scatter);
+                assert!(grouped.entry_symbol.contains("_hk"), "{}", grouped.entry_symbol);
+                assert_eq!(grouped.entry_symbol.contains("_sct"), scatter, "{}", grouped.entry_symbol);
+                assert!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(3)));
+                assert_eq!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(4)), scatter);
+                assert!(grouped.arg_bindings.contains(&KernelArgBinding::Result(1)));
+            }
+        }
     }
 
     #[test]
