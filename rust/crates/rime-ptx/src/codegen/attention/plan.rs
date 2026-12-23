@@ -519,21 +519,22 @@ fn pick_decode_key_tile(
     if tile_req.requested_block_kv > 0 {
         return pick_prefill(tile_req, facts, false);
     }
-    if page_size >= 8 && page_size.is_multiple_of(8) {
-        let mut block_kv = 128;
-        while block_kv >= 16 {
-            let tried = if decode_pages_line_up(page_size, block_kv) {
-                pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false)
-            } else {
-                Err(AttentionPlanError::InvalidPageAlignment)
-            };
-            if let Ok(found) = tried {
-                return Ok(found);
-            }
-            block_kv /= 2;
+    // From 128 keys down to 16, until one is found.
+    let mut found = Err(AttentionPlanError::InvalidPageAlignment);
+    let mut block_kv = if page_size >= 8 && page_size.is_multiple_of(8) { 128 } else { 0 };
+    while block_kv >= 16 {
+        if decode_pages_line_up(page_size, block_kv) {
+            found = pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false);
         }
+        block_kv = match found {
+            Ok(_) => 0,
+            Err(_) => block_kv / 2,
+        };
     }
-    pick_prefill(tile_req, facts, false)
+    match found {
+        Ok(tile) => Ok(tile),
+        Err(_) => pick_prefill(tile_req, facts, false),
+    }
 }
 
 /// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
