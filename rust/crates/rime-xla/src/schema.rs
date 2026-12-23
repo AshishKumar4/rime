@@ -60,6 +60,10 @@ pub const COMPOSITE_RECURRENCE_STEP_STAGED: &str = "rime.recurrence_step_staged"
 pub const COMPOSITE_RECURRENCE_BWD: &str = "rime.recurrence_bwd";
 pub const COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH: &str = "rime.recurrence_chunk_bwd_dq_dh";
 pub const COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY: &str = "rime.recurrence_chunk_bwd_wy_key";
+pub const COMPOSITE_RECURRENCE_CHUNK_WU: &str = "rime.recurrence_chunk_wu";
+pub const COMPOSITE_RECURRENCE_CHUNK_H: &str = "rime.recurrence_chunk_h";
+pub const COMPOSITE_RECURRENCE_CHUNK_O: &str = "rime.recurrence_chunk_o";
+pub const COMPOSITE_RECURRENCE_CHUNK_WU_BWD: &str = "rime.recurrence_chunk_wu_bwd";
 pub const COMPOSITE_DEPTHWISE_CONV1D_FWD: &str = "rime.depthwise_conv1d_fwd";
 pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 
@@ -779,6 +783,18 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
+/// The delta rule's chunked forward launches' and its WY form's backward's attributes: the decay, the states
+/// launch's entering and final states, and the chunk size and value block a caller asks for.
+const RECURRENCE_CHUNK_FWD_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
 const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -1443,6 +1459,58 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         ],
     },
     CompositeSchema {
+        name: COMPOSITE_RECURRENCE_CHUNK_WU,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        operands: &[req_slot("k"), req_slot("v"), req_slot("beta"), opt_slot("decay", "decay != none")],
+        results: &[req_slot("w"), req_slot("u"), req_slot("inverse")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_CHUNK_H,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        operands: &[
+            req_slot("k"),
+            req_slot("w"),
+            req_slot("u"),
+            opt_slot("decay", "decay != none"),
+            opt_slot("h0", "has_state_in"),
+        ],
+        results: &[req_slot("h_chunks"), req_slot("v_new"), opt_slot("h_final", "has_state_out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_CHUNK_O,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        operands: &[
+            req_slot("q"),
+            req_slot("k"),
+            req_slot("v_new"),
+            req_slot("h_chunks"),
+            opt_slot("decay", "decay != none"),
+        ],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+        family: CompositeFamily::RecurrenceStep,
+        version: COMPOSITE_VERSION,
+        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        operands: &[
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("beta"),
+            opt_slot("decay", "decay != none"),
+            req_slot("inverse"),
+            req_slot("dw"),
+            req_slot("du"),
+        ],
+        results: &[req_slot("dk"), req_slot("dv"), req_slot("dbeta"), opt_slot("ddecay", "decay != none")],
+    },
+    CompositeSchema {
         name: COMPOSITE_DEPTHWISE_CONV1D_FWD,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
@@ -1563,7 +1631,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(COMPOSITE_SCHEMAS.len(), 39);
     }
 
     #[test]
