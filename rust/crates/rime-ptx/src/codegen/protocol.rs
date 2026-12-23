@@ -64,6 +64,10 @@ const SWEPT_CLUSTERS_PER_AXIS: u32 = 2;
 /// Larger grids must pass the sound CTA-affine per-cluster tiling proof.
 const FULL_SCRATCH_CLUSTERS: u32 = 64;
 
+/// A launch the audit tried: its buffers' extents, its integer contents, its scalar's bits and the axis whose every
+/// cluster it ran.
+type Tried = (Vec<[u64; 5]>, Integers, u32, Option<usize>);
+
 /// The clusters of a launch the audit runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Clusters {
@@ -1091,8 +1095,8 @@ struct Audit<'a> {
     launches: usize,
     /// Clusters in them that were to be run.
     clusters: usize,
-    /// Launches tried so far: buffer extents, integer contents, scalar bits and the axis whose every cluster ran.
-    seen: HashSet<(Vec<[u64; 5]>, Integers, u32, Option<usize>)>,
+    /// Launches tried so far.
+    seen: HashSet<Tried>,
     /// For each buffer, whether the kernel does anything with its address but read and write there.
     looks: Vec<bool>,
     /// Those that ran, in the order of [`Coverage::moves`], if the kernel looks at an address: some run again.
