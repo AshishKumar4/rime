@@ -254,11 +254,11 @@ fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError
     if req.has_doc_ids || req.requested_stages > 0 {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    if matches!(req.kind, AttentionScheduleKind::DecodeDirect) && req.requested_splits > 1 {
-        return Err(AttentionPlanError::InvalidSplitCount);
-    }
     // A split call's sinks join at its merge, which folds them after the parts.
     if matches!(req.kind, AttentionScheduleKind::DecodeSplitKv) && req.has_sinks {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    if matches!(req.kind, AttentionScheduleKind::DecodeDirect) && req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
     if req.requested_block_q > 0 && req.requested_block_q != req.seq_q {
@@ -509,6 +509,12 @@ const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32
     }
 }
 
+/// The rows of a decode's forward tile: those asked for (`requested_block_q`, which the tile picker takes or refuses), else
+/// the family's for these heads (`decode_rows`).
+const fn decode_tile_rows(req: AttentionPlanRequest, family: NvidiaIsaFamily, gqa_ratio: u32) -> u32 {
+    if req.requested_block_q > 0 { req.requested_block_q } else { decode_rows(family, gqa_ratio, req.seq_q) }
+}
+
 /// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
 /// the largest power of two that divides the group up to `rows`.
 pub const fn decode_packed_heads(gqa_ratio: u32, rows: u32) -> u32 {
@@ -570,15 +576,15 @@ fn plan_decode_forward(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
     let parts_of_direct = direct && req.requested_splits > 1;
+    // A split call's sinks join at its merge, which folds them after the parts.
+    let sinks_of_split = !direct && req.has_sinks;
     if req.has_doc_ids || parts_of_direct {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    // A split call's sinks join at its merge, which folds them after the parts.
-    if !direct && req.has_sinks {
+    if sinks_of_split {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    // The tile's rows: those asked for (the tile picker takes them or refuses), else the family's for these heads.
-    let rows = if req.requested_block_q > 0 { req.requested_block_q } else { decode_rows(facts.family, gqa_ratio, req.seq_q) };
+    let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
     // A cache's queries sit at the ends of their rows' keys, so that no window walks one tile (`output_over_scores`):
     // the tile's resources are those of a walk over every key.
