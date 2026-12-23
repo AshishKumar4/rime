@@ -841,8 +841,15 @@ ptxas: &Path, version: Version) -> Report {
         }
     }
     // Heads 256 wide over packed documents, as Qwen-class models train (16 query heads to 2 of keys): each tile of keys
-    // takes two CTAs, `dV` in one and `dK` with `dQ` in the other.
-    for (label, sm) in [("attn_bwd_wide_sm100a", TargetSm::Sm100a), ("attn_bwd_wide_sm103a", TargetSm::Sm103a)] {
+    // takes two CTAs, `dV` in one and `dK` with `dQ` in the other, as tensor memory holds them on Blackwell and registers
+    // elsewhere.
+    for (label, sm, block_kv, stages, swizzle) in [
+        ("attn_bwd_wide_sm100a", TargetSm::Sm100a, 128, 1, SwizzleMode::B128),
+        ("attn_bwd_wide_sm103a", TargetSm::Sm103a, 128, 1, SwizzleMode::B128),
+        ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 2, SwizzleMode::B128),
+        ("attn_bwd_wide_sm80", TargetSm::Sm80, 64, 1, SwizzleMode::None),
+        ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 64, 1, SwizzleMode::B128),
+    ] {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
@@ -852,10 +859,10 @@ ptxas: &Path, version: Version) -> Report {
             direction: AttentionDirection::BackwardDkvDq,
             dtype: MmaDType::Bf16,
             block_q: 64,
-            block_kv: 128,
+            block_kv,
             head_dim: 256,
             value_dim: 256,
-            stages: 1,
+            stages,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_cta_group_2: false,
@@ -863,7 +870,7 @@ ptxas: &Path, version: Version) -> Report {
             mask: AttentionMask::Full,
             softcap: false,
             gqa_ratio: 8,
-            swizzle: SwizzleMode::B128,
+            swizzle,
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 16,

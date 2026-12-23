@@ -153,7 +153,8 @@ def qsaTcSmemBytes (family : codegen.legalize.NvidiaIsaFamily) (is_bwd has_doc_i
        | _ => 0)
 
 /-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide and values
-`value_dim` wide. -/
+`value_dim` wide: every family takes heads up to 256 wide either way; a warpgroup backward whose gradients would not fit a
+CTA's registers splits each tile of keys over two CTAs (`warpgroup_splits_key_gradients`). -/
 def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (block_q block_kv head_dim value_dim : Nat) : Prop :=
   16 ≤ block_kv ∧ block_kv ≤ 256 ∧ block_kv % 16 = 0 ∧
@@ -164,7 +165,7 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
   (family ≠ .BlackwellTcgen05Tmem →
     (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false)) ∧
-    (is_bwd = true → block_kv = 64 ∧ head_dim ≤ 128 ∧ value_dim ≤ 128) ∧
+    (is_bwd = true → block_kv = 64) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
@@ -1631,15 +1632,15 @@ private theorem validate_prefill_tiles_spec
               have hkv_eq : block_kv.val = 64 := by
                 have hne : ¬ (block_kv != 64#u32) = true := by simp [hkv64]
                 simpa [bne_iff_ne] using hne
-              apply WP.spec_mono (hnon_bw_d 128#u32)
+              apply WP.spec_mono (hnon_bw_d 256#u32)
               intro r hr; cases r with
               | Err _ => trivial
               | Ok _ =>
-                have h128 : (128#u32 : U32).val = 128 := by decide
-                rw [h128] at hr
-                obtain ⟨hd16, hd128, hdm, hv16, hv128, hvm⟩ := hr
-                refine ⟨by omega, by omega, by omega, hd16, by omega, hdm, hv16, by omega, hvm,
-                  (fun h => nomatch h), fun _ => ⟨?_, fun _ => ⟨hkv_eq, hd128, hv128⟩, fun _ => by omega⟩⟩
+                have h256 : (256#u32 : U32).val = 256 := by decide
+                rw [h256] at hr
+                obtain ⟨hd16, hd256, hdm, hv16, hv256, hvm⟩ := hr
+                refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
+                  (fun h => nomatch h), fun _ => ⟨?_, fun _ => hkv_eq, fun _ => by omega⟩⟩
                 rcases hq_ok with h | ⟨_, _, hb⟩
                 · exact Or.inl h
                 · exact absurd hb (by decide)

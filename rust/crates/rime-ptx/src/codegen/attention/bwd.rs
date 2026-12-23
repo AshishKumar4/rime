@@ -1499,23 +1499,29 @@ fn emit_two_row_fragment_store_smem(
 }
 
 /// Shared 2-row backward softmax + softcap derivative + mask + `P`/`dS` SMEM staging for Hopper
-/// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout).
+/// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout): `values` stages `P` for
+/// `dV`, `keys` makes `dS` (and the bias's gradient) from `dP` and stages it, as the CTA's share of a tile of keys has
+/// it; `tag` keeps its labels apart.
+#[allow(clippy::too_many_arguments)]
 fn emit_two_row_bwd_p_and_ds_stage(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     uses_tma: bool,
     p_swizzle: SwizzleMode,
     s_groups: u32,
+    (values, keys): (bool, bool),
+    tag: &str,
 ) {
     body.push("shl.b32 %r_kv_col, %r_col_lane, 1;".into());
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}"));
+        surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{tag}{slot}"));
         surface::emit_row_terms(body, spec, slot, q_tok);
         surface::emit_span_bits(body, spec, slot, "%r_kv_base", Some("%r_kv_col"));
     }
     // A column's eight lanes share `%r_col_lane`, which the first four lead; a row's four lanes share a group, which
     // its first leads.
-    let (columns, rows) = (surface::bias_sums_columns(spec), surface::bias_sums_rows(spec));
+    let grads = keys && spec.surface.bias_grads;
+    let (columns, rows) = (keys && surface::bias_sums_columns(spec), keys && surface::bias_sums_rows(spec));
     if columns {
         body.push("setp.lt.u32 %p_lead, %r_lane, 4;".into());
     }
@@ -1562,11 +1568,23 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 // `dP` of what the dropout keeps; `dV` takes the probabilities it keeps.
                 if spec.surface.dropout.is_some() {
                     surface::emit_drop(body, spec, slot, "%r_kv_tok");
+                }
+                if values {
+                    if spec.surface.dropout.is_some() {
+                        body.push(format!("mul.f32 %f_s{idx}, %f_p_val, %f_drop;"));
+                    } else {
+                        body.push(format!("mov.f32 %f_s{idx}, %f_p_val;"));
+                    }
+                }
+                if !keys {
+                    continue;
+                }
+                if spec.surface.dropout.is_some() {
                     body.push(format!("mul.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
                 }
                 body.push(format!("sub.f32 %f_ds_val, %f_dp{idx}, {drow_reg};"));
                 body.push("mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into());
-                if spec.surface.bias_grads {
+                if grads {
                     // A hidden key's logit takes no gradient.
                     body.push("selp.f32 %f_g, %f_ds_val, 0f00000000, %p_mask;".into());
                     surface::emit_bias_grad_point(body, spec, slot, "%r_kv_tok", "%f_g");
@@ -1586,11 +1604,6 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 }
                 body.push("mul.f32 %f_ds_val, %f_ds_val, %f_scale_ln;".into());
                 body.push("selp.f32 %f_ds_val, %f_ds_val, 0f00000000, %p_mask;".into());
-                if spec.surface.dropout.is_some() {
-                    body.push(format!("mul.f32 %f_s{idx}, %f_p_val, %f_drop;"));
-                } else {
-                    body.push(format!("mov.f32 %f_s{idx}, %f_p_val;"));
-                }
                 body.push(format!("mov.f32 %f_dp{idx}, %f_ds_val;"));
             }
             if columns {
@@ -1607,7 +1620,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
         }
     }
     // `P` is read only by the gradient of the values.
-    if !spec.surface.dq_only {
+    if values {
         emit_two_row_fragment_store_smem(
             body,
             spec.dtype,
@@ -1620,31 +1633,34 @@ fn emit_two_row_bwd_p_and_ds_stage(
             "%f_s",
         );
     }
-    emit_two_row_fragment_store_smem(
-        body,
-        spec.dtype,
-        uses_tma,
-        p_swizzle,
-        spec.block_q,
-        spec.block_kv,
-        s_groups,
-        "%r_ds_addr",
-        "%f_dp",
-    );
+    if keys {
+        emit_two_row_fragment_store_smem(
+            body,
+            spec.dtype,
+            uses_tma,
+            p_swizzle,
+            spec.block_q,
+            spec.block_kv,
+            s_groups,
+            "%r_ds_addr",
+            "%f_dp",
+        );
+    }
     if uses_tma {
         body.push("fence.proxy.async.shared::cta;".into());
     }
     body.push("bar.sync 0;".into());
 }
 
-/// Emits Table-139 2-row global store or atomic-add (`is_atomic`) of `[rows, width]` registers: rows from token `row0` on
-/// of head `bh` (flattened; `head` of batch row `%r_batch` for `[B, S, H, D]`) of `side`.
+/// Emits Table-139 2-row global store or atomic-add (`is_atomic`) of registers holding `d_groups` groups of 8 columns from
+/// column `col0` of rows `width` wide: rows from token `row0` on of head `bh` (flattened; `head` of batch row `%r_batch`
+/// for `[B, S, H, D]`) of `side`.
 #[allow(clippy::too_many_arguments)]
 fn emit_two_row_matrix_write(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     side: Side,
-    (width, d_groups): (u32, u32),
+    (width, d_groups, col0): (u32, u32, u32),
     base_ptr_reg: &str,
     heads: (&str, &str),
     (seq_reg, row0_tok_reg): (&str, &str),
@@ -1668,7 +1684,7 @@ fn emit_two_row_matrix_write(
         surface::emit_row_address(body, spec, side, "%rd_out", base_ptr_reg, ("%r_row_cur", seq_reg), heads, 4 * width);
         for g in 0..d_groups {
             body.extend([
-                format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8),
+                format!("add.u32 %r_col_cur, %r_col_base, {};", col0 + g * 8),
                 "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
                 "add.u64 %rd_ptr, %rd_out, %rd_off;".into(),
                 format!("{op} [%rd_ptr], {reg_prefix}{};", g * 4 + first),
@@ -1729,14 +1745,20 @@ fn emit_two_row_gradient_writes(body: &mut Vec<String>, spec: &AttentionCodegenS
     if spec.surface.dq_only {
         return;
     }
+    // Where two CTAs share a tile of keys, each writes the gradient it kept.
+    let split = spec.splits_key_gradients();
+    let (dk_bank, dv_bank) = key_gradient_banks(split);
+    if split {
+        body.push(format!("@%p_values bra {tag}_VALUES;"));
+    }
     for (width, groups, base, regs, what) in
-        [(spec.head_dim, dk, "%rd_dk_base", "%f_dk", "DK"), (spec.value_dim, dv, "%rd_dv_base", "%f_dv", "DV")]
+        [(spec.head_dim, dk, "%rd_dk_base", dk_bank, "DK"), (spec.value_dim, dv, "%rd_dv_base", dv_bank, "DV")]
     {
         emit_two_row_matrix_write(
             body,
             spec,
             Side::Key,
-            (width, groups),
+            (width, groups, 0),
             base,
             ("%r_bid_kv", "%r_kv_head"),
             ("%r_seq_kv", "%r_kv_row0"),
@@ -1744,6 +1766,60 @@ fn emit_two_row_gradient_writes(body: &mut Vec<String>, spec: &AttentionCodegenS
             false,
             &format!("{tag}_{what}"),
         );
+        if split && what == "DK" {
+            body.extend([format!("bra {tag}_WRITTEN;"), format!("{tag}_VALUES:")]);
+        }
+    }
+    if split {
+        body.push(format!("{tag}_WRITTEN:"));
+    }
+}
+
+/// The register banks of a warpgroup backward's `dK` and `dV`: one, where two CTAs share a tile of keys and each keeps
+/// one gradient, so that the other's registers are never live beside it.
+fn key_gradient_banks(split: bool) -> (&'static str, &'static str) {
+    if split { ("%f_kg", "%f_kg") } else { ("%f_dk", "%f_dv") }
+}
+
+/// The registers of a warpgroup backward's accumulators: the scores, `dP`, the key gradients (`key_gradient_banks`) and a
+/// chunk of `dQ`, each `regs` a thread.
+fn warpgroup_accumulators(split: bool, (s_regs, d_regs, dv_regs, dq_regs): (u32, u32, u32, u32)) -> Vec<PtxRegDecl> {
+    let mut banks = vec![
+        PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
+        PtxRegDecl::bank(PtxType::F32, "%f_dp", s_regs),
+        PtxRegDecl::bank(PtxType::F32, "%f_dq", dq_regs),
+    ];
+    if split {
+        banks.push(PtxRegDecl::bank(PtxType::F32, "%f_kg", d_regs.max(dv_regs)));
+    } else {
+        banks.extend([PtxRegDecl::bank(PtxType::F32, "%f_dk", d_regs), PtxRegDecl::bank(PtxType::F32, "%f_dv", dv_regs)]);
+    }
+    banks
+}
+
+/// Zeros a warpgroup backward's key gradients (`key_gradient_banks`), `regs` a thread each.
+fn emit_key_gradient_zeros(body: &mut Vec<String>, split: bool, (d_regs, dv_regs): (u32, u32)) {
+    let banks: &[(&str, u32)] = if split { &[("%f_kg", d_regs.max(dv_regs))] } else { &[("%f_dk", d_regs), ("%f_dv", dv_regs)] };
+    for &(bank, regs) in banks {
+        body.extend((0..regs).map(|i| format!("mov.f32 {bank}{i}, 0f00000000;")));
+    }
+}
+
+/// The columns of `dQ` a warpgroup backward makes at once: up to 128, so that a chunk's registers fit where the scores
+/// and `dP` were.
+fn dq_chunk(head_dim: u32) -> u32 {
+    head_dim.min(128)
+}
+
+/// Emits a warpgroup backward's role: where two CTAs share a tile of keys (`ctaid.x` even and odd), `%p_values` holds in
+/// the one that keeps `dV`, and `%r_bid_kv_blk` names the tile.
+fn emit_key_gradient_role(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if spec.splits_key_gradients() {
+        body.extend([
+            "and.b32 %r_kv_base, %r_bid_kv_blk, 1;".into(),
+            "setp.ne.u32 %p_values, %r_kv_base, 0;".into(),
+            "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
+        ]);
     }
 }
 
@@ -1854,26 +1930,22 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
         .map(|i| format!("%f_dp{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let dk_reg_list = (0..d_regs)
-        .map(|i| format!("%f_dk{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let dv_reg_list = (0..dv_regs)
-        .map(|i| format!("%f_dv{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let dq_reg_list = (0..d_regs)
-        .map(|i| format!("%f_dq{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let split = spec.splits_key_gradients();
+    let (dk_bank, dv_bank) = key_gradient_banks(split);
+    let dq_cols = dq_chunk(spec.head_dim);
+    let regs_of = |bank: &str, n: u32| (0..n).map(|i| format!("{bank}{i}")).collect::<Vec<_>>().join(", ");
+    let (dk_reg_list, dv_reg_list, dq_reg_list) = (regs_of(dk_bank, d_regs), regs_of(dv_bank, dv_regs), regs_of("%f_dq", dq_cols / 2));
+    // A chunk of `dQ` reads the keys' columns from `first` on, whole swizzle atoms of the key tile in.
+    let k_atom_bytes = tma_atom_bytes(spec.dtype, d_swizzle, spec.head_dim);
+    let k_atom_elems = k_atom_bytes / spec.dtype.checked_tile_bytes(1).unwrap_or(2).max(1);
 
     let mut body: Vec<String> = Vec::with_capacity(256);
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
+    body.extend(["mov.u32 %r_tid, %tid.x;".into(), "mov.u32 %r_bid_kv_blk, %ctaid.x;".into()]);
+    emit_key_gradient_role(&mut body, spec);
     body.extend([
-        "mov.u32 %r_tid, %tid.x;".into(),
-        "mov.u32 %r_bid_kv_blk, %ctaid.x;".into(),
         format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
@@ -1923,12 +1995,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
         "fence.proxy.async.shared::cta;".into(),
         "bar.sync 0;".into(),
     ]);
-    for i in 0..d_regs {
-        body.push(format!("mov.f32 %f_dk{i}, 0f00000000;"));
-    }
-    for i in 0..dv_regs {
-        body.push(format!("mov.f32 %f_dv{i}, 0f00000000;"));
-    }
+    emit_key_gradient_zeros(&mut body, split, (d_regs, dv_regs));
     body.push(format!(
         "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"
     ));
@@ -1959,7 +2026,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
             ]);
         }
 
-        // 1. S = Q @ K^T  and  2. dP = dO @ V^T
+        // 1. S = Q @ K^T, in both CTAs where two share the tile of keys.
         emit_hopper_wgmma_ss(
             body,
             spec.dtype,
@@ -1975,6 +2042,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
             &s_reg_list,
             false,
         );
+        let tag = body.len();
+        if split {
+            body.push(format!("@%p_values bra L_HP_VALUES_{tag};"));
+        }
+        // 2. dP = dO @ V^T
         emit_hopper_wgmma_ss(
             body,
             spec.dtype,
@@ -1991,9 +2063,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
             false,
         );
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
-        emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, s_groups);
+        let values_here = !split && !spec.surface.dq_only;
+        emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, s_groups, (values_here, true), &format!("K{tag}"));
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q (MN-major × MN-major into stationary regs)
-        if !spec.surface.dq_only {
+        let accumulate_values = |body: &mut Vec<String>| {
             emit_hopper_wgmma_ss(
                 body,
                 spec.dtype,
@@ -2009,6 +2082,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 &dv_reg_list,
                 true,
             );
+        };
+        if values_here {
+            accumulate_values(body);
+        }
+        if !spec.surface.dq_only {
             emit_hopper_wgmma_ss(
                 body,
                 spec.dtype,
@@ -2025,34 +2103,43 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 true,
             );
         }
-        // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq
-        emit_hopper_wgmma_ss(
-            body,
-            spec.dtype,
-            spec.block_q,
-            spec.head_dim,
-            spec.block_kv,
-            false,
-            true,
-            p_swizzle,
-            d_swizzle,
-            "%r_ds_addr",
-            "%r_k_addr",
-            &dq_reg_list,
-            false,
-        );
-        emit_two_row_matrix_write(
-            body,
-            spec,
-            Side::Query,
-            (spec.head_dim, d_groups),
-            "%rd_dq_base",
-            ("%r_bid_bh", "%r_q_head"),
-            ("%r_seq_q", "%r_q_tok"),
-            "%f_dq",
-            true,
-            "L_HP_DQ",
-        );
+        // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq, a chunk of columns at a time.
+        for first in (0..spec.head_dim).step_by(dq_cols as usize) {
+            body.push(format!("add.u32 %r_kc_addr, %r_k_addr, {};", first / k_atom_elems * spec.block_kv * k_atom_bytes));
+            emit_hopper_wgmma_ss(
+                body,
+                spec.dtype,
+                spec.block_q,
+                dq_cols,
+                spec.block_kv,
+                false,
+                true,
+                p_swizzle,
+                d_swizzle,
+                "%r_ds_addr",
+                "%r_kc_addr",
+                &dq_reg_list,
+                false,
+            );
+            emit_two_row_matrix_write(
+                body,
+                spec,
+                Side::Query,
+                (spec.head_dim, dq_cols / 8, first),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                "%f_dq",
+                true,
+                &format!("L_HP_DQ{first}_{tag}"),
+            );
+        }
+        if split {
+            body.extend([format!("bra L_HP_STEPPED_{tag};"), format!("L_HP_VALUES_{tag}:")]);
+            emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, s_groups, (true, false), &format!("V{tag}"));
+            accumulate_values(body);
+            body.push(format!("L_HP_STEPPED_{tag}:"));
+        }
     };
     emit_query_ring(&mut body, spec, (q_off, q_bars_off), (128, slots_off), None, &step);
     emit_two_row_gradient_writes(&mut body, spec, (d_groups, dv_groups), "L_HP");
@@ -2077,6 +2164,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                 PtxType::Pred,
                 &[
                     "%p_w0",
+                    "%p_values",
                     "%p_done",
                     "%p_in_row",
                     "%p_mask",
@@ -2120,6 +2208,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                     "%r_do_addr",
                     "%r_p_addr",
                     "%r_ds_addr",
+                    "%r_kc_addr",
                     "%r_step_a",
                     "%r_step_b",
                     "%r_p_off",
@@ -2149,11 +2238,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                     "%rd_out",
                 ],
             ),
-            PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dp", s_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dk", d_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dv", dv_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dq", d_regs),
             PtxRegDecl::named(
                 PtxType::F32,
                 &[
@@ -2175,7 +2259,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                     "%f_ds_val",
                 ],
             ),
-        ]]
+        ], warpgroup_accumulators(split, (s_regs, d_regs, dv_regs, dq_cols / 2))]
         .concat()),
         body: body.into(),
     }
@@ -2196,7 +2280,7 @@ fn emit_mma_sync_gemm(
     a_mn_major: bool,
     b_mn_major: bool,
     a_base_reg: &str,
-    b_base_reg: &str,
+    (b_base_reg, b_width, n_first): (&str, u32, u32),
     acc_prefix: &str,
     zero_acc: bool,
 ) {
@@ -2210,7 +2294,8 @@ fn emit_mma_sync_gemm(
         }
     }
     let (a_tile_rows, a_inner_elems) = if a_mn_major { (k_dim, m_rows) } else { (m_rows, k_dim) };
-    let (b_tile_rows, b_inner_elems) = if b_mn_major { (k_dim, n_cols) } else { (n_cols, k_dim) };
+    // `B` is `n_cols` columns from `n_first` of a tile `b_width` wide.
+    let (b_tile_rows, b_inner_elems) = if b_mn_major { (k_dim, b_width) } else { (b_width, k_dim) };
     let a_row_bytes = dtype.checked_tile_bytes(a_inner_elems).unwrap_or(0);
     let b_row_bytes = dtype.checked_tile_bytes(b_inner_elems).unwrap_or(0);
     let a_atom_bytes = tma_atom_bytes(dtype, a_swizzle, a_inner_elems);
@@ -2287,7 +2372,7 @@ fn emit_mma_sync_gemm(
         }
         body.push(format!("{ld_a} {{%r_a0, %r_a1, %r_a2, %r_a3}}, [%r_ld_a];"));
         for ng in 0..n_groups {
-            let n_elem_off = ng * 8;
+            let n_elem_off = n_first + ng * 8;
             let n_byte_off = n_elem_off * 2;
             if b_mn_major {
                 // MN-major B[k_dim, n_cols]: ldmatrix.x2.trans rows = k + (lane & 15), col = ng * 16B.
@@ -2437,6 +2522,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let d_regs = d_groups * 4;
     let dv_groups = (spec.value_dim / 8).max(2);
     let dv_regs = dv_groups * 4;
+    let split = spec.splits_key_gradients();
+    let (dk_bank, dv_bank) = key_gradient_banks(split);
+    let dq_cols = dq_chunk(spec.head_dim);
 
     let mut body: Vec<String> = Vec::with_capacity(256);
     if spec.uses_pdl {
@@ -2447,6 +2535,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         "mov.u32 %r_zero, 0;".into(),
         "shl.b32 %r_tid16, %r_tid, 4;".into(),
         "mov.u32 %r_bid_kv_blk, %ctaid.x;".into(),
+    ]);
+    emit_key_gradient_role(&mut body, spec);
+    body.extend([
         format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
@@ -2497,12 +2588,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
     ]);
-    for i in 0..d_regs {
-        body.push(format!("mov.f32 %f_dk{i}, 0f00000000;"));
-    }
-    for i in 0..dv_regs {
-        body.push(format!("mov.f32 %f_dv{i}, 0f00000000;"));
-    }
+    emit_key_gradient_zeros(&mut body, split, (d_regs, dv_regs));
     if uses_tma {
         body.extend([
             "mov.u64 %rd_tmap_q, tmap_q;".into(),
@@ -2591,7 +2677,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             ]);
         }
 
-        // 1. S = Q @ K^T  and  2. dP = dO @ V^T
+        // 1. S = Q @ K^T, in both CTAs where two share the tile of keys.
         emit_mma_sync_gemm(
             body,
             spec.dtype,
@@ -2604,10 +2690,15 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             false,
             false,
             "%r_q_addr",
-            "%r_k_addr",
+            ("%r_k_addr", spec.block_kv, 0),
             "%f_s",
             true,
         );
+        let tag = body.len();
+        if split {
+            body.push(format!("@%p_values bra L_MS_VALUES_{tag};"));
+        }
+        // 2. dP = dO @ V^T
         emit_mma_sync_gemm(
             body,
             spec.dtype,
@@ -2620,14 +2711,15 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             false,
             false,
             "%r_do_addr",
-            "%r_v_addr",
+            ("%r_v_addr", spec.block_kv, 0),
             "%f_dp",
             true,
         );
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
-        emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, s_groups);
+        let values_here = !split && !spec.surface.dq_only;
+        emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, s_groups, (values_here, true), &format!("K{tag}"));
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q
-        if !spec.surface.dq_only {
+        let accumulate_values = |body: &mut Vec<String>| {
             emit_mma_sync_gemm(
                 body,
                 spec.dtype,
@@ -2640,10 +2732,15 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 true,
                 true,
                 "%r_p_addr",
-                "%r_do_addr",
-                "%f_dv",
+                ("%r_do_addr", spec.value_dim, 0),
+                dv_bank,
                 false,
             );
+        };
+        if values_here {
+            accumulate_values(body);
+        }
+        if !spec.surface.dq_only {
             emit_mma_sync_gemm(
                 body,
                 spec.dtype,
@@ -2656,40 +2753,48 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 true,
                 true,
                 "%r_ds_addr",
-                "%r_q_addr",
-                "%f_dk",
+                ("%r_q_addr", spec.head_dim, 0),
+                dk_bank,
                 false,
             );
         }
-        // 6. dQ_tile = dS @ K -> atomic add into ptr_dq
-        emit_mma_sync_gemm(
-            body,
-            spec.dtype,
-            uses_tma,
-            p_swizzle,
-            d_swizzle,
-            spec.block_q,
-            spec.head_dim,
-            spec.block_kv,
-            false,
-            true,
-            "%r_ds_addr",
-            "%r_k_addr",
-            "%f_dq",
-            true,
-        );
-        emit_two_row_matrix_write(
-            body,
-            spec,
-            Side::Query,
-            (spec.head_dim, d_groups),
-            "%rd_dq_base",
-            ("%r_bid_bh", "%r_q_head"),
-            ("%r_seq_q", "%r_q_tok"),
-            "%f_dq",
-            true,
-            "L_MS_DQ",
-        );
+        // 6. dQ_tile = dS @ K -> atomic add into ptr_dq, a chunk of columns at a time.
+        for first in (0..spec.head_dim).step_by(dq_cols as usize) {
+            emit_mma_sync_gemm(
+                body,
+                spec.dtype,
+                uses_tma,
+                p_swizzle,
+                d_swizzle,
+                spec.block_q,
+                dq_cols,
+                spec.block_kv,
+                false,
+                true,
+                "%r_ds_addr",
+                ("%r_k_addr", spec.head_dim, first),
+                "%f_dq",
+                true,
+            );
+            emit_two_row_matrix_write(
+                body,
+                spec,
+                Side::Query,
+                (spec.head_dim, dq_cols / 8, first),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                "%f_dq",
+                true,
+                &format!("L_MS_DQ{first}_{tag}"),
+            );
+        }
+        if split {
+            body.extend([format!("bra L_MS_STEPPED_{tag};"), format!("L_MS_VALUES_{tag}:")]);
+            emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, s_groups, (true, false), &format!("V{tag}"));
+            accumulate_values(body);
+            body.push(format!("L_MS_STEPPED_{tag}:"));
+        }
     };
     let copy = |body: &mut Vec<String>, slots: [&str; 2], suffix: &str| {
         for (slot, source, what, rows) in [
@@ -2735,6 +2840,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 PtxType::Pred,
                 &[
                     "%p_w0",
+                    "%p_values",
                     "%p_done",
                     "%p_in_row",
                     "%p_mask",
@@ -2833,11 +2939,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     "%rd_out",
                 ],
             ),
-            PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dp", s_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dk", d_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dv", dv_regs),
-            PtxRegDecl::bank(PtxType::F32, "%f_dq", d_regs),
             PtxRegDecl::named(
                 PtxType::F32,
                 &[
@@ -2859,7 +2960,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     "%f_ds_val",
                 ],
             ),
-        ]]
+        ], warpgroup_accumulators(split, (s_regs, d_regs, dv_regs, dq_cols / 2))]
         .concat()),
         body: body.into(),
     }

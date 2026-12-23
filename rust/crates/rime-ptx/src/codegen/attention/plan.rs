@@ -1306,7 +1306,6 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
-        let max_d = if is_bwd { 128 } else { 256 };
         if is_bwd {
             if block_kv != 64 {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
@@ -1322,13 +1321,13 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if head_dim < 16 || !head_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if head_dim > max_d {
+        if head_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if value_dim > max_d {
+        if value_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         Ok(())
@@ -1761,4 +1760,12 @@ pub fn derive_attention_plan(
             plan_attention_prefill(req, facts, gqa_ratio)
         }
     }
+}
+
+/// Backward of the warpgroup families (Hopper `wgmma`, Ampere and consumer Blackwell `mma.sync`): whether each tile of keys
+/// takes two CTAs, one keeping `dV` and the other `dK` while it makes `dQ`. A warpgroup's 128 threads keep a tile's
+/// gradients in registers, `block_kv * (head_dim + value_dim) / 128` each; past half of the 255 a thread can hold, the
+/// scores, `dP` and a chunk of `dQ` no longer fit beside them.
+pub const fn warpgroup_splits_key_gradients(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> bool {
+    key_grads && (block_kv as u64) * (head_dim as u64 + value_dim as u64) / 128 > 128
 }

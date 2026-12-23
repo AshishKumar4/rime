@@ -621,6 +621,8 @@ fn surface_kernel(
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
+        // An A100 holds one stage of a backward's tiles of heads 256 wide.
+        (TargetSm::Sm80, AttentionDirection::BackwardDkvDq) if call.width > 128 => [64, 64, 1, 1],
         _ => [64, 64, 1, 2],
     };
     emit_attention_ptx(&AttentionCodegenSpec {
@@ -796,14 +798,14 @@ impl DropCase {
 ///   under a cap with a dropout, each with its gradients;
 /// - `[BH, S, D]` with two runs and packed bits, values the keys' leading columns, a carried state and a backward of
 ///   `dQ` alone; a dense bias and its gradients, and a fill for the keys the spans hide;
-/// - on Blackwell, heads 256 wide as Qwen-class models train, whose backward gives each tile of keys two CTAs, `dV` in
-///   one and `dK` with `dQ` in the other; a bias of each key and its gradients, under a cap with a dropout.
+/// - heads 256 wide as Qwen-class models train, whose backward gives each tile of keys two CTAs, `dV` in one and `dK`
+///   with `dQ` in the other (where tensor memory or registers would not hold both); a bias of each key and its
+///   gradients, under a cap with a dropout.
 #[test]
 fn attention_takes_its_whole_surface() {
     let (gpu, mut stream, target_sm) = device();
     let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
     let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false };
-    let blackwell = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
     // Each call with its bias, fill, cap and dropout (its rate, and whether it reads places of the queries and keys).
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)));
     let cases = [
@@ -811,7 +813,7 @@ fn attention_takes_its_whole_surface() {
         (call, Bias::Separable, None, Some(30.0), Some((0.1, false))),
         (Call { layout: AttentionLayout::Bhsd, ..call }, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None),
     ];
-    for (call, bias, fill, cap, dropout) in cases.into_iter().chain(blackwell.then_some(qwen)) {
+    for (call, bias, fill, cap, dropout) in cases.into_iter().chain([qwen]) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);

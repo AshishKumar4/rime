@@ -32,7 +32,7 @@ pub use plan::{
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources,
-    validate_paged_kv_alignment, validate_prefill_tiles, walks_one_key_tile,
+    validate_paged_kv_alignment, validate_prefill_tiles, walks_one_key_tile, warpgroup_splits_key_gradients,
 };
 pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
@@ -230,10 +230,16 @@ pub(super) fn emit_softcap_tanh_f32(
 pub(super) use crate::codegen::ir::effective_local_swizzle;
 
 impl AttentionCodegenSpec {
-    /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
-    /// other `dK` and `dQ`. A backward of the queries alone holds neither.
+    /// Whether each tile of keys of a backward takes two CTAs, one accumulating `dV` and the other `dK` and `dQ`: on
+    /// Blackwell where tensor memory holds both gradients only so (`backward_columns`), elsewhere where registers do
+    /// (`warpgroup_splits_key_gradients`). A backward of the queries alone holds neither.
     pub(super) fn splits_key_gradients(&self) -> bool {
-        matches!(backward_columns(self.block_kv, self.head_dim, self.value_dim, !self.surface.dq_only), Some((_, true)))
+        let key_grads = !self.surface.dq_only;
+        if matches!(isa_family_for(self.target_sm), Ok(NvidiaIsaFamily::BlackwellTcgen05Tmem)) {
+            matches!(backward_columns(self.block_kv, self.head_dim, self.value_dim, key_grads), Some((_, true)))
+        } else {
+            warpgroup_splits_key_gradients(self.block_kv, self.head_dim, self.value_dim, key_grads)
+        }
     }
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
@@ -743,11 +749,7 @@ fn build_attention_formal_abi(
             [spec.cluster_ctas.max(1), 1, 1],
         )
     } else {
-        let ctas = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && spec.splits_key_gradients() {
-            2
-        } else {
-            1
-        };
+        let ctas = if spec.splits_key_gradients() { 2 } else { 1 };
         (
             [
                 GridDimRule::CeilDivArgDim { arg: k, dim: 1, div: spec.block_kv, mul: ctas },
@@ -6243,7 +6245,7 @@ mod kani_proofs {
             if matches!(direction, AttentionDirection::BackwardDkvDq) {
                 assert!(!spec.uses_cta_group_2);
                 if !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                    assert!(spec.head_dim <= 128);
+                    assert!(spec.head_dim <= 256);
                     assert_eq!(spec.block_kv, 64);
                 }
             }
