@@ -26,7 +26,7 @@ use crate::flat::{definition, flat, rename};
 use crate::frames::visit;
 use crate::options::Options;
 use crate::program::{Composite, Op, Program};
-use crate::sharding::{Grid, Sharding, Split};
+use crate::sharding::{Grid, Sharding, Split, moved};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
 
@@ -50,6 +50,7 @@ pub(crate) fn partition(program: &Program, options: &Options, device: Option<&De
         }
         take_apart(&mut program, &places);
     }
+    one_order(&mut program)?;
     let mut grid = grid(&program)?;
     let speeds = Speeds::of(device);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
@@ -68,23 +69,56 @@ pub(crate) fn partition(program: &Program, options: &Options, device: Option<&De
     Ok(Local { program, inputs, outputs, shared })
 }
 
-/// The axes of all shardings that `program` has.
-fn grid(program: &Program) -> Result<Grid, Error> {
-    let main = program.main();
-    let mut shardings: Vec<&Sharding> = main.params.iter().filter_map(|param| param.sharding.as_ref()).collect();
-    shardings.extend(main.results.iter().flatten());
-    let mut more = Vec::new();
-    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
-        match &node.op {
-            Op::Constrain(sharding) => shardings.push(sharding),
+/// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices.
+fn one_order(program: &mut Program) -> Result<(), Error> {
+    let names_any = |sharding: &&Sharding| sharding.axes().next().is_some();
+    // One that names no axes is for devices in any order.
+    let order = said(program).into_iter().find(names_any).map(|sharding| sharding.devices.clone()).unwrap_or_default();
+    let devices = program.partitions;
+    let refused = || Error::unimplemented("shardings over meshes that have the same devices in orders that share no axes");
+    let ordered = |sharding: &mut Sharding| -> Result<(), Error> {
+        *sharding = sharding.in_order(&order, devices).ok_or_else(refused)?;
+        Ok(())
+    };
+    let main = &mut program.functions[program.main];
+    main.params.iter_mut().filter_map(|param| param.sharding.as_mut()).try_for_each(ordered)?;
+    main.results.iter_mut().flatten().try_for_each(ordered)?;
+    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+        match &mut node.op {
+            Op::Constrain(sharding) => ordered(sharding)?,
             Op::Manual { inputs, outputs, manual, .. } => {
-                shardings.extend(inputs.iter().chain(outputs));
-                more.extend(manual);
+                // Its axes are of the mesh that its shardings are over.
+                let all = || inputs.iter().chain(&*outputs);
+                let own = all().find(names_any).or_else(|| all().next()).map(|sharding| sharding.devices.clone());
+                *manual = moved(manual, (&own.unwrap_or_default(), &order), devices).ok_or_else(refused)?;
+                inputs.iter_mut().chain(outputs).try_for_each(ordered)?;
             }
             _ => {}
         }
     }
-    Grid::new(program.partitions, shardings, more)
+    Ok(())
+}
+
+/// All shardings that `program` has.
+fn said(program: &Program) -> Vec<&Sharding> {
+    let main = program.main();
+    let mut shardings: Vec<&Sharding> = main.params.iter().filter_map(|param| param.sharding.as_ref()).collect();
+    shardings.extend(main.results.iter().flatten());
+    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+        match &node.op {
+            Op::Constrain(sharding) => shardings.push(sharding),
+            Op::Manual { inputs, outputs, .. } => shardings.extend(inputs.iter().chain(outputs)),
+            _ => {}
+        }
+    }
+    shardings
+}
+
+/// The axes of all shardings that `program` has.
+fn grid(program: &Program) -> Result<Grid, Error> {
+    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+    let manual = nodes.filter_map(|node| if let Op::Manual { manual, .. } = &node.op { Some(manual) } else { None });
+    Grid::new(program.partitions, said(program), manual.flatten().copied())
 }
 
 /// The composites whose definitions have devices do something by themselves or with each other, by body and place in it.

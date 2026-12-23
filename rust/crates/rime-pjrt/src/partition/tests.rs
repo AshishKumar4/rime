@@ -31,6 +31,11 @@ fn over(dims: Vec<Dim>) -> Sharding {
     Sharding { devices: ORDER.to_vec(), dims, replicated: Vec::new() }
 }
 
+/// The devices of [`ORDER`] in the order of a mesh whose last axis is that one's first.
+fn turned() -> Vec<u32> {
+    (0..8).map(|number| ORDER[number >> 1 | (number & 1) << 2]).collect()
+}
+
 /// Some way to split a tensor of the extents `dims`, all of whose parts are of one size if it is to be `even`.
 fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
     let mut free: Vec<Axis> = Vec::new();
@@ -46,7 +51,8 @@ fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
         free.extend(&axes);
         found.push(Dim { axes, open: maker.random.below(3) == 0 });
     }
-    over(found)
+    let devices = if maker.random.below(3) == 0 { turned() } else { ORDER.to_vec() };
+    Sharding { devices, ..over(found) }
 }
 
 /// `program` for one device, which has all of every tensor.
@@ -226,6 +232,30 @@ fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
         program.functions[0].params[1 + nth].sharding = Some(over(dims.to_vec()));
     }
     program
+}
+
+/// What two meshes say of one tensor is compared by the devices, in whatever order each has them: nothing is exchanged
+/// where both say the same, and what has no axis of the first is refused.
+#[test]
+fn meshes_may_have_the_devices_in_another_order() {
+    let compiled = |devices: Vec<u32>, axis: Axis| {
+        let mut maker = Maker::new(1);
+        let x = maker.param(Element::S32, &[16]);
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[16]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 8;
+        program.functions[0].params[0].sharding = Some(over(vec![along(&[Axis { stride: 4, size: 2 }])]));
+        program.functions[0].results[0] = Some(Sharding { devices, ..over(vec![along(&[axis])]) });
+        let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
+        compile(program, &anywhere(), &on).map(|compiled| exchanges(&compiled.steps).len())
+    };
+    // The first axis of one is the last of the other.
+    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }).ok(), Some(0));
+    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).ok(), Some(1));
+    let mut swapped = ORDER.to_vec();
+    swapped.swap(0, 7);
+    let refused = compiled(swapped, Axis { stride: 4, size: 2 }).expect_err("devices in no order of the first mesh's axes");
+    assert!(refused.to_string().contains("share no axes"), "{refused}");
 }
 
 /// Nothing is exchanged that need not be, and results stay as they are made.
