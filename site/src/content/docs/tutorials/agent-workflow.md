@@ -1,39 +1,28 @@
 ---
-title: Using Rime from AI agents
-description: How coding and kernel-optimization agents use Rime standalone with deterministic keys, typed refusals, verifiable certificates, and closed-loop nvgpu-lean validation.
+title: Driving Rime from scripts and agents
+description: How a script or a coding agent uses Rime's keys, typed errors, binary inspection and the nvgpu-lean simulator to write and check GPU kernels.
 ---
 
-Most GPU compilers assume a human is staring at unstructured text dumps and tuning fragile heuristics by hand. Rime is designed from the ground up to work cleanly as a standalone tool for AI coding and kernel-optimization agents as well.
+You can drive Rime from a script or a coding agent as well as by hand. Its results are values: stable keys, typed errors, and register counts read from the compiled binary. You need no GPU until the final check on hardware.
 
-## Why agents struggle with conventional ML compilers
+## Identify work by key
 
-- **Opaque fallbacks:** a kernel silently drops from a fused template to unfused XLA/Inductor ops without stating which hardware limit failed.
-- **Unstructured errors:** agents have to parse unstable compiler warnings or runtime exception strings to guess why a tile spilled registers.
-- **No physical target GPU:** an agent optimizing Blackwell (`sm_100a`/`sm_103a`) or Hopper (`sm_90a`) kernels often runs on a CPU container or a cheaper GPU.
+Every stage keeps three keys apart: `SemanticKey` for what a graph computes, `TargetArtifactKey` for its compiled form on one target with one assembler and one set of facts, and `LocalExecKey` for a handle in this process. A search over fusions or tile sizes can store each result under its key (`.rimekb`, `RIMEMLP1` and `RIMEDER1` files) and never compile the same thing twice.
 
-## The Rime standalone agent loop
+## Read errors as values
 
-Rime gives an agent four deterministic primitives that eliminate guesswork:
+When Rime refuses a request, it returns a typed error such as `FactsError`, `CanonError`, `ChoiceRejected`, `PtxError` or `FfiError`, with the limit that failed. Asking for `wgmma` on `sm_80`, for example, fails with that reason. `rime-facts` also returns the work and rates behind a price, so you can see which part of the hardware bounds a candidate.
 
-### 1. Strict, content-addressed identity keys
+## Inspect the compiled kernel
 
-Every stage separates `SemanticKey` (graph math), `TargetArtifactKey` (math + exact `TargetSm` + facts + schedule + assembler fingerprint), and `LocalExecKey` (process handle). An agent can explore dozens of candidate fusions or tile configurations, cache every verified artifact (`.rimekb`, `RIMEMLP1`, `RIMEDER1`), and compare exact hashes without directory collisions.
+`rime-ptx`, or `rime.assemble_and_inspect` and `rime.inspect_cubin_bytes` in Python, assembles PTX with `ptxas` in a separate process. It reads back the registers, the spilled bytes, the shared memory and the SASS. This works with no GPU attached.
 
-### 2. Typed refusals and exact roofline attribution
+## Run it on a simulated GPU
 
-Instead of silent fallbacks, Rime returns structured error enums (`FactsError`, `CanonError`, `ChoiceRejected`, `PtxError`, `FfiError`) and exact `Work` / `Rates` chains from `rime-facts`. When a candidate exceeds register capacity, shared memory, or target ISA legality (for example trying `wgmma` on `sm_80` or `sm_90` without `sm_90a`), the agent gets the exact rejected constraint immediately.
-
-### 3. Machine-checked PTX assembly and ELF64 CUBIN inspection
-
-Using `rime-ptx` (or `_rime.assemble_and_inspect` and `_rime.inspect_cubin_bytes` in Python), an agent compiles emitted PTX with an isolated `ptxas` subprocess and reads back exact register counts, spill bytes (`frame`), shared memory bytes, and disassembled SASS without needing a GPU attached.
-
-### 4. Closed-loop bit-exact execution on `nvgpu-lean`
-
-Once a candidate compiles with zero spills and passes `Rime.Audit`, the agent hands the emitted PTX/CUBIN or `.rimekb` bundle to [nvgpu-lean](https://nvgpu.dewml.dev):
+Pass the PTX, the binary or the `.rimekb` bundle to [nvgpu-lean](https://nvgpu.dewml.dev), which runs NVIDIA kernels on a CPU or on an older GPU:
 
 ```sh
-# Validate a Blackwell PTX/CUBIN kernel on an emulated B200 (CPU or lifted onto an L4/A100)
 NVGPU_LEAN_GPU=b200 NVGPU_LEAN_RACES=1 python validate_kernel.py
 ```
 
-Together, Rime and `nvgpu-lean` let an agent synthesize, prove, assemble, race-check, and numerically validate Hopper and Blackwell kernels end to end without ever needing a physical B200 or B300 in the inner loop.
+`validate_kernel.py` is your own script. It runs the kernel, compares its results with a reference and reports any data race. When the numbers match, you can move the kernel to a real B200.

@@ -50,7 +50,7 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, GateLaw, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
 };
 use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
@@ -1305,6 +1305,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=4096,
+    up_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_swiglu_ptx<'py>(
@@ -1317,10 +1318,17 @@ fn codegen_emit_swiglu_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    up_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let gate_dtype = parse_io_dtype(io_dtype)?;
+    let up_dtype = match up_dtype {
+        Some(dt) => parse_io_dtype(dt)?,
+        None => gate_dtype,
+    };
     let spec = SwigluSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: gate_dtype,
+        up_dtype,
         layout: if packed {
             SwigluLayout::Packed
         } else {
@@ -1397,6 +1405,7 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    branch_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1409,15 +1418,22 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    branch_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "memory_blend" => StreamMixKind::MemoryBlend,
         "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
         other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
     };
+    let io_dt = parse_io_dtype(io_dtype)?;
+    let branch_dt = match branch_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io_dt,
+    };
     let spec = MhcStreamMixSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: io_dt,
+        branch_dtype: branch_dt,
         kind: mk,
         streams,
         backward,
@@ -3004,6 +3020,7 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     gate_limit_lo=None,
     gate_limit_hi=None,
     write_step=false,
+    gate_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -3051,23 +3068,20 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     gate_limit_lo: Option<f32>,
     gate_limit_hi: Option<f32>,
     write_step: bool,
+    gate_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
-    let gates = match gates {
-        "given" => StepGates::Given,
-        "rated" => StepGates::Rated,
-        "law" => StepGates::Law(GateLaw {
-            bound_bits: gate_bound.map(f32::to_bits),
-            limit_bits: match (gate_limit_lo, gate_limit_hi) {
-                (Some(lo), Some(hi)) => Some((lo.to_bits(), hi.to_bits())),
-                (None, None) => None,
-                _ => return Err(val_err("gate_limit_lo and gate_limit_hi come together")),
-            },
-            write_step,
-        }),
-        other => return Err(val_err(format!("gates {other:?}: given, rated or law"))),
-    };
+    let gates = StepGates::from_options(
+        gates,
+        gate_bound,
+        gate_limit_lo,
+        gate_limit_hi,
+        write_step,
+        gate_dtype.map(parse_io_dtype).transpose()?,
+        io,
+    )
+    .map_err(val_err)?;
     let out = match out_dtype {
         Some(s) => parse_io_dtype(s)?,
         None => io,

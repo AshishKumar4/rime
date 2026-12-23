@@ -664,7 +664,7 @@ def guarantees : List Guarantee := [
     domain := "every MhcStreamMixSpec and NvidiaTargetFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_sinkhorn_spec,
     proof := `Rime.Ptx.validate_sinkhorn_spec_sound
-    domain := "every SinkhornSpec and NvidiaTargetFacts: panic-free certification of PDL, dim in [1,8], iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
+    domain := "every SinkhornSpec and NvidiaTargetFacts: certification of PDL, dim >= 1, iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
   { entry := `rime_ptx.codegen.rows.plan.validate_mixed_sources_spec,
     proof := `Rime.Ptx.validate_mixed_sources_spec_sound
     domain := "every MixedSourcesSpec and NvidiaTargetFacts: panic-free certification of PDL, sources in [1,16], 128B-aligned extra SMEM and RowPlanOk" },
@@ -757,7 +757,7 @@ def guarantees : List Guarantee := [
     domain := "every ChunkedRecurrenceConfig: panic-free exact family, dtype, decay, and K-alignment legality (ChunkedFamilyTilesOk)" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_chunked_recurrence_resources,
     proof := `Rime.Ptx.derive_chunked_recurrence_resources_spec
-    domain := "every ChunkedRecurrenceConfig: panic-free exact layout SMEM lower bound, Blackwell TMEM sufficiency, thread count, and ChunkedFamilyTilesOk" },
+    domain := "every ChunkedRecurrenceConfig: panic-free exact layout SMEM lower bound, Blackwell TMEM sufficiency, a CTA of whole warps, and ChunkedFamilyTilesOk" },
   { entry := `rime_ptx.codegen.recurrence.plan.validate_conv1d_spec,
     proof := `Rime.Ptx.validate_conv1d_spec_sound
     domain := "every kernel_width, channels, uses_pdl and NvidiaTargetFacts: panic-free positive width (no arbitrary cutoff), positive channels, PDL and threads in {128,256}" },
@@ -772,7 +772,7 @@ def guarantees : List Guarantee := [
     domain := "every RecurrencePlanRequest, state/history element widths and NvidiaTargetFacts: panic-free single-launch RecurrentStepStaged plan certifying SMEM budget, disjoint layout, PDL, grid bounds and threads = 128" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan,
     proof := `Rime.Ptx.derive_recurrence_plan_sound
-    domain := "every RecurrencePlanRequest and NvidiaTargetFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (T%C=0, Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
+    domain := "every RecurrencePlanRequest and NvidiaTargetFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (any T, its last chunk a tail; Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

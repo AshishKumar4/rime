@@ -486,8 +486,9 @@ fn build_plan(
         }
         COMPOSITE_CHAINED_GEMM => {
             let (p_cnt, has_bias) = if results_optional && req.results.is_empty() {
-                let hb = attrs.take_bool("has_bias", false)?;
                 let extra = req.operands.len().saturating_sub(1);
+                // For P in {2, 3}, unbiased operand counts {3, 4} and biased counts {5, 7} are disjoint.
+                let hb = attrs.take_bool("has_bias", matches!(req.operands.len(), 5 | 7))?;
                 let p = if hb {
                     if !extra.is_multiple_of(2) {
                         return Err(XlaError::InvalidContract {
@@ -862,5 +863,54 @@ mod tests {
         let pos = raw.len() - 5;
         raw[pos..pos + 4].copy_from_slice(&64u32.to_le_bytes());
         assert!(Stage4GemmExtPlan::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn chained_gemm_output_dims_infers_implicit_bias_for_five_and_seven_operands() {
+        let b300 = b300_target();
+        let make_req = |operands: Vec<TensorDesc>| RegionPlanRequest {
+            composite_name: COMPOSITE_CHAINED_GEMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands,
+            results: Vec::new(),
+            has_inplace_accumulator: false,
+            attrs: Vec::new(),
+        };
+        let dims_2 = crate::plan::plan_composite_output_dims(&make_req(vec![
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::Bf16, &[128, 64], true),
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::F32, &[128], true),
+            tensor(Dtype::F32, &[64], true),
+        ]))
+        .unwrap()
+        .expect("5-operand biased chained_gemm should be accepted");
+        assert_eq!(
+            dims_2,
+            vec![
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(1, 0)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(2, 0)])]),
+            ]
+        );
+        let dims_3 = crate::plan::plan_composite_output_dims(&make_req(vec![
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::Bf16, &[128, 64], true),
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::Bf16, &[64, 64], true),
+            tensor(Dtype::F32, &[128], true),
+            tensor(Dtype::F32, &[64], true),
+            tensor(Dtype::F32, &[64], true),
+        ]))
+        .unwrap()
+        .expect("7-operand biased chained_gemm should be accepted");
+        assert_eq!(
+            dims_3,
+            vec![
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(1, 0)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(2, 0)])]),
+                Some(vec![Some(vec![(0, 0)]), Some(vec![(3, 0)])]),
+            ]
+        );
     }
 }

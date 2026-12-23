@@ -1,41 +1,29 @@
 ---
 title: Architecture & crate boundaries
-description: How Rime partitions safe verified compiler crates from audited OS, solver, and XLA FFI seams.
+description: How Rime separates its safe compiler crates from the crates that touch the OS, the solver, XLA and CUDA.
 ---
 
-Rime enforces strict safety and trust boundaries across its Rust workspace (`rust/Cargo.toml`). Compiler logic stays in `#![forbid(unsafe_code)]` crates with zero CUDA or Python dependencies, while OS, C++, and FFI interactions live in small leaf crates audited by Miri and compile-time header checks.
+Rime keeps compiler logic in crates that forbid `unsafe` Rust and need neither CUDA nor Python. Code that talks to the operating system, a C++ library, XLA or a CUDA device lives in small crates of its own, each checked for the boundary it crosses.
 
-## Workspace layout
+## Compiler crates
 
-```text
-rust/
-├── Cargo.toml
-├── crates/
-│   ├── rime-facts/      #!forbid(unsafe_code) + Lean 4
-│   ├── rime-canon/      #!forbid(unsafe_code) + Lean 4
-│   ├── rime-algebra/    #!forbid(unsafe_code) + Lean 4
-│   ├── rime-ptx/        #!forbid(unsafe_code)
-│   ├── rime-fs/         Audited handle-relative OS I/O + Miri
-│   ├── rime-highs/      Audited static MIT HiGHS C-API adapter
-│   ├── rime-ffi/        Audited XLA FFI v0.5 runtime & .rimekb bundles + Miri
-│   ├── rime-xla/        Audited C99/C++17 static librime_xla.a XLA:GPU bridge + Miri
-│   └── rime-py/         Thin PyO3 abi3-py312 bridge (_rime)
-└── lean/
-    ├── Generated/       Charon + Aeneas extracted Lean (checked byte for byte)
-    └── Rime/            Handwritten proofs + Rime/Audit.lean
-```
+These crates carry `#![forbid(unsafe_code)]`:
 
-## Core compiler crates (`#![forbid(unsafe_code)]`)
+- **`rime-facts`** is the one source of hardware facts: GPU and TPU targets, SKU catalogs with the origin of each number, and the roofline model that prices work. It matches targets exactly, so `sm_90` never becomes `sm_90a`.
+- **`rime-canon`** turns a tensor graph into a canonical form in linear time and hashes it. It keeps three identities apart: what a graph computes (`SemanticKey`), what it compiles to on one target (`TargetArtifactKey`), and a handle inside one process (`LocalExecKey`).
+- **`rime-algebra`** holds the typed e-graph, the rewrite rules with their certificates, and the checker that accepts or refuses every extraction.
+- **`rime-schedule`** describes asynchronous copies, TMA and `tcgen05` products, and checks that a ring of buffers cannot deadlock.
+- **`rime-graph`** orders the operations of a whole step, packs its workspace, and checks that the collectives of all ranks fit together.
+- **`rime-ptx`** plans kernels, emits PTX, runs `ptxas` in a process of its own, and reads registers, spills and SASS back from the binary.
 
-- **`rime-facts`:** Single source of truth for `TargetSm` (`sm_75` through `sm_121a`, TPU `v2` through `7x`), SKU catalogs with explicit provenance, `nvgpu-lean` fact reconciliation, and the `Work`/`Rates`/`Chain` roofline pricing model. Target parsing never silently promotes `sm_90` to `sm_90a` or maps unknown compute capabilities to another chip.
-- **`rime-canon`:** `O(V + E + B)` graph canonicalization, BLAKE3 Merkle hashing, versioned Region DAG IR, and strictly disjoint `SemanticKey`, `TargetArtifactKey`, and `LocalExecKey` identities.
-- **`rime-algebra`:** Native parallel typed e-graph (`rayon`), algebraic proof tracks, SMT-LIB2 certificate export, MILP session formulation, binary derivation store (`RIMEDER1`, `RIMEMLP1`), and Lean-verified `validate::choice::check_choice`.
-- **`rime-ptx`:** Pure-Rust PTX emission, isolated `ptxas` assembly with binary fingerprinting, and native ELF64 CUBIN/SASS inspection. Compiles identically on Linux, macOS, and Windows with zero CUDA SDK linkage.
+## Boundary crates
 
-## Audited leaf boundaries
+- **`rime-highs`** links the MIT-licensed HiGHS solver statically. Its answers are proposals that `rime-algebra` checks.
+- **`rime-fs`** reads and writes files under a fixed root without following symlinks, and publishes each file atomically.
+- **`rime-ffi`** packs kernels into `.rimekb` bundles and runs them through XLA's FFI.
+- **`rime-xla`** is the C library that XLA:GPU calls to compile `rime.*` operations in process.
+- **`rime-pjrt`**, with a host and a CUDA plugin, lets JAX compile and run whole programs on Rime.
+- **`rime-runtime`** loads and launches kernels on a CUDA device, one at a time or a whole step in one CUDA graph. Building it needs CUDA 13 headers, so it is a workspace of its own.
+- **`rime-py`** exposes the compiler to Python as the `rime` package.
 
-- **`rime-fs`:** Root-anchored, handle-relative filesystem I/O (`openat`/`fstatat`/`renameat` on Unix; `NtCreateFile`/`NtSetInformationFile` on Windows) that never follows symlinks, enforces explicit read size caps, and publishes files atomically via private temp directories.
-- **`rime-highs`:** Builds pinned MIT HiGHS statically in `build.rs` (`BUILD_SHARED_EXTRAS_LIB=OFF`, zero `dlopen`, zero `libclang`) and verifies C-API prototypes against `highs_c_api.h` at compile time. Outputs are untrusted proposals validated by `rime-algebra`.
-- **`rime-ffi`:** Pure-Rust XLA FFI v0.5 runtime, `KernelBundle` (`.rimekb`) wire codec, and verified `ImageRegistry` with zero compile-time CUDA or `jaxlib` linkage.
-- **`rime-xla`:** Static C99/C++17 archive (`librime_xla.a`) exposing `RimeCompositeRewriter` and the thunk wire codec so XLA:GPU can call Rime directly in process, verified under Miri.
-- **`rime-py`:** Thin PyO3 `abi3-py312` Python module (`_rime`) exposing Rime to Python hosts such as Dew.
+[Crates and targets](/reference/crates-and-targets/) lists each crate with its checks. The repository's [architecture notes](https://github.com/AshishKumar4/rime/blob/main/rust/docs/architecture.md) describe code generation, the kernel audits and the PJRT plugins in full.
