@@ -192,8 +192,9 @@ impl Times {
         // Then what is early as late as it can be: over before whatever has to wait for it, and before the next of its kind.
         let (mut next, mut needed) = (f64::INFINITY, vec![f64::INFINITY; steps.len()]);
         for nth in (0..steps.len()).rev() {
-            // What nothing waits for stays where it is.
-            let last = next.min(needed[nth]) - takes[nth];
+            // It may take twice as long as it is thought to: seldom does an exchange have all of a link. What nothing waits
+            // for stays where it is.
+            let last = next.min(needed[nth]) - 2.0 * takes[nth];
             if early[nth] && last.is_finite() {
                 next = last;
                 begins[nth] = begins[nth].max(next);

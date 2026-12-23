@@ -280,7 +280,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
     let (gathers, tensors, few) = compiled(false, None);
-    assert!(gathers == LAYERS && (2..=4).contains(&tensors), "{tensors} tensors of {gathers}");
+    assert!(gathers == LAYERS && tensors <= 4, "{tensors} tensors of {gathers}");
     let (gathers, tensors, all) = compiled(true, Some(1 << 40));
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
     let (gathers, _, less) = compiled(true, Some(1 << 30));

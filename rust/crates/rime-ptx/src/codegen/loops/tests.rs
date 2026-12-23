@@ -623,7 +623,7 @@ fn functions_of_64_bits_are_as_near_as_theirs() {
     near(Unary::Cosine, 2, &turns, f64::cos);
     near(Unary::Tan, 4, &turns, f64::tan);
     // No float is nearer to an odd number of quarters. This is by exact arithmetic: the library is off by 8 units there.
-    near(Unary::Cosine, 1, &[6381956970095103.0 * 2f64.powi(797)], |_| -4.687_165_924_254_627_6e-19);
+    near(Unary::Cosine, 1, &[6381956970095103.0 * 2f64.powi(797)], |_| -4.687_165_924_254_628e-19);
 
     let others = [0.0f64, -0.0, 1.0, -1.0, 2.0, -3.0, 0.5, 2.5, 1e-3, 130.0, -45.7, 1e10, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
     let pairs: Vec<(f64, f64)> = points.iter().flat_map(|a| others.map(|b| (*a, b))).step_by(4).collect();

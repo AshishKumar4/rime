@@ -493,13 +493,18 @@ impl Sorter<'_> {
     fn apart(&mut self, block: &str, kept: Option<u64>) -> Vec<Moved> {
         let (size, each) = (self.sort.pass.to, kept.unwrap_or(self.sort.pass.to));
         let mut elements = Vec::with_capacity(OWN as usize);
-        // Those of one run after those of the last, as they are in the buffers.
-        for nth in 0..(self.tile / size * each).div_ceil(self.threads) {
+        // Those of one run after those of the last, as they are in the buffers. There may be fewer than threads.
+        let all = self.tile / size * each;
+        for nth in 0..all.div_ceil(self.threads) {
             let number = self.v("add.u32", &[&self.thread.clone(), &(nth * self.threads).to_string()]);
             let run = self.v("shr.u32", &[&number, &each.trailing_zeros().to_string()]);
             let at = self.v("and.b32", &[&number, &(each - 1).to_string()]);
             let shared = self.v("mad.lo.u32", &[&run, &size.to_string(), &at]);
-            let Run { first, count, to } = self.run_of_tile(block, &run);
+            let Run { first, mut count, to } = self.run_of_tile(block, &run);
+            if all < self.threads {
+                let is_one = self.p("setp.lt.u32", &[&number, &all.to_string()]);
+                count = self.select(&count, "0", &is_one);
+            }
             let place = if kept.is_some() {
                 let own = self.index(&at);
                 self.body.index_op("add", &[&to, &own])

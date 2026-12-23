@@ -519,7 +519,10 @@ impl Writer {
         let none = self.p("setp.eq.f64", &[&count, &f64_bits(0.0)]);
         let sum = self.sum_in_two(&[whole, rest], &log);
         let [high, low] = [(&log[0], &sum[0]), (&log[1], &sum[1])].map(|(own, sum)| self.w("selp.b64", &[own, sum, &none]));
-        [high, low]
+        // The first is to be all that one float can have of it.
+        let nearest = self.w("add.f64", &[&high, &low]);
+        let has = self.w("sub.f64", &[&nearest, &high]);
+        [nearest, self.w("sub.f64", &[&low, &has])]
     }
 
     /// The product of two numbers that are each the sum of two.
