@@ -27,8 +27,8 @@ use crate::frames::visit;
 use crate::options::Options;
 use crate::program::{Composite, Op, Program};
 use crate::sharding::{Grid, Sharding, Split};
-pub(crate) use choose::sent_at_start;
-use choose::{Again, Layout, Open, Speeds};
+use choose::{Again, Layout, Open};
+pub(crate) use choose::{SOME, Speeds, sent_at_start};
 
 /// What one device does, and which part it has of each argument and result, where that is not all.
 pub(crate) struct Local {

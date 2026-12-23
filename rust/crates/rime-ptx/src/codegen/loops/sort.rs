@@ -151,11 +151,12 @@ pub(super) struct Sorting {
     pub(super) shared_bytes: u64,
 }
 
-/// An element that a thread moves between shared memory and a buffer, if `at` is less than `count`. Where it is in either
-/// is a register and a number of elements after that.
+/// An element that a thread moves between shared memory and a buffer. Where it is in either is a register and a number of
+/// elements after that.
 struct Moved {
-    at: String,
-    count: String,
+    /// It only goes to the buffer if the first is less than the second. Shared memory has room for more than there is, and
+    /// what comes to the rest of it is read by none.
+    inside: (String, String),
     buffer: (String, u64),
     shared: (String, u64),
 }
@@ -336,7 +337,7 @@ impl Sorter<'_> {
                 let (bytes, to, suffix) = (ty.bytes(), bases[tensor].clone(), moved_as(ty));
                 // Those from one register on have one address.
                 let (mut far, mut near) = ((String::new(), String::new()), (String::new(), String::new()));
-                for Moved { at, count, buffer, shared } in elements {
+                for Moved { inside: (at, count), buffer, shared } in elements {
                     if far.0 != buffer.0 {
                         far = (buffer.0.clone(), self.body.element_address(&to, &buffer.0, bytes));
                     }
@@ -347,22 +348,23 @@ impl Sorter<'_> {
                     let near = place(&near.1, (shared.1 * bytes + self.offsets[tensor]) as i64);
                     let (from, to) = if to_shared { (far, near) } else { (near, far) };
                     let (from_space, to_space) = if to_shared { ("global", "shared") } else { ("shared", "global") };
-                    let element = self.body.out.reg(moved_in(ty));
-                    // There are too few predicates to keep one for each until the end.
-                    let inside = self.p("setp.lt.u32", &[at, count]);
-                    self.put(format!("@{inside} ld.{from_space}.{suffix} {element}, {from};"));
+                    let element = self.body.out.op(moved_in(ty), &format!("ld.{from_space}.{suffix}"), &[&from]);
                     late.push((at, count, format!("st.{to_space}.{suffix} {to}, {element};")));
                 }
             }
             for (at, count, store) in late {
-                let inside = self.p("setp.lt.u32", &[at, count]);
-                self.put(format!("@{inside} {store}"));
+                if to_shared {
+                    self.put(store);
+                } else {
+                    let inside = self.p("setp.lt.u32", &[at, count]);
+                    self.put(format!("@{inside} {store}"));
+                }
             }
         }
     }
 
-    /// The elements of this thread where the first `count` of a tile, `most` or fewer, are side by side in the buffers
-    /// from `first` on.
+    /// The elements of this thread where the first `count` of a tile, `most` or fewer, go to the buffers side by side, from
+    /// `first` on.
     fn side_by_side(&mut self, first: &str, count: &str, most: u64) -> Vec<Moved> {
         let own = self.index(&self.thread.clone());
         let first = self.body.index_op("add", &[first, &own]);
@@ -371,9 +373,16 @@ impl Sorter<'_> {
             let after = nth * self.threads;
             let at = self.v("add.u32", &[&self.thread.clone(), &after.to_string()]);
             let shared = (self.thread.clone(), after);
-            elements.push(Moved { at, count: count.to_owned(), buffer: (first.clone(), after), shared });
+            elements.push(Moved { inside: (at, count.to_owned()), buffer: (first.clone(), after), shared });
         }
         elements
+    }
+
+    /// The place `after` elements from `first` in the inputs, or that of the last element there is.
+    fn somewhere(&mut self, first: &str, after: &str) -> String {
+        let after = self.index(after);
+        let place = self.body.index_op("add", &[first, &after]);
+        self.body.index_op("min", &[&place, &(self.sort.lines * self.sort.length - 1).to_string()])
     }
 
     /// Run number `number` of all that the pass makes. Past the last there are ones of no elements.
@@ -406,15 +415,12 @@ impl Sorter<'_> {
         let each = self.tile / to;
         let [first_half, second_half] = self.halves();
         let block = self.index(&self.block.clone());
-        // The one run of a tile has all of it.
-        let one = (each == 1).then(|| self.run(&block));
-        let elements = match &one {
-            Some(run) => self.side_by_side(&run.first, &run.count, to),
-            None => self.apart(&block, None),
-        };
+        let elements = self.apart(&block, None);
         self.moves(&first_half, &elements, true);
         self.barrier();
 
+        // The one run of a tile has all of it.
+        let one = (each == 1).then(|| self.run(&block));
         let halves = [self.own(&first_half), self.own(&second_half)];
         let width = self.own(&from.to_string());
         let first = self.v("mul.lo.u32", &[&self.thread.clone(), &OWN.to_string()]);
@@ -479,7 +485,7 @@ impl Sorter<'_> {
         self.run(&number)
     }
 
-    /// The elements of this thread where a tile has several runs: before the pass, or the `kept` ones of each after it.
+    /// The elements of this thread, of all runs of a tile: before the pass, or the `kept` ones of each after it.
     fn apart(&mut self, block: &str, kept: Option<u64>) -> Vec<Moved> {
         let (size, each) = (self.sort.pass.to, kept.unwrap_or(self.sort.pass.to));
         let mut elements = Vec::with_capacity(OWN as usize);
@@ -490,10 +496,13 @@ impl Sorter<'_> {
             let at = self.v("and.b32", &[&number, &(each - 1).to_string()]);
             let shared = self.v("mad.lo.u32", &[&run, &size.to_string(), &at]);
             let Run { first, count, to } = self.run_of_tile(block, &run);
-            let first = if kept.is_some() { to } else { first };
-            let own = self.index(&at);
-            let place = self.body.index_op("add", &[&first, &own]);
-            elements.push(Moved { at, count, buffer: (place, 0), shared: (shared, 0) });
+            let place = if kept.is_some() {
+                let own = self.index(&at);
+                self.body.index_op("add", &[&to, &own])
+            } else {
+                self.somewhere(&first, &at)
+            };
+            elements.push(Moved { inside: (at, count), buffer: (place, 0), shared: (shared, 0) });
         }
         elements
     }
@@ -664,17 +673,15 @@ impl Sorter<'_> {
         let from_two = self.body.index_op("add", &[&second, &before]);
         let own_index = self.index(&own);
         let from_two = self.body.index_op("sub", &[&from_two, &own_index]);
-        let end = (sort.lines * sort.length - 1).to_string();
         let mut elements = Vec::with_capacity(OWN as usize);
         for nth in 0..OWN {
             let after = nth * self.threads;
             let at = self.v("add.u32", &[&self.thread.clone(), &after.to_string()]);
             let is_one = self.p("setp.lt.u32", &[&at, &own]);
             let base = self.select_index(&from_one, &from_two, &is_one);
-            let place = self.index(&at);
-            let place = self.body.index_op("add", &[&base, &place]);
-            let place = self.body.index_op("min", &[&place, &end]);
-            elements.push(Moved { at, count: count.clone(), buffer: (place, 0), shared: (self.thread.clone(), after) });
+            let place = self.somewhere(&base, &at);
+            let shared = (self.thread.clone(), after);
+            elements.push(Moved { inside: (at, count.clone()), buffer: (place, 0), shared });
         }
         self.moves(&first_half, &elements, true);
         self.barrier();

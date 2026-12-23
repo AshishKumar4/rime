@@ -91,21 +91,21 @@ pub(super) enum Again {
 }
 
 /// Turns of a loop, where nobody can say how many there will be.
-const SOME: f64 = 16.0;
+pub(crate) const SOME: f64 = 16.0;
 
 /// The devices' speeds, in bytes and in products per second, and the seconds it takes to start an exchange.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Speeds {
-    memory: f64,
-    products: f64,
-    link: f64,
-    start: f64,
+pub(crate) struct Speeds {
+    pub(crate) memory: f64,
+    pub(crate) products: f64,
+    pub(crate) link: f64,
+    pub(crate) start: f64,
 }
 
 impl Speeds {
     /// Those of `device`, or where a program is only run by its definition, those of a B200, so that it is split the same.
     /// So are speeds of `device` that are not known.
-    pub(super) fn of(device: Option<&DeviceTarget>) -> Self {
+    pub(crate) fn of(device: Option<&DeviceTarget>) -> Self {
         let sm = device.and_then(|device| device.to_target_sm()).unwrap_or(TargetSm::Sm100a);
         let facts = [sm, TargetSm::Sm100a].map(|sm| target_for_sm(sm).ok());
         // What is known of neither costs nothing.

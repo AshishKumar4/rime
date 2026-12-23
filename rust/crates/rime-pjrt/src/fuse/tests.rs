@@ -302,7 +302,7 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
 fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, ..Options::default() };
-    let on = Target { device: Some(B200), devices: vec![0] };
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
     let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
@@ -1091,7 +1091,7 @@ fn meeting(limit_by: Limit) -> Program {
 #[test]
 fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
     let options = Options { partitions: 4, ..Options::default() };
-    let on = Target { device: Some(B200), devices: (0..4).collect() };
+    let on = Target { device: Some(B200), devices: (0..4).collect(), ..Target::default() };
     let inputs = vec![vec![21i32.to_le_bytes().to_vec()]; 4];
     let val = |held: Held| held.iter().map(|own| i32::from_le_bytes(own[0][..].try_into().expect("a word"))).collect::<Vec<_>>();
     for (limit, want) in [
