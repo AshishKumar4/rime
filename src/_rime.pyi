@@ -693,6 +693,8 @@ class ResidualCalibrator:
         gbdt: GbdtDict | None = None,
     ) -> None: ...
     @staticmethod
+    def shipped() -> ResidualCalibrator: ...
+    @staticmethod
     def pure_physics() -> ResidualCalibrator: ...
     @staticmethod
     def fit(
@@ -2283,6 +2285,30 @@ def codegen_emit_attention_ptx(
     softcap: bool = False,
     gqa_ratio: int = 1,
     swizzle: str = "b128",
+    value_dim: int | None = None,
+    layout: str = "bhsd",
+    heads: int = 1,
+    spans: int | None = None,
+    span_ids: bool = False,
+    span_bits: bool = False,
+    initial: str | None = None,
+    values_in_key: bool = False,
+    accurate: bool = False,
+    dq_only: bool = False,
+    bias: str | None = None,
+    bias_rows: bool = True,
+    bias_heads: bool = True,
+    band_width: int = 0,
+    band_queries: bool = True,
+    band_origin_rows: bool = True,
+    bias_grads: bool = False,
+    fill: bool = False,
+    dropout: float | None = None,
+    drop_queries: bool = False,
+    drop_keys: bool = False,
+    query_scales: bool = False,
+    key_scales: bool = False,
+    rounds: float | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2639,6 +2665,7 @@ def codegen_plan_attention_launch(
     requested_block_kv: int = 0,
     requested_stages: int = 0,
     requested_splits: int = 0,
+    keeps_probabilities: bool = False,
 ) -> dict[str, object]: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,

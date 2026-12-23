@@ -2,15 +2,15 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    FlashDecodeSpec, QsaAttentionSpec, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
+    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, Rounds, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Scalar, Tensor};
+use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
 
 use crate::common::load;
 use crate::{assert_near, device, sizes, upload, values};
@@ -116,6 +116,7 @@ fn attention(
         block_q,
         block_kv,
         head_dim: HEAD_DIM as u32,
+        value_dim: HEAD_DIM as u32,
         stages,
         cluster_ctas,
         allow_nonportable_cluster: false,
@@ -125,6 +126,7 @@ fn attention(
         softcap: false,
         gqa_ratio: 1,
         swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, HEAD_DIM as u32),
+        surface: Default::default(),
     })
     .unwrap()
 }
@@ -228,6 +230,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_block_kv: 0,
         requested_stages: 0,
         requested_splits: 0,
+        keeps_probabilities: false,
     }
 }
 
@@ -335,5 +338,677 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
     let results = [("dq", &dq, QUERIES), ("dk", &dk, KEYS), ("dv", &dv, KEYS)];
     for ((name, got, count), want) in results.into_iter().zip(&expected) {
         assert_near(name, &by_head(values(&mut stream, got), count), want, 0.02);
+    }
+}
+
+/// A call of `heads` query heads to a batch row, `heads / kv_heads` of them to a head of keys, of heads `width` wide and
+/// values `value_width` wide, laid out as `layout` says.
+#[derive(Clone, Copy)]
+struct Call {
+    layout: AttentionLayout,
+    batch: usize,
+    heads: usize,
+    kv_heads: usize,
+    queries: usize,
+    keys: usize,
+    width: usize,
+    value_width: usize,
+}
+
+impl Call {
+    /// Where element `col` of token `token` of head `head` of batch row `row` of `heads` heads `width` wide lies.
+    fn at(&self, (row, head, heads): (usize, usize, usize), (token, tokens): (usize, usize), (col, width): (usize, usize)) -> usize {
+        match self.layout {
+            AttentionLayout::Bhsd => ((row * heads + head) * tokens + token) * width + col,
+            AttentionLayout::Bshd => ((row * tokens + token) * heads + head) * width + col,
+        }
+    }
+
+    /// The dimensions of a tensor of `heads` heads of `tokens` tokens, `width` wide.
+    fn dims(&self, heads: usize, tokens: usize, width: usize) -> Vec<u64> {
+        match self.layout {
+            AttentionLayout::Bhsd => sizes(&[self.batch * heads, tokens, width]),
+            AttentionLayout::Bshd => sizes(&[self.batch, tokens, heads, width]),
+        }
+    }
+
+    /// The statistics' dimensions: `[BH, Sq]`, or `[B, Hq, Sq]`.
+    fn stats(&self) -> Vec<u64> {
+        match self.layout {
+            AttentionLayout::Bhsd => sizes(&[self.batch * self.heads, self.queries]),
+            AttentionLayout::Bshd => sizes(&[self.batch, self.heads, self.queries]),
+        }
+    }
+}
+
+/// What a call states of its keys and the state it starts from, as the reference reads them.
+/// The state a row starts from, with its weight: `(m, l, acc)`.
+type Start = Option<(f64, f64, Vec<f64>)>;
+
+/// Whether a batch row's query sees a key.
+type Sees = dyn Fn(usize, usize, usize) -> bool;
+
+struct Reference<'a> {
+    call: Call,
+    sees: &'a Sees,
+    /// The logit and, where the state carries them, sum of values a row of batch row, head and query starts from, with its
+    /// weight: `(m, l, acc)`.
+    initial: &'a dyn Fn(usize, usize, usize) -> Start,
+    /// The values: their own, or the keys' leading columns.
+    values: &'a [f64],
+    value_heads_width: usize,
+    /// The bias of each batch row, head, query and key, which a key it sees adds to its logit.
+    bias: &'a dyn Fn(usize, usize, usize, usize) -> f64,
+    /// The logit of a key a row does not see, where the call states one.
+    fill: Option<f64>,
+    /// The cap of the scaled logits (`cap * tanh(logit / cap)`), before the bias.
+    cap: Option<f64>,
+    /// The weight of each batch row, head, query and key in the output: what a dropout keeps it at, 1 without one.
+    drop: &'a dyn Fn(usize, usize, usize, usize) -> f64,
+    /// The factor of each batch row, head, query and key's product before the cap: a quantized call's query's and key's
+    /// scales, 1 without them.
+    scales: &'a dyn Fn(usize, usize, usize, usize) -> f64,
+    /// The bound of the codes the values take of each weight at its row's maximum, where the call rounds them.
+    rounds: Option<f64>,
+}
+
+impl Reference<'_> {
+    /// The weights of each key and the start (`P`, `[B, Hq, Sq, Skv]`, and the start's share), the output
+    /// (`[B, Hq, Sq, Dv]`) and `log2` of what each row's weights were divided by.
+    #[allow(clippy::type_complexity)]
+    fn forward(&self, q: &[f64], k: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let c = self.call;
+        let group = c.heads / c.kv_heads;
+        let (mut weights, mut out, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+        for (row, head, query) in iproduct(c.batch, c.heads, c.queries) {
+            let logits: Vec<Option<f64>> = (0..c.keys)
+                .map(|key| {
+                    if !(self.sees)(row, query, key) {
+                        return self.fill;
+                    }
+                    Some(self.capped(q, k, (row, head, query, key)).0 + (self.bias)(row, head, query, key))
+                })
+                .collect();
+            let start = (self.initial)(row, head, query);
+            let peak = logits.iter().flatten().chain(start.as_ref().map(|s| &s.0)).fold(f64::NEG_INFINITY, |a, b| a.max(*b));
+            let total: f64 = logits.iter().flatten().map(|l| (l - peak).exp()).sum::<f64>()
+                + start.as_ref().map_or(0.0, |s| s.1 * (s.0 - peak).exp());
+            let mut acc = vec![0.0; c.value_width];
+            if let Some((m, _, values)) = &start {
+                acc.iter_mut().zip(values).for_each(|(a, v)| *a += v * (m - peak).exp());
+            }
+            for (key, logit) in logits.iter().enumerate() {
+                let weight = logit.map_or(0.0, |l| (l - peak).exp() / total);
+                weights.push(weight);
+                let taken = match self.rounds {
+                    Some(bound) => (bound * weight * total).round_ties_even().min(bound.floor()),
+                    None => weight * total * (self.drop)(row, head, query, key),
+                };
+                for (d, a) in acc.iter_mut().enumerate() {
+                    *a += taken * self.values[c.at((row, head / group, c.kv_heads), (key, c.keys), (d, self.value_heads_width))];
+                }
+            }
+            out.extend(acc.iter().map(|a| if total > 0.0 { a / total } else { 0.0 }));
+            sums.push(total.log2() + peak * std::f64::consts::LOG2_E);
+        }
+        (weights, out, sums)
+    }
+
+    /// The scaled and capped logit of a batch row, head, query and key, before the bias, and its derivative by the scaled
+    /// one.
+    fn capped(&self, q: &[f64], k: &[f64], (row, head, query, key): (usize, usize, usize, usize)) -> (f64, f64) {
+        let c = self.call;
+        let dot: f64 = (0..c.width)
+            .map(|d| {
+                q[c.at((row, head, c.heads), (query, c.queries), (d, c.width))]
+                    * k[c.at((row, head / (c.heads / c.kv_heads), c.kv_heads), (key, c.keys), (d, c.width))]
+            })
+            .sum();
+        let scaled = dot * scale_of(c.width) * (self.scales)(row, head, query, key);
+        match self.cap {
+            None => (scaled, 1.0),
+            Some(cap) => {
+                let t = (scaled / cap).tanh();
+                (cap * t, 1.0 - t * t)
+            }
+        }
+    }
+
+    /// `D` of each row (its output, with the start's share, against the cotangent), the gradients of
+    /// `sum(cotangent * output)` by the queries, keys and values of the call, laid out as it is, as `cotangent` is too,
+    /// and by each logit a row sees (`[B, Hq, Sq, Skv]`), which a bias takes.
+    #[allow(clippy::type_complexity)]
+    fn backward(
+        &self,
+        [q, k]: [&[f64]; 2],
+        (weights, out): (&[f64], &[f64]),
+        cotangent: &[f64],
+    ) -> (Vec<f64>, [Vec<f64>; 3], Vec<f64>) {
+        let c = self.call;
+        let group = c.heads / c.kv_heads;
+        let mut dout = vec![0.0; cotangent.len()];
+        for (row, head, token) in iproduct(c.batch, c.heads, c.queries) {
+            for d in 0..c.value_width {
+                dout[((row * c.heads + head) * c.queries + token) * c.value_width + d] =
+                    cotangent[c.at((row, head, c.heads), (token, c.queries), (d, c.value_width))];
+            }
+        }
+        let along: Vec<f64> = out.chunks(c.value_width).zip(dout.chunks(c.value_width))
+            .map(|(o, g)| o.iter().zip(g).map(|(o, g)| o * g).sum()).collect();
+        let (mut dq, mut dk, mut dv) = (vec![0.0; q.len()], vec![0.0; k.len()], vec![0.0; c.batch * c.kv_heads * c.keys * c.value_width]);
+        let mut dlogit = vec![0.0; weights.len()];
+        for (at, (row, head, query)) in iproduct(c.batch, c.heads, c.queries).enumerate() {
+            for key in 0..c.keys {
+                let p = weights[at * c.keys + key];
+                if p == 0.0 {
+                    continue;
+                }
+                let kv = (row, head / group, c.kv_heads);
+                let weight = (self.drop)(row, head, query, key);
+                for d in 0..c.value_width {
+                    dv[c.at(kv, (key, c.keys), (d, c.value_width))] += p * weight * dout[at * c.value_width + d];
+                }
+                // A hidden key's logit is the fill, which depends on neither the queries nor the keys.
+                if !(self.sees)(row, query, key) {
+                    continue;
+                }
+                let dp: f64 = (0..c.value_width)
+                    .map(|d| dout[at * c.value_width + d] * self.values[c.at(kv, (key, c.keys), (d, self.value_heads_width))])
+                    .sum();
+                dlogit[at * c.keys + key] = p * (weight * dp - along[at]);
+                let ds = dlogit[at * c.keys + key] * self.capped(q, k, (row, head, query, key)).1 * scale_of(c.width);
+                for d in 0..c.width {
+                    dq[c.at((row, head, c.heads), (query, c.queries), (d, c.width))] += ds * k[c.at(kv, (key, c.keys), (d, c.width))];
+                    dk[c.at(kv, (key, c.keys), (d, c.width))] += ds * q[c.at((row, head, c.heads), (query, c.queries), (d, c.width))];
+                }
+            }
+        }
+        (along, [dq, dk, dv], dlogit)
+    }
+}
+
+fn iproduct(a: usize, b: usize, c: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    (0..a).flat_map(move |i| (0..b).flat_map(move |j| (0..c).map(move |l| (i, j, l))))
+}
+
+/// The factor of a product of heads `width` wide.
+fn scale_of(width: usize) -> f64 {
+    1.0 / (width as f64).sqrt()
+}
+
+/// `len` numbers in multiples of 1/8, which BF16 holds.
+fn filled(len: usize, seed: usize) -> Vec<f32> {
+    (0..len).map(|i| ((i * 37 + i / 64 * 11 + seed) % 23) as f32 / 8.0 - 1.375).collect()
+}
+
+/// `values` of a call laid out `[B, Hq, Sq, W]`, laid out as the call is.
+fn laid(call: Call, values: &[f64], width: usize) -> Vec<f64> {
+    let mut out = vec![0.0; values.len()];
+    for (at, value) in values.iter().enumerate() {
+        let (col, token, head, row) =
+            (at % width, at / width % call.queries, at / width / call.queries % call.heads, at / width / call.queries / call.heads);
+        out[call.at((row, head, call.heads), (token, call.queries), (col, width))] = *value;
+    }
+    out
+}
+
+/// The spans' operands of `call`: each query's `runs` intervals (`[B, Sq, runs]`), ids of queries and keys and packed bits
+/// (`[B, ceil(Skv / 32), Sq]`) where given.
+struct Spans {
+    starts: Vec<i32>,
+    ends: Vec<i32>,
+    query_ids: Vec<i32>,
+    key_ids: Vec<i32>,
+    bits: Vec<i32>,
+}
+
+/// Packed documents, a padded tail and two forms of their bounds: batch row 0 bounds each query to its document's keys up
+/// to it; batch row 1 bounds it to the keys up to it, and its ids keep its documents apart.
+fn documents(call: Call) -> (Spans, impl Fn(usize, usize, usize) -> bool) {
+    let cut = |row: usize| if row == 0 { 70 } else { 100 };
+    let id = move |row: usize, token: usize| -> i32 {
+        if row == 1 && token >= call.queries - 10 { 0 } else if token < cut(row) { 1 } else { 2 }
+    };
+    let mut spans = Spans { starts: vec![], ends: vec![], query_ids: vec![], key_ids: vec![], bits: vec![] };
+    for row in 0..call.batch {
+        for query in 0..call.queries {
+            let (start, end) = match (row, id(row, query)) {
+                (_, 0) => (0, 0),
+                (0, doc) => (if doc == 1 { 0 } else { cut(0) }, query + 1),
+                _ => (0, query + 1),
+            };
+            spans.starts.push(start as i32);
+            spans.ends.push(end as i32);
+            spans.query_ids.push(id(row, query));
+        }
+        spans.key_ids.extend((0..call.keys).map(|key| id(row, key)));
+    }
+    let sees = move |row: usize, query: usize, key: usize| {
+        let doc = id(row, query);
+        doc != 0 && key <= query && id(row, key) == doc
+    };
+    (spans, sees)
+}
+
+/// Two runs, a prefix of 32 keys and the 48 up to the query, of which the bits keep about seven in ten.
+fn selected(call: Call) -> (Spans, impl Fn(usize, usize, usize) -> bool) {
+    let kept = |query: usize, key: usize| (query * 7 + key * 13) % 10 < 7;
+    let runs = |query: usize| [(0, 32), (query.saturating_sub(47), query + 1)];
+    let mut spans = Spans { starts: vec![], ends: vec![], query_ids: vec![], key_ids: vec![], bits: vec![] };
+    let words = call.keys.div_ceil(32);
+    for _ in 0..call.batch {
+        for query in 0..call.queries {
+            for (start, end) in runs(query) {
+                spans.starts.push(start as i32);
+                spans.ends.push(end as i32);
+            }
+        }
+        for word in 0..words {
+            for query in 0..call.queries {
+                let bits = (0..32).filter(|b| word * 32 + b < call.keys && kept(query, word * 32 + b));
+                spans.bits.push(bits.fold(0u32, |w, b| w | 1 << b) as i32);
+            }
+        }
+    }
+    let sees = move |_: usize, query: usize, key: usize| {
+        runs(query).iter().any(|&(start, end)| start <= key && key < end) && kept(query, key)
+    };
+    (spans, sees)
+}
+
+/// A forward or backward of `call` with `surface` on a tile of `target_sm`: on a Blackwell forward, a CTA of 128 rows or
+/// a `pair` of them.
+fn surface_kernel(
+    target_sm: TargetSm,
+    direction: AttentionDirection,
+    call: Call,
+    (surface, softcap): (AttentionSurface, bool),
+    pair: bool,
+) -> GeneratedKernel {
+    let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
+    let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
+        (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
+        (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
+        _ => [64, 64, 1, 2],
+    };
+    emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "surface".into(),
+        target_sm,
+        direction,
+        dtype: MmaDType::Bf16,
+        block_q,
+        block_kv,
+        head_dim: call.width as u32,
+        value_dim: call.value_width as u32,
+        stages,
+        cluster_ctas,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: cluster_ctas == 2,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap,
+        gqa_ratio: (call.heads / call.kv_heads) as u32,
+        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, call.width as u32),
+        surface: AttentionSurface { heads: call.heads as u32, ..surface },
+    })
+    .unwrap()
+}
+
+/// Uploads the spans' operands that `spans` states.
+fn span_operands(gpu: &Gpu, stream: &mut Stream, call: Call, spans: KeySpans, operands: &Spans) -> Vec<Tensor> {
+    let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| {
+        gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap()
+    };
+    let bounds: &[usize] = if spans.runs == 1 { &[call.batch, call.queries] } else { &[call.batch, call.queries, spans.runs as usize] };
+    let mut tensors = vec![i32s(stream, bounds, &operands.starts), i32s(stream, bounds, &operands.ends)];
+    if spans.ids {
+        tensors.push(i32s(stream, &[call.batch, call.queries], &operands.query_ids));
+        tensors.push(i32s(stream, &[call.batch, call.keys], &operands.key_ids));
+    }
+    if spans.bits {
+        tensors.push(i32s(stream, &[call.batch, call.keys.div_ceil(32), call.queries], &operands.bits));
+    }
+    tensors
+}
+
+/// The key a band of [`BAND`] keys starts at for each query: one apart, so that bands begin inside every group of four
+/// keys a gradient adds at once.
+fn band_origin(query: usize) -> i32 {
+    (query as i32 - 41).max(0)
+}
+
+/// The keys a band holds.
+const BAND: usize = 48;
+
+/// A bias of one form over a call: each term operand's dims, `1` where the operand is shared, and values; and a band's
+/// first key of each query.
+struct BiasCase {
+    bias: Bias,
+    terms: Vec<(Vec<usize>, Vec<f32>)>,
+    origins: Option<(Vec<usize>, Vec<i32>)>,
+}
+
+impl BiasCase {
+    fn new(bias: Bias, call: Call) -> Self {
+        let (b, h, sq, sk) = (call.batch, call.heads, call.queries, call.keys);
+        let eighths = |dims: Vec<usize>, m: usize, less: f32| {
+            let n = dims.iter().product::<usize>();
+            (dims, (0..n).map(|i| ((i * 7 + i / 5) % m) as f32 / 8.0 - less).collect::<Vec<f32>>())
+        };
+        let (terms, origins) = match bias {
+            Bias::Key { .. } => (vec![eighths(vec![1, h, sk], 11, 0.5)], None),
+            Bias::Dense { .. } => (vec![eighths(vec![b, 1, sq, sk], 13, 0.75)], None),
+            Bias::Separable => (vec![eighths(vec![b, h, sq], 9, 1.0), eighths(vec![b, h, sk], 7, 0.0)], None),
+            Bias::Band { .. } => (vec![eighths(vec![1, h, sq, BAND], 5, 0.25)], Some((vec![1, sq], (0..sq).map(band_origin).collect()))),
+        };
+        Self { bias, terms, origins }
+    }
+
+    /// Where an operand of `dims` holds batch row, head, query and key (or column) `index`.
+    fn place(dims: &[usize], index: [usize; 4]) -> usize {
+        dims.iter().zip(index).fold(0, |flat, (&extent, i)| flat * extent + if extent == 1 { 0 } else { i })
+    }
+
+    /// The operands and places a logit's bias reads: a band's only for the keys it holds.
+    fn places(&self, row: usize, head: usize, query: usize, key: usize) -> Vec<(usize, usize)> {
+        let dims = |operand: usize| self.terms[operand].0.as_slice();
+        match self.bias {
+            Bias::Key { .. } => vec![(0, Self::place(dims(0), [row, head, key, 0]))],
+            Bias::Dense { .. } => vec![(0, Self::place(dims(0), [row, head, query, key]))],
+            Bias::Separable => {
+                vec![(0, Self::place(dims(0), [row, head, query, 0])), (1, Self::place(dims(1), [row, head, key, 0]))]
+            }
+            Bias::Band { .. } => {
+                let column = key as i64 - i64::from(band_origin(query));
+                let held = (0..BAND as i64).contains(&column);
+                held.then(|| (0, Self::place(dims(0), [row, head, query, column as usize]))).into_iter().collect()
+            }
+        }
+    }
+
+    fn of(&self, row: usize, head: usize, query: usize, key: usize) -> f64 {
+        self.places(row, head, query, key).into_iter().map(|(operand, at)| f64::from(self.terms[operand].1[at])).sum()
+    }
+
+    /// The terms' gradients from the logits' (`[B, Hq, Sq, Skv]`), summed over each axis an operand shares.
+    fn grads(&self, call: Call, dlogit: &[f64]) -> Vec<Vec<f64>> {
+        let (h, sq, sk) = (call.heads, call.queries, call.keys);
+        let mut grads: Vec<Vec<f64>> = self.terms.iter().map(|(_, values)| vec![0.0; values.len()]).collect();
+        for (flat, g) in dlogit.iter().enumerate() {
+            for (operand, at) in self.places(flat / (h * sq * sk), flat / (sq * sk) % h, flat / sk % sq, flat % sk) {
+                grads[operand][at] += g;
+            }
+        }
+        grads
+    }
+
+    fn operands(&self, gpu: &Gpu, stream: &mut Stream) -> Vec<Tensor> {
+        let mut tensors: Vec<Tensor> =
+            self.terms.iter().map(|(dims, values)| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap()).collect();
+        if let Some((dims, values)) = &self.origins {
+            tensors.push(gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap());
+        }
+        tensors
+    }
+}
+
+/// murmur3's 32-bit finaliser, as Dew's `fmix32`.
+fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^ (h >> 16)
+}
+
+/// A dropout of `rate` as Dew draws it (`Draw`): its seed, the places of its batch rows and heads and, where it states
+/// them, of its queries and keys.
+struct DropCase {
+    form: Dropout,
+    seed: [u32; 2],
+    rows: Vec<u32>,
+    heads: Vec<u32>,
+    queries: Option<Vec<u32>>,
+    keys: Option<Vec<u32>>,
+}
+
+impl DropCase {
+    fn new(rate: f64, call: Call, places: bool) -> Self {
+        let seed = [0x1234_5678, 0x9ABC_DEF0];
+        let at = |n: usize, step: u32, from: u32| (0..n as u32).map(|i| i * step + from).collect::<Vec<u32>>();
+        let (queries, keys) = if places { (Some(at(call.queries, 3, 7)), Some(at(call.keys, 5, 11))) } else { (None, None) };
+        let form = Dropout::of_rate(rate, places, places);
+        Self { form, seed, rows: at(call.batch, 4, 5), heads: at(call.heads, 2, 3), queries, keys }
+    }
+
+    /// The weight of a batch row, head, query and key: the dropout's `1 / (1 - rate)` where it keeps the key, 0 otherwise.
+    fn weight(&self, row: usize, head: usize, query: usize, key: usize) -> f64 {
+        let query = self.queries.as_ref().map_or(query as u32, |places| places[query]);
+        let key = self.keys.as_ref().map_or(key as u32, |places| places[key]);
+        let word = [self.seed[1], self.rows[row], self.heads[head], query]
+            .into_iter()
+            .fold(fmix32(self.seed[0] ^ 0x6A09_E667), |word, place| fmix32(word ^ place));
+        if fmix32(word ^ key) >= self.form.keep_above { f64::from(f32::from_bits(self.form.scale)) } else { 0.0 }
+    }
+
+    fn operands(&self, gpu: &Gpu, stream: &mut Stream) -> Vec<Tensor> {
+        let mut places = vec![&self.seed[..], &self.rows[..], &self.heads[..]];
+        places.extend(self.queries.as_deref());
+        places.extend(self.keys.as_deref());
+        places.into_iter().map(|values| gpu.from_host(stream, BufferDType::U32, &sizes(&[values.len()]), values).unwrap()).collect()
+    }
+}
+
+/// Every form a call states beside its tiles, forward and back, against 64-bit arithmetic:
+/// - heads of tokens laid out `[B, S, H, D]` over packed documents with their ids and values half as wide as the keys: a
+///   band of biases with a dropout that reads the places of its queries and keys and JAX's mask fill, which a padded
+///   row's LSE holds only saturated, then a separable bias under a cap with a dropout and sinks a head, each with its
+///   gradients;
+/// - `[BH, S, D]` with two runs and packed bits, values the keys' leading columns, a carried state and a backward of
+///   `dQ` alone; a dense bias and its gradients, and a fill for the keys the spans hide; then a quantized forward: codes
+///   with their queries' and keys' scales, a bias of each key under a cap, and the weights rounded to codes at each
+///   row's maximum;
+/// - on Blackwell, heads 256 wide as Qwen-class models train, whose backward gives each tile of keys two CTAs, `dV` in
+///   one and `dK` with `dQ` in the other; a bias of each key and its gradients, under a cap with a dropout.
+#[test]
+fn attention_takes_its_whole_surface() {
+    let (gpu, mut stream, target_sm) = device();
+    let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
+    let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false };
+    let blackwell = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
+    // Each call with its bias, fill, cap, dropout (its rate, and whether it reads places of the queries and keys) and,
+    // quantized, the bound of its codes.
+    let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), None);
+    let bhsd = Call { layout: AttentionLayout::Bhsd, ..call };
+    let cases = [
+        (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), None),
+        (call, Bias::Separable, None, Some(30.0), Some((0.1, false)), None),
+        (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
+        (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
+    ];
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(blackwell.then_some(qwen)) {
+        let layout = call.layout;
+        let (b, h, sq) = (call.batch, call.heads, call.queries);
+        let bias = BiasCase::new(bias, call);
+        let dropout = dropout.map(|(rate, places)| DropCase::new(rate, call, places));
+        let scale = Scalar::F32((scale_of(call.width) * std::f64::consts::LOG2_E) as f32);
+        let scalars: Vec<Scalar> = [scale].into_iter().chain(cap.map(Scalar::F32)).chain(fill.map(Scalar::F32)).collect();
+        let bshd = layout == AttentionLayout::Bshd;
+        // Packed documents with sinks on `[B, S, H, D]`; two runs of selected keys over values in the keys with a
+        // carried state on `[BH, S, D]`.
+        let (spans_form, operands, sees): (KeySpans, Spans, Box<Sees>) = if bshd {
+            let (operands, sees) = documents(call);
+            (KeySpans { runs: 1, ids: true, bits: false }, operands, Box::new(sees))
+        } else {
+            let (operands, sees) = selected(call);
+            (KeySpans { runs: 2, ids: false, bits: true }, operands, Box::new(sees))
+        };
+        let values_in_key = !bshd;
+        // A quantized call's operands are codes, with scales of each batch row, head and query or key.
+        let quantized = rounds.is_some();
+        let coded = |values: Vec<f32>| -> Vec<f32> { values.into_iter().map(|x| if quantized { x * 64.0 } else { x }).collect() };
+        let q_host = coded(filled(b * h * sq * call.width, 1));
+        let k_host = coded(filled(b * call.kv_heads * call.keys * call.width, 2));
+        let v_host = coded(filled(b * call.kv_heads * call.keys * call.value_width, 5));
+        let query_scales: Vec<f32> = (0..b * h * sq).map(|i| (1.0 + (i % 5) as f32 * 0.25) / 64.0).collect();
+        let key_scales: Vec<f32> = (0..b * h * call.keys).map(|i| (1.0 + (i % 3) as f32 * 0.5) / 64.0).collect();
+        let scales_of = |row: usize, head: usize, query: usize, key: usize| {
+            if !quantized {
+                return 1.0;
+            }
+            let at = row * h + head;
+            f64::from(query_scales[at * sq + query]) * f64::from(key_scales[at * call.keys + key])
+        };
+        let upload_at = |stream: &mut Stream, heads: usize, tokens: usize, width: usize, values: &[f32]| {
+            upload(&gpu, stream, &call.dims(heads, tokens, width), values)
+        };
+        let q = upload_at(&mut stream, h, sq, call.width, &q_host);
+        let k = upload_at(&mut stream, call.kv_heads, call.keys, call.width, &k_host);
+        let v = upload_at(&mut stream, call.kv_heads, call.keys, call.value_width, &v_host);
+        let (q_wide, k_wide) = (wide(&q_host), wide(&k_host));
+        let (values_wide, value_heads_width) = if values_in_key { (k_wide.clone(), call.width) } else { (wide(&v_host), call.value_width) };
+        let sinks = [-1.0f32, 0.5, 2.0, -0.25];
+        let carried_m: Vec<f32> = (0..b * h * sq).map(|i| (i % 5) as f32 * 0.25 - 0.5).collect();
+        let carried_l: Vec<f32> = (0..carried_m.len()).map(|i| 0.5 + (i % 3) as f32 * 0.5).collect();
+        let carried_acc = filled(carried_m.len() * call.value_width, 9);
+        // A call over tokens with a fill starts empty, so that a padded row's logits are all the fill: its statistics
+        // then hold what of `log2(l)` the rounded LSE loses (`lse_tail`).
+        let sinks_here = bshd && fill.is_none();
+        let initial = |row: usize, head: usize, query: usize| -> Start {
+            if bshd {
+                sinks_here.then(|| (f64::from(sinks[head]), 1.0, vec![0.0; call.value_width]))
+            } else {
+                let at = (row * h + head) * sq + query;
+                let acc = (0..call.value_width).map(|d| f64::from(carried_acc[at * call.value_width + d])).collect();
+                Some((f64::from(carried_m[at]), f64::from(carried_l[at]), acc))
+            }
+        };
+        let bias_of = |row: usize, head: usize, query: usize, key: usize| bias.of(row, head, query, key);
+        let drop_of = |row: usize, head: usize, query: usize, key: usize| {
+            dropout.as_ref().map_or(1.0, |dropout| dropout.weight(row, head, query, key))
+        };
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &initial,
+            values: &values_wide,
+            value_heads_width,
+            bias: &bias_of,
+            fill: fill.map(f64::from),
+            cap: cap.map(f64::from),
+            drop: &drop_of,
+            scales: &scales_of,
+            rounds,
+        };
+        let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
+        let form = dropout.as_ref().map(|dropout| dropout.form);
+        let what = format!("{layout:?} {} wide, {:?} fill {fill:?} cap {cap:?} dropout {form:?} rounds {rounds:?},", call.width, bias.bias);
+
+        // Forward.
+        let surface = AttentionSurface {
+            layout,
+            spans: Some(spans_form),
+            initial: if bshd { sinks_here.then_some(InitialState::Sinks { per_query: false }) } else { Some(InitialState::Carried { values: true }) },
+            values_in_key,
+            accurate: !bshd,
+            bias: Some(bias.bias),
+            fill: fill.is_some(),
+            dropout: form,
+            query_scales: quantized,
+            key_scales: quantized,
+            rounds: rounds.map(Rounds::of),
+            ..AttentionSurface::default()
+        };
+        let forward = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, call, (surface, cap.is_some()), !bshd));
+        let mut args = vec![q.clone(), k.clone()];
+        if !values_in_key {
+            args.push(v.clone());
+        }
+        args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        args.extend(bias.operands(&gpu, &mut stream));
+        let drop_operands = |stream: &mut Stream| dropout.as_ref().map_or(Vec::new(), |dropout| dropout.operands(&gpu, stream));
+        args.extend(drop_operands(&mut stream));
+        let f32s = |stream: &mut Stream, dims: &[u64], values: &[f32]| gpu.from_host(stream, BufferDType::F32, dims, values).unwrap();
+        if quantized {
+            args.push(f32s(&mut stream, &sizes(&[b, h, sq]), &query_scales));
+            args.push(f32s(&mut stream, &sizes(&[b, h, call.keys]), &key_scales));
+        }
+        if sinks_here {
+            args.push(f32s(&mut stream, &sizes(&[h]), &sinks));
+        } else if !bshd {
+            let acc = laid(call, &wide(&carried_acc), call.value_width);
+            let acc: Vec<f32> = acc.iter().map(|x| *x as f32).collect();
+            args.push(f32s(&mut stream, &call.stats(), &carried_m));
+            args.push(f32s(&mut stream, &call.stats(), &carried_l));
+            args.push(f32s(&mut stream, &call.dims(h, sq, call.value_width), &acc));
+        }
+        let output = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, call.value_width)).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let arg_refs: Vec<&Tensor> = args.iter().collect();
+        let rets: Vec<&Tensor> = [&output, &lse].into_iter().chain(fill.map(|_| &lse_tail)).collect();
+        stream.run(forward.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+        assert_near(&format!("{what} outputs"), &values(&mut stream, &output), &laid(call, &out, call.value_width), 0.01);
+        // A row that sees no key sums the fill's logits, which f32 holds only to its rounding (the tail keeps the rest).
+        let (got_sums, sees_any) = (values(&mut stream, &lse), |(row, _, query): &(usize, usize, usize)| (0..call.keys).any(|key| sees(*row, *query, key)));
+        for (seeing, share) in [(true, 1e-4), (false, 1e-5)] {
+            let rows = iproduct(b, h, sq).zip(got_sums.iter().zip(&sums)).filter(|(at, _)| sees_any(at) == seeing);
+            // A row of fills past what f32 holds weighed by powers of 2 holds the saturated fill; its tail, the rest.
+            let saturated = |want: f64| if seeing { want } else { want.max(-f64::from(f32::MAX)) };
+            let (got, want): (Vec<f32>, Vec<f64>) = rows.map(|(_, (got, want))| (*got, saturated(*want))).unzip();
+            assert_near(&format!("{what} sums of rows that see keys: {seeing}"), &got, &want, share);
+        }
+        // Dew differentiates a quantized call straight through, by the dense one's backward.
+        if quantized {
+            continue;
+        }
+
+        // Backward, from the forward's statistics, with the bias's gradients: of every operand on `[B, S, H, D]`, of
+        // the queries alone on `[BH, S, D]`.
+        let cotangent_host = filled(b * h * sq * call.value_width, 7);
+        let (along, [dq, dk, dv], dlogit) = reference.backward([&q_wide, &k_wide], (&weights, &out), &wide(&cotangent_host));
+        let surface = AttentionSurface {
+            layout,
+            spans: Some(spans_form),
+            values_in_key,
+            dq_only: !bshd,
+            bias: Some(bias.bias),
+            bias_grads: true,
+            fill: fill.is_some(),
+            dropout: form,
+            ..AttentionSurface::default()
+        };
+        let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
+        let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
+        let along: Vec<f32> = along.iter().map(|x| *x as f32).collect();
+        let along = f32s(&mut stream, &call.stats(), &along);
+        let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
+        let dq_got = zeros(&mut stream, &call.dims(h, sq, call.width));
+        let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| zeros(&mut stream, &sizes(dims))).collect();
+        let mut args = vec![q.clone(), k.clone()];
+        if !values_in_key {
+            args.push(v.clone());
+        }
+        args.extend([d_out, lse]);
+        args.extend(fill.map(|_| lse_tail));
+        args.extend([along, dq_got.clone()]);
+        args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        args.extend(bias.operands(&gpu, &mut stream));
+        args.extend(drop_operands(&mut stream));
+        args.extend(dbias.iter().cloned());
+        let arg_refs: Vec<&Tensor> = args.iter().collect();
+        let mut wants = vec![("dq", dq_got, dq)];
+        if bshd {
+            wants.push(("dk", zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.width)), dk));
+            wants.push(("dv", zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.value_width)), dv));
+        }
+        let rets: Vec<&Tensor> = wants.iter().map(|(_, got, _)| got).chain(&dbias).collect();
+        stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+        let mut checks: Vec<(String, Tensor, Vec<f64>)> = wants.into_iter().map(|(name, got, want)| (name.into(), got, want)).collect();
+        let grads = bias.grads(call, &dlogit).into_iter().zip(dbias).enumerate();
+        checks.extend(grads.map(|(i, (want, got))| (format!("dbias{i}"), got, want)));
+        for (name, got, want) in checks {
+            assert_near(&format!("{what} backward {name}"), &values(&mut stream, &got), &want, 0.02);
+        }
     }
 }

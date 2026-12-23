@@ -86,7 +86,7 @@ const fn pair(to: Format, saturates: bool, high: u64, low: u64) -> u64 {
 
 /// `op` on known operands, by [`semantics`]. `None` where a target only comes near to the result.
 #[inline(always)]
-const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
+pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
     use Comparison::{Eq, Ge, Gt, Le, Lt, Ne};
     use Rounding::{Down, Nearest, Up, Zero};
     use semantics as sem;
@@ -258,6 +258,14 @@ const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
             let [high, low] = [
                 sem::convert(E4M3, F16, Nearest, false, high),
                 sem::convert(E4M3, F16, Nearest, false, low),
+            ];
+            sem::joined(16, high, low)
+        }
+        ScalarOp::CvtF16x2E5m2x2 => {
+            let (high, low) = (sem::low(8, a / 256), sem::low(8, a));
+            let [high, low] = [
+                sem::convert(E5M2, F16, Nearest, false, high),
+                sem::convert(E5M2, F16, Nearest, false, low),
             ];
             sem::joined(16, high, low)
         }

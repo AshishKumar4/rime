@@ -31,10 +31,10 @@ use crate::stage4_bridge::{
     check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
     finalize_stage4_compile, finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs,
-    positive_u32_dim, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
+    positive_u32_dim, required_output_aliases, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, OutputAlias, RegionPlanRequest,
+    CompileKernelRequest, RegionPlanRequest,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -167,6 +167,7 @@ impl Stage4AttentionPlan {
             requested_block_kv: self.requested_block_kv,
             requested_stages: 0,
             requested_splits: self.requested_splits,
+            keeps_probabilities: false,
         }
     }
 
@@ -788,16 +789,7 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
         }
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases: Vec<OutputAlias> = planned
-        .formal_abi
-        .allowed_aliases
-        .iter()
-        .filter(|a| a.required)
-        .map(|a| OutputAlias {
-            result_index: u32::from(a.ret_index),
-            operand_index: u32::from(a.arg_index),
-        })
-        .collect();
+    let output_aliases = required_output_aliases(&planned.formal_abi);
     let scalar_f32 = plan.scalar_f32_bits();
     let backend_config = plan.encode()?;
     finalize_stage4_plan_abi(
@@ -846,7 +838,7 @@ mod tests {
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
         ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
-        TensorDesc,
+        OutputAlias, TensorDesc,
     };
 
     fn target(sm_major: u16, sm_minor: u16, accelerated: bool, smem: u32, sms: u32) -> DeviceTarget {
@@ -952,6 +944,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
+        assert_eq!(compiled.launches.len(), 1);
+        let compiled = &compiled.launches[0];
         assert_eq!(compiled.grid_dims, [4, 4, 1]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
         assert_eq!(compiled.arg_bindings[9], KernelArgBinding::ScalarU32(0));
@@ -991,8 +985,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(mcompiled.grid_dims, [16, 1, 1]);
-        assert!(mcompiled.use_pdl);
+        assert_eq!(mcompiled.launches.len(), 1);
+        assert_eq!(mcompiled.launches[0].grid_dims, [16, 1, 1]);
+        assert!(mcompiled.launches[0].use_pdl);
     }
 
     #[test]
@@ -1057,8 +1052,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(compiled.grid_dims, [32, 2, 8]);
-        assert!(compiled.entry_symbol.contains("rime_attn_qsa_bwd"));
+        assert_eq!(compiled.launches.len(), 1);
+        assert_eq!(compiled.launches[0].grid_dims, [32, 2, 8]);
+        assert!(compiled.launches[0].entry_symbol.contains("rime_attn_qsa_bwd"));
 
         // Dropping any required alias at compile time must be rejected.
         assert!(
@@ -1196,9 +1192,10 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(tc_compiled.shared_memory_bytes, 123_904);
-        assert_eq!(tc_compiled.grid_dims, [4, 1, 1]);
-        assert!(tc_compiled.use_pdl);
+        assert_eq!(tc_compiled.launches.len(), 1);
+        assert_eq!(tc_compiled.launches[0].shared_memory_bytes, 123_904);
+        assert_eq!(tc_compiled.launches[0].grid_dims, [4, 1, 1]);
+        assert!(tc_compiled.launches[0].use_pdl);
 
         // 2. Reject dead `requested_splits` and `seq_kv` attributes on `rime.attention_decode_direct`,
         //    and enforce per-kind wire invariants on mutated `RXA4` blobs.
@@ -1285,7 +1282,8 @@ mod tests {
                 scratch_dir: None,
             })
             .unwrap();
-            assert_eq!(qsa_compiled.grid_dims, expect_grid);
+            assert_eq!(qsa_compiled.launches.len(), 1);
+            assert_eq!(qsa_compiled.launches[0].grid_dims, expect_grid);
         }
 
         // 4. DecodeMerge canonical placeholder checks.

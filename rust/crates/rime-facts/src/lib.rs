@@ -476,3 +476,4 @@ pub mod gbdt;
 pub mod held_out;
 pub mod neural_ranker;
 pub mod online_cal;
+pub mod quote;
