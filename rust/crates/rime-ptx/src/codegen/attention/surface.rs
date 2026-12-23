@@ -483,7 +483,6 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         b32s.push("%r_q_shift".into());
         if cache.sources {
             b32s.extend(["%r_kv_batch", "%r_pool_rows"].map(String::from));
-            preds.push("%p_kv_src".into());
         }
         if cache.pages.is_some() {
             u64s.push("%rd_pages".into());
@@ -898,12 +897,11 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
                     format!("mad.lo.u32 %r_kv_batch, %r_kv_batch, {}, %r_bid_kv;", spec.kv_heads()),
                 ]);
             }
-            // A row past the cache's chooses none of its keys.
+            // A row past the cache's reads its last, as a table's reads its last entry.
             body.extend([
                 "ld.param.u32 %r_pool_rows, [pool_rows];".into(),
-                "setp.lt.u32 %p_kv_src, %r_kv_batch, %r_pool_rows;".into(),
-                "selp.u32 %r_kv_batch, %r_kv_batch, 0, %p_kv_src;".into(),
-                "selp.u32 %r_seq_kv, %r_seq_kv, 0, %p_kv_src;".into(),
+                "sub.u32 %r_pool_rows, %r_pool_rows, 1;".into(),
+                "min.u32 %r_kv_batch, %r_kv_batch, %r_pool_rows;".into(),
             ]);
         }
         if cache.pages.is_none() {
