@@ -192,16 +192,18 @@ pub fn derive_conv1d_layout(
             })
         })
         .collect();
-    // A shared head sum's groups each lie whole in a program.
-    let mut threads = base_threads;
+    // A program whole warps and, where a head sums through shared memory, whole groups of its threads: the
+    // most of that multiple the planned threads hold, at least one.
+    let mut multiple = 32u32;
     for sum in &sums {
         if let Some(HeadSum::Shared(group)) = sum {
-            threads = lcm(threads, *group).ok_or(RecurrencePlanError::InvalidDimensions)?;
+            multiple = lcm(multiple, *group).ok_or(RecurrencePlanError::InvalidDimensions)?;
         }
     }
-    if threads > facts.max_threads_per_block {
+    if multiple > facts.max_threads_per_block {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
+    let threads = multiple * (base_threads / multiple).max(1);
     let block_channels = threads * vec;
     let mut starts = Vec::with_capacity(spec.pieces.len());
     let mut first_blocks = Vec::with_capacity(spec.pieces.len() + 1);
@@ -287,13 +289,10 @@ fn emit_state_addr_reg(body: &mut Vec<String>, base_reg: &str, s_reg: &str, elem
 
 
 /// Loads `dsts.len()` (1, 2 or 4) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
-/// in one transfer (the caller's elements aligned to their bytes), zeroing `dsts` first where `zero` (a load
-/// where `pred` fails leaving them zero).
-fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str, zero: bool) {
-    if zero {
-        for dst in dsts {
-            body.push(format!("mov.f32 {dst}, 0f00000000;"));
-        }
+/// zero where it does not, in one transfer (the caller's elements aligned to their bytes).
+fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
+    for dst in dsts {
+        body.push(format!("mov.f32 {dst}, 0f00000000;"));
     }
     match (dtype, dsts.len()) {
         (ReductionIoDType::F32, 1) => body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0])),
@@ -505,16 +504,19 @@ fn emit_window_input(
     let req = spec.req;
     let (channels, eb, hist) = (req.value_dim, spec.io_dtype.element_bytes(), req.conv_width - 1);
     body.push("setp.ge.s32 %p_in, %r_pos, 0;".into());
-    body.push("and.pred %p_ld, %p_in, %p_live;".into());
-    emit_token_ptr(body, "%rd_x", "%r_pos", channels, "%rd_c", eb);
-    emit_lanes_load(body, &at(window, slot), spec.io_dtype, "%p_ld", true);
+    // One source a position, one load: the call's input, else `state_in`'s slot where the conv has one.
     if req.has_state_in {
-        body.push("not.pred %p_ld, %p_in;".into());
-        body.push("and.pred %p_ld, %p_ld, %p_live;".into());
         body.push(format!("add.u32 %r_slot, %r_pos, {hist};"));
         body.push("cvt.u64.u32 %rd_slot, %r_slot;".into());
         emit_slot_ptr(body, "%rd_sin", "%rd_slot", channels, "%rd_c", eb);
-        emit_lanes_load(body, &at(window, slot), spec.io_dtype, "%p_ld", false);
+        body.push("mov.u64 %rd_held, %rd_ptr;".into());
+        emit_token_ptr(body, "%rd_x", "%r_pos", channels, "%rd_c", eb);
+        body.push("@!%p_in mov.u64 %rd_ptr, %rd_held;".into());
+        emit_lanes_load(body, &at(window, slot), spec.io_dtype, "%p_live");
+    } else {
+        body.push("and.pred %p_ld, %p_in, %p_live;".into());
+        emit_token_ptr(body, "%rd_x", "%r_pos", channels, "%rd_c", eb);
+        emit_lanes_load(body, &at(window, slot), spec.io_dtype, "%p_ld");
     }
     if spec.has_documents {
         body.push(format!("mov.u32 {}, %r_dfirst;", docs[slot]));
@@ -765,7 +767,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         body.push("setp.ge.u32 %p_done, %r_t, %r_t1;".into());
         body.push(format!("@%p_done bra L_{tag}_TE;"));
         emit_token_ptr(&mut body, "%rd_x", "%r_t", channels, "%rd_c", eb);
-        emit_lanes_load(&mut body, &at(&window, hist as usize), spec.io_dtype, "%p_live", true);
+        emit_lanes_load(&mut body, &at(&window, hist as usize), spec.io_dtype, "%p_live");
         if spec.has_documents {
             emit_document_masks(&mut body, &docs);
         }
@@ -844,7 +846,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     pred_names.extend((0..hist).map(|j| format!("%p_m{j}")));
     let mut u64_names: Vec<String> = [
         "%rd_x", "%rd_w", "%rd_bias", "%rd_sin", "%rd_sout", "%rd_valid", "%rd_docs", "%rd_row", "%rd_srow",
-        "%rd_c", "%rd_cl", "%rd_el", "%rd_ptr", "%rd_slot",
+        "%rd_c", "%rd_cl", "%rd_el", "%rd_ptr", "%rd_slot", "%rd_held",
     ]
     .map(String::from)
     .to_vec();
@@ -971,6 +973,12 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+    }
+    // This walk is one plain piece's: a backward of pieces, a valid mask or documents is the two-launch walk's.
+    if spec != DepthwiseConv1dSpec::whole(spec.target_sm, spec.io_dtype, spec.req) {
+        return Err(EmitError::Internal(
+            "a conv backward takes one plain piece of every channel, unmasked and without documents".into(),
+        ));
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1878,6 +1886,28 @@ mod tests {
             })
             .collect();
         (outs, read_bf16s(&res.buffers[outs_at + spec.pieces.len()]))
+    }
+
+    #[test]
+    fn a_normalized_head_of_any_width_lies_whole_in_a_program_of_whole_warps() {
+        // Heads whose threads no butterfly sums (80 and 112 channels at four a thread: 20 and 28 threads) lie
+        // whole in a program of whole warps, as do a warp's.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for (head, width) in [(80u32, 640u32), (112, 896), (128, 1024)] {
+            let mut spec = DepthwiseConv1dSpec::whole(
+                TargetSm::Sm103a,
+                ReductionIoDType::Bf16,
+                conv_req(2, 64, width + 512, 4),
+            );
+            spec.pieces = vec![
+                ConvPiece { width, head, out_dtype: ReductionIoDType::Bf16 },
+                ConvPiece { width: 512, head: 0, out_dtype: ReductionIoDType::Bf16 },
+            ];
+            let layout = derive_conv1d_layout(&spec, facts, false).unwrap();
+            let group = head / layout.vec;
+            assert!(layout.threads % 32 == 0 && layout.threads % group == 0, "head {head}: {layout:?}");
+            assert!(layout.threads <= facts.max_threads_per_block, "head {head}: {layout:?}");
+        }
     }
 
     #[test]
