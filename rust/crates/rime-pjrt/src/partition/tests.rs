@@ -291,7 +291,7 @@ fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
 /// them down, and where the sum is of a wider type.
 #[test]
 fn a_loop_that_sums_shares_exchanges_the_sum() {
-    for (own, sum) in [(Element::S32, Element::S32), (Element::F32, Element::F32), (Element::Bf16, Element::F32)] {
+    for (own, sum) in [(Element::S32, Element::S32), (Element::F32, Element::F32), (Element::F16, Element::F32)] {
         let mut maker = Maker::new(5);
         let to: &[u64] = &[8, 4];
         let (x, y) = (maker.param(own, &[16, 8]), maker.param(own, &[16, 4]));
