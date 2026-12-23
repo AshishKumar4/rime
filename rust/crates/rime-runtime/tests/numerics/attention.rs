@@ -1039,6 +1039,8 @@ fn attention_takes_its_whole_surface() {
             along_got = Some(got);
         }
         let along = along_got.expect("a delta of either form");
+        // Each row's LSE tail and `D`, which a row of one key's `dQ` follows from.
+        let (got_tails, got_deltas) = (values(&mut stream, &lse_tail), values(&mut stream, &along));
         let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
         let dq_got = zeros(&mut stream, &call.dims(h, sq, call.width));
         let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| zeros(&mut stream, &sizes(dims))).collect();
@@ -1067,14 +1069,25 @@ fn attention_takes_its_whole_surface() {
         for (name, got, want) in checks {
             let got = values(&mut stream, &got);
             assert_near(&format!("{what} backward {name}"), &got, &want, 0.02);
-            // A row whose keys but one weigh nothing (none hidden, or hidden under a fill no power of 2 holds) weighs that
-            // one 1 exactly, so its `D` is the key's `dP` by the same products and its `dQ` exactly nothing (A2b).
+            // A row whose keys but one weigh nothing (none hidden, or hidden under a fill no power of 2 holds) and that no
+            // sink weighs beside them weighs that one 1 exactly, so its `D` is the key's `dP` by the same products and its
+            // `dQ` exactly nothing (A2b). A sink's row weighs its one key below 1, and its `dQ` is `P dP (1 - P)`.
             let one_hot = |row: usize, query: usize| (0..call.keys).filter(|key| sees(row, query, *key)).count() == 1;
-            if name == "dq" && fill.is_none_or(|fill| f64::from(fill) * std::f64::consts::LOG2_E < -150.0) {
+            let sinkless = !(bshd && sinks_here);
+            if name == "dq" && sinkless && fill.is_none_or(|fill| f64::from(fill) * std::f64::consts::LOG2_E < -150.0) {
                 for (row, query, head, col) in iproduct(b, sq, h).flat_map(|(row, query, head)| (0..call.width).map(move |col| (row, query, head, col))) {
                     if one_hot(row, query) {
                         let at = call.at((row, head, h), (query, sq), (col, call.width));
-                        assert!(got[at] == 0.0, "{what}: dQ of a row of one key, row {row} query {query} head {head}: {}", got[at]);
+                        let stat = (row * h + head) * sq + query;
+                        assert!(
+                            got[at] == 0.0,
+                            "{what}: dQ of a row of one key, row {row} query {query} head {head} column {col}: {} (LSE {} of {}, tail {}, D {})",
+                            got[at],
+                            got_sums[stat],
+                            sums[stat],
+                            got_tails[stat],
+                            got_deltas[stat]
+                        );
                     }
                 }
             }
