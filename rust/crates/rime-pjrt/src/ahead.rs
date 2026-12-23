@@ -14,7 +14,8 @@
 //! To share is to cost no time. So the steps are gone through as if each took as long as the device's speeds say, one
 //! exchange after the other on the link, beside one kernel after the other. Then each step like these is put as late as
 //! is early enough for whatever uses it, and a tensor is used again if nothing needs what it holds by then. Exchanges are
-//! so hidden behind the kernels before those that need them, as far as these take long enough.
+//! so hidden behind the kernels before those that need them, as far as these take long enough, whether there is anything
+//! to share or not.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -72,9 +73,6 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
                 None => all.push((*tensor, over(*tensor, nth))),
             }
         }
-    }
-    if names.is_empty() {
-        return;
     }
     let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
     steps.extend(order.drain(..).filter_map(|nth| old[nth].take()));
