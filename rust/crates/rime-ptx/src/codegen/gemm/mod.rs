@@ -7829,6 +7829,99 @@ mod tests {
     }
 
     #[test]
+    fn a_dense_mma_sync_gemm_absorbs_an_rms_seam_and_reads_f32_masters_behavioral_ptx_eval() {
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+
+        // A hyper-connection seam absorbed into the projection after it (rows 19640, 19641): A's rows are the
+        // summed streams, each depth scaled by its row's inverse RMS of its stream (four streams, 128 depths each)
+        // times the norm's weight at that depth; B lies as FP32 master weights read as BF16.
+        let streams = 4usize;
+        let rms = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let inv = b.side(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Block(128) }).unwrap();
+            let weight = b.side(Dtype::F32, Index::COL).unwrap();
+            let scaled = b.binary(Binary::Mul, x, inv).unwrap();
+            let made = b.binary(Binary::Mul, scaled, weight).unwrap();
+            b.output(made, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let master = {
+            let mut b = Builder::new(1);
+            let lane = b.lane(0).unwrap();
+            b.output(lane, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let (m, n, k) = (24usize, 40usize, 128 * streams);
+        let mut req = base_stage4_req();
+        req.m = m as u32;
+        req.n = n as u32;
+        req.k = k as u32;
+        req.output_dtype = GemmOutputDType::F32;
+        req.persistent = false;
+        req.uses_pdl = false;
+        req.accurate = true;
+        req.requested_tile_m = 64;
+        req.requested_tile_n = 64;
+        req.requested_tile_k = 64;
+        let kernel = emit_stage4_gemm_ptx_hooked(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm80,
+                req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
+            Hooks {
+                a: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &rms }),
+                b: Some(Read { stored: Stored::Elements(MmaDType::Tf32), program: &master }),
+                ..Hooks::default()
+            },
+        )
+        .unwrap();
+        let x: Vec<f32> = (0..m * k).map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25))).collect();
+        let inv_rms: Vec<f32> = (0..m * streams).map(|i| 0.5 + (i % 5) as f32 * 0.125).collect();
+        let weight: Vec<f32> = (0..k).map(|i| 0.75 + (i % 3) as f32 * 0.25).collect();
+        let masters: Vec<f32> = (0..n * k).map(|i| (((i * 5 + 2) % 11) as f32 - 5.0) * 0.1).collect();
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [1, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_hook_a0", ParamVal::Buf(3)),
+                ("p_hook_a1", ParamVal::Buf(4)),
+            ],
+            vec![bf16_bytes(&x), f32_bytes(&masters), f32_bytes(&vec![999.0; m * n]), f32_bytes(&inv_rms), f32_bytes(&weight)],
+        );
+        let out = read_f32s(&res.buffers[2]);
+        for r in 0..m {
+            for c in 0..n {
+                let want: f64 = (0..k)
+                    .map(|depth| {
+                        let a = bf16_to_f32(f32_to_bf16(x[r * k + depth] * inv_rms[r * streams + depth / 128] * weight[depth]));
+                        let b = bf16_to_f32(f32_to_bf16(masters[c * k + depth]));
+                        f64::from(a) * f64::from(b)
+                    })
+                    .sum();
+                let got = f64::from(out[r * n + c]);
+                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
+            }
+        }
+    }
+
+    #[test]
     fn a_grouped_gemm_multiplies_a_banks_matrices_from_its_first_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
