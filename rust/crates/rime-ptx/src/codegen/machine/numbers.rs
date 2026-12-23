@@ -118,9 +118,11 @@ pub fn run(
             word_bytes: 1,
             writable: true,
             initialized: true,
+            is_scratch: false,
         }).collect(),
         vector_reductions: true,
         in_bounds: true,
+        track_scratch_races: false,
         pending_tiles: Vec::new(),
     };
     let mut numbers = Numbers {

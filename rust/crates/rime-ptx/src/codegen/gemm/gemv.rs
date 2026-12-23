@@ -22,9 +22,9 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, emit_epilogue_elem_f32, emit_epilogue_store_f32, legalize_gemm_aux_request,
+    PlannedGemmKernel, emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gelu_f32,
+    legalize_gemm_aux_request,
 };
-use crate::codegen::gemm::hooks::{emit_gelu_f32, emit_round_to_io_f32};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, PARTS_MERGED_AT_ONCE, derive_gemm_plan,
@@ -37,7 +37,7 @@ use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
-    emit_branch_unless_vector_aligned, emit_gate_act_f32, emit_scalar_load_to_f32,
+    emit_branch_unless_vector_aligned, emit_gate_act_f32, emit_round_to_io_f32, emit_scalar_load_to_f32,
     emit_v4_global_store_from_f32, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
@@ -517,7 +517,7 @@ pub fn plan_splitk_gemv_with_facts(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
@@ -1298,7 +1298,7 @@ pub fn plan_splitk_gemv_merge_with_facts(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim { arg: 0, dim: out_n_dim_idx, div: threads, mul: 1 },

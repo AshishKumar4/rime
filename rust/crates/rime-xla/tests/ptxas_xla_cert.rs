@@ -29,8 +29,7 @@ use rime_xla::stage4_gemm::{
     COMPOSITE_SPLITK_GEMV, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_STAGE4_GEMM,
 };
 use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, COMPOSITE_CHAINED_GEMM, COMPOSITE_GEMM_HOOK_EPILOGUE,
-    COMPOSITE_GEMM_HOOK_EPILOGUE_VJP, COMPOSITE_SYRK,
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_CHAINED_GEMM, COMPOSITE_SYRK,
 };
 use rime_xla::stage4_recurrence::{
     COMPOSITE_DEPTHWISE_CONV1D_BWD, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_BWD,
@@ -226,7 +225,16 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
     };
 
-    let CompiledKernelPayload::Cubin(ref cubin) = compiled.payload else {
+    if compiled.launches.len() != 1 {
+        failures.push(format!(
+            "{}: expected 1 launch, got {}",
+            case.label,
+            compiled.launches.len()
+        ));
+        return;
+    }
+    let launch = &compiled.launches[0];
+    let CompiledKernelPayload::Cubin(ref cubin) = launch.payload else {
         failures.push(format!("{}: expected CUBIN payload, got PTX", case.label));
         return;
     };
@@ -234,7 +242,7 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         failures.push(format!("{}: CUBIN missing ELF magic header", case.label));
         return;
     }
-    let Some(metrics) = compiled.metrics else {
+    let Some(metrics) = launch.metrics else {
         failures.push(format!("{}: CUBIN missing KernelMetrics", case.label));
         return;
     };
@@ -245,26 +253,26 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         ));
         return;
     }
-    if compiled.tma_descriptors.len() != case.expect_tma {
+    if launch.tma_descriptors.len() != case.expect_tma {
         failures.push(format!(
             "{}: tma_descriptors len {} != expected {}",
             case.label,
-            compiled.tma_descriptors.len(),
+            launch.tma_descriptors.len(),
             case.expect_tma
         ));
         return;
     }
-    if compiled.use_pdl != case.expect_pdl {
+    if launch.use_pdl != case.expect_pdl {
         failures.push(format!(
             "{}: use_pdl {} != expected {}",
-            case.label, compiled.use_pdl, case.expect_pdl
+            case.label, launch.use_pdl, case.expect_pdl
         ));
         return;
     }
-    if compiled.arg_bindings != case.expect_bindings {
+    if launch.arg_bindings != case.expect_bindings {
         failures.push(format!(
             "{}: arg_bindings {:?} != expected {:?}",
-            case.label, compiled.arg_bindings, case.expect_bindings
+            case.label, launch.arg_bindings, case.expect_bindings
         ));
         return;
     }
@@ -277,113 +285,113 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         _ => None,
     };
     if let Some((expect_grid, expect_smem)) = expected_tc_launch {
-        if compiled.grid_dims != expect_grid {
+        if launch.grid_dims != expect_grid {
             failures.push(format!(
                 "{}: grid_dims {:?} != expected {:?}",
-                case.label, compiled.grid_dims, expect_grid
+                case.label, launch.grid_dims, expect_grid
             ));
             return;
         }
         if let Some(smem) = expect_smem
-            && compiled.shared_memory_bytes != smem
+            && launch.shared_memory_bytes != smem
         {
             failures.push(format!(
                 "{}: shared_memory_bytes {} != expected {}",
-                case.label, compiled.shared_memory_bytes, smem
+                case.label, launch.shared_memory_bytes, smem
             ));
             return;
         }
     }
     match case.label {
         "gemm_s4_nvfp4_b300_tma"
-            if compiled.tma_descriptors[0].element_byte_width != 1
-                || compiled.tma_descriptors[0].box_dims[0] != 128
-                || compiled.tma_descriptors[0].global_dims[0] != 128 =>
+            if launch.tma_descriptors[0].element_byte_width != 1
+                || launch.tma_descriptors[0].box_dims[0] != 128
+                || launch.tma_descriptors[0].global_dims[0] != 128 =>
         {
             failures.push(format!(
                 "{}: unexpected NVFP4 packed-U8 TMA descriptor {:?}",
-                case.label, compiled.tma_descriptors[0]
+                case.label, launch.tma_descriptors[0]
             ));
             return;
         }
         "gemm_nvfp4_2cta_8192x4096x4096_b300"
-            if compiled.cluster_dims != [2, 1, 1]
-                || compiled.tma_descriptors[0].box_dims[..2] != [128, 128]
-                || compiled.tma_descriptors[1].box_dims[..2] != [128, 128]
-                || compiled.shared_memory_bytes < 4 * 32_768 =>
+            if launch.cluster_dims != [2, 1, 1]
+                || launch.tma_descriptors[0].box_dims[..2] != [128, 128]
+                || launch.tma_descriptors[1].box_dims[..2] != [128, 128]
+                || launch.shared_memory_bytes < 4 * 32_768 =>
         {
             failures.push(format!(
                 "{}: expected 2-CTA 256x256x256 >=4-stage NVFP4, got cluster={:?} smem={} tma={:?}",
                 case.label,
-                compiled.cluster_dims,
-                compiled.shared_memory_bytes,
-                compiled.tma_descriptors
+                launch.cluster_dims,
+                launch.shared_memory_bytes,
+                launch.tma_descriptors
             ));
             return;
         }
         "gemm_bf16_dw_8192x320x32768_b300"
-            if compiled.cluster_dims != [2, 1, 1]
-                || compiled.zeroed_output_indices != vec![0]
-                || compiled.tma_descriptors[1].box_dims[1] != 80 =>
+            if launch.cluster_dims != [2, 1, 1]
+                || launch.zeroed_output_indices != vec![0]
+                || launch.tma_descriptors[1].box_dims[1] != 80 =>
         {
             failures.push(format!(
                 "{}: expected 2-CTA 256x160 Split-K zeroed output, got cluster={:?} zeroed={:?} tma1={:?}",
                 case.label,
-                compiled.cluster_dims,
-                compiled.zeroed_output_indices,
-                compiled.tma_descriptors[1]
+                launch.cluster_dims,
+                launch.zeroed_output_indices,
+                launch.tma_descriptors[1]
             ));
             return;
         }
         "gemm_bf16_dw_320x8192x32768_b300"
-            if compiled.cluster_dims != [0, 0, 0]
-                || compiled.tma_descriptors[0].box_dims[1] != 64 =>
+            if launch.cluster_dims != [0, 0, 0]
+                || launch.tma_descriptors[0].box_dims[1] != 64 =>
         {
             failures.push(format!(
                 "{}: expected 1-CTA 64-row exact-divisible tile, got cluster={:?} tma0={:?}",
-                case.label, compiled.cluster_dims, compiled.tma_descriptors[0]
+                case.label, launch.cluster_dims, launch.tma_descriptors[0]
             ));
             return;
         }
         "grouped_gmm_lora_r8_narrow_n_b300"
-            if compiled.tma_descriptors[1].box_dims[1] != 16 =>
+            if launch.tma_descriptors[1].box_dims[1] != 16 =>
         {
             failures.push(format!(
                 "{}: expected narrow N=16 TMA box for r=8 LoRA, got {:?}",
-                case.label, compiled.tma_descriptors[1]
+                case.label, launch.tma_descriptors[1]
             ));
             return;
         }
         "grouped_gmm_lora_r8_narrow_k_b300"
-            if compiled.tma_descriptors[0].box_dims[0] != 16
-                || compiled.tma_descriptors[0].global_dims[0] != 8 =>
+            if launch.tma_descriptors[0].box_dims[0] != 16
+                || launch.tma_descriptors[0].global_dims[0] != 8 =>
         {
             failures.push(format!(
                 "{}: expected narrow K=16 TMA OOB zero-fill box for r=8 LoRA, got {:?}",
-                case.label, compiled.tma_descriptors[0]
+                case.label, launch.tma_descriptors[0]
             ));
             return;
         }
         "grouped_gmm_2cta_b300" | "grouped_tgmm_2cta_b300"
-            if compiled.cluster_dims != [2, 1, 1] =>
+            if launch.cluster_dims != [2, 1, 1] =>
         {
             failures.push(format!(
                 "{}: expected 2-CTA cluster [2, 1, 1], got {:?}",
-                case.label, compiled.cluster_dims
+                case.label, launch.cluster_dims
             ));
             return;
         }
-        "syrk_bf16_b300_tma" if compiled.grid_dims != [2, 2, 1] => {
+        "syrk_bf16_b300_tma" if launch.grid_dims != [2, 2, 1] => {
             failures.push(format!(
                 "{}: expected SYRK grid [2, 2, 1], got {:?}",
-                case.label, compiled.grid_dims
+                case.label, launch.grid_dims
             ));
             return;
         }
-        "batched_gemm_bf16_b300_tma" if compiled.grid_dims != [1, 1, 4] => {
+        "batched_gemm_bf16_b300_tma" if launch.grid_dims != [1, 1, 4] => {
             failures.push(format!(
                 "{}: expected BatchedGemm grid [1, 1, 4], got {:?}",
-                case.label, compiled.grid_dims
+                case.label, launch.grid_dims
             ));
             return;
         }
@@ -394,14 +402,14 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         case.label,
         case.target.sm_major,
         case.target.sm_minor,
-        compiled.entry_symbol,
+        launch.entry_symbol,
         metrics.registers,
         metrics.frame_bytes,
-        compiled.shared_memory_bytes,
-        compiled.grid_dims,
-        compiled.tma_descriptors.len(),
-        compiled.use_pdl,
-        compiled.arg_bindings.len(),
+        launch.shared_memory_bytes,
+        launch.grid_dims,
+        launch.tma_descriptors.len(),
+        launch.use_pdl,
+        launch.arg_bindings.len(),
         cubin.len(),
     );
 }
@@ -2403,7 +2411,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
         },
         // Stage 5.4 Gaps #1-#4: NVFP4 packed-U8 TMA, quantized MXFP8/NVFP4 decode GEMV,
-        // 2-CTA grouped_gmm/grouped_tgmm, gemm_hook_epilogue+VJP, SYRK, Chained QKV, Batched GEMM.
+        // 2-CTA grouped_gmm/grouped_tgmm, SYRK, Chained QKV, Batched GEMM.
         CertCase {
             label: "gemm_s4_nvfp4_b300_tma",
             composite: COMPOSITE_STAGE4_GEMM,
@@ -2555,76 +2563,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(128),
                 ScalarU32(1024),
                 ScalarU32(1024),
-            ],
-        },
-        CertCase {
-            label: "gemm_hook_epilogue_b300",
-            composite: COMPOSITE_GEMM_HOOK_EPILOGUE,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[128]),
-                tensor(Dtype::Bf16, &[64, 128]),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[64, 128])],
-            attrs: vec![
-                (
-                    "ops".into(),
-                    AttrValue::Str("gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16".into()),
-                ),
-                ("uses_pdl".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: true,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(64),
-                ScalarU32(128),
-            ],
-        },
-        CertCase {
-            label: "gemm_hook_epilogue_vjp_b300",
-            composite: COMPOSITE_GEMM_HOOK_EPILOGUE_VJP,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::Bf16, &[64, 128]),
-                tensor(Dtype::F32, &[128]),
-                tensor(Dtype::Bf16, &[64, 128]),
-            ],
-            results: vec![
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[64, 128]),
-            ],
-            attrs: vec![
-                (
-                    "ops".into(),
-                    AttrValue::Str("gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16".into()),
-                ),
-                ("uses_pdl".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: true,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Res(0),
-                Res(1),
-                ScalarU32(64),
-                ScalarU32(128),
             ],
         },
         CertCase {
@@ -3484,6 +3422,396 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(2),
                 ScalarU32(2),
                 ScalarU32(4),
+            ],
+        },
+        CertCase {
+            label: "recurrence_step_staged_gdn_verify_last_b300",
+            composite: "rime.recurrence_step_staged",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 1024]),
+                tensor(Dtype::Bf16, &[2, 3, 1024]),
+                tensor(Dtype::Bf16, &[1024, 4]),
+                tensor(Dtype::Bf16, &[1024]),
+                tensor(Dtype::Bf16, &[2, 4, 128, 128]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::S32, &[2, 4]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::Bf16, &[128]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::Bf16, &[2, 4, 128, 128]),
+                tensor(Dtype::Bf16, &[2, 3, 1024]),
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+                ("conv_width".into(), AttrValue::I64(4)),
+                ("conv_order".into(), AttrValue::Str("vqk".into())),
+                ("key_heads".into(), AttrValue::I64(2)),
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_active".into(), AttrValue::Bool(true)),
+                ("qk_l2norm".into(), AttrValue::Bool(true)),
+                ("has_gated_rmsnorm".into(), AttrValue::Bool(true)),
+                ("stochastic_bf16_state".into(), AttrValue::Bool(true)),
+                ("last_only".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Operand(7),
+                Operand(8),
+                Operand(9),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(2),
+                ScalarU32(4),
+            ],
+        },
+        CertCase {
+            label: "recurrence_step_staged_gdn_fold_b300",
+            composite: "rime.recurrence_step_staged",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 1024]),
+                tensor(Dtype::Bf16, &[2, 3, 1024]),
+                tensor(Dtype::Bf16, &[1024, 4]),
+                tensor(Dtype::Bf16, &[1024]),
+                tensor(Dtype::Bf16, &[2, 4, 128, 128]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::S32, &[2, 4]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4, 128, 128]),
+                tensor(Dtype::Bf16, &[2, 3, 1024]),
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+                ("conv_width".into(), AttrValue::I64(4)),
+                ("conv_order".into(), AttrValue::Str("vqk".into())),
+                ("key_heads".into(), AttrValue::I64(2)),
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_active".into(), AttrValue::Bool(true)),
+                ("qk_l2norm".into(), AttrValue::Bool(true)),
+                ("stochastic_bf16_state".into(), AttrValue::Bool(true)),
+                ("last_only".into(), AttrValue::Bool(true)),
+                ("has_output".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Operand(7),
+                Res(0),
+                Res(1),
+                ScalarU32(2),
+                ScalarU32(4),
+            ],
+        },
+        CertCase {
+            label: "recurrence_step_staged_mamba2_b300",
+            composite: "rime.recurrence_step_staged",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 512]),
+                tensor(Dtype::Bf16, &[2, 3, 512]),
+                tensor(Dtype::Bf16, &[512, 4]),
+                tensor(Dtype::Bf16, &[512]),
+                tensor(Dtype::F32, &[2, 4, 128, 64]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::F32, &[4]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),
+                tensor(Dtype::Bf16, &[64]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),
+                tensor(Dtype::F32, &[4, 2, 4, 128, 64]),
+                tensor(Dtype::Bf16, &[4, 2, 3, 512]),
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+                ("conv_width".into(), AttrValue::I64(4)),
+                ("conv_order".into(), AttrValue::Str("vkq".into())),
+                ("key_heads".into(), AttrValue::I64(1)),
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_skip".into(), AttrValue::Bool(true)),
+                ("has_write_gate".into(), AttrValue::Bool(true)),
+                ("has_gated_rmsnorm".into(), AttrValue::Bool(true)),
+                ("gate_first".into(), AttrValue::Bool(true)),
+                ("norm_rounded".into(), AttrValue::Bool(true)),
+                ("norm_eps".into(), AttrValue::F64(1e-5)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Operand(7),
+                Operand(8),
+                Operand(9),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(2),
+                ScalarU32(4),
+            ],
+        },
+        CertCase {
+            label: "recurrence_step_staged_rwkv6_b300",
+            composite: "rime.recurrence_step_staged",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),
+                tensor(Dtype::F32, &[2, 4, 64, 64]),
+                tensor(Dtype::F32, &[2, 4, 4, 64]),
+                tensor(Dtype::F32, &[4, 64]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[2, 4, 4, 64]),
+                tensor(Dtype::F32, &[4, 2, 4, 64, 64]),
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_key_dim".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+                ("readout".into(), AttrValue::Str("before".into())),
+                ("has_own".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Res(0),
+                Res(1),
+                ScalarU32(2),
+                ScalarU32(4),
+            ],
+        },
+        CertCase {
+            label: "recurrence_step_staged_kda_b300",
+            composite: "rime.recurrence_step_staged",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::Bf16, &[2, 4, 128, 128]),
+                tensor(Dtype::F32, &[2, 4, 4, 128]),
+                tensor(Dtype::F32, &[2, 4, 4]),
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::F32, &[128]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),
+                tensor(Dtype::Bf16, &[4, 2, 4, 128, 128]),
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_key_dim".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+                ("qk_l2norm".into(), AttrValue::Bool(true)),
+                ("has_gated_rmsnorm".into(), AttrValue::Bool(true)),
+                ("gate_activation".into(), AttrValue::Str("sigmoid".into())),
+                ("stochastic_bf16_state".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Operand(7),
+                Res(0),
+                Res(1),
+                ScalarU32(2),
+                ScalarU32(4),
+            ],
+        },
+        CertCase {
+            label: "depthwise_conv1d_fwd_gdn_pieces_packed_b300",
+            composite: "rime.depthwise_conv1d_fwd",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4096, 8192]),
+                tensor(Dtype::F32, &[8192, 4]),
+                tensor(Dtype::S32, &[2, 4096]),
+                tensor(Dtype::S32, &[2, 4096]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4096, 2048]),
+                tensor(Dtype::Bf16, &[2, 4096, 2048]),
+                tensor(Dtype::Bf16, &[2, 4096, 4096]),
+            ],
+            attrs: vec![
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_valid".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+                ("piece_heads".into(), AttrValue::I64List(vec![128, 128, 0])),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(2),
+                ScalarU32(4096),
+                ScalarU32(8192),
+            ],
+        },
+        CertCase {
+            label: "depthwise_conv1d_fwd_engram_10tap_packed_b300",
+            composite: "rime.depthwise_conv1d_fwd",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 8192, 8192]),
+                tensor(Dtype::F32, &[8192, 10]),
+                tensor(Dtype::F32, &[8192]),
+                tensor(Dtype::S32, &[2, 8192]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 8192, 8192]),
+            ],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(2),
+                ScalarU32(8192),
+                ScalarU32(8192),
+            ],
+        },
+        CertCase {
+            label: "depthwise_conv1d_fwd_decode_state_b300",
+            composite: "rime.depthwise_conv1d_fwd",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 1, 8192]),
+                tensor(Dtype::F32, &[8192, 4]),
+                tensor(Dtype::Bf16, &[64, 3, 8192]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 1, 8192]),
+                tensor(Dtype::Bf16, &[64, 3, 8192]),
+            ],
+            attrs: vec![
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_state_in".into(), AttrValue::Bool(true)),
+                ("has_state_out".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                Res(1),
+                ScalarU32(64),
+                ScalarU32(1),
+                ScalarU32(8192),
+            ],
+        },
+        CertCase {
+            label: "depthwise_conv1d_fwd_long_filter_streamed_b300",
+            composite: "rime.depthwise_conv1d_fwd",
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 512, 256]),
+                tensor(Dtype::F32, &[256, 128]),
+                tensor(Dtype::Bf16, &[2, 127, 256]),
+                tensor(Dtype::S32, &[2, 512]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 512, 256]),
+                tensor(Dtype::Bf16, &[2, 127, 256]),
+            ],
+            attrs: vec![
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_state_in".into(), AttrValue::Bool(true)),
+                ("has_state_out".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                Res(1),
+                ScalarU32(2),
+                ScalarU32(512),
+                ScalarU32(256),
             ],
         },
     ];

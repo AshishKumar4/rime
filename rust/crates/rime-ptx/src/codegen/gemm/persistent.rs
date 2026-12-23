@@ -14,11 +14,12 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
+use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Read, Role, epilogue_element};
+use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
-    emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
-    emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
+    emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
@@ -30,7 +31,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::ring::{
     build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
 };
-use crate::codegen::gemm::staging::{FETCH_LANES, Staging, stage_atom_bytes, stage_lbo_sbo};
+use crate::codegen::gemm::staging::{Coords, FETCH_LANES, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
@@ -214,6 +215,7 @@ fn build_stage4_gemm_abi_and_params(
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     b_kn_swz: Option<SwizzleMode>,
+    hooks: Hooks<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let req = spec.req;
     let b_n_dim: u8 = if spec.b_kn { 1 } else { 0 };
@@ -292,18 +294,21 @@ fn build_stage4_gemm_abi_and_params(
     } else {
         [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, d_any]
     };
+    // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
+    let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| mma_dtype_mask(read.stored));
+    let b_same_as_a = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
     let mut arg_specs = vec![
         FormalBufferSpec {
-            dtype_mask: in_mask,
+            dtype_mask: read_mask(hooks.a),
             rank: Some(2),
             dims: [d_any, k_dim_rule, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
-            dtype_mask: in_mask,
+            dtype_mask: read_mask(hooks.b),
             rank: Some(2),
             dims: b_dims,
-            same_dtype_as_arg: Some(0),
+            same_dtype_as_arg: b_same_as_a,
         },
     ];
 
@@ -493,6 +498,29 @@ fn build_stage4_gemm_abi_and_params(
         param_roles.push(FormalParamRole::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
+    let mut declared = Declared {
+        params: &mut params,
+        param_roles: &mut param_roles,
+        scalar_rules: &mut scalar_rules,
+        arg_specs: &mut arg_specs,
+        ret_specs: &mut ret_specs,
+    };
+    let groups = DimConstraint::Fixed(1);
+    if let Some(hooked) = hooks.epilogue() {
+        // The element program's sides and further outputs over the output's `[M, N_out]`.
+        let cols = Extent { arg: 1, dim: b_n_dim, div: if is_swiglu { 2 } else { 1 } };
+        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
+    }
+    // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`).
+    if let Some(read) = hooks.a {
+        let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
+        Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
+    }
+    if let Some(read) = hooks.b {
+        let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(1, 1 - b_n_dim), groups };
+        Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
+    }
+
 
     // CLC dynamic work-stealing requires the full 2D tile grid so `try_cancel` steals pending tiles;
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
@@ -530,6 +558,7 @@ fn build_stage4_gemm_abi_and_params(
         scalar_rules,
         arg_specs,
         ret_specs,
+        scratch_specs: Vec::new(),
         allowed_aliases,
         zeroed_ret_indices,
         required_block: [plan.threads_per_block, 1, 1],
@@ -541,6 +570,8 @@ fn build_stage4_gemm_abi_and_params(
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
+    // Its tables' counts as the wire carries them, past which no plan stands (a program's many sides).
+    abi.validate_wire_counts().map_err(|_| GemmPlanError::InvalidDimensions)?;
     Ok((params, abi))
 }
 
@@ -552,16 +583,10 @@ fn build_stage4_blackwell_tcgen05(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    build_ws_tcgen05_dense_kernel(
-        spec,
-        plan,
-        b_kn_swz,
-        dense_split_k,
-        kernel_name,
-        params,
-    )
+    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, kernel_name, params, hooks)
 }
 
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
@@ -572,7 +597,9 @@ fn build_stage4_hopper_wgmma(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
+    let hooked = hooks.epilogue();
     let req = spec.req;
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
@@ -599,19 +626,21 @@ fn build_stage4_hopper_wgmma(
         tx_bytes > 0,
         a_bytes + b_bytes + scale_bytes,
     );
+    // Operands read through programs (`hooked::Read`): A's rows span M, B's its N.
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, spec.req.accurate);
     if !a_uses_tma {
         let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-        staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A");
+        staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A", a_read);
     }
     if !b_uses_tma && spec.b_kn {
-        staging.add_n_minor("%rd_b", plan.tile_n, is_swiglu, a_bytes, b_kn_swz, plan.swizzle);
+        staging.add_n_minor("%rd_b", plan.tile_n, is_swiglu, a_bytes, b_kn_swz, plan.swizzle, b_read);
     } else if !b_uses_tma {
         let rows = if is_swiglu {
             TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n: plan.tile_n }
         } else {
             TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
         };
-        staging.add_k_minor("%rd_b", rows, plan.tile_n, a_bytes, plan.swizzle, "B");
+        staging.add_k_minor("%rd_b", rows, plan.tile_n, a_bytes, plan.swizzle, "B", b_read);
     }
     let staging = staging;
     let k_minor_desc = |rows: u32| {
@@ -676,6 +705,7 @@ fn build_stage4_hopper_wgmma(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -869,7 +899,7 @@ fn build_stage4_hopper_wgmma(
         body.push("L_PROD_SETTLE:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         walk(&mut body, "SETTLE", true, &|body| {
-            staging.emit_settle(body, "%r_sbase", "%r_tid");
+            staging.emit_settle(body, "%r_sbase", "%r_tid", Some(Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" }));
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
         });
     }
@@ -1111,16 +1141,18 @@ fn build_stage4_hopper_wgmma(
                     );
                     body.push(format!("L_HSWSC_{g}_{sub}:"));
                 }
-                emit_gated_pair_f32(
-                    &mut body,
-                    req.epilogue,
-                    req.output_dtype,
-                    &gr,
-                    &ur,
-                    &gr,
-                    spec.round_pre_act,
-                    req.accurate,
-                );
+                if hooked.is_none() {
+                    emit_gated_pair_f32(
+                        &mut body,
+                        req.epilogue,
+                        req.output_dtype,
+                        &gr,
+                        &ur,
+                        &gr,
+                        spec.round_pre_act,
+                        req.accurate,
+                    );
+                }
             }
         }
     }
@@ -1139,17 +1171,19 @@ fn build_stage4_hopper_wgmma(
                 r1_regs.push(format!("%f{}", br + 2));
                 r1_regs.push(format!("%f{}", br + 3));
             }
-            if !is_swiglu
-                && (!matches!(req.epilogue, GemmEpilogue::Plain)
-                    || spec.epilogue_scales.has_input_scales())
+            if hooked.is_some()
+                || (!is_swiglu
+                    && (!matches!(req.epilogue, GemmEpilogue::Plain)
+                        || spec.epilogue_scales.has_input_scales()))
             {
-                for (row_reg, rok, regs, rtag) in [
-                    ("%r_gr0", "%p_r0_ok", &r0_regs, "r0"),
-                    ("%r_gr1", "%p_r1_ok", &r1_regs, "r1"),
+                for (row_reg, rok, regs, rtag, roff) in [
+                    ("%r_gr0", "%p_r0_ok", &r0_regs, "r0", 0u32),
+                    ("%r_gr1", "%p_r1_ok", &r1_regs, "r1", 2u32),
                 ] {
                     for sg in 0..4usize {
                         for sub in 0..2usize {
                             let reg = &regs[sg * 2 + sub];
+                            let up = format!("%f{}", (blk * 4 + sg as u32) * 4 + roff + sub as u32 + eff_groups * 4);
                             let coff = sg * 8 + sub;
                             body.push("add.u32 %r_gcol, %r_bcol_ep, %r_pr;".into());
                             if coff > 0 {
@@ -1158,22 +1192,21 @@ fn build_stage4_hopper_wgmma(
                             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                             body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                             body.push(format!("@!%p_store bra L_HMQE_{blk}_{rtag}_{sg}_{sub};"));
-                            emit_apply_epilogue_input_scales_f32(
-                                &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                            if !is_swiglu {
+                                emit_apply_epilogue_input_scales_f32(
+                                    &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                                );
+                            }
+                            let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
+                            let element =
+                                Element { row: row_reg, col: "%r_gcol", stored: row_reg, group: None, rows: "%r_M", cols: "%r_ldo" };
+                            let out = epilogue_element(
+                                &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
+                                res_ptr, None,
                             );
-                            emit_epilogue_elem_f32(
-                                &mut body,
-                                reg,
-                                req.epilogue,
-                                req.output_dtype,
-                                req.accurate,
-                                bias_ptr,
-                                res_ptr,
-                                None,
-                                row_reg,
-                                "%r_gcol",
-                                "%r_ldo",
-                            );
+                            if out != *reg {
+                                body.push(format!("mov.f32 {reg}, {out};"));
+                            }
                             body.push(format!("L_HMQE_{blk}_{rtag}_{sg}_{sub}:"));
                         }
                     }
@@ -1220,6 +1253,7 @@ fn build_stage4_hopper_wgmma(
                 ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HE3_{g}")),
             ] {
                 let reg = format!("%f{reg_i}");
+                let up = format!("%f{}", reg_i + eff_groups * 4);
                 body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
@@ -1228,21 +1262,18 @@ fn build_stage4_hopper_wgmma(
                     emit_apply_epilogue_input_scales_f32(
                         &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                     );
-                    emit_epilogue_elem_f32(
-                        &mut body,
-                        &reg,
-                        req.epilogue,
-                        req.output_dtype,
-                        req.accurate,
-                        bias_ptr,
-                        res_ptr,
-                        acc_in_ptr,
-                        row_reg,
-                        "%r_gcol",
-                        "%r_ldo",
-                    );
                 }
-                emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
+                let out = if is_swiglu && hooked.is_none() {
+                    reg
+                } else {
+                    let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
+                    let element = Element { row: row_reg, col: "%r_gcol", stored: row_reg, group: None, rows: "%r_M", cols: "%r_ldo" };
+                    epilogue_element(
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr, res_ptr,
+                        acc_in_ptr,
+                    )
+                };
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
             }
         }
@@ -1340,7 +1371,9 @@ fn build_stage4_mma_sync(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
+    let hooked = hooks.epilogue();
     let uses_tma = plan.uses_tma;
     let req = spec.req;
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
@@ -1413,6 +1446,7 @@ fn build_stage4_mma_sync(
     }
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -1911,16 +1945,18 @@ fn build_stage4_mma_sync(
                         );
                         body.push(format!("L_MSWSC_{mi}_{ni}_{sub}:"));
                     }
-                    emit_gated_pair_f32(
-                        &mut body,
-                        req.epilogue,
-                        req.output_dtype,
-                        &gr,
-                        &ur,
-                        &gr,
-                        spec.round_pre_act,
-                        req.accurate,
-                    );
+                    if hooked.is_none() {
+                        emit_gated_pair_f32(
+                            &mut body,
+                            req.epilogue,
+                            req.output_dtype,
+                            &gr,
+                            &ur,
+                            &gr,
+                            spec.round_pre_act,
+                            req.accurate,
+                        );
+                    }
                 }
             }
         }
@@ -1940,17 +1976,20 @@ fn build_stage4_mma_sync(
                     r1_regs.push(format!("%f{}", fb + 2));
                     r1_regs.push(format!("%f{}", fb + 3));
                 }
-                if !is_swiglu
-                    && (!matches!(req.epilogue, GemmEpilogue::Plain)
-                        || spec.epilogue_scales.has_input_scales())
+                if hooked.is_some()
+                    || (!is_swiglu
+                        && (!matches!(req.epilogue, GemmEpilogue::Plain)
+                            || spec.epilogue_scales.has_input_scales()))
                 {
-                    for (row_reg, rok, regs, rtag) in [
-                        ("%r_gr0", "%p_r0_ok", &r0_regs, "r0"),
-                        ("%r_gr1", "%p_r1_ok", &r1_regs, "r1"),
+                    for (row_reg, rok, regs, rtag, roff) in [
+                        ("%r_gr0", "%p_r0_ok", &r0_regs, "r0", 0u32),
+                        ("%r_gr1", "%p_r1_ok", &r1_regs, "r1", 2u32),
                     ] {
                         for sg in 0..(group_span as usize) {
                             for sub in 0..2usize {
                                 let reg = &regs[sg * 2 + sub];
+                                let ni = blk * group_span + sg as u32;
+                                let up = format!("%f{}", (mi * n_atoms + ni + eff_atoms) * 4 + roff + sub as u32);
                                 let coff = sg * 8 + sub;
                                 body.push("add.u32 %r_gcol, %r_bcol_ep, %r_pr;".into());
                                 if coff > 0 {
@@ -1959,22 +1998,21 @@ fn build_stage4_mma_sync(
                                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                                 body.push(format!("@!%p_store bra L_MMQE_{mi}_{blk}_{rtag}_{sg}_{sub};"));
-                                emit_apply_epilogue_input_scales_f32(
-                                    &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                                if !is_swiglu {
+                                    emit_apply_epilogue_input_scales_f32(
+                                        &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                                    );
+                                }
+                                let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
+                                let element =
+                                    Element { row: row_reg, col: "%r_gcol", stored: row_reg, group: None, rows: "%r_M", cols: "%r_ldo" };
+                                let out = epilogue_element(
+                                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
+                                    res_ptr, None,
                                 );
-                                emit_epilogue_elem_f32(
-                                    &mut body,
-                                    reg,
-                                    req.epilogue,
-                                    req.output_dtype,
-                                    req.accurate,
-                                    bias_ptr,
-                                    res_ptr,
-                                    None,
-                                    row_reg,
-                                    "%r_gcol",
-                                    "%r_ldo",
-                                );
+                                if out != *reg {
+                                    body.push(format!("mov.f32 {reg}, {out};"));
+                                }
                                 body.push(format!("L_MMQE_{mi}_{blk}_{rtag}_{sg}_{sub}:"));
                             }
                         }
@@ -2022,6 +2060,7 @@ fn build_stage4_mma_sync(
                 ("%r_gr1", "%p_r1_ok", fb + 3, ni * 8 + 1, format!("L_ME3_{mi}_{ni}")),
             ] {
                 let reg = format!("%f{ri}");
+                let up = format!("%f{}", ri + eff_atoms * 4);
                 body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
@@ -2030,21 +2069,18 @@ fn build_stage4_mma_sync(
                     emit_apply_epilogue_input_scales_f32(
                         &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                     );
-                    emit_epilogue_elem_f32(
-                        &mut body,
-                        &reg,
-                        req.epilogue,
-                        req.output_dtype,
-                        req.accurate,
-                        bias_ptr,
-                        res_ptr,
-                        acc_in_ptr,
-                        rreg,
-                        "%r_gcol",
-                        "%r_ldo",
-                    );
                 }
-                emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                let out = if is_swiglu && hooked.is_none() {
+                    reg
+                } else {
+                    let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
+                    let element = Element { row: rreg, col: "%r_gcol", stored: rreg, group: None, rows: "%r_M", cols: "%r_ldo" };
+                    epilogue_element(
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr, res_ptr,
+                        acc_in_ptr,
+                    )
+                };
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
             }
         }
@@ -2245,6 +2281,28 @@ pub fn plan_stage4_gemm_with_facts(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    plan_stage4_gemm_hooked(spec, facts, Hooks::default())
+}
+
+/// The spec a dense GEMM running `hooks` is planned and built for: an epilogue's program reads each element's
+/// whole sum, so its kernel takes K in one pass (`requested_splits = 1`).
+fn hooked_spec(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> Stage4GemmSpec {
+    match hooks.epilogue {
+        Some(_) => Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec },
+        None => spec,
+    }
+}
+
+/// Plans a Stage 4 dense GEMM kernel running `hooks` (`gemm::hooked`) without emitting PTX: an epilogue's
+/// program at each element of the output, its lanes the accumulator or a gated pair's gate and up, in place
+/// of the fused epilogue the request names; an operand's at each element of A or B as threads stage it.
+pub fn plan_stage4_gemm_hooked(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    hooks.admitted(spec.req, spec.round_pre_act, facts)?;
+    let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -2264,7 +2322,7 @@ pub fn plan_stage4_gemm_with_facts(
     if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act) {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
     let exec_family = plan.exec_family();
     if matches!(
         exec_family,
@@ -2274,14 +2332,16 @@ pub fn plan_stage4_gemm_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    hooks.read_on(exec_family, !spec.b_kn || b_kn_swz.is_some())?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
     } else {
         String::new()
     };
+    let hook_tag = hooks.tag();
     let kernel_name = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -2300,11 +2360,12 @@ pub fn plan_stage4_gemm_with_facts(
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
         if spec.req.uses_pdl { "_pdl" } else { "" },
+        hook_tag,
         arch,
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz)?;
+    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks)?;
     Ok(PlannedGemmKernel {
         target_sm: spec.target_sm,
         isa_plan,
@@ -2325,27 +2386,30 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    let planned = plan_stage4_gemm_with_facts(spec, facts)?;
+    emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default())
+}
+
+/// Emits a Stage 4 dense GEMM kernel running `hooks`, as `plan_stage4_gemm_hooked` plans it.
+pub fn emit_stage4_gemm_ptx_hooked(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_stage4_gemm_hooked(spec, facts, hooks)?;
+    let spec = hooked_spec(spec, hooks);
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
     let kernel = match planned.exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_stage4_blackwell_tcgen05(
-            spec,
-            plan,
-            planned.b_kn_swz,
-            planned.kernel_name,
-            planned.params,
-        ),
-        NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
-            spec,
-            plan,
-            planned.b_kn_swz,
-            planned.kernel_name,
-            planned.params,
-        ),
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hooks)
+        }
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, kernel_name, params, hooks)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_stage4_mma_sync(spec, plan, planned.kernel_name, planned.params)
+            build_stage4_mma_sync(spec, plan, kernel_name, params, hooks)
         }
     };
     certify_kernel(

@@ -1,0 +1,75 @@
+//! What Rime quotes a launch plan at: Rime's analytic price, calibrated on GPU receipts, and never less than the
+//! physics bound of the same launches (`#![forbid(unsafe_code)]`).
+//!
+//! The calibration is `tools/fit_calibrator.py`'s fit, with a within-group ranking loss, of the receipts it names.
+
+use std::sync::OnceLock;
+
+use crate::bounds::{BoundsError, ResidualCalibrator};
+use crate::TargetSm;
+use crate::catalog::{default_sku, pinned_facts_for};
+use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
+
+/// The calibration Rime ships.
+pub fn shipped() -> &'static ResidualCalibrator {
+    static SHIPPED: OnceLock<ResidualCalibrator> = OnceLock::new();
+    SHIPPED.get_or_init(|| {
+        ResidualCalibrator::from_bytes(include_bytes!("../data/residual_calibrator.bin"))
+            .expect("the shipped calibration is one Rime reads")
+    })
+}
+
+/// The SKU the catalog prices `sm` as, which the calibration and the physics bound name.
+pub fn sku_of(sm: TargetSm) -> Option<&'static str> {
+    sm.catalog_generation().and_then(default_sku)
+}
+
+/// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
+/// the residual the calibration predicts from the launches, and never less than their physics bound. A SKU that
+/// `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.
+pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
+    if pinned_facts_for(sku).is_none() {
+        return Ok(analytic);
+    }
+    let (physics, features) = extract_residual_features(sku, launches, Some(analytic), None)?;
+    let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
+    Ok(estimate.mu_seconds.max(physics))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::work::Work;
+
+    /// On every SKU the calibration names, a quote is finite and never less than the physics bound of its launches.
+    #[test]
+    fn quotes_are_no_less_than_physics() {
+        let work = Work { device_bytes: 1e9, flops: 1e12, kernels: 1.0, ..Work::default() };
+        let launch = LaunchFeatureInput { work, programs: 1024, resident: 2, warps: 8.0, live_regs: 0.0, shared_bytes_cta: 65536 };
+        for sku in shipped().sku_cells().keys() {
+            let launches = std::slice::from_ref(&launch);
+            let (physics, _) = extract_residual_features(sku, launches, Some(1e-3), None).expect("its facts");
+            let quoted = quote(sku, "gemm", launches, 1e-3).expect("a quote");
+            assert!(quoted.is_finite() && quoted >= physics, "{sku}: {quoted} < {physics}");
+        }
+    }
+
+    /// Where the calibration has learnt a cell, what launches are like moves their quote, and not only their price.
+    #[test]
+    fn a_learnt_cell_quotes_launches_by_what_they_are_like() {
+        assert!(shipped().gbdt_active_for(Some("b200"), Some("gemm")));
+        let work = Work { device_bytes: 4e8, flops: 4e12, kernels: 1.0, ..Work::default() };
+        let launch = |programs, resident| LaunchFeatureInput {
+            work: work.clone(),
+            programs,
+            resident,
+            warps: 4.0,
+            live_regs: 0.0,
+            shared_bytes_cta: 1 << 17,
+        };
+        // Well above either launch's physics bound, so that only the learnt residual tells them apart.
+        let analytic = 2e-2;
+        let [whole, tailed] = [launch(148, 1), launch(149, 1)].map(|launch| quote("b200", "gemm", &[launch], analytic).expect("a quote"));
+        assert!(whole != tailed && whole > 0.0, "{whole} {tailed}");
+    }
+}

@@ -96,10 +96,15 @@ pub fn certify_kernel<P>(
     kernel: PtxKernel,
     mut formal_abi: FormalKernelAbi,
 ) -> Result<GeneratedKernel, EmitError<P>> {
+    // The registers its element programs write (`hooks::emit`), declared beside its own.
+    let kernel = crate::codegen::hooks::emit::declared(kernel).map_err(EmitError::<P>::Internal)?;
     // As much as any instruction moves, until the audit says what is enough.
     let anywhere = |buffers: usize| vec![16; buffers];
-    formal_abi.starts =
-        BufferStarts { args: anywhere(formal_abi.arg_specs.len()), rets: anywhere(formal_abi.ret_specs.len()) };
+    formal_abi.starts = BufferStarts {
+        args: anywhere(formal_abi.arg_specs.len()),
+        rets: anywhere(formal_abi.ret_specs.len()),
+        scratches: anywhere(formal_abi.scratch_specs.len()),
+    };
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
     let module = PtxModule {

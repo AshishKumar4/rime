@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -29,6 +30,21 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_SCRIPT = ROOT / "rust" / "packaging" / "release.py"
 EXPORT_SCRIPT = ROOT / "rust" / "packaging" / "export_standalone.py"
+
+
+def _required_c_abi_symbols() -> tuple[str, ...]:
+    spec = importlib.util.spec_from_file_location("_rime_release_mod_test", RELEASE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        return tuple(sorted(mod._REQUIRED_C_ABI_SYMBOLS))
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+_C_ABI_SYMBOLS: tuple[str, ...] = _required_c_abi_symbols()
 
 
 def _live_extension_path(tmp_path: Path) -> Path:
@@ -216,15 +232,12 @@ def _build_synthetic_elf64_cdylib(
     *,
     e_machine: int = 62,
     soname: bytes = b"librime_xla.so",
-    syms: tuple[bytes, ...] = (
-        b"rime_xla_abi_version",
-        b"rime_xla_plan_region",
-        b"rime_xla_compile_kernel",
-        b"rime_xla_free_buf",
-    ),
+    syms: tuple[bytes, ...] | None = None,
 ) -> bytes:
     """Builds a minimal ELF64 `ET_DYN` shared object with `.text`, `.dynstr`, `.dynsym`, and
     `.dynamic` (`DT_SONAME`), exercising `verify_xla_cdylib` across host platforms."""
+    if syms is None:
+        syms = tuple(s.encode("ascii") for s in _C_ABI_SYMBOLS)
     dynstr = bytearray(b"\x00")
     soname_off = len(dynstr)
     dynstr.extend(soname + b"\x00")
@@ -590,12 +603,7 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
 
     # Pure-Python `.a` verifier must require real callable text/function exports on BOTH Mach-O
     # and ELF64 archives, accept empty symbol-less Rust CGUs, and reject data-section symbols.
-    mac_syms = (
-        b"_rime_xla_abi_version",
-        b"_rime_xla_plan_region",
-        b"_rime_xla_compile_kernel",
-        b"_rime_xla_free_buf",
-    )
+    mac_syms = tuple(f"_{s}".encode("ascii") for s in _C_ABI_SYMBOLS)
     good_mac_ar = tmp_path / "good_mac.a"
     good_mac_ar.write_bytes(
         b"!<arch>\n"
@@ -632,12 +640,7 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
         )
         assert rc_mar != 0
 
-    elf_names = (
-        b"rime_xla_abi_version",
-        b"rime_xla_plan_region",
-        b"rime_xla_compile_kernel",
-        b"rime_xla_free_buf",
-    )
+    elf_names = tuple(s.encode("ascii") for s in _C_ABI_SYMBOLS)
     good_elf_ar = tmp_path / "good_elf.a"
     good_elf_ar.write_bytes(
         b"!<arch>\n"
@@ -843,6 +846,10 @@ def _build_bad_abi_stub_archive(scratch: Path) -> Path:
         "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
         "int32_t rime_xla_compile_kernel(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
         "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
+        "int32_t rime_xla_cubin_cache_get(const uint8_t* a, size_t b, void* c, void* d) "
+        "{ (void)a;(void)b;(void)c;(void)d; return 2; }\n"
+        "int32_t rime_xla_cubin_cache_put(const uint8_t* a, size_t b, void* c, void* d) "
+        "{ (void)a;(void)b;(void)c;(void)d; return 2; }\n"
         "void rime_xla_free_buf(uint8_t* p, size_t n) { (void)p; (void)n; }\n",
         encoding="utf-8",
     )
@@ -861,6 +868,13 @@ def test_rime_xla_bzlmod_archive_packages_and_links_cleanly(tmp_path: Path) -> N
         )
         assert rc_win != 0 and "targets Unix staticlibs" in err_win
         return
+    header_text = (ROOT / "rust" / "crates" / "rime-xla" / "include" / "rime_xla.h").read_text(
+        encoding="utf-8"
+    )
+    header_syms = tuple(
+        sorted(re.findall(r"^(?:uint32_t|int32_t|void)\s+(rime_xla_[a-z0-9_]+)\s*\(", header_text, re.M))
+    )
+    assert header_syms == _C_ABI_SYMBOLS
     _, a1, _ = _run_release(
         "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a1"), "--smoke-link"
     )

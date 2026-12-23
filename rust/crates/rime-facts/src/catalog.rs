@@ -2433,28 +2433,35 @@ pub fn target_by_sku(sku_id: &str, isa: &str) -> Result<TargetSpec, FactsError> 
     target_with_deps_by_sku(sku_id, isa).map(|t| t.spec)
 }
 
+/// The SKU, and its ISA, that the catalog prices each generation as.
+const DEFAULT_SKUS: &[(&str, &str, &str)] = &[
+    ("sm75", "t4", "sm_75"),
+    ("sm80", "a100-40", "sm_80"),
+    ("sm86", "a10", "sm_86"),
+    ("sm89", "l4", "sm_89"),
+    ("sm90", "h100", "sm_90a"),
+    ("sm100", "b200", "sm_100a"),
+    ("sm103", "b300", "sm_103a"),
+    ("sm120", "rtxpro6000", "sm_120a"),
+    ("v2", "v2", "v2"),
+    ("v3", "v3", "v3"),
+    ("v4", "v4", "v4"),
+    ("v5e", "v5e", "v5e"),
+    ("v5p", "v5p", "v5p"),
+    ("v6e", "v6e", "v6e"),
+    ("tpu7x", "tpu7x", "tpu7x"),
+];
+
+/// The SKU the catalog prices `generation` as (`target_by_generation`).
+pub fn default_sku(generation: &str) -> Option<&'static str> {
+    DEFAULT_SKUS.iter().find(|(own, ..)| *own == generation).map(|(_, sku, _)| *sku)
+}
+
 /// Generation-indexed catalog targets paired with projection-bound provenance dependencies.
 pub fn catalog_targets_with_deps() -> Vec<(String, CatalogTarget)> {
     let skus = catalog_skus_with_deps();
-    let defaults: &[(&str, &str, &str)] = &[
-        ("sm75", "t4", "sm_75"),
-        ("sm80", "a100-40", "sm_80"),
-        ("sm86", "a10", "sm_86"),
-        ("sm89", "l4", "sm_89"),
-        ("sm90", "h100", "sm_90a"),
-        ("sm100", "b200", "sm_100a"),
-        ("sm103", "b300", "sm_103a"),
-        ("sm120", "rtxpro6000", "sm_120a"),
-        ("v2", "v2", "v2"),
-        ("v3", "v3", "v3"),
-        ("v4", "v4", "v4"),
-        ("v5e", "v5e", "v5e"),
-        ("v5p", "v5p", "v5p"),
-        ("v6e", "v6e", "v6e"),
-        ("tpu7x", "tpu7x", "tpu7x"),
-    ];
-    let mut out = Vec::with_capacity(defaults.len());
-    for &(generation, sku, isa) in defaults {
+    let mut out = Vec::with_capacity(DEFAULT_SKUS.len());
+    for &(generation, sku, isa) in DEFAULT_SKUS {
         let mut target = skus
             .get(&(sku.to_string(), isa.to_string()))
             .expect("default catalog SKU must exist")
