@@ -2240,6 +2240,10 @@ fn build_blackwell_tcgen05_attn_kernel(
             "xor.b32 %r_parity, %r_phase, 1;".into(),
         ]);
         wait(&mut body, "%r_bar", "%r_parity", "LOAD_EMPTY", false);
+        // The products read the stage through the async proxy; the lanes' copies write it through the generic one.
+        if gathers {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.push("L_LOAD_ISSUE:".into());
     }
     body.extend([
@@ -3042,8 +3046,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "L_H_SPIN_EMPTY:".into(),
             "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_empty_bar], %r_phase;".into(),
             "@!%p_arr bra L_H_SPIN_EMPTY;".into(),
-            "L_H_PROD_ISSUE:".into(),
         ]);
+        // The products read the stage through the async proxy; gathered copies write it through the generic one.
+        if gathers {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push("L_H_PROD_ISSUE:".into());
     }
     body.extend([
         format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
