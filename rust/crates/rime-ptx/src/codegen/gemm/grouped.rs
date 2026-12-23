@@ -986,15 +986,29 @@ fn build_gmm_hopper(
         body.push(format!("setp.ge.u32 %p_aux, %r_tid, {FETCH_LANES};"));
         body.push("@%p_aux bra L_PROD_EXIT;".into());
     }
-    // Goes through every step of this CTA's tiles, and at each waits until its stage is free, or until its rows have
-    // come. `p` keeps the labels apart.
-    let walk = |body: &mut Vec<String>, p: &str, rows_come: bool, load: &dyn Fn(&mut Vec<String>)| {
+    // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`) but a staged
+    // producer's, whose rows come by barriers of their own (`Staging`): a kernel without one is checked against the
+    // engine's templates (`sync_check`), every side's walk claimed.
+    let ring = WsRing {
+        stages,
+        stride: stage_stride,
+        full: "%r_full_bars",
+        empty: "%r_empty_bars",
+        wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+        arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+    };
+    let staged = !staging.is_empty();
+    let mut rings: Vec<Ring> = Vec::new();
+    // Goes through every group and tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
+    // `L_{p}T_NEXT`, after `start` set the walk's counters. `p` keeps the labels apart.
+    let walk = |body: &mut Vec<String>,
+                p: &str,
+                start: &dyn Fn(&mut Vec<String>),
+                steps: &mut dyn FnMut(&mut Vec<String>)| {
         body.push("mov.u32 %r_g, 0;".into());
         body.push("mov.u32 %r_gtile_base, 0;".into());
         body.push("mov.u32 %r_my_tile, %r_cx;".into());
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_epar, 0;".into());
-        body.push("mov.u32 %r_total_k, 0;".into());
+        start(body);
 
         body.push(format!("L_{p}G_LOOP:"));
         body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
@@ -1032,7 +1046,25 @@ fn build_gmm_hopper(
         );
         body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
+        steps(body);
 
+        body.push(format!("L_{p}T_NEXT:"));
+        body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
+        body.push(format!("bra L_{p}T_LOOP;"));
+        body.push(format!("L_{p}G_ADV:"));
+        body.push("mov.u32 %r_gtile_base, %r_gtile_end;".into());
+        body.push(format!("L_{p}G_NEXT:"));
+        body.push("add.u32 %r_g, %r_g, 1;".into());
+        body.push(format!("bra L_{p}G_LOOP;"));
+    };
+    // A staged producer's counters, and its steps: each waits until its stage is free (its first lap at once), or
+    // (`rows_come`) until its rows have come, then `load`s it into `%r_sbase` onto the full barrier in `%r_fbar`.
+    let staged_start = |body: &mut Vec<String>| {
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_epar, 0;".into());
+        body.push("mov.u32 %r_total_k, 0;".into());
+    };
+    let staged_steps = |body: &mut Vec<String>, p: &str, rows_come: bool, load: &dyn Fn(&mut Vec<String>)| {
         body.push("mov.u32 %r_kidx, 0;".into());
         body.push(format!("L_{p}K_LOOP:"));
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
@@ -1073,94 +1105,105 @@ fn build_gmm_hopper(
         body.push("add.u32 %r_total_k, %r_total_k, 1;".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push(format!("bra L_{p}K_LOOP;"));
-
-        body.push(format!("L_{p}T_NEXT:"));
-        body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
-        body.push(format!("bra L_{p}T_LOOP;"));
-        body.push(format!("L_{p}G_ADV:"));
-        body.push("mov.u32 %r_gtile_base, %r_gtile_end;".into());
-        body.push(format!("L_{p}G_NEXT:"));
-        body.push("add.u32 %r_g, %r_g, 1;".into());
-        body.push(format!("bra L_{p}G_LOOP;"));
     };
-    walk(&mut body, "P", false, &|body| {
-        if tx_bytes > 0 {
-            if !staging.is_empty() {
-                body.push("@!%p_t0 bra L_ISSUED;".into());
-            }
-            body.push(format!(
-                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-            ));
-            let tma_k_step = if req.dtype.is_block_scaled_fp4() { tile_k / 2 } else { tile_k };
-            body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
-            emit_gmm_tma_atoms(
-                body,
-                req.dtype,
-                plan.swizzle,
-                tile_k,
-                tile_m,
-                tile_n,
-                (a_uses_tma, b_uses_tma),
-                "%r_sbase",
-                "%r_bbase",
-                "%r_kcoord",
-                "%r_arow",
-                "%r_bcol",
-                gw,
-                "%r_ldo",
-                "%r_fbar",
-                a_bytes,
-                if is_gated { 2 } else { 0 },
-                b_kn_swz,
-            );
-            if !staging.is_empty() {
-                body.push("L_ISSUED:".into());
-            }
-        }
-        if !staging.is_empty() {
-            staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid");
-        }
-    });
+    let tma_k_step = if req.dtype.is_block_scaled_fp4() { tile_k / 2 } else { tile_k };
+    // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
+    let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
+        body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tma_k_step};"));
+        emit_gmm_tma_atoms(
+            body,
+            req.dtype,
+            plan.swizzle,
+            tile_k,
+            tile_m,
+            tile_n,
+            (a_uses_tma, b_uses_tma),
+            sbase,
+            "%r_bbase",
+            "%r_kcoord",
+            "%r_arow",
+            "%r_bcol",
+            gw,
+            "%r_ldo",
+            bar,
+            a_bytes,
+            if is_gated { 2 } else { 0 },
+            b_kn_swz,
+        );
+    };
+    if staged {
+        walk(&mut body, "P", &staged_start, &mut |body: &mut Vec<String>| {
+            staged_steps(body, "P", false, &|body: &mut Vec<String>| {
+                if tx_bytes > 0 {
+                    body.push("@!%p_t0 bra L_ISSUED;".into());
+                    body.push(format!(
+                        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
+                    ));
+                    load_tma(body, "%r_kidx", "%r_sbase", "%r_fbar");
+                    body.push("L_ISSUED:".into());
+                }
+                staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid");
+            });
+        });
+    } else {
+        // Unstaged, TMA loads B (staging takes it otherwise), so there are transactions to expect.
+        walk(&mut body, "P", &WsRing::start, &mut |body: &mut Vec<String>| {
+            rings.push(ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), &load_tma));
+        });
+    }
     if has_aux {
         body.push("L_PROD_AUX:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
-        walk(&mut body, "A", !staging.is_empty(), &|body| {
-            if a_copied {
-                // The tensor cores have read this stage; what follows writes it.
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-                emit_stage_rowmajor_tile_to_smem(
-                    body,
-                    req.dtype,
-                    tile_m,
-                    tile_k,
-                    SETTLE_THREADS,
-                    "%r_sbase",
-                    0,
-                    "%rd_a",
-                    "%r_kbytes",
-                    "%r_koff",
-                    TileRowSource::Gathered {
-                        base_row: "%r_arow",
-                        row_lim: "%r_gend",
-                        gather_ptr: "%rd_gath",
-                        m_src: "%r_M_src",
-                    },
-                    true,
-                    "HGA",
-                );
-                // Arrives when this thread's copies are there, so that it need not wait for them, and once for what it
-                // wrote itself.
-                body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-            }
-            if !staging.is_empty() {
-                staging.emit_settle(body, "%r_sbase", "%r_tid", Some(Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" }));
-                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-            }
-        });
+        // Gathered rows copied right to their place in the slot at `sbase`, the K step's columns of each.
+        let copy_rows = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+            body.push(format!("mul.lo.u32 %r_koff, {kidx}, {row_bytes};"));
+            emit_stage_rowmajor_tile_to_smem(
+                body,
+                req.dtype,
+                tile_m,
+                tile_k,
+                SETTLE_THREADS,
+                sbase,
+                0,
+                "%rd_a",
+                "%r_kbytes",
+                "%r_koff",
+                TileRowSource::Gathered {
+                    base_row: "%r_arow",
+                    row_lim: "%r_gend",
+                    gather_ptr: "%rd_gath",
+                    m_src: "%r_M_src",
+                },
+                true,
+                "HGA",
+            );
+        };
+        if staged {
+            walk(&mut body, "A", &staged_start, &mut |body: &mut Vec<String>| {
+                staged_steps(body, "A", true, &|body: &mut Vec<String>| {
+                    if a_copied {
+                        // The tensor cores have read this stage; what follows writes it.
+                        body.push("fence.proxy.async.shared::cta;".into());
+                        copy_rows(body, "%r_kidx", "%r_sbase");
+                        // Arrives when this thread's copies are there, so that it need not wait for them, and once for
+                        // what it wrote itself.
+                        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
+                        body.push("fence.proxy.async.shared::cta;".into());
+                        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+                    }
+                    staging.emit_settle(body, "%r_sbase", "%r_tid", Some(Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" }));
+                    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+                });
+            });
+        } else {
+            // Unstaged, the aux warps are there for the gathered rows alone.
+            let arrival = Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: true };
+            walk(&mut body, "A", &WsRing::start, &mut |body: &mut Vec<String>| {
+                let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, _pbar: &str| copy_rows(body, kidx, psbase);
+                rings.push(ring.produce(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), arrival, copy));
+            });
+        }
     }
     body.push("L_PROD_EXIT:".into());
     body.push("ret;".into());
@@ -1191,8 +1234,7 @@ fn build_gmm_hopper(
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
     body.push("mov.u32 %r_my_tile, %r_cx;".into());
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_fpar, 0;".into());
+    WsRing::start(&mut body);
 
     body.push("L_CG_LOOP:".into());
     body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
@@ -1240,68 +1282,50 @@ fn build_gmm_hopper(
         }
     }
 
-    body.push("mov.u32 %r_kidx, 0;".into());
-    body.push("L_CK_LOOP:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-    body.push("@%p_kdone bra L_CONS_EP;".into());
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-    body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
-    body.push("L_SPIN_FULL:".into());
-    body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_fpar;".into());
-    body.push("@!%p_wait bra L_SPIN_FULL;".into());
-    if a_copied {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    if has_step_scales {
-        for fi in 0..n_acc_regs {
-            body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
-        }
-    }
-    body.push("wgmma.fence.sync.aligned;".into());
-    for ks in 0..k_subtiles {
-        let a_off = if a_copied {
-            ks * (k_sub_stride_bytes / 16) * 128
-        } else {
-            tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
-        };
-        let b_off = a_bytes
-            + if let Some(b_ab) = b_kn_atom_bytes {
-                ks * wk * b_ab
+    // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
+    let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+        for ks in 0..k_subtiles {
+            let a_off = if a_copied {
+                ks * (k_sub_stride_bytes / 16) * 128
             } else {
-                tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
             };
-        body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
-        if a_off > 0 {
-            body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
+            let b_off = a_bytes
+                + if let Some(b_ab) = b_kn_atom_bytes {
+                    ks * wk * b_ab
+                } else {
+                    tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                };
+            body.push(format!("add.u32 %r_da, {sbase}, %r_cwg_a;"));
+            if a_off > 0 {
+                body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
+            }
+            body.push("shr.u32 %r_da, %r_da, 4;".into());
+            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
+            body.push(format!("add.u32 %r_db, {sbase}, {b_off};"));
+            body.push("shr.u32 %r_db, %r_db, 4;".into());
+            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
+            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
+            body.push(format!("or.b64 %rd_db, %rd_db, {desc_w};"));
+            body.push(wgmma_inst.clone());
         }
-        body.push("shr.u32 %r_da, %r_da, 4;".into());
-        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-        body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
-        body.push("shr.u32 %r_db, %r_db, 4;".into());
-        body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-        body.push(format!("or.b64 %rd_db, %rd_db, {desc_w};"));
-        body.push(wgmma_inst.clone());
-    }
-    body.push("wgmma.commit_group.sync.aligned;".into());
-    body.push("wgmma.wait_group.sync.aligned 0;".into());
-    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_ebar];".into());
-    if has_step_scales {
-        emit_promote_step(&mut body, n_groups, is_gated, has_gather);
-    }
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("@%p_wrap xor.b32 %r_fpar, %r_fpar, 1;".into());
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_CK_LOOP;".into());
+    };
+    // Blockwise FP8: the step's products scaled into the accumulators, which then start the next step's products at
+    // zero (the tile's first step's are zeroed before its walk).
+    let promote = |body: &mut Vec<String>, _kidx: &str| {
+        if has_step_scales {
+            emit_promote_step(body, n_groups, is_gated, has_gather);
+            for fi in 0..n_acc_regs {
+                body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+            }
+        }
+    };
+    let consumed = ring.consume_wgmma(&mut body, a_copied, multiply, promote);
+    rings.push(consumed);
 
     // Hopper Table 139 epilogue with ragged `row < gend && col < ldo`.
-    body.push("L_CONS_EP:".into());
     if has_step_scales {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
@@ -1417,8 +1441,8 @@ fn build_gmm_hopper(
                 "%r_G", "%r_N", "%r_K", "%r_M_src", "%r_M_out", "%r_ldo", "%r_kbytes", "%r_tn",
                 "%r_kt", "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_smem", "%r_t16",
                 "%r_full_bars", "%r_empty_bars", "%r_g", "%r_gtile_base", "%r_gtile_end",
-                "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_epar", "%r_fpar",
-                "%r_total_k", "%r_gstart",
+                "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_par", "%r_epar", "%r_pbar",
+                "%r_psbase", "%r_total_k", "%r_gstart",
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
                 "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
@@ -1475,7 +1499,8 @@ fn build_gmm_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        // Staged rows come by barriers of their own, which no template of the engine prints yet.
+        body: if staged { body.into() } else { crate::codegen::sync_check::checked(body, &rings) },
     }
 }
 
@@ -2278,7 +2303,7 @@ fn build_gmm_mma_sync(
         body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
         let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| issue_stage(body, kidx, psbase, pbar, "CP");
-        rings.push(ws_ring.produce(&mut body, ("CP", "L_CPK_LOOP", "L_CPT_NEXT"), Arrival::Copies(copies_arrive), copy));
+        rings.push(ws_ring.produce(&mut body, ("CP", "L_CPK_LOOP", "L_CPT_NEXT"), Arrival::Copies { arrive: copies_arrive, proxied: false }, copy));
         body.push("L_CPT_NEXT:".into());
         body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
         body.push("bra L_CPT_LOOP;".into());
@@ -2428,7 +2453,7 @@ fn build_gmm_mma_sync(
                     "GMA",
                 );
             };
-            rings.push(ws_ring.produce(&mut body, ("A", "L_AK_LOOP", "L_AT_NEXT"), Arrival::Copies(copies_arrive), gathered));
+            rings.push(ws_ring.produce(&mut body, ("A", "L_AK_LOOP", "L_AT_NEXT"), Arrival::Copies { arrive: copies_arrive, proxied: false }, gathered));
             body.push("L_AT_NEXT:".into());
             body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
             body.push("bra L_AT_LOOP;".into());
