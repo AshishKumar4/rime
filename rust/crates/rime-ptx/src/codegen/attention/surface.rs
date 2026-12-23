@@ -148,6 +148,10 @@ pub struct AttentionSurface {
     pub key_scales: bool,
     /// Forward only: the values take each row's probabilities rounded to codes at its maximum.
     pub rounds: Option<Rounds>,
+    /// Backward only: the call's `D` in place of its gradients (`rime.attention_delta`), each row's `rowsum(dO ∘ O)` by
+    /// the backward's own `dP` product, or, with a dropout, `Σ P z dP` by its own walk, added into the other terms the
+    /// call passes in the place of `dQ`'s zeros (`O` in the place of `D`).
+    pub delta: bool,
 }
 
 impl Default for AttentionSurface {
@@ -167,6 +171,7 @@ impl Default for AttentionSurface {
             query_scales: false,
             key_scales: false,
             rounds: None,
+            delta: false,
         }
     }
 }

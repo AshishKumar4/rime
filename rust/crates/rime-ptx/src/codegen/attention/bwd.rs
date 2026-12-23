@@ -2865,15 +2865,15 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     }
 }
 
-/// The kernel of `rime.attention_delta` for the backward `spec` on `family`: `D = rowsum(dO ∘ O)` of each query row, plus
-/// the call's other terms (`terms`, `f32` in the statistics' layout) where it passes them, formed by that backward's own
+/// The kernel of a delta call without a dropout for the backward `spec` on `family`, its `params` the call's
+/// (`attention_params`): `D = rowsum(dO ∘ O)` of each query row, added into the call's other terms, formed by that backward's own
 /// `dP` product (`emit_dp_product`) over a tile of `dO` and the rows of `O` in `V`'s place, and read off its diagonal.
 /// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads. Returns the kernel, its shared memory
 /// and its tensor memory.
 pub(super) fn build_attention_delta_kernel(
     spec: &AttentionCodegenSpec,
     family: NvidiaIsaFamily,
-    terms: bool,
+    params: Vec<PtxParam>,
 ) -> (PtxKernel, u32, u32) {
     let threads = 128u32;
     let (bq, bkv, dv) = (spec.block_q, spec.block_kv, spec.value_dim);
@@ -2928,7 +2928,7 @@ pub(super) fn build_attention_delta_kernel(
     for j in 0..bq.div_ceil(bkv) {
         // The tile of `dO` once, then this tile of `O`: a row a thread, eight columns at a time, zeros past the queries.
         for (what, rows, param, addr, first, wide) in
-            [("DO", bq, "ptr_do", "%r_do_addr", 0, false), ("O", bkv, "ptr_o", "%r_o_addr", j * bkv, true)]
+            [("DO", bq, "ptr_do", "%r_do_addr", 0, false), ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, true)]
         {
             if what == "DO" && j > 0 {
                 continue;
@@ -3016,7 +3016,7 @@ pub(super) fn build_attention_delta_kernel(
                 for i in 0..32 {
                     body.extend([format!("setp.eq.u32 %p_stage, %r_at, {i};"), format!("@%p_stage mov.f32 %f_d0, %f_x{i};")]);
                 }
-                emit_delta_store(&mut body, terms, "%r_local_q", "%f_d0", "%p_diag");
+                emit_delta_store(&mut body, "%r_local_q", "%f_d0", "%p_diag");
             }
             DpFamily::Wgmma | DpFamily::MmaSync { .. } => {
                 emit_dp_product(&mut body, spec, dp_family, ("%r_do_addr", "%r_o_addr"), if matches!(dp_family, DpFamily::Wgmma) { &dp_list } else { "%f_dp" });
@@ -3036,7 +3036,7 @@ pub(super) fn build_attention_delta_kernel(
                             ]);
                         }
                     }
-                    emit_delta_store(&mut body, terms, row, &format!("%f_d{slot}"), "%p_diag");
+                    emit_delta_store(&mut body, row, &format!("%f_d{slot}"), "%p_diag");
                 }
             }
         }
@@ -3055,17 +3055,6 @@ pub(super) fn build_attention_delta_kernel(
     }
     body.push("ret;".into());
 
-    let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
-    // The backward's queries, keys and values lead, as its call passes them; the tiles they plan are this kernel's.
-    let mut params = vec![pointer("ptr_q"), pointer("ptr_k")];
-    if !spec.surface.values_in_key {
-        params.push(pointer("ptr_v"));
-    }
-    params.extend([pointer("ptr_do"), pointer("ptr_o")]);
-    if terms {
-        params.push(pointer("ptr_terms"));
-    }
-    params.extend([pointer("ptr_d"), PtxParam { name: "seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) }]);
     let kernel = PtxKernel {
         name: spec.symbol.clone(),
         params,
@@ -3094,9 +3083,9 @@ pub(super) fn build_attention_delta_kernel(
     (kernel, smem, tmem)
 }
 
-/// Stores row `row` of the tile's `D`, `value` plus its other terms where the call passes them, where `held` holds and
-/// the query is one.
-fn emit_delta_store(body: &mut Vec<String>, terms: bool, row: &str, value: &str, held: &str) {
+/// Stores row `row` of the tile's `D`, `value` plus the call's other terms (`ptr_dq`, where `D` goes), where `held` holds
+/// and the query is one.
+fn emit_delta_store(body: &mut Vec<String>, row: &str, value: &str, held: &str) {
     body.extend([
         format!("add.u32 %r_tok, %r_q_row_base, {row};"),
         "setp.lt.u32 %p_in_q, %r_tok, %r_seq_q;".into(),
@@ -3106,19 +3095,12 @@ fn emit_delta_store(body: &mut Vec<String>, terms: bool, row: &str, value: &str,
         "add.u64 %rd_off, %rd_off, %rd_ptr;".into(),
         "shl.b64 %rd_off, %rd_off, 2;".into(),
     ]);
-    if terms {
-        body.extend([
-            "ld.param.u64 %rd_ptr, [ptr_terms];".into(),
-            "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
-            "add.u64 %rd_ptr, %rd_ptr, %rd_off;".into(),
-            "@%p_in_q ld.global.f32 %f_terms, [%rd_ptr];".into(),
-            format!("@%p_in_q add.f32 {value}, {value}, %f_terms;"),
-        ]);
-    }
     body.extend([
-        "ld.param.u64 %rd_ptr, [ptr_d];".into(),
+        "ld.param.u64 %rd_ptr, [ptr_dq];".into(),
         "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
         "add.u64 %rd_ptr, %rd_ptr, %rd_off;".into(),
+        "@%p_in_q ld.global.f32 %f_terms, [%rd_ptr];".into(),
+        format!("@%p_in_q add.f32 {value}, {value}, %f_terms;"),
         format!("@%p_in_q st.global.f32 [%rd_ptr], {value};"),
     ]);
 }

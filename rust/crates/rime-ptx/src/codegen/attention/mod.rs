@@ -418,6 +418,8 @@ pub fn emit_attention_ptx_with_facts(
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
         || surface.initial.is_some() && !forward
+        // A delta call makes `D` alone: a backward's walk of `dQ`'s rows, no gradient of the keys or the bias.
+        || surface.delta && (forward || !surface.dq_only || surface.bias_grads)
         || matches!(surface.bias, Some(Bias::Band { width: 0, .. }))
         || surface.bias_grads && (forward || surface.bias.is_none())
         // A quantized call's forward alone; its rounded weights are every key's, which no dropout takes, a bound below
@@ -480,6 +482,10 @@ pub fn emit_attention_ptx_with_facts(
         }
     }
 
+    // A delta call without a dropout forms `D` from `O`; with one, the backward's own walk does (`bwd`).
+    if spec.surface.delta && spec.surface.dropout.is_none() {
+        return emit_attention_delta_ptx(spec, facts);
+    }
     let kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             build_blackwell_tcgen05_attn_kernel(spec, &plan, tmem_columns, threads_per_block)
@@ -522,72 +528,18 @@ pub fn emit_attention_ptx_with_facts(
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, formal_abi)
 }
 
-/// Emits `rime.attention_delta` for the backward `spec`: each query row's `D = rowsum(dO ∘ O)`, plus the call's other
-/// terms (`terms`: `-dlse * log2(e)` and a carried state's share, `f32` in the statistics' layout) where it passes them,
-/// formed by that backward's own `dP` product so that a row whose softmax one key holds has `D` bitwise that key's `dP`.
-/// Operands: the backward's queries, keys and values (unless the keys hold them), which plan its tiles, then `dO` (the
-/// backward's dtype), `O` (`f32`) and the terms; result: `D` (`f32`, the statistics' layout).
-pub fn emit_attention_delta_ptx(
+/// Emits a delta call without a dropout (`AttentionSurface::delta`): each query row's `D = rowsum(dO ∘ O)` by the
+/// backward's own `dP` product, added into the other terms the call passes, so that a row whose softmax one key holds
+/// has `D` bitwise that key's `dP`. It takes the backward's operands as a delta call lays them, by pointer, and walks the
+/// queries a tile at a time, as a forward's grid.
+fn emit_attention_delta_ptx(
     spec: &AttentionCodegenSpec,
-    terms: bool,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    use crate::codegen::abi::{DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule, ScalarParamRule, dtype_bit, mma_dtype_mask};
-    use crate::codegen::tma::BufferDType;
+    use crate::codegen::abi::GridDimRule;
 
-    if spec.direction != AttentionDirection::BackwardDkvDq {
-        return Err(AttentionPlanError::InvalidDimensions.into());
-    }
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let (kernel, smem_bytes, tmem_columns) = bwd::build_attention_delta_kernel(spec, family, terms);
-    let tokens = spec.surface.layout == AttentionLayout::Bshd;
-    let heads = spec.surface.heads;
-    let buffer = |dtype_mask: u16, dims: &[Dim]| {
-        let mut all = [Dim::AnyPos; 5];
-        all[..dims.len()].copy_from_slice(dims);
-        FormalBufferSpec { dtype_mask, rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
-    };
-    let rows = |dtype_mask: u16, first: Dim| {
-        if tokens {
-            buffer(dtype_mask, &[first, Dim::AnyPos, Dim::LogicalFixed(heads), Dim::LogicalFixed(spec.value_dim)])
-        } else {
-            buffer(dtype_mask, &[first, Dim::AnyPos, Dim::LogicalFixed(spec.value_dim)])
-        }
-    };
-    let f32_mask = dtype_bit(BufferDType::F32);
-    let in_mask = mma_dtype_mask(spec.dtype);
-    let rank = if tokens { 4 } else { 3 };
-    let mut args = vec![buffer(in_mask, &[Dim::AnyPos; 4][..rank]); 2 + usize::from(!spec.surface.values_in_key)];
-    let do_at = args.len() as u8;
-    let at = |dim: u8| Dim::EqArgDim { arg: do_at, dim };
-    args.push(rows(in_mask, if tokens { Dim::AnyPos } else { Dim::MultipleOf(heads) }));
-    args.push(if tokens { buffer(f32_mask, &[at(0), at(1), at(2), at(3)]) } else { buffer(f32_mask, &[at(0), at(1), at(2)]) });
-    let stats = if tokens { buffer(f32_mask, &[at(0), Dim::Fixed(heads), at(1)]) } else { buffer(f32_mask, &[at(0), at(1)]) };
-    if terms {
-        args.push(stats);
-    }
-    let mut roles: Vec<Role> = (0..args.len() as u8).map(Role::DeviceArg).collect();
-    roles.extend([Role::DeviceRet(0), Role::ScalarU32]);
-    let formal_abi = FormalKernelAbi {
-        param_roles: roles,
-        scalar_rules: vec![ScalarParamRule::Any; args.len() + 1].into_iter().chain([ScalarParamRule::EqArgDim { arg: do_at, dim: 1 }]).collect(),
-        tma_expectations: Vec::new(),
-        arg_specs: args,
-        ret_specs: vec![stats],
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [128, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: do_at, dim: 1, div: spec.block_q, mul: 1 },
-            GridDimRule::EqArgDim { arg: do_at, dim: 0 },
-            GridDimRule::Fixed(if tokens { heads } else { 1 }),
-        ],
-        smem_bytes,
-        subbyte_fp4: false,
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    let (kernel, smem_bytes, tmem_columns) = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
     let req = IsaRequest {
         target_sm: spec.target_sm,
         mma_dtype: spec.dtype,
@@ -607,6 +559,14 @@ pub fn emit_attention_delta_ptx(
         uses_pdl: spec.uses_pdl,
     };
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
+    let mut formal_abi = build_attention_formal_abi(spec, &plan, smem_bytes, 128, false)
+        .map_err(EmitError::<AttentionPlanError>::Internal)?;
+    let heads = if spec.surface.layout == AttentionLayout::Bshd { spec.surface.heads } else { 1 };
+    formal_abi.grid_rules = [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: spec.block_q, mul: 1 },
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(heads),
+    ];
     certify_kernel(Emitter::AttentionBackward, facts, plan, tmem_columns, kernel, formal_abi)
 }
 
@@ -689,12 +649,16 @@ fn build_attention_formal_abi(
         let d_out = args.len() as u8;
         args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)));
         args.extend(std::iter::repeat_n(stats, 2 + tail));
+        // A delta call passes `O` where `D` lies and the other terms where `dQ`'s zeros do, into which `D` adds up.
+        if surface.delta {
+            args[d_out as usize + 2 + tail] = out_rows(f32_mask, spec.value_dim);
+        }
         let dq_init = args.len() as u8;
-        args.push(out_rows(f32_mask, spec.head_dim));
+        args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
         roles.extend((d_out + 1..dq_init).map(Role::DeviceArg));
         roles.push(Role::DeviceRet(0));
-        let mut rets = vec![out_rows(f32_mask, spec.head_dim)];
+        let mut rets = vec![if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) }];
         if !surface.dq_only {
             roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
             rets.extend([
