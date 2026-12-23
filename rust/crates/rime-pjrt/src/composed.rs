@@ -237,6 +237,157 @@ impl Maker<'_> {
     }
 }
 
+// --- complex numbers on devices ---------------------------------------------------------------------
+
+impl Maker<'_> {
+    /// The real and the imaginary parts of complex numbers of 64 bits, which lie in that order.
+    fn parts(&mut self, value: Value) -> [Value; 2] {
+        let bits = self.bits(value, Element::U64);
+        let [low, high] = self.halves(bits);
+        [self.bits(low, Element::F32), self.bits(high, Element::F32)]
+    }
+
+    /// Complex numbers of 64 bits of their parts.
+    fn of_parts(&mut self, [real, imaginary]: [Value; 2]) -> Value {
+        let halves = [self.bits(real, Element::U32), self.bits(imaginary, Element::U32)];
+        let bits = self.whole(halves);
+        self.bits(bits, Element::C64)
+    }
+
+    fn unary(&mut self, op: Unary, value: Value) -> Value {
+        self.like(Op::Unary(op), &[value])
+    }
+
+    /// `|x + iy|`, without squares that are more than floats hold: the larger times the root of one and the square of
+    /// the smaller over it.
+    fn magnitude(&mut self, [x, y]: [Value; 2]) -> Value {
+        let [x, y] = [self.unary(Unary::Abs, x), self.unary(Unary::Abs, y)];
+        let (most, least) = (self.binary(Binary::Maximum, x, y), self.binary(Binary::Minimum, x, y));
+        let ratio = self.binary(Binary::Divide, least, most);
+        let square = self.binary(Binary::Multiply, ratio, ratio);
+        let more = self.by(Binary::Add, square, 1);
+        let root = self.unary(Unary::Sqrt, more);
+        let found = self.binary(Binary::Multiply, most, root);
+        // Of nothing it is nothing, and not nothing over nothing.
+        let dims = self.values[most].dims.clone();
+        let zero = self.all(Element::F32, &dims, 0);
+        let is_zero = self.compare(Compare::Eq, most, zero);
+        self.select(is_zero, zero, found)
+    }
+
+    /// A body that adds two floats of 32 bits.
+    fn adds(&mut self) -> usize {
+        let args = [self.value(Element::F32, &[]), self.value(Element::F32, &[])];
+        let mut inside = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
+        let sum = inside.binary(Binary::Add, args[0], args[1]);
+        let nodes = inside.nodes;
+        self.bodies.push(Body { args: args.to_vec(), nodes, results: vec![sum] });
+        self.bodies.len() - 1
+    }
+
+    /// Whether `node`, which has complex numbers of 64 bits among what it reads or makes, is computed of their parts,
+    /// as a device that has no complex numbers does; then it is. What only moves them moves them as integers of 64 bits.
+    fn complex(&mut self, node: &Node) -> bool {
+        let is_complex = |maker: &Self, value: &Value| maker.values[*value].element == Element::C64;
+        if !node.operands.iter().chain(&node.results).any(|value| is_complex(self, value)) {
+            return false;
+        }
+        let result = node.results[0];
+        let made = match (&node.op, &node.operands[..]) {
+            (Op::Binary(op @ (Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide)), [a, b]) => {
+                let ([a, c], [b, d]) = (self.parts(*a), self.parts(*b));
+                let parts = match op {
+                    Binary::Add | Binary::Subtract => [self.binary(*op, a, b), self.binary(*op, c, d)],
+                    Binary::Multiply => {
+                        let [ab, cd, ad, cb] = [(a, b), (c, d), (a, d), (c, b)].map(|(x, y)| self.binary(Binary::Multiply, x, y));
+                        [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)]
+                    }
+                    _ => {
+                        let [bb, dd, ab, cd, cb, ad] =
+                            [(b, b), (d, d), (a, b), (c, d), (c, b), (a, d)].map(|(x, y)| self.binary(Binary::Multiply, x, y));
+                        let size = self.binary(Binary::Add, bb, dd);
+                        let [real, imaginary] = [self.binary(Binary::Add, ab, cd), self.binary(Binary::Subtract, cb, ad)];
+                        [self.binary(Binary::Divide, real, size), self.binary(Binary::Divide, imaginary, size)]
+                    }
+                };
+                self.of_parts(parts)
+            }
+            (Op::Binary(Binary::Complex), [real, imaginary]) => self.of_parts([*real, *imaginary]),
+            (Op::Unary(Unary::Negate), [value]) => {
+                let parts = self.parts(*value);
+                let negated = [self.unary(Unary::Negate, parts[0]), self.unary(Unary::Negate, parts[1])];
+                self.of_parts(negated)
+            }
+            (Op::Unary(Unary::Real), [value]) => self.parts(*value)[0],
+            (Op::Unary(Unary::Imag), [value]) => self.parts(*value)[1],
+            (Op::Unary(Unary::Abs), [value]) => {
+                let parts = self.parts(*value);
+                self.magnitude(parts)
+            }
+            (Op::Unary(Unary::Exp), [value]) => {
+                let [x, y] = self.parts(*value);
+                let size = self.unary(Unary::Exp, x);
+                let [cos, sin] = [self.unary(Unary::Cosine, y), self.unary(Unary::Sine, y)];
+                let parts = [self.binary(Binary::Multiply, size, cos), self.binary(Binary::Multiply, size, sin)];
+                self.of_parts(parts)
+            }
+            (Op::Unary(Unary::Log), [value]) => {
+                let parts = self.parts(*value);
+                let size = self.magnitude(parts);
+                let log = self.unary(Unary::Log, size);
+                let angle = self.binary(Binary::Atan2, parts[1], parts[0]);
+                self.of_parts([log, angle])
+            }
+            (Op::Convert, [value]) if is_complex(self, value) => {
+                let real = self.parts(*value)[0];
+                let element = self.values[result].element;
+                self.convert(real, element)
+            }
+            (Op::Convert, [value]) => {
+                let real = self.convert(*value, Element::F32);
+                let dims = self.values[real].dims.clone();
+                let zero = self.all(Element::F32, &dims, 0);
+                self.of_parts([real, zero])
+            }
+            (Op::Compare(op @ (Compare::Eq | Compare::Ne)), [a, b]) => {
+                let ([a, c], [b, d]) = (self.parts(*a), self.parts(*b));
+                let [real, imaginary] = [self.compare(*op, a, b), self.compare(*op, c, d)];
+                self.binary(if *op == Compare::Eq { Binary::And } else { Binary::Or }, real, imaginary)
+            }
+            (Op::Dot(dot), [a, b]) => {
+                let ([a, c], [b, d]) = (self.parts(*a), self.parts(*b));
+                let dims = self.values[result].dims.clone();
+                let [ab, cd, ad, cb] = [(a, b), (c, d), (a, d), (c, b)]
+                    .map(|(x, y)| self.op(Op::Dot(dot.clone()), &[x, y], Element::F32, &dims));
+                let parts = [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)];
+                self.of_parts(parts)
+            }
+            (Op::Reduce { dims, body }, [value, start]) if self.is_add(*body) => {
+                let (parts, starts) = (self.parts(*value), self.parts(*start));
+                let shape = self.values[result].dims.clone();
+                let sums = [0, 1].map(|nth| {
+                    let adds = self.adds();
+                    self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], Element::F32, &shape)
+                });
+                self.of_parts(sums)
+            }
+            _ => return false,
+        };
+        self.becomes(made, result);
+        true
+    }
+
+    /// Whether `body` adds the two elements it is given, and does nothing else.
+    fn is_add(&self, body: usize) -> bool {
+        let Body { args, nodes, results } = &self.bodies[body];
+        let [node] = &nodes[..] else { return false };
+        matches!(node.op, Op::Binary(Binary::Add))
+            && args.len() == 2
+            && (node.operands == *args || node.operands == [args[1], args[0]])
+            && node.results == *results
+    }
+}
+
 // --- linear algebra -------------------------------------------------------------------------------
 
 impl Maker<'_> {
@@ -860,6 +1011,12 @@ impl Maker<'_> {
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one.
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
+    // A device has no complex numbers: what they are of is computed of their parts.
+    rewrite(program, &mut |maker, _, node| {
+        if !maker.complex(&node) {
+            maker.nodes.push(node);
+        }
+    });
     // What a sort compares by becomes a part of it, and so comes first.
     rewrite(program, &mut |maker, _, node| match node.op {
         Op::Order(op) => {

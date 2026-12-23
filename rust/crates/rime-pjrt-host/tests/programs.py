@@ -106,6 +106,13 @@ def factored(x, b):
     ]
 
 
+def turned(z, w):
+    """Complex numbers, which a device without them computes of their parts."""
+    real = jnp.real(w).astype(jnp.int32)
+    return [z * w, z / w, z - w, -z, jnp.abs(z), z.real, z.imag, jnp.conj(z) + 1, jnp.exp(z), jnp.log(w), z == w, z != z,
+            z @ w.T, z.sum(0), lax.complex(z.real, w.imag), real.astype(z.dtype), jnp.where(z.real > 0, z, w)[::-1].T]
+
+
 def anchored(x):
     """What JAX keeps for the way back of floats of eight bits: as many bits as they have, which is the floats themselves."""
     return lax.reduce_precision(x, jnp.finfo(x.dtype).nexp, jnp.finfo(x.dtype).nmant)
@@ -158,6 +165,7 @@ PROGRAMS = [
     *[(narrowed, tails.astype(dtype)) for dtype in (np.float32, np.float16, jnp.bfloat16)],
     *[(anchored, tails.astype(dtype)) for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3fnuz, jnp.float8_e5m2fnuz)],
     (factored, normal(76, 3, 5, 5), normal(77, 3, 5, 4)),
+    (turned, normal(78, 4, 6) + 1j * normal(79, 4, 6), normal(80, 4, 6) * 3 + 1j * normal(81, 4, 6)),
     (convolved, normal(66, 2, 7, 6, 4), normal(67, 3, 3, 4, 8)),
     (drawn, np.uint32(7)),
 ]
