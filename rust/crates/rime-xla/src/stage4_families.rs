@@ -27,7 +27,7 @@ use rime_ptx::codegen::reduction::{
     emit_reduction_kernel_with_facts, plan_reduction_kernel_with_facts,
 };
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
@@ -545,17 +545,20 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
     }, extended))
 }
 
-pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
-pub const COMPOSITE_ATTENTION: &str = "rime.attention";
-pub const COMPOSITE_RECURRENCE: &str = "rime.recurrence";
+pub use crate::schema::{COMPOSITE_ATTENTION, COMPOSITE_RECURRENCE, COMPOSITE_REDUCTION};
 
 /// Returns whether `composite_name` belongs to the Stage 4 reduction/attention/recurrence family.
 pub fn is_stage4_family_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_REDUCTION | COMPOSITE_ATTENTION | COMPOSITE_RECURRENCE
-    ) || crate::stage4_attention::is_stage4_attention_composite(composite_name)
-        || crate::stage4_recurrence::is_stage4_recurrence_composite(composite_name)
+    crate::schema::schema_for(composite_name).is_some_and(|s| {
+        matches!(
+            s.family,
+            crate::schema::CompositeFamily::Reduction
+                | crate::schema::CompositeFamily::AttentionPrefill
+                | crate::schema::CompositeFamily::AttentionDecodeQsa
+                | crate::schema::CompositeFamily::RecurrenceChunked
+                | crate::schema::CompositeFamily::RecurrenceStep
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1842,24 +1845,38 @@ fn decode_on_forward(
 
 /// Plans one Stage 4 `reduction` / `attention` / `recurrence` `stablehlo.composite` request.
 pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_family_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_stage4_family_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    // A decode that runs on the forward's kernel is planned as the attention family's.
     if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) && !decodes_on_forward(req) {
-        return crate::stage4_attention::plan_stage4_attention_composite(req);
+        return crate::stage4_attention::plan_stage4_attention_composite_detailed(
+            req,
+            results_optional,
+        );
     }
     if crate::stage4_recurrence::is_stage4_recurrence_composite(&req.composite_name) {
-        return crate::stage4_recurrence::plan_stage4_recurrence_composite(req);
+        return crate::stage4_recurrence::plan_stage4_recurrence_composite_detailed(
+            req,
+            results_optional,
+        );
     }
     if req.has_inplace_accumulator {
-        return Ok(PlanOutcome::Declined(
+        return Ok(PlanResult::declined(
             "Stage 4 family composites declare their own alias contracts without external accumulator".into(),
         ));
     }
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let plan = match build_family_plan(req, target_sm)? {
         Ok(p) => p,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let backend_config = plan.encode();
     let scalar_f32_bits = plan.scalar_f32_bits();
@@ -1870,12 +1887,12 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             req.target.sm_count,
         ) {
             Ok(f) => f,
-            Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+            Err(reason) => return Ok(PlanResult::declined(reason)),
         };
         let planned = match plan_reduction_kernel_with_facts(spec, facts) {
             Ok(p) => p,
             Err(reason) => {
-                return Ok(PlanOutcome::Declined(format!(
+                return Ok(PlanResult::declined(format!(
                     "Stage 4 {} kernel rejected: {reason:?}",
                     plan.composite_name()
                 )));
@@ -1891,6 +1908,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             backend_config,
             b"rime.xla.plan.stage4_families.v1",
             plan.composite_name(),
+            results_optional,
         );
     }
     if let Some(spec) = plan.recurrence_spec(&backend_config) {
@@ -1900,12 +1918,12 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             req.target.sm_count,
         ) {
             Ok(f) => f,
-            Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+            Err(reason) => return Ok(PlanResult::declined(reason)),
         };
         let planned = match plan_recurrence_with_facts(&spec, facts).map_err(emit_reason) {
             Ok(p) => p,
             Err(EmitError::Plan(reason)) => {
-                return Ok(PlanOutcome::Declined(format!(
+                return Ok(PlanResult::declined(format!(
                     "Stage 4 {} kernel rejected: {reason}",
                     plan.composite_name()
                 )));
@@ -1922,11 +1940,12 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             backend_config,
             b"rime.xla.plan.stage4_families.v1",
             plan.composite_name(),
+            results_optional,
         );
     }
     let emitted = match planned_emission(plan.emit_kernel(&backend_config, &req.target), plan.composite_name())? {
         Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let output_aliases = required_output_aliases(&emitted.formal_abi);
     finalize_stage4_plan(
@@ -1938,6 +1957,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         backend_config,
         b"rime.xla.plan.stage4_families.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
