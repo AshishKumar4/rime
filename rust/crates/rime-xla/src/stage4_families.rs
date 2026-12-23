@@ -476,6 +476,7 @@ pub fn is_stage4_family_composite(composite_name: &str) -> bool {
         COMPOSITE_REDUCTION | COMPOSITE_ATTENTION | COMPOSITE_RECURRENCE
     ) || crate::stage4_attention::is_stage4_attention_composite(composite_name)
         || crate::stage4_recurrence::is_stage4_recurrence_composite(composite_name)
+        || crate::stage4_walk::is_stage4_walk_composite(composite_name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1561,6 +1562,9 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
     }
     if crate::stage4_recurrence::is_stage4_recurrence_composite(&req.composite_name) {
         return crate::stage4_recurrence::plan_stage4_recurrence_composite(req);
+    }
+    if crate::stage4_walk::is_stage4_walk_composite(&req.composite_name) {
+        return crate::stage4_walk::plan_stage4_walk_composite(req);
     }
     if req.has_inplace_accumulator {
         return Ok(PlanOutcome::Declined(

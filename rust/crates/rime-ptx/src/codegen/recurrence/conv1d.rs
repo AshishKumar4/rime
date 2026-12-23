@@ -26,12 +26,14 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
+use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxType};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::recurrence::{
-    PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, legalize_recurrence_request,
+use crate::codegen::recurrence::lanes::{
+    LaneLaunch, at, emit_lanes_load, emit_lanes_store, emit_mask_ptr, emit_scratch_lanes, emit_token_ptr,
+    lane_names, lane_registers, plan_lane_kernel,
 };
+use crate::codegen::recurrence::{PlannedRecurrenceKernel, finalize_planned_recurrence_kernel};
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
     derive_recurrence_plan,
@@ -281,104 +283,9 @@ fn lcm(a: u32, b: u32) -> Option<u32> {
     (a / x).checked_mul(b)
 }
 
-/// Loads `dsts.len()` (1, 2 or 4) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
-/// zero where it does not, in one transfer (the caller's elements aligned to their bytes).
-fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
-    for dst in dsts {
-        body.push(format!("mov.f32 {dst}, 0f00000000;"));
-    }
-    match (dtype, dsts.len()) {
-        (ReductionIoDType::F32, 1) => body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0])),
-        (ReductionIoDType::F32, 2) => {
-            body.push(format!("@{pred} ld.global.v2.f32 {{{}, {}}}, [%rd_ptr];", dsts[0], dsts[1]));
-        }
-        (ReductionIoDType::F32, _) => body.push(format!(
-            "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
-            dsts[0], dsts[1], dsts[2], dsts[3]
-        )),
-        (_, 1) => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push(format!("@{pred} ld.global.b16 %h0, [%rd_ptr];"));
-            body.push(format!("@{pred} mov.b32 %b_v0, {{%h0, %h0}};"));
-            emit_widened(body, "%b_v0", &dsts[0], None, dtype);
-        }
-        (_, 2) => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push(format!("@{pred} ld.global.b32 %b_v0, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
-        }
-        _ => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push("mov.b32 %b_v1, 0;".into());
-            body.push(format!("@{pred} ld.global.v2.b32 {{%b_v0, %b_v1}}, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
-            emit_widened(body, "%b_v1", &dsts[2], Some(&dsts[3]), dtype);
-        }
-    }
-}
 
-/// The fp32 values of a word of two 16-bit `dtype` elements, the low into `low` and the high into `high`
-/// where given.
-fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: Option<&String>, dtype: ReductionIoDType) {
-    if dtype == ReductionIoDType::Bf16 {
-        body.push(format!("shl.b32 %b_t, {word}, 16;"));
-        body.push(format!("mov.b32 {low}, %b_t;"));
-        if let Some(high) = high {
-            body.push(format!("and.b32 %b_t, {word}, 0xffff0000;"));
-            body.push(format!("mov.b32 {high}, %b_t;"));
-        }
-    } else {
-        body.push(format!("mov.b32 {{%h0, %h1}}, {word};"));
-        body.push(format!("cvt.f32.f16 {low}, %h0;"));
-        if let Some(high) = high {
-            body.push(format!("cvt.f32.f16 {high}, %h1;"));
-        }
-    }
-}
 
-/// Stores fp32 `srcs` (1, 2 or 4) as adjacent `dtype` elements at `%rd_ptr` where `pred` holds, in one
-/// transfer, each rounded once to nearest.
-fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: ReductionIoDType, pred: &str) {
-    let (narrow, pair) = match dtype {
-        ReductionIoDType::F32 => {
-            match srcs.len() {
-                1 => body.push(format!("@{pred} st.global.f32 [%rd_ptr], {};", srcs[0])),
-                2 => body.push(format!("@{pred} st.global.v2.f32 [%rd_ptr], {{{}, {}}};", srcs[0], srcs[1])),
-                _ => body.push(format!(
-                    "@{pred} st.global.v4.f32 [%rd_ptr], {{{}, {}, {}, {}}};",
-                    srcs[0], srcs[1], srcs[2], srcs[3]
-                )),
-            }
-            return;
-        }
-        ReductionIoDType::Bf16 => ("bf16", "bf16x2"),
-        ReductionIoDType::F16 => ("f16", "f16x2"),
-    };
-    match srcs.len() {
-        1 => {
-            body.push(format!("cvt.rn.{narrow}.f32 %h0, {};", srcs[0]));
-            body.push(format!("@{pred} st.global.b16 [%rd_ptr], %h0;"));
-        }
-        2 => {
-            body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
-            body.push(format!("@{pred} st.global.b32 [%rd_ptr], %b_v0;"));
-        }
-        _ => {
-            body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
-            body.push(format!("cvt.rn.{pair}.f32 %b_v1, {}, {};", srcs[3], srcs[2]));
-            body.push(format!("@{pred} st.global.v2.b32 [%rd_ptr], {{%b_v0, %b_v1}};"));
-        }
-    }
-}
 
-/// `%rd_ptr`: a `[B, T, stride]` tensor's element at the program's row (`%rd_row`, `b T`), token `t` (a u32
-/// register) and `channel` (a u64 register), of `eb` bytes.
-fn emit_token_ptr(body: &mut Vec<String>, base: &str, t: &str, stride: u32, channel: &str, eb: u32) {
-    body.push(format!("cvt.u64.u32 %rd_el, {t};"));
-    body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
-    body.push(format!("mad.lo.u64 %rd_el, %rd_el, {stride}, {channel};"));
-    body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {eb}, {base};"));
-}
 
 /// `%rd_ptr`: a `[B, K - 1, stride]` state's element at the program's row (`%rd_srow`, `b (K - 1)`), slot
 /// `slot` (a u64 register or immediate) and `channel` (a u64 register), of `eb` bytes.
@@ -388,12 +295,6 @@ fn emit_slot_ptr(body: &mut Vec<String>, base: &str, slot: &str, stride: u32, ch
     body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {eb}, {base};"));
 }
 
-/// `%rd_ptr`: a `[B, T]` S32 mask's element at the program's row and token `t` (a u32 register).
-fn emit_mask_ptr(body: &mut Vec<String>, base: &str, t: &str) {
-    body.push(format!("cvt.u64.u32 %rd_el, {t};"));
-    body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
-    body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {base};"));
-}
 
 /// `dst`, the sum of `src` over the threads of a normalized head (`sum`), every thread's: its butterfly, or its
 /// partial through shared memory (`%r_smem`), the slot `%r_phase` alternating, so a barrier a sum suffices; the
@@ -440,15 +341,7 @@ fn emit_inverse_norm(body: &mut Vec<String>, total: &str, dst: &str, eps_bits: u
     body.push(format!("div.rn.f32 {dst}, 0f3f800000, {dst};"));
 }
 
-/// A walk's per-channel register names, `{prefix}{v}_{index}` each of `vec` channels and `count` indices.
-fn lane_names(prefix: &str, vec: u32, count: u32) -> Vec<Vec<String>> {
-    (0..vec).map(|v| (0..count).map(|i| format!("{prefix}{v}_{i}")).collect()).collect()
-}
 
-/// The `index`th name of each channel's (`lane_names`), a transfer's registers.
-fn at(names: &[Vec<String>], index: usize) -> Vec<String> {
-    names.iter().map(|lane| lane[index].clone()).collect()
-}
 
 /// The thread's taps `[vec][K]` and bias from fp32 `w [C, K]` and `bias [C]`, zero past the piece.
 fn emit_taps(body: &mut Vec<String>, taps: &[Vec<String>], bias: Option<&[String]>, count: u32) {
@@ -943,7 +836,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     .map(String::from)
     .to_vec();
     u64_names.extend(outs.iter().cloned());
-    let reg_decls = conv_registers(pred_names, u32_names, u64_names, f32_names);
+    let reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
     finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, 1,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
@@ -979,22 +872,9 @@ fn emit_piece_dispatch(body: &mut Vec<String>, layout: &ConvLayout, pieces: usiz
     body.push(format!("bra L_P{};", pieces - 1));
 }
 
-/// A conv kernel's register declarations.
-fn conv_registers(pred: Vec<String>, u32_: Vec<String>, u64_: Vec<String>, f32_: Vec<String>) -> Vec<PtxRegDecl> {
-    vec![
-        PtxRegDecl::Named { ty: PtxType::Pred, names: pred },
-        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_v0", "%b_v1", "%b_t", "%b_shfl_in", "%b_shfl_out"]),
-        PtxRegDecl::Named { ty: PtxType::U32, names: u32_ },
-        PtxRegDecl::Named { ty: PtxType::U64, names: u64_ },
-        PtxRegDecl::Named { ty: PtxType::F32, names: f32_ },
-    ]
-}
 
 /// Legalizes a conv kernel of `layout`: its plan, no PTX emitted (`finalize_planned_recurrence_kernel`
 /// certifies its body).
-#[allow(clippy::too_many_arguments)]
 fn plan_conv_kernel(
     target_sm: TargetSm,
     facts: NvidiaTargetFacts,
@@ -1004,37 +884,9 @@ fn plan_conv_kernel(
     params: Vec<PtxParam>,
     formal_abi: FormalKernelAbi,
 ) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
-    let legalize_req = IsaRequest {
-        target_sm,
-        mma_dtype: req.dtype,
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: layout.smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: layout.threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
-    Ok(PlannedRecurrenceKernel {
-        target_sm,
-        isa_plan,
-        launch_plan: None,
-        tmem_columns: 0,
-        threads_per_block: layout.threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    let launch = LaneLaunch { dtype: req.dtype, threads: layout.threads, smem_bytes: layout.smem_bytes, uses_pdl: req.uses_pdl };
+    plan_lane_kernel(target_sm, facts, launch, kernel_name, params, formal_abi)
 }
-
 /// The tap and bias sums a backward program writes to its scratch (`ConvScratch`): its taps' `K`, then its
 /// bias's where the conv has one.
 pub fn conv1d_sum_slots(req: RecurrencePlanRequest) -> u32 {
@@ -1245,20 +1097,6 @@ fn emit_backward_program(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, lay
     body.push("add.u64 %rd_sums, %rd_scratch, %rd_el;".into());
 }
 
-/// The thread's fp32 lanes `regs` stored to (`store`) or loaded from the scratch at `ptr`, in one transfer and
-/// unguarded: a lane past the piece's last channel (zero) as much as a live one, so the program's stores cover
-/// its rows whole.
-fn emit_scratch_lanes(body: &mut Vec<String>, store: bool, ptr: &str, regs: &[String]) {
-    let (width, list) = match regs.len() {
-        1 => (String::new(), regs[0].clone()),
-        n => (format!(".v{n}"), format!("{{{}}}", regs.join(", "))),
-    };
-    if store {
-        body.push(format!("st.global{width}.f32 [{ptr}], {list};"));
-    } else {
-        body.push(format!("ld.global{width}.f32 {list}, [{ptr}];"));
-    }
-}
 
 /// `%rd_sl`: the thread's lanes of row `row` (a u32 register) of its program's slab (`%rd_slab`).
 fn emit_slab_row(body: &mut Vec<String>, row: &str, layout: &ConvLayout) {
@@ -1973,7 +1811,7 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     .map(String::from)
     .to_vec();
     u64_names.extend(dys.iter().cloned());
-    let reg_decls = conv_registers(pred_names, u32_names, u64_names, f32_names);
+    let reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
     finalize_planned_recurrence_kernel(Emitter::Conv1dBackward, facts, planned, 1,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
@@ -2138,7 +1976,7 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     for names in [&terms, &totals, &comps] {
         f32_names.extend(names.iter().cloned());
     }
-    let reg_decls = conv_registers(
+    let reg_decls = lane_registers(
         ["%p_more", "%p_bias", "%p_sel", "%p_live"].map(String::from).to_vec(),
         ["%r_tid", "%r_blk", "%r_slot", "%r_p", "%r_fb", "%r_st", "%r_w", "%r_lb", "%r_cl", "%r_c"]
             .map(String::from)
