@@ -255,7 +255,8 @@ fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     // A split call's sinks join at its merge, which folds them after the parts.
-    if matches!(req.kind, AttentionScheduleKind::DecodeSplitKv) && req.has_sinks {
+    let sinks_of_split = matches!(req.kind, AttentionScheduleKind::DecodeSplitKv) && req.has_sinks;
+    if sinks_of_split {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
     if matches!(req.kind, AttentionScheduleKind::DecodeDirect) && req.requested_splits > 1 {
