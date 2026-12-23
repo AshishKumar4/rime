@@ -3,8 +3,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, Rounds, emit_attention_delta_ptx,
-    emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
+    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, Rounds, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -991,17 +990,23 @@ fn attention_takes_its_whole_surface() {
         };
         let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
-        // `D` by the backward's own product, against the reference's.
-        let backward = surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false);
-        let delta = load(&gpu, &emit_attention_delta_ptx(&backward, false, NvidiaTargetFacts::for_sm(target_sm).unwrap()).unwrap());
+        // `D` alone by the backward's own products (a delta call on the backward's layout: `O` in `D`'s place and the
+        // other terms, here none, in `dQ`'s zeros', which `D` adds into), against the reference's.
+        let delta_surface = AttentionSurface { delta: true, dq_only: true, bias_grads: false, ..surface };
+        let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
         let along_got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
         let mut delta_args = vec![q.clone(), k.clone()];
         if !values_in_key {
             delta_args.push(v.clone());
         }
-        delta_args.extend([d_out.clone(), output.clone()]);
+        delta_args.extend([d_out.clone(), lse.clone()]);
+        delta_args.extend(fill.map(|_| lse_tail.clone()));
+        delta_args.extend([output.clone(), along_got.clone()]);
+        delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        delta_args.extend(bias.operands(&gpu, &mut stream));
+        delta_args.extend(drop_operands(&mut stream));
         let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
-        stream.run(delta.launch(&delta_refs, &[&along_got], &[]).unwrap()).unwrap();
+        stream.run(delta.launch(&delta_refs, &[&along_got], &scalars).unwrap()).unwrap();
         assert_near(&format!("{what} D"), &values(&mut stream, &along_got), &along, 1e-2);
         let along = along_got;
         let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();

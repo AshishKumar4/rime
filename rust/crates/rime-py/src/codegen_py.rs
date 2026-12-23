@@ -22,7 +22,6 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
     InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
-    emit_attention_delta_ptx,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -253,7 +252,6 @@ fn codegen_emit_gemm_ptx<'py>(
     query_scales=false,
     key_scales=false,
     rounds=None,
-    terms=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -299,7 +297,6 @@ fn codegen_emit_attention_ptx<'py>(
     query_scales: bool,
     key_scales: bool,
     rounds: Option<f64>,
-    terms: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     if spans.is_none() && (span_ids || span_bits) {
         return Err(val_err("span_ids and span_bits describe spans: set spans"));
@@ -358,17 +355,16 @@ fn codegen_emit_attention_ptx<'py>(
         query_scales,
         key_scales,
         rounds: rounds.map(Rounds::of),
+        delta: false,
     };
-    // `delta`: the backward's `D` pre-pass, of the backward these arguments state.
+    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`).
     let (dir, delta) = match direction {
         "forward" | "fwd" => (AttentionDirection::Forward, false),
         "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
         "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
-    if terms && !delta {
-        return Err(val_err("terms describes a delta: set direction=\"delta\""));
-    }
+
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
     if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
         return Err(val_err("sliding_window mask requires window_size >= 1"));
@@ -391,15 +387,9 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface,
+        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
     };
-    let generated = if delta {
-        let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
-        emit_attention_delta_ptx(&spec, terms, facts)
-    } else {
-        emit_attention_ptx(&spec)
-    }
-    .map_err(|err| emit_err("attention", err))?;
+    let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
     kernel_to_py(py, &generated)
 }
 
