@@ -476,10 +476,24 @@ pub fn emit_attention_ptx(
 }
 
 /// Emits FlashAttention PTX planned for the device `facts` describe.
-pub fn emit_attention_ptx_with_facts(
+/// Emission-free Stage 4 prefill attention plan carrying legalized ISA metadata and formal ABI.
+#[derive(Debug, Clone)]
+pub struct PlannedAttentionKernel {
+    pub isa_plan: LegalizedIsaPlan,
+    pub formal_abi: crate::codegen::abi::FormalKernelAbi,
+    pub smem_bytes: u32,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub uses_tma: bool,
+    pub normalized_spec: AttentionCodegenSpec,
+}
+
+/// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
+/// without generating or verifying PTX text.
+pub fn plan_attention_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+) -> Result<PlannedAttentionKernel, EmitError<AttentionPlanError>> {
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
@@ -561,50 +575,133 @@ pub fn emit_attention_ptx_with_facts(
     } else {
         spec.swizzle
     };
-    let spec = &AttentionCodegenSpec { stages: spec.stages.min(spec.most_tiles()), swizzle, ..spec.clone() };
-    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
+    let normalized_spec = AttentionCodegenSpec {
+        stages: spec.stages.min(spec.most_tiles()),
+        swizzle,
+        ..spec.clone()
+    };
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq)
+        && normalized_spec.cluster_ctas > 1
+    {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
-                ctas: spec.cluster_ctas,
+                ctas: normalized_spec.cluster_ctas,
                 max: 1,
             },
         )
         .into());
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
-        spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
+        normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
     // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
     // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(spec.direction, AttentionDirection::Forward)
+        && matches!(normalized_spec.direction, AttentionDirection::Forward)
     {
-        align_up(spec.block_kv, spec.dtype.tcgen05_k())
+        align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
     } else {
-        spec.block_kv
+        normalized_spec.block_kv
     };
     let pv_req = IsaRequest {
-        tile_n: spec.value_dim,
+        tile_n: normalized_spec.value_dim,
         tile_k: pv_k,
         ..req
     };
     legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
-    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) {
-        for width in [spec.head_dim, spec.value_dim] {
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
+        for width in [normalized_spec.head_dim, normalized_spec.value_dim] {
             let dk_dv_req = IsaRequest {
-                tile_m: spec.block_kv,
+                tile_m: normalized_spec.block_kv,
                 tile_n: width,
-                tile_k: spec.block_q,
+                tile_k: normalized_spec.block_q,
                 ..req
             };
-            legalize_nvidia_request_with_facts(dk_dv_req, facts).map_err(AttentionPlanError::Legalize)?;
+            legalize_nvidia_request_with_facts(dk_dv_req, facts)
+                .map_err(AttentionPlanError::Legalize)?;
         }
     }
+    // A delta call without a dropout forms `D` from `O` on a 128-thread non-TMA forward-shaped grid.
+    if normalized_spec.surface.delta && normalized_spec.surface.dropout.is_none() {
+        use crate::codegen::abi::GridDimRule;
 
-    // A delta call without a dropout forms `D` from `O`; with one, the backward's own walk does (`bwd`).
-    if spec.surface.delta && spec.surface.dropout.is_none() {
-        return emit_attention_delta_ptx(spec, facts);
+        let (family, _) = normalized_spec.tile_family().map_err(AttentionPlanError::Legalize)?;
+        let (delta_smem, delta_tmem) = bwd::attention_delta_resources(&normalized_spec, family);
+        let delta_req = IsaRequest {
+            target_sm: normalized_spec.target_sm,
+            mma_dtype: normalized_spec.dtype,
+            tile_m: normalized_spec.block_q,
+            tile_n: normalized_spec.block_kv.min(normalized_spec.block_q),
+            tile_k: normalized_spec.value_dim,
+            stages: 1,
+            smem_bytes: delta_smem,
+            tmem_columns: delta_tmem,
+            threads_per_block: 128,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_tma: false,
+            uses_mma: true,
+            uses_cta_group_2: false,
+            uses_clc: false,
+            uses_pdl: normalized_spec.uses_pdl,
+        };
+        let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
+            .map_err(AttentionPlanError::Legalize)?;
+        let mut formal_abi =
+            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, 128, false)
+                .map_err(EmitError::<AttentionPlanError>::Internal)?;
+        let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
+            normalized_spec.surface.heads
+        } else {
+            1
+        };
+        formal_abi.grid_rules = [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: normalized_spec.block_q, mul: 1 },
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(heads),
+        ];
+        return Ok(PlannedAttentionKernel {
+            isa_plan: delta_plan,
+            formal_abi,
+            smem_bytes: delta_smem,
+            tmem_columns: delta_tmem,
+            threads_per_block: 128,
+            uses_tma: false,
+            normalized_spec,
+        });
     }
+    let formal_abi = build_attention_formal_abi(
+        &normalized_spec,
+        &plan,
+        smem_bytes,
+        threads_per_block,
+        uses_tma,
+    )
+    .map_err(EmitError::<AttentionPlanError>::Internal)?;
+    Ok(PlannedAttentionKernel {
+        isa_plan: plan,
+        formal_abi,
+        smem_bytes,
+        tmem_columns,
+        threads_per_block,
+        uses_tma,
+        normalized_spec,
+    })
+}
+
+pub fn emit_attention_ptx_with_facts(
+    spec: &AttentionCodegenSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_attention_with_facts(spec, facts)?;
+    // A delta call without a dropout forms `D` from `O`; with one, the backward's own walk does (`bwd`).
+    if planned.normalized_spec.surface.delta && planned.normalized_spec.surface.dropout.is_none() {
+        return emit_attention_delta_ptx(planned, facts);
+    }
+    let spec = &planned.normalized_spec;
+    let plan = planned.isa_plan;
+    let tmem_columns = planned.tmem_columns;
+    let threads_per_block = planned.threads_per_block;
     let kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             build_blackwell_tcgen05_attn_kernel(spec, &plan, tmem_columns, threads_per_block)
@@ -632,19 +729,11 @@ pub fn emit_attention_ptx_with_facts(
         }
     };
 
-    let formal_abi = build_attention_formal_abi(
-        spec,
-        &plan,
-        smem_bytes,
-        threads_per_block,
-        uses_tma,
-    )
-    .map_err(EmitError::<AttentionPlanError>::Internal)?;
     let emitter = match spec.direction {
         AttentionDirection::Forward => Emitter::AttentionForward,
         AttentionDirection::BackwardDkvDq => Emitter::AttentionBackward,
     };
-    certify_kernel(emitter, facts, plan, tmem_columns, kernel, formal_abi)
+    certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
 /// Emits a delta call without a dropout (`AttentionSurface::delta`): each query row's `D = rowsum(dO ∘ O)` by the
@@ -652,41 +741,23 @@ pub fn emit_attention_ptx_with_facts(
 /// has `D` bitwise that key's `dP`. It takes the backward's operands as a delta call lays them, by pointer, and walks the
 /// queries a tile at a time, as a forward's grid.
 fn emit_attention_delta_ptx(
-    spec: &AttentionCodegenSpec,
+    planned: PlannedAttentionKernel,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    use crate::codegen::abi::GridDimRule;
-
+    let spec = &planned.normalized_spec;
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let (kernel, smem_bytes, tmem_columns) = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
-    let req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.dtype,
-        tile_m: spec.block_q,
-        tile_n: spec.block_kv.min(spec.block_q),
-        tile_k: spec.value_dim,
-        stages: 1,
-        smem_bytes,
+    let (kernel, smem_bytes, tmem_columns) =
+        bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
+    debug_assert_eq!(smem_bytes, planned.smem_bytes);
+    debug_assert_eq!(tmem_columns, planned.tmem_columns);
+    certify_kernel(
+        Emitter::AttentionBackward,
+        facts,
+        planned.isa_plan,
         tmem_columns,
-        threads_per_block: 128,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: true,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: spec.uses_pdl,
-    };
-    let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
-    let mut formal_abi = build_attention_formal_abi(spec, &plan, smem_bytes, 128, false)
-        .map_err(EmitError::<AttentionPlanError>::Internal)?;
-    let heads = if spec.surface.layout == AttentionLayout::Bshd { spec.surface.heads } else { 1 };
-    formal_abi.grid_rules = [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: spec.block_q, mul: 1 },
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::Fixed(heads),
-    ];
-    certify_kernel(Emitter::AttentionBackward, facts, plan, tmem_columns, kernel, formal_abi)
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 fn build_attention_formal_abi(

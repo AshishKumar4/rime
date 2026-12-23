@@ -1289,6 +1289,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=4096,
+    up_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_swiglu_ptx<'py>(
@@ -1301,10 +1302,17 @@ fn codegen_emit_swiglu_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    up_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let gate_dtype = parse_io_dtype(io_dtype)?;
+    let up_dtype = match up_dtype {
+        Some(dt) => parse_io_dtype(dt)?,
+        None => gate_dtype,
+    };
     let spec = SwigluSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: gate_dtype,
+        up_dtype,
         layout: if packed {
             SwigluLayout::Packed
         } else {
@@ -1381,6 +1389,7 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    branch_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1393,15 +1402,22 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    branch_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "memory_blend" => StreamMixKind::MemoryBlend,
         "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
         other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
     };
+    let io_dt = parse_io_dtype(io_dtype)?;
+    let branch_dt = match branch_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io_dt,
+    };
     let spec = MhcStreamMixSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: io_dt,
+        branch_dtype: branch_dt,
         kind: mk,
         streams,
         backward,
