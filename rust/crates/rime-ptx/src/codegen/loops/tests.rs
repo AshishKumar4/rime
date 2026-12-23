@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rime_facts::TargetSm;
 
 use super::*;
-use crate::codegen::inst::{Addr, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, SpecialReg};
+use crate::codegen::inst::{Addr, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Space, SpecialReg};
 use crate::codegen::machine::eval_scalar;
 use crate::codegen::rows::ptx_eval::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 
@@ -55,18 +55,12 @@ fn reduced(op: RedOp, old: u64, new: u64) -> u64 {
     }
 }
 
-/// Runs every thread of the kernel for `loops`, one after the other, on buffers that start `shift` bytes past an
-/// aligned address. Outputs start as `0xa5`.
+/// Runs the kernel for `loops` on buffers that start `shift` bytes past an aligned address. Outputs start as `0xa5`.
 fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
     let kernel = emit(loops, TargetSm::Sm103a).expect("a kernel");
     for target in TARGETS {
         emit(loops, target).expect("a kernel");
     }
-    let body = kernel.module.kernels[0].body.stmts().expect("statements");
-    let labels: HashMap<&str, usize> = body.iter().enumerate().filter_map(|(at, statement)| match statement {
-        PtxStmt::Label(name) => Some((name.as_str(), at)),
-        PtxStmt::Op { .. } => None,
-    }).collect();
     let mut memory: Vec<Vec<u8>> = inputs.to_vec();
     let mut places: HashMap<String, usize> = (0..inputs.len()).map(|nth| (format!("in{nth}"), nth)).collect();
     for (nth, output) in loops.outputs.iter().enumerate() {
@@ -76,91 +70,169 @@ fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
             memory.push(vec![0xa5; (output.count * output.ty.bytes()) as usize]);
         }
     }
+    launch(&kernel, &places, &mut memory, shift);
+    (0..loops.outputs.len()).map(|nth| memory[places[&format!("out{nth}")]].clone()).collect()
+}
+
+/// A thread of a block, by its number, that has got to statement `at`.
+struct Thread<'k> {
+    number: u64,
+    at: usize,
+    registers: HashMap<&'k Reg, u64>,
+    is_over: bool,
+}
+
+/// Runs all of `kernel`, whose parameters are the buffers `places` names, on `memory`: the threads of a block one after
+/// the other, each as far as it gets without others.
+fn launch(kernel: &GeneratedKernel, places: &HashMap<String, usize>, memory: &mut [Vec<u8>], shift: u64) {
+    let body = kernel.module.kernels[0].body.stmts().expect("statements");
+    let labels: HashMap<&str, usize> = body.iter().enumerate().filter_map(|(at, statement)| match statement {
+        PtxStmt::Label(name) => Some((name.as_str(), at)),
+        PtxStmt::Op { .. } => None,
+    }).collect();
     let threads = u64::from(kernel.threads_per_block);
     let GridDimRule::Fixed(grid) = kernel.formal_abi.grid_rules[0] else {
         panic!("the grid is fixed");
     };
-    for step in 0..u64::from(grid) * threads {
-        let mut registers: HashMap<&Reg, u64> = HashMap::new();
-        let mut at = 0;
-        loop {
-            let PtxStmt::Op { guard, inst } = &body[at] else {
-                at += 1;
-                continue;
-            };
-            at += 1;
-            if guard.as_ref().is_some_and(|guard| (registers[&guard.pred] != 0) == guard.negated) {
-                continue;
+    for block in 0..u64::from(grid) {
+        let mut shared = vec![0xa5; kernel.smem_bytes as usize];
+        let start = |number| Thread { number, at: 0, registers: HashMap::new(), is_over: false };
+        let mut all: Vec<Thread<'_>> = (0..threads).map(start).collect();
+        while all.iter().any(|thread| !thread.is_over) {
+            for thread in &mut all {
+                go_on(thread, (body, &labels), (block, places), (memory, &mut shared), shift);
             }
-            let get = |operand: &Operand, registers: &HashMap<&Reg, u64>| match operand {
-                Operand::Reg(register) => registers[register],
-                Operand::Imm(bits) => bits.bits(),
-                Operand::Special(SpecialReg::Ctaid(_)) => step / threads,
-                Operand::Special(_) => step % threads,
-                Operand::Symbol(name) => (places[name] as u64 + 1) << 40 | shift,
-            };
-            // Where memory of `bytes` bytes is, which has to be aligned.
-            let place = |addr: &Addr, bytes: usize, registers: &HashMap<&Reg, u64>| {
-                let address = get(&addr.base, registers).wrapping_add(addr.offset as u64);
-                assert!(address.is_multiple_of(bytes as u64), "{bytes} bytes at {address:#x}");
-                let offset = (address & ((1 << 40) - 1)) - shift;
-                ((address >> 40) as usize - 1, offset as usize)
-            };
-            match inst {
-                PtxInst::Scalar { op, dst, srcs } => {
-                    let mut args = [0; 3];
-                    srcs.iter().zip(&mut args).for_each(|(from, to)| *to = get(from, &registers));
-                    registers.insert(dst, scalar(*op, args));
-                }
-                PtxInst::Load { ty, dst, addr, .. } if matches!(addr.base, Operand::Symbol(_)) => {
-                    assert_eq!(ty.bytes(), 8);
-                    let pointer = get(&addr.base, &registers);
-                    registers.insert(&dst[0], pointer);
-                }
-                PtxInst::Load { ty, dst, addr, .. } => {
-                    let bytes = ty.bytes() as usize;
-                    let (buffer, offset) = place(addr, bytes * dst.len(), &registers);
-                    for (nth, register) in dst.iter().enumerate() {
-                        let mut val = [0; 8];
-                        val[..bytes].copy_from_slice(&memory[buffer][offset + nth * bytes..][..bytes]);
-                        registers.insert(register, u64::from_le_bytes(val));
+            let mut votes = false;
+            for warp in all.chunks_mut(32).filter(|warp| !warp[0].is_over) {
+                let at = warp[0].at;
+                if let PtxStmt::Op { inst: PtxInst::VoteBallot { dst, pred, .. }, .. } = &body[at] {
+                    assert!(warp.iter().all(|lane| lane.at == at && !lane.is_over), "a vote of some lanes");
+                    let count = warp.iter().enumerate().map(|(nth, lane)| lane.registers[pred] << nth).sum();
+                    for lane in warp {
+                        lane.registers.insert(dst, count);
+                        lane.at += 1;
                     }
+                    votes = true;
                 }
-                PtxInst::Store { ty, addr, src, .. } => {
-                    let bytes = ty.bytes() as usize;
-                    let (buffer, offset) = place(addr, bytes * src.len(), &registers);
-                    for (nth, val) in src.iter().enumerate() {
-                        let val = get(val, &registers).to_le_bytes();
-                        memory[buffer][offset + nth * bytes..][..bytes].copy_from_slice(&val[..bytes]);
-                    }
-                }
-                PtxInst::RedGlobal { op, addr, src } => {
-                    let bytes = op.bytes() as usize;
-                    let (buffer, offset) = place(addr, bytes * src.len(), &registers);
-                    for (own, val) in memory[buffer][offset..].chunks_exact_mut(bytes).zip(src) {
-                        let mut old = [0; 8];
-                        old[..bytes].copy_from_slice(own);
-                        let sum = reduced(*op, u64::from_le_bytes(old), get(val, &registers));
-                        own.copy_from_slice(&sum.to_le_bytes()[..bytes]);
-                    }
-                }
-                PtxInst::Unpack { dst, src } => {
-                    let word = registers[src];
-                    for (nth, half) in dst.iter().enumerate() {
-                        registers.insert(half, word >> (16 * nth) & 0xffff);
-                    }
-                }
-                PtxInst::Pack { dst, srcs } => {
-                    let word = srcs.iter().rev().fold(0, |word, half| word << 16 | registers[half] & 0xffff);
-                    registers.insert(dst, word);
-                }
-                PtxInst::Bra { target } => at = labels[target.as_str()],
-                PtxInst::Ret => break,
-                other => panic!("{other:?} is not one of a loop's"),
+            }
+            if !votes {
+                all.iter_mut().filter(|thread| !thread.is_over).for_each(|thread| thread.at += 1);
             }
         }
     }
-    (0..loops.outputs.len()).map(|nth| memory[places[&format!("out{nth}")]].clone()).collect()
+}
+
+/// Runs `thread` until it is over or waits for others.
+fn go_on<'k>(
+    thread: &mut Thread<'k>,
+    (body, labels): (&'k [PtxStmt], &HashMap<&str, usize>),
+    (block, places): (u64, &HashMap<String, usize>),
+    (memory, shared): (&mut [Vec<u8>], &mut Vec<u8>),
+    shift: u64,
+) {
+    let Thread { number, at, registers, is_over } = thread;
+    while !*is_over {
+        let PtxStmt::Op { guard, inst } = &body[*at] else {
+            *at += 1;
+            continue;
+        };
+        if matches!(inst, PtxInst::VoteBallot { .. } | PtxInst::BarSync { .. }) {
+            return;
+        }
+        *at += 1;
+        if guard.as_ref().is_some_and(|guard| (registers[&guard.pred] != 0) == guard.negated) {
+            continue;
+        }
+        let get = |operand: &Operand, registers: &HashMap<&Reg, u64>| match operand {
+            Operand::Reg(register) => registers[register],
+            Operand::Imm(bits) => bits.bits(),
+            Operand::Special(SpecialReg::Ctaid(_)) => block,
+            Operand::Special(_) => *number,
+            Operand::Symbol(name) if name == sort::SHARED => 0,
+            Operand::Symbol(name) => (places[name] as u64 + 1) << 40 | shift,
+        };
+        // Where memory of `bytes` bytes is, which has to be aligned.
+        let place = |addr: &Addr, bytes: usize, registers: &HashMap<&Reg, u64>| {
+            let address = get(&addr.base, registers).wrapping_add(addr.offset as u64);
+            assert!(address.is_multiple_of(bytes as u64), "{bytes} bytes at {address:#x}");
+            let offset = (address & ((1 << 40) - 1)) - shift;
+            ((address >> 40) as usize - 1, offset as usize)
+        };
+        match inst {
+            PtxInst::Scalar { op, dst, srcs } => {
+                let mut args = [0; 3];
+                srcs.iter().zip(&mut args).for_each(|(from, to)| *to = get(from, registers));
+                registers.insert(dst, scalar(*op, args));
+            }
+            PtxInst::Load { ty, dst, addr, .. } if matches!(addr.base, Operand::Symbol(_)) => {
+                assert_eq!(ty.bytes(), 8);
+                let pointer = get(&addr.base, registers);
+                registers.insert(&dst[0], pointer);
+            }
+            PtxInst::Load { space: Space::Shared, ty, dst, addr } => {
+                let (first, bytes) = (get(&addr.base, registers) + addr.offset as u64, ty.bytes() as usize);
+                let mut val = [0; 8];
+                val[..bytes].copy_from_slice(&shared[first as usize..][..bytes]);
+                registers.insert(&dst[0], u64::from_le_bytes(val));
+            }
+            PtxInst::Store { space: Space::Shared, ty, addr, src } => {
+                let (first, bytes) = (get(&addr.base, registers) + addr.offset as u64, ty.bytes() as usize);
+                let val = get(&src[0], registers).to_le_bytes();
+                shared[first as usize..][..bytes].copy_from_slice(&val[..bytes]);
+            }
+            PtxInst::Load { ty, dst, addr, .. } => {
+                let bytes = ty.bytes() as usize;
+                let (buffer, offset) = place(addr, bytes * dst.len(), registers);
+                for (nth, register) in dst.iter().enumerate() {
+                    let mut val = [0; 8];
+                    val[..bytes].copy_from_slice(&memory[buffer][offset + nth * bytes..][..bytes]);
+                    registers.insert(register, u64::from_le_bytes(val));
+                }
+            }
+            PtxInst::Store { ty, addr, src, .. } => {
+                let bytes = ty.bytes() as usize;
+                let (buffer, offset) = place(addr, bytes * src.len(), registers);
+                for (nth, val) in src.iter().enumerate() {
+                    let val = get(val, registers).to_le_bytes();
+                    memory[buffer][offset + nth * bytes..][..bytes].copy_from_slice(&val[..bytes]);
+                }
+            }
+            PtxInst::RedGlobal { op, addr, src } => {
+                let bytes = op.bytes() as usize;
+                let (buffer, offset) = place(addr, bytes * src.len(), registers);
+                for (own, val) in memory[buffer][offset..].chunks_exact_mut(bytes).zip(src) {
+                    let mut old = [0; 8];
+                    old[..bytes].copy_from_slice(own);
+                    let sum = reduced(*op, u64::from_le_bytes(old), get(val, registers));
+                    own.copy_from_slice(&sum.to_le_bytes()[..bytes]);
+                }
+            }
+            PtxInst::AtomGlobalCas { ty, dst, addr, old, new } => {
+                let bytes = ty.bytes() as usize;
+                let (buffer, offset) = place(addr, bytes, registers);
+                let own = &mut memory[buffer][offset..offset + bytes];
+                let mut was = [0; 8];
+                was[..bytes].copy_from_slice(own);
+                if own[..] == get(old, registers).to_le_bytes()[..bytes] {
+                    own.copy_from_slice(&get(new, registers).to_le_bytes()[..bytes]);
+                }
+                registers.insert(dst, u64::from_le_bytes(was));
+            }
+            PtxInst::Unpack { dst, src } => {
+                let word = registers[src];
+                for (nth, half) in dst.iter().enumerate() {
+                    registers.insert(half, word >> (16 * nth) & 0xffff);
+                }
+            }
+            PtxInst::Pack { dst, srcs } => {
+                let word = srcs.iter().rev().fold(0, |word, half| word << 16 | registers[half] & 0xffff);
+                registers.insert(dst, word);
+            }
+            PtxInst::Bra { target } => *at = labels[target.as_str()],
+            PtxInst::Ret => *is_over = true,
+            other => panic!("{other:?} is not one of a loop's"),
+        }
+    }
 }
 
 fn floats(vals: &[f32]) -> Vec<u8> {
@@ -502,7 +574,94 @@ fn functions_are_as_near_as_their_numbers_allow() {
     };
     near(Binary::Power, 1, f64::powf);
     near(Binary::Atan2, 1, f64::atan2);
+    near(Binary::Remainder, 0, |a, b| a % b);
     near(Binary::Maximum, 0, |a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) });
+}
+
+#[test]
+fn functions_of_64_bits_are_as_near_as_theirs() {
+    let mapped = |nodes: Vec<Node>, inputs: &[&[f64]]| -> Vec<f64> {
+        let count = inputs[0].len() as u64;
+        let loops = one(vec![buffer(Ty::F64, count); inputs.len()], buffer(Ty::F64, count), each(&[count], nodes));
+        let inputs: Vec<Vec<u8>> = inputs.iter().map(|vals| vals.iter().flat_map(|val| val.to_le_bytes()).collect()).collect();
+        run(&loops, &inputs, 0)[0].as_chunks::<8>().0.iter().map(|val| f64::from_le_bytes(*val)).collect()
+    };
+    let off = |found: f64, want: f64| {
+        let place = |val: f64| if val < 0.0 { -((val.to_bits() & (u64::MAX >> 1)) as i128) } else { i128::from(val.to_bits()) };
+        match (found.is_nan(), want.is_nan()) {
+            (true, true) => 0,
+            (false, false) => if found == want { 0 } else { place(found).abs_diff(place(want)) },
+            _ => u128::MAX,
+        }
+    };
+    let mut points = vec![0.0f64, -0.0, 1.0, -1.0, 0.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 5e-324, -1e-310, 1e-300, 1e300];
+    for nth in 0..500 {
+        // From 1e-17 to about 700, both ways, and near 1.
+        let size = 10f64.powf(f64::from(nth) / 25.0 - 17.0) * 0.8;
+        points.extend([size, -size, 1.0 + size.min(0.3), 1.0 - size.min(0.3)]);
+    }
+    let near = |op: Unary, by: u128, points: &[f64], want: fn(f64) -> f64| {
+        let found = mapped(vec![load(0, Index::dim(0)), Node::Unary(op, 0)], &[points]);
+        let worst = points.iter().zip(found).map(|(point, found)| (off(found, want(*point)), *point, found));
+        let (worst, point, found) = worst.max_by_key(|(off, ..)| *off).expect("points");
+        assert!(worst <= by, "{op:?} of {point:e} is {:e}, not {found:e}: {worst}", want(point));
+    };
+    near(Unary::Exp, 2, &points, f64::exp);
+    near(Unary::ExpMinusOne, 4, &points, f64::exp_m1);
+    near(Unary::Log, 2, &points, f64::ln);
+    near(Unary::LogPlusOne, 4, &points, f64::ln_1p);
+    near(Unary::Logistic, 4, &points, |x| if x < -709.0 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) });
+    near(Unary::Tanh, 6, &points, f64::tanh);
+    near(Unary::Cbrt, 1, &points, f64::cbrt);
+    // Of so many turns, too, that a float next to one of these is several further on; and as near to a whole number of
+    // quarters as one of this size is.
+    let mut turns = points.clone();
+    turns.extend((0..600).map(|nth| 1.37 * 2f64.powi(nth % 300 * 3 + 10) * if nth < 300 { 1.0 } else { -1.1 }));
+    turns.extend((1..200).map(|nth| f64::from(nth * nth * 7) * std::f64::consts::FRAC_PI_2));
+    turns.extend([6381956970095103.0 * 2f64.powi(797), 1_048_576.0, f64::MAX, 2f64.powi(1023)]);
+    near(Unary::Sine, 2, &turns, f64::sin);
+    near(Unary::Cosine, 2, &turns, f64::cos);
+    near(Unary::Tan, 4, &turns, f64::tan);
+
+    let others = [0.0f64, -0.0, 1.0, -1.0, 2.0, -3.0, 0.5, 2.5, 1e-3, 130.0, -45.7, 1e10, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    let pairs: Vec<(f64, f64)> = points.iter().flat_map(|a| others.map(|b| (*a, b))).step_by(4).collect();
+    let (a, b): (Vec<f64>, Vec<f64>) = pairs.iter().copied().unzip();
+    let near = |op: Binary, by: u128, want: fn(f64, f64) -> f64| {
+        let nodes = vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(op, 0, 1)];
+        let found = mapped(nodes, &[&a, &b]);
+        let worst = pairs.iter().zip(found).map(|((a, b), found)| (off(found, want(*a, *b)), (*a, *b), found));
+        let (worst, (a, b), found) = worst.max_by_key(|(off, ..)| *off).expect("pairs");
+        assert!(worst <= by, "{op:?} of {a:e} and {b:e} is {:e}, not {found:e}: {worst}", want(a, b));
+    };
+    near(Binary::Power, 3, f64::powf);
+    near(Binary::Atan2, 3, f64::atan2);
+    near(Binary::Remainder, 0, |a, b| a % b);
+}
+
+#[test]
+fn integers_have_the_powers_that_wrap() {
+    for ty in [Ty::S8, Ty::U8, Ty::S32, Ty::U32, Ty::S64, Ty::U64] {
+        let size = ty.bytes() as usize;
+        let pairs: Vec<(i64, i64)> = [0i64, 1, -1, 2, -2, 3, 7, -10, 100].iter()
+            .flat_map(|a| [0i64, 1, 2, 3, 5, 13, 64, 101, -1, -2, -3].map(|b| (*a, b))).collect();
+        let column = |of: fn(&(i64, i64)) -> i64| -> Vec<u8> {
+            pairs.iter().flat_map(|pair| of(pair).to_le_bytes()[..size].to_vec()).collect()
+        };
+        let count = pairs.len() as u64;
+        let nodes = vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Power, 0, 1)];
+        let loops = one(vec![buffer(ty, count); 2], buffer(ty, count), each(&[count], nodes));
+        let found = run(&loops, &[column(|pair| pair.0), column(|pair| pair.1)], 0).remove(0);
+        for ((a, b), found) in pairs.iter().zip(found.chunks_exact(size)) {
+            // Without a sign, what is below zero is as many as all there are less that.
+            let times = if ty.is_signed() || *b >= 0 { *b as u64 } else { *b as u64 & (u64::MAX >> (64 - 8 * size)) };
+            let own = (0..64).rev().fold(1i64, |val, bit| {
+                let val = val.wrapping_mul(val);
+                if times >> bit & 1 == 1 { val.wrapping_mul(*a) } else { val }
+            });
+            let want = if ty.is_signed() && *b < 0 && a.abs() != 1 { 0 } else { own };
+            assert_eq!(found, &want.to_le_bytes()[..size], "{a} to the power {b} as {ty:?}");
+        }
+    }
 }
 
 #[test]
@@ -571,7 +730,12 @@ fn elements_that_go_to_one_place_are_combined_there() {
     let places = [2i32, 0, 2, -1, 4, 5, 2, i32::MIN];
     let starts: Vec<u8> = places.iter().flat_map(|place| place.to_le_bytes()).collect();
     let all = [Ty::S32, Ty::S64, Ty::U32, Ty::U64, Ty::F32, Ty::F64, Ty::U8, Ty::Bf16];
-    let ways = [Binary::Add, Binary::And, Binary::Maximum, Binary::Minimum, Binary::Or, Binary::Xor];
+    let ways = [Binary::Add, Binary::Multiply, Binary::And, Binary::Maximum, Binary::Minimum, Binary::Or, Binary::Xor];
+    let product = |ty: Ty, a: u64, b: u64| match ty {
+        Ty::F32 => u64::from((f32::from_bits(a as u32) * f32::from_bits(b as u32)).to_bits()),
+        Ty::F64 => (f64::from_bits(a) * f64::from_bits(b)).to_bits(),
+        _ => a.wrapping_mul(b),
+    };
     let mut combined = 0;
     for (ty, by) in all.into_iter().flat_map(|ty| ways.map(Some).into_iter().chain([None]).map(move |by| (ty, by))) {
         if by.is_some_and(|by| !has_reduction(by, ty)) {
@@ -596,8 +760,12 @@ fn elements_that_go_to_one_place_are_combined_there() {
                 for at in 0..width as usize {
                     let to = (*place as usize * width as usize + at) * size;
                     let new = bits(&updates[(nth * width as usize + at) * size..][..size]);
-                    let op = by.and_then(|by| reduction(by, ty));
-                    let val = op.map_or(new, |op| reduced(op, bits(&want[to..to + size]), new));
+                    let old = bits(&want[to..to + size]);
+                    let val = match by {
+                        None => new,
+                        Some(Binary::Multiply) => product(ty, old, new),
+                        Some(by) => reduced(reduction(by, ty).expect("an instruction"), old, new),
+                    };
                     want[to..to + size].copy_from_slice(&val.to_le_bytes()[..size]);
                 }
             }
@@ -607,7 +775,7 @@ fn elements_that_go_to_one_place_are_combined_there() {
             }
         }
     }
-    assert_eq!(combined, 2 + 4 * 6);
+    assert_eq!(combined, 2 * 2 + 4 * 7);
 }
 
 /// Steps that may go to one place cannot load what is there: another may have been there before.
@@ -730,7 +898,7 @@ fn loops_that_make_no_sense_are_refused() {
     };
     assert!(!is_refused(&|_| {}));
     assert!(is_refused(&|loops| loops.in_place.clear()));
-    assert!(is_refused(&|loops| loops.parts[0].stores[0].by = Some(Binary::Multiply)));
+    assert!(is_refused(&|loops| loops.parts[0].stores[0].by = Some(Binary::Subtract)));
     assert!(is_refused(&|loops| loops.parts[0].stores[0].when = Some(0)));
 
     // A start is known before the step that names it, and is a number to nothing.
@@ -761,4 +929,120 @@ fn loops_that_make_no_sense_are_refused() {
     assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0, 1], vec![3, 3]), 1));
     assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum], fold(vec![0], vec![4]), 1));
     assert!(part(vec![zero, Node::Held(0), each], fold(vec![0], vec![1]), 2));
+}
+
+// --- sorting ------------------------------------------------------------------------------------
+
+/// What says that the first of two elements of `of` comes first where its first tensor has the lesser number.
+fn lesser(of: &[Ty]) -> Loops {
+    let inputs = of.iter().flat_map(|ty| [buffer(*ty, 1); 2]).collect();
+    let nodes = vec![load(0, Index::default()), load(1, Index::default()), Node::Compare(Compare::Lt, 0, 1)];
+    one(inputs, buffer(Ty::Pred, 1), each(&[], nodes))
+}
+
+/// A device of so many bytes of shared memory, so that a tile has as few elements as it may.
+fn small(target: TargetSm, max_smem_bytes: u32) -> NvidiaTargetFacts {
+    NvidiaTargetFacts { max_smem_bytes, ..NvidiaTargetFacts::for_sm(target).expect("facts") }
+}
+
+/// Sorts `lines` lines of `tensors` as far as the first `wanted` of each, by kernels, and gives what is left of them.
+fn sorted(of: &[Ty], (lines, length, wanted): (u64, u64, u64), mut tensors: Vec<Vec<u8>>, facts: &NvidiaTargetFacts) -> Vec<Vec<u8>> {
+    let bytes = of.iter().map(|ty| ty.bytes()).sum();
+    let mut left = length;
+    for pass in passes(length, wanted, bytes, facts).expect("passes") {
+        let sort = Sort { of: of.to_vec(), lines, length: left, pass, before: lesser(of) };
+        let kernel = emit_sort(&sort, facts).expect("a kernel");
+        let names = ["in", "out"].iter().flat_map(|kind| (0..of.len()).map(move |nth| format!("{kind}{nth}")));
+        let places = names.enumerate().map(|(nth, name)| (name, nth)).collect();
+        let [_, after] = sort.buffers();
+        tensors.extend(after.iter().map(|buffer| vec![0xa5; (buffer.count * buffer.ty.bytes()) as usize]));
+        launch(&kernel, &places, &mut tensors, 0);
+        tensors.drain(..of.len());
+        left = pass.left(left);
+    }
+    assert!(left >= wanted.min(length) && left <= length);
+    tensors
+}
+
+/// Numbers in no order, of which many are the same.
+fn mixed(count: u64) -> impl Iterator<Item = u64> {
+    (0..count).map(|nth| (nth.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 1000)
+}
+
+#[test]
+fn lines_are_sorted_and_what_is_alike_keeps_its_order() {
+    let (few, more) = (small(TargetSm::Sm103a, 16 << 10), small(TargetSm::Sm103a, 64 << 10));
+    let shapes = [
+        // Several lines to a tile, of which none, some and all of a thread's elements are in one.
+        (300, 2), (90, 7), (70, 16), (33, 17), (3, 200), (1, 512),
+        // Several tiles to a line, the last run whole, short and alone.
+        (2, 513), (1, 1024), (3, 1500), (1, 4096), (1, 4700),
+    ];
+    for (lines, length) in shapes {
+        for wanted in [length, 1, 3, 100] {
+            let keys: Vec<u32> = mixed(lines * length).map(|val| val as u32).collect();
+            let places: Vec<u32> = (0..length as u32).cycle().take(keys.len()).collect();
+            let mut want: [Vec<u32>; 2] = Default::default();
+            for (line, from) in keys.chunks_exact(length as usize).enumerate() {
+                let mut order: Vec<u32> = (0..length as u32).collect();
+                order.sort_by_key(|at| from[*at as usize]);
+                order.truncate(wanted as usize);
+                want[0].extend(order.iter().map(|at| keys[line * length as usize + *at as usize]));
+                want[1].extend(order);
+            }
+            let bytes = |vals: &[u32]| vals.iter().flat_map(|val| val.to_le_bytes()).collect::<Vec<u8>>();
+            for facts in [&few, &more] {
+                let found = sorted(&[Ty::U32; 2], (lines, length, wanted), vec![bytes(&keys), bytes(&places)], facts);
+                for (found, want) in found.iter().zip(&want) {
+                    // Of each line there may be more than was wanted.
+                    let line = found.len() / lines as usize;
+                    let wanted = 4 * wanted.min(length) as usize;
+                    let found: Vec<u8> = found.chunks_exact(line).flat_map(|line| line[..wanted].to_vec()).collect();
+                    assert!(found == bytes(want), "{wanted} bytes of {lines}x{length}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_type_is_sorted_with_what_belongs_to_it() {
+    let count = 1100;
+    for ty in [Ty::Pred, Ty::S8, Ty::U8, Ty::S16, Ty::U16, Ty::F16, Ty::Bf16, Ty::S32, Ty::F32, Ty::S64, Ty::U64, Ty::F64] {
+        // Bytes that are numbers of every type, and in the order of what they are.
+        let keys: Vec<u64> = mixed(count).map(|val| val % if ty == Ty::Pred { 2 } else { 100 }).collect();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|at| keys[*at]);
+        let of = [ty, Ty::U8, Ty::F64, Ty::Bf16];
+        let bytes = |at: usize| of.map(|own| {
+            let val = if own == ty { keys[at] } else { at as u64 * 7 };
+            val.to_le_bytes()[..own.bytes() as usize].to_vec()
+        });
+        let tensors = |order: &mut dyn Iterator<Item = usize>| {
+            let mut tensors = vec![Vec::new(); of.len()];
+            order.for_each(|at| tensors.iter_mut().zip(bytes(at)).for_each(|(all, own)| all.extend(own)));
+            tensors
+        };
+        let found = sorted(&of, (1, count, count), tensors(&mut (0..keys.len())), &small(TargetSm::Sm103a, 32 << 10));
+        assert!(found == tensors(&mut order.into_iter()), "{ty:?}");
+    }
+}
+
+#[test]
+fn every_target_has_the_kernels_of_a_long_sort() {
+    let of = [Ty::F32, Ty::S32];
+    for target in TARGETS {
+        let facts = NvidiaTargetFacts::for_sm(target).expect("facts");
+        let (mut left, mut count) = (1 << 20, 0);
+        for pass in passes(left, left, 8, &facts).expect("passes") {
+            let sort = Sort { of: of.to_vec(), lines: 1, length: left, pass, before: lesser(&of) };
+            emit_sort(&sort, &facts).expect("a kernel");
+            left = pass.left(left);
+            count += 1;
+        }
+        // A tile has some thousand elements, and each pass after the first sorts twice as many.
+        assert!((left, count <= 10) == (1 << 20, true), "{count} passes on {target:?}");
+        // The first few of many are found by as few passes as leave them.
+        assert_eq!(passes(1 << 20, 50, 8, &facts).expect("passes").len(), 3, "{target:?}");
+    }
 }

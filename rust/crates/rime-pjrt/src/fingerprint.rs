@@ -208,6 +208,11 @@ impl Writer<'_> {
                 self.out.write_u64(*dim as u64);
                 self.inner(*body);
             }
+            Op::Merge { body, pass } => {
+                self.out.write_str("merge");
+                self.numbers([pass.from, pass.to, pass.keep].into_iter());
+                self.inner(*body);
+            }
             Op::Dot(dot) => {
                 self.out.write_str("dot");
                 for pairs in [&dot.batch, &dot.contract] {

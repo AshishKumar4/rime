@@ -1834,6 +1834,59 @@ mod tests {
         assert!(race.contains("a read"), "{race}");
     }
 
+    /// A narrow read that tensor data places needs what it may read to have been written, and not all of the last word.
+    #[test]
+    fn a_narrow_read_somewhere_needs_only_the_bytes_it_may_read() {
+        let kernel = |last: u32| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd2, [in];
+                 mov.u32 %r0, %tid.x;
+                 setp.lt.u32 %p0, %r0, 5;
+                 @%p0 st.shared.u8 [%r0], %r0;
+                 bar.sync 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd2, %rd2, %rd1;
+                 add.u64 %rd1, %rd0, %rd1;
+                 ld.global.b32 %r1, [%rd2];
+                 min.u32 %r1, %r1, {last};
+                 ld.shared.u8 %r2, [%r1];
+                 st.global.b32 [%rd1], %r2;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel(4), Ok(()));
+        let early = kernel(5).expect_err("nothing wrote the sixth byte");
+        assert!(early.contains("before anything wrote it"), "{early}");
+    }
+
+    /// What tensor data decides is not done again and again, but for an exchange with what an element was, until it is that.
+    #[test]
+    fn an_exchange_is_tried_again_only_with_what_is_there() {
+        let kernel = |last: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 mov.f32 %f0, 0f00000000;
+                 st.global.f32 [%rd1], %f0;
+                 ld.global.b32 %r1, [%rd1];
+                 L_AGAIN: add.u32 %r2, %r1, 1;
+                 atom.global.cas.b32 %r3, [%rd1], %r1, %r2;
+                 setp.ne.u32 %p0, %r3, %r1;
+                 {last}
+                 @%p0 bra L_AGAIN;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("mov.b32 %r1, %r3;"), Ok(()));
+        for last in ["", "mov.b32 %r1, %r2;", "mov.b32 %r1, %r3; st.global.b32 [%rd1], %r3; mov.b32 %r1, %r3;"] {
+            let endless = kernel(last).expect_err("what it is compared with is not what was there");
+            assert!(endless.contains("a backward branch"), "{endless}");
+        }
+    }
+
     /// Clusters that differ in where they store are not taken for the same because lanes that do not store yet wait
     /// for the one that does, at an instruction that gives them all one address.
     #[test]

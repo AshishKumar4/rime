@@ -402,6 +402,7 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
         PtxInst::Scalar { .. }
         | PtxInst::Load { space: Space::Global, .. }
         | PtxInst::Store { space: Space::Global, .. }
+        | PtxInst::AtomGlobalCas { .. }
         | PtxInst::RedGlobal { .. } => Vec::new(),
         PtxInst::TmaLoad { dst, map, bar, .. } => {
             let mut decide: Vec<u32> = bases(&[dst, bar]);
@@ -486,14 +487,17 @@ impl<'a> Program<'a> {
             });
         }
         for (pc, op) in ops.iter_mut().enumerate() {
-            if let PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } = op.inst {
+            if let PtxInst::Store { space: Space::Global, .. }
+            | PtxInst::RedGlobal { .. }
+            | PtxInst::AtomGlobalCas { .. } = op.inst
+            {
                 op.around = Around::new(&loops, pc);
             }
         }
         let uses = |want: fn(&PtxInst<u32>) -> bool| ops.iter().any(|op| want(&op.inst));
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
         let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
-        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobal { .. }));
+        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobal { .. } | PtxInst::AtomGlobalCas { .. }));
         let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
         let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
@@ -537,6 +541,7 @@ impl<'a> Program<'a> {
                 PtxInst::Load { space: Space::Global, .. }
                     | PtxInst::Store { space: Space::Global, .. }
                     | PtxInst::RedGlobal { .. }
+                    | PtxInst::AtomGlobalCas { .. }
                     | PtxInst::CpAsync { .. }
             );
             op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
@@ -644,6 +649,38 @@ impl<'a> Program<'a> {
             }
         }
         Ok(loops)
+    }
+
+    /// Whether the branch at `pc`, back to an instruction before it, is only taken because another thread was faster: all
+    /// that is done in between and that others see is one exchange with what an element was, and it is done again with what
+    /// the element is instead. One of the threads that want the same element always gets it, so none waits forever.
+    fn check_retry(&self, pc: usize) -> Result<(), String> {
+        let branch = &self.ops[pc];
+        let between = &self.ops[branch.target..pc];
+        let mut swaps = between.iter().filter_map(|op| match &op.inst {
+            PtxInst::AtomGlobalCas { dst, old, .. } if op.guard.is_none() => Some((*dst, reg_of(old))),
+            _ => None,
+        });
+        let quiet = between.iter().all(|op| {
+            let computes = matches!(op.inst, PtxInst::Scalar { .. } | PtxInst::Unpack { .. } | PtxInst::Pack { .. });
+            computes || matches!(op.inst, PtxInst::AtomGlobalCas { .. })
+        });
+        let (Some((found, old)), None, true) = (swaps.next(), swaps.next(), quiet) else {
+            return Err("a backward branch".into());
+        };
+        let other = |op: &Op| {
+            let compares = matches!(op.inst, PtxInst::Scalar { op: ScalarOp::SetpNeU32 | ScalarOp::SetpNeU64, .. });
+            let both = op.srcs.contains(&found) && op.srcs.contains(&old);
+            compares && both && branch.guard.as_ref().is_some_and(|guard| !guard.negated && op.defs == [guard.pred])
+        };
+        let moves = |op: &Op| {
+            let moves = matches!(op.inst, PtxInst::Scalar { op: ScalarOp::MovB32 | ScalarOp::MovB64, .. });
+            moves && op.srcs == [found] && op.defs == [old]
+        };
+        let [.., compared, moved] = between else {
+            return Err("a backward branch".into());
+        };
+        if other(compared) && moves(moved) { Ok(()) } else { Err("a backward branch".into()) }
     }
 }
 
@@ -1801,6 +1838,10 @@ impl<'a> Machine<'a> {
         let warp_uniform = mask == ALL_LANES
             && op.guard.as_ref().is_some_and(|g| self.ctas[c].warps[w].regs.is_uniform(g.pred));
         let (region, next, loops) = match &op.inst {
+            PtxInst::Bra { .. } if op.target <= pc => {
+                program.check_retry(pc).map_err(decides)?;
+                (op.target..pc, pc + 1, true)
+            }
             PtxInst::Bra { .. } => {
                 let loops = program.check_optional(pc, warp_uniform).map_err(decides)?;
                 (pc + 1..op.target, op.target, loops)
@@ -1868,6 +1909,11 @@ impl<'a> Machine<'a> {
                 }
             }
             PtxInst::Store { .. } | PtxInst::RedGlobal { .. } => self.conditional_store = true,
+            PtxInst::AtomGlobalCas { dst, .. } => {
+                self.conditional_store = true;
+                self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                self.followers.same(warp, *dst, mask);
+            }
             PtxInst::Tcgen05Ld { .. } | PtxInst::Tcgen05St { .. } | PtxInst::Tcgen05Wait { .. }
                 if mask == ALL_LANES =>
             {
@@ -3386,6 +3432,11 @@ impl<'a> Machine<'a> {
             PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
                 self.global_store((c, w), op, mask)?;
             }
+            PtxInst::AtomGlobalCas { dst, .. } => {
+                self.global_store((c, w), op, mask)?;
+                self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                self.followers.same(warp, *dst, mask);
+            }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
@@ -3764,6 +3815,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Store { .. }
             | PtxInst::AtomSharedAddU32 { .. }
             | PtxInst::RedGlobal { .. }
+            | PtxInst::AtomGlobalCas { .. }
             | PtxInst::NoUnroll
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
@@ -4346,8 +4398,9 @@ impl<'a> Machine<'a> {
     /// A store or reduction into global memory.
     fn global_store(&mut self, (c, w): (usize, usize), op: &Op, mask: u32) -> Step<()> {
         let (addr, src, bytes, adds) = match &op.inst {
-            PtxInst::Store { ty, addr, src, .. } => (addr, src, ty.bytes(), false),
-            PtxInst::RedGlobal { op, addr, src } => (addr, src, op.bytes(), true),
+            PtxInst::Store { ty, addr, src, .. } => (addr, &src[..], ty.bytes(), false),
+            PtxInst::RedGlobal { op, addr, src } => (addr, &src[..], op.bytes(), true),
+            PtxInst::AtomGlobalCas { ty, addr, new, .. } => (addr, std::slice::from_ref(new), ty.bytes(), true),
             _ => return Err("is no store".into()),
         };
         let total = bytes * src.len() as u32;
@@ -4474,7 +4527,9 @@ impl<'a> Machine<'a> {
                     self.check_aligned(at, total)?;
                 }
                 let by = self.agent(c, w, lane, Proxy::Generic);
-                self.shared_read(c, by, at, last - at + total, access.by_lane(lane))?;
+                for (at, bytes) in pieces(at, last - at + total) {
+                    self.shared_read(c, by, at, bytes, access.by_lane(lane))?;
+                }
                 if at == last {
                     let vals: Vec<Val> =
                         (0..dst.len() as u32).map(|i| load_word(&self.ctas[c].smem, at + i * bytes, bytes)).collect();
@@ -4840,6 +4895,16 @@ fn merged(old: Val, new: Val, touched: u8) -> Val {
     }
     let mask = (0..4).filter(|b| touched >> b & 1 == 1).fold(0u64, |m, b| m | 0xff << (8 * b));
     Val::known(old.bits & !mask | new.bits & mask)
+}
+
+/// The `bytes` bytes from `at` on as some of one word, then whole words, then some of another: each where it starts, and
+/// how many bytes it has.
+fn pieces(at: u32, bytes: u32) -> impl Iterator<Item = (u32, u32)> {
+    let end = at.saturating_add(bytes);
+    let first = at.next_multiple_of(4).min(end);
+    let last = (end / 4 * 4).max(first);
+    let ends = [(at, first), (first, last), (last, end)];
+    ends.into_iter().filter(|(from, to)| from < to).map(|(from, to)| (from, to - from))
 }
 
 /// The bytes of each word that `bytes` bytes from `at` cover.
