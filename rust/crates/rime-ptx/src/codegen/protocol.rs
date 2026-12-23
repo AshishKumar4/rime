@@ -622,15 +622,6 @@ fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
     }
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
-
 /// Exact integer-ceiling lower bound for `ceil(arg[arg].dim[dim] / sdiv)` in terms of the grid
 /// axis driven by `(arg, dim)`: dividing `(gdiv, sdiv)` by `gcd(gdiv, sdiv)` preserves exact
 /// ceiling ratios (`ceil(((k-1)*gdiv + 1) / sdiv) == ceil(((k-1)*gd' + 1) / sd')`), so equal
@@ -655,7 +646,7 @@ fn arg_dim_ceil_div_axis_bound(
             | GridDimRule::CeilDivArgDimClamped { arg: ga, dim: gd, div: gdiv, mul: gmul, .. }
                 if ga == arg && gd == dim && gdiv > 0 && gmul > 0 =>
             {
-                let g = gcd_u64(u64::from(gdiv), sd);
+                let g = gcd(u64::from(gdiv), sd);
                 let gd_i = i128::from(u64::from(gdiv) / g);
                 let sd_i = i128::from(sd / g);
                 let gm_i = i128::from(gmul);
