@@ -124,7 +124,9 @@ def transformed(x):
     z = x + 1j * x[::-1]
     fft = jnp.fft
     return [fft.fft(z), fft.ifft(z, axis=-2), fft.rfft(x), fft.irfft(fft.rfft(x)), fft.irfft(z, n=9), fft.fft2(z),
-            fft.rfftn(x), fft.irfftn(z, s=(5, 6)), jax.grad(lambda x: jnp.abs(fft.rfft(x)).sum())(x)]
+            fft.rfftn(x), fft.irfftn(z, s=(5, 6)), jax.grad(lambda x: jnp.abs(fft.rfft(x)).sum())(x),
+            # Of lengths of many factors, and of a prime one too long for its matrix.
+            fft.ifft(jnp.resize(z, (3, 210))), fft.fft(jnp.resize(z, (2, 1031))), fft.irfft(jnp.resize(z, (516,)), n=1031)]
 
 
 def anchored(x):

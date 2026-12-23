@@ -647,30 +647,22 @@ impl Builder {
 
     /// `node`, which `op` was read as, or where that is others put together, those.
     fn composed(&mut self, op: OpId, node: Node) -> Result<Vec<Node>, Error> {
-        if let (Op::Dot(_), [result]) = (&node.op, &node.results[..]) {
-            let to = self.values[*result].element;
-            let mut nodes = Vec::new();
-            let operands = node.operands.iter().map(|value| {
-                let Shape { element, dims } = self.values[*value].clone();
-                if element == to {
-                    return *value;
-                }
-                self.values.push(Shape { element: to, dims });
-                let converted = self.values.len() - 1;
-                nodes.push(Node { op: Op::Convert, operands: vec![*value], results: vec![converted], captures: Vec::new() });
-                converted
-            });
-            let operands = operands.collect();
-            nodes.push(Node { operands, ..node });
-            return Ok(nodes);
-        }
-        let Op::Unknown(name) = &node.op else {
-            return Ok(vec![node]);
-        };
-        let name = name.clone();
         let shape = |builder: &Self, value: Value| builder.values[value].clone();
         let known = self.values.len();
         let mut done = None;
+        // A product of operands of narrower types is one of them in the result's type.
+        if let (Op::Dot(_), [result]) = (&node.op, &node.results[..]) {
+            let to = self.values[*result].element;
+            let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+            let operands = node.operands.iter().map(|value| maker.convert(*value, to)).collect();
+            let mut nodes = maker.nodes;
+            nodes.push(Node { operands, ..node.clone() });
+            done = Some(nodes);
+        }
+        let name = match &node.op {
+            Op::Unknown(name) => name.clone(),
+            _ => String::new(),
+        };
         match (name.as_str(), &node.operands[..], &node.results[..]) {
             ("stablehlo.rng_bit_generator", [state], [after, bits]) => {
                 let algorithm = match self.value(op, "rng_algorithm")? {
@@ -688,33 +680,29 @@ impl Builder {
                     _ => None,
                 };
                 let Some(epsilon) = epsilon else { return self.unfit(op, "epsilon") };
-                let x = shape(self, node.operands[0]);
-                let Some(feature) = usize::try_from(self.integer(op, "feature_index")?).ok().filter(|dim| *dim < x.dims.len()) else {
-                    return self.unfit(op, "feature_index");
-                };
                 let norm = match name {
                     "stablehlo.batch_norm_inference" => Norm::Inference,
                     "stablehlo.batch_norm_training" => Norm::Training,
                     _ => Norm::Grad,
                 };
-                // Of floats it computes with, the operand and what is shaped like it, and the others one for each feature.
+                // Which operands and results are shaped like the operand; the others have one element for each feature.
+                let (ins, outs): (&[bool], &[bool]) = match norm {
+                    Norm::Inference => (&[true, false, false, false, false], &[true]),
+                    Norm::Training => (&[true, false, false], &[true, false, false]),
+                    Norm::Grad => (&[true, false, false, false, true], &[true, false, false]),
+                };
+                if node.operands.len() != ins.len() || node.results.len() != outs.len() {
+                    return self.unfit(op, "operands");
+                }
+                let x = shape(self, node.operands[0]);
+                let Some(feature) = usize::try_from(self.integer(op, "feature_index")?).ok().filter(|dim| *dim < x.dims.len()) else {
+                    return self.unfit(op, "feature_index");
+                };
                 let features = Shape { element: x.element, dims: vec![x.dims[feature]] };
-                let like = |value: &Value| {
-                    let found = shape(self, *value);
-                    found == x || found == features
-                };
-                let wide = |value: &Value| shape(self, *value) == x;
-                let (ins, outs) = match norm {
-                    Norm::Inference => (vec![true, false, false, false, false], vec![true]),
-                    Norm::Training => (vec![true, false, false], vec![true, false, false]),
-                    Norm::Grad => (vec![true, false, false, false, true], vec![true, false, false]),
-                };
                 let fits = x.element.class() == Class::Float
                     && x.element.is_number()
-                    && node.operands.len() == ins.len()
-                    && node.results.len() == outs.len()
-                    && node.operands.iter().chain(&node.results).zip(ins.iter().chain(&outs)).all(|(value, is_wide)| {
-                        like(value) && wide(value) == *is_wide
+                    && node.operands.iter().chain(&node.results).zip(ins.iter().chain(outs)).all(|(value, is_wide)| {
+                        shape(self, *value) == if *is_wide { x.clone() } else { features.clone() }
                     });
                 if fits {
                     let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
@@ -1722,7 +1710,7 @@ fn unary(name: &str) -> Option<(Unary, &'static [Class], To)> {
         "imag" => (Unary::Imag, ANALYTIC, To::Part),
         "is_finite" => (Unary::IsFinite, FLOATS, To::Pred),
         "count_leading_zeros" => (Unary::LeadingZeros, INTEGERS, To::Same),
-        "log" => (Unary::Log, FLOATS, To::Same),
+        "log" => (Unary::Log, ANALYTIC, To::Same),
         "log_plus_one" => (Unary::LogPlusOne, FLOATS, To::Same),
         "logistic" => (Unary::Logistic, FLOATS, To::Same),
         "negate" => (Unary::Negate, NUMBERS, To::Same),
@@ -2052,6 +2040,18 @@ mod tests {
             let near = found.iter().zip(&wanted).all(|(found, wanted)| (found - wanted).abs() < 1e-5 * (1.0 + wanted.abs()));
             assert!(near, "{case}: {found:?} is not {wanted:?}");
         }
+        // Narrower floats are summed in wider ones: of more ones than they count to, the mean is one and the variance none.
+        let (t, f) = ("tensor<32x64x64x1xf16>", "tensor<1xf16>");
+        let body = format!(
+            "%s = \"stablehlo.constant\"() <{{value = dense<2.0> : {f}}}> : () -> {f}
+             %o = \"stablehlo.constant\"() <{{value = dense<0.5> : {f}}}> : () -> {f}
+             %n:3 = \"stablehlo.batch_norm_training\"(%a, %s, %o) <{{epsilon = 2.500000e-01 : f32, feature_index = 3 : i64}}> : ({t}, {f}, {f}) -> ({t}, {f}, {f})
+             %r = \"stablehlo.negate\"(%n#0) : ({t}) -> {t}"
+        );
+        let compiled = compile(with(t, &body).expect("a module"), &Options::default(), &Target::default()).expect("a program");
+        let ones: Vec<u8> = std::iter::repeat_n(0x3c00u16.to_le_bytes(), 32 * 64 * 64).flatten().collect();
+        let found = run(&compiled, &vec![vec![ones]]).remove(0).remove(0);
+        assert!(found.as_chunks::<2>().0.iter().all(|half| u16::from_le_bytes(*half) == 0xb800), "{:?}", &found[..8]);
     }
 
     #[test]
