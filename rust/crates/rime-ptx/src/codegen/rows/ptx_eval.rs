@@ -2010,6 +2010,12 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx);
             st.set(&a[0], x.wrapping_mul(y));
         }
+        "mad.lo.u64" => {
+            let x = st.get(&a[1], t, cx, cy, nx);
+            let y = st.get(&a[2], t, cx, cy, nx);
+            let z = st.get(&a[3], t, cx, cy, nx);
+            st.set(&a[0], x.wrapping_mul(y).wrapping_add(z));
+        }
         "shl.b64" => {
             let x = st.get(&a[1], t, cx, cy, nx);
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
