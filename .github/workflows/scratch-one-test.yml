@@ -1,0 +1,31 @@
+name: One test
+on:
+  push:
+    branches: ["scratch/rime-opus56-test"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo
+            ~/.cache/dew/rust/target
+          key: rime-opus56-quick-${{ github.sha }}
+          restore-keys: |
+            rime-opus56-quick-
+            rime-opus56-test-
+      - name: ptxas
+        run: |
+          python3 -m pip install --quiet nvidia-cuda-nvcc==13.4.92
+          p=$(python3 -c 'import nvidia.cu13, os; print([os.path.join(l, "bin", "ptxas") for l in nvidia.cu13.__path__ if os.path.isfile(os.path.join(l, "bin", "ptxas"))][0])')
+          echo "DEW_PTXAS=$p" >> $GITHUB_ENV
+          echo "DEW_REQUIRE_PTXAS=1" >> $GITHUB_ENV
+      - run: sh tools/rust_toolchain.sh rustup component add clippy
+      - run: sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx -p rime-xla  -- --nocapture
