@@ -502,18 +502,29 @@ impl Maker<'_> {
                 let parts = [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)];
                 self.of_parts(parts)
             }
-            (Op::Reduce { dims, body }, [value, start]) if self.is_add(*body) => {
-                let (parts, starts) = (self.parts(*value), self.parts(*start));
-                let shape = self.values[result].dims.clone();
-                let sums = [0, 1].map(|nth| {
-                    let adds = self.adds(Element::F32);
-                    self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], Element::F32, &shape)
-                });
-                self.of_parts(sums)
-            }
             _ => return false,
         };
         self.becomes(made, result);
+        true
+    }
+
+    /// Whether `node` sums complex numbers of 64 bits, and is then the sums of their parts. These come before all else
+    /// that is of their parts, while what a sum adds with is still one addition of them.
+    fn complex_sums(&mut self, node: &Node) -> bool {
+        let (Op::Reduce { dims, body }, [value, start], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
+            return false;
+        };
+        if self.values[*value].element != Element::C64 || !self.is_add(*body) {
+            return false;
+        }
+        let (parts, starts) = (self.parts(*value), self.parts(*start));
+        let shape = self.values[*result].dims.clone();
+        let sums = [0, 1].map(|nth| {
+            let adds = self.adds(Element::F32);
+            self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], Element::F32, &shape)
+        });
+        let found = self.of_parts(sums);
+        self.becomes(found, *result);
         true
     }
 
@@ -1152,6 +1163,11 @@ impl Maker<'_> {
 /// A sort that the device has too little memory for stays one.
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
+    rewrite(program, &mut |maker, _, node| {
+        if !maker.complex_sums(&node) {
+            maker.nodes.push(node);
+        }
+    });
     rewrite(program, &mut |maker, _, node| {
         if !maker.complex(&node) {
             maker.nodes.push(node);
