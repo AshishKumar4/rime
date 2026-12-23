@@ -1330,7 +1330,8 @@ pub fn plan_decode_merge_with_facts(
         param_roles,
         scalar_rules,
         arg_specs,
-        ret_specs: vec![buffer(io_mask, &[bh, sq, DimConstraint::Fixed(dv)]), buffer(f32_mask, &[bh, sq])],
+        // The output's columns are the partials' (`partial_o`'s last).
+        ret_specs: vec![buffer(io_mask, &[bh, sq, DimConstraint::EqArgDim { arg: 0, dim: 3 }]), buffer(f32_mask, &[bh, sq])],
         scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
