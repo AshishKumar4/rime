@@ -464,14 +464,21 @@ const fn is_integer(dtype: BufferDType) -> bool {
     )
 }
 
+/// Buffer whose every byte must be written by a launch (an uninitialized result or producer scratch).
+#[derive(Clone, Copy)]
+enum OwedTarget {
+    Result(usize),
+    Scratch(usize),
+}
+
 /// A launch the ABI allows.
 #[derive(Clone)]
 struct Planned {
     launch: Launch,
     /// The first CTA of each cluster to run.
     origins: Vec<[u32; 3]>,
-    /// The results it has to write every byte of, each with the buffer it is in.
-    owes: Vec<(usize, usize)>,
+    /// The buffers it has to write every byte of, each with its slot in `launch.buffers`.
+    owes: Vec<(OwedTarget, usize)>,
     /// Its operands, for diagnostics.
     about: String,
 }
@@ -853,9 +860,16 @@ impl Audit<'_> {
                 return Err(describe(why.clone()));
             }
             coverage.end(index);
-            for (ret, buffer) in &plan.owes {
+            for (target, buffer) in &plan.owes {
                 if let Some(byte) = coverage.unwritten(index, *buffer) {
-                    return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
+                    return Err(match target {
+                        OwedTarget::Result(ret) => {
+                            describe(format!("nothing writes byte {byte} of result {ret}"))
+                        }
+                        OwedTarget::Scratch(s) => {
+                            describe(format!("nothing writes byte {byte} of scratch {s}"))
+                        }
+                    });
                 }
             }
         }
@@ -873,11 +887,13 @@ impl Audit<'_> {
 
     /// For each buffer, whether the kernel does anything with its address but read and write there.
     fn looked_at(&self) -> Vec<bool> {
-        let mut looks = vec![false; self.abi.arg_specs.len() + self.abi.ret_specs.len()];
+        let scratch_base = self.abi.arg_specs.len() + self.abi.ret_specs.len();
+        let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len()];
         for (param, role) in self.kernel.params.iter().zip(&self.abi.param_roles) {
             let buffer = match *role {
                 FormalParamRole::DeviceArg(arg) => usize::from(arg),
                 FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
+                FormalParamRole::Scratch(s) => scratch_base + usize::from(s),
                 _ => continue,
             };
             looks[buffer] |= self.program.looks_at(&param.name);
@@ -889,7 +905,14 @@ impl Audit<'_> {
     fn starts(&self) -> Result<BufferStarts, String> {
         let specs = self.abi.arg_specs.iter().chain(&self.abi.ret_specs);
         let element = |spec| dtype_of(self.abi, spec).map_or(1, |dtype| dtype.element_bytes() as u32);
-        let elements: Vec<u32> = specs.map(element).collect();
+        let mut elements: Vec<u32> = specs.map(element).collect();
+        let scratch_base = elements.len();
+        elements.extend(
+            self.abi
+                .scratch_specs
+                .iter()
+                .map(|s| s.min_align.min(128)),
+        );
         let mut starts = elements.clone();
         for map in &self.abi.tma_expectations {
             let buffer = match self.abi.param_roles.get(usize::from(map.param_index)) {
@@ -933,6 +956,9 @@ impl Audit<'_> {
         Ok(BufferStarts {
             args: (0..self.abi.arg_specs.len()).map(start).collect(),
             rets: (0..self.abi.ret_specs.len()).map(|ret| start(self.storage(ret))).collect(),
+            scratches: (0..self.abi.scratch_specs.len())
+                .map(|s| start(scratch_base + s))
+                .collect(),
         })
     }
 
@@ -1052,7 +1078,8 @@ impl Audit<'_> {
                 FormalParamRole::DeviceArg(_)
                 | FormalParamRole::DeviceRet(_)
                 | FormalParamRole::TmaInput(_)
-                | FormalParamRole::TmaOutput(_) => None,
+                | FormalParamRole::TmaOutput(_)
+                | FormalParamRole::Scratch(_) => None,
             })
     }
 
@@ -1075,7 +1102,9 @@ impl Audit<'_> {
             return Ok(None);
         };
         let steered = args.iter().any(|arg| is_integer(arg.dtype));
-        let mut buffers = Vec::with_capacity(args.len() + rets.len());
+        let grid = certified.grid();
+        let scratch_base = args.len() + rets.len();
+        let mut buffers = Vec::with_capacity(scratch_base + abi.scratch_specs.len());
         for (i, contract) in args.iter().chain(rets).enumerate() {
             let is_arg = i < args.len();
             let count = contract.checked_numel().unwrap_or(0);
@@ -1090,11 +1119,23 @@ impl Audit<'_> {
                     || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
             });
         }
+        for spec in &abi.scratch_specs {
+            let bytes = spec.eval_size_bytes(args, rets, grid)?;
+            buffers.push(Buffer {
+                bytes,
+                first: 0,
+                words: None,
+                word_bytes: 4,
+                writable: spec.writes_output,
+                initialized: spec.needs_initialized,
+            });
+        }
         let mut params = Vec::with_capacity(abi.param_roles.len());
         for (param, binding) in self.kernel.params.iter().zip(certified.bindings()) {
             let value = match *binding {
                 KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer(arg.into()),
                 KernelParamBinding::DeviceRet(ret) => ParamValue::Buffer(self.storage(ret.into())),
+                KernelParamBinding::Scratch(s) => ParamValue::Buffer(scratch_base + usize::from(s)),
                 KernelParamBinding::ScalarU32(v) | KernelParamBinding::ScalarF32Bits(v) => {
                     ParamValue::Word(v.into())
                 }
@@ -1113,7 +1154,6 @@ impl Audit<'_> {
             };
             params.push((param.name.clone(), value));
         }
-        let grid = certified.grid();
         let cluster = abi.required_cluster;
         let along = |axis: usize| -> Vec<u32> {
             let clusters = grid[axis] / cluster[axis];
@@ -1145,8 +1185,20 @@ impl Audit<'_> {
             pending_tiles: Vec::new(),
         };
         self.launches += 1;
-        let owed = (0..rets.len()).filter(|_| every && !steered).map(|ret| (ret, self.storage(ret)));
-        let owes = owed.filter(|(_, buffer)| !launch.buffers[*buffer].initialized).collect();
+        let mut owes = Vec::new();
+        if every && !steered {
+            for ret in 0..rets.len() {
+                let buf = self.storage(ret);
+                if !launch.buffers[buf].initialized {
+                    owes.push((OwedTarget::Result(ret), buf));
+                }
+            }
+            for (s, spec) in abi.scratch_specs.iter().enumerate() {
+                if spec.writes_output && !spec.needs_initialized {
+                    owes.push((OwedTarget::Scratch(s), scratch_base + s));
+                }
+            }
+        }
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
@@ -1165,7 +1217,7 @@ mod tests {
     use crate::codegen::pipeline::OverlapRule;
     use crate::codegen::reduction::ReductionIoDType;
     use rime_facts::TargetSm;
-    use crate::codegen::abi::dtype_bit;
+    use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
         AttentionMask, AttentionPlanRequest, AttentionScheduleKind, QsaAttentionSpec,
         emit_qsa_attention_fwd_ptx,
@@ -1625,6 +1677,7 @@ mod tests {
             tma_expectations: Vec::new(),
             arg_specs: vec![floats],
             ret_specs: vec![floats],
+            scratch_specs: Vec::new(),
             allowed_aliases: Vec::new(),
             zeroed_ret_indices: Vec::new(),
             required_block: [128, 1, 1],
@@ -1666,7 +1719,7 @@ mod tests {
                  st.global.f32 [%rd4], %f0;
                  L_END: ret;"
             );
-            let BufferStarts { args, rets } = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects").starts;
+            let BufferStarts { args, rets, .. } = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects").starts;
             (args[0], rets[0])
         };
         let look = |at: &str| format!("cvt.u32.u64 %r2, {at}; or.b32 %r1, %r1, %r2;");
@@ -1744,10 +1797,97 @@ mod tests {
             let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
             audit_of(TargetSm::Sm90a, &params, &abi, body).expect("a kernel without defects").starts
         };
-        let needs = |arg: u8| BufferStarts { args: vec![arg], rets: vec![4] };
+        let needs = |arg: u8| BufferStarts { args: vec![arg], rets: vec![4], scratches: Vec::new() };
         assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
         assert_eq!(starts("setp.le.u32 %p1, %r1, 512;"), needs(16));
         assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
+    }
+
+    #[test]
+    fn scratch_buffer_starts_track_vector_alignment_and_roundtrip_abi_wire() {
+        use crate::codegen::abi::ScratchFactor;
+        let mut abi = row_of_floats(4);
+        // 4 CTAs * 32 threads * 16 B = 2048 B exact span.
+        abi.scratch_specs = vec![FormalScratchSpec {
+            min_align: 16,
+            size_factors: [
+                ScratchFactor::GridDim(0),
+                ScratchFactor::Fixed(512),
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            needs_initialized: false,
+            writes_output: true,
+        }];
+        abi.param_roles =
+            vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+        abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+        let write_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+        let audited =
+            audit_of(TargetSm::Sm90a, &params, &abi, write_body.into()).expect("exact scratch write audits");
+        assert_eq!(audited.starts, BufferStarts { args: vec![16], rets: vec![16], scratches: vec![16] });
+        abi.starts = audited.starts;
+        abi.ptx_blake3 = [1; 32];
+        let wire = encode_formal_abi(&abi).unwrap();
+        assert_eq!(decode_formal_abi(&wire).unwrap(), abi);
+
+        // Out-of-bounds write past declared span (1024 B < 2048 B written) must be refused.
+        let mut short_abi = abi.clone();
+        short_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 1024, false, true);
+        assert!(audit_of(TargetSm::Sm90a, &params, &short_abi, write_body.into()).is_err());
+
+        // Under-written producer scratch (4096 B declared, 2048 B written) must be refused.
+        let mut oversized_abi = abi.clone();
+        oversized_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 4096, false, true);
+        let under = audit_of(TargetSm::Sm90a, &params, &oversized_abi, write_body.into())
+            .expect_err("under-written producer scratch must fail coverage");
+        assert!(under.contains("scratch 0"), "{under}");
+
+        // Write to a read-only scratch (`writes_output: false`) must be refused.
+        let mut ro_abi = abi.clone();
+        ro_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, false);
+        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, write_body.into()).is_err());
+
+        // Reading uninitialized scratch (`needs_initialized: false`) must be refused, while
+        // `needs_initialized: true` passes.
+        let read_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let mut uninit_read_abi = abi.clone();
+        uninit_read_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, false, true);
+        assert!(audit_of(TargetSm::Sm90a, &params, &uninit_read_abi, read_body.into()).is_err());
+        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, read_body.into()).is_ok());
     }
 
     /// CTAs that take every 8th tile are run until one has had three, the first that uses a buffer again.
