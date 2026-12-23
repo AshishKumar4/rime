@@ -252,34 +252,43 @@ pub fn emit(
         .collect())
 }
 
+/// A run's place: the runs of `span` over `extent` and the element's, `ceil(extent / span)` and `coordinate / span`
+/// (`{INDEX}1`, `{INDEX}2`).
+fn emit_run(body: &mut Vec<String>, coordinate: &str, extent: &str, span: u16) {
+    body.push(format!("mov.u32 {INDEX}1, {extent};"));
+    if span == 1 {
+        body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
+        return;
+    }
+    body.push(format!("rem.u32 {INDEX}2, {INDEX}1, {span};"));
+    body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
+    body.push(format!("setp.ne.u32 {SCRATCH_PREDICATE}0, {INDEX}2, 0;"));
+    body.push(format!("selp.u32 {INDEX}2, 1, 0, {SCRATCH_PREDICATE}0;"));
+    body.push(format!("add.u32 {INDEX}1, {INDEX}1, {INDEX}2;"));
+    body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
+}
+
 /// `dst`, the side operand's value of the element: its place over the axes it spans, outermost first
-/// (`[group, row / span, col / span]`), each a run of `span` coordinates, then its load as its type.
+/// (`[group, row / span, col / span]`, a member's run then its place in the run), then its load as its type.
 fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u8, dst: &str) {
     let laid = program.sides()[usize::from(side)];
-    // Its place, `[group, row / span, col / span]` laid row-major, in 64 bits: a side spans any extent.
+    // Its place, laid row-major, in 64 bits: a side spans any extent. Each dimension's extent and the element's
+    // place along it are `{INDEX}1` and `{INDEX}2`.
     let at = format!("{ADDRESS}0");
     body.push(format!("mov.u32 {INDEX}0, {};", if laid.index.group { site.group.unwrap_or("0") } else { "0" }));
     body.push(format!("cvt.u64.u32 {at}, {INDEX}0;"));
+    let inner = |body: &mut Vec<String>| {
+        body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+        body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
+        body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
+    };
     for (axis, coordinate, extent) in [
         (laid.index.row, site.row, site.rows),
         (laid.index.col, site.col, site.cols),
     ] {
         match axis {
             Axis::Broadcast => continue,
-            // Its runs over the extent, and the element's run: `ceil(extent / span)` and `coordinate / span`.
-            Axis::Block(1) => {
-                body.push(format!("mov.u32 {INDEX}1, {extent};"));
-                body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
-            }
-            Axis::Block(span) => {
-                body.push(format!("mov.u32 {INDEX}1, {extent};"));
-                body.push(format!("rem.u32 {INDEX}2, {INDEX}1, {span};"));
-                body.push(format!("div.u32 {INDEX}1, {INDEX}1, {span};"));
-                body.push(format!("setp.ne.u32 {SCRATCH_PREDICATE}0, {INDEX}2, 0;"));
-                body.push(format!("selp.u32 {INDEX}2, 1, 0, {SCRATCH_PREDICATE}0;"));
-                body.push(format!("add.u32 {INDEX}1, {INDEX}1, {INDEX}2;"));
-                body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
-            }
+            Axis::Block(span) | Axis::Member { span, .. } => emit_run(body, coordinate, extent, span),
             // Its period, and the element's place in it: `coordinate % period`.
             Axis::Periodic(period) => {
                 body.push(format!("mov.u32 {INDEX}1, {period};"));
@@ -290,9 +299,12 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
                 }
             }
         }
-        body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
-        body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
-        body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
+        inner(body);
+        if let Axis::Member { at: member, count, .. } = axis {
+            body.push(format!("mov.u32 {INDEX}1, {count};"));
+            body.push(format!("mov.u32 {INDEX}2, {member};"));
+            inner(body);
+        }
     }
     body.push(format!("mul.lo.u64 {at}, {at}, {};", laid.dtype.bytes()));
     body.push(format!("add.u64 {at}, {at}, {};", site.sides[usize::from(side)]));
@@ -796,6 +808,55 @@ mod tests {
         let got = run(&e2m1, 1, 16, &codes, Vec::new(), false);
         let table = [0.0_f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
         let want: Vec<f32> = (0..16).map(|code| if code < 8 { table[code] } else { -table[code - 8] }).collect();
+        assert_eq!(bits_of(&got), bits_of(&want));
+
+        // A Bf16Window weight as Dew decodes it (`formats.window_bits`), its byte and 4-bit offset one lane
+        // (`byte | offset << 8`), its group's base and escape words three members of the group's 4-word meta
+        // record (`Axis::Member`), one buffer: a coded weight, signed zeros, and each of four escapes.
+        use crate::codegen::abi::DimConstraint;
+        use crate::codegen::hooks::Extent;
+        let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+        let code = b.lane(0).unwrap();
+        let member = |at| Index { group: false, row: Axis::Broadcast, col: Axis::Member { span: 4, at, count: 4 } };
+        let [base, low, high] = [0, 1, 2].map(|at| b.side(Dtype::U32, member(at)).unwrap());
+        let [one, two, four, seven, eight, sixteen, byte_mask, mantissa_mask, sign_mask, zero] =
+            [1, 2, 4, 7, 8, 16, 0xFF, 0x7F, 0x80, 0].map(|value| b.integer(value).unwrap());
+        let byte = b.bits(Bits::And, code, byte_mask).unwrap();
+        let offset = b.bits(Bits::Shr, code, eight).unwrap();
+        let mantissa = b.bits(Bits::And, byte, mantissa_mask).unwrap();
+        let signed = b.bits(Bits::And, byte, sign_mask).unwrap();
+        let signed = b.bits(Bits::Shl, signed, eight).unwrap();
+        let exponent = b.bits(Bits::Add, base, offset).unwrap();
+        let exponent = b.bits(Bits::Sub, exponent, one).unwrap();
+        let exponent = b.bits(Bits::Shl, exponent, seven).unwrap();
+        let coded = b.bits(Bits::Or, signed, exponent).unwrap();
+        let coded = b.bits(Bits::Or, coded, mantissa).unwrap();
+        let first_pair = b.compare(Compare::Le, mantissa, two).unwrap();
+        let word = b.select(first_pair, low, high).unwrap();
+        let half = b.bits(Bits::Sub, mantissa, one).unwrap();
+        let half = b.bits(Bits::And, half, one).unwrap();
+        let half = b.bits(Bits::Shl, half, four).unwrap();
+        let escaped = b.bits(Bits::Shr, word, half).unwrap();
+        let has_escape = b.compare(Compare::Gt, mantissa, zero).unwrap();
+        let unwindowed = b.select(has_escape, escaped, signed).unwrap();
+        let windowed = b.compare(Compare::Gt, offset, zero).unwrap();
+        let held = b.select(windowed, coded, unwindowed).unwrap();
+        let bits = b.bits(Bits::Shl, held, sixteen).unwrap();
+        let value = b.convert(Convert::FromBits, bits).unwrap();
+        b.output(value, Dtype::F32).unwrap();
+        let window = b.finish().unwrap();
+        assert_eq!(Program::parse(&window.canonical()).unwrap(), window);
+        let specs = window.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos).unwrap();
+        assert_eq!(specs[2].rank, Some(2));
+        assert_eq!(specs[2].dims[..2], [DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: 4 }, DimConstraint::Fixed(4)]);
+        // Two groups of four: base 120 then 1; escapes 0x11, 0x22, 0x33, 0x44, then 0x80, 0x8001, 0x7F, 0xFF.
+        let meta: Vec<u8> = [120_u32, 0x0022_0011, 0x0044_0033, 0, 1, 0x8001_0080, 0x00FF_007F, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let lanes: Vec<f32> = [0x785_u32, 0x00, 0x80, 0x02, 0x01, 0x03, 0x04, 0xF7F].map(f32::from_bits).to_vec();
+        let got = run(&window, 1, 8, &lanes, vec![meta.clone(), meta.clone(), meta], false);
+        let want = [0xBF05_u32, 0, 0x8000, 0x22, 0x80, 0x7F, 0xFF, 0x07FF].map(|held| f32::from_bits(held << 16));
         assert_eq!(bits_of(&got), bits_of(&want));
 
         // FP32 to unsigned and back: toward zero, clamped, NaN to zero; the column as an unsigned value.
