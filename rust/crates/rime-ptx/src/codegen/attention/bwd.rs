@@ -3126,7 +3126,7 @@ pub(super) fn build_attention_delta_kernel(
                 "%r_seq_q", "%r_smem32", "%r_do_addr", "%r_o_addr", "%r_tok", "%r_tmem", "%r_local_q", "%r_local_q1", "%r_first",
                 "%r_dcol", "%r_trow", "%r_at", "%r_idesc", "%r_step_a", "%r_step_b", "%r_p_off", "%r_swz", "%r_cvt",
                 "%r_lm_arow", "%r_warp_arow", "%r_lm_acol", "%r_lm_n_row", "%r_lm_bcol", "%r_lm_b_row", "%r_lm_hi", "%r_lm_col8_b",
-                "%r_lm_b_krow", "%r_ld_a", "%r_row_ld", "%r_col_ld", "%r_atom",
+                "%r_lm_b_krow", "%r_ld_a", "%r_ld_b", "%r_zero", "%r_row_ld", "%r_col_ld", "%r_atom",
             ]),
             PtxRegDecl::named(PtxType::B32, &["%r_v0", "%r_v1", "%r_v2", "%r_v3", "%r_p0", "%r_p1", "%r_p2", "%r_p3", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1"]),
             PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi", "%h_p0", "%h_p1", "%h_p2", "%h_p3"]),
