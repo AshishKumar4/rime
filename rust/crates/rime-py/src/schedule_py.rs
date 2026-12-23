@@ -16,7 +16,7 @@ use rime_schedule::ir::{
 use rime_schedule::plan::{
     address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
     dq_strip_width, entry_registers, halved_blocks, live_registers_tiles, moves_registers,
-    peak_registers, plan_resources, price_schedule_launch, producers_stepped, program_shared,
+    peak_registers, plan_resources, price_schedule_launch, producers_stepped, program_shared, read_schedule_launch,
     raise_ceiling, raised_registers, register_allocation, register_programs, role_registers,
     role_split_holds, select_launch_plan, shared_programs, snake_band, staged_address,
     stated_producer, swizzle_columns, swizzle_for, thread_programs, thread_share, wavefronts,
@@ -360,7 +360,7 @@ fn parse_schedule(d: &Bound<'_, PyDict>) -> PyResult<KernelSchedule> {
 /// Verifies `schedule` against `target`'s `TargetCapabilities` using the Aeneas-clean certifying
 /// core, derives `operand_dims`/`output_dims` mechanically, and computes resource occupancy budget.
 #[pyfunction]
-#[pyo3(signature = (schedule, target, per_program_work=None, serial_consumers=None, serial_ahead=0.0))]
+#[pyo3(signature = (schedule, target, per_program_work=None, serial_consumers=None, serial_ahead=0.0, family=None))]
 fn schedule_verify_and_plan<'py>(
     py: Python<'py>,
     schedule: &Bound<'_, PyDict>,
@@ -368,6 +368,7 @@ fn schedule_verify_and_plan<'py>(
     per_program_work: Option<PyRef<'_, PyWork>>,
     serial_consumers: Option<i64>,
     serial_ahead: f64,
+    family: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sched = parse_schedule(schedule)?;
     let handle = extract_target(target)?;
@@ -393,7 +394,17 @@ fn schedule_verify_and_plan<'py>(
         None => None,
     };
     let seconds = per_program_work
+        .as_ref()
         .map(|w| price_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial));
+    // A kernel family names the calibration's cell: its quote and its rank key beside the analytic price.
+    let read = |reading| match (&per_program_work, family) {
+        (Some(w), Some(family)) => read_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial, family, reading)
+            .transpose()
+            .map_err(|e| val_err(format!("{e:?}"))),
+        _ => Ok(None),
+    };
+    let quoted = read(rime_facts::quote::quote)?;
+    let rank_key = read(rime_facts::quote::rank_key)?;
 
     let out = PyDict::new(py);
     out.set_item("smem_bytes", report.smem_bytes)?;
@@ -408,6 +419,8 @@ fn schedule_verify_and_plan<'py>(
     out.set_item("operand_dims", dims.operand_dims)?;
     out.set_item("output_dims", dims.output_dims)?;
     out.set_item("launch_seconds", seconds)?;
+    out.set_item("quoted_seconds", quoted)?;
+    out.set_item("rank_key", rank_key)?;
     Ok(out)
 }
 
