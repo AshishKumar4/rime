@@ -28,7 +28,7 @@ use crate::codegen::attention::{
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode, align_up,
+    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
