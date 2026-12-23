@@ -1225,18 +1225,22 @@ fn solve_cmp_true_count(
     u64::try_from(n).ok()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct NaturalLoop {
     header: usize,
     latch: usize,
-    /// `Some(pc)` for top-tested `while` loop (`exit_pc` in `[header..latch]`, unconditional latch);
-    /// `None` for bottom-tested `do-while` loop (conditional latch).
+    /// `Some(pc)` for Form A unconditional-latch loop with one conditional exit at `pc` in
+    /// `[header..latch]` (covers both top-tested `while` and mid-tested `do-while`);
+    /// `None` for Form B bottom-tested `do-while` loop (conditional latch).
     top_exit_pc: Option<usize>,
     loop_exit: usize,
     setp_pc: usize,
     rel: IntCmpRel,
     width: IntCmpWidth,
     continue_when_true: bool,
+    /// Verified single-entry, scratch-free nested natural loops inside `[header..latch]` indexed by
+    /// their header pc.
+    inner_loops: HashMap<usize, NaturalLoop>,
 }
 
 fn find_unique_setp_def(
@@ -1263,10 +1267,107 @@ fn find_unique_setp_def(
     found
 }
 
-/// Recognizes a single-entry, single-backedge natural loop `[header..=latch]` with no inner
-/// backward branches, no `ret`, and a single integer `setp` exit condition (either Form A
-/// top-tested `while` or Form B bottom-tested `do-while`).
-fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> Option<NaturalLoop> {
+/// Validates a half-open section `[start..end)` of a loop body, collecting any single-entry,
+/// scratch-free nested natural loops when `may_scratch` is `Some`. Rejects `ret`, out-of-section
+/// jumps, non-reconverging forward diamonds, and any backward branch that is not a verified
+/// scratch-free nested natural loop.
+fn validate_loop_section(
+    program: &Program<'_>,
+    outer_header: usize,
+    outer_latch: usize,
+    start: usize,
+    end: usize,
+    may_scratch: Option<&[bool]>,
+    inner_loops: &mut HashMap<usize, NaturalLoop>,
+) -> bool {
+    // Map each potential inner loop header in `[start..end)` to its furthest backedge latch in `[start..end)`.
+    let mut backedges: HashMap<usize, usize> = HashMap::new();
+    for (at, op) in program.ops.iter().enumerate().take(end).skip(start) {
+        if matches!(&op.inst, PtxInst::Bra { .. }) && op.target <= at {
+            if op.target < start {
+                return false;
+            }
+            backedges
+                .entry(op.target)
+                .and_modify(|l| *l = (*l).max(at))
+                .or_insert(at);
+        }
+    }
+
+    let mut at = start;
+    while at < end {
+        if let Some(&inner_latch) = backedges.get(&at) {
+            let Some(ms) = may_scratch else {
+                return false;
+            };
+            // Inner loop must be flat (no depth-3 nesting), single-entry, exit at `inner_latch + 1`,
+            // and touch zero `may_scratch` base registers.
+            let Some(inner) = analyze_natural_loop(program, at, inner_latch, None) else {
+                return false;
+            };
+            if inner.loop_exit != inner_latch + 1 {
+                return false;
+            }
+            let touches_scratch = program.ops[at..=inner_latch].iter().any(|op| {
+                inst_global_base(&op.inst).is_some_and(|base| ms[base as usize])
+            });
+            if touches_scratch {
+                return false;
+            }
+            // Reject any jump from outside `[at..=inner_latch]` into the middle `(at..=inner_latch]`.
+            let has_side_entry = program.ops[outer_header..outer_latch]
+                .iter()
+                .enumerate()
+                .any(|(off, op)| {
+                    let pc = outer_header + off;
+                    let outside = pc < at || pc > inner_latch;
+                    outside
+                        && matches!(&op.inst, PtxInst::Bra { .. })
+                        && op.target > at
+                        && op.target <= inner_latch
+                });
+            if has_side_entry {
+                return false;
+            }
+            inner_loops.insert(at, inner);
+            at = inner_latch + 1;
+            continue;
+        }
+        let op = &program.ops[at];
+        match &op.inst {
+            PtxInst::Ret => return false,
+            PtxInst::Bra { .. } => {
+                if op.target <= at
+                    || op.target > end
+                    || !region_reconverges(program, at, op.target)
+                {
+                    return false;
+                }
+                // Forward branch must not jump into the middle of a nested loop.
+                if backedges
+                    .iter()
+                    .any(|(&ih, &il)| op.target > ih && op.target <= il)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Recognizes a single-entry, single-backedge natural loop `[header..=latch]` with no `ret`,
+/// optionally containing flat scratch-free inner natural loops when `may_scratch` is `Some`, and
+/// a single integer `setp` exit condition (Form A unconditional latch with one conditional exit,
+/// covering top-tested `while` and mid-tested `do-while`, or Form B conditional latch `do-while`).
+fn analyze_natural_loop(
+    program: &Program<'_>,
+    header: usize,
+    latch: usize,
+    may_scratch: Option<&[bool]>,
+) -> Option<NaturalLoop> {
     if header > latch || latch >= program.ops.len() {
         return None;
     }
@@ -1275,21 +1376,16 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
         return None;
     }
 
+    let mut inner_loops = HashMap::new();
     if let Some(guard) = &latch_op.guard {
         // Form B: bottom-tested `do-while`.
-        for (at, op) in program.ops.iter().enumerate().take(latch).skip(header) {
-            match &op.inst {
-                PtxInst::Ret => return None,
-                PtxInst::Bra { .. }
-                    if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
+        if !validate_loop_section(program, header, latch, header, latch, may_scratch, &mut inner_loops) {
+            return None;
         }
         let (setp_pc, rel, width) = find_unique_setp_def(program, guard.pred, header..latch)?;
-        // Ensure `setp_pc` is outside any internal forward branch diamond.
+        if inner_loops.values().any(|in_l| setp_pc >= in_l.header && setp_pc <= in_l.latch) {
+            return None;
+        }
         for op in &program.ops[header..setp_pc] {
             if matches!(&op.inst, PtxInst::Bra { .. }) && op.target > setp_pc {
                 return None;
@@ -1304,10 +1400,12 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
             rel,
             width,
             continue_when_true: !guard.negated,
+            inner_loops,
         });
     }
 
-    // Form A: top-tested `while` (unconditional `bra header` at `latch`).
+    // Form A: unconditional `bra header` at `latch` with one conditional exit `exit_pc` in
+    // `[header..latch]` jumping past `latch` (covers both top-tested `while` and mid-tested loops).
     let mut exit_pc: Option<usize> = None;
     for (at, op) in program.ops.iter().enumerate().take(latch).skip(header) {
         match &op.inst {
@@ -1324,28 +1422,28 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
     let exit_pc = exit_pc?;
     let exit_op = &program.ops[exit_pc];
     let guard = exit_op.guard.as_ref()?;
-    // Header prefix `[header..exit_pc]` must be straight-line, unpredicated, and free of global accesses.
-    for op in &program.ops[header..exit_pc] {
-        if op.guard.is_some()
-            || matches!(&op.inst, PtxInst::Bra { .. } | PtxInst::Ret)
-            || inst_global_base(&op.inst).is_some()
-        {
+    if !validate_loop_section(program, header, latch, header, exit_pc, may_scratch, &mut inner_loops)
+        || !validate_loop_section(
+            program,
+            header,
+            latch,
+            exit_pc + 1,
+            latch,
+            may_scratch,
+            &mut inner_loops,
+        )
+    {
+        return None;
+    }
+    let (setp_pc, rel, width) = find_unique_setp_def(program, guard.pred, header..exit_pc)?;
+    if inner_loops.values().any(|in_l| setp_pc >= in_l.header && setp_pc <= in_l.latch) {
+        return None;
+    }
+    for op in &program.ops[header..setp_pc] {
+        if matches!(&op.inst, PtxInst::Bra { .. }) && op.target > setp_pc {
             return None;
         }
     }
-    // Loop body `[exit_pc + 1..latch]` must be loop-free and reconverge within `latch`.
-    for (at, op) in program.ops.iter().enumerate().take(latch).skip(exit_pc + 1) {
-        match &op.inst {
-            PtxInst::Ret => return None,
-            PtxInst::Bra { .. }
-                if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    let (setp_pc, rel, width) = find_unique_setp_def(program, guard.pred, header..exit_pc)?;
     Some(NaturalLoop {
         header,
         latch,
@@ -1355,6 +1453,7 @@ fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> O
         rel,
         width,
         continue_when_true: guard.negated,
+        inner_loops,
     })
 }
 
@@ -1429,31 +1528,264 @@ fn eval_unknown_diamond(
 type LoopPassResult = (Vec<Sym>, Sym, Sym, AccessBatch);
 type LoopGroupKey = ([i128; 3], i128, i128);
 
-/// Simulates one symbolic pass of a natural loop body `[header..latch)` with `k in 0..=k_max`,
-/// returning `(regs_after, setp_lhs, setp_rhs, recorded_accesses)`. Returns `Ok(None)` if an
-/// unsupported control-flow shape prevents summarization; returns `Err(msg)` if a verified scratch
-/// safety violation (OOB, misalignment, read-only write, uninitialized read, non-affine scratch)
-/// is encountered.
-#[allow(clippy::too_many_arguments)]
-fn simulate_loop_pass(
+/// Proves that a flat scratch-free nested natural loop terminates in a finite `k_outer`-independent
+/// number of iterations and returns its post-loop register values for registers defined inside it.
+fn summarize_scratch_free_inner_loop(
     program: &Program<'_>,
-    info: NaturalLoop,
-    regs_start: &[Sym],
-    k_max: i128,
+    inner: &NaturalLoop,
+    outer_regs: &[Sym],
     ctx: &CheckCtx<'_>,
-    pre_loop_written: &LoopScratchSpans,
+    fixed_params: Option<&[bool]>,
+) -> Option<Vec<Sym>> {
+    // Mask any register carrying an outer-loop `k` coefficient so inner-loop termination is proved
+    // uniformly across all outer iterations `0..=k_outer_max`.
+    let inner_regs_0: Vec<Sym> = outer_regs
+        .iter()
+        .map(|&v| match v {
+            Sym::Affine { coeff, .. } if coeff[3] != 0 => Sym::Unknown,
+            other => other,
+        })
+        .collect();
+    let empty_written = LoopScratchSpans::new();
+    // Dry iteration 0 on `inner`: evaluate whether the loop exits immediately on iteration 0.
+    let Ok(Some((inner_regs_1, init_lhs, init_rhs, _))) = simulate_loop_pass(
+        program,
+        inner,
+        &inner_regs_0,
+        0,
+        0,
+        ctx,
+        &empty_written,
+        fixed_params,
+        false,
+    ) else {
+        return None;
+    };
+    let (Sym::Affine { buf: lbuf, base: lb, coeff: lc }, Sym::Affine { buf: rbuf, base: rb, coeff: rc }) =
+        (init_lhs, init_rhs)
+    else {
+        return None;
+    };
+    if lbuf != rbuf || lc != [0; 4] || rc != [0; 4] {
+        return None;
+    }
+    let lv = if lbuf.is_some() { lb } else { inner.width.decode_const(lb)? };
+    let rv = if rbuf.is_some() { rb } else { inner.width.decode_const(rb)? };
+    let cont_rel = if inner.continue_when_true { inner.rel } else { inner.rel.negate() };
+    if !cont_rel.eval(lv, rv) {
+        // Exits immediately on iteration 0.
+        let mut post = inner_regs_0;
+        if let Some(exit_pc) = inner.top_exit_pc {
+            let mut dummy_batch = AccessBatch::default();
+            let mut dummy_written = LoopScratchSpans::new();
+            let Ok(Some(_)) = simulate_loop_range(
+                program,
+                inner,
+                inner.header,
+                exit_pc,
+                &mut post,
+                0,
+                ctx,
+                &mut dummy_written,
+                fixed_params,
+                false,
+                &mut dummy_batch,
+            ) else {
+                return None;
+            };
+            return Some(post);
+        }
+        return Some(inner_regs_1);
+    }
+
+    // Build affine-inductive hypothesis from iteration 0 -> 1 (`k' = 0` is iteration 1).
+    let mut regs_ind = vec![Sym::Unknown; inner_regs_1.len()];
+    for r in 0..inner_regs_1.len() {
+        regs_ind[r] = match (inner_regs_0[r], inner_regs_1[r]) {
+            (
+                Sym::Affine { buf: b0, base: a0, coeff: c0 },
+                Sym::Affine { buf: b1, base: a1, coeff: c1 },
+            ) if b0 == b1 && c0[..3] == c1[..3] && c0[3] == 0 && c1[3] == 0 => {
+                match a1.checked_sub(a0) {
+                    Some(step) => Sym::Affine { buf: b1, base: a1, coeff: [c1[0], c1[1], c1[2], step] },
+                    None => Sym::Unknown,
+                }
+            }
+            (Sym::Param(p0), Sym::Param(p1)) if p0 == p1 => Sym::Param(p1),
+            _ => Sym::Unknown,
+        };
+    }
+    let Ok(Some((_, dry_lhs, dry_rhs, _))) = simulate_loop_pass(
+        program,
+        inner,
+        &regs_ind,
+        0,
+        0,
+        ctx,
+        &empty_written,
+        fixed_params,
+        false,
+    ) else {
+        return None;
+    };
+    let n_true = solve_cmp_true_count(
+        inner.rel,
+        inner.width,
+        dry_lhs,
+        dry_rhs,
+        inner.continue_when_true,
+        ctx.max_idx,
+    )?;
+    let (k_pre_max, k_post_max, rem_trip) = if inner.top_exit_pc.is_some() {
+        (i128::from(n_true), i128::from(n_true.saturating_sub(1)), n_true)
+    } else {
+        let t = n_true.checked_add(1)?;
+        let km = i128::from(t - 1);
+        (km, km, t)
+    };
+    if let Some(exit_pc) = inner.top_exit_pc
+        && rem_trip == 0
+    {
+        let mut post = inner_regs_1;
+        let mut dummy_batch = AccessBatch::default();
+        let mut dummy_written = LoopScratchSpans::new();
+        let Ok(Some(_)) = simulate_loop_range(
+            program,
+            inner,
+            inner.header,
+            exit_pc,
+            &mut post,
+            0,
+            ctx,
+            &mut dummy_written,
+            fixed_params,
+            false,
+            &mut dummy_batch,
+        ) else {
+            return None;
+        };
+        return Some(post);
+    }
+
+    let mut converged = false;
+    let mut final_after = Vec::new();
+    for _ in 0..=regs_ind.len() {
+        let Ok(Some((regs_after, ind_lhs, ind_rhs, _))) = simulate_loop_pass(
+            program,
+            inner,
+            &regs_ind,
+            k_pre_max,
+            k_post_max,
+            ctx,
+            &empty_written,
+            fixed_params,
+            false,
+        ) else {
+            return None;
+        };
+        let mut widened = false;
+        for r in 0..regs_ind.len() {
+            let ok = match regs_ind[r] {
+                Sym::Unknown => true,
+                Sym::Param(p) => regs_after[r] == Sym::Param(p),
+                Sym::Affine { buf, base, coeff } => base
+                    .checked_add(coeff[3])
+                    .map(|nb| Sym::Affine { buf, base: nb, coeff })
+                    .is_some_and(|e| regs_after[r] == e),
+            };
+            if !ok {
+                regs_ind[r] = Sym::Unknown;
+                widened = true;
+            }
+        }
+        if widened {
+            continue;
+        }
+        let check_n = solve_cmp_true_count(
+            inner.rel,
+            inner.width,
+            ind_lhs,
+            ind_rhs,
+            inner.continue_when_true,
+            ctx.max_idx,
+        )?;
+        let check_trip = if inner.top_exit_pc.is_some() {
+            check_n
+        } else {
+            check_n.checked_add(1)?
+        };
+        if check_trip != rem_trip {
+            return None;
+        }
+        final_after = regs_after;
+        converged = true;
+        break;
+    }
+    if !converged {
+        return None;
+    }
+    let mut post = vec![Sym::Unknown; regs_ind.len()];
+    if let Some(exit_pc) = inner.top_exit_pc {
+        for r in 0..regs_ind.len() {
+            post[r] = regs_ind[r].eval_at_k(i128::from(rem_trip))?;
+        }
+        let mut dummy_batch = AccessBatch::default();
+        let mut dummy_written = LoopScratchSpans::new();
+        let Ok(Some(_)) = simulate_loop_range(
+            program,
+            inner,
+            inner.header,
+            exit_pc,
+            &mut post,
+            0,
+            ctx,
+            &mut dummy_written,
+            fixed_params,
+            false,
+            &mut dummy_batch,
+        ) else {
+            return None;
+        };
+    } else {
+        for r in 0..final_after.len() {
+            post[r] = final_after[r].eval_at_k(k_post_max)?;
+        }
+    }
+    Some(post)
+}
+
+/// Evaluates one contiguous slice `[start_pc..end_pc)` of a loop body at iteration bound `k_cur`,
+/// capturing `setp` operands if `info.setp_pc` falls within the slice.
+#[allow(clippy::too_many_arguments)]
+fn simulate_loop_range(
+    program: &Program<'_>,
+    info: &NaturalLoop,
+    start_pc: usize,
+    end_pc: usize,
+    regs: &mut [Sym],
+    k_cur: i128,
+    ctx: &CheckCtx<'_>,
+    iter_written: &mut LoopScratchSpans,
     fixed_params: Option<&[bool]>,
     check_accesses: bool,
-) -> Result<Option<LoopPassResult>, String> {
-    let max_idx4 = ctx.max_idx4(k_max);
-    let mut regs = regs_start.to_vec();
-    let mut batch = AccessBatch::default();
-    let mut iter_written = pre_loop_written.clone();
+    batch: &mut AccessBatch,
+) -> Result<Option<Option<(Sym, Sym)>>, String> {
+    let max_idx4 = ctx.max_idx4(k_cur);
     let mut setp_operands: Option<(Sym, Sym)> = None;
-    let mut pc = info.header;
-    while pc < info.latch {
-        if info.top_exit_pc == Some(pc) {
-            pc += 1;
+    let mut pc = start_pc;
+    while pc < end_pc {
+        if let Some(inner) = info.inner_loops.get(&pc) {
+            let Some(inner_post) =
+                summarize_scratch_free_inner_loop(program, inner, regs, ctx, fixed_params)
+            else {
+                return Ok(None);
+            };
+            for op_in in &program.ops[inner.header..=inner.latch] {
+                for &def in &op_in.defs {
+                    regs[def as usize] = inner_post[def as usize];
+                }
+            }
+            pc = inner.loop_exit;
             continue;
         }
         let op = &program.ops[pc];
@@ -1472,18 +1804,22 @@ fn simulate_loop_pass(
         match guard_state {
             GuardState::False => pc += 1,
             GuardState::Unknown => match &op.inst {
-                PtxInst::Bra { .. } if op.target > pc && op.target <= info.latch && region_reconverges(program, pc, op.target) => {
+                PtxInst::Bra { .. }
+                    if op.target > pc
+                        && op.target <= end_pc
+                        && region_reconverges(program, pc, op.target) =>
+                {
                     if check_accesses {
                         eval_unknown_diamond(
                             program,
                             pc,
                             op.target,
-                            &mut regs,
-                            k_max,
+                            regs,
+                            k_cur,
                             ctx,
-                            &iter_written,
+                            iter_written,
                             fixed_params,
-                            &mut batch,
+                            batch,
                         )?;
                     } else {
                         for inner in &program.ops[pc + 1..op.target] {
@@ -1497,12 +1833,12 @@ fn simulate_loop_pass(
                 PtxInst::Bra { .. } | PtxInst::Ret => return Ok(None),
                 _ => {
                     if check_accesses
-                        && let Some(acc) = classify_global_access(&op.inst, &regs)
+                        && let Some(acc) = classify_global_access(&op.inst, regs)
                         && let Some((b, hull, _)) = ctx.validate_access(
                             acc,
-                            &regs,
-                            &iter_written,
-                            k_max,
+                            regs,
+                            iter_written,
+                            k_cur,
                             &program.text(pc),
                         )?
                     {
@@ -1517,19 +1853,19 @@ fn simulate_loop_pass(
             GuardState::True => match &op.inst {
                 PtxInst::Ret => return Ok(None),
                 PtxInst::Bra { .. } => {
-                    if op.target <= pc || op.target > info.latch {
+                    if op.target <= pc || op.target > end_pc {
                         return Ok(None);
                     }
                     pc = op.target;
                 }
                 _ => {
                     if check_accesses
-                        && let Some(acc) = classify_global_access(&op.inst, &regs)
+                        && let Some(acc) = classify_global_access(&op.inst, regs)
                         && let Some((b, hull, lspan)) = ctx.validate_access(
                             acc,
-                            &regs,
-                            &iter_written,
-                            k_max,
+                            regs,
+                            iter_written,
+                            k_cur,
                             &program.text(pc),
                         )?
                     {
@@ -1539,12 +1875,87 @@ fn simulate_loop_pass(
                             iter_written.entry(b).or_default().push(lspan);
                         }
                     }
-                    eval_data_op(op, &mut regs, ctx.launch, fixed_params, max_idx4);
+                    eval_data_op(op, regs, ctx.launch, fixed_params, max_idx4);
                     pc += 1;
                 }
             },
         }
     }
+    Ok(Some(setp_operands))
+}
+
+/// Simulates one symbolic pass of a natural loop body `[header..latch)`, using `k_pre_max` for
+/// `[header..exit_pc)` and `k_post_max` for `(exit_pc..latch)` on Form A loops (so mid-tested
+/// `post_body` decrements over `0..n_true` never wrap on the final exiting iteration), or
+/// `k_post_max` across the whole body on Form B loops.
+#[allow(clippy::too_many_arguments)]
+fn simulate_loop_pass(
+    program: &Program<'_>,
+    info: &NaturalLoop,
+    regs_start: &[Sym],
+    k_pre_max: i128,
+    k_post_max: i128,
+    ctx: &CheckCtx<'_>,
+    pre_loop_written: &LoopScratchSpans,
+    fixed_params: Option<&[bool]>,
+    check_accesses: bool,
+) -> Result<Option<LoopPassResult>, String> {
+    let mut regs = regs_start.to_vec();
+    let mut batch = AccessBatch::default();
+    let mut iter_written = pre_loop_written.clone();
+    let setp_operands = if let Some(exit_pc) = info.top_exit_pc {
+        let Some(pre_setp) = simulate_loop_range(
+            program,
+            info,
+            info.header,
+            exit_pc,
+            &mut regs,
+            k_pre_max,
+            ctx,
+            &mut iter_written,
+            fixed_params,
+            check_accesses,
+            &mut batch,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(_) = simulate_loop_range(
+            program,
+            info,
+            exit_pc + 1,
+            info.latch,
+            &mut regs,
+            k_post_max,
+            ctx,
+            &mut iter_written,
+            fixed_params,
+            check_accesses,
+            &mut batch,
+        )?
+        else {
+            return Ok(None);
+        };
+        pre_setp
+    } else {
+        let Some(s) = simulate_loop_range(
+            program,
+            info,
+            info.header,
+            info.latch,
+            &mut regs,
+            k_post_max,
+            ctx,
+            &mut iter_written,
+            fixed_params,
+            check_accesses,
+            &mut batch,
+        )?
+        else {
+            return Ok(None);
+        };
+        s
+    };
     let Some((lhs, rhs)) = setp_operands else {
         return Ok(None);
     };
@@ -1568,7 +1979,7 @@ fn try_summarize_fixed_loop(
     thread_written: &mut LoopScratchSpans,
     fixed_params: Option<&[bool]>,
 ) -> Result<Option<(Vec<Sym>, usize)>, String> {
-    let Some(info) = analyze_natural_loop(program, header, latch) else {
+    let Some(info) = analyze_natural_loop(program, header, latch, Some(ctx.may_scratch)) else {
         return Ok(None);
     };
 
@@ -1590,9 +2001,9 @@ fn try_summarize_fixed_loop(
         };
     }
 
-    // Dry pass at k_max = 0 to obtain the symbolic `setp` operands and solve exact `rem_trip`.
+    // Dry pass at k = 0 to obtain the symbolic `setp` operands and solve exact `rem_trip`.
     let Some((_, dry_lhs, dry_rhs, _)) =
-        simulate_loop_pass(program, info, &regs_ind, 0, ctx, thread_written, fixed_params, false)?
+        simulate_loop_pass(program, &info, &regs_ind, 0, 0, ctx, thread_written, fixed_params, false)?
     else {
         return Ok(None);
     };
@@ -1615,14 +2026,30 @@ fn try_summarize_fixed_loop(
         }
     };
 
-    // Top-tested loop with 0 remaining iterations: verify exit prefix on `regs_1` and exit.
-    if rem_trip == 0 {
-        let exit_pc = info.top_exit_pc.unwrap_or(info.latch);
+    // Form A loop with 0 remaining backedges: execute `[header..exit_pc)` once on `regs_1`
+    // (checking and recording any scratch accesses in the exiting prefix) and exit.
+    if let Some(exit_pc) = info.top_exit_pc
+        && rem_trip == 0
+    {
         let mut exit_regs = regs_1.to_vec();
-        let max_idx4 = ctx.max_idx4(0);
-        for op in &program.ops[info.header..exit_pc] {
-            eval_data_op(op, &mut exit_regs, ctx.launch, fixed_params, max_idx4);
-        }
+        let mut batch = AccessBatch::default();
+        let mut iter_written = thread_written.clone();
+        let Some(_) = simulate_loop_range(
+            program,
+            &info,
+            info.header,
+            exit_pc,
+            &mut exit_regs,
+            0,
+            ctx,
+            &mut iter_written,
+            fixed_params,
+            true,
+            &mut batch,
+        )?
+        else {
+            return Ok(None);
+        };
         let guard = program.ops[exit_pc].guard.as_ref();
         let taken = guard.and_then(|g| {
             exit_regs[g.pred as usize]
@@ -1630,12 +2057,18 @@ fn try_summarize_fixed_loop(
                 .map(|v| (v != 0) ^ g.negated)
         });
         if taken == Some(true) {
+            batch.merge_into(ctx, must_writes, thread_written);
             return Ok(Some((exit_regs, info.loop_exit)));
         }
         return Ok(None);
     }
 
-    let k_max = i128::from(rem_trip - 1);
+    let (k_pre_max, k_post_max) = if info.top_exit_pc.is_some() {
+        (i128::from(rem_trip), i128::from(rem_trip - 1))
+    } else {
+        let km = i128::from(rem_trip - 1);
+        (km, km)
+    };
 
     // Widening fixpoint (height 2 per register: Affine/Param -> Unknown) with `check_accesses = false`
     // so an unproven initial hypothesis never rejects a valid non-inductive loop.
@@ -1644,9 +2077,10 @@ fn try_summarize_fixed_loop(
     for _ in 0..=regs_ind.len() {
         let Some((regs_after, ind_lhs, ind_rhs, _)) = simulate_loop_pass(
             program,
-            info,
+            &info,
             &regs_ind,
-            k_max,
+            k_pre_max,
+            k_post_max,
             ctx,
             thread_written,
             fixed_params,
@@ -1709,12 +2143,13 @@ fn try_summarize_fixed_loop(
         return Ok(None);
     }
 
-    // Inductive invariant and exact `rem_trip` are now proven: run one checked pass over `0..=k_max`.
+    // Inductive invariant and exact `rem_trip` are now proven: run one checked pass.
     let Some((regs_after, _, _, mut batch)) = (match simulate_loop_pass(
         program,
-        info,
+        &info,
         &regs_ind,
-        k_max,
+        k_pre_max,
+        k_post_max,
         ctx,
         thread_written,
         fixed_params,
@@ -1737,13 +2172,27 @@ fn try_summarize_fixed_loop(
             };
             post_regs[r] = v;
         }
-        let max_idx4 = ctx.max_idx4(0);
-        for op in &program.ops[info.header..exit_pc] {
-            eval_data_op(op, &mut post_regs, ctx.launch, fixed_params, max_idx4);
-        }
+        let mut dummy_batch = AccessBatch::default();
+        let mut dummy_written = LoopScratchSpans::new();
+        let Some(_) = simulate_loop_range(
+            program,
+            &info,
+            info.header,
+            exit_pc,
+            &mut post_regs,
+            0,
+            ctx,
+            &mut dummy_written,
+            fixed_params,
+            false,
+            &mut dummy_batch,
+        )?
+        else {
+            return Ok(None);
+        };
     } else {
         for r in 0..regs_after.len() {
-            let Some(v) = regs_after[r].eval_at_k(k_max) else {
+            let Some(v) = regs_after[r].eval_at_k(k_post_max) else {
                 return Ok(None);
             };
             post_regs[r] = v;
@@ -2511,5 +2960,49 @@ mod tests {
             "ret;",
         ];
         assert!(run_affine(&fwd_write_rev_read, [4, 1, 1], 32, 4 * 102400, false, true).is_ok());
+
+        // 8. Mid-tested outer loop (50,000 iters, impossible to unroll under MAX_STEPS) containing
+        // a scratch-free fixed-trip 48-tap inner loop writes the slab, then a mid-tested 50,000-iter
+        // read loop reads it back in reverse (proving outer+nested summarization actually fired).
+        let mid_tested_nested = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_tid, %tid.x;",
+            "cvt.u64.u32 %rd_cta, %r_bx;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 25600000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_base, %rd_s, %rd_cta;",
+            "add.u64 %rd_base, %rd_base, %rd_t;",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u32 %r_r, 49999;",
+            "L_A:",
+            "mov.u32 %r_j, 0;",
+            "L_AJ:",
+            "add.f32 %f0, %f0, %f0;",
+            "add.u32 %r_j, %r_j, 1;",
+            "setp.lt.u32 %p_j, %r_j, 48;",
+            "@%p_j bra L_AJ;",
+            "mul.wide.u32 %rd_off, %r_r, 512;",
+            "add.u64 %rd_sl, %rd_base, %rd_off;",
+            "st.global.v4.f32 [%rd_sl], {%f0, %f0, %f0, %f0};",
+            "setp.eq.u32 %p_done, %r_r, 0;",
+            "@%p_done bra L_AE;",
+            "sub.u32 %r_r, %r_r, 1;",
+            "bra L_A;",
+            "L_AE:",
+            "mov.u32 %r_r, 49999;",
+            "L_WT:",
+            "mul.wide.u32 %rd_off, %r_r, 512;",
+            "add.u64 %rd_sl, %rd_base, %rd_off;",
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_sl];",
+            "setp.eq.u32 %p_done, %r_r, 0;",
+            "@%p_done bra L_WTE;",
+            "sub.u32 %r_r, %r_r, 1;",
+            "bra L_WT;",
+            "L_WTE:",
+            "ret;",
+        ];
+        assert!(run_affine(&mid_tested_nested, [2, 1, 1], 32, 2 * 25_600_000, false, true).is_ok());
     }
 }
