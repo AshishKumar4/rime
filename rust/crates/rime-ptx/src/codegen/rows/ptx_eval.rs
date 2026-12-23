@@ -2145,7 +2145,7 @@ fn exec_scalar(
         "cvt.rpi.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).ceil()),
         "cvt.rni.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).round_ties_even()),
         "cvt.rzi.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).trunc()),
-        "selp.u16" | "selp.u32" | "selp.f32" => {
+        "selp.u16" | "selp.u32" | "selp.b32" | "selp.f32" => {
             let x = st.get(&a[1], t, cx, cy, nx);
             let y = st.get(&a[2], t, cx, cy, nx);
             let p = st.get(&a[3], t, cx, cy, nx) != 0;
