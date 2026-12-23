@@ -16,6 +16,7 @@
 //! - `plan`: pure-safe Aeneas-extractable hardware planners and spec validators proved in Lean 4
 
 pub mod chain;
+pub mod hooked;
 pub mod norm;
 pub mod plan;
 pub mod pointwise;
@@ -27,9 +28,11 @@ pub use chain::{
     RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, plan_row_chain_with_facts,
     validate_row_chain_ops,
 };
+pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
-    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx,
-    emit_row_norm_fwd_ptx_with_facts, plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
+    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked, emit_row_norm_bwd_ptx_with_facts,
+    emit_row_norm_fwd_ptx, emit_row_norm_fwd_ptx_with_facts, plan_row_norm_bwd_hooked,
+    plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
@@ -47,11 +50,13 @@ pub use plan::{
     validate_top_k_mask_spec,
 };
 pub use pointwise::{
-    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
+    emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
     emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx, emit_swiglu_ptx_with_facts,
-    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
-    plan_mixed_sources_with_facts, plan_sinkhorn_with_facts, plan_swiglu_with_facts,
+    plan_mhc_collapsed_norm_hooked, plan_mhc_collapsed_norm_with_facts,
+    plan_mhc_stream_mix_with_facts, plan_mixed_sources_with_facts, plan_sinkhorn_with_facts,
+    plan_swiglu_with_facts,
 };
 pub use primitives::PlannedRowKernel;
 pub use quantize::{
@@ -181,10 +186,19 @@ mod tests {
         assert!(sk4_fwd.working_in_regs);
         assert_eq!(sk4_fwd.smem_bytes, 0);
         assert_eq!(sk4_fwd.per_thread_floats, 0);
+        assert_eq!(sk4_fwd.min_cta_per_sm, 2);
 
         let sk8_fwd = derive_sinkhorn_plan(8, 20, false, 4, b200).unwrap();
         assert!(sk8_fwd.working_in_regs);
         assert_eq!(sk8_fwd.smem_bytes, 0);
+        assert_eq!(sk8_fwd.min_cta_per_sm, 2);
+
+        // H=12 fwd with 256 threads keeps 144 matrix floats + 48 control regs = 192 regs/thread,
+        // which fits 1 CTA/SM (255 regs/thread) but not 2 CTAs/SM (128 regs/thread): must emit min_cta_per_sm=1.
+        let sk12_t256 = derive_sinkhorn_plan(12, 20, false, 8, b200).unwrap();
+        assert!(sk12_t256.working_in_regs);
+        assert_eq!(sk12_t256.smem_bytes, 0);
+        assert_eq!(sk12_t256.min_cta_per_sm, 1);
 
         let sk16_fwd = derive_sinkhorn_plan(16, 20, false, 4, b200).unwrap();
         assert!(!sk16_fwd.working_in_regs);
@@ -2060,7 +2074,7 @@ mod tests {
             target_sm: TargetSm::Sm89,
             io_dtype: ReductionIoDType::F32,
             top_k: 8,
-            emit_indices: false,
+            emit_indices: true,
             emit_values: false,
             has_keep: false,
             mask_output: false,
@@ -2068,6 +2082,31 @@ mod tests {
             threads_per_block: 1024,
         })
         .unwrap();
+        let tk_radix_512 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 512,
+        })
+        .unwrap();
+        assert_eq!(tk_radix_512.module.kernels[0].directives.minnctapersm, Some(1));
+        assert!(emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 1024,
+        })
+        .is_err());
         let sc_sm89 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
             target_sm: TargetSm::Sm89,
             op: PrefixScanOp::Add,
