@@ -299,8 +299,8 @@ mod tests {
             ]
         );
 
-        // 4. Attention backward: dQ (ret 0) is required-aliased to dq_init (arg 6), yet keeps its
-        //    own ret_spec ([EqArgDim(0,0), EqArgDim(0,1), Fixed(head_dim)]).
+        // 4. Attention backward: dQ (ret 0) is required-aliased to dq_init (arg 7, after the LSE, its tail and `D`), yet
+        //    keeps its own ret_spec ([EqArgDim(0,0), EqArgDim(0,1), Fixed(head_dim)]).
         let attn_bwd = plan_composite_output_dims(&req_no_res(
             "rime.attention",
             vec![
@@ -308,6 +308,7 @@ mod tests {
                 td(Dtype::Bf16, &[4, 128, 64]),
                 td(Dtype::Bf16, &[4, 128, 64]),
                 td(Dtype::Bf16, &[4, 128, 64]),
+                td(Dtype::F32, &[4, 128]),
                 td(Dtype::F32, &[4, 128]),
                 td(Dtype::F32, &[4, 128]),
                 td(Dtype::F32, &[4, 128, 64]),

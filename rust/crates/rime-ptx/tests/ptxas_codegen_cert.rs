@@ -3580,21 +3580,28 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
-                    has_state_out: true,
-                    ..conv_base
-                }))
-            .unwrap();
-            check_clean_cubin(
-                &format!("rec_s4_conv1d_bwd_w{w}_silu_dsin_dsout_2560"),
-                &cb,
-                sm,
-                &cb.module.kernels[0].name,
-                ptxas,
-                &scratch,
-                &mut report,
-            );
+            let cb_spec = DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                has_state_out: true,
+                ..conv_base
+            });
+            let cb = emit_depthwise_conv1d_bwd_ptx(cb_spec.clone()).unwrap();
+            let cb_sums = rime_ptx::codegen::recurrence::conv1d::emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
+                cb_spec,
+                rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(sm).unwrap(),
+            )
+                .unwrap();
+            for (label, kernel) in [("walk", &cb), ("sums", &cb_sums)] {
+                check_clean_cubin(
+                    &format!("rec_s4_conv1d_bwd_{label}_w{w}_silu_dsin_dsout_2560"),
+                    kernel,
+                    sm,
+                    &kernel.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
 
         // Theme #8: Forked/checkpointed state-pool decode (`LDG.E.128`), chunked GDN/KDA/SSD

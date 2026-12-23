@@ -1887,6 +1887,14 @@ fn derive_plan_splits_and_ctas(
     Ok((splits, active_ctas))
 }
 
+/// Whether a grouped `mma.sync` GEMM's copies run in a warpgroup of their own beside the one that multiplies: its
+/// `cp.async` ring then streams a CTA's tiles one after another, never draining between them (row 19773).
+pub const fn copies_beside(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+    matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && matches!(req.kind, GemmKernelKind::GroupedGmm)
+        && !matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8)
+}
+
 /// Whether a Blackwell `tcgen05` kernel uses the 256-thread 3-role warp-specialized
 /// `RingPipeline` (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA + `tcgen05.cp`,
 /// `warps 6..7` gathered-A / coalesced-transpose / block-scale stager or idle).
@@ -2302,7 +2310,7 @@ fn gemm_threads(
 ) -> Result<u32, GemmPlanError> {
     let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
         if req.kind.is_tgmm() { 128 } else { (1 + warpgroups) * 128 }
-    } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) {
+    } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) || copies_beside(req, exec_family) {
         256
     } else {
         128

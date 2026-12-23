@@ -18,7 +18,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
             collect_files(root, &path, out);
         } else if matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("rs" | "toml" | "json")
+            Some("rs" | "toml" | "json" | "bin")
         ) {
             let rel = path
                 .strip_prefix(root)
