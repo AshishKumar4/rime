@@ -1,0 +1,40 @@
+name: Pjrt
+on:
+  push:
+    branches: ["scratch/salty-ops-jax"]
+permissions:
+  contents: read
+jobs:
+  pjrt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/rust
+            ~/.rustup/toolchains
+          key: quick-none
+          restore-keys: quick-
+      - run: echo "DEW_RUST_HOME=$HOME/.cache/dew/rust" >> "$GITHUB_ENV"
+      - name: JAX on eight devices
+        run: |
+          sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release --locked
+          lib=$(find "$HOME/.cache/dew/rust" rust/target -name 'librime_pjrt_host.so' 2>/dev/null | head -3); echo "$lib"; lib=$(echo "$lib" | head -1)
+          uv venv -p 3.12 "$RUNNER_TEMP/j" && uv pip install --python "$RUNNER_TEMP/j/bin/python" "jax==0.12.2" "jaxlib==0.12.2"
+      - name: One device
+        if: always()
+        run: |
+          lib=$(find "$HOME/.cache/dew/rust" rust/target -name 'librime_pjrt_host.so' 2>/dev/null | head -1)
+          PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$lib" "$RUNNER_TEMP/j/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
+      - name: Eight devices
+        if: always()
+        run: |
+          lib=$(find "$HOME/.cache/dew/rust" rust/target -name 'librime_pjrt_host.so' 2>/dev/null | head -1)
+          "$RUNNER_TEMP/j/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$lib"
