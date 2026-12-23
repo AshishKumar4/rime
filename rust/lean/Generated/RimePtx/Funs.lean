@@ -249,7 +249,7 @@ def codegen.abi.logical_pack_factor
   else ok 1#u64
 
 /-- [rime_ptx::codegen::abi::{rime_ptx::codegen::abi::FormalParamRole}::matches_binding]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 193:4-207:5
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 195:4-210:5
     Visibility: public -/
 def codegen.abi.FormalParamRole.matches_binding
   (self : codegen.abi.FormalParamRole) (b : codegen.tma.KernelParamBinding) :
@@ -266,6 +266,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.DeviceRet e =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -276,6 +277,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.TmaInput e =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -286,6 +288,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.TmaOutput e =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -297,6 +300,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.ScalarU32 =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -307,6 +311,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.ScalarU64 =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -317,6 +322,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok true
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.ScalarF32 =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -327,6 +333,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok true
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
   | codegen.abi.FormalParamRole.ScalarF64 =>
     match b with
     | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
@@ -337,9 +344,21 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok true
+    | codegen.tma.KernelParamBinding.Scratch _ => ok false
+  | codegen.abi.FormalParamRole.Scratch e =>
+    match b with
+    | codegen.tma.KernelParamBinding.DeviceArg _ => ok false
+    | codegen.tma.KernelParamBinding.DeviceRet _ => ok false
+    | codegen.tma.KernelParamBinding.TmaInput _ _ => ok false
+    | codegen.tma.KernelParamBinding.TmaOutput _ _ => ok false
+    | codegen.tma.KernelParamBinding.ScalarU32 _ => ok false
+    | codegen.tma.KernelParamBinding.ScalarU64 _ => ok false
+    | codegen.tma.KernelParamBinding.ScalarF32Bits _ => ok false
+    | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok false
+    | codegen.tma.KernelParamBinding.Scratch g => ok (e = g)
 
 /-- [rime_ptx::codegen::abi::extent_of]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1404:0-1414:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1733:0-1743:1 -/
 def codegen.abi.extent_of
   (buffers : Slice codegen.tma.BufferContract) (index : Std.U8) (dim : Std.U8)
   :
@@ -363,7 +382,7 @@ def codegen.abi.extent_of
         ok (some i4)
 
 /-- [rime_ptx::codegen::abi::logical_extent_of]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1416:0-1428:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1745:0-1757:1 -/
 def codegen.abi.logical_extent_of
   (buffers : Slice codegen.tma.BufferContract) (index : Std.U8) (dim : Std.U8)
   (subbyte_fp4 : Bool) :
@@ -379,7 +398,7 @@ def codegen.abi.logical_extent_of
     ok (U64.checked_mul extent i1)
 
 /-- [rime_ptx::codegen::abi::exact_quotient]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1430:0-1435:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1759:0-1764:1 -/
 def codegen.abi.exact_quotient
   (value : Option Std.U64) (div : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -395,7 +414,7 @@ def codegen.abi.exact_quotient
     else ok none
 
 /-- [rime_ptx::codegen::abi::ceil_quotient]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1437:0-1442:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1766:0-1771:1 -/
 def codegen.abi.ceil_quotient
   (value : Option Std.U64) (div : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -407,7 +426,7 @@ def codegen.abi.ceil_quotient
     else ok none
 
 /-- [rime_ptx::codegen::abi::times]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1444:0-1449:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1773:0-1778:1 -/
 def codegen.abi.times
   (value : Option Std.U64) (mul : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -415,7 +434,7 @@ def codegen.abi.times
   | some v => ok (U64.checked_mul v mul)
 
 /-- [rime_ptx::codegen::abi::remainder_above]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1452:0-1457:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1781:0-1786:1 -/
 def codegen.abi.remainder_above
   (value : Option Std.U64) (sub : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -426,7 +445,7 @@ def codegen.abi.remainder_above
               else ok none
 
 /-- [rime_ptx::codegen::abi::equals]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1459:0-1464:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1788:0-1793:1 -/
 def codegen.abi.equals
   (value : Option Std.U64) (extent : Std.U64) : Result Bool := do
   match value with
@@ -434,7 +453,7 @@ def codegen.abi.equals
   | some v => ok (v = extent)
 
 /-- [rime_ptx::codegen::abi::positive_multiple]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1466:0-1471:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1795:0-1800:1 -/
 def codegen.abi.positive_multiple
   (value : Option Std.U64) (of : Std.U64) : Result Bool := do
   match value with
@@ -447,7 +466,7 @@ def codegen.abi.positive_multiple
     else ok false
 
 /-- [rime_ptx::codegen::abi::dim_rule_holds]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1475:0-1525:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1804:0-1854:1 -/
 def codegen.abi.dim_rule_holds
   (rule : codegen.abi.DimConstraint) (extent : Std.U64) (pack : Std.U64)
   (args : Slice codegen.tma.BufferContract)
@@ -528,7 +547,7 @@ def codegen.abi.dim_rule_holds
     codegen.abi.equals o1 extent
 
 /-- [rime_ptx::codegen::abi::buffer_violation]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1557:4-1572:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1886:4-1901:5 -/
 @[rust_loop_body]
 def codegen.abi.buffer_violation_loop.body
   («at» : codegen.abi.BufferRef) (a : Array Std.U64 5#usize)
@@ -566,7 +585,7 @@ def codegen.abi.buffer_violation_loop.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::buffer_violation]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1557:4-1572:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1886:4-1901:5 -/
 @[rust_loop]
 def codegen.abi.buffer_violation_loop
   («at» : codegen.abi.BufferRef) (a : Array Std.U64 5#usize)
@@ -583,7 +602,7 @@ def codegen.abi.buffer_violation_loop
     (found, d)
 
 /-- [rime_ptx::codegen::abi::buffer_violation]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1527:0-1574:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1856:0-1903:1 -/
 def codegen.abi.buffer_violation
   («at» : codegen.abi.BufferRef) (buffer : codegen.tma.BufferContract)
   (spec : codegen.abi.FormalBufferSpec)
@@ -636,7 +655,7 @@ def codegen.abi.buffer_violation
       ok (some (codegen.abi.AbiError.DTypeDiffersFromArg «at» buffer.dtype))
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1591:4-1595:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1920:4-1924:5 -/
 @[rust_loop_body]
 def codegen.abi.check_buffers_loop0.body
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -666,7 +685,7 @@ def codegen.abi.check_buffers_loop0.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1591:4-1595:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1920:4-1924:5 -/
 @[rust_loop]
 def codegen.abi.check_buffers_loop0
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -681,7 +700,7 @@ def codegen.abi.check_buffers_loop0
     (found, a)
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1597:4-1601:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1926:4-1930:5 -/
 @[rust_loop_body]
 def codegen.abi.check_buffers_loop1.body
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -711,7 +730,7 @@ def codegen.abi.check_buffers_loop1.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1597:4-1601:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1926:4-1930:5 -/
 @[rust_loop]
 def codegen.abi.check_buffers_loop1
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -726,7 +745,7 @@ def codegen.abi.check_buffers_loop1
     (found, r)
 
 /-- [rime_ptx::codegen::abi::check_buffers]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1576:0-1606:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1905:0-1935:1 -/
 def codegen.abi.check_buffers
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) :
@@ -771,7 +790,7 @@ def codegen.abi.check_buffers
       | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::eval_grid_rule]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1608:0-1627:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1937:0-1956:1 -/
 def codegen.abi.eval_grid_rule
   (rule : codegen.abi.GridDimRule) (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) :
@@ -807,7 +826,7 @@ def codegen.abi.eval_grid_rule
       else ok o2
 
 /-- [rime_ptx::codegen::abi::eval_grid]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1638:4-1664:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1967:4-1993:5 -/
 @[rust_loop_body]
 def codegen.abi.eval_grid_loop.body
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
@@ -864,7 +883,7 @@ def codegen.abi.eval_grid_loop.body
   else ok (done (grid, found))
 
 /-- [rime_ptx::codegen::abi::eval_grid]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1638:4-1664:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1967:4-1993:5 -/
 @[rust_loop]
 def codegen.abi.eval_grid_loop
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
@@ -879,7 +898,7 @@ def codegen.abi.eval_grid_loop
     (grid, found, axis)
 
 /-- [rime_ptx::codegen::abi::eval_grid]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1629:0-1669:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1958:0-1998:1 -/
 def codegen.abi.eval_grid
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) :
@@ -897,7 +916,7 @@ def codegen.abi.eval_grid
   | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::eval_scalar_rule]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1673:0-1692:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2002:0-2021:1 -/
 def codegen.abi.eval_scalar_rule
   (rule : codegen.abi.ScalarParamRule)
   (args : Slice codegen.tma.BufferContract) (subbyte_fp4 : Bool) :
@@ -924,7 +943,7 @@ def codegen.abi.eval_scalar_rule
     ok (some i)
 
 /-- [rime_ptx::codegen::abi::is_scalar_role]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1694:0-1702:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2023:0-2031:1 -/
 def codegen.abi.is_scalar_role
   (role : codegen.abi.FormalParamRole) : Result Bool := do
   match role with
@@ -936,9 +955,10 @@ def codegen.abi.is_scalar_role
   | codegen.abi.FormalParamRole.ScalarU64 => ok true
   | codegen.abi.FormalParamRole.ScalarF32 => ok true
   | codegen.abi.FormalParamRole.ScalarF64 => ok true
+  | codegen.abi.FormalParamRole.Scratch _ => ok false
 
 /-- [rime_ptx::codegen::abi::is_free_scalar]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1705:0-1707:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2034:0-2036:1 -/
 def codegen.abi.is_free_scalar
   (role : codegen.abi.FormalParamRole) (rule : codegen.abi.ScalarParamRule) :
   Result Bool
@@ -956,7 +976,7 @@ def codegen.abi.is_free_scalar
   else ok false
 
 /-- [rime_ptx::codegen::abi::tensor_map_extents]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1723:4-1733:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2052:4-2062:5 -/
 @[rust_loop_body]
 def codegen.abi.tensor_map_extents_loop.body
   (a : Array Std.U64 5#usize) (rank : Std.Usize)
@@ -994,7 +1014,7 @@ def codegen.abi.tensor_map_extents_loop.body
   else ok (done (extents, strides, fits))
 
 /-- [rime_ptx::codegen::abi::tensor_map_extents]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1723:4-1733:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2052:4-2062:5 -/
 @[rust_loop]
 def codegen.abi.tensor_map_extents_loop
   (a : Array Std.U64 5#usize) (rank : Std.Usize)
@@ -1009,7 +1029,7 @@ def codegen.abi.tensor_map_extents_loop
     (extents, strides, stride, fits, d)
 
 /-- [rime_ptx::codegen::abi::tensor_map_extents]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1711:0-1735:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2040:0-2064:1 -/
 def codegen.abi.tensor_map_extents
   (buffer : codegen.tma.BufferContract) (inner : Std.U64) (row_bytes : Std.U64)
   :
@@ -1027,7 +1047,7 @@ def codegen.abi.tensor_map_extents
   else ok none
 
 /-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::BufferDType}::logical_elems_per_storage]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1165:4-1181:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1177:4-1193:5
     Visibility: public -/
 def codegen.tma.BufferDType.logical_elems_per_storage
   (self : codegen.tma.BufferDType) (tma : codegen.tma.TmaDataType) :
@@ -1270,7 +1290,7 @@ def codegen.tma.BufferDType.logical_elems_per_storage
     | codegen.tma.TmaDataType.U6x16Align16B => ok none
 
 /-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::BufferDType}::tma_inner_extent]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1187:4-1199:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1199:4-1211:5
     Visibility: public -/
 def codegen.tma.BufferDType.tma_inner_extent
   (self : codegen.tma.BufferDType) (storage_inner : Std.U64)
@@ -4262,7 +4282,7 @@ def codegen.tma.validate_tma_tiled_spec
       Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
 
 /-- [rime_ptx::codegen::abi::eval_tma_spec]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1738:0-1786:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2067:0-2115:1 -/
 def codegen.abi.eval_tma_spec
   (exp : codegen.abi.FormalTmaExpectation)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
@@ -4343,7 +4363,7 @@ def codegen.abi.eval_tma_spec
               exp.param_index error))
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1796:4-1801:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2125:4-2130:5 -/
 @[rust_loop_body]
 def codegen.abi.eval_tma_param_loop.body
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
@@ -4370,7 +4390,7 @@ def codegen.abi.eval_tma_param_loop.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1796:4-1801:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2125:4-2130:5 -/
 @[rust_loop]
 def codegen.abi.eval_tma_param_loop
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
@@ -4383,7 +4403,7 @@ def codegen.abi.eval_tma_param_loop
     (found, i)
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1788:0-1806:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2117:0-2135:1 -/
 def codegen.abi.eval_tma_param
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
@@ -4397,7 +4417,7 @@ def codegen.abi.eval_tma_param
   | some exp => codegen.abi.eval_tma_spec exp buffer target
 
 /-- [rime_ptx::codegen::abi::eval_param]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1809:0-1861:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2138:0-2194:1 -/
 def codegen.abi.eval_param
   (abi : codegen.abi.FormalKernelAbi) (param : Std.Usize)
   (target : rime_facts.TargetSm) (args : Slice codegen.tma.BufferContract)
@@ -4577,9 +4597,17 @@ def codegen.abi.eval_param
       let _ ← codegen.abi.eval_scalar_rule rule args abi.subbyte_fp4
       ok (core.result.Result.Err (codegen.abi.AbiError.ScalarUndefined param1
         rule))
+  | codegen.abi.FormalParamRole.Scratch s =>
+    let i ← lift (UScalar.cast .Usize s)
+    let i1 := alloc.vec.Vec.len abi.scratch_specs
+    if i < i1
+    then ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.Scratch s))
+    else
+      ok (core.result.Result.Err (codegen.abi.AbiError.BufferMissing param1
+        role))
 
 /-- [rime_ptx::codegen::abi::eval_bindings]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1874:4-1891:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2207:4-2224:5 -/
 @[rust_loop_body]
 def codegen.abi.eval_bindings_loop.body
   (v : alloc.vec.Vec codegen.abi.FormalParamRole)
@@ -4587,7 +4615,8 @@ def codegen.abi.eval_bindings_loop.body
   (v2 : alloc.vec.Vec codegen.abi.FormalTmaExpectation)
   (v3 : alloc.vec.Vec codegen.abi.FormalBufferSpec)
   (v4 : alloc.vec.Vec codegen.abi.FormalBufferSpec)
-  (v5 : alloc.vec.Vec codegen.abi.AliasRule) (v6 : alloc.vec.Vec Std.U8)
+  (v5 : alloc.vec.Vec codegen.abi.FormalScratchSpec)
+  (v6 : alloc.vec.Vec codegen.abi.AliasRule) (v7 : alloc.vec.Vec Std.U8)
   (a : Array Std.U32 3#usize) (a1 : Array Std.U32 3#usize)
   (a2 : Array codegen.abi.GridDimRule 3#usize) (i : Std.U32) (b : Bool)
   (bs : codegen.abi.BufferStarts) (a3 : Array Std.U8 32#usize)
@@ -4636,8 +4665,9 @@ def codegen.abi.eval_bindings_loop.body
               tma_expectations := v2,
               arg_specs := v3,
               ret_specs := v4,
-              allowed_aliases := v5,
-              zeroed_ret_indices := v6,
+              scratch_specs := v5,
+              allowed_aliases := v6,
+              zeroed_ret_indices := v7,
               required_block := a,
               required_cluster := a1,
               grid_rules := a2,
@@ -4664,7 +4694,7 @@ def codegen.abi.eval_bindings_loop.body
   else ok (done (bindings, used, found))
 
 /-- [rime_ptx::codegen::abi::eval_bindings]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1874:4-1891:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2207:4-2224:5 -/
 @[rust_loop]
 def codegen.abi.eval_bindings_loop
   (v : alloc.vec.Vec codegen.abi.FormalParamRole)
@@ -4672,7 +4702,8 @@ def codegen.abi.eval_bindings_loop
   (v2 : alloc.vec.Vec codegen.abi.FormalTmaExpectation)
   (v3 : alloc.vec.Vec codegen.abi.FormalBufferSpec)
   (v4 : alloc.vec.Vec codegen.abi.FormalBufferSpec)
-  (v5 : alloc.vec.Vec codegen.abi.AliasRule) (v6 : alloc.vec.Vec Std.U8)
+  (v5 : alloc.vec.Vec codegen.abi.FormalScratchSpec)
+  (v6 : alloc.vec.Vec codegen.abi.AliasRule) (v7 : alloc.vec.Vec Std.U8)
   (a : Array Std.U32 3#usize) (a1 : Array Std.U32 3#usize)
   (a2 : Array codegen.abi.GridDimRule 3#usize) (i : Std.U32) (b : Bool)
   (bs : codegen.abi.BufferStarts) (a3 : Array Std.U8 32#usize)
@@ -4686,12 +4717,12 @@ def codegen.abi.eval_bindings_loop
   := do
   loop
     (fun (bindings1, used1, found1, p1) => codegen.abi.eval_bindings_loop.body
-      v v1 v2 v3 v4 v5 v6 a a1 a2 i b bs a3 target args rets free_scalars
+      v v1 v2 v3 v4 v5 v6 v7 a a1 a2 i b bs a3 target args rets free_scalars
       bindings1 used1 found1 p1)
     (bindings, used, found, p)
 
 /-- [rime_ptx::codegen::abi::eval_bindings]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1863:0-1900:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2196:0-2233:1 -/
 def codegen.abi.eval_bindings
   (abi : codegen.abi.FormalKernelAbi) (target : rime_facts.TargetSm)
   (args : Slice codegen.tma.BufferContract)
@@ -4704,10 +4735,11 @@ def codegen.abi.eval_bindings
   let bindings := alloc.vec.Vec.with_capacity codegen.tma.KernelParamBinding i
   let (bindings1, used, found) ←
     codegen.abi.eval_bindings_loop abi.param_roles abi.scalar_rules
-      abi.tma_expectations abi.arg_specs abi.ret_specs abi.allowed_aliases
-      abi.zeroed_ret_indices abi.required_block abi.required_cluster
-      abi.grid_rules abi.smem_bytes abi.subbyte_fp4 abi.starts abi.ptx_blake3
-      target args rets free_scalars bindings 0#usize none 0#usize
+      abi.tma_expectations abi.arg_specs abi.ret_specs abi.scratch_specs
+      abi.allowed_aliases abi.zeroed_ret_indices abi.required_block
+      abi.required_cluster abi.grid_rules abi.smem_bytes abi.subbyte_fp4
+      abi.starts abi.ptx_blake3 target args rets free_scalars bindings 0#usize
+      none 0#usize
   match found with
   | none =>
     let i1 := Slice.len free_scalars
@@ -4722,7 +4754,7 @@ def codegen.abi.eval_bindings
   | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::allows_alias]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1905:4-1908:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2238:4-2241:5 -/
 @[rust_loop_body]
 def codegen.abi.allows_alias_loop.body
   (rules : Slice codegen.abi.AliasRule) (arg : Std.U8) (ret : Std.U8)
@@ -4745,7 +4777,7 @@ def codegen.abi.allows_alias_loop.body
     else ok (done allowed)
 
 /-- [rime_ptx::codegen::abi::allows_alias]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1905:4-1908:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2238:4-2241:5 -/
 @[rust_loop]
 def codegen.abi.allows_alias_loop
   (rules : Slice codegen.abi.AliasRule) (arg : Std.U8) (ret : Std.U8)
@@ -4758,7 +4790,7 @@ def codegen.abi.allows_alias_loop
     (allowed, i)
 
 /-- [rime_ptx::codegen::abi::allows_alias]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1902:0-1910:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2235:0-2243:1 -/
 @[reducible]
 def codegen.abi.allows_alias
   (rules : Slice codegen.abi.AliasRule) (arg : Std.U8) (ret : Std.U8) :
@@ -4767,7 +4799,7 @@ def codegen.abi.allows_alias
   codegen.abi.allows_alias_loop rules arg ret false 0#usize
 
 /-- [rime_ptx::codegen::abi::declares_alias]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1915:4-1918:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2248:4-2251:5 -/
 @[rust_loop_body]
 def codegen.abi.declares_alias_loop.body
   (aliases : Slice (Std.U8 × Std.U8)) (arg : Std.U8) (ret : Std.U8)
@@ -4789,7 +4821,7 @@ def codegen.abi.declares_alias_loop.body
     else ok (done declared)
 
 /-- [rime_ptx::codegen::abi::declares_alias]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1915:4-1918:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2248:4-2251:5 -/
 @[rust_loop]
 def codegen.abi.declares_alias_loop
   (aliases : Slice (Std.U8 × Std.U8)) (arg : Std.U8) (ret : Std.U8)
@@ -4802,7 +4834,7 @@ def codegen.abi.declares_alias_loop
     (declared, i)
 
 /-- [rime_ptx::codegen::abi::declares_alias]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1912:0-1920:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2245:0-2253:1 -/
 @[reducible]
 def codegen.abi.declares_alias
   (aliases : Slice (Std.U8 × Std.U8)) (arg : Std.U8) (ret : Std.U8) :
@@ -4811,7 +4843,7 @@ def codegen.abi.declares_alias
   codegen.abi.declares_alias_loop aliases arg ret false 0#usize
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1925:4-1931:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2258:4-2264:5 -/
 @[rust_loop_body]
 def codegen.abi.check_aliases_loop0.body
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4839,7 +4871,7 @@ def codegen.abi.check_aliases_loop0.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1925:4-1931:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2258:4-2264:5 -/
 @[rust_loop]
 def codegen.abi.check_aliases_loop0
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4852,7 +4884,7 @@ def codegen.abi.check_aliases_loop0
     (found, i)
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1933:4-1939:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2266:4-2272:5 -/
 @[rust_loop_body]
 def codegen.abi.check_aliases_loop1.body
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4885,7 +4917,7 @@ def codegen.abi.check_aliases_loop1.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1933:4-1939:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2266:4-2272:5 -/
 @[rust_loop]
 def codegen.abi.check_aliases_loop1
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4898,7 +4930,7 @@ def codegen.abi.check_aliases_loop1
     (found, j)
 
 /-- [rime_ptx::codegen::abi::check_aliases]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1922:0-1944:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2255:0-2277:1 -/
 def codegen.abi.check_aliases
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8)) :
   Result (core.result.Result Unit codegen.abi.AbiError)
@@ -4910,7 +4942,7 @@ def codegen.abi.check_aliases
   | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::{rime_ptx::codegen::abi::FormalKernelAbi}::eval_launch]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1953:4-1968:5
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2286:4-2301:5
     Visibility: public -/
 def codegen.abi.FormalKernelAbi.eval_launch
   (self : codegen.abi.FormalKernelAbi) (target : rime_facts.TargetSm)
@@ -29724,47 +29756,51 @@ def codegen.tma.TmaTiledSpec.decode_wire
               codegen.tma.TmaWireError) residual
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_DEVICE_ARG]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 909:0-909:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 910:0-910:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_DEVICE_ARG : Std.U8 := 0#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_DEVICE_RET]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 910:0-910:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 911:0-911:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_DEVICE_RET : Std.U8 := 1#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_TMA_INPUT]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 911:0-911:33 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 912:0-912:33 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_TMA_INPUT : Std.U8 := 2#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_TMA_OUTPUT]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 912:0-912:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 913:0-913:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_TMA_OUTPUT : Std.U8 := 3#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_U32]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 913:0-913:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 914:0-914:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_U32 : Std.U8 := 4#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_U64]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 914:0-914:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 915:0-915:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_U64 : Std.U8 := 5#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_F32]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 915:0-915:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 916:0-916:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_F32 : Std.U8 := 6#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_F64]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 916:0-916:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 917:0-917:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_F64 : Std.U8 := 7#u8
 
+/-- [rime_ptx::codegen::tma::BIND_TAG_SCRATCH]
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 918:0-918:31 -/
+@[global_simps, irreducible] def codegen.tma.BIND_TAG_SCRATCH : Std.U8 := 8#u8
+
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 933:12-936:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 935:12-938:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop0.body
   (wire : Array Std.U8 136#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize)
@@ -29781,7 +29817,7 @@ def codegen.tma.encode_one_param_binding_loop0.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 933:12-936:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 935:12-938:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop0
   (out : alloc.vec.Vec Std.U8) (wire : Array Std.U8 136#usize) (k : Std.Usize)
@@ -29794,7 +29830,7 @@ def codegen.tma.encode_one_param_binding_loop0
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 943:12-946:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 945:12-948:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop1.body
   (wire : Array Std.U8 136#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize)
@@ -29811,7 +29847,7 @@ def codegen.tma.encode_one_param_binding_loop1.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 943:12-946:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 945:12-948:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop1
   (out : alloc.vec.Vec Std.U8) (wire : Array Std.U8 136#usize) (k : Std.Usize)
@@ -29824,7 +29860,7 @@ def codegen.tma.encode_one_param_binding_loop1
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 960:12-963:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 962:12-965:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop2.body
   (b : Array Std.U8 8#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -29840,7 +29876,7 @@ def codegen.tma.encode_one_param_binding_loop2.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 960:12-963:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 962:12-965:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop2
   (out : alloc.vec.Vec Std.U8) (b : Array Std.U8 8#usize) (k : Std.Usize) :
@@ -29852,7 +29888,7 @@ def codegen.tma.encode_one_param_binding_loop2
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 977:12-980:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 979:12-982:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop3.body
   (b : Array Std.U8 8#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -29868,7 +29904,7 @@ def codegen.tma.encode_one_param_binding_loop3.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 977:12-980:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 979:12-982:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop3
   (out : alloc.vec.Vec Std.U8) (b : Array Std.U8 8#usize) (k : Std.Usize) :
@@ -29880,7 +29916,7 @@ def codegen.tma.encode_one_param_binding_loop3
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 918:0-983:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 920:0-989:1 -/
 def codegen.tma.encode_one_param_binding
   (binding : codegen.tma.KernelParamBinding) (out : alloc.vec.Vec Std.U8) :
   Result (alloc.vec.Vec Std.U8)
@@ -29932,9 +29968,12 @@ def codegen.tma.encode_one_param_binding
     let out1 ← alloc.vec.Vec.push out codegen.tma.BIND_TAG_SCALAR_F64
     let b ← lift (core.num.U64.to_le_bytes bits)
     codegen.tma.encode_one_param_binding_loop3 out1 b 0#usize
+  | codegen.tma.KernelParamBinding.Scratch idx =>
+    let out1 ← alloc.vec.Vec.push out codegen.tma.BIND_TAG_SCRATCH
+    alloc.vec.Vec.push out1 idx
 
 /-- [rime_ptx::codegen::tma::encode_param_bindings]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 996:4-999:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1002:4-1005:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.tma.encode_param_bindings_loop.body
@@ -29953,7 +29992,7 @@ def codegen.tma.encode_param_bindings_loop.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_param_bindings]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 996:4-999:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1002:4-1005:5
     Visibility: public -/
 @[rust_loop]
 def codegen.tma.encode_param_bindings_loop
@@ -29967,7 +30006,7 @@ def codegen.tma.encode_param_bindings_loop
     (out, i)
 
 /-- [rime_ptx::codegen::tma::encode_param_bindings]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 986:0-1001:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 992:0-1007:1
     Visibility: public -/
 def codegen.tma.encode_param_bindings
   (bindings : Slice codegen.tma.KernelParamBinding) :
@@ -29991,7 +30030,7 @@ def codegen.tma.encode_param_bindings
     ok (core.result.Result.Ok out2)
 
 /-- [rime_ptx::codegen::tma::decode_one_param_binding]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1004:0-1080:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1010:0-1092:1 -/
 def codegen.tma.decode_one_param_binding
   (bytes : Slice Std.U8) (pos : Std.Usize) :
   Result (core.result.Result (codegen.tma.KernelParamBinding × Std.Usize)
@@ -30158,12 +30197,21 @@ def codegen.tma.decode_one_param_binding
           else
             ok (core.result.Result.Ok
               (codegen.tma.KernelParamBinding.ScalarF64Bits v, «end»))
+    | 8#uscalar =>
+      let i1 := Slice.len bytes
+      if p >= i1
+      then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+      else
+        let i2 ← Slice.index_usize bytes p
+        let i3 ← p + 1#usize
+        ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.Scratch i2,
+          i3))
     | _ =>
       ok (core.result.Result.Err (codegen.tma.TmaWireError.UnknownBindingTag
         tag))
 
 /-- [rime_ptx::codegen::tma::decode_param_bindings]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1092:4-1101:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1104:4-1113:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.tma.decode_param_bindings_loop.body
@@ -30195,7 +30243,7 @@ def codegen.tma.decode_param_bindings_loop.body
   else ok (done (pos, out, err))
 
 /-- [rime_ptx::codegen::tma::decode_param_bindings]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1092:4-1101:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1104:4-1113:5
     Visibility: public -/
 @[rust_loop]
 def codegen.tma.decode_param_bindings_loop
@@ -30211,7 +30259,7 @@ def codegen.tma.decode_param_bindings_loop
     (pos, out, err, i)
 
 /-- [rime_ptx::codegen::tma::decode_param_bindings]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1083:0-1109:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1095:0-1121:1
     Visibility: public -/
 def codegen.tma.decode_param_bindings
   (bytes : Slice Std.U8) :

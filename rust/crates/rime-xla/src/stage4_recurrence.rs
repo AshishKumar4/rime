@@ -1503,7 +1503,6 @@ pub fn compile_stage4_recurrence_kernel(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::wire::CompileKernelResponse;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::wire::{
@@ -1536,7 +1535,7 @@ mod tests {
     fn compile_planned(
         plan_req: &RegionPlanRequest,
         plan: &crate::wire::RegionPlanResponse,
-    ) -> CompileKernelResponse {
+    ) -> crate::wire::KernelLaunchSpec {
         let fin_ops = plan_req
             .operands
             .iter()
@@ -1557,7 +1556,7 @@ mod tests {
                 minor_to_major: l.clone(),
             })
             .collect();
-        compile_kernel(&CompileKernelRequest {
+        let mut resp = compile_kernel(&CompileKernelRequest {
             backend_config: plan.backend_config.clone(),
             target: plan_req.target,
             operands: fin_ops,
@@ -1566,7 +1565,9 @@ mod tests {
             ptxas_path: None,
             scratch_dir: None,
         })
-        .expect("compile_kernel should succeed")
+        .expect("compile_kernel should succeed");
+        assert_eq!(resp.launches.len(), 1);
+        resp.launches.remove(0)
     }
 
     #[test]
