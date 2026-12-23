@@ -118,7 +118,7 @@ pub(super) fn emit_turn_wait(body: &mut Vec<String>, spec: &AttentionCodegenSpec
                 body.extend([
                     format!("mul.lo.u32 %r_tk_first, %r_tq, {bq};"),
                     format!("add.u32 %r_tk_first, %r_tk_first, {};", 2 + bkv - 1),
-                    format!("sub.s32 %r_tk_first, %r_tk_first, {};", bkv + window_size),
+                    format!("sub.u32 %r_tk_first, %r_tk_first, {};", bkv + window_size),
                     "max.s32 %r_tk_first, %r_tk_first, 0;".into(),
                     format!("div.u32 %r_tk_first, %r_tk_first, {bkv};"),
                 ]);
