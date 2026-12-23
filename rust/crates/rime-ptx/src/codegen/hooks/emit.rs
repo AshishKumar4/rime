@@ -502,7 +502,7 @@ mod tests {
     use super::*;
     use crate::codegen::hooks::{Builder, Index};
     use crate::codegen::ir::{KernelDirectives, PtxModule, PtxParam, PtxParamKind};
-    use crate::codegen::rows::ptx_eval::{
+    use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid,
     };
 
