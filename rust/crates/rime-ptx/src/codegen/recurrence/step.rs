@@ -2717,7 +2717,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(spec_);
         scalar_rules.push(ScalarParamRule::Any);
     };
-    let tokened = |mask: u32, vector: bool| FormalBufferSpec {
+    let tokened = |mask: u16, vector: bool| FormalBufferSpec {
         dtype_mask: mask,
         rank: Some(if vector { 4 } else { 3 }),
         dims: [eq_b, eq_s, DimConstraint::Fixed(hv), if vector { DimConstraint::Fixed(dk) } else { d_any }, d_any],
