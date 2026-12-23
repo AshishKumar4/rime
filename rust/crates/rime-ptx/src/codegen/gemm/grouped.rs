@@ -47,7 +47,8 @@ use crate::codegen::gemm::ring::{
     build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads,
+    Coords, FETCH_LANES, SETTLE_THREADS, Staging, emit_stage_read_tile, stage_atom_bytes, stage_lbo_sbo,
+    staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -657,13 +658,14 @@ fn build_gmm_abi_and_params(
         let cols = Extent { arg: 1, dim: w_n_dim, div: if is_gated { 2 } else { 1 } };
         hooked.declare(&mut declared, Extents { rows, cols, groups })?;
     }
-    // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`).
+    // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`), K
+    // A's, however W lies (packed words, or as [K, N]).
     if let Some(read) = hooks.a {
         let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
-        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(1, 3 - w_n_dim), groups };
+        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
     if first {
@@ -1422,6 +1424,8 @@ fn build_gmm_mma_sync(
 ) -> PtxKernel {
     let (hooks, first) = (call.hooks, call.first);
     let hooked = hooks.epilogue();
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"), spec.req.accurate);
     let gw = bank_group(first);
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
@@ -1551,7 +1555,15 @@ fn build_gmm_mma_sync(
         }
     }
     if !w_uses_tma {
-        body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_kbytes;".into());
+        // Its matrices a W's rows apart as they lie, read through a program or not (a bank's alike).
+        let w_row = match hooks.b {
+            Some(read) => {
+                read.emit_row_bytes(&mut body, "%r_K", "%r_sg_tmp");
+                "%r_sg_tmp"
+            }
+            None => "%r_kbytes",
+        };
+        body.push(format!("mul.wide.u32 %rd_w_stride, %r_N, {w_row};"));
     }
     body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
     body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
@@ -1870,21 +1882,30 @@ fn build_gmm_mma_sync(
                         row_lim: "%r_gend",
                     }
                 };
-                emit_stage_rowmajor_tile_to_smem(
-                    body,
-                    req.dtype,
-                    tile_m,
-                    tile_k,
-                    threads_per_block,
-                    psbase,
-                    0,
-                    "%rd_a",
-                    "%r_kbytes",
-                    "%r_koff",
-                    a_row_src,
-                    false,
-                    &format!("GA_{itag}"),
-                );
+                // An operand read through its program is staged by threads (`staging::emit_stage_read_tile`).
+                if let Some(read) = a_read {
+                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
+                    emit_stage_read_tile(
+                        body, read, req.dtype, (tile_m, tile_k), threads_per_block, (psbase, 0), "%rd_a",
+                        ("%r_K", "%r_kcoord"), a_row_src, &format!("GA_{itag}"),
+                    );
+                } else {
+                    emit_stage_rowmajor_tile_to_smem(
+                        body,
+                        req.dtype,
+                        tile_m,
+                        tile_k,
+                        threads_per_block,
+                        psbase,
+                        0,
+                        "%rd_a",
+                        "%r_kbytes",
+                        "%r_koff",
+                        a_row_src,
+                        false,
+                        &format!("GA_{itag}"),
+                    );
+                }
                 let b_row_src = if is_gated {
                     TileRowSource::SwigluHalves {
                         base_out_col: "%r_bcol",
@@ -1914,6 +1935,12 @@ fn build_gmm_mma_sync(
                         b_row_src,
                         false,
                         &format!("GB_{itag}"),
+                    );
+                } else if let Some(read) = b_read {
+                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
+                    emit_stage_read_tile(
+                        body, read, req.dtype, (tile_n, tile_k), threads_per_block, (psbase, a_bytes), "%rd_wg",
+                        ("%r_K", "%r_kcoord"), b_row_src, &format!("GB_{itag}"),
                     );
                 } else {
                     emit_stage_rowmajor_tile_to_smem(
@@ -2305,6 +2332,9 @@ fn build_gmm_mma_sync(
     }
     if call.scatter {
         reg_decls.extend(scatter_registers());
+    }
+    if a_read.is_some() || b_read.is_some() {
+        reg_decls = with_tile_read_registers(reg_decls);
     }
 
     PtxKernel {
@@ -2862,7 +2892,7 @@ pub fn plan_grouped_gmm_called(
     } else {
         plan.exec_family()
     };
-    hooks.read_on(exec_family, !spec.b_kn || b_kn_swz.is_some())?;
+    hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if is_block_scaled_in || is_weight_only_mxfp8 {

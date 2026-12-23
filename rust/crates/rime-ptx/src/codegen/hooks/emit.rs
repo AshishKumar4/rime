@@ -299,7 +299,7 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
 }
 
 /// `dst`, the value of `dtype` at the global address in `address`, as a program reads it: an FP32 value widened
-/// from its type, a mask's predicate (`Dtype::kind`).
+/// from its type, a mask's predicate, or an unsigned value zero-extended (`Dtype::kind`).
 pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst: &str) {
     match dtype {
         Dtype::F32 => body.push(format!("ld.global.f32 {dst}, [{address}];")),
@@ -316,6 +316,7 @@ pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst
             emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::F8E5M2 => {
+            // An E5M2 code is a half's upper byte.
             body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
