@@ -530,6 +530,41 @@ theorem derive_decode_kv_splits_spec
             simp only [WP.spec_ok]
             exact ⟨hs1, fun h => absurd h (by scalar_tac), hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
 
+private def PrefillCandOk
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask) (keeps : Bool)
+    (block_q block_kv head_dim value_dim stages : Std.U32)
+    (res : codegen.attention.plan.PrefillResources) : Prop :=
+  PrefillFamilyTilesOk facts.family is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
+  prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val value_dim.val block_kv.val
+    stages.val (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val true keeps) ≤ res.smem_bytes.val ∧
+  res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
+  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
+  res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
+  res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
+  (facts.family = .BlackwellTcgen05Tmem →
+    32 ≤ res.tmem_columns.val ∧
+    (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val true ≤ res.tmem_columns.val) ∧
+    (is_bwd = false →
+      prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
+        block_kv.val value_dim.val stages.val ≤ res.tmem_columns.val))
+
+/-- A merge's shared memory (`decode_merge_smem_bytes`): a weight a part and the carried values', in 16-byte units. -/
+def mergeSmemBytes (splits : Nat) : Nat := (4 * (splits + 1) + 15) / 16 * 16
+
+/-- A decode call's plan on the prefill forward over its cache (`plan_decode_forward`): a forward tile the family
+takes, of every resource `PrefillCandOk` bounds over a walk of all keys, packing at least one query head, with no
+document ids, and a grid whose batch rows and heads of all splits are within CUDA's. -/
+def DecodeForwardOk (p : codegen.attention.plan.AttentionLaunchPlan)
+    (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
+  req.has_doc_ids = false ∧ 1 ≤ p.gqa_group_tile.val ∧ req.batch.val ≤ 65535 ∧
+  (∃ res : codegen.attention.plan.PrefillResources,
+    PrefillCandOk facts false req.dtype .Full req.keeps_probabilities p.block_q p.block_kv req.head_dim req.value_dim
+      p.stages res ∧
+    p.smem_bytes = res.smem_bytes ∧ p.tmem_columns = res.tmem_columns ∧ p.threads_per_block = res.threads_per_block) ∧
+  (if 1 < p.gqa_group_tile.val then req.num_kv_heads.val else req.num_q_heads.val) * p.kv_splits.val ≤ 65535
+
 /-- Certified hardware-legality invariant satisfied by every accepted `AttentionLaunchPlan`,
 including exact GQA quotient, exact requested dimensions, CUDA grid bounds, exact per-family
 prefill tile constraints, Blackwell TMEM sufficiency, and exact layout-size SMEM lower/upper
@@ -555,22 +590,23 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     p.kv_splits = req.requested_splits) ∧
   (req.page_size.val > 0 →
     p.page_size = req.page_size ∧
-    (req.page_size.val % p.block_kv.val = 0 ∨ p.block_kv.val % req.page_size.val = 0)) ∧
+    (p.uses_tensor_core = false →
+      req.page_size.val % p.block_kv.val = 0 ∨ p.block_kv.val % req.page_size.val = 0)) ∧
   (req.uses_pdl = true → facts.supports_pdl = true) ∧
-  (req.kind = .DecodeSplitKv →
+  (req.kind = .DecodeSplitKv → p.uses_tensor_core = false →
     req.has_doc_ids = false ∧ p.block_q = req.seq_q ∧
     req.seq_q.val ≤ 65535 ∧ req.batch.val * req.num_q_heads.val ≤ 2147483647 ∧
-    p.uses_tensor_core = false ∧
     128 + p.gqa_group_tile.val * ((req.head_dim.val + req.value_dim.val) * 4) ≤ p.smem_bytes.val) ∧
   (req.kind = .DecodeMerge →
     req.has_doc_ids = false ∧ p.block_q = req.seq_q ∧
     req.seq_q.val ≤ 65535 ∧ req.batch.val * req.num_q_heads.val ≤ 2147483647 ∧
-    p.smem_bytes.val = 4 * p.kv_splits.val) ∧
-  (req.kind = .DecodeDirect →
-    req.has_doc_ids = false ∧ p.kv_splits.val = 1 ∧ p.block_q = req.seq_q ∧
+    p.smem_bytes.val = mergeSmemBytes p.kv_splits.val) ∧
+  (req.kind = .DecodeDirect → p.kv_splits.val = 1 ∧ (p.uses_tensor_core = false →
+    req.has_doc_ids = false ∧ p.block_q = req.seq_q ∧
     req.seq_q.val ≤ 65535 ∧ req.batch.val * req.num_q_heads.val ≤ 2147483647 ∧
-    p.uses_tensor_core = false ∧
-    128 + p.gqa_group_tile.val * ((req.head_dim.val + req.value_dim.val) * 4) ≤ p.smem_bytes.val) ∧
+    128 + p.gqa_group_tile.val * ((req.head_dim.val + req.value_dim.val) * 4) ≤ p.smem_bytes.val)) ∧
+  ((req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect) → p.uses_tensor_core = true →
+    DecodeForwardOk p req facts) ∧
   (req.kind = .QsaForward →
     req.page_size.val = 0 ∧ p.kv_splits.val = 1 ∧
     req.seq_q.val ≤ 2147483647 ∧ req.batch.val ≤ 65535 ∧
@@ -637,7 +673,8 @@ private theorem check_attention_request_spec
         1 ≤ req.num_q_heads.val ∧ req.num_q_heads.val ≤ 65535 ∧
         gqa.val = req.num_q_heads.val / req.num_kv_heads.val ∧
         gqa.val ≥ 1 ∧ req.num_q_heads.val % req.num_kv_heads.val = 0 ∧
-        (req.uses_pdl = true → facts.supports_pdl = true) ⦄ := by
+        (req.uses_pdl = true → facts.supports_pdl = true) ∧
+        req.seq_kv.val > 0 ∧ req.batch.val > 0 ⦄ := by
   unfold codegen.attention.plan.check_attention_request
   by_cases hb : req.batch = 0#u32
   · simp only [hb, ↓reduceIte, WP.spec_ok]
@@ -686,7 +723,7 @@ private theorem check_attention_request_spec
                     rw [attn_pdl_ite_eq req.uses_pdl facts.supports_pdl _ _ hfail]
                     simp only [WP.spec_ok]
                     exact ⟨hsq_pos, hhd_pos, hvd_pos, by omega, hq_le, hgqa_eq, hgqa_ge1,
-                      hgqa_mod, (attn_pdl_imp_true hfail).mpr trivial⟩
+                      hgqa_mod, (attn_pdl_imp_true hfail).mpr trivial, by scalar_tac, by scalar_tac⟩
                   · simp only [↓reduceIte, WP.spec_ok]
             · simp only [↓reduceIte, WP.spec_ok]
 
@@ -2076,25 +2113,6 @@ private theorem derive_prefill_resources_spec
                   · simp only [WP.spec_ok]
                     exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
 
-private def PrefillCandOk
-    (facts : codegen.legalize.NvidiaTargetFacts)
-    (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask) (keeps : Bool)
-    (block_q block_kv head_dim value_dim stages : Std.U32)
-    (res : codegen.attention.plan.PrefillResources) : Prop :=
-  PrefillFamilyTilesOk facts.family is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
-  prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val value_dim.val block_kv.val
-    stages.val (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val true keeps) ≤ res.smem_bytes.val ∧
-  res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
-  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
-  res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
-  res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
-  (facts.family = .BlackwellTcgen05Tmem →
-    32 ≤ res.tmem_columns.val ∧
-    (is_bwd = true → prefillBwdCols block_kv.val head_dim.val value_dim.val true ≤ res.tmem_columns.val) ∧
-    (is_bwd = false →
-      prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
-        block_kv.val value_dim.val stages.val ≤ res.tmem_columns.val))
-
 @[step]
 private theorem walks_one_key_tile_spec (is_bwd : Bool) (mask : codegen.attention.AttentionMask)
     (block_q block_kv : Std.U32) :
@@ -3021,6 +3039,39 @@ set_option maxHeartbeats 800000 in
 /-- The splits of a decode kernel: as many as were asked for, one where nothing is merged, and never more than a launch
 numbers. Its shared memory is within the device's, and for a merge the FP32 weight of each split. -/
 @[step]
+private theorem decode_merge_smem_bytes_spec (splits : Std.U32) :
+    codegen.attention.plan.decode_merge_smem_bytes splits ⦃ r =>
+      match r with
+      | none => True
+      | some b => b.val = mergeSmemBytes splits.val ⦄ := by
+  unfold codegen.attention.plan.decode_merge_smem_bytes
+  simp only [lift, bind_ok]
+  cases ha : U32.checked_add splits 1#u32 with
+  | none => simp only [WP.spec_ok]
+  | some w =>
+    have hw := attn_u32_checked_add_some ha
+    dsimp only
+    cases hm : U32.checked_mul w 4#u32 with
+    | none => simp only [WP.spec_ok]
+    | some v =>
+      have hv := attn_u32_checked_mul_some hm
+      dsimp only
+      apply WP.spec_mono (checked_align_up_spec v 16#u32)
+      intro r hr
+      cases r with
+      | none => trivial
+      | some b =>
+        obtain ⟨_, _, hlo, hhi, hmod⟩ := hr
+        have h1 : (1#u32 : U32).val = 1 := by decide
+        have h4 : (4#u32 : U32).val = 4 := by decide
+        have h16 : (16#u32 : U32).val = 16 := by decide
+        rw [h1] at hw
+        rw [h4] at hv
+        rw [h16] at hhi hmod
+        unfold mergeSmemBytes
+        omega
+
+@[step]
 private theorem decode_splits_spec (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (block_kv tile_bytes : Std.U32) :
     codegen.attention.plan.decode_splits req facts block_kv tile_bytes ⦃ r =>
@@ -3030,7 +3081,7 @@ private theorem decode_splits_spec (req : codegen.attention.plan.AttentionPlanRe
         1 ≤ s.1.val ∧ s.1.val ≤ 65535 ∧ s.2.val ≤ facts.max_smem_bytes.val ∧
         (req.kind = .DecodeDirect → s.1.val = 1) ∧
         (req.kind ≠ .DecodeDirect → req.requested_splits.val > 0 → s.1 = req.requested_splits) ∧
-        (req.kind = .DecodeMerge → s.2.val = 4 * s.1.val) ∧
+        (req.kind = .DecodeMerge → s.2.val = mergeSmemBytes s.1.val) ∧
         (req.kind ≠ .DecodeMerge → s.2 = tile_bytes) ⦄ := by
   have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
     simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
@@ -3103,23 +3154,31 @@ private theorem decode_splits_spec (req : codegen.attention.plan.AttentionPlanRe
       cases ha : ask <;> simp [← hask, ha]
     apply WP.spec_bind hmerge
     intro is_merge hmerge
-    apply WP.spec_bind (Pₘ := fun (v : Std.U32) =>
-      (req.kind = .DecodeMerge → v.val = 4 * splits.val) ∧ (req.kind ≠ .DecodeMerge → v = tile_bytes))
+    apply WP.spec_bind (Pₘ := fun (o : Option Std.U32) =>
+      match o with
+      | none => True
+      | some v =>
+        (req.kind = .DecodeMerge → v.val = mergeSmemBytes splits.val) ∧ (req.kind ≠ .DecodeMerge → v = tile_bytes))
     · cases is_merge
       · rw [ite_eq_right Bool.false_ne_true]
         exact (WP.spec_ok _).mpr ⟨(fun h => by have := hmerge.mpr h; cases this), fun _ => rfl⟩
       · rw [ite_eq_left rfl]
-        have hfit4 : splits.val * (4#u32 : Std.U32).val ≤ U32.max := by
-          have h4 : (4#u32 : Std.U32).val = 4 := rfl
-          rw [h4, U32.max_eq]; omega
-        step as ⟨v, hv⟩
-        exact ⟨fun _ => by omega, fun h => absurd (hmerge.mp rfl) h⟩
-    intro bytes ⟨hweights, htile⟩
-    by_cases hbig : bytes > facts.max_smem_bytes
-    · rw [ite_eq_left hbig]
-      exact (WP.spec_ok _).mpr trivial
-    rw [ite_eq_right hbig]
-    exact (WP.spec_ok _).mpr ⟨hs1, hs, by dsimp only; scalar_tac, hdir, hasked, hweights, htile⟩
+        apply WP.spec_mono (decode_merge_smem_bytes_spec splits)
+        intro o ho
+        cases o with
+        | none => trivial
+        | some v => exact ⟨fun _ => ho, fun h => absurd (hmerge.mp rfl) h⟩
+    intro o ho
+    cases o with
+    | none => exact (WP.spec_ok _).mpr trivial
+    | some bytes =>
+      obtain ⟨hweights, htile⟩ := ho
+      dsimp only
+      by_cases hbig : bytes > facts.max_smem_bytes
+      · rw [ite_eq_left hbig]
+        exact (WP.spec_ok _).mpr trivial
+      rw [ite_eq_right hbig]
+      exact (WP.spec_ok _).mpr ⟨hs1, hs, by dsimp only; scalar_tac, hdir, hasked, hweights, htile⟩
 
 private theorem plan_attention_decode_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -3215,12 +3274,13 @@ private theorem plan_attention_decode_spec
             (by decide), by scalar_tac, by scalar_tac, htp_le,
             hsm_hw, Nat.zero_le _, (by decide), hsp1, hsp_hi,
             fun h => hsp_asked (by rcases h with h | h <;> simp [h]),
-            fun hp => ⟨rfl, hpg_ok hp⟩, hpdl_ok,
-            fun hds => ⟨hdoc_f, rfl, hsq_le, hbh_le, rfl,
+            fun hp => ⟨rfl, fun _ => hpg_ok hp⟩, hpdl_ok,
+            fun hds _ => ⟨hdoc_f, rfl, hsq_le, hbh_le,
               by rw [hsm_eq (Or.inl hds)]; exact hsc_ok (Or.inl hds)⟩,
             fun hdm => ⟨hdoc_f, rfl, hsq_le, hbh_le, hsm_mrg hdm⟩,
-            fun hdd => ⟨hdoc_f, hsp_dir hdd, rfl, hsq_le, hbh_le, rfl,
-              by rw [hsm_eq (Or.inr hdd)]; exact hsc_ok (Or.inr hdd)⟩,
+            fun hdd => ⟨hsp_dir hdd, fun _ => ⟨hdoc_f, rfl, hsq_le, hbh_le,
+              by rw [hsm_eq (Or.inr hdd)]; exact hsc_ok (Or.inr hdd)⟩⟩,
+            fun _ h => absurd h Bool.false_ne_true,
             fun h => False.elim (hnot_qsa_f h),
             fun h => False.elim (hnot_qsa_b h),
             fun h => False.elim (hnot_pre_f h),
@@ -3328,7 +3388,7 @@ private theorem plan_attention_qsa_spec
           hsm_hw, htm_hw, htm512, by scalar_tac, by scalar_tac, fun h => False.elim (h.elim hnot_ds hnot_dm),
           fun hp => by omega, hpdl_ok,
           fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
-          fun h => False.elim (hnot_dd h),
+          fun h => False.elim (hnot_dd h), fun h => False.elim (h.elim hnot_ds hnot_dd),
           fun hqf => ?_, fun hqb => ?_,
           fun h => False.elim (hnot_pf h), fun h => False.elim (hnot_pb h)⟩
         · have hf : is_bwd = false := by
@@ -3370,7 +3430,7 @@ private theorem plan_attention_qsa_spec
             hr1.2, Nat.zero_le _, by scalar_tac, by scalar_tac, by scalar_tac,
             fun h => False.elim (h.elim hnot_ds hnot_dm), fun hp => by omega, hpdl_ok,
             fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
-            fun h => False.elim (hnot_dd h),
+            fun h => False.elim (hnot_dd h), fun h => False.elim (h.elim hnot_ds hnot_dd),
             fun hqf => ?_, fun hqb => ?_,
             fun h => False.elim (hnot_pf h), fun h => False.elim (hnot_pb h)⟩
           · have hb_f : is_bwd = false := by
@@ -3534,7 +3594,7 @@ private theorem plan_attention_prefill_spec
         hsm_max, htm_hw, htm512, by scalar_tac, by scalar_tac, fun h => False.elim (h.elim hnot_ds hnot_dm),
         fun hp => by omega, hpdl_ok,
         fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
-        fun h => False.elim (hnot_dd h),
+        fun h => False.elim (hnot_dd h), fun h => False.elim (h.elim hnot_ds hnot_dd),
         fun h => False.elim (hnot_qf h), fun h => False.elim (hnot_qb h),
         fun hpf => ?_, fun hpb => ?_⟩
       · have hf : is_bwd = false := by

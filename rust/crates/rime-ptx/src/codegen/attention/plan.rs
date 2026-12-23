@@ -406,17 +406,19 @@ fn decode_splits(
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
     let bytes = if matches!(req.kind, AttentionScheduleKind::DecodeMerge) {
-        match decode_merge_smem_bytes(splits) {
-            Some(bytes) => bytes,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        }
+        decode_merge_smem_bytes(splits)
     } else {
-        tile_bytes
+        Some(tile_bytes)
     };
-    if bytes > facts.max_smem_bytes {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
+    match bytes {
+        Some(bytes) => {
+            if bytes > facts.max_smem_bytes {
+                return Err(AttentionPlanError::SmemBudgetExceeded);
+            }
+            Ok((splits, bytes))
+        }
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
     }
-    Ok((splits, bytes))
 }
 
 fn plan_attention_decode(
@@ -488,22 +490,22 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
     }
 }
 
-/// The query heads of a group (`gqa_ratio`) that a tile of `block_q` rows packs: the most that divide both.
-pub const fn decode_packed_heads(gqa_ratio: u32, block_q: u32) -> u32 {
-    let mut packed = if gqa_ratio < block_q { gqa_ratio } else { block_q };
-    while packed > 1 {
-        if gqa_ratio % packed == 0 && block_q % packed == 0 {
-            return packed;
-        }
-        packed -= 1;
+/// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
+/// the largest power of two that divides the group up to `rows`.
+pub const fn decode_packed_heads(gqa_ratio: u32, rows: u32) -> u32 {
+    let mut packed = rows;
+    while packed > 1 && !gqa_ratio.is_multiple_of(packed) {
+        packed /= 2;
     }
-    1
+    packed
 }
 
 /// Whether tiles of `block_kv` keys line up with pages of `page_size` keys (0: rows) so that a tensor map's box places a
 /// page or a tile: the pages hold whole tiles, or tiles whole pages of at least 8 keys.
 pub const fn decode_pages_line_up(page_size: u32, block_kv: u32) -> bool {
-    page_size == 0 || page_size % block_kv == 0 || block_kv % page_size == 0 && page_size % 8 == 0
+    page_size == 0
+        || page_size.is_multiple_of(block_kv)
+        || block_kv.is_multiple_of(page_size) && page_size.is_multiple_of(8)
 }
 
 /// The tile of a decode on the forward (`plan_decode_forward`), `tile_req` asking for its rows: the one asked
@@ -517,13 +519,16 @@ fn pick_decode_key_tile(
     if tile_req.requested_block_kv > 0 {
         return pick_prefill(tile_req, facts, false);
     }
-    if page_size >= 8 && page_size % 8 == 0 {
+    if page_size >= 8 && page_size.is_multiple_of(8) {
         let mut block_kv = 128;
         while block_kv >= 16 {
-            if decode_pages_line_up(page_size, block_kv) {
-                if let Ok(found) = pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false) {
-                    return Ok(found);
-                }
+            let tried = if decode_pages_line_up(page_size, block_kv) {
+                pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false)
+            } else {
+                Err(AttentionPlanError::InvalidPageAlignment)
+            };
+            if let Ok(found) = tried {
+                return Ok(found);
             }
             block_kv /= 2;
         }
@@ -543,26 +548,19 @@ fn plan_decode_forward(
     facts: NvidiaTargetFacts,
     gqa_ratio: u32,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
-    let direct = match req.kind {
-        AttentionScheduleKind::DecodeDirect => true,
-        _ => false,
-    };
+    let direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
     if req.has_doc_ids || direct && req.requested_splits > 1 {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     // One warpgroup's rows: Blackwell's product of 128, else 64, or two warpgroups of Hopper where the packed queries
     // need them.
     let hopper_pair = gqa_ratio as u64 * req.seq_q as u64 > 64;
-    let rows = match facts.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
-        NvidiaIsaFamily::HopperWgmmaTma => {
-            if hopper_pair {
-                128
-            } else {
-                64
-            }
-        }
-        _ => 64,
+    let rows = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && hopper_pair
+    {
+        128
+    } else {
+        64
     };
     let packed = decode_packed_heads(gqa_ratio, rows);
     // A cache's queries sit at the ends of their rows' keys, so that no window walks one tile (`output_over_scores`):
@@ -579,7 +577,7 @@ fn plan_decode_forward(
     let (stages, block_q, block_kv, res) = pick_decode_key_tile(tile_req, req.page_size, facts)?;
     // The grid of one split: its tiles of queries (`block_q / packed` queries each, and groups of a key head's heads,
     // packed), batch rows and heads.
-    let q_tiles = (req.seq_q as u64 * packed as u64).div_ceil(block_q as u64);
+    let q_tiles = (req.seq_q as u64 * packed as u64 - 1) / block_q as u64 + 1;
     let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
     let grid_x = q_tiles.saturating_mul(groups as u64);
     let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
@@ -592,7 +590,7 @@ fn plan_decode_forward(
         req.requested_splits
     } else {
         let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64);
-        let tiles = (req.seq_kv as u64).div_ceil(block_kv as u64) as u32;
+        let tiles = (req.seq_kv - 1) / block_kv + 1;
         split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
     };
     if (heads as u64).saturating_mul(kv_splits as u64) > CUDA_MAX_GRID_YZ as u64 {
@@ -1727,7 +1725,12 @@ pub fn derive_vector_decode_plan(
     facts: NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let gqa_ratio = check_attention_request(req, facts)?;
-    plan_attention_decode(req, facts, gqa_ratio)
+    match req.kind {
+        AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeMerge | AttentionScheduleKind::DecodeDirect => {
+            plan_attention_decode(req, facts, gqa_ratio)
+        }
+        _ => Err(AttentionPlanError::TileUnsupportedOnFamily),
+    }
 }
 
 /// Derives a complete, hardware-certified `AttentionLaunchPlan` for prefill, FlashDecoding
