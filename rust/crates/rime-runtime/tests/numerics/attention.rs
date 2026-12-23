@@ -1213,7 +1213,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 .map(|i| match codes.kind {
                     CodeKind::S8 => ((i * 29 + seed) % 255) as u8,
                     // Every finite `e4m3` but NaN's two.
-                    CodeKind::E4m3 => ((i * 31 + seed) % 126) as u8 | if (i + seed) % 3 == 0 { 0x80 } else { 0 },
+                    CodeKind::E4m3 => ((i * 31 + seed) % 126) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
                 })
                 .collect();
             let per = match codes.scales {
