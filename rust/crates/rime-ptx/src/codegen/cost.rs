@@ -1,13 +1,15 @@
-//! Prices GEMM and prefill attention launch plans with `rime_facts::work`, at the target's catalogued rates and
-//! latencies (`#![forbid(unsafe_code)]`).
+//! Prices GEMM and prefill attention launch plans: `rime_facts::work` at the target's catalogued rates and latencies
+//! is the analytic price, which `rime_facts::quote` calibrates on GPU receipts and bounds below by physics
+//! (`#![forbid(unsafe_code)]`).
 //!
-//! The planner decides in integers, and Lean proves it. Its default tiles come from measured policies, and
-//! no run of these kernels has calibrated the prices here yet, so a price informs a caller comparing
-//! tiles and does not change the defaults.
+//! The planner decides in integers, and Lean proves it. Its default tiles come from measured policies; a quote ranks
+//! the tiles a caller compares.
 
 use std::num::NonZeroU32;
 
 use rime_facts::catalog::target_for_sm;
+use rime_facts::gbdt::LaunchFeatureInput;
+use rime_facts::quote::{quote, sku_of};
 use rime_facts::work::{
     Chain, PricedTarget, Work, launch_seconds, mode_work_field, multiplied, nvfp4_product,
 };
@@ -29,6 +31,24 @@ fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityE
     let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
     spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
     PricedTarget::new(spec).map_err(unavailable)
+}
+
+/// What one launch of `work` over `programs` CTAs of `threads` threads and `shared` bytes each, `resident` to a
+/// multiprocessor, is quoted at on `facts`' device, for a kernel `family`. Live registers are not modelled here, and
+/// are none to the calibration, as for the receipts whose launches did not say.
+fn quoted(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    work: Work,
+    (programs, resident, threads, shared): (i64, i64, u32, u32),
+) -> Result<f64, IsaLegalityError> {
+    let target = priced_target(facts)?;
+    let warps = f64::from(threads) / 32.0;
+    let analytic = launch_seconds(&work, programs, &target, resident, warps, None);
+    let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
+    let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
+    let launch = LaunchFeatureInput { work, programs, resident, warps, live_regs: 0.0, shared_bytes_cta: shared.into() };
+    quote(sku, family, &[launch], analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
 }
 
 /// The tensor-core work of `flops` products of `dtype`.
@@ -122,7 +142,6 @@ pub fn gemm_plan_seconds(
     if req.kind != GemmKernelKind::Dense {
         return Ok(None);
     }
-    let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
     let Some(work) = gemm_work(req, plan, facts.family) else {
         return Ok(None);
     };
@@ -133,8 +152,8 @@ pub fn gemm_plan_seconds(
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let resident = i64::from(by_threads.min(by_memory).max(1));
-    let warps = f64::from(plan.threads_per_block) / 32.0;
-    Ok(Some(launch_seconds(&work, programs, &target, resident, warps, None)))
+    let launch = (programs, resident, plan.threads_per_block, plan.smem_bytes);
+    quoted(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
 }
 
 /// `req` with the tile whose plan has the lowest price, of those the planner allows. Sides that `req` states stay, and at
@@ -276,7 +295,6 @@ pub fn attention_plan_seconds(
     if req.kind != AttentionScheduleKind::PrefillForward {
         return Ok(None);
     }
-    let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
     let Some(work) = attention_work(req, plan) else {
         return Ok(None);
     };
@@ -288,8 +306,8 @@ pub fn attention_plan_seconds(
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
     let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
-    let warps = f64::from(plan.threads_per_block) / 32.0;
-    Ok(Some(launch_seconds(&work, programs, &target, resident, warps, None)))
+    let launch = (programs, resident, plan.threads_per_block, plan.smem_bytes);
+    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
 }
 
 /// `req` with the prefill forward tile whose plan has the lowest price, of those the planner allows. What `req` states
@@ -364,7 +382,7 @@ mod tests {
 
     #[test]
     fn every_dense_plan_has_a_finite_price() {
-        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
+        for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let price = |m, n, k| {
                 let req = request(m, n, k);
@@ -380,7 +398,7 @@ mod tests {
 
     #[test]
     fn no_legal_tile_is_cheaper_than_the_cheapest() {
-        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
+        for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let price = |req| {
                 let plan = derive_gemm_plan(req, facts).ok()?;
