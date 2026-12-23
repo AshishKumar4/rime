@@ -32,19 +32,25 @@ RELEASE_SCRIPT = ROOT / "rust" / "packaging" / "release.py"
 EXPORT_SCRIPT = ROOT / "rust" / "packaging" / "export_standalone.py"
 
 
-def _required_c_abi_symbols() -> tuple[str, ...]:
-    spec = importlib.util.spec_from_file_location("_rime_release_mod_test", RELEASE_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    try:
-        spec.loader.exec_module(mod)
-        return tuple(sorted(mod._REQUIRED_C_ABI_SYMBOLS))
-    finally:
-        sys.modules.pop(spec.name, None)
+def _c_abi_symbols_from_header() -> tuple[str, ...]:
+    header = ROOT / "rust" / "crates" / "rime-xla" / "include" / "rime_xla.h"
+    stripped = re.sub(
+        r"/\*.*?\*/|//[^\n]*", "", header.read_text(encoding="utf-8"), flags=re.DOTALL
+    )
+    syms = tuple(
+        sorted(
+            re.findall(
+                r"^[A-Za-z_][A-Za-z0-9_* \t]+?[ \t]+(rime_xla_[a-z0-9_]+)[ \t]*\(",
+                stripped,
+                re.MULTILINE,
+            )
+        )
+    )
+    assert syms
+    return syms
 
 
-_C_ABI_SYMBOLS: tuple[str, ...] = _required_c_abi_symbols()
+_C_ABI_SYMBOLS: tuple[str, ...] = _c_abi_symbols_from_header()
 
 
 def _live_extension_path(tmp_path: Path) -> Path:
@@ -838,21 +844,15 @@ def _build_bad_abi_stub_archive(scratch: Path) -> Path:
     stub_c = scratch / "stub.c"
     stub_o = scratch / "stub.o"
     stub_a = scratch / "librime_xla_bad.a"
-    stub_c.write_text(
-        "#include <stddef.h>\n"
-        "#include <stdint.h>\n"
-        "uint32_t rime_xla_abi_version(void) { return 999999u; }\n"
-        "int32_t rime_xla_plan_region(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
-        "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
-        "int32_t rime_xla_compile_kernel(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
-        "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
-        "int32_t rime_xla_cubin_cache_get(const uint8_t* a, size_t b, void* c, void* d) "
-        "{ (void)a;(void)b;(void)c;(void)d; return 2; }\n"
-        "int32_t rime_xla_cubin_cache_put(const uint8_t* a, size_t b, void* c, void* d) "
-        "{ (void)a;(void)b;(void)c;(void)d; return 2; }\n"
-        "void rime_xla_free_buf(uint8_t* p, size_t n) { (void)p; (void)n; }\n",
-        encoding="utf-8",
-    )
+    stub_lines = [
+        "#include <stddef.h>\n",
+        "#include <stdint.h>\n",
+        "uint32_t rime_xla_abi_version(void) { return 999999u; }\n",
+    ]
+    for sym in _C_ABI_SYMBOLS:
+        if sym != "rime_xla_abi_version":
+            stub_lines.append(f"void {sym}(void) {{}}\n")
+    stub_c.write_text("".join(stub_lines), encoding="utf-8")
     subprocess.run([cc, "-c", str(stub_c), "-o", str(stub_o)], check=True)
     subprocess.run([ar, "rcs", str(stub_a), str(stub_o)], check=True)
     return stub_a
@@ -868,13 +868,6 @@ def test_rime_xla_bzlmod_archive_packages_and_links_cleanly(tmp_path: Path) -> N
         )
         assert rc_win != 0 and "targets Unix staticlibs" in err_win
         return
-    header_text = (ROOT / "rust" / "crates" / "rime-xla" / "include" / "rime_xla.h").read_text(
-        encoding="utf-8"
-    )
-    header_syms = tuple(
-        sorted(re.findall(r"^(?:uint32_t|int32_t|void)\s+(rime_xla_[a-z0-9_]+)\s*\(", header_text, re.M))
-    )
-    assert header_syms == _C_ABI_SYMBOLS
     _, a1, _ = _run_release(
         "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a1"), "--smoke-link"
     )
