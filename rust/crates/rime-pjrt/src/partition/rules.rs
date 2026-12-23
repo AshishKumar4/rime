@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::exchange::{Exchange, Kind, reduced_as};
-use crate::number::{Class, Element};
+use crate::number::{Class, Element, Number};
 use crate::program::{Binary, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// The factors of each dimension of a tensor.
@@ -23,7 +23,7 @@ pub(super) struct Rule {
     pub(super) inside: HashMap<Value, Dims>,
     /// What makes each result of those of devices that each fold a part.
     pub(super) by: Vec<Binary>,
-    /// Operands whose shares, with all of the others, make shares of the results: each choice of them.
+    /// Operands whose shares, with all of the others, make shares of the results: each choice of them ([`shares`]).
     pub(super) shares: Vec<Vec<usize>>,
 }
 
@@ -67,9 +67,35 @@ fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
     }
 }
 
-/// The operands of `node` that may be shares together. What is computed of them is as exact as sums of floats are that
-/// devices add up.
-fn shares(program: &Program, node: &Node, by: &[Binary]) -> Vec<Vec<usize>> {
+/// The floats that are one number in all of a tensor, as its elements were written.
+pub(super) fn scales(program: &Program) -> HashMap<Value, f64> {
+    let mut known = HashMap::new();
+    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+        let val = match &node.op {
+            Op::Constant(literal) if literal.splat => {
+                match Number::read(program.values[node.results[0]].element, &literal.bytes) {
+                    Number::Float(val) => Some(val),
+                    Number::Int(_) | Number::Complex(..) => None,
+                }
+            }
+            Op::Broadcast { .. } | Op::Reshape => known.get(&node.operands[0]).copied(),
+            _ => None,
+        };
+        known.extend(val.map(|val| (node.results[0], val)));
+    }
+    known
+}
+
+/// The operands of `node` that may be shares together, so that what it makes of them is shares of what it makes of their
+/// sums. By integers that is so of all that is linear. Of floats it is only where no share can go where the sum does not:
+/// - A product may be more than there are numbers for though that of the sum is not, and of nothing with what is infinite
+///   there is none. So floats are only scaled down, by a constant.
+/// - The other sign of a sum that is zero is none of the sums of its shares with the other sign, and `1 / x` tells them
+///   apart. So floats are not negated or subtracted.
+///
+/// A sum of a wider type is not rounded to the narrower one first. XLA does that too, as it adds gradients of 16 bits to
+/// those of 32 (`xla_gpu_enable_reassociation_for_converted_ar`).
+pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], scales: &HashMap<Value, f64>) -> Vec<Vec<usize>> {
     let element = |value: &Value| program.values[*value].element;
     let to = element(&node.results[0]);
     // What has no sum has no shares, and that of truths is none of numbers.
@@ -77,16 +103,24 @@ fn shares(program: &Program, node: &Node, by: &[Binary]) -> Vec<Vec<usize>> {
         return Vec::new();
     }
     let all = 0..node.operands.len();
+    let is_scale = |nth: usize, fits: fn(f64) -> bool| scales.get(&node.operands[nth]).is_some_and(|val| fits(*val));
     match &node.op {
         // They leave each element as it is, or move it.
-        Op::Reshape | Op::Transpose { .. } | Op::Broadcast { .. } | Op::Reverse { .. } | Op::Slice { .. } | Op::DynamicSlice
-        | Op::Unary(Unary::Negate) => vec![vec![0]],
+        Op::Reshape | Op::Transpose { .. } | Op::Broadcast { .. } | Op::Reverse { .. } | Op::Slice { .. } | Op::DynamicSlice => {
+            vec![vec![0]]
+        }
         Op::Convert if holds(to, element(&node.operands[0])) => vec![vec![0]],
-        Op::Binary(Binary::Divide) if to.class() == Class::Float => vec![vec![0]],
-        Op::Binary(Binary::Multiply) | Op::Dot(_) => vec![vec![0], vec![1]],
-        Op::Fma => vec![vec![0, 2], vec![1, 2]],
+        Op::Unary(Unary::Negate) if to.is_integer() => vec![vec![0]],
+        Op::Binary(Binary::Subtract) if to.is_integer() => vec![vec![0, 1]],
+        Op::Binary(Binary::Multiply) | Op::Dot(_) if to.is_integer() => vec![vec![0], vec![1]],
+        Op::Fma if to.is_integer() => vec![vec![0, 2], vec![1, 2]],
+        Op::Binary(Binary::Multiply) => {
+            let scaled = |nth: &usize| is_scale(1 - nth, |by| 0.0 < by && by <= 1.0);
+            [0, 1].into_iter().filter(scaled).map(|nth| vec![nth]).collect()
+        }
+        Op::Binary(Binary::Divide) if is_scale(1, |by| (1.0..f64::INFINITY).contains(&by)) => vec![vec![0]],
         Op::Select => vec![vec![1, 2]],
-        Op::Binary(Binary::Add | Binary::Subtract) | Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
+        Op::Binary(Binary::Add) | Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
         Op::Concatenate { .. } => vec![all.collect()],
         // The starts of a fold count too, once.
         Op::Reduce { .. } if !by.is_empty() && by.iter().all(|by| *by == Binary::Add) => vec![all.collect()],
@@ -247,7 +281,6 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
         _ => {}
     }
     rule.by = combined_by(program, node);
-    rule.shares = shares(program, node, &rule.by);
     rule
 }
 
