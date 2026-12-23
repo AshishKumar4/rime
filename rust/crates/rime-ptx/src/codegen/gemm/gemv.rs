@@ -385,9 +385,9 @@ pub fn plan_splitk_gemv_hooked(
     let u8_mask = dtype_bit(BufferDType::U8);
     let fp8_u8_mask = dtype_bit(BufferDType::F8E4M3Fn) | u8_mask;
     let d_any = DimConstraint::AnyPos;
-    let x_k_rule = if let Some(group) = hooks.depth_multiple() {
-        // A packed W's K is its groups' whole.
-        DimConstraint::MultipleOf(group)
+    let x_k_rule = if let Some(planned) = hooks.packed_depth(req) {
+        // A packed W's K is the planned one (`Hooks::packed_depth`).
+        planned
     } else if is_mxfp8_w {
         DimConstraint::MultipleOf(32)
     } else if is_nvfp4_w {

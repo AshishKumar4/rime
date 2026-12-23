@@ -348,9 +348,9 @@ fn build_gmm_abi_and_params(
         MmaDType::F8E4M3 | MmaDType::F8E5M2 => 16,
         MmaDType::NvFp4 | MmaDType::MxFp4 => 32,
     };
-    // A packed operand's K is its groups' whole (`Hooks::depth_multiple`).
-    let k_rule = match (hooks.depth_multiple(), req.scale_mode) {
-        (Some(group), _) => DimConstraint::MultipleOf(group),
+    // A packed operand's K is the planned one (`Hooks::packed_depth`).
+    let k_rule = match (hooks.packed_depth(req), req.scale_mode) {
+        (Some(planned), _) => planned,
         (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
             DimConstraint::LogicalMultipleOf(32)
         }
