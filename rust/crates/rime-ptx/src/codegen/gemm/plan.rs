@@ -1955,24 +1955,24 @@ impl RawOperand {
                 if inner == 0 {
                     return None;
                 }
-                // The groups a step of `inner` depths spans from wherever it starts: its own whole groups where
-                // it holds whole groups, one where it lies within one, else as many as its depths reach from a
-                // start as late as a group's last depth.
-                let groups = if inner % group == 0 {
-                    inner / group
-                } else if group % inner == 0 {
-                    1
+                // The words a step of `inner` depths reads from wherever it starts: its own whole groups' where it
+                // holds whole groups, one group's where it lies within one, else as many groups' as its depths reach
+                // from a start as late as a group's last depth, `ceil((group - 1 + inner) / group)`.
+                let (past_whole, past_one) = (inner % group, group % inner);
+                let words_read = if past_whole == 0 {
+                    (inner / group).checked_mul(words)
+                } else if past_one == 0 {
+                    Some(words)
                 } else {
-                    // `ceil((group - 1 + inner) / group)`.
                     match (group - 1).checked_mul(2) {
                         Some(slack) => match inner.checked_add(slack) {
-                            Some(v) => v / group,
-                            None => return None,
+                            Some(v) => (v / group).checked_mul(words),
+                            None => None,
                         },
-                        None => return None,
+                        None => None,
                     }
                 };
-                match groups.checked_mul(words) {
+                match words_read {
                     Some(w) => w.checked_mul(4),
                     None => None,
                 }

@@ -422,7 +422,7 @@ fn multiplied_as(program: &Program) -> Option<MmaDType> {
         Some(HookDtype::F32) => Some(MmaDType::Tf32),
         Some(HookDtype::F8E4M3) => Some(MmaDType::F8E4M3),
         Some(HookDtype::F8E5M2) => Some(MmaDType::F8E5M2),
-        Some(HookDtype::Pred | HookDtype::U8 | HookDtype::U16 | HookDtype::U32) | None => None,
+        Some(HookDtype::Pred | HookDtype::U8 | HookDtype::U32) | None => None,
     }
 }
 
