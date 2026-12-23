@@ -3,6 +3,7 @@ those with windows. A client compares what they come to with XLA's own.
 """
 
 import jax
+import jax.scipy.linalg
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
@@ -82,6 +83,29 @@ def narrowed(x):
     return cut, jax.grad(lambda x: (kept(x, x.T @ x) ** 2).mean())(x), jax.grad(lambda x: jax.remat(looped)(x).var())(x)
 
 
+def factored(x, b):
+    """Matrices that are positive definite, their factors, and what solves with them, from either side and turned over."""
+    eye = jnp.eye(x.shape[-1], dtype=x.dtype)
+    a = x @ jnp.swapaxes(x, -1, -2) + x.shape[-1] * eye
+    low = jnp.linalg.cholesky(a)
+    solve = jax.scipy.linalg.solve_triangular
+    up = jnp.swapaxes(low, -1, -2)
+    return [
+        low,
+        lax.linalg.cholesky(a, symmetrize_input=False),
+        solve(low, b, lower=True),
+        solve(low, b, lower=True, trans=1),
+        solve(up, b, lower=False, unit_diagonal=True),
+        jax.scipy.linalg.cho_solve((low, True), b),
+        lax.linalg.triangular_solve(low, jnp.swapaxes(b, -1, -2), left_side=False, lower=True),
+        jax.grad(lambda x: jnp.linalg.cholesky(x @ jnp.swapaxes(x, -1, -2) + 5 * eye).sum())(x),
+        # What lies on the other side of the diagonal, or on it where it is all ones, is not read, though no number.
+        lax.linalg.cholesky(jnp.where(jnp.triu(eye + 1, 1) > 0, jnp.nan, a), symmetrize_input=False),
+        solve(jnp.where(jnp.tril(eye + 1, -1) > 0, low, jnp.nan), b, lower=True, unit_diagonal=True),
+        solve(jnp.where(jnp.tril(eye + 1, -1) > 0, jnp.nan, up), b, lower=False),
+    ]
+
+
 def anchored(x):
     """What JAX keeps for the way back of floats of eight bits: as many bits as they have, which is the floats themselves."""
     return lax.reduce_precision(x, jnp.finfo(x.dtype).nexp, jnp.finfo(x.dtype).nmant)
@@ -133,6 +157,7 @@ PROGRAMS = [
     (pooled, np.random.default_rng(73).integers(-2, 3, (3, 7, 9)).astype(np.float32)),
     *[(narrowed, tails.astype(dtype)) for dtype in (np.float32, np.float16, jnp.bfloat16)],
     *[(anchored, tails.astype(dtype)) for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3fnuz, jnp.float8_e5m2fnuz)],
+    (factored, normal(76, 3, 5, 5), normal(77, 3, 5, 4)),
     (convolved, normal(66, 2, 7, 6, 4), normal(67, 3, 3, 4, 8)),
     (drawn, np.uint32(7)),
 ]

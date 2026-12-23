@@ -672,6 +672,45 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 done = maker.cut(*value, bits, *result).then_some(maker.nodes);
             }
+            // Of floats that this crate calculates with; complex numbers are refused by name until they are on CUDA too.
+            ("stablehlo.cholesky" | "stablehlo.triangular_solve", operands, [result])
+                if matches!((name.as_str(), operands.len()), ("stablehlo.cholesky", 1) | ("stablehlo.triangular_solve", 2))
+                    && operands.iter().all(|of| {
+                        let element = shape(self, *of).element;
+                        element.class() == Class::Float && element.is_number()
+                    }) =>
+            {
+                let truth = |name: &str| matches!(self.attr(op, name).map(|attr| &self.module.attrs[attr]), Some(Attr::Bool(true)));
+                let (lower, left, unit) = (truth("lower"), truth("left_side"), truth("unit_diagonal"));
+                let turned = match (name.as_str(), self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
+                    ("stablehlo.cholesky", _) => false,
+                    (_, Some(Attr::Case(how))) if how == "NO_TRANSPOSE" => false,
+                    (_, Some(Attr::Case(how))) if matches!(how.as_str(), "TRANSPOSE" | "ADJOINT") => true,
+                    _ => return self.unfit(op, "transpose_a"),
+                };
+                // Square matrices of one type and of the same leading dimensions, of as many rows as `b` has where they meet it.
+                let dims: Vec<Vec<u64>> = operands.iter().map(|of| shape(self, *of).dims).collect();
+                let a = &dims[0];
+                let rank = a.len();
+                let elements: Vec<Element> = operands.iter().map(|of| shape(self, *of).element).collect();
+                let fits = rank >= 2
+                    && elements.iter().all(|element| *element == elements[0])
+                    && a[rank - 1] == a[rank - 2]
+                    && shape(self, *result) == shape(self, *operands.last().unwrap_or(result))
+                    && dims.get(1).is_none_or(|b| {
+                        b.len() == rank && b[..rank - 2] == a[..rank - 2] && b[if left { rank - 2 } else { rank - 1 }] == a[rank - 1]
+                    });
+                if !fits {
+                    return invalid(format!("{name} of matrices that do not fit: {dims:?}"));
+                }
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                match operands {
+                    [a] => maker.cholesky(*a, !lower, *result),
+                    [a, b] => maker.triangular_solve([*a, *b], (left, lower, unit, turned), *result),
+                    _ => return invalid(format!("{name} of {} operands", operands.len())),
+                }
+                done = Some(maker.nodes);
+            }
             ("stablehlo.select_and_scatter", [x, source, init], [result]) => {
                 let sizes = self.integers(op, "window_dimensions")?;
                 let windows = self.moves(op, sizes, ["window_strides", "base_dilations", "window_dilations"])?;
@@ -1851,9 +1890,27 @@ mod tests {
         }
     }
 
+    /// A factor of the upper triangle reads that one alone, whatever is below it.
+    #[test]
+    fn an_upper_factor_reads_the_upper_triangle() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::run;
+        use crate::options::Options;
+        let factor = "%r = \"stablehlo.cholesky\"(%a) <{lower = false}> : (tensor<2x2xf32>) -> tensor<2x2xf32>";
+        let program = with("tensor<2x2xf32>", factor).expect("a module");
+        let compiled = compile(program, &Options::default(), &Target::default()).expect("a program");
+        let given: Vec<u8> = [4.0f32, 2.0, f32::NAN, 5.0].iter().flat_map(|val| val.to_le_bytes()).collect();
+        let found = run(&compiled, &vec![vec![given]]).remove(0).remove(0);
+        let found: Vec<f32> = found.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect();
+        assert_eq!([found[0], found[1], found[3]], [2.0, 1.0, 2.0], "{found:?}");
+    }
+
     #[test]
     fn what_has_no_meaning_is_named() {
-        let program = with("tensor<4x4xf32>", "%r = \"stablehlo.cholesky\"(%a) : (tensor<4x4xf32>) -> tensor<4x4xf32>");
+        let program = with(
+            "tensor<4x4xcomplex<f32>>",
+            "%r = \"stablehlo.cholesky\"(%a) : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>",
+        );
         assert_eq!(program.expect("a module").unknown(), ["stablehlo.cholesky"]);
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
         // Floats that nothing is calculated with have an order all the same.
