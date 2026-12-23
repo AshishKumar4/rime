@@ -2265,7 +2265,8 @@ fn try_summarize_fixed_loop(
             post_regs[r] = v;
         }
         let mut dummy_batch = AccessBatch::default();
-        let mut dummy_written = LoopScratchSpans::new();
+        let empty_prior = LoopScratchSpans::new();
+        let mut dummy_pass = LoopScratchSpans::new();
         let Some(_) = simulate_loop_range(
             program,
             &info,
@@ -2274,7 +2275,8 @@ fn try_summarize_fixed_loop(
             &mut post_regs,
             0,
             ctx,
-            &mut dummy_written,
+            &empty_prior,
+            &mut dummy_pass,
             fixed_params,
             false,
             &mut dummy_batch,
@@ -2515,6 +2517,7 @@ pub(crate) fn verify_affine_scratch_coverage(
                         }
                         PtxInst::Bra { .. } if op.target > pc && region_reconverges(program, pc, op.target) => {
                             let mut diamond_batch = AccessBatch::default();
+                            let empty_pass = LoopScratchSpans::new();
                             eval_unknown_diamond(
                                 program,
                                 pc,
@@ -2522,7 +2525,7 @@ pub(crate) fn verify_affine_scratch_coverage(
                                 &mut regs,
                                 0,
                                 &ctx,
-                                &thread_written,
+                                (&thread_written, &empty_pass),
                                 fixed_params,
                                 &mut diamond_batch,
                             )?;
