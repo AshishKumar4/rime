@@ -15,7 +15,6 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::recurrence::walk::{
     ChannelWalkSpec, WalkKind, emit_channel_walk_with_facts, plan_channel_walk_with_facts,
 };
-use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::compile::CompiledKernel;
 use crate::plan::PlanOutcome;
