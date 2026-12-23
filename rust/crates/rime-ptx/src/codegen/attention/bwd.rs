@@ -1011,7 +1011,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     let add_bias_grads = |body: &mut Vec<String>, col_base: u32| {
         body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col_base};"));
-        surface::emit_bias_grad_points(body, spec, "0", "%r_kv_tok", "%f_pu");
+        let place = (col_base == 0, col_base + 8 >= spec.block_kv);
+        surface::emit_bias_grad_points(body, spec, "0", "%r_kv_tok", "%f_pu", place);
         if surface::bias_sums_columns(spec) {
             surface::emit_bias_grad_columns(body, "%r_kv_tok", "%f_pu");
         }

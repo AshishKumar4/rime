@@ -296,6 +296,10 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             f32s.extend(["%f_g", "%f_gsum", "%f_gshfl", "%f_gsend", "%f_gkeep"].map(String::from));
             b32s.extend(["%r_gsh_in", "%r_gsh_out", "%r_gcol"].map(String::from));
             preds.extend(["%p_lead", "%p_lead_row", "%p_bias_v", "%p_bias_s", "%p_g16", "%p_g8", "%p_g4"].map(String::from));
+            // The phase of a row of a dense bias or a band and its windows' terms (`emit_bias_grad_points`).
+            preds.extend(["%p_bias_n", "%p_bias_h0", "%p_bias_h1", "%p_bias_h2", "%p_bias_h3"].map(String::from));
+            b32s.extend(["%r_bias_k0", "%r_bias_h"].map(String::from));
+            f32s.extend((0..3).map(|k| format!("%f_gc{k}")).chain((0..4).map(|k| format!("%f_gw{k}"))));
             for slot in slots {
                 match bias {
                     Bias::Key { .. } => {}
@@ -837,49 +841,124 @@ pub(super) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodeg
     ]);
 }
 
-/// [`emit_bias_grad_point`] of eight keys from `kv_first`, whose gradients are `g0` to `g7` of bank `g`, where a thread
-/// holds a row: four at a time where the four lie in the operand's row at 16 aligned bytes, one at a time otherwise.
-pub(super) fn emit_bias_grad_points(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_first: &str, g: &str) {
+/// Adds the gradients `g0..g7` of 8 keys from `kv_first` on into a dense bias's or a band's row of row slot `slot`, where
+/// a thread holds a row, a chunk of its keys at a time (`first` and `last` of them): 16 bytes at once at each of the
+/// row's aligned places, which its phase `h` (`%r_bias_h`, the columns before its first aligned one) fixes for every
+/// chunk. The window that straddles two chunks takes the tail of one (`%f_gc`) with the head of the next; the row's first
+/// head and last tail go one term at a time, as does a window that a band's edge or the keys' end cuts.
+pub(super) fn emit_bias_grad_points(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    kv_first: &str,
+    g: &str,
+    (first, last): (bool, bool),
+) {
     let (limit, origin) = match spec.surface.bias {
         Some(Bias::Dense { .. }) if spec.surface.bias_grads => ("%r_seq_kv".to_string(), None),
         Some(Bias::Band { width, .. }) if spec.surface.bias_grads => (width.to_string(), Some(format!("%r_bias_o{slot}"))),
         _ => return,
     };
-    for group in [0u32, 4] {
-        body.push(format!("add.u32 %r_bias_c, {kv_first}, {group};"));
-        if let Some(origin) = &origin {
-            body.push(format!("sub.u32 %r_bias_c, %r_bias_c, {origin};"));
-        }
-        // A key before a band's first is past its last, unsigned.
+    let row = format!("%rd_dbias_row{slot}");
+    let in_row = format!("%p_bias_q{slot}");
+    // The chunk's first column of the row; a key before a band's first is past its last, unsigned.
+    match &origin {
+        Some(origin) => body.push(format!("sub.u32 %r_bias_k0, {kv_first}, {origin};")),
+        None => body.push(format!("mov.u32 %r_bias_k0, {kv_first};")),
+    }
+    if first {
         body.extend([
-            "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
-            format!("add.u64 %rd_sf_ptr, %rd_dbias_row{slot}, %rd_sf;"),
-            "and.b64 %rd_sf, %rd_sf_ptr, 15;".into(),
-            "setp.eq.u64 %p_bias_v, %rd_sf, 0;".into(),
-            format!("and.pred %p_bias_v, %p_bias_v, %p_bias_q{slot};"),
+            format!("cvt.u32.u64 %r_bias_h, {row};"),
+            "shr.u32 %r_bias_h, %r_bias_h, 2;".into(),
+            "add.u32 %r_bias_h, %r_bias_h, %r_bias_k0;".into(),
+            "neg.s32 %r_bias_h, %r_bias_h;".into(),
+            "and.b32 %r_bias_h, %r_bias_h, 3;".into(),
+            "setp.ne.u32 %p_bias_n, %r_bias_h, 0;".into(),
+        ]);
+        body.extend((0..4).map(|h| format!("setp.eq.u32 %p_bias_h{h}, %r_bias_h, {h};")));
+    }
+    // `%r_bias_c`, the column `k0 + off`, past the phase where `phased`.
+    let column = |body: &mut Vec<String>, off: i32, phased: bool| {
+        body.push(if phased { "add.u32 %r_bias_c, %r_bias_k0, %r_bias_h;".into() } else { "mov.u32 %r_bias_c, %r_bias_k0;".into() });
+        if off != 0 {
+            body.push(format!("{}.u32 %r_bias_c, %r_bias_c, {};", if off > 0 { "add" } else { "sub" }, off.unsigned_abs()));
+        }
+    };
+    let address = |body: &mut Vec<String>| {
+        body.extend(["mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(), format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;")]);
+    };
+    // One term at column `%r_bias_c`, where `guard` holds and the column is the row's.
+    let scalar = |body: &mut Vec<String>, term: &str, guard: &str| {
+        body.extend([
             format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
-            "and.pred %p_bias_v, %p_bias_v, %p_bias;".into(),
+            format!("and.pred %p_bias, %p_bias, {guard};"),
+            format!("and.pred %p_bias, %p_bias, {in_row};"),
+        ]);
+        address(body);
+        body.push(format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {term};"));
+    };
+    // Four terms from column `%r_bias_c` at once where `active` holds and all four are the row's, else each alone.
+    let window = |body: &mut Vec<String>, terms: [String; 4], active: &str| {
+        body.extend([
+            format!("setp.lt.u32 %p_bias_v, %r_bias_c, {limit};"),
+            format!("and.pred %p_bias_v, %p_bias_v, {active};"),
+            format!("and.pred %p_bias_v, %p_bias_v, {in_row};"),
             "add.u32 %r_bias_c, %r_bias_c, 3;".into(),
             format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
             "and.pred %p_bias_v, %p_bias_v, %p_bias;".into(),
-            format!("@%p_bias_v red.global.add.v4.f32 [%rd_sf_ptr], {{{}}};", (group..group + 4).map(|c| format!("{g}{c}")).collect::<Vec<_>>().join(", ")),
-            "not.pred %p_bias_s, %p_bias_v;".into(),
-            format!("and.pred %p_bias_s, %p_bias_s, %p_bias_q{slot};"),
             "sub.u32 %r_bias_c, %r_bias_c, 3;".into(),
         ]);
-        // Each term one at a time from its own column, which a key before the band's first leaves past its last: no
-        // address derives from another's.
-        for c in 0..4u32 {
-            if c > 0 {
+        address(body);
+        body.extend([
+            format!("@%p_bias_v red.global.add.v4.f32 [%rd_sf_ptr], {{{}}};", terms.join(", ")),
+            "not.pred %p_bias_s, %p_bias_v;".into(),
+            format!("and.pred %p_bias_s, %p_bias_s, {active};"),
+        ]);
+        for (k, term) in terms.iter().enumerate() {
+            if k > 0 {
                 body.push("add.u32 %r_bias_c, %r_bias_c, 1;".into());
             }
-            body.extend([
-                format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
-                "and.pred %p_bias, %p_bias, %p_bias_s;".into(),
-                "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
-                format!("add.u64 %rd_sf_ptr, %rd_dbias_row{slot}, %rd_sf;"),
-                format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {g}{};", group + c),
-            ]);
+            scalar(body, term, "%p_bias_s");
+        }
+    };
+    let term = |k: u32| format!("{g}{k}");
+    let windowed = || [0, 1, 2, 3].map(|k| format!("%f_gw{k}"));
+    // `%f_gw{k}` takes the term that phase `h` puts at place `k` of a window, `at(h)`.
+    let pick = |body: &mut Vec<String>, k: u32, at: &dyn Fn(u32) -> String| {
+        body.extend((0..4).map(|h| format!("@%p_bias_h{h} mov.f32 %f_gw{k}, {};", at(h))));
+    };
+    if first {
+        // The row's head, before its first aligned column: `h` terms.
+        body.push("or.pred %p_bias_s, %p_bias_h2, %p_bias_h3;".into());
+        for (k, guard) in [(0, "%p_bias_n"), (1, "%p_bias_s"), (2, "%p_bias_h3")] {
+            column(body, k, false);
+            scalar(body, &term(k as u32), guard);
+        }
+    } else {
+        // The window the chunk before began: its tail (the first `4 - h` places), then this chunk's head.
+        for k in 0..4u32 {
+            pick(body, k, &|h| if h == 0 || k + h < 4 { format!("%f_gc{}", k.min(2)) } else { term(k + h - 4) });
+        }
+        column(body, -4, true);
+        window(body, windowed(), "%p_bias_n");
+    }
+    // The chunk's first aligned window, then its second: whole where `h` is 0, else carried into the next chunk.
+    for k in 0..4u32 {
+        pick(body, k, &|h| term(k + h));
+    }
+    column(body, 0, true);
+    window(body, windowed(), &in_row);
+    column(body, 4, true);
+    window(body, [term(4), term(5), term(6), term(7)], "%p_bias_h0");
+    for h in 1..4u32 {
+        body.extend((0..4 - h).map(|k| format!("@%p_bias_h{h} mov.f32 %f_gc{k}, {};", term(h + 4 + k))));
+    }
+    if last {
+        // The row's tail, past its last aligned window: `4 - h` terms.
+        body.push("or.pred %p_bias_s, %p_bias_h1, %p_bias_h2;".into());
+        for (k, guard) in [(0, "%p_bias_n"), (1, "%p_bias_s"), (2, "%p_bias_h1")] {
+            column(body, 4 + k, true);
+            scalar(body, &format!("%f_gc{k}"), guard);
         }
     }
 }
