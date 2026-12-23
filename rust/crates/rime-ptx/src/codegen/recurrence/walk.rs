@@ -519,12 +519,11 @@ fn plan_stage(
     Ok(PlannedStage { planned, buffers, operands, results, scratch: scratch_bindings })
 }
 
+/// A walk's layout, scratch and each launch planned.
+type PlannedWalk = (WalkLayout, WalkScratch, Vec<(WalkStage, PlannedStage)>);
+
 /// The walk's layout, scratch and each launch planned.
-fn planned_walk(
-    spec: &ChannelWalkSpec,
-    facts: NvidiaTargetFacts,
-    backward: bool,
-) -> Result<(WalkLayout, WalkScratch, Vec<(WalkStage, PlannedStage)>), RecurrencePlanError> {
+fn planned_walk(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, backward: bool) -> Result<PlannedWalk, RecurrencePlanError> {
     let layout = derive_walk_layout(spec, facts, backward)?;
     let scratch = walk_scratch(spec, &layout, backward)?;
     let launches = stages(&layout)
