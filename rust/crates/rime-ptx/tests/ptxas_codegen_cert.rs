@@ -848,7 +848,7 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_wide_sm103a", TargetSm::Sm103a, 128, 1, SwizzleMode::B128, 256),
         ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 2, SwizzleMode::B128, 256),
         ("attn_bwd_wide_sm80", TargetSm::Sm80, 64, 1, SwizzleMode::None, 256),
-        ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 64, 1, SwizzleMode::B128, 256),
+        ("attn_bwd_d128_sm120a", TargetSm::Sm120a, 64, 1, SwizzleMode::B128, 128),
         ("attn_bwd_d128_sm90a", TargetSm::Sm90a, 64, 2, SwizzleMode::B128, 128),
         ("attn_bwd_d128_sm80", TargetSm::Sm80, 64, 2, SwizzleMode::None, 128),
     ] {
