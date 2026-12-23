@@ -163,13 +163,15 @@ pub(crate) struct ScratchTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sym {
-    /// Exact affine expression `base + ix*coeff[0] + iy*coeff[1] + iz*coeff[2]`.
-    /// - `buf == None`: integer (when `coeff == [0, 0, 0]`, `base` is the raw `u64` bit pattern).
+    /// Exact affine expression `base + ix*coeff[0] + iy*coeff[1] + iz*coeff[2] + k*coeff[3]`,
+    /// where `(ix, iy, iz)` are cluster coordinates and `k` is the active fixed-trip loop iteration
+    /// index (`coeff[3] == 0` outside summarized loops).
+    /// - `buf == None`: integer (when `coeff == [0, 0, 0, 0]`, `base` is the raw `u64` bit pattern).
     /// - `buf == Some(b)`: device pointer into buffer `b` at exact byte offset from buffer start.
     Affine {
         buf: Option<usize>,
         base: i128,
-        coeff: [i128; 3],
+        coeff: [i128; 4],
     },
     /// Address of parameter `idx` (`Constant::Symbol`).
     Param(usize),
@@ -180,13 +182,25 @@ enum Sym {
 
 impl Sym {
     const fn const_u64(bits: u64) -> Self {
-        Self::Affine { buf: None, base: bits as i128, coeff: [0, 0, 0] }
+        Self::Affine { buf: None, base: bits as i128, coeff: [0, 0, 0, 0] }
     }
 
     const fn is_const_int(self) -> Option<u64> {
         match self {
-            Self::Affine { buf: None, base, coeff: [0, 0, 0] } => Some(base as u64),
+            Self::Affine { buf: None, base, coeff: [0, 0, 0, 0] } => Some(base as u64),
             _ => None,
+        }
+    }
+
+    /// Evaluates this symbolic value at loop iteration `k` and clears the loop axis (`coeff[3] = 0`).
+    fn eval_at_k(self, k: i128) -> Option<Self> {
+        match self {
+            Self::Affine { buf, base, coeff } => {
+                let delta = coeff[3].checked_mul(k)?;
+                let new_base = base.checked_add(delta)?;
+                Some(Self::Affine { buf, base: new_base, coeff: [coeff[0], coeff[1], coeff[2], 0] })
+            }
+            other => Some(other),
         }
     }
 }
@@ -205,7 +219,28 @@ struct AffineSpan {
     coeff: [i128; 3],
 }
 
+/// Must-write span produced either by a single execution (`trip == 1, k_stride == 0`) or by a
+/// fixed-trip affine loop (`k in 0..trip`, byte address shifted by `k_stride` per iteration).
+#[derive(Debug, Clone, Copy)]
+struct LoopSpan {
+    base: i128,
+    width: i128,
+    coeff: [i128; 3],
+    k_stride: i128,
+    trip: i128,
+}
+
+impl LoopSpan {
+    fn hull_span(self) -> Option<AffineSpan> {
+        let span = self.k_stride.checked_mul(self.trip - 1)?;
+        let lo = self.base.checked_add(span.min(0))?;
+        let w = self.width.checked_add(span.abs())?;
+        Some(AffineSpan { base: lo, width: w, coeff: self.coeff })
+    }
+}
+
 type ScratchSpans = HashMap<usize, Vec<AffineSpan>>;
+type LoopScratchSpans = HashMap<usize, Vec<LoopSpan>>;
 
 #[derive(Debug, Clone, Copy)]
 struct GlobalAccess {
@@ -232,34 +267,50 @@ fn affine_bounds(base: i128, coeff: [i128; 3], max_idx: [i128; 3]) -> Option<(i1
     Some((lo, hi))
 }
 
-fn fits_range(base: i128, coeff: [i128; 3], max_idx: [i128; 3], min_v: i128, max_v: i128) -> bool {
-    affine_bounds(base, coeff, max_idx).is_some_and(|(lo, hi)| lo >= min_v && hi <= max_v)
+/// Exact `[min, max]` over cluster axes `(ix, iy, iz)` and optional loop iteration `k`.
+fn affine_bounds4(base: i128, coeff: [i128; 4], max_idx: [i128; 4]) -> Option<(i128, i128)> {
+    let (mut lo, mut hi) = (base, base);
+    for a in 0..4 {
+        let span = coeff[a].checked_mul(max_idx[a])?;
+        if span < 0 {
+            lo = lo.checked_add(span)?;
+        } else {
+            hi = hi.checked_add(span)?;
+        }
+    }
+    Some((lo, hi))
 }
 
-fn scale_affine(base: i128, coeff: [i128; 3], factor: i128) -> Option<(i128, [i128; 3])> {
+fn fits_range(base: i128, coeff: [i128; 4], max_idx: [i128; 4], min_v: i128, max_v: i128) -> bool {
+    affine_bounds4(base, coeff, max_idx).is_some_and(|(lo, hi)| lo >= min_v && hi <= max_v)
+}
+
+fn scale_affine(base: i128, coeff: [i128; 4], factor: i128) -> Option<(i128, [i128; 4])> {
     Some((
         base.checked_mul(factor)?,
         [
             coeff[0].checked_mul(factor)?,
             coeff[1].checked_mul(factor)?,
             coeff[2].checked_mul(factor)?,
+            coeff[3].checked_mul(factor)?,
         ],
     ))
 }
 
 fn add_affine(
     a_base: i128,
-    a_coeff: [i128; 3],
+    a_coeff: [i128; 4],
     b_base: i128,
-    b_coeff: [i128; 3],
+    b_coeff: [i128; 4],
     sign: i128,
-) -> Option<(i128, [i128; 3])> {
+) -> Option<(i128, [i128; 4])> {
     Some((
         a_base.checked_add(b_base.checked_mul(sign)?)?,
         [
             a_coeff[0].checked_add(b_coeff[0].checked_mul(sign)?)?,
             a_coeff[1].checked_add(b_coeff[1].checked_mul(sign)?)?,
             a_coeff[2].checked_add(b_coeff[2].checked_mul(sign)?)?,
+            a_coeff[3].checked_add(b_coeff[3].checked_mul(sign)?)?,
         ],
     ))
 }
@@ -270,7 +321,7 @@ fn eval_affine_mul_add(
     addend: Option<Sym>,
     in_limit: i128,
     out_limit: i128,
-    max_idx: [i128; 3],
+    max_idx: [i128; 4],
 ) -> Sym {
     let (Sym::Affine { buf: None, base: ab, coeff: ac }, Sym::Affine { buf: None, base: bb, coeff: bc }) =
         (a, b)
@@ -280,9 +331,9 @@ fn eval_affine_mul_add(
     if !fits_range(ab, ac, max_idx, 0, in_limit) || !fits_range(bb, bc, max_idx, 0, in_limit) {
         return Sym::Unknown;
     }
-    let prod = if ac == [0, 0, 0] {
+    let prod = if ac == [0, 0, 0, 0] {
         scale_affine(bb, bc, ab)
-    } else if bc == [0, 0, 0] {
+    } else if bc == [0, 0, 0, 0] {
         scale_affine(ab, ac, bb)
     } else {
         None
@@ -309,7 +360,7 @@ fn eval_affine_mul_add(
     }
 }
 
-fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 3]) -> Sym {
+fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4]) -> Sym {
     let get = |i: usize| srcs.get(i).map_or(Sym::Unknown, |&r| regs[r as usize]);
     let (a, b, c) = (get(0), get(1), get(2));
 
@@ -431,7 +482,7 @@ fn eval_data_op(
     regs: &mut [Sym],
     launch: &Launch,
     fixed_params: Option<&[bool]>,
-    max_idx: [i128; 3],
+    max_idx: [i128; 4],
 ) {
     match &op.inst {
         PtxInst::Scalar { op: sop, dst, .. } => {
@@ -443,7 +494,7 @@ fn eval_data_op(
                     Some(ParamValue::Buffer { buffer, offset }) => Sym::Affine {
                         buf: Some(*buffer),
                         base: i128::from(*offset),
-                        coeff: [0, 0, 0],
+                        coeff: [0, 0, 0, 0],
                     },
                     Some(ParamValue::Word(w)) => {
                         if fixed_params.is_none_or(|fp| fp.get(idx) == Some(&true)) {
@@ -684,6 +735,44 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
     }
 }
 
+#[derive(Default)]
+struct AccessBatch {
+    may_writes: ScratchSpans,
+    may_reads: ScratchSpans,
+    max_aligns: HashMap<usize, u32>,
+    must_writes: LoopScratchSpans,
+}
+
+impl AccessBatch {
+    fn record_may(&mut self, buf: usize, span: AffineSpan, align: u32, write: bool, reads_prior: bool) {
+        if write {
+            self.may_writes.entry(buf).or_default().push(span);
+        }
+        if reads_prior {
+            self.may_reads.entry(buf).or_default().push(span);
+        }
+        let entry = self.max_aligns.entry(buf).or_insert(1);
+        *entry = (*entry).max(align);
+    }
+
+    fn merge_into(&mut self, dst_ctx: &mut CheckCtx<'_>, dst_must: &mut LoopScratchSpans, dst_thread: &mut LoopScratchSpans) {
+        for (b, spans) in self.may_writes.drain() {
+            dst_ctx.may_writes.entry(b).or_default().extend(spans);
+        }
+        for (b, spans) in self.may_reads.drain() {
+            dst_ctx.may_reads.entry(b).or_default().extend(spans);
+        }
+        for (b, align) in self.max_aligns.drain() {
+            let entry = dst_ctx.max_aligns.entry(b).or_insert(1);
+            *entry = (*entry).max(align);
+        }
+        for (b, spans) in self.must_writes.drain() {
+            dst_must.entry(b).or_default().extend(spans.iter().copied());
+            dst_thread.entry(b).or_default().extend(spans);
+        }
+    }
+}
+
 struct CheckCtx<'a> {
     launch: &'a Launch,
     may_scratch: &'a [bool],
@@ -699,20 +788,25 @@ struct CheckCtx<'a> {
 }
 
 impl CheckCtx<'_> {
-    /// Validates a global access (unconditional or conditional) against scratch permissions,
-    /// natural affine alignment, wrap-free bounds (against `max_idx` on axes where the scratch
-    /// size does not grow), and read-before-write initialization, recording reads and writes for
-    /// cross-cluster race checking.
-    fn check_access(
-        &mut self,
+    fn max_idx4(&self, k_max: i128) -> [i128; 4] {
+        [self.max_idx[0], self.max_idx[1], self.max_idx[2], k_max]
+    }
+
+    /// Validates a global access (unconditional or conditional, single-shot or across loop
+    /// iterations `k in 0..=k_max`) against scratch permissions, natural affine alignment,
+    /// wrap-free bounds, and read-before-write initialization.
+    fn validate_access(
+        &self,
         access: GlobalAccess,
         regs: &[Sym],
-        thread_written: &ScratchSpans,
+        thread_written: &LoopScratchSpans,
+        k_max: i128,
         stmt_text: &str,
-    ) -> Result<Option<(usize, AffineSpan)>, String> {
+    ) -> Result<Option<(usize, AffineSpan, LoopSpan)>, String> {
+        let max_idx4 = self.max_idx4(k_max);
         let addr_sym = match regs[access.base_reg as usize] {
             Sym::Affine { buf: Some(b), base, coeff } => match base.checked_add(i128::from(access.offset)) {
-                Some(new_base) if fits_range(new_base, coeff, self.max_idx, 0, i128::from(u64::MAX)) => {
+                Some(new_base) if fits_range(new_base, coeff, max_idx4, 0, i128::from(u64::MAX)) => {
                     Sym::Affine { buf: Some(b), base: new_base, coeff }
                 }
                 _ => Sym::Unknown,
@@ -725,12 +819,13 @@ impl CheckCtx<'_> {
                 let total = i128::from(access.bytes);
                 let align = i128::from(access.align);
                 let buf = &self.launch.buffers[b];
+                let coeff3 = [coeff[0], coeff[1], coeff[2]];
                 if access.write && !buf.writable {
                     return Err(format!("scratch access at `{stmt_text}` writes read-only buffer {b}"));
                 }
                 if align > 1
                     && (base.rem_euclid(align) != 0
-                        || (0..3).any(|a| self.max_idx[a] > 0 && coeff[a].rem_euclid(align) != 0))
+                        || (0..4).any(|a| max_idx4[a] > 0 && coeff[a].rem_euclid(align) != 0))
                 {
                     return Err(format!(
                         "scratch access at `{stmt_text}` is not {align}-byte aligned across all clusters"
@@ -742,30 +837,57 @@ impl CheckCtx<'_> {
                     ));
                 }
                 let buf_bytes = i128::from(buf.bytes);
-                let wide_ok = affine_bounds(base, coeff, self.max_idx).is_some_and(|(lo, hi)| {
-                    lo >= 0 && hi.checked_add(total).is_some_and(|e| e <= i128::from(u64::MAX))
-                });
-                let concrete_ok = affine_bounds(base, coeff, self.concrete_idx)
-                    .is_some_and(|(lo, hi)| lo >= 0 && hi + total <= buf_bytes);
-                let abi_size_ok = target.abi_size_bound.is_none_or(|bound| {
-                    bound.check_access_bounds(
-                        base,
-                        total,
-                        coeff,
-                        self.fixed_axes,
-                        self.counts,
-                        self.max_counts,
-                    )
-                });
-                if !wide_ok || !concrete_ok || !abi_size_ok {
+                let check_endpoint = |ep_base: i128| -> bool {
+                    let wide_ok = affine_bounds(ep_base, coeff3, self.max_idx).is_some_and(|(lo, hi)| {
+                        lo >= 0 && hi.checked_add(total).is_some_and(|e| e <= i128::from(u64::MAX))
+                    });
+                    let concrete_ok = affine_bounds(ep_base, coeff3, self.concrete_idx)
+                        .is_some_and(|(lo, hi)| lo >= 0 && hi + total <= buf_bytes);
+                    let abi_size_ok = target.abi_size_bound.is_none_or(|bound| {
+                        bound.check_access_bounds(
+                            ep_base,
+                            total,
+                            coeff3,
+                            self.fixed_axes,
+                            self.counts,
+                            self.max_counts,
+                        )
+                    });
+                    wide_ok && concrete_ok && abi_size_ok
+                };
+                let end_base = coeff[3].checked_mul(k_max).and_then(|s| base.checked_add(s));
+                let endpoints_ok = check_endpoint(base)
+                    && (k_max == 0 || end_base.is_some_and(check_endpoint));
+                if !endpoints_ok {
                     return Err(format!(
                         "scratch access at `{stmt_text}` may exceed bounds of buffer {b} ({buf_bytes} B)"
                     ));
                 }
+                let loop_span = LoopSpan {
+                    base,
+                    width: total,
+                    coeff: coeff3,
+                    k_stride: coeff[3],
+                    trip: k_max + 1,
+                };
+                let Some(hull_span) = loop_span.hull_span() else {
+                    return Err(format!("scratch access at `{stmt_text}` overflows loop hull"));
+                };
                 if access.reads_prior && !buf.initialized {
                     let covered_by_self = thread_written.get(&b).is_some_and(|written| {
                         written.iter().any(|w| {
-                            w.coeff == coeff && w.base <= base && base + total <= w.base + w.width
+                            if w.coeff != coeff3 {
+                                return false;
+                            }
+                            if w.k_stride == 0 {
+                                w.base <= hull_span.base
+                                    && hull_span.base + hull_span.width <= w.base + w.width
+                            } else {
+                                w.k_stride == coeff[3]
+                                    && w.trip == k_max + 1
+                                    && w.base <= base
+                                    && base + total <= w.base + w.width
+                            }
                         })
                     });
                     if !covered_by_self {
@@ -774,16 +896,7 @@ impl CheckCtx<'_> {
                         ));
                     }
                 }
-                let span = AffineSpan { base, width: total, coeff };
-                if access.write {
-                    self.may_writes.entry(b).or_default().push(span);
-                }
-                if access.reads_prior {
-                    self.may_reads.entry(b).or_default().push(span);
-                }
-                let entry = self.max_aligns.entry(b).or_insert(1);
-                *entry = (*entry).max(access.align);
-                Ok(Some((b, span)))
+                Ok(Some((b, hull_span, loop_span)))
             }
             Sym::Affine { buf: Some(_), .. } => Ok(None),
             _ => {
@@ -795,6 +908,811 @@ impl CheckCtx<'_> {
             }
         }
     }
+
+    fn check_access(
+        &mut self,
+        access: GlobalAccess,
+        regs: &[Sym],
+        thread_written: &LoopScratchSpans,
+        stmt_text: &str,
+    ) -> Result<Option<(usize, LoopSpan)>, String> {
+        let Some((b, hull_span, loop_span)) =
+            self.validate_access(access, regs, thread_written, 0, stmt_text)?
+        else {
+            return Ok(None);
+        };
+        if access.write {
+            self.may_writes.entry(b).or_default().push(hull_span);
+        }
+        if access.reads_prior {
+            self.may_reads.entry(b).or_default().push(hull_span);
+        }
+        let entry = self.max_aligns.entry(b).or_insert(1);
+        *entry = (*entry).max(access.align);
+        Ok(Some((b, loop_span)))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IntCmpRel {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+impl IntCmpRel {
+    const fn flip(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+        }
+    }
+
+    const fn negate(self) -> Self {
+        match self {
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+        }
+    }
+
+    const fn eval(self, a: i128, b: i128) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IntCmpWidth {
+    U32,
+    S32,
+    U64,
+    S64,
+}
+
+impl IntCmpWidth {
+    const fn domain(self) -> (i128, i128) {
+        match self {
+            Self::U32 => (0, u32::MAX as i128),
+            Self::S32 => (i32::MIN as i128, i32::MAX as i128),
+            Self::U64 => (0, u64::MAX as i128),
+            Self::S64 => (i64::MIN as i128, i64::MAX as i128),
+        }
+    }
+
+    const fn decode_const(self, raw: i128) -> Option<i128> {
+        let bits = raw as u64;
+        let v = match self {
+            Self::U32 => (bits as u32) as i128,
+            Self::S32 => (bits as u32 as i32) as i128,
+            Self::U64 => bits as i128,
+            Self::S64 => (bits as i64) as i128,
+        };
+        let (lo, hi) = self.domain();
+        if v >= lo && v <= hi { Some(v) } else { None }
+    }
+}
+
+const fn classify_int_setp(op: ScalarOp) -> Option<(IntCmpRel, IntCmpWidth)> {
+    use IntCmpRel::*;
+    use IntCmpWidth::*;
+    match op {
+        ScalarOp::SetpLtU32 => Some((Lt, U32)),
+        ScalarOp::SetpLeU32 => Some((Le, U32)),
+        ScalarOp::SetpGtU32 => Some((Gt, U32)),
+        ScalarOp::SetpGeU32 => Some((Ge, U32)),
+        ScalarOp::SetpEqU32 => Some((Eq, U32)),
+        ScalarOp::SetpNeU32 => Some((Ne, U32)),
+        ScalarOp::SetpLtS32 => Some((Lt, S32)),
+        ScalarOp::SetpLeS32 => Some((Le, S32)),
+        ScalarOp::SetpGtS32 => Some((Gt, S32)),
+        ScalarOp::SetpGeS32 => Some((Ge, S32)),
+        ScalarOp::SetpEqS32 => Some((Eq, S32)),
+        ScalarOp::SetpLtU64 => Some((Lt, U64)),
+        ScalarOp::SetpLeU64 => Some((Le, U64)),
+        ScalarOp::SetpGtU64 => Some((Gt, U64)),
+        ScalarOp::SetpGeU64 => Some((Ge, U64)),
+        ScalarOp::SetpEqU64 => Some((Eq, U64)),
+        ScalarOp::SetpNeU64 => Some((Ne, U64)),
+        ScalarOp::SetpLtS64 => Some((Lt, S64)),
+        ScalarOp::SetpLeS64 => Some((Le, S64)),
+        ScalarOp::SetpGtS64 => Some((Gt, S64)),
+        ScalarOp::SetpGeS64 => Some((Ge, S64)),
+        _ => None,
+    }
+}
+
+/// Solves exact `n_true >= 0` such that `rel(v0 + step * j, lim)` is TRUE for all `0 <= j < n_true`
+/// and FALSE at `j = n_true`, with both operands staying strictly within `width.domain()` across
+/// all cluster indices `0..=max_idx` and all `0 <= j <= n_true` (zero finite-width wrap). Returns
+/// `None` if non-terminating, wrapping, or non-affine.
+fn solve_cmp_true_count(
+    rel: IntCmpRel,
+    width: IntCmpWidth,
+    lhs: Sym,
+    rhs: Sym,
+    continue_when_true: bool,
+    max_idx: [i128; 3],
+) -> Option<u64> {
+    let (Sym::Affine { buf: lbuf, base: lb, coeff: lc }, Sym::Affine { buf: rbuf, base: rb, coeff: rc }) =
+        (lhs, rhs)
+    else {
+        return None;
+    };
+    if lbuf != rbuf || lc[..3] != rc[..3] {
+        return None;
+    }
+    if lbuf.is_some() && !matches!(width, IntCmpWidth::U64) {
+        return None;
+    }
+    let (v0_raw, step, lim_raw, norm_rel) = if lc[3] != 0 && rc[3] == 0 {
+        (lb, lc[3], rb, rel)
+    } else if rc[3] != 0 && lc[3] == 0 {
+        (rb, rc[3], lb, rel.flip())
+    } else {
+        return None;
+    };
+    let cont_rel = if continue_when_true { norm_rel } else { norm_rel.negate() };
+    let (dom_lo, dom_hi) = width.domain();
+    let (v0, lim) = if lbuf.is_some() {
+        if v0_raw < dom_lo || v0_raw > dom_hi || lim_raw < dom_lo || lim_raw > dom_hi {
+            return None;
+        }
+        (v0_raw, lim_raw)
+    } else {
+        let lim = width.decode_const(lim_raw)?;
+        if v0_raw < dom_lo || v0_raw > dom_hi {
+            return None;
+        }
+        (v0_raw, lim)
+    };
+
+    if !cont_rel.eval(v0, lim) {
+        let zero_idx = [max_idx[0], max_idx[1], max_idx[2], 0];
+        if !fits_range(lb, lc, zero_idx, dom_lo, dom_hi)
+            || !fits_range(rb, rc, zero_idx, dom_lo, dom_hi)
+        {
+            return None;
+        }
+        return Some(0);
+    }
+    let n: i128 = match (cont_rel, step > 0) {
+        (IntCmpRel::Lt, true) => {
+            let diff = lim.checked_sub(v0)?;
+            if diff <= 0 { return None; }
+            (diff - 1) / step + 1
+        }
+        (IntCmpRel::Le, true) => {
+            let diff = lim.checked_sub(v0)?;
+            if diff < 0 { return None; }
+            diff / step + 1
+        }
+        (IntCmpRel::Gt, false) => {
+            let diff = v0.checked_sub(lim)?;
+            let pos = step.checked_neg()?;
+            if diff <= 0 { return None; }
+            (diff - 1) / pos + 1
+        }
+        (IntCmpRel::Ge, false) => {
+            let diff = v0.checked_sub(lim)?;
+            let pos = step.checked_neg()?;
+            if diff < 0 { return None; }
+            diff / pos + 1
+        }
+        (IntCmpRel::Ne, true) => {
+            let diff = lim.checked_sub(v0)?;
+            if diff <= 0 || diff % step != 0 { return None; }
+            diff / step
+        }
+        (IntCmpRel::Ne, false) => {
+            let diff = v0.checked_sub(lim)?;
+            let pos = step.checked_neg()?;
+            if diff <= 0 || diff % pos != 0 { return None; }
+            diff / pos
+        }
+        (IntCmpRel::Eq, _) => 1,
+        _ => return None,
+    };
+    if n < 0 {
+        return None;
+    }
+    let full_idx = [max_idx[0], max_idx[1], max_idx[2], n];
+    if !fits_range(lb, lc, full_idx, dom_lo, dom_hi)
+        || !fits_range(rb, rc, full_idx, dom_lo, dom_hi)
+    {
+        return None;
+    }
+    let v_last = v0.checked_add(step.checked_mul(n)?)?;
+    if v_last < dom_lo || v_last > dom_hi {
+        return None;
+    }
+    if n > 0 {
+        let v_prev = v0.checked_add(step.checked_mul(n - 1)?)?;
+        if !cont_rel.eval(v_prev, lim) || cont_rel.eval(v_last, lim) {
+            return None;
+        }
+    }
+    u64::try_from(n).ok()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NaturalLoop {
+    header: usize,
+    latch: usize,
+    /// `Some(pc)` for top-tested `while` loop (`exit_pc` in `[header..latch]`, unconditional latch);
+    /// `None` for bottom-tested `do-while` loop (conditional latch).
+    top_exit_pc: Option<usize>,
+    loop_exit: usize,
+    setp_pc: usize,
+    rel: IntCmpRel,
+    width: IntCmpWidth,
+    continue_when_true: bool,
+}
+
+fn find_unique_setp_def(
+    program: &Program<'_>,
+    pred_reg: u32,
+    range: Range<usize>,
+) -> Option<(usize, IntCmpRel, IntCmpWidth)> {
+    let mut found: Option<(usize, IntCmpRel, IntCmpWidth)> = None;
+    for at in range {
+        let op = &program.ops[at];
+        if op.defs.contains(&pred_reg) {
+            if op.guard.is_some() || found.is_some() {
+                return None;
+            }
+            if let PtxInst::Scalar { op: sop, .. } = &op.inst
+                && let Some((rel, width)) = classify_int_setp(*sop)
+            {
+                found = Some((at, rel, width));
+            } else {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+/// Recognizes a single-entry, single-backedge natural loop `[header..=latch]` with no inner
+/// backward branches, no `ret`, and a single integer `setp` exit condition (either Form A
+/// top-tested `while` or Form B bottom-tested `do-while`).
+fn analyze_natural_loop(program: &Program<'_>, header: usize, latch: usize) -> Option<NaturalLoop> {
+    if header > latch || latch >= program.ops.len() {
+        return None;
+    }
+    let latch_op = &program.ops[latch];
+    if !matches!(&latch_op.inst, PtxInst::Bra { .. }) || latch_op.target != header {
+        return None;
+    }
+
+    if let Some(guard) = &latch_op.guard {
+        // Form B: bottom-tested `do-while`.
+        for (at, op) in program.ops.iter().enumerate().take(latch).skip(header) {
+            match &op.inst {
+                PtxInst::Ret => return None,
+                PtxInst::Bra { .. }
+                    if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let (setp_pc, rel, width) = find_unique_setp_def(program, guard.pred, header..latch)?;
+        // Ensure `setp_pc` is outside any internal forward branch diamond.
+        for op in &program.ops[header..setp_pc] {
+            if matches!(&op.inst, PtxInst::Bra { .. }) && op.target > setp_pc {
+                return None;
+            }
+        }
+        return Some(NaturalLoop {
+            header,
+            latch,
+            top_exit_pc: None,
+            loop_exit: latch + 1,
+            setp_pc,
+            rel,
+            width,
+            continue_when_true: !guard.negated,
+        });
+    }
+
+    // Form A: top-tested `while` (unconditional `bra header` at `latch`).
+    let mut exit_pc: Option<usize> = None;
+    for (at, op) in program.ops.iter().enumerate().take(latch).skip(header) {
+        match &op.inst {
+            PtxInst::Ret => return None,
+            PtxInst::Bra { .. } if op.target > latch => {
+                if exit_pc.is_some() || op.guard.is_none() {
+                    return None;
+                }
+                exit_pc = Some(at);
+            }
+            _ => {}
+        }
+    }
+    let exit_pc = exit_pc?;
+    let exit_op = &program.ops[exit_pc];
+    let guard = exit_op.guard.as_ref()?;
+    // Header prefix `[header..exit_pc]` must be straight-line, unpredicated, and free of global accesses.
+    for op in &program.ops[header..exit_pc] {
+        if op.guard.is_some()
+            || matches!(&op.inst, PtxInst::Bra { .. } | PtxInst::Ret)
+            || inst_global_base(&op.inst).is_some()
+        {
+            return None;
+        }
+    }
+    // Loop body `[exit_pc + 1..latch]` must be loop-free and reconverge within `latch`.
+    for (at, op) in program.ops.iter().enumerate().take(latch).skip(exit_pc + 1) {
+        match &op.inst {
+            PtxInst::Ret => return None,
+            PtxInst::Bra { .. }
+                if op.target <= at || op.target > latch || !region_reconverges(program, at, op.target) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let (setp_pc, rel, width) = find_unique_setp_def(program, guard.pred, header..exit_pc)?;
+    Some(NaturalLoop {
+        header,
+        latch,
+        top_exit_pc: Some(exit_pc),
+        loop_exit: exit_op.target,
+        setp_pc,
+        rel,
+        width,
+        continue_when_true: guard.negated,
+    })
+}
+
+/// Evaluates a loop-free, self-contained forward diamond `(pc..join)` under an unknown guard,
+/// checking every scratch access inside it without crediting `must_writes`, and forgetting every
+/// register modified inside `(pc..join)` on exit. Shared by both top-level execution and fixed-trip
+/// loop summarization.
+#[allow(clippy::too_many_arguments)]
+fn eval_unknown_diamond(
+    program: &Program<'_>,
+    pc: usize,
+    join: usize,
+    regs: &mut [Sym],
+    k_max: i128,
+    ctx: &CheckCtx<'_>,
+    thread_written: &LoopScratchSpans,
+    fixed_params: Option<&[bool]>,
+    batch: &mut AccessBatch,
+) -> Result<(), String> {
+    let max_idx4 = ctx.max_idx4(k_max);
+    let mut branch_regs = regs.to_vec();
+    let mut pending_forgets: Vec<(usize, Range<usize>)> = Vec::new();
+    for inner_pc in pc + 1..join {
+        for (target, range) in &pending_forgets {
+            if *target == inner_pc {
+                for op_in in &program.ops[range.clone()] {
+                    for &def in &op_in.defs {
+                        branch_regs[def as usize] = Sym::Unknown;
+                    }
+                }
+            }
+        }
+        let inner = &program.ops[inner_pc];
+        if let Some(acc) = classify_global_access(&inner.inst, &branch_regs)
+            && let Some((b, hull, _)) = ctx.validate_access(
+                acc,
+                &branch_regs,
+                thread_written,
+                k_max,
+                &program.text(inner_pc),
+            )?
+        {
+            batch.record_may(b, hull, acc.align, acc.write, acc.reads_prior);
+        }
+        if matches!(&inner.inst, PtxInst::Bra { .. }) {
+            if inner.guard.is_none() {
+                for op_in in &program.ops[pc + 1..inner_pc] {
+                    for &def in &op_in.defs {
+                        branch_regs[def as usize] = Sym::Unknown;
+                    }
+                }
+                pending_forgets.push((inner.target, pc + 1..inner.target));
+            } else {
+                pending_forgets.push((inner.target, inner_pc + 1..inner.target));
+            }
+        } else if inner.guard.is_none() {
+            eval_data_op(inner, &mut branch_regs, ctx.launch, fixed_params, max_idx4);
+        } else {
+            for &def in &inner.defs {
+                branch_regs[def as usize] = Sym::Unknown;
+            }
+        }
+    }
+    for inner in &program.ops[pc + 1..join] {
+        for &def in &inner.defs {
+            regs[def as usize] = Sym::Unknown;
+        }
+    }
+    Ok(())
+}
+
+type LoopPassResult = (Vec<Sym>, Sym, Sym, AccessBatch);
+type LoopGroupKey = ([i128; 3], i128, i128);
+
+/// Simulates one symbolic pass of a natural loop body `[header..latch)` with `k in 0..=k_max`,
+/// returning `(regs_after, setp_lhs, setp_rhs, recorded_accesses)`. Returns `Ok(None)` if an
+/// unsupported control-flow shape prevents summarization; returns `Err(msg)` if a verified scratch
+/// safety violation (OOB, misalignment, read-only write, uninitialized read, non-affine scratch)
+/// is encountered.
+#[allow(clippy::too_many_arguments)]
+fn simulate_loop_pass(
+    program: &Program<'_>,
+    info: NaturalLoop,
+    regs_start: &[Sym],
+    k_max: i128,
+    ctx: &CheckCtx<'_>,
+    pre_loop_written: &LoopScratchSpans,
+    fixed_params: Option<&[bool]>,
+    check_accesses: bool,
+) -> Result<Option<LoopPassResult>, String> {
+    let max_idx4 = ctx.max_idx4(k_max);
+    let mut regs = regs_start.to_vec();
+    let mut batch = AccessBatch::default();
+    let mut iter_written = pre_loop_written.clone();
+    let mut setp_operands: Option<(Sym, Sym)> = None;
+    let mut pc = info.header;
+    while pc < info.latch {
+        if info.top_exit_pc == Some(pc) {
+            pc += 1;
+            continue;
+        }
+        let op = &program.ops[pc];
+        if pc == info.setp_pc {
+            let lhs = op.srcs.first().map_or(Sym::Unknown, |&r| regs[r as usize]);
+            let rhs = op.srcs.get(1).map_or(Sym::Unknown, |&r| regs[r as usize]);
+            setp_operands = Some((lhs, rhs));
+        }
+        let guard_state = match &op.guard {
+            None => GuardState::True,
+            Some(g) => match regs[g.pred as usize].is_const_int() {
+                Some(v) => if (v != 0) ^ g.negated { GuardState::True } else { GuardState::False },
+                None => GuardState::Unknown,
+            },
+        };
+        match guard_state {
+            GuardState::False => pc += 1,
+            GuardState::Unknown => match &op.inst {
+                PtxInst::Bra { .. } if op.target > pc && op.target <= info.latch && region_reconverges(program, pc, op.target) => {
+                    if check_accesses {
+                        eval_unknown_diamond(
+                            program,
+                            pc,
+                            op.target,
+                            &mut regs,
+                            k_max,
+                            ctx,
+                            &iter_written,
+                            fixed_params,
+                            &mut batch,
+                        )?;
+                    } else {
+                        for inner in &program.ops[pc + 1..op.target] {
+                            for &def in &inner.defs {
+                                regs[def as usize] = Sym::Unknown;
+                            }
+                        }
+                    }
+                    pc = op.target;
+                }
+                PtxInst::Bra { .. } | PtxInst::Ret => return Ok(None),
+                _ => {
+                    if check_accesses
+                        && let Some(acc) = classify_global_access(&op.inst, &regs)
+                        && let Some((b, hull, _)) = ctx.validate_access(
+                            acc,
+                            &regs,
+                            &iter_written,
+                            k_max,
+                            &program.text(pc),
+                        )?
+                    {
+                        batch.record_may(b, hull, acc.align, acc.write, acc.reads_prior);
+                    }
+                    for &def in &op.defs {
+                        regs[def as usize] = Sym::Unknown;
+                    }
+                    pc += 1;
+                }
+            },
+            GuardState::True => match &op.inst {
+                PtxInst::Ret => return Ok(None),
+                PtxInst::Bra { .. } => {
+                    if op.target <= pc || op.target > info.latch {
+                        return Ok(None);
+                    }
+                    pc = op.target;
+                }
+                _ => {
+                    if check_accesses
+                        && let Some(acc) = classify_global_access(&op.inst, &regs)
+                        && let Some((b, hull, lspan)) = ctx.validate_access(
+                            acc,
+                            &regs,
+                            &iter_written,
+                            k_max,
+                            &program.text(pc),
+                        )?
+                    {
+                        batch.record_may(b, hull, acc.align, acc.write, acc.reads_prior);
+                        if acc.write && !acc.reads_prior {
+                            batch.must_writes.entry(b).or_default().push(lspan);
+                            iter_written.entry(b).or_default().push(lspan);
+                        }
+                    }
+                    eval_data_op(op, &mut regs, ctx.launch, fixed_params, max_idx4);
+                    pc += 1;
+                }
+            },
+        }
+    }
+    let Some((lhs, rhs)) = setp_operands else {
+        return Ok(None);
+    };
+    Ok(Some((regs, lhs, rhs, batch)))
+}
+
+/// Attempts an exact, inductively verified O(body) summary for the remaining iterations of a
+/// fixed-trip natural loop `[header..=latch]` starting from `regs_1` (entered after iteration 0
+/// transitioned `regs_0 -> regs_1`). Returns `Ok(Some((post_regs, exit_pc)))` on proven summary,
+/// `Ok(None)` if the loop is non-inductive (caller falls back to step-by-step execution), or
+/// `Err(msg)` on a proven scratch safety error.
+#[allow(clippy::too_many_arguments)]
+fn try_summarize_fixed_loop(
+    program: &Program<'_>,
+    header: usize,
+    latch: usize,
+    regs_0: &[Sym],
+    regs_1: &[Sym],
+    ctx: &mut CheckCtx<'_>,
+    must_writes: &mut LoopScratchSpans,
+    thread_written: &mut LoopScratchSpans,
+    fixed_params: Option<&[bool]>,
+) -> Result<Option<(Vec<Sym>, usize)>, String> {
+    let Some(info) = analyze_natural_loop(program, header, latch) else {
+        return Ok(None);
+    };
+
+    // Build initial affine-inductive hypothesis centered at `regs_1` (k' = 0 corresponds to iter 1).
+    let mut regs_ind = vec![Sym::Unknown; regs_1.len()];
+    for r in 0..regs_1.len() {
+        regs_ind[r] = match (regs_0[r], regs_1[r]) {
+            (
+                Sym::Affine { buf: b0, base: a0, coeff: c0 },
+                Sym::Affine { buf: b1, base: a1, coeff: c1 },
+            ) if b0 == b1 && c0[..3] == c1[..3] && c0[3] == 0 && c1[3] == 0 => {
+                match a1.checked_sub(a0) {
+                    Some(step) => Sym::Affine { buf: b1, base: a1, coeff: [c1[0], c1[1], c1[2], step] },
+                    None => Sym::Unknown,
+                }
+            }
+            (Sym::Param(p0), Sym::Param(p1)) if p0 == p1 => Sym::Param(p1),
+            _ => Sym::Unknown,
+        };
+    }
+
+    // Dry pass at k_max = 0 to obtain the symbolic `setp` operands and solve exact `rem_trip`.
+    let Some((_, dry_lhs, dry_rhs, _)) =
+        simulate_loop_pass(program, info, &regs_ind, 0, ctx, thread_written, fixed_params, false)?
+    else {
+        return Ok(None);
+    };
+    let Some(n_true) = solve_cmp_true_count(
+        info.rel,
+        info.width,
+        dry_lhs,
+        dry_rhs,
+        info.continue_when_true,
+        ctx.max_idx,
+    ) else {
+        return Ok(None);
+    };
+    let rem_trip: u64 = if info.top_exit_pc.is_some() {
+        n_true
+    } else {
+        match n_true.checked_add(1) {
+            Some(t) => t,
+            None => return Ok(None),
+        }
+    };
+
+    // Top-tested loop with 0 remaining iterations: verify exit prefix on `regs_1` and exit.
+    if rem_trip == 0 {
+        let exit_pc = info.top_exit_pc.unwrap_or(info.latch);
+        let mut exit_regs = regs_1.to_vec();
+        let max_idx4 = ctx.max_idx4(0);
+        for op in &program.ops[info.header..exit_pc] {
+            eval_data_op(op, &mut exit_regs, ctx.launch, fixed_params, max_idx4);
+        }
+        let guard = program.ops[exit_pc].guard.as_ref();
+        let taken = guard.and_then(|g| {
+            exit_regs[g.pred as usize]
+                .is_const_int()
+                .map(|v| (v != 0) ^ g.negated)
+        });
+        if taken == Some(true) {
+            return Ok(Some((exit_regs, info.loop_exit)));
+        }
+        return Ok(None);
+    }
+
+    let k_max = i128::from(rem_trip - 1);
+
+    // Widening fixpoint (height 2 per register: Affine/Param -> Unknown) with `check_accesses = false`
+    // so an unproven initial hypothesis never rejects a valid non-inductive loop.
+    let mut converged = false;
+    for _ in 0..=regs_ind.len() {
+        let Some((regs_after, ind_lhs, ind_rhs, _)) = simulate_loop_pass(
+            program,
+            info,
+            &regs_ind,
+            k_max,
+            ctx,
+            thread_written,
+            fixed_params,
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let mut widened = false;
+        for r in 0..regs_ind.len() {
+            let ok = match regs_ind[r] {
+                Sym::Unknown => true,
+                Sym::Param(p) => regs_after[r] == Sym::Param(p),
+                Sym::Affine { buf, base, coeff } => {
+                    let expected = base.checked_add(coeff[3]).map(|next_base| Sym::Affine {
+                        buf,
+                        base: next_base,
+                        coeff,
+                    });
+                    expected.is_some_and(|e| regs_after[r] == e)
+                }
+            };
+            if !ok {
+                regs_ind[r] = Sym::Unknown;
+                widened = true;
+            }
+        }
+        if widened {
+            continue;
+        }
+
+        // Re-verify that the converged inductive pass still solves to the exact same `rem_trip`.
+        let Some(check_n_true) = solve_cmp_true_count(
+            info.rel,
+            info.width,
+            ind_lhs,
+            ind_rhs,
+            info.continue_when_true,
+            ctx.max_idx,
+        ) else {
+            return Ok(None);
+        };
+        let check_trip = if info.top_exit_pc.is_some() {
+            check_n_true
+        } else {
+            match check_n_true.checked_add(1) {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        };
+        if check_trip != rem_trip {
+            return Ok(None);
+        }
+        converged = true;
+        break;
+    }
+    if !converged {
+        return Ok(None);
+    }
+
+    // Inductive invariant and exact `rem_trip` are now proven: run one checked pass over `0..=k_max`.
+    let Some((regs_after, _, _, mut batch)) = simulate_loop_pass(
+        program,
+        info,
+        &regs_ind,
+        k_max,
+        ctx,
+        thread_written,
+        fixed_params,
+        true,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let mut post_regs = vec![Sym::Unknown; regs_ind.len()];
+    if let Some(exit_pc) = info.top_exit_pc {
+        for r in 0..regs_ind.len() {
+            let Some(v) = regs_ind[r].eval_at_k(i128::from(rem_trip)) else {
+                return Ok(None);
+            };
+            post_regs[r] = v;
+        }
+        let max_idx4 = ctx.max_idx4(0);
+        for op in &program.ops[info.header..exit_pc] {
+            eval_data_op(op, &mut post_regs, ctx.launch, fixed_params, max_idx4);
+        }
+    } else {
+        for r in 0..regs_after.len() {
+            let Some(v) = regs_after[r].eval_at_k(k_max) else {
+                return Ok(None);
+            };
+            post_regs[r] = v;
+        }
+    }
+    batch.merge_into(ctx, must_writes, thread_written);
+    Ok(Some((post_regs, info.loop_exit)))
+}
+
+/// Collapses single-iteration and loop-summarized must-writes across all threads of cluster 0 into
+/// 3D `AffineSpan`s, merging thread-strided and thread-contiguous fixed-trip loops into exact
+/// contiguous footprints when consecutive iterations meet or overlap across the merged cluster body.
+fn collapse_must_writes(spans: &[LoopSpan]) -> Vec<AffineSpan> {
+    let mut out = Vec::new();
+    let mut grouped: BTreeMap<LoopGroupKey, Vec<(i128, i128)>> = BTreeMap::new();
+    for s in spans {
+        if s.trip <= 1 || s.k_stride == 0 {
+            out.push(AffineSpan { base: s.base, width: s.width, coeff: s.coeff });
+        } else {
+            grouped
+                .entry((s.coeff, s.k_stride, s.trip))
+                .or_default()
+                .push((s.base, s.base + s.width));
+        }
+    }
+    for ((coeff, k_stride, trip), mut intervals) in grouped {
+        intervals.sort_unstable_by_key(|&(lo, _)| lo);
+        let mut merged: Vec<(i128, i128)> = Vec::new();
+        for (lo, hi) in intervals {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        let step_abs = k_stride.abs();
+        for (r_lo, r_hi) in merged {
+            let w = r_hi - r_lo;
+            if step_abs <= w
+                && let Some(span) = k_stride.checked_mul(trip - 1)
+                && let Some(lo) = r_lo.checked_add(span.min(0))
+                && let Some(hi) = r_hi.checked_add(span.max(0))
+            {
+                out.push(AffineSpan { base: lo, width: hi - lo, coeff });
+            }
+        }
+    }
+    out
 }
 
 /// Checks that every possible read of a multi-cluster writable scratch stays inside the reading
@@ -880,7 +1798,14 @@ pub(crate) fn verify_affine_scratch_coverage(
         may_reads: HashMap::new(),
         max_aligns: HashMap::new(),
     };
-    let mut must_writes: ScratchSpans = HashMap::new();
+    let mut must_writes: LoopScratchSpans = HashMap::new();
+    let max_idx4 = [max_idx[0], max_idx[1], max_idx[2], 0];
+    let mut backedge_headers: HashSet<usize> = HashSet::new();
+    for (at, op) in program.ops.iter().enumerate() {
+        if matches!(&op.inst, PtxInst::Bra { .. }) && op.target <= at {
+            backedge_headers.insert(op.target);
+        }
+    }
 
     let threads: u32 = launch.block.iter().product();
     let mut local_ctas = Vec::new();
@@ -911,7 +1836,7 @@ pub(crate) fn verify_affine_scratch_coverage(
                     Constant::Special(special) => match *special {
                         SpecialReg::Ctaid(axis) => {
                             let a = axis.index();
-                            let mut coeff = [0i128; 3];
+                            let mut coeff = [0i128; 4];
                             coeff[a] = i128::from(launch.cluster[a]);
                             Sym::Affine { buf: None, base: i128::from(local_cta[a]), coeff }
                         }
@@ -932,10 +1857,16 @@ pub(crate) fn verify_affine_scratch_coverage(
                 };
             }
 
-            let mut thread_written: ScratchSpans = HashMap::new();
+            let mut thread_written: LoopScratchSpans = HashMap::new();
+            let mut header_entries: HashMap<usize, Vec<Sym>> = HashMap::new();
+            let mut from_backedge = false;
             let mut pc = 0usize;
             let mut steps = 0usize;
             while pc < program.ops.len() {
+                if backedge_headers.contains(&pc) && !from_backedge {
+                    header_entries.insert(pc, regs.clone());
+                }
+                from_backedge = false;
                 steps += 1;
                 if steps > MAX_STEPS {
                     return Err("symbolic affine scratch audit exceeded step limit".into());
@@ -961,51 +1892,19 @@ pub(crate) fn verify_affine_scratch_coverage(
                             break;
                         }
                         PtxInst::Bra { .. } if op.target > pc && region_reconverges(program, pc, op.target) => {
-                            let mut branch_regs = regs.clone();
-                            let mut pending_forgets: Vec<(usize, Range<usize>)> = Vec::new();
-                            for inner_pc in pc + 1..op.target {
-                                for (join, range) in &pending_forgets {
-                                    if *join == inner_pc {
-                                        for op_in in &program.ops[range.clone()] {
-                                            for &def in &op_in.defs {
-                                                branch_regs[def as usize] = Sym::Unknown;
-                                            }
-                                        }
-                                    }
-                                }
-                                let inner = &program.ops[inner_pc];
-                                if let Some(acc) = classify_global_access(&inner.inst, &branch_regs) {
-                                    ctx.check_access(
-                                        acc,
-                                        &branch_regs,
-                                        &thread_written,
-                                        &program.text(inner_pc),
-                                    )?;
-                                }
-                                if matches!(&inner.inst, PtxInst::Bra { .. }) {
-                                    if inner.guard.is_none() {
-                                        for op_in in &program.ops[pc + 1..inner_pc] {
-                                            for &def in &op_in.defs {
-                                                branch_regs[def as usize] = Sym::Unknown;
-                                            }
-                                        }
-                                        pending_forgets.push((inner.target, pc + 1..inner.target));
-                                    } else {
-                                        pending_forgets.push((inner.target, inner_pc + 1..inner.target));
-                                    }
-                                } else if inner.guard.is_none() {
-                                    eval_data_op(inner, &mut branch_regs, launch, fixed_params, max_idx);
-                                } else {
-                                    for &def in &inner.defs {
-                                        branch_regs[def as usize] = Sym::Unknown;
-                                    }
-                                }
-                            }
-                            for inner in &program.ops[pc + 1..op.target] {
-                                for &def in &inner.defs {
-                                    regs[def as usize] = Sym::Unknown;
-                                }
-                            }
+                            let mut diamond_batch = AccessBatch::default();
+                            eval_unknown_diamond(
+                                program,
+                                pc,
+                                op.target,
+                                &mut regs,
+                                0,
+                                &ctx,
+                                &thread_written,
+                                fixed_params,
+                                &mut diamond_batch,
+                            )?;
+                            diamond_batch.merge_into(&mut ctx, &mut must_writes, &mut thread_written);
                             pc = op.target;
                         }
                         PtxInst::Bra { .. } => {
@@ -1029,6 +1928,27 @@ pub(crate) fn verify_affine_scratch_coverage(
                     },
                     GuardState::True => match &op.inst {
                         PtxInst::Ret => break,
+                        PtxInst::Bra { .. } if op.target <= pc => {
+                            if let Some(regs_0) = header_entries.remove(&op.target)
+                                && let Some((post_regs, exit_pc)) = try_summarize_fixed_loop(
+                                    program,
+                                    op.target,
+                                    pc,
+                                    &regs_0,
+                                    &regs,
+                                    &mut ctx,
+                                    &mut must_writes,
+                                    &mut thread_written,
+                                    fixed_params,
+                                )?
+                            {
+                                regs = post_regs;
+                                pc = exit_pc;
+                                continue;
+                            }
+                            from_backedge = true;
+                            pc = op.target;
+                        }
                         PtxInst::Bra { .. } => pc = op.target,
                         _ => {
                             if let Some(acc) = classify_global_access(&op.inst, &regs)
@@ -1044,7 +1964,7 @@ pub(crate) fn verify_affine_scratch_coverage(
                                 must_writes.entry(b).or_default().push(span);
                                 thread_written.entry(b).or_default().push(span);
                             }
-                            eval_data_op(op, &mut regs, launch, fixed_params, max_idx);
+                            eval_data_op(op, &mut regs, launch, fixed_params, max_idx4);
                             pc += 1;
                         }
                     },
@@ -1059,14 +1979,15 @@ pub(crate) fn verify_affine_scratch_coverage(
         let total_bytes = i128::from(launch.buffers[buf].bytes);
         let mut cluster_write_slab: Option<([i128; 3], i128, i128)> = None;
         if must_cover {
-            let Some(list) = must_writes.get(&buf) else {
+            let Some(raw_list) = must_writes.get(&buf) else {
                 return Err(format!(
                     "uninitialized producer scratch {s} has no unconditional wrap-free affine stores on grid {:?}",
                     launch.grid
                 ));
             };
+            let list = collapse_must_writes(raw_list);
             let mut by_stride: BTreeMap<[i128; 3], Vec<(i128, i128)>> = BTreeMap::new();
-            for span in list {
+            for span in &list {
                 by_stride.entry(span.coeff).or_default().push((span.base, span.base + span.width));
             }
             for (coeff, mut intervals) in by_stride {
@@ -1200,4 +2121,280 @@ pub(crate) fn verify_affine_scratch_coverage(
     }
 
     Ok(ctx.max_aligns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::inst::PtxBody;
+    use crate::codegen::machine::Buffer;
+
+    fn run_affine(
+        lines: &[&str],
+        grid: [u32; 3],
+        block: u32,
+        scratch_bytes: u64,
+        initialized: bool,
+        must_cover: bool,
+    ) -> Result<HashMap<usize, u32>, String> {
+        let body = PtxBody::from(lines.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        let stmts = body.stmts()?;
+        let program = Program::lower(stmts)?;
+        let launch = Launch {
+            grid,
+            block: [block, 1, 1],
+            cluster: [1, 1, 1],
+            smem_bytes: 0,
+            params: vec![
+                ("p_in".into(), ParamValue::Buffer { buffer: 0, offset: 0 }),
+                ("p_scratch".into(), ParamValue::Buffer { buffer: 1, offset: 0 }),
+            ],
+            shared_symbol: None,
+            buffers: vec![
+                Buffer {
+                    bytes: 65536,
+                    first: 0,
+                    words: None,
+                    word_bytes: 4,
+                    writable: false,
+                    initialized: true,
+                    is_scratch: false,
+                },
+                Buffer {
+                    bytes: scratch_bytes,
+                    first: 0,
+                    words: None,
+                    word_bytes: 4,
+                    writable: true,
+                    initialized,
+                    is_scratch: true,
+                },
+            ],
+            vector_reductions: false,
+            in_bounds: true,
+            track_scratch_races: false,
+            pending_tiles: Vec::new(),
+        };
+        let target = ScratchTarget {
+            scratch: 0,
+            buffer: 1,
+            must_cover,
+            abi_size_bound: None,
+        };
+        verify_affine_scratch_coverage(&program, &launch, &[target], &AffineScope::Concrete)
+    }
+
+    #[test]
+    fn fixed_trip_thread_strided_do_while_and_while_loops_summarize_beyond_step_budget() {
+        // 128 threads × 16B = 2048B per iteration × 6000 iterations = 12,288,000B per CTA;
+        // 4×2 = 8 CTAs => 98,304,000B total. Simulating 6000 iterations step-by-step per thread
+        // would blow past MAX_STEPS; inductive summarization proves it in O(body).
+        let trip: u64 = 6000;
+        let cta_bytes: u64 = 128 * 16 * trip;
+        let total_bytes: u64 = 8 * cta_bytes;
+
+        // Form B (bottom-tested do-while) with a data-dependent inner reconverging diamond.
+        let do_while = [
+            "ld.param.u64 %rd_in, [p_in];",
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_by, %ctaid.y;",
+            "mov.u32 %r_tid, %tid.x;",
+            "mul.lo.u32 %r_cta, %r_by, 4;",
+            "add.u32 %r_cta, %r_cta, %r_bx;",
+            "cvt.u64.u32 %rd_cta, %r_cta;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 12288000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_ptr, %rd_s, %rd_cta;",
+            "add.u64 %rd_ptr, %rd_ptr, %rd_t;",
+            "ld.global.f32 %f0, [%rd_in];",
+            "setp.gt.f32 %p_dyn, %f0, 0f00000000;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "mov.f32 %f1, 0f00000000;",
+            "@%p_dyn bra L_SKIP;",
+            "mov.f32 %f1, 0f3F800000;",
+            "L_SKIP:",
+            "st.global.v4.f32 [%rd_ptr], {%f1, %f1, %f1, %f1};",
+            "add.u64 %rd_ptr, %rd_ptr, 2048;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_cont, %r_i, 6000;",
+            "@%p_cont bra L_LOOP;",
+            "ret;",
+        ];
+        let aligns = run_affine(&do_while, [4, 2, 1], 128, total_bytes, false, true)
+            .expect("do-while 6000-trip loop must certify");
+        assert_eq!(aligns.get(&1), Some(&16));
+
+        // Form A (top-tested while) with 6000 iterations.
+        let while_loop = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_by, %ctaid.y;",
+            "mov.u32 %r_tid, %tid.x;",
+            "mul.lo.u32 %r_cta, %r_by, 4;",
+            "add.u32 %r_cta, %r_cta, %r_bx;",
+            "cvt.u64.u32 %rd_cta, %r_cta;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 12288000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_ptr, %rd_s, %rd_cta;",
+            "add.u64 %rd_ptr, %rd_ptr, %rd_t;",
+            "mov.f32 %f1, 0f3F800000;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "setp.ge.u32 %p_done, %r_i, 6000;",
+            "@%p_done bra L_DONE;",
+            "st.global.v4.f32 [%rd_ptr], {%f1, %f1, %f1, %f1};",
+            "add.u64 %rd_ptr, %rd_ptr, 2048;",
+            "add.u32 %r_i, %r_i, 1;",
+            "bra L_LOOP;",
+            "L_DONE:",
+            "ret;",
+        ];
+        let aligns_w = run_affine(&while_loop, [4, 2, 1], 128, total_bytes, false, true)
+            .expect("while 6000-trip loop must certify");
+        assert_eq!(aligns_w.get(&1), Some(&16));
+    }
+
+    #[test]
+    fn fixed_trip_loop_summary_rejects_late_oob_mutation_skip_misalign_and_uninit_read() {
+        let total_bytes: u64 = 4 * 32 * 16 * 1000;
+
+        // 1. OOB store triggered only on iteration i == 3.
+        let oob_at_3 = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_tid, %tid.x;",
+            "cvt.u64.u32 %rd_cta, %r_bx;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 512000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_ptr, %rd_s, %rd_cta;",
+            "add.u64 %rd_ptr, %rd_ptr, %rd_t;",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "st.global.v4.f32 [%rd_ptr], {%f0, %f0, %f0, %f0};",
+            "setp.eq.u32 %p_bad, %r_i, 3;",
+            "@%p_bad st.global.v4.f32 [%rd_s + 2048000], {%f0, %f0, %f0, %f0};",
+            "add.u64 %rd_ptr, %rd_ptr, 512;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 1000;",
+            "@%p_c bra L_LOOP;",
+            "ret;",
+        ];
+        assert!(run_affine(&oob_at_3, [4, 1, 1], 32, total_bytes, false, true).is_err());
+
+        // 2. Conditional mutation of loop-invariant offset at i == 3 caught by widening fixpoint.
+        let mutate_at_3 = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_tid, %tid.x;",
+            "cvt.u64.u32 %rd_cta, %r_bx;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 512000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_ptr, %rd_s, %rd_cta;",
+            "add.u64 %rd_ptr, %rd_ptr, %rd_t;",
+            "mov.u64 %rd_extra, 0;",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "setp.eq.u32 %p_bad, %r_i, 3;",
+            "@%p_bad mov.u64 %rd_extra, 2048000;",
+            "add.u64 %rd_dst, %rd_ptr, %rd_extra;",
+            "st.global.v4.f32 [%rd_dst], {%f0, %f0, %f0, %f0};",
+            "add.u64 %rd_ptr, %rd_ptr, 512;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 1000;",
+            "@%p_c bra L_LOOP;",
+            "ret;",
+        ];
+        assert!(run_affine(&mutate_at_3, [4, 1, 1], 32, total_bytes, false, true).is_err());
+
+        // 3. Skipping coverage store at i == 3 must fail must_cover.
+        let skip_at_3 = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_tid, %tid.x;",
+            "cvt.u64.u32 %rd_cta, %r_bx;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 512000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_ptr, %rd_s, %rd_cta;",
+            "add.u64 %rd_ptr, %rd_ptr, %rd_t;",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "setp.eq.u32 %p_skip, %r_i, 3;",
+            "@%p_skip bra L_SKIP;",
+            "st.global.v4.f32 [%rd_ptr], {%f0, %f0, %f0, %f0};",
+            "L_SKIP:",
+            "add.u64 %rd_ptr, %rd_ptr, 512;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 1000;",
+            "@%p_c bra L_LOOP;",
+            "ret;",
+        ];
+        assert!(run_affine(&skip_at_3, [4, 1, 1], 32, total_bytes, false, true).is_err());
+
+        // 4. Misaligned loop stride (+4 bytes on 16-byte v4.f32 store, aligned at k=0, misaligned at k=1).
+        let misalign = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "st.global.v4.f32 [%rd_s], {%f0, %f0, %f0, %f0};",
+            "add.u64 %rd_s, %rd_s, 4;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 100;",
+            "@%p_c bra L_LOOP;",
+            "ret;",
+        ];
+        assert!(run_affine(&misalign, [1, 1, 1], 1, 4096, true, false).is_err());
+
+        // 5. Read-before-write inside loop on uninitialized scratch must fail.
+        let uninit_read = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_tid, %tid.x;",
+            "cvt.u64.u32 %rd_cta, %r_bx;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 512000;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_ptr, %rd_s, %rd_cta;",
+            "add.u64 %rd_ptr, %rd_ptr, %rd_t;",
+            "mov.u32 %r_i, 0;",
+            "L_LOOP:",
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_ptr];",
+            "st.global.v4.f32 [%rd_ptr], {%f0, %f1, %f2, %f3};",
+            "add.u64 %rd_ptr, %rd_ptr, 512;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_c, %r_i, 1000;",
+            "@%p_c bra L_LOOP;",
+            "ret;",
+        ];
+        assert!(run_affine(&uninit_read, [4, 1, 1], 32, total_bytes, false, true).is_err());
+
+        // 6. Valid non-inductive periodic offset (`(i & 1) * 16`) must fall back cleanly without false OOB.
+        let valid_periodic = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u32 %r_i, 0;",
+            "mov.u32 %r_slot, 0;",
+            "L_LOOP:",
+            "cvt.u64.u32 %rd_off, %r_slot;",
+            "add.u64 %rd_ptr, %rd_s, %rd_off;",
+            "st.global.v4.f32 [%rd_ptr], {%f0, %f0, %f0, %f0};",
+            "add.u32 %r_i, %r_i, 1;",
+            "and.b32 %r_slot, %r_i, 1;",
+            "shl.b32 %r_slot, %r_slot, 4;",
+            "setp.lt.u32 %p_c, %r_i, 16;",
+            "@%p_c bra L_LOOP;",
+            "ret;",
+        ];
+        assert!(run_affine(&valid_periodic, [1, 1, 1], 1, 32, false, true).is_ok());
+    }
 }
