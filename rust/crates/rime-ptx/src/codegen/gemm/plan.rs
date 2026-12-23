@@ -1749,6 +1749,11 @@ pub fn gemv_rows(req: GemmPlanRequest, block_k: u32) -> u32 {
     }
 }
 
+/// Whether a vector product's block multiplies `rows` rows: 1, 16 or 32, and those asked for where any are.
+pub const fn gemv_rows_hold(req: GemmPlanRequest, rows: u32) -> bool {
+    (rows == 1 || rows == 16 || rows == 32) && (req.requested_tile_m == 0 || req.requested_tile_m == rows)
+}
+
 /// Columns of a vector product's block: 16 on the FMA lanes; on the tensor cores four m16n8 fragments a warp, or two
 /// of a gated pair's gates beside their two of its ups.
 pub const fn gemv_tile_n(rows: u32, paired: bool) -> u32 {
@@ -1795,7 +1800,9 @@ fn plan_splitk_gemv(
     let out_n = if paired { req.n / 2 } else { req.n };
     let block_k = if req.requested_tile_k > 0 {
         req.requested_tile_k
-    } else if gemv_rows(req, 64) > 1 || paired {
+    } else if paired {
+        64
+    } else if gemv_rows(req, 64) > 1 {
         64
     } else {
         128
@@ -1809,7 +1816,7 @@ fn plan_splitk_gemv(
     }
     // A merge brings together the parts of the vector product it follows, so it plans that product's blocks.
     let rows = gemv_rows(req, block_k);
-    if (rows != 1 && rows != 16 && rows != 32) || (req.requested_tile_m > 0 && rows != req.requested_tile_m) {
+    if !gemv_rows_hold(req, rows) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let tile_n = gemv_tile_n(rows, paired);
