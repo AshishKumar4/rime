@@ -3815,6 +3815,55 @@ fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
     }
 }
 
+/// A grouped `mma.sync` kernel gradient's 128-row step of blockwise FP8 (`StepScales1x128`) added into its sums: each
+/// accumulator (an `m16n8` atom's: rows `g`, `g + 8` of its warp's from `%r_nbase`, columns `2t`, `2t + 1` from
+/// `%r_kbase`) times its row's scale of the step (`sfa[step][row]`, `[M / 128, N]`) and its column's
+/// (`sfb[step][col]`, `[M / 128, K]`), the step the one holding the stage's first row (`%r_t / 128`); rows past N and
+/// columns past K add nothing.
+fn emit_promote_tgmm_mma_sync_step(body: &mut Vec<String>, (m_atoms, n_atoms): (u32, u32), (warp_m, warp_n): (u32, u32)) {
+    body.push("shr.u32 %r_step, %r_t, 7;".into());
+    body.push("and.b32 %r_ln, %r_tid, 31;".into());
+    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+    body.push("and.b32 %r_pr, %r_ln, 3;".into());
+    body.push("shl.b32 %r_pr, %r_pr, 1;".into());
+    body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, %r_grp;"));
+    body.push("add.u32 %r_rbase, %r_nbase, %r_rbase;".into());
+    body.push(format!("mad.lo.u32 %r_cbase, %r_wni, {warp_n}, %r_pr;"));
+    body.push("add.u32 %r_cbase, %r_kbase, %r_cbase;".into());
+    for (base, extent, at) in [("%rd_sfa", "%r_N", "%rd_sfa_s"), ("%rd_sfb", "%r_K", "%rd_sfb_k")] {
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_step, {extent};"));
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push(format!("add.u64 {at}, {base}, %rd_ep_off;"));
+    }
+    // The scale at `index` of the step's `[extent]` scales at `at`, zero past the extent.
+    let scale = |body: &mut Vec<String>, reg: &str, index: &str, extent: &str, at: &str, label: String| {
+        body.push(format!("mov.f32 {reg}, 0f00000000;"));
+        body.push(format!("setp.lt.u32 %p_m_ok, {index}, {extent};"));
+        body.push(format!("@!%p_m_ok bra {label};"));
+        body.push(format!("mul.wide.u32 %rd_ep_off, {index}, 4;"));
+        body.push(format!("add.u64 %rd_ep_ptr, {at}, %rd_ep_off;"));
+        body.push(format!("ld.global.f32 {reg}, [%rd_ep_ptr];"));
+        body.push(format!("{label}:"));
+    };
+    for mi in 0..m_atoms {
+        body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
+        body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
+        scale(body, "%f_rs0", "%r_gr0", "%r_N", "%rd_sfa_s", format!("L_PMR0_{mi}"));
+        scale(body, "%f_rs1", "%r_gr1", "%r_N", "%rd_sfa_s", format!("L_PMR1_{mi}"));
+        for ni in 0..n_atoms {
+            body.push(format!("add.u32 %r_gcol, %r_cbase, {};", ni * 8));
+            scale(body, "%f_cs0", "%r_gcol", "%r_K", "%rd_sfb_k", format!("L_PMC0_{mi}_{ni}"));
+            body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+            scale(body, "%f_cs1", "%r_gcol", "%r_K", "%rd_sfb_k", format!("L_PMC1_{mi}_{ni}"));
+            let fb = (mi * n_atoms + ni) * 4;
+            for (reg, row, col) in [(fb, "%f_rs0", "%f_cs0"), (fb + 1, "%f_rs0", "%f_cs1"), (fb + 2, "%f_rs1", "%f_cs0"), (fb + 3, "%f_rs1", "%f_cs1")] {
+                body.push(format!("mul.f32 %f_sc, {row}, {col};"));
+                body.push(format!("fma.rn.f32 %f_s{reg}, %f{reg}, %f_sc, %f_s{reg};"));
+            }
+        }
+    }
+}
+
 fn build_tgmm_mma_sync(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -3911,15 +3960,28 @@ fn build_tgmm_mma_sync(
     body.push("shl.b32 %r_l1, %r_l1, 1;".into());
     body.push(format!("mad.lo.u32 %r_lb, %r_l0, {row_bytes}, %r_l1;"));
 
+    // Blockwise FP8 (`StepScales1x128`): each 128-row step's products summed apart, then added into `%f_s*` times
+    // its output rows' and columns' scales (`emit_promote_tgmm_mma_sync_step`).
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    if has_step_scales {
+        for name in ["sfa", "sfb"] {
+            body.push(format!("ld.param.u64 %rd_{name}, [p_{name}];"));
+            body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
+        }
+    }
     body.push("mov.u32 %r_tile_idx, %r_cx;".into());
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("L_TILE_LOOP:".into());
     body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
     body.push("@%p_tdone bra L_EXIT;".into());
-    emit_tgmm_tile_header(&mut body, tile_m, tile_n, splits, 1, 0);
+    // A step-scaled product's parts of a group's rows are whole steps, so no stage spans two.
+    emit_tgmm_tile_header(&mut body, tile_m, tile_n, splits, if has_step_scales { 128 } else { 1 }, 0);
 
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+        if has_step_scales {
+            body.push(format!("mov.f32 %f_s{fi}, 0f00000000;"));
+        }
     }
     body.push("mov.u32 %r_did_k, 0;".into());
     body.push("mov.u32 %r_t, %r_sstart;".into());
@@ -3943,6 +4005,11 @@ fn build_tgmm_mma_sync(
         "%r_kbase",
     );
     body.push("bar.sync 0;".into());
+    if has_step_scales {
+        for fi in 0..n_acc_regs {
+            body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+        }
+    }
 
     for ks in 0..k_subtiles {
         let sub_off = ks * k_sub_stride_bytes;
@@ -3973,6 +4040,9 @@ fn build_tgmm_mma_sync(
             }
         }
     }
+    if has_step_scales {
+        emit_promote_tgmm_mma_sync_step(&mut body, (m_atoms, n_atoms), (warp_m, warp_n));
+    }
     body.push("bar.sync 0;".into());
     body.push("mov.u32 %r_did_k, 1;".into());
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
@@ -3982,6 +4052,11 @@ fn build_tgmm_mma_sync(
     body.push("bra L_T_LOOP;".into());
 
     body.push("L_EPILOGUE:".into());
+    if has_step_scales {
+        for fi in 0..n_acc_regs {
+            body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
+        }
+    }
     if splits > 1 {
         body.push("setp.eq.u32 %p_kdone, %r_did_k, 0;".into());
         body.push("@%p_kdone bra L_SKIP_EPILOGUE;".into());
@@ -4090,6 +4165,19 @@ fn build_tgmm_mma_sync(
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp"]),
     ];
+    let reg_decls = if has_step_scales {
+        let mut decls = reg_decls;
+        decls.extend([
+            PtxRegDecl::bank(PtxType::F32, "%f_s", n_acc_regs),
+            PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs0", "%f_cs1", "%f_sc"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfa_s", "%rd_sfb_k"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_step"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+        ]);
+        decls
+    } else {
+        reg_decls
+    };
 
     PtxKernel {
         name: kernel_name,
@@ -4157,10 +4245,10 @@ pub fn plan_grouped_tgmm_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    // Blockwise FP8's kernel gradient promotes its steps on Hopper's consumer (`emit_promote_tgmm_step`); the
-    // other families' are 19717's remaining part.
+    // Blockwise FP8's kernel gradient promotes its steps on Hopper's consumer (`emit_promote_tgmm_step`) and the
+    // `mma.sync` warps (`emit_promote_tgmm_mma_sync_step`); tcgen05's is 19717's remaining part.
     if matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
-        && !matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }

@@ -8040,7 +8040,7 @@ mod tests {
     }
 
     #[test]
-    fn a_grouped_kernel_gradient_promotes_blockwise_fp8_steps_on_hopper_behavioral_ptx_eval() {
+    fn a_grouped_kernel_gradient_promotes_blockwise_fp8_steps_on_hopper_and_ada_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
@@ -8051,81 +8051,83 @@ mod tests {
         let base = base_stage4_req();
         let (m_tok, n, k, groups) = (384u32, 16u32, 24u32, 2u32);
         let steps = (m_tok / 128) as usize;
-        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        facts.multiprocessors = 2;
-        let kernel = emit_grouped_tgmm_ptx_with_facts(
-            GroupedGemmSpec {
-                target_sm: TargetSm::Sm90a,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedTgmm,
-                    dtype: MmaDType::F8E4M3,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::StepScales1x128,
-                    gather_mode: GemmGatherMode::None,
-                    m: m_tok,
-                    n,
-                    k,
-                    groups,
-                    uses_pdl: false,
-                    ..base
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm89] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let kernel = emit_grouped_tgmm_ptx_with_facts(
+                GroupedGemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedTgmm,
+                        dtype: MmaDType::F8E4M3,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::StepScales1x128,
+                        gather_mode: GemmGatherMode::None,
+                        m: m_tok,
+                        n,
+                        k,
+                        groups,
+                        uses_pdl: false,
+                        ..base
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
                 },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            },
-            facts,
-        )
-        .unwrap();
-        let grid_x = match kernel.formal_abi.grid_rules[0] {
-            GridDimRule::Fixed(count) => count,
-            _ => 1,
-        };
-        let dy: Vec<u8> = (0..(m_tok * n) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 3 + 1) % 7) as f32 - 3.0)).collect();
-        let x: Vec<u8> = (0..(m_tok * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 5 + 2) % 9) as f32 - 4.0)).collect();
-        let sfa: Vec<f32> = (0..steps * n as usize).map(|i| 0.25 + (i % 7) as f32 * 0.125).collect();
-        let sfb: Vec<f32> = (0..steps * k as usize).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
-        // Group 0 holds one step, group 1 two.
-        let bounds = [0u32, 128, 384];
-        let offsets: Vec<u8> = bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let res = run_ptx_grid(
-            &kernel.ptx_text,
-            [grid_x, 1],
-            kernel.threads_per_block,
-            kernel.smem_bytes,
-            &[
-                ("p_dy", ParamVal::Buf(0)),
-                ("p_x", ParamVal::Buf(1)),
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_dw", ParamVal::Buf(3)),
-                ("p_groups", ParamVal::U32(groups)),
-                ("p_n", ParamVal::U32(n)),
-                ("p_k", ParamVal::U32(k)),
-                ("p_m_tok", ParamVal::U32(m_tok)),
-                ("p_m_src", ParamVal::U32(m_tok)),
-                ("p_sfa", ParamVal::Buf(4)),
-                ("p_sfb", ParamVal::Buf(5)),
-            ],
-            vec![dy.clone(), x.clone(), offsets, f32_bytes(&vec![0.0; (groups * n * k) as usize]), f32_bytes(&sfa), f32_bytes(&sfb)],
-        );
-        let dw = read_f32s(&res.buffers[3]);
-        for g in 0..groups as usize {
-            for r in 0..n as usize {
-                for c in 0..k as usize {
-                    let want: f64 = (bounds[g] as usize / 128..bounds[g + 1] as usize / 128)
-                        .map(|step| {
-                            let sum: f64 = (step * 128..(step + 1) * 128)
-                                .map(|t| {
-                                    f64::from(e4m3fn_to_f32(dy[t * n as usize + r]))
-                                        * f64::from(e4m3fn_to_f32(x[t * k as usize + c]))
-                                })
-                                .sum();
-                            sum * f64::from(sfa[step * n as usize + r]) * f64::from(sfb[step * k as usize + c])
-                        })
-                        .sum();
-                    let got = f64::from(dw[(g * n as usize + r) * k as usize + c]);
-                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "g={g} ({r}, {c}): {got} != {want}");
+                facts,
+            )
+            .unwrap();
+            let grid_x = match kernel.formal_abi.grid_rules[0] {
+                GridDimRule::Fixed(count) => count,
+                _ => 1,
+            };
+            let dy: Vec<u8> = (0..(m_tok * n) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 3 + 1) % 7) as f32 - 3.0)).collect();
+            let x: Vec<u8> = (0..(m_tok * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 5 + 2) % 9) as f32 - 4.0)).collect();
+            let sfa: Vec<f32> = (0..steps * n as usize).map(|i| 0.25 + (i % 7) as f32 * 0.125).collect();
+            let sfb: Vec<f32> = (0..steps * k as usize).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
+            // Group 0 holds one step, group 1 two.
+            let bounds = [0u32, 128, 384];
+            let offsets: Vec<u8> = bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid_x, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("p_dy", ParamVal::Buf(0)),
+                    ("p_x", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_dw", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups)),
+                    ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)),
+                    ("p_m_tok", ParamVal::U32(m_tok)),
+                    ("p_m_src", ParamVal::U32(m_tok)),
+                    ("p_sfa", ParamVal::Buf(4)),
+                    ("p_sfb", ParamVal::Buf(5)),
+                ],
+                vec![dy.clone(), x.clone(), offsets, f32_bytes(&vec![0.0; (groups * n * k) as usize]), f32_bytes(&sfa), f32_bytes(&sfb)],
+            );
+            let dw = read_f32s(&res.buffers[3]);
+            for g in 0..groups as usize {
+                for r in 0..n as usize {
+                    for c in 0..k as usize {
+                        let want: f64 = (bounds[g] as usize / 128..bounds[g + 1] as usize / 128)
+                            .map(|step| {
+                                let sum: f64 = (step * 128..(step + 1) * 128)
+                                    .map(|t| {
+                                        f64::from(e4m3fn_to_f32(dy[t * n as usize + r]))
+                                            * f64::from(e4m3fn_to_f32(x[t * k as usize + c]))
+                                    })
+                                    .sum();
+                                sum * f64::from(sfa[step * n as usize + r]) * f64::from(sfb[step * k as usize + c])
+                            })
+                            .sum();
+                        let got = f64::from(dw[(g * n as usize + r) * k as usize + c]);
+                        assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{target_sm:?} g={g} ({r}, {c}): {got} != {want}");
+                    }
                 }
             }
         }
