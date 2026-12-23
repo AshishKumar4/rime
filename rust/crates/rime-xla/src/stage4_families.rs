@@ -1912,7 +1912,10 @@ fn decode_on_forward(
     let head_major = attrs.take_bool("kv_head_major_pages", false)?;
     let sources = attrs.take_bool("sources", false)?;
     let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
-    let requested_splits = if direct { 1 } else { attrs.take_u32("requested_splits", 0)? };
+    // A split call's count of parts, and the keys it plans them over (`seq_kv`, the cache's capacity where 0); each part's
+    // keys follow at run time from the row's own.
+    let (requested_splits, planned_keys) =
+        if direct { (1, 0) } else { (attrs.take_u32("requested_splits", 0)?, attrs.take_u32("seq_kv", 0)?) };
     if let Some(form) = attrs.take_str("kv_scales")? {
         return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
     }
@@ -1982,10 +1985,14 @@ fn decode_on_forward(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
+    let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
     // head's.
     let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && dims(gate_at).and_then(<[u64]>::last) == Some(&1), ..gate });
-    let tables_at = req.operands.len() - prologue_operands(&surface) + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
+    let Some(prologue_at) = req.operands.len().checked_sub(prologue_operands(&surface)) else {
+        return Ok(Err(format!("{name} takes its query prologue's operands last")));
+    };
+    let tables_at = prologue_at + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue {
         rope: prologue.rope.map(|rope| Rope {
             rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },

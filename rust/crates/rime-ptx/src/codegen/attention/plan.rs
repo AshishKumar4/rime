@@ -257,6 +257,10 @@ fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError
     if matches!(req.kind, AttentionScheduleKind::DecodeDirect) && req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
+    // A split call's sinks join at its merge, which folds them after the parts.
+    if matches!(req.kind, AttentionScheduleKind::DecodeSplitKv) && req.has_sinks {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
     if req.requested_block_q > 0 && req.requested_block_q != req.seq_q {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
@@ -569,7 +573,12 @@ fn plan_decode_forward(
     if req.has_doc_ids || parts_of_direct {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    let rows = decode_rows(facts.family, gqa_ratio, req.seq_q);
+    // A split call's sinks join at its merge, which folds them after the parts.
+    if !direct && req.has_sinks {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    // The tile's rows: those asked for (the tile picker takes them or refuses), else the family's for these heads.
+    let rows = if req.requested_block_q > 0 { req.requested_block_q } else { decode_rows(facts.family, gqa_ratio, req.seq_q) };
     let packed = decode_packed_heads(gqa_ratio, rows);
     // A cache's queries sit at the ends of their rows' keys, so that no window walks one tile (`output_over_scores`):
     // the tile's resources are those of a walk over every key.
@@ -623,6 +632,57 @@ fn plan_decode_forward(
         kv_splits,
         page_size: req.page_size,
         swizzle: derive_gemm_swizzle(facts.family, req.dtype, req.head_dim),
+    })
+}
+
+/// The merge of a split on the prefill forward (`plan_decode_forward`): of its `splits` parts alone, whatever tiles the
+/// split took. It walks no keys (a tile of one), and its grid is the queries and the rows' heads.
+fn plan_decode_merge(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    gqa_ratio: u32,
+    splits: u32,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    if req.has_doc_ids {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.seq_q > CUDA_MAX_GRID_YZ || (req.batch as u64) * (req.num_q_heads as u64) > CUDA_MAX_GRID_X as u64 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    // The kernel multiplies the FP32 bytes of a row in all its splits in 32 bits.
+    if (splits as u64 * 4).saturating_mul(req.value_dim as u64) > u32::MAX as u64 {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let smem_bytes = match decode_merge_smem_bytes(splits) {
+        Some(bytes) => bytes,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if smem_bytes > facts.max_smem_bytes {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let threads_per_block: u32 = 128;
+    if threads_per_block > facts.max_threads_per_block {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q: req.seq_q,
+        block_kv: 1,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: gqa_ratio > 1,
+        gqa_group_tile: 1,
+        uses_tensor_core: false,
+        stages: 1,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block,
+        smem_bytes,
+        tmem_columns: 0,
+        kv_splits: splits,
+        page_size: req.page_size,
+        swizzle: SwizzleMode::None,
     })
 }
 
@@ -1766,12 +1826,12 @@ pub fn derive_attention_plan(
                 plan_attention_decode(req, facts, gqa_ratio)
             }
         }
-        // The merge of the parts the split it follows plans.
+        // The merge of the parts the split it follows plans: on the forward, of their count alone.
         AttentionScheduleKind::DecodeMerge => {
             if on_forward {
-                let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..req };
+                let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, has_sinks: false, ..req };
                 let parts = plan_decode_forward(split, facts, gqa_ratio)?;
-                plan_attention_decode(AttentionPlanRequest { requested_splits: parts.kv_splits, ..req }, facts, gqa_ratio)
+                plan_decode_merge(req, facts, gqa_ratio, parts.kv_splits)
             } else {
                 plan_attention_decode(req, facts, gqa_ratio)
             }

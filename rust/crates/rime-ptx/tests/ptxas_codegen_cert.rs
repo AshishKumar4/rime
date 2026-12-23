@@ -2866,7 +2866,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             page_size: 16,
             mask: AttentionMask::SlidingWindow { window_size: 4096 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: pdl,
@@ -2884,7 +2884,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
         })
         .unwrap();
         check_clean_cubin(
-            "attn_s4_decode_split_paged_sink_cap",
+            "attn_s4_decode_split_paged_cap",
             &sp,
             sm,
             &sp.module.kernels[0].name,
@@ -2929,6 +2929,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..base_req
             },
         })
@@ -2980,6 +2981,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..base_req
             },
         })
@@ -3039,7 +3041,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             page_size: 16,
             mask: AttentionMask::Causal,
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: true,
@@ -3074,6 +3076,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 128,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..mla576_req
             },
         })
