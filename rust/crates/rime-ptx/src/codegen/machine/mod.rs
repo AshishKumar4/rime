@@ -663,6 +663,19 @@ impl<'a> Program<'a> {
         self.stmts[self.ops[pc].stmt].to_string()
     }
 
+    /// The instruction at `pc` with the label it follows, which tells apart instructions of the same text.
+    pub(crate) fn place(&self, pc: usize) -> String {
+        let stmt = self.ops[pc].stmt;
+        let label = self.stmts[..stmt].iter().rev().find_map(|stmt| match stmt {
+            PtxStmt::Label(name) => Some(name.as_str()),
+            PtxStmt::Op { .. } => None,
+        });
+        match label {
+            Some(label) => format!("`{}` after `{label}`", self.text(pc)),
+            None => format!("`{}`", self.text(pc)),
+        }
+    }
+
     /// Whether an unknown value came from global memory.
     fn is_loaded(&self, val: Val) -> bool {
         let by = (!val.is_known() && val.by != NOTHING).then(|| &self.ops[val.by as usize - 1].inst);

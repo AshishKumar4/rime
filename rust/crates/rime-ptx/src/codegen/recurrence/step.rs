@@ -2191,15 +2191,7 @@ fn emit_salted_bf16_to_uh0(body: &mut Vec<String>, state_f32: &str, key_f32: &st
     body.push("mul.lo.u32 %r_sb1, %r_sb1, 0x9E3779B1;".into());
     body.push("mad.lo.u32 %r_sb1, %r_sb2, 0x85EBCA77, %r_sb1;".into());
     body.push("xor.b32 %r_sb1, %r_sb0, %r_sb1;".into());
-    // `fmix32`:
-    body.push("shr.u32 %r_sb2, %r_sb1, 16;".into());
-    body.push("xor.b32 %r_sb1, %r_sb1, %r_sb2;".into());
-    body.push("mul.lo.u32 %r_sb1, %r_sb1, 0x85EBCA6B;".into());
-    body.push("shr.u32 %r_sb2, %r_sb1, 13;".into());
-    body.push("xor.b32 %r_sb1, %r_sb1, %r_sb2;".into());
-    body.push("mul.lo.u32 %r_sb1, %r_sb1, 0xC2B2AE35;".into());
-    body.push("shr.u32 %r_sb2, %r_sb1, 16;".into());
-    body.push("xor.b32 %r_sb1, %r_sb1, %r_sb2;".into());
+    crate::codegen::emit_fmix32(body, "%r_sb1", "%r_sb2");
     // Add low 16 noise bits to finite `state_f32` (exponent < 255), fall back to `cvt.rn.bf16.f32`
     // for non-finite values so Inf/NaN never wrap.
     body.push("and.b32 %r_sb2, %r_sb0, 0x7F800000;".into());
