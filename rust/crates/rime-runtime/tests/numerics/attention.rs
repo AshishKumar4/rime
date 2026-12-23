@@ -915,7 +915,13 @@ fn attention_takes_its_whole_surface() {
         let rets: Vec<&Tensor> = [&output, &lse].into_iter().chain(fill.map(|_| &lse_tail)).collect();
         stream.run(forward.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
         assert_near(&format!("{what} outputs"), &values(&mut stream, &output), &laid(call, &out, call.value_width), 0.01);
-        assert_near(&format!("{what} sums"), &values(&mut stream, &lse), &sums, 1e-4);
+        // A row that sees no key sums the fill's logits, which f32 holds only to its rounding (the tail keeps the rest).
+        let (got_sums, sees_any) = (values(&mut stream, &lse), |(row, _, query): &(usize, usize, usize)| (0..call.keys).any(|key| sees(*row, *query, key)));
+        for (seeing, share) in [(true, 1e-4), (false, 1e-5)] {
+            let rows = iproduct(b, h, sq).zip(got_sums.iter().zip(&sums)).filter(|(at, _)| sees_any(at) == seeing);
+            let (got, want): (Vec<f32>, Vec<f64>) = rows.map(|(_, (got, want))| (*got, *want)).unzip();
+            assert_near(&format!("{what} sums of rows that see keys: {seeing}"), &got, &want, share);
+        }
 
         // Backward, from the forward's statistics, with the bias's gradients: of every operand on `[B, S, H, D]`, of
         // the queries alone on `[BH, S, D]`.
