@@ -23,33 +23,39 @@ pub(crate) mod staging;
 
 pub use gemv::{
     SplitKGemvSpec, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx, emit_splitk_gemv_ptx_with_facts,
+    emit_splitk_gemv_ptx, emit_splitk_gemv_ptx_with_facts, plan_splitk_gemv_merge_with_facts,
+    plan_splitk_gemv_with_facts,
 };
 pub use specialized::{
     BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx,
     emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx, emit_chained_gemm_ptx_with_facts,
-    emit_syrk_ptx, emit_syrk_ptx_with_facts,
+    emit_syrk_ptx, emit_syrk_ptx_with_facts, plan_batched_gemm_with_facts,
+    plan_chained_gemm_with_facts, plan_syrk_with_facts,
 };
 pub use epilogue::{
-    GemmEpilogueScales, derive_gemm_plan_for_layout, validate_gemm_round_pre_act,
+    GemmEpilogueScales, PlannedGemmKernel, derive_gemm_plan_for_layout, validate_gemm_round_pre_act,
 };
 pub use grouped::{
     GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
-    emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts,
+    emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts, plan_grouped_gmm_with_facts,
+    plan_grouped_tgmm_with_facts,
 };
 pub use hooks::{
     DerivedEpilogueVjp, GemmGateActivation, GemmHookKernelSpec, GemmHookOp, GemmPrologueOp,
     GemmVjpOp, derive_epilogue_vjp, emit_epilogue_hook_chain_f32, emit_epilogue_vjp_chain_f32,
-    emit_gelu_f32, emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx,
+    emit_gelu_f32, emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_ptx_with_facts,
+    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_hook_epilogue_vjp_ptx_with_facts,
     emit_prologue_hook_chain_f32, emit_round_to_io_f32, io_dtype_lossless_in,
+    plan_gemm_hook_epilogue_vjp_with_facts, plan_gemm_hook_epilogue_with_facts,
 };
 pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
-    emit_linear_ce_merge_ptx, emit_linear_ce_merge_ptx_with_facts,
+    emit_linear_ce_merge_ptx, emit_linear_ce_merge_ptx_with_facts, plan_linear_ce_fwd_with_facts,
+    plan_linear_ce_merge_with_facts,
 };
 pub use persistent::{
     Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
-    emit_stage4_gemm_ptx_with_facts,
+    emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_with_facts,
 };
 pub use plan::{
     GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
@@ -1757,6 +1763,7 @@ mod tests {
     use super::*;
     use crate::codegen::ir::PtxModule;
     use crate::codegen::legalize::NvidiaTargetFacts;
+    use crate::codegen::reduction::ReductionIoDType;
 
     #[test]
     fn emits_all_four_nvidia_families_cleanly() {
@@ -7977,6 +7984,345 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assert_planned_gemm_matches_emitted(
+        label: &str,
+        planned: &PlannedGemmKernel,
+        emitted: &GeneratedKernel,
+    ) {
+        assert_eq!(planned.isa_plan, emitted.plan, "{label} isa_plan mismatch");
+        assert_eq!(
+            planned.threads_per_block, emitted.threads_per_block,
+            "{label} threads_per_block mismatch"
+        );
+        assert_eq!(
+            planned.tmem_columns, emitted.tmem_columns,
+            "{label} tmem_columns mismatch"
+        );
+        let mut norm_emitted_abi = emitted.formal_abi.clone();
+        norm_emitted_abi.ptx_blake3 = [0u8; 32];
+        norm_emitted_abi.starts = Default::default();
+        assert_eq!(
+            planned.formal_abi, norm_emitted_abi,
+            "{label} formal_abi mismatch between emission-free plan and emitted kernel"
+        );
+    }
+
+    #[test]
+    fn planned_gemm_matches_emitted_abi_and_ptx_version_across_all_emitters() {
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+
+        let dense_spec = Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Bias,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 256,
+                n: 256,
+                k: 128,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "dense",
+            &plan_stage4_gemm_with_facts(dense_spec, facts).unwrap(),
+            &emit_stage4_gemm_ptx_with_facts(dense_spec, facts).unwrap(),
+        );
+
+        let gmm_spec = GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                groups: 4,
+                ..dense_spec.req
+            },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "grouped_gmm",
+            &plan_grouped_gmm_with_facts(gmm_spec, facts).unwrap(),
+            &emit_grouped_gmm_ptx_with_facts(gmm_spec, facts).unwrap(),
+        );
+
+        let tgmm_spec = GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                groups: 4,
+                requested_splits: 2,
+                ..dense_spec.req
+            },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "grouped_tgmm",
+            &plan_grouped_tgmm_with_facts(tgmm_spec, facts).unwrap(),
+            &emit_grouped_tgmm_ptx_with_facts(tgmm_spec, facts).unwrap(),
+        );
+
+        let gemv_spec = SplitKGemvSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                epilogue: GemmEpilogue::Plain,
+                m: 4,
+                n: 256,
+                k: 512,
+                persistent: false,
+                requested_splits: 2,
+                ..dense_spec.req
+            },
+            round_pre_act: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "splitk_gemv",
+            &plan_splitk_gemv_with_facts(gemv_spec, facts).unwrap(),
+            &emit_splitk_gemv_ptx_with_facts(gemv_spec, facts).unwrap(),
+        );
+        assert_planned_gemm_matches_emitted(
+            "splitk_gemv_merge",
+            &plan_splitk_gemv_merge_with_facts(gemv_spec, facts).unwrap(),
+            &emit_splitk_gemv_merge_ptx_with_facts(gemv_spec, facts).unwrap(),
+        );
+
+        let lce_fwd_spec = LinearCeSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::LinearCe,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                m: 128,
+                n: 256,
+                k: 128,
+                persistent: false,
+                ..dense_spec.req
+            },
+            round_logits: false,
+            emit_best: true,
+            keep_oob_logsumexp: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "linear_ce_fwd",
+            &plan_linear_ce_fwd_with_facts(lce_fwd_spec, facts).unwrap(),
+            &emit_linear_ce_fwd_ptx_with_facts(lce_fwd_spec, facts).unwrap(),
+        );
+
+        let lce_merge_spec = LinearCeSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::LinearCeMerge,
+                ..lce_fwd_spec.req
+            },
+            round_logits: false,
+            emit_best: true,
+            keep_oob_logsumexp: true,
+        };
+        assert_planned_gemm_matches_emitted(
+            "linear_ce_merge",
+            &plan_linear_ce_merge_with_facts(lce_merge_spec, facts).unwrap(),
+            &emit_linear_ce_merge_ptx_with_facts(lce_merge_spec, facts).unwrap(),
+        );
+
+        let syrk_spec = SyrkSpec {
+            target_sm: sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            m: 128,
+            k: 128,
+            accumulate: true,
+            uses_pdl: false,
+            requested_tile: 0,
+        };
+        assert_planned_gemm_matches_emitted(
+            "syrk",
+            &plan_syrk_with_facts(syrk_spec, facts).unwrap(),
+            &emit_syrk_ptx_with_facts(syrk_spec, facts).unwrap(),
+        );
+
+        let chained_spec = ChainedGemmSpec {
+            target_sm: sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            num_outputs: 2,
+            m: 128,
+            k: 128,
+            n_dims: [128, 128, 0],
+            has_bias: true,
+            uses_pdl: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "chained_gemm",
+            &plan_chained_gemm_with_facts(chained_spec, facts).unwrap(),
+            &emit_chained_gemm_ptx_with_facts(chained_spec, facts).unwrap(),
+        );
+
+        let batched_spec = BatchedGemmSpec {
+            target_sm: sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Bias,
+            batch: 4,
+            m: 128,
+            n: 128,
+            k: 128,
+            accumulate: true,
+            uses_pdl: false,
+            accurate: false,
+        };
+        assert_planned_gemm_matches_emitted(
+            "batched_gemm",
+            &plan_batched_gemm_with_facts(batched_spec, facts).unwrap(),
+            &emit_batched_gemm_ptx_with_facts(batched_spec, facts).unwrap(),
+        );
+
+        let hook_spec = GemmHookKernelSpec {
+            target_sm: sm,
+            ops: vec![
+                GemmHookOp::BiasCol { side_idx: 0 },
+                GemmHookOp::Silu,
+            ],
+            out_dtype: ReductionIoDType::Bf16,
+            cotangent_dtype: ReductionIoDType::Bf16,
+            num_sides: 1,
+            accurate: false,
+            uses_pdl: false,
+        };
+        let (hook_plan, _) = plan_gemm_hook_epilogue_with_facts(&hook_spec, facts).unwrap();
+        let (hook_emit, _) = emit_gemm_hook_epilogue_ptx_with_facts(&hook_spec, facts).unwrap();
+        assert_planned_gemm_matches_emitted("hook_epilogue", &hook_plan, &hook_emit);
+        let (vjp_plan, _) = plan_gemm_hook_epilogue_vjp_with_facts(&hook_spec, facts).unwrap();
+        let (vjp_emit, _) = emit_gemm_hook_epilogue_vjp_ptx_with_facts(&hook_spec, facts).unwrap();
+        assert_planned_gemm_matches_emitted("hook_epilogue_vjp", &vjp_plan, &vjp_emit);
+    }
+
+    #[test]
+    fn gemm_with_facts_rejects_mismatched_target_sm_and_preserves_narrowed_smem() {
+        let sm80_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let sm103_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        let dense_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm80,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 128,
+                n: 128,
+                k: 128,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: false,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 3,
+                requested_splits: 0,
+            },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        assert!(plan_stage4_gemm_with_facts(dense_spec, sm103_facts).is_err());
+        let ok = plan_stage4_gemm_with_facts(dense_spec, sm80_facts).unwrap();
+        let mut tight_sm80 = sm80_facts;
+        tight_sm80.max_smem_bytes = ok.formal_abi.smem_bytes.saturating_sub(1024);
+        assert!(plan_stage4_gemm_with_facts(dense_spec, tight_sm80).is_err());
+        assert!(emit_stage4_gemm_ptx_with_facts(dense_spec, tight_sm80).is_err());
+
+        // Narrowed `supports_fp8 = false` on Sm89 must steer WeightOnlyMxFp8 GEMV to software
+        // E4M3 unpack in both planning (PTX version) and emission.
+        let sm89_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let mut sm89_no_fp8 = sm89_facts;
+        sm89_no_fp8.supports_fp8 = false;
+        let gemv_spec = SplitKGemvSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+                gather_mode: GemmGatherMode::None,
+                m: 1,
+                n: 128,
+                k: 256,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: false,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+            },
+            round_pre_act: false,
+        };
+        let gemv_plan_fp8 = plan_splitk_gemv_with_facts(gemv_spec, sm89_facts).unwrap();
+        let gemv_plan_no_fp8 = plan_splitk_gemv_with_facts(gemv_spec, sm89_no_fp8).unwrap();
+        let gemv_emit_no_fp8 = emit_splitk_gemv_ptx_with_facts(gemv_spec, sm89_no_fp8).unwrap();
+        assert_planned_gemm_matches_emitted("gemv_sm89_no_fp8", &gemv_plan_no_fp8, &gemv_emit_no_fp8);
+        assert!(gemv_plan_no_fp8.isa_plan.ptx_version < gemv_plan_fp8.isa_plan.ptx_version);
+
+        // 252 BiasCol sides + acc0 + out + m + n = 256 params exceeds the 255-param ABI wire cap
+        // and must be rejected at plan time, not deferred to compile.
+        let too_many_sides = GemmHookKernelSpec {
+            target_sm: TargetSm::Sm103a,
+            ops: (0..252u8)
+                .map(|side_idx| GemmHookOp::BiasCol { side_idx })
+                .collect(),
+            out_dtype: ReductionIoDType::Bf16,
+            cotangent_dtype: ReductionIoDType::Bf16,
+            num_sides: 252,
+            accurate: false,
+            uses_pdl: false,
+        };
+        assert!(plan_gemm_hook_epilogue_with_facts(&too_many_sides, sm103_facts).is_err());
+        assert!(plan_gemm_hook_epilogue_vjp_with_facts(&too_many_sides, sm103_facts).is_err());
     }
 }
 

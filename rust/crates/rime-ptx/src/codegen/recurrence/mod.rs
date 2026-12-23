@@ -31,10 +31,13 @@ pub mod step;
 pub use chunk_bwd::{
     ChunkRecurrenceBwdSpec, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx,
-    emit_recurrence_chunk_bwd_wy_key_ptx_with_facts,
+    emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, plan_recurrence_chunk_bwd_dq_dh_with_facts,
+    plan_recurrence_chunk_bwd_wy_key_with_facts,
 };
 pub use conv1d::{
-    DepthwiseConv1dSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
+    DepthwiseConv1dSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_bwd_ptx_with_facts,
+    emit_depthwise_conv1d_fwd_ptx, emit_depthwise_conv1d_fwd_ptx_with_facts,
+    plan_depthwise_conv1d_bwd_with_facts, plan_depthwise_conv1d_fwd_with_facts,
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
@@ -48,10 +51,13 @@ pub use step::{
     RecurrenceStepSpec, emit_recurrence_bwd_ptx, emit_recurrence_bwd_ptx_with_facts,
     emit_recurrence_step_pool_ptx, emit_recurrence_step_pool_ptx_with_facts,
     emit_recurrence_step_ptx, emit_recurrence_step_ptx_with_facts,
+    plan_recurrence_bwd_with_facts, plan_recurrence_step_pool_with_facts,
+    plan_recurrence_step_staged_with_facts, plan_recurrence_step_with_facts,
 };
 
 use rime_facts::TargetSm;
 
+use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
@@ -62,8 +68,8 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
-    IsaLegalityError, IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for,
-    legalize_nvidia_request,
+    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
+    isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
     check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms, emit_tma_swizzle, target_supports_tma,
@@ -89,9 +95,69 @@ pub enum DecayKind {
     PerKeyDim,
 }
 
-pub use conv1d::{
-    emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
-};
+/// Emission-free ISA plan, launch geometry, and formal launch ABI shared by Stage 4 recurrence
+/// plan-only admission and compile-time PTX emission.
+#[derive(Debug, Clone)]
+pub struct PlannedRecurrenceKernel {
+    pub target_sm: TargetSm,
+    pub isa_plan: LegalizedIsaPlan,
+    pub launch_plan: Option<RecurrenceLaunchPlan>,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub formal_abi: FormalKernelAbi,
+    pub(crate) kernel_name: String,
+    pub(crate) params: Vec<PtxParam>,
+}
+
+/// Legalizes a Stage 4 recurrence ISA request against caller-supplied `facts`, enforcing
+/// `facts.target_sm == req.target_sm`.
+pub(crate) fn legalize_recurrence_request(
+    req: IsaRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<LegalizedIsaPlan, RecurrencePlanError> {
+    if facts.target_sm != req.target_sm {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    legalize_nvidia_request_with_facts(req, facts).map_err(RecurrencePlanError::Legalize)
+}
+
+/// Certifies an assembled recurrence kernel body using the [`PlannedRecurrenceKernel`] produced
+/// by its corresponding `plan_*_with_facts` planner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_planned_recurrence_kernel(
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+    planned: PlannedRecurrenceKernel,
+    min_cta_per_sm: u32,
+    extern_shared_sym: Option<String>,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    if facts.target_sm != planned.target_sm {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+    }
+    let kernel = PtxKernel {
+        name: planned.kernel_name,
+        params: planned.params,
+        directives: KernelDirectives {
+            reqntid: Some([planned.threads_per_block, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(min_cta_per_sm),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym,
+        reg_decls,
+        body: body.into(),
+    };
+    certify_kernel(
+        emitter,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
+}
 
 /// Unified Recurrence lowering specification shared across ALL NVIDIA generations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +277,39 @@ impl RecurrenceCodegenSpec {
     }
 }
 
-/// Legalizes `spec` through `legalize_nvidia_request` and emits native Recurrence PTX.
+/// Plans a chunked recurrence kernel against caller-supplied `facts` without emitting PTX or
+/// running `audit_protocol`.
+pub fn plan_recurrence_with_facts(
+    spec: &RecurrenceCodegenSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRecurrenceKernel, EmitError<RecurrencePlanError>> {
+    if facts.target_sm != spec.target_sm {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+    }
+    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
+        spec.to_isa_request().map_err(RecurrencePlanError::Legalize)?;
+    let isa_plan = legalize_recurrence_request(req, facts)?;
+    let formal_abi = build_recurrence_formal_abi(
+        spec,
+        isa_plan.family,
+        smem_bytes,
+        threads_per_block,
+        uses_tma,
+    )
+    .map_err(EmitError::<RecurrencePlanError>::Internal)?;
+    Ok(PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: None,
+        tmem_columns,
+        threads_per_block,
+        formal_abi,
+        kernel_name: spec.symbol.clone(),
+        params: Vec::new(),
+    })
+}
+
+/// Legalizes `spec` through `legalize_nvidia_request_with_facts` and emits native Recurrence PTX.
 pub fn emit_recurrence_ptx(
     spec: &RecurrenceCodegenSpec,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
@@ -224,32 +322,31 @@ pub fn emit_recurrence_ptx_with_facts(
     spec: &RecurrenceCodegenSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
-    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
-        spec.to_isa_request().map_err(RecurrencePlanError::Legalize)?;
-    let plan = legalize_nvidia_request(req).map_err(RecurrencePlanError::Legalize)?;
+    let planned = plan_recurrence_with_facts(spec, facts)?;
 
-    let kernel = match plan.family {
+    let kernel = match planned.isa_plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_blackwell_tcgen05_rec_kernel(spec, tmem_columns, threads_per_block)
+            build_blackwell_tcgen05_rec_kernel(spec, planned.tmem_columns, planned.threads_per_block)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => build_hopper_wgmma_rec_kernel(spec, threads_per_block),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_hopper_wgmma_rec_kernel(spec, planned.threads_per_block)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            build_mma_sync_rec_kernel(spec, threads_per_block, true)
+            build_mma_sync_rec_kernel(spec, planned.threads_per_block, true)
         }
         NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_mma_sync_rec_kernel(spec, threads_per_block, false)
+            build_mma_sync_rec_kernel(spec, planned.threads_per_block, false)
         }
     };
 
-    let formal_abi = build_recurrence_formal_abi(
-        spec,
-        plan.family,
-        smem_bytes,
-        threads_per_block,
-        uses_tma,
+    certify_kernel(
+        Emitter::Recurrence,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
     )
-    .map_err(EmitError::<RecurrencePlanError>::Internal)?;
-    certify_kernel(Emitter::Recurrence, facts, plan, tmem_columns, kernel, formal_abi)
 }
 
 fn build_recurrence_formal_abi(
@@ -5415,6 +5512,301 @@ mod tests {
             "upper-half FP4 3D TMA Gram term missing: got L[5,3]={}",
             out[5 * 128 + 3]
         );
+    }
+
+    fn assert_planned_matches_emitted(
+        label: &str,
+        planned: &PlannedRecurrenceKernel,
+        emitted: &GeneratedKernel,
+    ) {
+        assert_eq!(planned.isa_plan, emitted.plan, "{label} isa_plan mismatch");
+        assert_eq!(
+            planned.threads_per_block, emitted.threads_per_block,
+            "{label} threads_per_block mismatch"
+        );
+        assert_eq!(
+            planned.tmem_columns, emitted.tmem_columns,
+            "{label} tmem_columns mismatch"
+        );
+        let mut norm_emitted_abi = emitted.formal_abi.clone();
+        norm_emitted_abi.ptx_blake3 = [0u8; 32];
+        norm_emitted_abi.starts = Default::default();
+        assert_eq!(
+            planned.formal_abi, norm_emitted_abi,
+            "{label} formal_abi mismatch between emission-free plan and emitted kernel"
+        );
+    }
+
+    #[test]
+    fn planned_recurrence_matches_emitted_abi_and_ptx_version_across_all_emitters() {
+        use crate::codegen::recurrence::step::{ConvChannelOrder, RecurrenceStagedStepSpec};
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+
+        for stage in [
+            RecurrenceStage::IntraChunkSolve,
+            RecurrenceStage::InterChunkState,
+            RecurrenceStage::ChunkOutput,
+        ] {
+            let spec = RecurrenceCodegenSpec {
+                symbol: format!("rec_{stage:?}"),
+                target_sm: sm,
+                stage,
+                decay: DecayKind::PerHead,
+                delta_rule: true,
+                dtype: MmaDType::Bf16,
+                chunk_size: 64,
+                key_dim: 64,
+                value_block: 64,
+                stages: 2,
+                uses_pdl: false,
+                swizzle: SwizzleMode::B128,
+            };
+            let planned = plan_recurrence_with_facts(&spec, facts).unwrap();
+            let emitted = emit_recurrence_ptx_with_facts(&spec, facts).unwrap();
+            assert_planned_matches_emitted(&format!("chunked_{stage:?}"), &planned, &emitted);
+        }
+
+        let base_step_req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStep,
+            dtype: MmaDType::Bf16,
+            decay: DecayKind::PerHead,
+            delta_rule: true,
+            batch: 4,
+            seq_len: 1,
+            num_heads: 4,
+            key_dim: 64,
+            value_dim: 64,
+            conv_width: 0,
+            has_skip: true,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
+        for has_active in [false, true] {
+            let spec = RecurrenceStepSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: base_step_req,
+                has_active,
+            };
+            let planned = plan_recurrence_step_with_facts(spec, facts).unwrap();
+            let emitted = emit_recurrence_step_ptx_with_facts(spec, facts).unwrap();
+            assert_planned_matches_emitted(
+                &format!("step_act_{has_active}"),
+                &planned,
+                &emitted,
+            );
+        }
+
+        let pool_spec = RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentStepPool,
+                ..base_step_req
+            },
+            has_active: false,
+        };
+        assert_planned_matches_emitted(
+            "step_pool",
+            &plan_recurrence_step_pool_with_facts(pool_spec, facts).unwrap(),
+            &emit_recurrence_step_pool_ptx_with_facts(pool_spec, facts).unwrap(),
+        );
+
+        let staged_spec = RecurrenceStagedStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            state_dtype: ReductionIoDType::F32,
+            hist_dtype: ReductionIoDType::Bf16,
+            taps_dtype: ReductionIoDType::F32,
+            cbias_dtype: ReductionIoDType::F32,
+            out_weight_dtype: ReductionIoDType::F32,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentStepStaged,
+                seq_len: 4,
+                conv_width: 4,
+                has_bias: true,
+                ..base_step_req
+            },
+            key_heads: 2,
+            conv_order: ConvChannelOrder::Qkv,
+            has_active: true,
+            qk_l2norm: true,
+            q_scale_bits: 0.5f32.to_bits(),
+            has_gated_rmsnorm: true,
+            gate_first: false,
+            norm_eps_bits: 1e-6f32.to_bits(),
+            norm_round_in: false,
+            stochastic_bf16_state: false,
+        };
+        assert_planned_matches_emitted(
+            "step_staged",
+            &plan_recurrence_step_staged_with_facts(staged_spec, facts).unwrap(),
+            &crate::codegen::recurrence::step::emit_recurrence_step_staged_ptx_with_facts(
+                staged_spec,
+                facts,
+            )
+            .unwrap(),
+        );
+
+        let bwd_spec = RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentBackward,
+                seq_len: 16,
+                ..base_step_req
+            },
+            has_active: false,
+        };
+        assert_planned_matches_emitted(
+            "rec_bwd",
+            &plan_recurrence_bwd_with_facts(bwd_spec, facts).unwrap(),
+            &emit_recurrence_bwd_ptx_with_facts(bwd_spec, facts).unwrap(),
+        );
+
+        for kind in [
+            RecurrenceKernelKind::ChunkBwdDqDh,
+            RecurrenceKernelKind::ChunkBwdWyKey,
+        ] {
+            let spec = ChunkRecurrenceBwdSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind,
+                    seq_len: 128,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: matches!(kind, RecurrenceKernelKind::ChunkBwdDqDh),
+                    ..base_step_req
+                },
+            };
+            let (planned, emitted) = match kind {
+                RecurrenceKernelKind::ChunkBwdDqDh => (
+                    plan_recurrence_chunk_bwd_dq_dh_with_facts(spec, facts).unwrap(),
+                    emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(spec, facts).unwrap(),
+                ),
+                _ => (
+                    plan_recurrence_chunk_bwd_wy_key_with_facts(spec, facts).unwrap(),
+                    emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(spec, facts).unwrap(),
+                ),
+            };
+            assert_planned_matches_emitted(&format!("{kind:?}"), &planned, &emitted);
+        }
+
+        for kind in [
+            RecurrenceKernelKind::DepthwiseConv1dFwd,
+            RecurrenceKernelKind::DepthwiseConv1dBwd,
+        ] {
+            let spec = DepthwiseConv1dSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    decay: DecayKind::None,
+                    delta_rule: false,
+                    batch: 2,
+                    seq_len: 32,
+                    num_heads: 1,
+                    key_dim: 1,
+                    value_dim: 64,
+                    conv_width: 4,
+                    has_skip: false,
+                    has_state_in: true,
+                    has_state_out: true,
+                    has_silu: true,
+                    has_bias: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_chunk_size: 0,
+                    requested_value_block: 0,
+                },
+            };
+            let (planned, emitted) = match kind {
+                RecurrenceKernelKind::DepthwiseConv1dFwd => (
+                    plan_depthwise_conv1d_fwd_with_facts(spec, facts).unwrap(),
+                    emit_depthwise_conv1d_fwd_ptx_with_facts(spec, facts).unwrap(),
+                ),
+                _ => (
+                    plan_depthwise_conv1d_bwd_with_facts(spec, facts).unwrap(),
+                    emit_depthwise_conv1d_bwd_ptx_with_facts(spec, facts).unwrap(),
+                ),
+            };
+            assert_planned_matches_emitted(&format!("{kind:?}"), &planned, &emitted);
+        }
+    }
+
+    #[test]
+    fn recurrence_with_facts_rejects_mismatched_target_sm_and_preserves_narrowed_smem() {
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let sm80_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let sm103_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        let chunked_spec = RecurrenceCodegenSpec {
+            symbol: "rec_mismatch".into(),
+            target_sm: TargetSm::Sm80,
+            stage: RecurrenceStage::InterChunkState,
+            decay: DecayKind::PerHead,
+            delta_rule: true,
+            dtype: MmaDType::Bf16,
+            chunk_size: 64,
+            key_dim: 64,
+            value_block: 64,
+            stages: 2,
+            uses_pdl: false,
+            swizzle: SwizzleMode::B128,
+        };
+        assert!(plan_recurrence_with_facts(&chunked_spec, sm103_facts).is_err());
+        assert!(emit_recurrence_ptx_with_facts(&chunked_spec, sm103_facts).is_err());
+
+        let ok_chunked = plan_recurrence_with_facts(&chunked_spec, sm80_facts).unwrap();
+        let mut tight_sm80 = sm80_facts;
+        tight_sm80.max_smem_bytes = ok_chunked.formal_abi.smem_bytes.saturating_sub(16);
+        assert!(plan_recurrence_with_facts(&chunked_spec, tight_sm80).is_err());
+        assert!(emit_recurrence_ptx_with_facts(&chunked_spec, tight_sm80).is_err());
+
+        let step_spec = RecurrenceStepSpec {
+            target_sm: TargetSm::Sm80,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentStep,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerHead,
+                delta_rule: true,
+                batch: 2,
+                seq_len: 1,
+                num_heads: 4,
+                key_dim: 64,
+                value_dim: 64,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: true,
+                has_state_out: true,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            },
+            has_active: false,
+        };
+        assert!(plan_recurrence_step_with_facts(step_spec, sm103_facts).is_err());
+        let ok_step = plan_recurrence_step_with_facts(step_spec, sm80_facts).unwrap();
+        let mut tight_step_sm80 = sm80_facts;
+        tight_step_sm80.max_smem_bytes = ok_step.formal_abi.smem_bytes.saturating_sub(16);
+        assert!(plan_recurrence_step_with_facts(step_spec, tight_step_sm80).is_err());
+        assert!(emit_recurrence_step_ptx_with_facts(step_spec, tight_step_sm80).is_err());
     }
 }
 

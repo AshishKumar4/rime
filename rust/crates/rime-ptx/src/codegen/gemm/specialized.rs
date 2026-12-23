@@ -24,8 +24,8 @@ use crate::codegen::prefetch::{
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
-    emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
+    PlannedGemmKernel, TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32,
+    emit_epilogue_store_f32, emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
     format_hopper_wgmma_ss_inst, legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::plan::{
@@ -187,11 +187,12 @@ pub fn emit_syrk_ptx(spec: SyrkSpec) -> Result<GeneratedKernel, EmitError<GemmPl
     emit_syrk_ptx_with_facts(spec, facts)
 }
 
-/// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`NvidiaTargetFacts`].
-pub fn emit_syrk_ptx_with_facts(
+/// Plans symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`NvidiaTargetFacts`] without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_syrk_with_facts(
     spec: SyrkSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     if facts.target_sm != spec.target_sm
         || spec.dtype.is_block_scaled_fp4()
         || !matches!(
@@ -241,7 +242,7 @@ pub fn emit_syrk_ptx_with_facts(
     let tile = plan.tile_m;
     let tile_k = plan.tile_k;
     let exec_family = plan.exec_family();
-    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family)?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let kernel_name = format!(
         "rime_syrk_{}_{}{}{}_{}x{}_{}",
@@ -334,16 +335,48 @@ pub fn emit_syrk_ptx_with_facts(
     tma_expectations,
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let kernel = match exec_family {
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz: None,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`NvidiaTargetFacts`].
+pub fn emit_syrk_ptx_with_facts(
+    spec: SyrkSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_syrk_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_syrk_blackwell(spec, plan, kernel_name, params)
+            build_syrk_blackwell(spec, plan, planned.kernel_name, planned.params)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => build_syrk_hopper(spec, plan, kernel_name, params),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_syrk_hopper(spec, plan, planned.kernel_name, planned.params)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_syrk_mma_sync(spec, plan, kernel_name, params)
+            build_syrk_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };
-    certify_kernel(Emitter::Syrk, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::Syrk,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 fn build_syrk_blackwell(
@@ -1110,11 +1143,12 @@ pub fn emit_chained_gemm_ptx(spec: ChainedGemmSpec) -> Result<GeneratedKernel, E
     emit_chained_gemm_ptx_with_facts(spec, facts)
 }
 
-/// Emits shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`].
-pub fn emit_chained_gemm_ptx_with_facts(
+/// Plans shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`] without emitting PTX
+/// or running `audit_protocol`.
+pub fn plan_chained_gemm_with_facts(
     spec: ChainedGemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let p_cnt = usize::from(spec.num_outputs);
     if facts.target_sm != spec.target_sm
         || !(2..=3).contains(&p_cnt)
@@ -1209,7 +1243,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         plan.tmem_turns = 1;
     }
 
-    let isa_plan = legalize_gemm_isa_request(spec.target_sm, base_req, plan, exec_family)?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, base_req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let kernel_name = format!(
         "rime_chained{}_{}_{}{}{}_{}x{}x{}_{}",
@@ -1327,16 +1361,48 @@ pub fn emit_chained_gemm_ptx_with_facts(
     tma_expectations,
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let kernel = match exec_family {
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz: None,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`].
+pub fn emit_chained_gemm_ptx_with_facts(
+    spec: ChainedGemmSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_chained_gemm_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_chained_blackwell(spec, plan, kernel_name, params)
+            build_chained_blackwell(spec, plan, planned.kernel_name, planned.params)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => build_chained_hopper(spec, plan, kernel_name, params),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_chained_hopper(spec, plan, planned.kernel_name, planned.params)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_chained_mma_sync(spec, plan, kernel_name, params)
+            build_chained_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };
-    certify_kernel(Emitter::ChainedGemm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::ChainedGemm,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 fn build_chained_blackwell(
@@ -2216,11 +2282,12 @@ pub fn emit_batched_gemm_ptx(spec: BatchedGemmSpec) -> Result<GeneratedKernel, E
     emit_batched_gemm_ptx_with_facts(spec, facts)
 }
 
-/// Emits 3D Batched GEMM under explicit [`NvidiaTargetFacts`].
-pub fn emit_batched_gemm_ptx_with_facts(
+/// Plans 3D Batched GEMM under explicit [`NvidiaTargetFacts`] without emitting PTX or running
+/// `audit_protocol`.
+pub fn plan_batched_gemm_with_facts(
     spec: BatchedGemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     if facts.target_sm != spec.target_sm
         || spec.batch == 0
         || spec.dtype.is_block_scaled_fp4()
@@ -2269,7 +2336,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let exec_family = plan.exec_family();
-    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family)?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let kernel_name = format!(
         "rime_bgemm_{}_{}_{}{}{}{}_{}x{}x{}_{}",
@@ -2393,16 +2460,48 @@ pub fn emit_batched_gemm_ptx_with_facts(
     tma_expectations,
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let kernel = match exec_family {
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz: None,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits 3D Batched GEMM under explicit [`NvidiaTargetFacts`].
+pub fn emit_batched_gemm_ptx_with_facts(
+    spec: BatchedGemmSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_batched_gemm_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_batched_blackwell(spec, plan, kernel_name, params)
+            build_batched_blackwell(spec, plan, planned.kernel_name, planned.params)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => build_batched_hopper(spec, plan, kernel_name, params),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_batched_hopper(spec, plan, planned.kernel_name, planned.params)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_batched_mma_sync(spec, plan, kernel_name, params)
+            build_batched_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };
-    certify_kernel(Emitter::BatchedGemm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::BatchedGemm,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 fn emit_batched_ptr_offsets(body: &mut Vec<String>, spec: BatchedGemmSpec) {
