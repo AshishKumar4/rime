@@ -17,6 +17,7 @@ c-api = []
 [dependencies]
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
+rime-fs = { path = "../rime-fs" }
 rime-ptx = { path = "../rime-ptx" }
 thiserror.workspace = true
 

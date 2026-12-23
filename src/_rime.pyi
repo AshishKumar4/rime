@@ -693,6 +693,8 @@ class ResidualCalibrator:
         gbdt: GbdtDict | None = None,
     ) -> None: ...
     @staticmethod
+    def shipped() -> ResidualCalibrator: ...
+    @staticmethod
     def pure_physics() -> ResidualCalibrator: ...
     @staticmethod
     def fit(
@@ -832,6 +834,23 @@ class CanonSession:
     def finalize_many_digest_bytes(
         self, roots: Sequence[int]
     ) -> tuple[list[bytes], dict[str, int]]: ...
+
+class HookBuilder:
+    """One element program (`rime_ptx::codegen::hooks`): each method returns the index of the value it makes,
+    `finish` the program's canonical text, which a GEMM composite's `hook`/`prologue_a`/`prologue_b` carries."""
+
+    def __init__(self, lanes: int) -> None: ...
+    def lane(self, lane: int) -> int: ...
+    def side(self, dtype_tag: str, group: bool, row: str, col: str) -> int: ...
+    def coordinate(self, name: str) -> int: ...
+    def constant(self, value: float) -> int: ...
+    def unary(self, op: str, a: int) -> int: ...
+    def binary(self, op: str, a: int, b: int) -> int: ...
+    def not_(self, a: int) -> int: ...
+    def select(self, predicate: int, a: int, b: int) -> int: ...
+    def round(self, dtype_tag: str, a: int) -> int: ...
+    def output(self, a: int, dtype_tag: str) -> None: ...
+    def finish(self) -> str: ...
 
 class RegionBuilder:
     def __init__(self) -> None: ...
@@ -2641,17 +2660,6 @@ def codegen_emit_linear_ce_ptx(
     requested_tile_n: int = 0,
     requested_tile_k: int = 0,
 ) -> GeneratedKernelDict: ...
-def codegen_emit_gemm_hook_epilogue_ptx(
-    target_sm: str,
-    ops: list[dict[str, object]],
-    *,
-    out_dtype: str = "bf16",
-    cotangent_dtype: str = "bf16",
-    num_sides: int = 0,
-    backward: bool = False,
-    accurate: bool = False,
-    uses_pdl: bool = False,
-) -> dict[str, object]: ...
 class AttentionLaunchPlanDict(TypedDict):
     family: str
     block_q: int
@@ -2816,6 +2824,14 @@ def codegen_emit_recurrence_step_staged_ptx(
     stochastic_bf16_state: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    last_only: bool = False,
+    has_output: bool = True,
+    out_dtype: str | None = None,
+    has_write_gate: bool = False,
+    readout: str = "after",
+    has_own: bool = False,
+    gate_activation: str = "silu",
+    norm_rounded: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
     target_sm: str,
@@ -2906,6 +2922,10 @@ def codegen_emit_depthwise_conv1d_ptx(
     has_state_out: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    pieces: list[tuple[int, int, str]] | None = None,
+    has_valid: bool = False,
+    has_documents: bool = False,
+    norm_eps: float = 1e-6,
 ) -> GeneratedKernelDict: ...
 def codegen_derive_tma_2d(
     rows: int,

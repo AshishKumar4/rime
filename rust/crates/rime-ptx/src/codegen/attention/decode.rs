@@ -444,7 +444,7 @@ fn plan_flash_decode_core(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim {
@@ -1326,6 +1326,7 @@ pub fn plan_decode_merge_with_facts(
         scalar_rules,
         arg_specs,
         ret_specs: vec![buffer(io_mask, &[bh, sq, DimConstraint::Fixed(dv)]), buffer(f32_mask, &[bh, sq])],
+        scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
         required_block: [threads, 1, 1],

@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Wire protocol and C ABI version. Bumped on any breaking framing change. */
-#define RIME_XLA_ABI_VERSION 3u
+#define RIME_XLA_ABI_VERSION 4u
 
 /* XLA HloCustomCallInstruction target emitted by RimeFusionAndLoweringPass
  * and folded into xla::gpu::CustomKernelThunk by the native handler. */
@@ -67,8 +67,25 @@ int32_t rime_xla_compile_kernel(const uint8_t* req_ptr,
                                 RimeXlaBuf* out_kernel,
                                 RimeXlaBuf* out_err);
 
-/* Releases a buffer allocated by rime_xla_plan_region or
- * rime_xla_compile_kernel. */
+/* Optional persistent on-disk CUBIN cache hooks (same 4-arg ownership contract).
+ *
+ * - rime_xla_cubin_cache_get: req is opaque versioned key bytes; returns OK
+ *   with verified CUBIN bytes in out_cubin, DECLINED on miss or disabled cache,
+ *   or an error status on malformed input / corrupt entry / I/O refusal.
+ * - rime_xla_cubin_cache_put: req is [u32_le key_len][key][cubin]; returns OK
+ *   on durable store, DECLINED if disabled, or an error status on failure.
+ */
+int32_t rime_xla_cubin_cache_get(const uint8_t* req_ptr,
+                                 size_t req_len,
+                                 RimeXlaBuf* out_cubin,
+                                 RimeXlaBuf* out_err);
+
+int32_t rime_xla_cubin_cache_put(const uint8_t* req_ptr,
+                                 size_t req_len,
+                                 RimeXlaBuf* out_unused,
+                                 RimeXlaBuf* out_err);
+
+/* Releases a buffer allocated by librime_xla. */
 void rime_xla_free_buf(RimeXlaBuf buf);
 
 #ifdef __cplusplus

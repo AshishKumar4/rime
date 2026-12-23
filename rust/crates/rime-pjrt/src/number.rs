@@ -188,6 +188,21 @@ impl Element {
         })
     }
 
+    /// Whether every value of `of` is also one of this type. Floats whose exponents are as wide but that have no
+    /// negative zero have another bias, and so other values.
+    pub(crate) fn holds(self, of: Self) -> bool {
+        let unbiased = |element: Self| matches!(element, F8E4M3FNUZ | F8E5M2FNUZ | F8E4M3B11FNUZ);
+        match (self.class(), of.class(), self.fields(), of.fields()) {
+            (Class::Float, Class::Float, Some((exponent, mantissa)), Some((its_exponent, its_mantissa))) => {
+                mantissa >= its_mantissa
+                    && (exponent > its_exponent || exponent == its_exponent && !unbiased(self) && !unbiased(of))
+            }
+            (Class::Signed, Class::Signed, ..) | (Class::Unsigned, Class::Unsigned, ..) => self.width() >= of.width(),
+            (Class::Signed, Class::Unsigned, ..) => self.width() > of.width(),
+            _ => self == of,
+        }
+    }
+
     /// Whether this crate calculates with the float, and it has infinities.
     pub(crate) const fn has_infinities(self) -> bool {
         matches!(self, F64) || matches!(self.layout(), Some(Layout { infinite: true, .. }))

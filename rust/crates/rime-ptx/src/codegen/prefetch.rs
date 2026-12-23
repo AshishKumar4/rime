@@ -178,7 +178,7 @@ fn emit_settler(
     ring.emit_stage_address(body);
     body.push("shl.b32 %r_boff, %r_stage, 3;".into());
     staging.emit_await(body, "%r_sg_par", freed, "cta");
-    staging.emit_settle(body, "%r_sbase", "%r_sg_tid");
+    staging.emit_settle(body, "%r_sbase", "%r_sg_tid", None);
     body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
     body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
     body.push("add.u32 %r_stage, %r_stage, 1;".into());

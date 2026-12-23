@@ -56,7 +56,7 @@ inductive rime_facts.TargetSm where
 | Tpu7x : rime_facts.TargetSm
 
 /-- [rime_xla::wire::ArchSuffix]
-    Source: 'crates/rime-xla/src/wire.rs', lines 29:0-32:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 33:0-36:1
     Visibility: public -/
 @[rime_discriminant u8]
 inductive wire.ArchSuffix where
@@ -64,7 +64,7 @@ inductive wire.ArchSuffix where
 | Accelerated : wire.ArchSuffix
 
 /-- [rime_xla::wire::DeviceTarget]
-    Source: 'crates/rime-xla/src/wire.rs', lines 51:0-61:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 55:0-65:1
     Visibility: public -/
 structure wire.DeviceTarget where
   sm_major : Std.U16
@@ -78,7 +78,7 @@ structure wire.DeviceTarget where
   driver_ptx_minor : Std.U16
 
 /-- [rime_xla::wire::Dtype]
-    Source: 'crates/rime-xla/src/wire.rs', lines 94:0-107:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 98:0-111:1
     Visibility: public -/
 @[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11,12]]
 inductive wire.Dtype where
