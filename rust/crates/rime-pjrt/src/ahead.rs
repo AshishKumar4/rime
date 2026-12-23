@@ -46,7 +46,7 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
         (ends, readers().map(|nth| places[nth]).max().unwrap_or_default())
     };
     // The tensors made ahead so far, by their bytes, with when they are free.
-    let mut held: HashMap<usize, Vec<(usize, (f64, usize))>> = HashMap::new();
+    let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
     let mut names: HashMap<usize, usize> = HashMap::new();
     for nth in order.iter().copied().filter(|nth| times.early[*nth]) {
         for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0) {
@@ -143,6 +143,9 @@ fn rename(step: &mut Step, names: &HashMap<usize, usize>) {
         steps.iter_mut().for_each(|step| rename(step, names));
     }
 }
+
+/// When the last step that needs a tensor is over, and its place among all.
+type End = (f64, usize);
 
 /// When steps are done, if each takes as long as it is thought to.
 struct Times {

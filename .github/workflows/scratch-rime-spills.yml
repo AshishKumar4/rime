@@ -1,0 +1,41 @@
+name: Spills
+on:
+  push:
+    branches: ["scratch/rime-spills"]
+permissions:
+  contents: read
+jobs:
+  spills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust
+            ~/.rustup/toolchains
+          key: quick-spills-${{ github.run_id }}
+          restore-keys: quick-
+      - name: Dump
+        run: |
+          set -euo pipefail
+          export DEW_RUST_HOME=$HOME/.cache/dew/rust DUMP=$RUNNER_TEMP/dump PYO3_PYTHON=$(which python3)
+          mkdir -p "$DUMP"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --test dump_sort -- --nocapture
+          python3 -m venv "$RUNNER_TEMP/cuda"
+          "$RUNNER_TEMP/cuda/bin/pip" install --quiet --no-deps nvidia-cuda-nvcc==13.4.92 nvidia-cuda-nvdisasm
+          site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          dis=$(find $site -name nvdisasm -type f | head -1)
+          cd "$DUMP"
+          for f in *.ptx; do
+            arch=${f%.ptx}; arch=${arch##*.}
+            $site/nvidia/cu13/bin/ptxas -arch=$arch $f -o $f.cubin
+            $dis $f.cubin | grep -v "^\s*$" > $f.sass
+            echo "=== $f: $(grep -cE '\b(STL|LDL)' $f.sass) moves to or from the stack, $(grep -c ';' $f.sass) instructions"
+            grep -nE '\b(STL|LDL)' $f.sass | head -12 || true
+          done
+          f=$(grep -lE '\bSTL' pairs*.sass first*.sass | head -1 || true)
+          if [ -n "$f" ]; then echo "=== all of $f"; cat $f; fi

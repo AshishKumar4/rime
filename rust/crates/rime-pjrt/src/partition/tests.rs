@@ -273,7 +273,9 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
         let on = Target { device: Some(B200), devices: (0..8).collect(), memory };
         let compiled = compile(program, &anywhere(), &on).expect("a program");
-        let gathers: Vec<&Step> = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..))).collect();
+        let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+        let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
+        println!("{:?}", exchanges(&compiled.steps));
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
