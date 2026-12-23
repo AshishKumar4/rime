@@ -117,9 +117,12 @@ pub fn certify_kernel<P>(
     let dump = crate::codegen::audit_dump::begin(&symbol, &formal_abi.ptx_blake3, &ptx_text, facts.max_smem_bytes)
         .map_err(EmitError::<P>::Internal)?;
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
+    let began = dump.as_ref().map(|_| std::time::Instant::now());
     let audited = audit_once(&module.kernels[0], &formal_abi, facts);
-    if let Some(dump) = &dump {
-        dump.result(audited.as_ref().map(|a| &a.defects[..]).map_err(String::as_str)).map_err(EmitError::<P>::Internal)?;
+    if let (Some(dump), Some(began)) = (&dump, began) {
+        let elapsed = began.elapsed();
+        dump.result(audited.as_ref().map(|a| &a.defects[..]).map_err(String::as_str), elapsed)
+            .map_err(EmitError::<P>::Internal)?;
     }
     let Audited { defects: known_defects, starts } = audited.map_err(EmitError::<P>::Internal)?;
     formal_abi.starts = starts;
