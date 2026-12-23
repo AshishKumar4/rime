@@ -8,6 +8,8 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::gemm::hooks::emit_gelu_f32;
+use crate::codegen::hooks::emit::{Site, defect, emit};
+use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
 };
@@ -1244,10 +1246,57 @@ pub fn emit_stage_kn_b_tile_to_smem(
     body.push(format!("L_KND_{tag}:"));
 }
 
-/// Applies fused elementwise / activation epilogue to FP32 register `val_f32` at `(row_u32, col_u32)`
-/// (caller guarantees `row_u32 < M && col_u32 < N` when loading bias/residual/acc_in).
+/// A fused epilogue as the one element program every family runs (`hooks`): the accumulator (lane 0) plus
+/// its column's bias (`biased`, FP32 `[N]`) and its element's residual (`residual`, of the output's side type,
+/// `epilogue_side_elem_bytes`), through the activation `epilogue` names, as one FP32 output. A gated pair's
+/// activation runs where both accumulators are (`emit_gated_pair_f32`); its program adds nothing.
+pub fn epilogue_program(
+    epilogue: GemmEpilogue,
+    out_dtype: GemmOutputDType,
+    biased: bool,
+    residual: bool,
+) -> Result<Program, HookError> {
+    let mut b = Builder::new(1);
+    let mut value = b.lane(0)?;
+    if biased && epilogue.has_bias() {
+        let bias = b.side(Dtype::F32, Index::COL)?;
+        value = b.binary(Binary::Add, value, bias)?;
+    }
+    if residual && epilogue.has_residual() {
+        let side = match out_dtype {
+            GemmOutputDType::F32 | GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => Dtype::F32,
+            GemmOutputDType::Bf16 => Dtype::Bf16,
+            GemmOutputDType::F16 => Dtype::F16,
+            GemmOutputDType::F8E4M3 => Dtype::F8E4M3,
+        };
+        let added = b.side(side, Index::ELEMENT)?;
+        value = b.binary(Binary::Add, value, added)?;
+    }
+    value = match epilogue {
+        GemmEpilogue::Silu => b.unary(Unary::Silu, value)?,
+        GemmEpilogue::Gelu => b.unary(Unary::GeluTanh, value)?,
+        GemmEpilogue::ReluSq => {
+            let zero = b.constant(0.0)?;
+            let relu = b.binary(Binary::Max, value, zero)?;
+            b.binary(Binary::Mul, relu, relu)?
+        }
+        GemmEpilogue::Plain
+        | GemmEpilogue::Bias
+        | GemmEpilogue::ResidualAdd
+        | GemmEpilogue::BiasResidualAdd
+        | GemmEpilogue::SwigluPacked
+        | GemmEpilogue::GegluPacked => value,
+    };
+    b.output(value, Dtype::F32)?;
+    b.finish()
+}
+
+/// Applies the fused epilogue `epilogue` names to FP32 register `val_f32` at `(row_u32, col_u32)`, as its
+/// element program (`epilogue_program`, run by `hooks::emit`), then adds the element's initial accumulator
+/// (`acc_in_ptr`) where given (caller guarantees `row_u32 < M && col_u32 < N` when loading
+/// bias/residual/acc_in); a residual's and an accumulator's rows `ld_out_u32` apart.
 ///
-/// Scratch registers used: `%f_ep_tmp`, `%f_ep_tmp2`, `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero`,
+/// Scratch registers used: the program's own (`hooks::emit::declared`) and, for `acc_in`, `%f_ep_tmp`,
 /// `%rd_ep_ptr`, `%rd_ep_off`, `%uh0`, `%h0`, `%h1`, `%r_cvt`, `%b_qf16x2`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_epilogue_elem_f32(
@@ -1263,41 +1312,26 @@ pub fn emit_epilogue_elem_f32(
     col_u32: &str,
     ld_out_u32: &str,
 ) {
-    if let Some(bptr) = bias_ptr.filter(|_| epilogue.has_bias()) {
-        body.push(format!("mul.wide.u32 %rd_ep_off, {col_u32}, 4;"));
-        body.push(format!("add.u64 %rd_ep_ptr, {bptr}, %rd_ep_off;"));
-        body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
-        body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
-    }
-    if let Some(rptr) = res_ptr.filter(|_| epilogue.has_residual()) {
-        let eb = epilogue_side_elem_bytes(out_dtype);
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if eb > 1 {
-            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-        }
-        body.push(format!("add.u64 %rd_ep_ptr, {rptr}, %rd_ep_off;"));
-        emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", out_dtype);
-        body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
-    }
-    match epilogue {
-        GemmEpilogue::Plain
-        | GemmEpilogue::Bias
-        | GemmEpilogue::ResidualAdd
-        | GemmEpilogue::BiasResidualAdd
-        | GemmEpilogue::SwigluPacked
-        | GemmEpilogue::GegluPacked => {}
-        GemmEpilogue::Silu => {
-            emit_gate_act_f32(body, val_f32, val_f32, None, GateActivation::Silu, accurate);
-        }
-        GemmEpilogue::Gelu => {
-            emit_gelu_f32(body, val_f32, val_f32, None, accurate);
-        }
-        GemmEpilogue::ReluSq => {
-            body.push(format!("max.f32 {val_f32}, {val_f32}, 0f00000000;"));
-            body.push(format!("mul.f32 {val_f32}, {val_f32}, {val_f32};"));
-        }
+    let bias = bias_ptr.filter(|_| epilogue.has_bias());
+    let residual = res_ptr.filter(|_| epilogue.has_residual());
+    let sides: Vec<&str> = bias.into_iter().chain(residual).collect();
+    let site = Site {
+        lanes: &[val_f32],
+        row: row_u32,
+        col: col_u32,
+        group: None,
+        rows: "0",
+        cols: ld_out_u32,
+        sides: &sides,
+        accurate,
+    };
+    // A program that cannot be built or run travels with the kernel as its defect (`hooks::emit::defect`).
+    match epilogue_program(epilogue, out_dtype, bias.is_some(), residual.is_some()) {
+        Ok(program) => match emit(body, &program, &site) {
+            Ok(outputs) => body.push(format!("mov.f32 {val_f32}, {};", outputs[0])),
+            Err(error) => defect(body, &error.to_string()),
+        },
+        Err(error) => defect(body, &error.to_string()),
     }
     if let Some(aptr) = acc_in_ptr {
         let eb = epilogue_side_elem_bytes(out_dtype);
