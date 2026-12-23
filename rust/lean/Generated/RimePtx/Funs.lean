@@ -17553,6 +17553,53 @@ def codegen.ir.SwizzleMode.desc_code
   | codegen.ir.SwizzleMode.B64 => ok 2#u64
   | codegen.ir.SwizzleMode.B128 => ok 1#u64
 
+/-- [rime_ptx::codegen::ir::swizzle_lbo_sbo]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 453:0-460:1
+    Visibility: public -/
+def codegen.ir.swizzle_lbo_sbo
+  (swizzle : codegen.ir.SwizzleMode) : Result (Std.U32 × Std.U32) := do
+  match swizzle with
+  | codegen.ir.SwizzleMode.None => ok (128#u32, 128#u32)
+  | codegen.ir.SwizzleMode.B32 => ok (16#u32, 256#u32)
+  | codegen.ir.SwizzleMode.B64 => ok (16#u32, 512#u32)
+  | codegen.ir.SwizzleMode.B128 => ok (16#u32, 1024#u32)
+
+/-- [rime_ptx::codegen::ir::swizzle_mn_major_lbo_sbo]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 466:0-474:1
+    Visibility: public -/
+def codegen.ir.swizzle_mn_major_lbo_sbo
+  (swizzle : codegen.ir.SwizzleMode) (k_rows : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  match swizzle with
+  | codegen.ir.SwizzleMode.None =>
+    let i ← 8#u32 * 16#u32
+    let i1 ← core.num.U32.saturating_mul k_rows 16#u32
+    ok (i, i1)
+  | codegen.ir.SwizzleMode.B32 =>
+    let i ← core.num.U32.saturating_mul k_rows 32#u32
+    let i1 ← 8#u32 * 32#u32
+    ok (i, i1)
+  | codegen.ir.SwizzleMode.B64 =>
+    let i ← core.num.U32.saturating_mul k_rows 64#u32
+    let i1 ← 8#u32 * 64#u32
+    ok (i, i1)
+  | codegen.ir.SwizzleMode.B128 =>
+    let i ← core.num.U32.saturating_mul k_rows 128#u32
+    let i1 ← 8#u32 * 128#u32
+    ok (i, i1)
+
+/-- [rime_ptx::codegen::ir::core_matrix_lbo_sbo]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 479:0-482:1
+    Visibility: public -/
+def codegen.ir.core_matrix_lbo_sbo
+  (row_bytes : Std.U32) (mn_major : Bool) : Result (Std.U32 × Std.U32) := do
+  let along ← 8#u32 * 16#u32
+  let down ← 8#u32 * row_bytes
+  if mn_major
+  then ok (down, along)
+  else ok (along, down)
+
 /-- [rime_ptx::codegen::ir::encode_smem_matrix_desc]:
     Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 486:0-499:1
     Visibility: public -/

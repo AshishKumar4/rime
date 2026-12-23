@@ -997,7 +997,7 @@ private theorem blackwellLookahead_eq_one {c bkv hd s m : Nat} (h : s < 3 ∨ ¬
 
 private theorem blackwellLookahead_eq_two {c bkv hd s m : Nat} (hs : ¬ s < 3) (h : (bkv * 2 + hd) * c ≤ m) :
     blackwellLookahead c bkv hd s m = 2 := by
-  unfold blackwellLookahead; rw [if_neg hs, if_pos h]
+  unfold blackwellLookahead; simp only [hs, h, ↓reduceIte]
 
 @[step]
 private theorem blackwell_prefill_consumers_spec (local_q : Std.U32) :
@@ -1008,11 +1008,11 @@ private theorem blackwell_prefill_consumers_spec (local_q : Std.U32) :
   · simp only [h, ↓reduceIte, WP.spec_ok]
     have hq : local_q.val > 128 := by scalar_tac
     refine ⟨by decide, by decide, ?_⟩
-    unfold blackwellConsumers; rw [if_pos hq]; decide
+    rw [show blackwellConsumers local_q.val = 2 by simp [blackwellConsumers, hq]]; decide
   · simp only [h, ↓reduceIte, WP.spec_ok]
     have hq : ¬ local_q.val > 128 := by scalar_tac
     refine ⟨by decide, by decide, ?_⟩
-    unfold blackwellConsumers; rw [if_neg hq]; decide
+    rw [show blackwellConsumers local_q.val = 1 by simp [blackwellConsumers, hq]]; decide
 
 /-- With at least one warpgroup the lookahead is exactly `blackwellLookahead`: a sum that overflows is past `most`. -/
 private theorem blackwell_prefill_lookahead_spec (consumers block_kv head_dim stages max_tmem_columns : Std.U32)
