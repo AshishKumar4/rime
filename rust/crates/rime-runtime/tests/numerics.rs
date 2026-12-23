@@ -8,6 +8,8 @@ mod attention;
 mod products;
 #[path = "numerics/recurrence.rs"]
 mod recurrence;
+#[path = "numerics/sorting.rs"]
+mod sorting;
 
 use common::{CLUSTERED, SPLIT_K, epilogue, gemm, image, load, rmsnorm};
 use rime_facts::TargetSm;
