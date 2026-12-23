@@ -3404,7 +3404,7 @@ mod tests {
     #[test]
     fn behavioral_witness_recurrence_step_bwd_and_conv1d_vs_f64() {
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::ptx_eval::{
+        use crate::codegen::machine::launch::{
             ParamVal, f32_bytes, read_f32s, run_ptx_grid,
         };
 
@@ -4083,7 +4083,7 @@ mod tests {
     #[test]
     fn behavioral_witness_stage4_theme8_step_pool_and_chunk_bwd_vq_held_sum_vs_f64() {
         use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::ptx_eval::{
+        use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
         };
 
@@ -5350,7 +5350,7 @@ mod tests {
 
     #[test]
     fn behavioral_witness_fp4_3d_tma_physical_byte_step_in_upper_half() {
-        use crate::codegen::rows::ptx_eval::{ParamVal, read_f32s, run_ptx_grid};
+        use crate::codegen::machine::launch::{ParamVal, read_f32s, run_ptx_grid};
 
         // sm_103a IntraChunkSolve NvFp4 C=128, Dk=512 (256 packed bytes/row), value_block=128,
         // B128 swizzle (128 bytes/atom -> 2 atoms across the row: byte 0 and byte 128, NOT 256!).
