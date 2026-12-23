@@ -6,6 +6,13 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
+use rime_ptx::codegen::attention::decode::{
+    PlannedAttentionKernel, plan_flash_decode_direct_with_facts,
+    plan_flash_decode_merge_with_facts, plan_flash_decode_split_kv_with_facts,
+};
+use rime_ptx::codegen::attention::qsa::{
+    plan_qsa_attention_bwd_with_facts, plan_qsa_attention_fwd_with_facts,
+};
 use rime_ptx::codegen::attention::{
     AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
     FlashDecodeSpec, QsaAttentionSpec, emit_flash_decode_direct_ptx_with_facts,
@@ -14,6 +21,7 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
@@ -21,10 +29,9 @@ use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
-    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, planned_emission,
-    positive_u32_dim, validate_attention_scale_softcap_bits,
-    wire_dtype_to_io_dtype,
+    finalize_stage4_compile, finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8,
+    parse_attention_mask_attr, parse_attention_scale_softcap_attrs,
+    positive_u32_dim, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, OutputAlias, RegionPlanRequest,
@@ -163,53 +170,74 @@ impl Stage4AttentionPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+    fn to_spec_and_facts(
+        &self,
+    ) -> Result<(Stage4AttentionSpec, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let plan_req = self.to_plan_request();
-        let res = match self.kind {
-            Stage4AttentionKind::DecodeSplitKv => emit_flash_decode_split_kv_ptx_with_facts(
-                FlashDecodeSpec {
+        let spec = match self.kind {
+            Stage4AttentionKind::DecodeSplitKv => {
+                Stage4AttentionSpec::DecodeSplitKv(FlashDecodeSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
                     kv_head_major_pages: self.kv_head_major_pages,
-                },
-                facts,
-            ),
-            Stage4AttentionKind::DecodeMerge => emit_flash_decode_merge_ptx_with_facts(
-                FlashDecodeSpec {
+                })
+            }
+            Stage4AttentionKind::DecodeMerge => {
+                Stage4AttentionSpec::DecodeMerge(FlashDecodeSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
                     kv_head_major_pages: false,
-                },
-                facts,
-            ),
-            Stage4AttentionKind::DecodeDirect => emit_flash_decode_direct_ptx_with_facts(
-                FlashDecodeSpec {
+                })
+            }
+            Stage4AttentionKind::DecodeDirect => {
+                Stage4AttentionSpec::DecodeDirect(FlashDecodeSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
                     kv_head_major_pages: self.kv_head_major_pages,
-                },
-                facts,
-            ),
-            Stage4AttentionKind::QsaForward => emit_qsa_attention_fwd_ptx_with_facts(
-                QsaAttentionSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: plan_req,
-                },
-                facts,
-            ),
-            Stage4AttentionKind::QsaBackward => emit_qsa_attention_bwd_ptx_with_facts(
-                QsaAttentionSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: plan_req,
-                },
-                facts,
-            ),
+                })
+            }
+            Stage4AttentionKind::QsaForward => Stage4AttentionSpec::QsaForward(QsaAttentionSpec {
+                target_sm: self.target_sm,
+                io_dtype: self.io_dtype,
+                req: plan_req,
+            }),
+            Stage4AttentionKind::QsaBackward => Stage4AttentionSpec::QsaBackward(QsaAttentionSpec {
+                target_sm: self.target_sm,
+                io_dtype: self.io_dtype,
+                req: plan_req,
+            }),
+        };
+        Ok((spec, facts))
+    }
+
+    fn plan_kernel(&self) -> Result<PlannedAttentionKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match spec {
+            Stage4AttentionSpec::DecodeSplitKv(s) => plan_flash_decode_split_kv_with_facts(s, facts),
+            Stage4AttentionSpec::DecodeMerge(s) => plan_flash_decode_merge_with_facts(s, facts),
+            Stage4AttentionSpec::DecodeDirect(s) => plan_flash_decode_direct_with_facts(s, facts),
+            Stage4AttentionSpec::QsaForward(s) => plan_qsa_attention_fwd_with_facts(s, facts),
+            Stage4AttentionSpec::QsaBackward(s) => plan_qsa_attention_bwd_with_facts(s, facts),
+        };
+        res.map_err(|reason| EmitError::Plan(format!("{reason:?}")))
+    }
+
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        let res = match spec {
+            Stage4AttentionSpec::DecodeSplitKv(s) => {
+                emit_flash_decode_split_kv_ptx_with_facts(s, facts)
+            }
+            Stage4AttentionSpec::DecodeMerge(s) => emit_flash_decode_merge_ptx_with_facts(s, facts),
+            Stage4AttentionSpec::DecodeDirect(s) => {
+                emit_flash_decode_direct_ptx_with_facts(s, facts)
+            }
+            Stage4AttentionSpec::QsaForward(s) => emit_qsa_attention_fwd_ptx_with_facts(s, facts),
+            Stage4AttentionSpec::QsaBackward(s) => emit_qsa_attention_bwd_ptx_with_facts(s, facts),
         };
         res.map_err(emit_reason)
     }
@@ -726,7 +754,16 @@ fn build_attention_plan(
     Ok(Ok(plan))
 }
 
-/// Plans one Stage 4 FlashDecoding / QSA attention composite inside XLA:GPU's HLO pass.
+enum Stage4AttentionSpec {
+    DecodeSplitKv(FlashDecodeSpec),
+    DecodeMerge(FlashDecodeSpec),
+    DecodeDirect(FlashDecodeSpec),
+    QsaForward(QsaAttentionSpec),
+    QsaBackward(QsaAttentionSpec),
+}
+
+/// Plans one Stage 4 FlashDecoding / QSA attention composite inside XLA:GPU's HLO pass without
+/// emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     if req.has_inplace_accumulator {
         return Ok(PlanOutcome::Declined(
@@ -741,11 +778,17 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+    let planned = match plan.plan_kernel() {
+        Ok(p) => p,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanOutcome::Declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases: Vec<OutputAlias> = emitted
+    let output_aliases: Vec<OutputAlias> = planned
         .formal_abi
         .allowed_aliases
         .iter()
@@ -757,10 +800,11 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
         .collect();
     let scalar_f32 = plan.scalar_f32_bits();
     let backend_config = plan.encode()?;
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
+        &planned.formal_abi,
+        planned.isa_plan.ptx_version,
         output_aliases,
         &scalar_f32,
         backend_config,

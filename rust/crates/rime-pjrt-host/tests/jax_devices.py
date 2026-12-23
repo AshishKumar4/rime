@@ -327,4 +327,25 @@ for mesh in explicit:
     found = jax.jit(lambda a, b: jnp.sin(a @ b).sum(0))(a, b)
     assert found.sharding.spec == P("model"), found.sharding
     np.testing.assert_allclose(np.asarray(found), np.sin(x @ w).sum(0), rtol=1e-4, atol=1e-5)
+
+
+# Gradients of parts of a batch that stay in shares, one for each device along an axis, until a loop has summed them.
+def accumulated(w, batches):
+    left = P(None, "model", unreduced={"data"})
+
+    def turn(total, x):
+        return total + jnp.dot(x.T, jnp.tanh(x @ w), out_sharding=left), None
+
+    total, _ = lax.scan(turn, jax.sharding.reshard(jnp.zeros_like(w), left), batches)
+    return total, jax.sharding.reshard(total, cols)
+
+
+batches = normal((3, 8, 16)).astype(np.float32)
+for mesh in explicit:
+    with jax.set_mesh(mesh):
+        shares, total = jax.jit(accumulated)(jax.device_put(w, cols), jax.device_put(batches, P(None, "data")))
+        again = jax.jit(lambda shares: jax.sharding.reshard(shares + shares, cols))(shares)
+    want = np.einsum("bix,biy->xy", batches, np.tanh(batches @ w))
+    np.testing.assert_allclose(np.asarray(total), want, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(again), want * 2, rtol=1e-4, atol=1e-5)
 print("JAX", jax.__version__, "ran on eight devices of", jax.devices("rime_host")[0].client.platform_version)

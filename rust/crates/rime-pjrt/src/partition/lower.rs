@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
 
-use super::choose::{Layout, Site, Spec, joined, own_axes, spec};
-use super::rules::{Dims, Role, combined_by};
+use super::choose::{Held, Layout, Site, Spec, own_axes, spec};
+use super::rules::{Dims, Role};
 use crate::Error;
 use crate::composed::Maker;
 use crate::exchange::{Exchange, Kind};
@@ -69,8 +69,8 @@ struct Writer<'p> {
 #[derive(Default)]
 struct Scope {
     nodes: Vec<Node>,
-    /// The values of the program that are known here, by how they are split, and what they are called.
-    known: HashMap<(Value, Spec), Value>,
+    /// The values of the program that are known here, by what a device has of them, and what they are called.
+    known: HashMap<(Value, Held), Value>,
 }
 
 impl Writer<'_> {
@@ -96,8 +96,8 @@ impl Writer<'_> {
         shape.dims.iter().zip(spec).map(|(size, axes)| size / self.grid.count(axes)).collect()
     }
 
-    fn spec(&self, value: Value) -> &Spec {
-        &self.layout.classes[self.layout.of[&value]].spec
+    fn held(&self, value: Value) -> &Held {
+        &self.layout.classes[self.layout.of[&value]].held
     }
 
     /// Writes body `of`, whose results are to be of the classes that `results` says by their places.
@@ -107,8 +107,8 @@ impl Writer<'_> {
         let args = args.iter().map(|arg| self.define(*arg)).collect();
         self.nodes(of)?;
         let ends = ends.iter().enumerate().map(|(nth, value)| {
-            let spec = self.layout.classes[results(nth)].spec.clone();
-            self.get(*value, &spec)
+            let held = self.layout.classes[results(nth)].held.clone();
+            self.get(*value, &held)
         });
         let results = ends.collect::<Result<_, _>>()?;
         let Scope { nodes, .. } = self.scopes.pop().unwrap_or_default();
@@ -116,55 +116,67 @@ impl Writer<'_> {
         Ok(self.to.bodies.len() - 1)
     }
 
-    /// A value for the device's part of `value`, which is known from here on.
+    /// A value for what the device has of `value`, which is known from here on.
     fn define(&mut self, value: Value) -> Value {
-        let spec = self.spec(value).clone();
+        let held = self.held(value).clone();
         let shape = &self.from.values[value];
-        let (element, dims) = (shape.element, self.part(shape, &spec));
+        let (element, dims) = (shape.element, self.part(shape, &held.dims));
         let own = self.value(element, dims);
-        self.know(value, spec, own);
+        self.know(value, held, own);
         own
     }
 
-    fn know(&mut self, value: Value, spec: Spec, own: Value) {
+    fn know(&mut self, value: Value, held: Held, own: Value) {
         let innermost = self.innermost();
-        self.scopes[innermost].known.insert((value, spec), own);
+        self.scopes[innermost].known.insert((value, held), own);
     }
 
-    /// The device's part of `value` where that is split as `spec`.
-    fn get(&mut self, value: Value, spec: &Spec) -> Result<Value, Error> {
-        let key = (value, spec.clone());
+    /// What `held` says that the device has of `value`.
+    fn get(&mut self, value: Value, held: &Held) -> Result<Value, Error> {
+        let key = (value, held.clone());
         if let Some(own) = self.scopes.iter().rev().find_map(|scope| scope.known.get(&key)) {
             return Ok(*own);
         }
-        let has = (value, self.spec(value).clone());
+        let has = (value, self.held(value).clone());
         let found = self.scopes.iter().rposition(|scope| scope.known.contains_key(&has));
         let scope = found.ok_or_else(|| Error::internal("a program uses a value that is not known"))?;
         let own = self.scopes[scope].known[&has];
         let shape = self.from.values[value].clone();
-        let own = self.exchanged(scope, own, &shape, (&has.1, spec), &[], Binary::Add)?;
+        let own = self.exchanged(scope, own, &shape, &has.1, held)?;
         self.scopes[scope].known.insert(key, own);
         Ok(own)
     }
 
-    /// What `value`, the device's part of a tensor of `shape` that is split as the first of `specs`, is where that is
-    /// split as the second. Devices along the axes `folded` each have something of every element, to be combined by `by`.
-    fn exchanged(
-        &mut self,
-        scope: usize,
-        mut value: Value,
-        shape: &Shape,
-        (from, to): (&Spec, &Spec),
-        folded: &[usize],
-        by: Binary,
-    ) -> Result<Value, Error> {
-        if from == to && folded.is_empty() {
+    /// What a device has of a tensor of `shape` as `to` says, where `value` is what it has of it as `from` says.
+    fn exchanged(&mut self, scope: usize, mut value: Value, shape: &Shape, from: &Held, to: &Held) -> Result<Value, Error> {
+        let kept = from.kept(to);
+        let between = Held { dims: to.dims.clone(), shares: kept.clone() };
+        if *from != between {
+            value = self.combined(scope, value, shape, from, &between)?;
+        }
+        // Where there are new shares, the first device has all, and the others nothing.
+        let new: Vec<usize> = to.shares.keys().copied().filter(|axis| !kept.contains_key(axis)).collect();
+        if new.is_empty() {
             return Ok(value);
         }
-        let named = |spec: &Spec| spec.iter().map(|axes| axes.iter().map(|axis| name(*axis)).collect()).collect();
-        let source = ShardingSpec { dims: named(from), unreduced: folded.iter().map(|axis| name(*axis)).collect(), reduced: BTreeSet::new() };
-        let target = ShardingSpec { dims: named(to), unreduced: BTreeSet::new(), reduced: BTreeSet::new() };
-        let plan = plan_reshard(&self.grid.mesh()?, &shape.dims, shape.element.bytes() as u64, &source, &target);
+        let Shape { element, dims } = self.to.values[value].clone();
+        let place = self.number(self.grid.places(&new));
+        let zero = self.constant(scope, Element::S64, 0);
+        let is_first = self.op(scope, Op::Compare(Compare::Eq), &[place, zero], (Element::Pred, Vec::new()));
+        let is_first = self.op(scope, Op::Broadcast { dims: Vec::new() }, &[is_first], (Element::Pred, dims.clone()));
+        let none = self.nothing(scope, Binary::Add, (element, dims.clone()))?;
+        Ok(self.op(scope, Op::Select, &[is_first, value, none], (element, dims)))
+    }
+
+    /// The same as [`Self::exchanged`], where `to` has no shares that `from` has not.
+    fn combined(&mut self, scope: usize, mut value: Value, shape: &Shape, from: &Held, to: &Held) -> Result<Value, Error> {
+        let by = from.shares.values().next().copied().unwrap_or(Binary::Add);
+        let spec = |held: &Held| ShardingSpec {
+            dims: held.dims.iter().map(|axes| axes.iter().map(|axis| name(*axis)).collect()).collect(),
+            unreduced: held.shares.keys().map(|axis| name(*axis)).collect(),
+            reduced: BTreeSet::new(),
+        };
+        let plan = plan_reshard(&self.grid.mesh()?, &shape.dims, shape.element.bytes() as u64, &spec(from), &spec(to));
         let plan = plan.map_err(|why| Error::internal(format!("no exchange of {:?}: {why}", shape.dims)))?;
         for op in plan.ops {
             let Shape { element, mut dims } = self.to.values[value].clone();
@@ -252,16 +264,16 @@ impl Writer<'_> {
             match &node.op {
                 // The value itself is split so, and what uses it gets it.
                 Op::Constrain(_) => {
-                    let spec = self.spec(node.results[0]).clone();
-                    let own = self.get(node.operands[0], &spec)?;
-                    self.know(node.results[0], spec, own);
+                    let held = self.held(node.results[0]).clone();
+                    let own = self.get(node.operands[0], &held)?;
+                    self.know(node.results[0], held, own);
                 }
                 Op::While { condition, body } => {
                     let args = &self.from.bodies[*body].args;
                     let state = |nth: usize| self.layout.of[&args[nth]];
                     let mut operands = Vec::with_capacity(args.len());
                     for (init, arg) in node.operands.iter().zip(args) {
-                        operands.push(self.get(*init, &self.spec(*arg).clone())?);
+                        operands.push(self.get(*init, &self.held(*arg).clone())?);
                     }
                     let last = self.from.bodies[*condition].results[0];
                     let condition = self.body(*condition, &|_| self.layout.of[&last])?;
@@ -272,7 +284,7 @@ impl Writer<'_> {
                     self.finish(Op::While { condition, body }, operands, &node.results);
                 }
                 Op::Case { bodies } => {
-                    let index = self.get(node.operands[0], &Vec::new())?;
+                    let index = self.get(node.operands[0], &Held::default())?;
                     let result = |nth: usize| self.layout.of[&node.results[nth]];
                     let bodies: Vec<usize> = bodies.iter().map(|body| self.body(*body, &result)).collect::<Result<_, _>>()?;
                     if self.alone.is_empty() {
@@ -283,22 +295,22 @@ impl Writer<'_> {
                 Op::Manual { body, inputs, outputs, manual } => {
                     let Body { args, results, .. } = &self.from.bodies[*body];
                     for ((value, arg), sharding) in node.operands.iter().zip(args).zip(inputs) {
-                        let inner = self.spec(*arg).clone();
-                        let own = self.get(*value, &joined(&own_axes(sharding, manual, self.grid), &inner))?;
+                        let inner = self.held(*arg).clone();
+                        let own = self.get(*value, &inner.inside(&own_axes(sharding, manual, self.grid)))?;
                         self.know(*arg, inner, own);
                     }
                     self.alone.push(manual.clone());
                     self.nodes(*body)?;
                     self.alone.pop();
                     for ((value, result), sharding) in results.iter().zip(&node.results).zip(outputs) {
-                        let said = self.layout.classes[self.layout.said[result]].spec.clone();
+                        let said = self.layout.classes[self.layout.said[result]].held.clone();
                         let own = self.get(*value, &said)?;
-                        let has = joined(&own_axes(sharding, manual, self.grid), &said);
+                        let has = said.inside(&own_axes(sharding, manual, self.grid));
                         // One value may be a part of several tensors.
                         let shape = self.from.values[*result].clone();
-                        let to = self.spec(*result).clone();
+                        let to = self.held(*result).clone();
                         let scope = self.innermost();
-                        let own = self.exchanged(scope, own, &shape, (&has, &to), &[], Binary::Add)?;
+                        let own = self.exchanged(scope, own, &shape, &has, &to)?;
                         self.know(*result, to, own);
                     }
                 }
@@ -322,12 +334,12 @@ impl Writer<'_> {
             let name = if matches!(node.op, Op::PartitionId) { "partition_id" } else { "an exchange between devices" };
             return Err(Error::unimplemented(format!("{name} outside `shard_map`")));
         }
-        let needs: Vec<Spec> = site.rule.operands.iter().map(|dims| spec(dims, &site.along)).collect();
-        let mut operands: Vec<Value> =
-            node.operands.iter().zip(&needs).map(|(value, spec)| self.get(*value, spec)).collect::<Result<_, _>>()?;
-        let made: Vec<Spec> = site.rule.results.iter().map(|dims| spec(dims, &site.along)).collect();
-        let folded = site.folded(&site.along);
-        let by = combined_by(self.from, node);
+        let (division, by) = (&site.division, &site.rule.by);
+        let along = &division.along;
+        let operands = node.operands.iter().enumerate().map(|(nth, value)| self.get(*value, &site.needs(nth, division)));
+        let mut operands: Vec<Value> = operands.collect::<Result<_, _>>()?;
+        let made: Vec<Held> = (0..node.results.len()).map(|nth| site.makes(nth, division)).collect();
+        let folds = site.folds(division);
         // What each start of a fold is worth once, where every device would count it.
         let mut inits = Vec::new();
         // Whether what is looked up is here.
@@ -341,30 +353,30 @@ impl Writer<'_> {
                 op
             }
             Op::Reduce { dims, body } => {
-                let body = self.copy(*body, &HashMap::new(), &site.along);
-                if !folded.is_empty() {
+                let body = self.copy(*body, &HashMap::new(), along);
+                if folds {
                     let count = node.results.len();
                     for (nth, by) in by.iter().enumerate() {
                         let init = node.operands[count + nth];
                         let element = self.from.values[init].element;
                         // The largest or least of all may count one more than once.
                         if matches!(by, Binary::Add | Binary::Multiply) && !self.is_worth_nothing(init, *by) {
-                            let none = self.nothing(scope, *by, (element, Vec::new()))?;
-                            inits.push((nth, std::mem::replace(&mut operands[count + nth], none)));
+                            operands[count + nth] = self.nothing(scope, *by, (element, Vec::new()))?;
+                            inits.push((nth, init));
                         }
                     }
                 }
                 Op::Reduce { dims: dims.clone(), body }
             }
-            Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, &HashMap::new(), &site.along) },
+            Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.copy(*body, &HashMap::new(), along) },
             Op::Scatter(scatter) => {
                 let whole = self.from.values[node.operands[0]].dims.clone();
                 let part = self.to.values[operands[0]].dims.clone();
                 let places = (&scatter.to[..], &scatter.starts[..]);
                 operands[1] = self.counted_from_here(scope, places, site, (&whole, operands[0], operands[1])).0;
                 // What is there already is combined once, by all, with what all devices put.
-                if let (Some(by), false) = (scatter.by, folded.is_empty())
-                    && matches!(by, Binary::Add | Binary::Multiply)
+                if let Some(by @ (Binary::Add | Binary::Multiply)) = scatter.by
+                    && folds
                 {
                     let Shape { element, dims } = self.to.values[operands[0]].clone();
                     operands[0] = self.nothing(scope, by, (element, dims))?;
@@ -374,60 +386,63 @@ impl Writer<'_> {
             }
             Op::Composite(composite) => {
                 let function = &self.from.functions[composite.function];
-                let body = self.copy(function.body, &site.rule.inside, &site.along);
+                let body = self.copy(function.body, &site.rule.inside, along);
                 self.to.functions.push(Function { body, ..function.clone() });
                 Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
             }
             op => op.clone(),
         };
-        let parts = |writer: &mut Self, spec: &Spec, value: &Value| {
+        let parts = |writer: &mut Self, held: &Held, value: &Value| {
             let shape = &writer.from.values[*value];
-            let (element, dims) = (shape.element, writer.part(shape, spec));
+            let (element, dims) = (shape.element, writer.part(shape, &held.dims));
             writer.value(element, dims)
         };
-        let results: Vec<Value> = made.iter().zip(&node.results).map(|(spec, value)| parts(self, spec, value)).collect();
+        let results: Vec<Value> = made.iter().zip(&node.results).map(|(held, value)| parts(self, held, value)).collect();
         self.scopes[scope].nodes.push(Node { op, operands: operands.clone(), results: results.clone(), captures: Vec::new() });
         for (nth, (value, mut own)) in node.results.iter().zip(results).enumerate() {
-            let (shape, to) = (self.from.values[*value].clone(), self.spec(*value).clone());
-            if let (Op::Gather(gather), Some(has)) = (&node.op, found) {
-                let dims = self.to.values[own].dims.clone();
-                let places = gather.starts.iter().flatten().copied().collect();
-                let has = self.op(scope, Op::Broadcast { dims: places }, &[has], (Element::Pred, dims));
-                own = self.brought(scope, (own, has), shape, (made[nth].clone(), to.clone()), &folded)?;
-                self.know(*value, to, own);
-                continue;
-            }
+            let (shape, to) = (self.from.values[*value].clone(), self.held(*value).clone());
+            // As it is to be, but for what are to be shares and are none yet.
+            let between = Held { dims: to.dims.clone(), shares: made[nth].kept(&to) };
             if let Op::Iota { dim } = &node.op {
-                own = self.count_on(scope, own, *dim, &made[nth][*dim]);
+                own = self.count_on(scope, own, *dim, &made[nth].dims[*dim]);
             }
-            let by = by.get(nth).copied().unwrap_or(Binary::Add);
-            let mut own = self.exchanged(scope, own, &shape, (&made[nth], &to), &folded, by)?;
+            own = match (&node.op, found) {
+                (Op::Gather(gather), Some(has)) => {
+                    let dims = self.to.values[own].dims.clone();
+                    let places = gather.starts.iter().flatten().copied().collect();
+                    let has = self.op(scope, Op::Broadcast { dims: places }, &[has], (Element::Pred, dims));
+                    self.brought(scope, (own, has), shape.clone(), &made[nth], &between)?
+                }
+                _ => self.exchanged(scope, own, &shape, &made[nth], &between)?,
+            };
             if apart {
                 // It is split as the operand was to be, which is as the operation made it.
-                let before = self.get(node.operands[0], &to)?;
+                let before = self.get(node.operands[0], &between)?;
                 let Shape { element, dims } = self.to.values[own].clone();
-                own = self.op(scope, Op::Binary(by), &[before, own], (element, dims));
+                own = self.op(scope, Op::Binary(by[nth]), &[before, own], (element, dims));
             }
             if let Some((_, init)) = inits.iter().find(|(of, _)| *of == nth) {
                 let Shape { element, dims } = self.to.values[own].clone();
-                let init = self.op(scope, Op::Broadcast { dims: Vec::new() }, &[*init], (element, dims.clone()));
-                own = self.op(scope, Op::Binary(by), &[own, init], (element, dims));
+                let init = self.get(*init, &Held { dims: Spec::new(), shares: between.shares.clone() })?;
+                let init = self.op(scope, Op::Broadcast { dims: Vec::new() }, &[init], (element, dims.clone()));
+                own = self.op(scope, Op::Binary(by[nth]), &[own, init], (element, dims));
             }
+            own = self.exchanged(scope, own, &shape, &between, &to)?;
             self.know(*value, to, own);
         }
         Ok(())
     }
 
-    /// What was looked up, a tensor like `shape` split as `made`, split as `to` on all devices. Each has of `own` what is
-    /// true in `has`, and one of them has each element. Its bits are added up as integers with the zeros of the others,
-    /// which leaves them as they are, as no sum of floats would.
+    /// What was looked up, a tensor like `shape` that devices have as `made` says, as `to` does, which has no shares. Each
+    /// has of `own` what is true in `has`, and one of them has each element. Its bits are added up as integers with the
+    /// zeros of the others, which leaves them as they are, as no sum of floats would.
     fn brought(
         &mut self,
         scope: usize,
         (own, has): (Value, Value),
         mut shape: Shape,
-        (mut made, mut to): (Spec, Spec),
-        folded: &[usize],
+        made: &Held,
+        to: &Held,
     ) -> Result<Value, Error> {
         let Shape { element, dims } = self.to.values[own].clone();
         let (bits, by) = match (element, element.bytes()) {
@@ -440,15 +455,17 @@ impl Writer<'_> {
         let own = if bits == element { own } else { self.op(scope, Op::Bitcast, &[own], (bits, dims.clone())) };
         let none = self.nothing(scope, by, (bits, dims.clone()))?;
         let mut own = self.op(scope, Op::Select, &[has, own, none], (bits, dims.clone()));
+        let (mut made, mut to) = (made.clone(), to.clone());
+        made.shares.values_mut().for_each(|own| *own = by);
         shape.element = bits;
         if bits == Element::U16 {
             // NCCL adds up no integers of 16 bits, but bytes, of which there are no more to send.
             shape = Shape { element: Element::U8, dims: [&shape.dims[..], &[2]].concat() };
             own = self.resized(scope, own, (Element::U8, [&dims[..], &[2]].concat()));
-            made.push(Vec::new());
-            to.push(Vec::new());
+            made.dims.push(Vec::new());
+            to.dims.push(Vec::new());
         }
-        own = self.exchanged(scope, own, &shape, (&made, &to), folded, by)?;
+        own = self.exchanged(scope, own, &shape, &made, &to)?;
         let mut dims = self.to.values[own].dims.clone();
         if bits == Element::U16 {
             dims.pop();
@@ -626,10 +643,10 @@ impl Writer<'_> {
         for (dim, factors) in site.rule.operands[0].iter().enumerate() {
             if let [factor] = factors[..]
                 && let (Role::Look | Role::Keep, Some(nth)) = (site.rule.factors[factor].role, along[dim].start)
-                && !site.along[factor].is_empty()
+                && !site.division.along[factor].is_empty()
             {
                 looks |= site.rule.factors[factor].role == Role::Look;
-                rows.insert(nth, Rows { all: whole[dim], here: part[dim], axes: site.along[factor].clone() });
+                rows.insert(nth, Rows { all: whole[dim], here: part[dim], axes: site.division.along[factor].clone() });
             }
         }
         if rows.is_empty() {

@@ -27,8 +27,8 @@ use crate::codegen::prefetch::{
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
-    legalize_gemm_isa_request, resolve_gemm_ptx_version,
+    PlannedGemmKernel, TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
+    legalize_gemm_aux_request, legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::hooks::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
@@ -41,9 +41,7 @@ use crate::codegen::ir::{
     PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
     encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
 };
-use crate::codegen::legalize::{
-    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
-};
+use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
@@ -1497,11 +1495,12 @@ pub fn emit_linear_ce_fwd_ptx(spec: LinearCeSpec) -> Result<GeneratedKernel, Emi
     emit_linear_ce_fwd_ptx_with_facts(spec, facts)
 }
 
-/// Emits a Stage 4 vocab-tiled fused `linear_ce` forward kernel under explicit [`NvidiaTargetFacts`].
-pub fn emit_linear_ce_fwd_ptx_with_facts(
+/// Plans a Stage 4 vocab-tiled fused `linear_ce` forward kernel under explicit
+/// [`NvidiaTargetFacts`] without emitting PTX or running `audit_protocol`.
+pub fn plan_linear_ce_fwd_with_facts(
     spec: LinearCeSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::LinearCe)
         || facts.target_sm != spec.target_sm
         || spec.keep_oob_logsumexp
@@ -1513,7 +1512,7 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let exec_family = plan.exec_family();
     let isa_plan =
-        legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family)?;
+        legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let kernel_name = format!(
         "rime_lce_fwd_{}_{}{}{}{}{}_{}x{}x{}_{}",
@@ -1530,18 +1529,48 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
     );
 
     let (params, formal_abi) = build_linear_ce_fwd_abi(spec, plan)?;
-    let kernel = match exec_family {
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family,
+        b_kn_swz: None,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits a Stage 4 vocab-tiled fused `linear_ce` forward kernel under explicit [`NvidiaTargetFacts`].
+pub fn emit_linear_ce_fwd_ptx_with_facts(
+    spec: LinearCeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_linear_ce_fwd_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_linear_ce_blackwell(spec, plan, kernel_name, params)
+            build_linear_ce_blackwell(spec, plan, planned.kernel_name, planned.params)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            build_linear_ce_hopper(spec, plan, kernel_name, params)
+            build_linear_ce_hopper(spec, plan, planned.kernel_name, planned.params)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_linear_ce_mma_sync(spec, plan, kernel_name, params)
+            build_linear_ce_mma_sync(spec, plan, planned.kernel_name, planned.params)
         }
     };
-    certify_kernel(Emitter::LinearCe, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(
+        Emitter::LinearCe,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
 
 /// Emits the deterministic companion merge kernel (`emit_linear_ce_merge_ptx`) reducing vocab-tile
@@ -1551,17 +1580,18 @@ pub fn emit_linear_ce_merge_ptx(spec: LinearCeSpec) -> Result<GeneratedKernel, E
     emit_linear_ce_merge_ptx_with_facts(spec, facts)
 }
 
-/// Emits `linear_ce_merge` under explicit [`NvidiaTargetFacts`].
-pub fn emit_linear_ce_merge_ptx_with_facts(
+/// Plans `linear_ce_merge` under explicit [`NvidiaTargetFacts`] without emitting PTX or running
+/// `audit_protocol`.
+pub fn plan_linear_ce_merge_with_facts(
     spec: LinearCeSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+) -> Result<PlannedGemmKernel, GemmPlanError> {
     if !matches!(spec.req.kind, GemmKernelKind::LinearCeMerge)
         || facts.target_sm != spec.target_sm
         || spec.round_logits
         || spec.req.epilogue.has_bias()
     {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let plan = derive_gemm_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1586,13 +1616,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
-    isa_plan.ptx_version = resolve_gemm_ptx_version(
-        spec.target_sm,
-        isa_plan.ptx_version,
-        req.dtype,
-        req.output_dtype,
-    );
+    let isa_plan = legalize_gemm_aux_request(legalize_req, facts, req.dtype, req.output_dtype)?;
 
     let kernel_name = format!(
         "rime_lce_merge{}{}{}{}_{}",
@@ -1676,6 +1700,29 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+
+    Ok(PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        exec_family: plan.family,
+        b_kn_swz: None,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits `linear_ce_merge` under explicit [`NvidiaTargetFacts`].
+pub fn emit_linear_ce_merge_ptx_with_facts(
+    spec: LinearCeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_linear_ce_merge_with_facts(spec, facts)?;
+    let req = spec.req;
+    let threads = planned.threads_per_block;
 
     let mut body = Vec::with_capacity(140);
     body.push("// Stage 4 deterministic LinearCe vocab-tile summary merge".into());
@@ -1839,8 +1886,8 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     ];
 
     let kernel = PtxKernel {
-        name: kernel_name,
-        params,
+        name: planned.kernel_name,
+        params: planned.params,
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
@@ -1851,5 +1898,12 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(Emitter::LinearCeMerge, facts, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(
+        Emitter::LinearCeMerge,
+        facts,
+        planned.isa_plan,
+        0,
+        kernel,
+        planned.formal_abi,
+    )
 }

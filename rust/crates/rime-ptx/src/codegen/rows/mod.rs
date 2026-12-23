@@ -20,8 +20,6 @@ pub mod norm;
 pub mod plan;
 pub mod pointwise;
 pub mod primitives;
-#[cfg(test)]
-pub(crate) mod ptx_eval;
 pub mod quantize;
 pub mod scan;
 
@@ -78,7 +76,7 @@ mod tests {
     };
     use crate::codegen::ir::audit_kernel_ir;
     use crate::codegen::reduction::ReductionIoDType;
-    use crate::codegen::rows::ptx_eval::{
+    use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, read_bf16s, read_f32s, read_u32s,
         run_ptx_grid, s32_bytes,
     };
@@ -1250,7 +1248,7 @@ mod tests {
 
     #[test]
     fn behavioral_witness_stage4_theme8_row_chain_top_k_mask_and_chunked_prefix_scan_vs_f64() {
-        use ptx_eval::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
 
         // 1. Composable `RowChainSpec`: `pre = [AddSide(0), TeeAuxOut(0)]`, `reduce = RmsNorm(w+1)`,
         //    `post = [Silu, MulSide(1)]` across non-power-of-2 width `D = 97`, `rows = 3`.
@@ -2041,7 +2039,7 @@ mod tests {
 
     #[test]
     fn behavioral_witness_dual_mxfp8_batched_live_rounded_nvfp4_dyn_and_radix_topk() {
-        use ptx_eval::{ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes};
 
         // 1. Single-read dual-orientation MXFP8 `[B=2, R=128, D=128]` F32 with `rounded_to=Bf16`,
         //    `has_live=true` (`live=[97]`), `tiled_scales=true`, `tiled_scales_col=true`:

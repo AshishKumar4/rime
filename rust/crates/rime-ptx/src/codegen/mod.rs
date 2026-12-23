@@ -18,4 +18,7 @@ pub mod ratchet;
 pub mod recurrence;
 pub mod reduction;
 pub mod rows;
+pub mod semantics;
 pub mod tma;
+
+pub use machine::numbers;

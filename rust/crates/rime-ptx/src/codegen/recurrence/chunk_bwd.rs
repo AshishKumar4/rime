@@ -17,23 +17,24 @@ use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
-use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::prefetch::{
     Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map,
-    encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
+    GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
+    align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
+    encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
-use crate::codegen::legalize::{
-    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request_with_facts,
+use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::recurrence::{
+    DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel,
+    legalize_recurrence_request,
 };
-use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::plan::{
-    RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
+    ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
     RecurrencePlanRequest, derive_chunk_bwd_smem_layout, derive_recurrence_plan,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -581,35 +582,29 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx(
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(spec, facts)
 }
 
-/// Emits `ChunkBwdDqDh` under explicit [`NvidiaTargetFacts`].
-pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
+fn plan_chunk_bwd_dq_dh_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let family = plan.family;
-    let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
-    let core_matrix = is_bw || is_hopper;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let c = plan.chunk_size; // 64
     let dk = req.key_dim;
-    let dk_pad = align_up(dk, 64);
     let dv = req.value_dim;
     let bv = plan.value_block;
     let threads = plan.threads_per_block; // 128
     let smem_bytes = plan.smem_bytes;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
 
     let kernel_name = format!(
         "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}_{}",
@@ -733,8 +728,67 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    // SMEM layout derived directly from the single Lean-proved `derive_chunk_bwd_smem_layout`.
-    let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: req.dtype,
+        tile_m: 64,
+        tile_n: bv.min(64),
+        tile_k: 16,
+        stages: plan.stages,
+        smem_bytes,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: true,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    let planned = PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    Ok((planned, layout))
+}
+
+/// Plans `ChunkBwdDqDh` under explicit [`NvidiaTargetFacts`] without emitting PTX or running
+/// `audit_protocol`.
+pub fn plan_recurrence_chunk_bwd_dq_dh_with_facts(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+    plan_chunk_bwd_dq_dh_internal(spec, facts).map(|(planned, _)| planned)
+}
+
+/// Emits `ChunkBwdDqDh` under explicit [`NvidiaTargetFacts`].
+pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let (planned, layout) = plan_chunk_bwd_dq_dh_internal(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let req = spec.req;
+    let family = plan.family;
+    let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let core_matrix = is_bw || is_hopper;
+    let c = plan.chunk_size; // 64
+    let dk = req.key_dim;
+    let dk_pad = align_up(dk, 64);
+    let dv = req.value_dim;
+    let bv = plan.value_block;
+    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     // Exponents per key make `S` a sum no tensor core computes. The threads write it to a buffer of its own.
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
     let gram = if by_threads { "%r_s_addr" } else { "%r_q_addr" };
@@ -1450,39 +1504,15 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ]);
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: req.dtype,
-        tile_m: 64,
-        tile_n: bv.min(64),
-        tile_k: 16,
-        stages: plan.stages,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: true,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_cbwd".into()),
+    finalize_planned_recurrence_kernel(
+        Emitter::ChunkBackwardDqDh,
+        facts,
+        planned,
+        1,
+        Some("smem_cbwd".into()),
         reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::ChunkBackwardDqDh, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+        body,
+    )
 }
 
 // ===========================================================================
@@ -1503,26 +1533,21 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx(
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(spec, facts)
 }
 
-/// Emits `ChunkBwdWyKey` under explicit [`NvidiaTargetFacts`].
-pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
+fn plan_chunk_bwd_wy_key_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let family = plan.family;
-    let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
-    let core_matrix = is_bw || is_hopper;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let c = plan.chunk_size; // 64
     let dk = req.key_dim;
@@ -1530,7 +1555,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let vq = plan.value_block; // held-sum width (128 on B300/H100 when Dv >= 128!)
     let threads = plan.threads_per_block; // 128
     let smem_bytes = plan.smem_bytes;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let layout = derive_chunk_bwd_smem_layout(true, req.decay, req.delta_rule, c, dk, vq)?;
+    debug_assert_eq!(layout.total_bytes, smem_bytes);
 
     let kernel_name = format!(
         "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}_{}",
@@ -1667,9 +1693,66 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    // SMEM layout derived directly from the single Lean-proved `derive_chunk_bwd_smem_layout`.
-    let layout = derive_chunk_bwd_smem_layout(true, req.decay, req.delta_rule, c, dk, vq)?;
-    debug_assert_eq!(layout.total_bytes, smem_bytes);
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: req.dtype,
+        tile_m: 64,
+        tile_n: dk.min(64),
+        tile_k: 16,
+        stages: 1,
+        smem_bytes,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: true,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    let planned = PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    Ok((planned, layout))
+}
+
+/// Plans `ChunkBwdWyKey` under explicit [`NvidiaTargetFacts`] without emitting PTX or running
+/// `audit_protocol`.
+pub fn plan_recurrence_chunk_bwd_wy_key_with_facts(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+    plan_chunk_bwd_wy_key_internal(spec, facts).map(|(planned, _)| planned)
+}
+
+/// Emits `ChunkBwdWyKey` under explicit [`NvidiaTargetFacts`].
+pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let (planned, layout) = plan_chunk_bwd_wy_key_internal(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let req = spec.req;
+    let family = plan.family;
+    let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let core_matrix = is_bw || is_hopper;
+    let c = plan.chunk_size; // 64
+    let dk = req.key_dim;
+    let dv = req.value_dim;
+    let vq = plan.value_block; // held-sum width (128 on B300/H100 when Dv >= 128!)
+    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let g_off = layout.g_off;
     let ds_off = layout.ds_off;
     let dq_off = layout.dq_off;
@@ -2498,37 +2581,13 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: req.dtype,
-        tile_m: 64,
-        tile_n: dk.min(64),
-        tile_k: 16,
-        stages: 1,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: true,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_cbwd".into()),
+    finalize_planned_recurrence_kernel(
+        Emitter::ChunkBackwardWyKey,
+        facts,
+        planned,
+        1,
+        Some("smem_cbwd".into()),
         reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::ChunkBackwardWyKey, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
+        body,
+    )
 }

@@ -7,14 +7,16 @@
 
 use rime_facts::TargetSm;
 
+use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
 };
 use crate::codegen::gemm::staging::at;
-use crate::codegen::ir::{MmaDType, SwizzleMode};
+use crate::codegen::ir::{MmaDType, PtxParam, SwizzleMode};
 use crate::codegen::legalize::{
-    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
+    legalize_nvidia_request_with_facts,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
@@ -813,14 +815,52 @@ pub fn emit_tma_kn_b_atoms(
     }
 }
 
+/// Emission-free ISA plan, launch geometry, and formal launch ABI shared by Stage 4 GEMM,
+/// grouped-GEMM, Split-K GEMV, LinearCe, specialized GEMM, and hook-epilogue planners and emitters.
+#[derive(Debug, Clone)]
+pub struct PlannedGemmKernel {
+    pub target_sm: TargetSm,
+    pub isa_plan: LegalizedIsaPlan,
+    pub launch_plan: Option<GemmLaunchPlan>,
+    pub exec_family: NvidiaIsaFamily,
+    pub b_kn_swz: Option<SwizzleMode>,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub formal_abi: FormalKernelAbi,
+    pub(crate) kernel_name: String,
+    pub(crate) params: Vec<PtxParam>,
+}
+
+/// Legalizes an auxiliary non-MMA GEMM-family ISA request (Split-K GEMV, LinearCe merge, or
+/// hook epilogue) against caller-supplied `facts`, enforcing `facts.target_sm == req.target_sm`.
+pub(crate) fn legalize_gemm_aux_request(
+    req: IsaRequest,
+    facts: NvidiaTargetFacts,
+    version_dtype: MmaDType,
+    output_dtype: GemmOutputDType,
+) -> Result<LegalizedIsaPlan, GemmPlanError> {
+    if facts.target_sm != req.target_sm {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let mut isa_plan =
+        legalize_nvidia_request_with_facts(req, facts).map_err(GemmPlanError::Legalize)?;
+    isa_plan.ptx_version =
+        resolve_gemm_ptx_version(req.target_sm, isa_plan.ptx_version, version_dtype, output_dtype);
+    Ok(isa_plan)
+}
+
 /// Shared ISA legalization for Stage 4 GEMM, Grouped GEMM, and LinearCe kernels, whose instructions are
-/// `exec_family`'s.
+/// `exec_family`'s, legalized against caller-supplied `facts`.
 pub fn legalize_gemm_isa_request(
     target_sm: TargetSm,
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
 ) -> Result<LegalizedIsaPlan, GemmPlanError> {
+    if facts.target_sm != target_sm {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let uses_mma = exec_family == plan.family
         || matches!(
             plan.family,
@@ -844,7 +884,8 @@ pub fn legalize_gemm_isa_request(
         uses_clc: plan.uses_clc,
         uses_pdl: req.uses_pdl,
     };
-    let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
+    let mut isa_plan =
+        legalize_nvidia_request_with_facts(legalize_req, facts).map_err(GemmPlanError::Legalize)?;
     if plan.uses_tma
         && matches!(
             exec_family,

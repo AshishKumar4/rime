@@ -8,16 +8,18 @@ use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
-use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
-    PtxType,
+    GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request_with_facts};
-use crate::codegen::recurrence::DecayKind;
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
+use crate::codegen::recurrence::{
+    DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel,
+    legalize_recurrence_request,
+};
 use crate::codegen::recurrence::plan::{
-    RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
+    RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest, StagedStepSmemLayout,
     derive_recurrence_plan, derive_staged_step_plan,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -65,6 +67,18 @@ pub fn emit_recurrence_step_ptx(
     emit_recurrence_step_ptx_with_facts(spec, facts)
 }
 
+/// Plans fused single-step recurrent decode kernel against explicit hardware `facts` without
+/// emitting PTX or running `audit_protocol`.
+pub fn plan_recurrence_step_with_facts(
+    spec: RecurrenceStepSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+    if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentStep) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    plan_recurrence_step_core(spec, facts, false)
+}
+
 /// Emits fused single-step recurrent decode kernel against explicit hardware `facts`
 /// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
 pub fn emit_recurrence_step_ptx_with_facts(
@@ -90,6 +104,18 @@ pub fn emit_recurrence_step_pool_ptx(
     let facts =
         NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     emit_recurrence_step_pool_ptx_with_facts(spec, facts)
+}
+
+/// Plans fused state-pool single-step recurrent decode under explicit [`NvidiaTargetFacts`]
+/// without emitting PTX or running `audit_protocol`.
+pub fn plan_recurrence_step_pool_with_facts(
+    spec: RecurrenceStepSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+    if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentStepPool) || spec.has_active {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    plan_recurrence_step_core(spec, facts, true)
 }
 
 /// Emits fused state-pool single-step recurrent decode under explicit [`NvidiaTargetFacts`].
@@ -177,30 +203,24 @@ fn emit_guarded_v2_store_16(body: &mut Vec<String>, ptr: &str, pk0: &str, pk1: &
     body.push(format!("L_V2SE_{tag}:"));
 }
 
-fn emit_recurrence_step_core(
+fn plan_recurrence_step_core(
     spec: RecurrenceStepSpec,
     facts: NvidiaTargetFacts,
     is_pool: bool,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
     let heads = req.num_heads;
-    let vec4 = dv.is_multiple_of(4);
-    let q_off: u32 = 128;
-    let k_off: u32 = q_off + dk * 4;
-    let g_off: u32 = k_off + dk * 4;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let kernel_name = format!(
         "rime_rec_{}_{}_{}_{}_h{}_dk{}_dv{}{}{}{}{}{}{}_{}",
@@ -374,6 +394,58 @@ fn emit_recurrence_step_core(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: plan.smem_bytes,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    Ok(PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+fn emit_recurrence_step_core(
+    spec: RecurrenceStepSpec,
+    facts: NvidiaTargetFacts,
+    is_pool: bool,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let planned = plan_recurrence_step_core(spec, facts, is_pool)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let req = spec.req;
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let dk = req.key_dim;
+    let dv = req.value_dim;
+    let heads = req.num_heads;
+    let vec4 = dv.is_multiple_of(4);
+    let q_off: u32 = 128;
+    let k_off: u32 = q_off + dk * 4;
+    let g_off: u32 = k_off + dk * 4;
+    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 fused single-step recurrent decode (GDN/KDA/SSD/GLA, LDG.E.128, optional state-pool fork/checkpoint)".into());
@@ -1062,39 +1134,15 @@ fn emit_recurrence_step_core(
         ),
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(2),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_rst".into()),
+    finalize_planned_recurrence_kernel(
+        Emitter::RecurrenceStep,
+        facts,
+        planned,
+        2,
+        Some("smem_rst".into()),
         reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::RecurrenceStep, facts, isa_plan, 0, kernel, formal_abi)
+        body,
+    )
 }
 /// Emits reverse state-carry backward kernel for GDN / KDA / SSD / GLA (both linear and delta-rule):
 /// Given pre-step forward states `h_states[BH, T, Dk*Dv]` (`H_{t-1}`), `dO[BH, T, Dv]`, optional
@@ -1110,38 +1158,29 @@ pub fn emit_recurrence_bwd_ptx(
     emit_recurrence_bwd_ptx_with_facts(spec, facts)
 }
 
-/// Emits reverse state-carry recurrence backward kernel against explicit hardware `facts`
-/// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
-pub fn emit_recurrence_bwd_ptx_with_facts(
+/// Plans reverse state-carry recurrence backward kernel against explicit hardware `facts`
+/// without emitting PTX or running `audit_protocol`.
+pub fn plan_recurrence_bwd_with_facts(
     spec: RecurrenceStepSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentBackward) || spec.has_active {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
-    let warps = threads / 32;
     let dk = req.key_dim;
     let dv = req.value_dim;
     let heads = req.num_heads;
-    let q_off: u32 = 128; // after 128B warp-reduce scratch
-    let k_off: u32 = q_off + dk * 4;
-    let g_off: u32 = k_off + dk * 4;
-    let do_off: u32 = g_off + if matches!(req.decay, DecayKind::PerKeyDim) { dk * 4 } else { 0 };
-    let v_off: u32 = do_off + dv * 4;
-    let u_off: u32 = v_off + dv * 4;
     let smem_bytes = plan.smem_bytes;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let kernel_name = format!(
         "rime_rec_bwd_{}_{}_{}_h{}_dk{}_dv{}{}{}{}{}_{}",
@@ -1305,6 +1344,63 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    Ok(PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    })
+}
+
+/// Emits reverse state-carry recurrence backward kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
+pub fn emit_recurrence_bwd_ptx_with_facts(
+    spec: RecurrenceStepSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let planned = plan_recurrence_bwd_with_facts(spec, facts)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let req = spec.req;
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let warps = threads / 32;
+    let dk = req.key_dim;
+    let dv = req.value_dim;
+    let heads = req.num_heads;
+    let q_off: u32 = 128; // after 128B warp-reduce scratch
+    let k_off: u32 = q_off + dk * 4;
+    let g_off: u32 = k_off + dk * 4;
+    let do_off: u32 = g_off + if matches!(req.decay, DecayKind::PerKeyDim) { dk * 4 } else { 0 };
+    let v_off: u32 = do_off + dv * 4;
+    let u_off: u32 = v_off + dv * 4;
+    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let state_elems = dk * dv;
 
     let mut body = Vec::with_capacity(416);
     body.push("// Stage 4 reverse state-carry recurrence backward (exact linear & delta-rule + dG + dBeta + dSkip + dH_final)".into());
@@ -1892,39 +1988,15 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         ),
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(2),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_rbwd".into()),
+    finalize_planned_recurrence_kernel(
+        Emitter::RecurrenceStepBackward,
+        facts,
+        planned,
+        2,
+        Some("smem_rbwd".into()),
         reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::RecurrenceStepBackward, facts, isa_plan, 0, kernel, formal_abi)
+        body,
+    )
 }
 
 /// Channel ordering of `[V, Q, K]` inside the pre-conv token tensor `[rows, S, C]` and history
@@ -2238,21 +2310,55 @@ pub fn emit_recurrence_step_staged_ptx(
     emit_recurrence_step_staged_ptx_with_facts(spec, facts)
 }
 
-/// Emits `RecurrentStepStaged` under explicit [`NvidiaTargetFacts`].
-pub fn emit_recurrence_step_staged_ptx_with_facts(
+struct StagedStepDerived {
+    out_eb: u32,
+    dv_out_bytes: u32,
+    reads_beta: bool,
+    hv: u32,
+    hk: u32,
+    group: u32,
+    dk: u32,
+    dv: u32,
+    has_conv: bool,
+    hist_len: u32,
+    state_eb: u32,
+    hist_eb: u32,
+    io_eb: u32,
+    taps_eb: u32,
+    cbias_eb: u32,
+    ow_eb: u32,
+    threads: u32,
+    warps: u32,
+    q_scale_bits: u32,
+    apply_q_scale: bool,
+    norm_eps_bits: u32,
+    total_conv_c: u32,
+    total_conv_c_io_bytes: u32,
+    state_elems: u32,
+    state_bytes_per_head: u32,
+    dv_io_bytes: u32,
+    dk_io_bytes: u32,
+    dk_f32_bytes: u32,
+    hist_row_stride_bytes: u32,
+    q_cbase_off: u32,
+    k_cbase_off: u32,
+    v_cbase_off: u32,
+}
+
+fn plan_recurrence_step_staged_internal(
     spec: RecurrenceStagedStepSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+) -> Result<(PlannedRecurrenceKernel, StagedStepSmemLayout, StagedStepDerived), RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentStepStaged)
         || facts.target_sm != spec.target_sm
     {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     if !matches!(spec.state_dtype, ReductionIoDType::Bf16 | ReductionIoDType::F32) {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     if spec.has_gated_rmsnorm && !spec.has_output {
         return Err(EmitError::Internal("a staged step's output norm needs its output (`has_output`)".into()));
@@ -2264,7 +2370,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     let hv = req.num_heads;
     let hk = if spec.key_heads == 0 { hv } else { spec.key_heads };
     if hk == 0 || !hv.is_multiple_of(hk) {
-        return Err(RecurrencePlanError::InvalidDimensions.into());
+        return Err(RecurrencePlanError::InvalidDimensions);
     }
     let group = hv / hk;
     let dk = req.key_dim;
@@ -2282,7 +2388,6 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     let threads = plan.threads_per_block; // 128
     let warps = threads / 32; // 4
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let q_scale_bits = spec.q_scale_bits;
     let apply_q_scale = q_scale_bits != 1.0f32.to_bits();
     let norm_eps_bits = spec.norm_eps_bits;
@@ -2682,6 +2787,124 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: spec.io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: layout.total_bytes,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
+    let planned = PlannedRecurrenceKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: Some(plan),
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    let derived = StagedStepDerived {
+        out_eb,
+        dv_out_bytes,
+        reads_beta,
+        hv,
+        hk,
+        group,
+        dk,
+        dv,
+        has_conv,
+        hist_len,
+        state_eb,
+        hist_eb,
+        io_eb,
+        taps_eb,
+        cbias_eb,
+        ow_eb,
+        threads,
+        warps,
+        q_scale_bits,
+        apply_q_scale,
+        norm_eps_bits,
+        total_conv_c,
+        total_conv_c_io_bytes,
+        state_elems,
+        state_bytes_per_head,
+        dv_io_bytes,
+        dk_io_bytes,
+        dk_f32_bytes,
+        hist_row_stride_bytes,
+        q_cbase_off,
+        k_cbase_off,
+        v_cbase_off,
+    };
+    Ok((planned, layout, derived))
+}
+
+/// Plans `RecurrentStepStaged` under explicit [`NvidiaTargetFacts`] without emitting PTX or
+/// running `audit_protocol`.
+pub fn plan_recurrence_step_staged_with_facts(
+    spec: RecurrenceStagedStepSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+    plan_recurrence_step_staged_internal(spec, facts).map(|(planned, _, _)| planned)
+}
+
+/// Emits `RecurrentStepStaged` under explicit [`NvidiaTargetFacts`].
+pub fn emit_recurrence_step_staged_ptx_with_facts(
+    spec: RecurrenceStagedStepSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let (planned, layout, d) = plan_recurrence_step_staged_internal(spec, facts)?;
+    let req = spec.req;
+    let StagedStepDerived {
+        out_eb,
+        dv_out_bytes,
+        reads_beta,
+        hv,
+        hk,
+        group,
+        dk,
+        dv,
+        has_conv,
+        hist_len,
+        state_eb,
+        hist_eb,
+        io_eb,
+        taps_eb,
+        cbias_eb,
+        ow_eb,
+        threads,
+        warps,
+        q_scale_bits,
+        apply_q_scale,
+        norm_eps_bits,
+        total_conv_c,
+        total_conv_c_io_bytes,
+        state_elems,
+        state_bytes_per_head,
+        dv_io_bytes,
+        dk_io_bytes,
+        dk_f32_bytes,
+        hist_row_stride_bytes,
+        q_cbase_off,
+        k_cbase_off,
+        v_cbase_off,
+    } = d;
+    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let mut body = Vec::with_capacity(640);
     body.push("// Stage 4 Single-Launch Multi-Token SMEM-Resident GDN Speculative Verify".into());
@@ -3427,47 +3650,22 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         ),
     ];
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: layout.total_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan =
-        legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
-    let kernel = PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_stg".into()),
+    finalize_planned_recurrence_kernel(
+        Emitter::RecurrenceStep,
+        facts,
+        planned,
+        1,
+        Some("smem_stg".into()),
         reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::RecurrenceStep, facts, isa_plan, 0, kernel, formal_abi)
+        body,
+    )
 }
 
 #[cfg(test)]
 mod staged_tests {
     use super::*;
     use crate::codegen::ir::MmaDType;
-    use crate::codegen::rows::ptx_eval::{
+    use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16, read_bf16s,
         read_f32s, run_ptx_grid, s32_bytes,
     };
@@ -4324,7 +4522,7 @@ mod staged_tests {
                 vec![0u8; 16 * 4],
             ],
         );
-        let got = crate::codegen::rows::ptx_eval::read_f32s(&res.buffers[4]);
+        let got = crate::codegen::machine::launch::read_f32s(&res.buffers[4]);
         assert_eq!(got, vec![0.0, 0.0, 0.0, 0.0]);
 
         // 2. Exact zero `norm_eps=0.0` with `q_scale=1.0`, equal tiny readout `y = 1e-4`, and
@@ -4366,7 +4564,7 @@ mod staged_tests {
             ],
         );
         let want_silu1 = 1.0f32 / (1.0f32 + (-1.0f32).exp());
-        let got_eps0 = crate::codegen::rows::ptx_eval::read_f32s(&eps0_res.buffers[6]);
+        let got_eps0 = crate::codegen::machine::launch::read_f32s(&eps0_res.buffers[6]);
         for (i, &v) in got_eps0.iter().enumerate() {
             assert!(
                 (v - want_silu1).abs() < 1e-3,
