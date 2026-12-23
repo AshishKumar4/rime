@@ -622,24 +622,49 @@ fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
     }
 }
 
-fn arg_dim_axis_bound(abi: &FormalKernelAbi, arg: u8, dim: u8) -> Option<(usize, AxisSizeBound)> {
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Exact integer-ceiling lower bound for `ceil(arg[arg].dim[dim] / sdiv)` in terms of the grid
+/// axis driven by `(arg, dim)`: dividing `(gdiv, sdiv)` by `gcd(gdiv, sdiv)` preserves exact
+/// ceiling ratios (`ceil(((k-1)*gdiv + 1) / sdiv) == ceil(((k-1)*gd' + 1) / sd')`), so equal
+/// divisors (`gd' == sd' == 1`) and exact multiples lose zero precision.
+fn arg_dim_ceil_div_axis_bound(
+    abi: &FormalKernelAbi,
+    arg: u8,
+    dim: u8,
+    sdiv: u32,
+) -> Option<(usize, AxisSizeBound)> {
+    let sd = u64::from(sdiv.max(1));
     for a in 0..3 {
         let cluster = i128::from(abi.required_cluster[a]);
         match abi.grid_rules[a] {
             GridDimRule::EqArgDim { arg: ga, dim: gd } if ga == arg && gd == dim => {
-                return Some((a, AxisSizeBound::Linear { slope: cluster, offset: 0, div: 1 }));
+                return Some((
+                    a,
+                    AxisSizeBound::Linear { slope: cluster, offset: 0, div: i128::from(sd) },
+                ));
             }
             GridDimRule::CeilDivArgDim { arg: ga, dim: gd, div: gdiv, mul: gmul }
             | GridDimRule::CeilDivArgDimClamped { arg: ga, dim: gd, div: gdiv, mul: gmul, .. }
                 if ga == arg && gd == dim && gdiv > 0 && gmul > 0 =>
             {
-                let (gd_i, gm_i) = (i128::from(gdiv), i128::from(gmul));
+                let g = gcd_u64(u64::from(gdiv), sd);
+                let gd_i = i128::from(u64::from(gdiv) / g);
+                let sd_i = i128::from(sd / g);
+                let gm_i = i128::from(gmul);
                 return Some((
                     a,
                     AxisSizeBound::Linear {
                         slope: cluster * gd_i,
                         offset: (1 - gd_i) * gm_i,
-                        div: gm_i,
+                        div: gm_i * sd_i,
                     },
                 ));
             }
@@ -692,7 +717,7 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                     .and_then(|s| s.dims.get(usize::from(dim)));
                 if let Some(DimConstraint::Fixed(v)) = c {
                     base_bytes = base_bytes.saturating_mul(i128::from(*v));
-                } else if let Some((a, bound)) = arg_dim_axis_bound(abi, arg, dim) {
+                } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, 1) {
                     bind_axis(&mut axes, &mut base_bytes, a, bound);
                 } else {
                     base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
@@ -706,15 +731,8 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                     .and_then(|s| s.dims.get(usize::from(dim)));
                 if let Some(DimConstraint::Fixed(v)) = c {
                     base_bytes = base_bytes.saturating_mul((i128::from(*v) + d - 1) / d);
-                } else if let Some((a, AxisSizeBound::Linear { slope, offset, div: bdiv })) =
-                    arg_dim_axis_bound(abi, arg, dim)
-                {
-                    bind_axis(
-                        &mut axes,
-                        &mut base_bytes,
-                        a,
-                        AxisSizeBound::Linear { slope, offset, div: bdiv * d },
-                    );
+                } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, div) {
+                    bind_axis(&mut axes, &mut base_bytes, a, bound);
                 } else {
                     let lb = min_dim_lower_bound(c);
                     base_bytes = base_bytes.saturating_mul(((lb + d - 1) / d).max(1));
@@ -741,7 +759,7 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                         },
                     );
                 } else if let Some(DimConstraint::EqArgDim { arg, dim: ad }) = c
-                    && let Some((a, bound)) = arg_dim_axis_bound(abi, *arg, *ad)
+                    && let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, *arg, *ad, 1)
                 {
                     bind_axis(&mut axes, &mut base_bytes, a, bound);
                 } else {
@@ -2866,6 +2884,36 @@ mod tests {
             audit_of(TargetSm::Sm90a, &params, &ceil128_clamped256_abi, write_body_u64.into())
                 .is_ok(),
             "CeilDivArgDim(batch, 128) * 65536 always holds >= 512*grid.x bytes and must pass"
+        );
+        // Ordinary tiled launch: `grid.x = ceil(batch/128)` (unclamped and clamped, AnyPos batch)
+        // with `scratch = CeilDivArgDim(batch, 128) * 512` (same ceiling count!) must pass cleanly.
+        let mut tiled_ceil128_abi = dyn_abi.clone();
+        tiled_ceil128_abi.grid_rules[0] =
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+        tiled_ceil128_abi.zeroed_ret_indices = vec![0];
+        tiled_ceil128_abi.scratch_specs[0] = FormalScratchSpec {
+            min_align: 16,
+            size_factors: [
+                ScratchFactor::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
+                ScratchFactor::Fixed(512),
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            needs_initialized: false,
+            writes_output: true,
+        };
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &tiled_ceil128_abi, write_body_u64.into()).is_ok(),
+            "tiled grid.x=ceil(batch/128) with CeilDivArgDim(batch,128)*512 scratch must pass"
+        );
+        let mut tiled_ceil128_clamped_abi = tiled_ceil128_abi.clone();
+        tiled_ceil128_clamped_abi.grid_rules[0] =
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 128, mul: 1, max: 256 };
+        tiled_ceil128_clamped_abi.scratch_specs[0].needs_initialized = true;
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &tiled_ceil128_clamped_abi, write_body_u64.into())
+                .is_ok(),
+            "clamped tiled grid.x=min(ceil(batch/128),256) with CeilDivArgDim(batch,128)*512 must pass"
         );
         let mut unrelated_dim_abi = fixed_clamped256_abi.clone();
         unrelated_dim_abi.arg_specs[0].rank = Some(3);
