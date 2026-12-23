@@ -113,6 +113,7 @@ pub fn certify_kernel<P>(
         kernels: vec![kernel],
     };
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
+    crate::codegen::audit_dump::ptx(&symbol, &ptx_text);
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
     let Audited { defects: known_defects, starts } =
