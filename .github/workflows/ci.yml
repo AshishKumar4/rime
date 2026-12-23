@@ -519,10 +519,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache Charon, Aeneas, Lean 4, and Mathlib
-        uses: actions/cache@v4
+      # The toolchains, Lake's packages and Mathlib's build, 4 GB, which main alone keeps: a copy of each branch's put
+      # every other out of the repository's 10 GB, and each run built all of it again, 25 to 31 minutes.
+      - name: Restore Charon, Aeneas, Lean 4, and Mathlib
+        id: toolchains
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &lean-toolchains |
             ~/.cache/dew/verify/aeneas-*
             ~/.cache/dew/verify/elan
             ~/.cache/dew/verify/lake-packages
@@ -530,21 +533,37 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
+          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+
+      # What each run adds: the crates' extractions and the proofs' builds, its branch's last, or main's.
+      - name: Cache the extractions and the proofs built
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/extracted
             rust/lean/.lake/build
-          key: rime-lean-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          key: rime-lean-built-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            rime-lean-
+            rime-lean-built-
 
       - name: Install OCaml build dependencies when Aeneas is not cached
+        if: steps.toolchains.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          if ! compgen -G "$HOME/.cache/dew/verify/aeneas-build-*/aeneas" >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgmp-dev m4 pkg-config
 
       - name: Run Charon/Aeneas extraction diff, Lean build, and Rime.Audit
-        run: sh tools/aeneas_lean.sh
+        run: |
+          sh tools/aeneas_lean.sh
+          # An extraction a week old is made again where it is still asked for, so the cache keeps no crate's every past.
+          find ~/.cache/dew/verify/extracted -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} +
+
+      - name: Keep Charon, Aeneas, Lean 4, and Mathlib
+        if: github.ref == 'refs/heads/main' && steps.toolchains.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *lean-toolchains
+          key: ${{ steps.toolchains.outputs.cache-primary-key }}
 
   # Main's runtime checks, after every other job of this run, which a newer commit's run ends with them.
   runtime:
