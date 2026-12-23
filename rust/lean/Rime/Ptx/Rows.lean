@@ -975,8 +975,8 @@ theorem validate_swiglu_spec_sound
   · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
   simp only [pdl_imp_true hfail, true_and]
-  have htail : ∀ (sl : codegen.rows.plan.SwigluLayout) (dt : codegen.reduction.ReductionIoDType) (P : Prop),
-      P →
+  have htail : ∀ (sl : codegen.rows.plan.SwigluLayout) (dt : codegen.reduction.ReductionIoDType),
+      (spec.layout = .Packed → spec.io_dtype = spec.up_dtype) →
       codegen.rows.plan.SwigluSpec.out_dtype { spec with layout := sl } = ok dt →
       (do
         let requested ←
@@ -985,8 +985,8 @@ theorem validate_swiglu_spec_sound
         codegen.rows.plan.derive_row_launch_plan rid spec.row_width_hint 0#u32 false requested facts) ⦃ r =>
         match r with
         | .Err _ => True
-        | .Ok p => P ∧ RowPlanOk p facts ⦄ := by
-    intro sl dt P hp hdt
+        | .Ok p => (spec.layout = .Packed → spec.io_dtype = spec.up_dtype) ∧ RowPlanOk p facts ⦄ := by
+    intro sl dt hp hdt
     simp only [hdt]
     by_cases h0 : spec.threads_per_block = 0#u32
     · simp only [h0, ↓reduceIte, bind_ok]
@@ -1008,8 +1008,8 @@ theorem validate_swiglu_spec_sound
   cases is_packed
   · simp only [Bool.false_eq_true, ↓reduceIte]
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype <;>
-      exact htail sl _ _ (fun h => False.elim (Bool.noConfusion (hpk.mpr h)))
-        (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup]; rfl)
+      exact htail sl _ (fun h => False.elim (Bool.noConfusion (hpk.mpr h)))
+        (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup])
   · simp only [↓reduceIte]
     rw [swiglu_is_mixed_eq]
     dsimp only
@@ -1017,8 +1017,8 @@ theorem validate_swiglu_spec_sound
     all_goals first
       | (simp only [bind_ok, ↓reduceIte, WP.spec_ok]; done)
       | (simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-         exact htail sl _ _ (fun _ => by first | exact rfl | exact hio.trans hup.symm)
-           (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup]; rfl))
+         exact htail sl _ (fun _ => hio.trans hup.symm)
+           (by rw [swiglu_out_dtype_eq]; dsimp only; rw [hio, hup]))
 
 /-- `validate_mhc_collapsed_spec` never panics and certifies PDL, `streams ∈ [1, 16]`, and `RowPlanOk`. -/
 theorem validate_mhc_collapsed_spec_sound
