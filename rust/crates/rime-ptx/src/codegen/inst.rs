@@ -2107,6 +2107,11 @@ pub fn parse_ptx_body<T: AsRef<str>>(items: &[T]) -> Result<Vec<PtxStmt>, String
 pub struct PtxBody(Result<Vec<PtxStmt>, String>);
 
 impl PtxBody {
+    /// A body refused for `defect`, which travels with the kernel as a parse defect does.
+    pub(crate) fn refused(defect: String) -> Self {
+        Self(Err(defect))
+    }
+
     pub fn stmts(&self) -> Result<&[PtxStmt], String> {
         match &self.0 {
             Ok(stmts) => Ok(stmts),
