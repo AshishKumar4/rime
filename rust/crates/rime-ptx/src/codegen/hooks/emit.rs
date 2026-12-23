@@ -50,9 +50,12 @@ const OUTPUT_ADDRESS: &str = "%hko";
 /// An operand program's sides' addresses, A's and B's, beside the epilogue's (`gemm::hooked::Role`).
 const A_SIDE_ADDRESS: &str = "%hka";
 const B_SIDE_ADDRESS: &str = "%hkb";
+/// Further outputs a family keeps across a row of elements to store them as it stores its own
+/// (`gemm::hooked::Kept`).
+pub const KEPT: &str = "%hkc";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 11] = [
+const BANKS: [(&str, PtxType); 12] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -64,6 +67,7 @@ const BANKS: [(&str, PtxType); 11] = [
     (OUTPUT_ADDRESS, PtxType::U64),
     (A_SIDE_ADDRESS, PtxType::U64),
     (B_SIDE_ADDRESS, PtxType::U64),
+    (KEPT, PtxType::F32),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body
@@ -299,9 +303,9 @@ fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
             body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
         }
         Dtype::F8E4M3 => {
-            // The pair's low code is `a`'s (`cvt`'s second operand).
+            // Both codes of the pair `a`'s, the low one read.
             body.push(format!(
-                "cvt.rn.satfinite.e4m3x2.f32 {HALF}0, 0f00000000, {a};"
+                "cvt.rn.satfinite.e4m3x2.f32 {HALF}0, {a}, {a};"
             ));
             body.push(format!("cvt.u32.u16 {INDEX}3, {HALF}0;"));
             body.push(format!("and.b32 {INDEX}3, {INDEX}3, 255;"));
@@ -309,7 +313,7 @@ fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
         }
         Dtype::F8E5M2 => {
             body.push(format!(
-                "cvt.rn.satfinite.e5m2x2.f32 {HALF}0, 0f00000000, {a};"
+                "cvt.rn.satfinite.e5m2x2.f32 {HALF}0, {a}, {a};"
             ));
             body.push(format!("cvt.u32.u16 {INDEX}3, {HALF}0;"));
             body.push(format!("and.b32 {INDEX}3, {INDEX}3, 255;"));
@@ -428,7 +432,7 @@ fn emit_erf(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
         -2.101_024_e-06,
         -5.692_506_4e-05,
         -7.349_906_3e-04,
-        -2.954_599_8e-03,
+        -2.954_6e-03,
         -1.609_603_3e-02,
     ];
     const BETA: [f32; 5] = [

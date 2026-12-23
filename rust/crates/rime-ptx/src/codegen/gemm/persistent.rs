@@ -1198,7 +1198,7 @@ fn build_stage4_hopper_wgmma(
                             let element =
                                 Element { row: row_reg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                             let out = epilogue_element(
-                                &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, bias_ptr,
+                                &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
                                 res_ptr, None,
                             );
                             if out != *reg {
@@ -1266,7 +1266,7 @@ fn build_stage4_hopper_wgmma(
                     let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
                     let element = Element { row: row_reg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                     epilogue_element(
-                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, bias_ptr, res_ptr,
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr, res_ptr,
                         acc_in_ptr,
                     )
                 };
@@ -2004,7 +2004,7 @@ fn build_stage4_mma_sync(
                                 let element =
                                     Element { row: row_reg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                                 let out = epilogue_element(
-                                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, bias_ptr,
+                                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
                                     res_ptr, None,
                                 );
                                 if out != *reg {
@@ -2073,7 +2073,7 @@ fn build_stage4_mma_sync(
                     let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
                     let element = Element { row: rreg, col: "%r_gcol", group: None, rows: "%r_M", cols: "%r_ldo" };
                     epilogue_element(
-                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, bias_ptr, res_ptr,
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr, res_ptr,
                         acc_in_ptr,
                     )
                 };

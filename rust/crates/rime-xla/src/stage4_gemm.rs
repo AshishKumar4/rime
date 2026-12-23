@@ -309,9 +309,9 @@ pub struct PlanHooks {
 
 impl PlanHooks {
     pub fn hooks(&self) -> Hooks<'_> {
-        let read = |read: &Option<(MmaDType, Program)>| {
+        fn read(read: &Option<(MmaDType, Program)>) -> Option<Read<'_>> {
             read.as_ref().map(|(stored, program)| Read { stored: *stored, program })
-        };
+        }
         Hooks { epilogue: self.epilogue.as_ref(), a: read(&self.a), b: read(&self.b) }
     }
 

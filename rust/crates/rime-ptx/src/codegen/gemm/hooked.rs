@@ -12,7 +12,7 @@ use crate::codegen::gemm::epilogue::{emit_epilogue_elem_f32, emit_gated_pair_f32
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
-use crate::codegen::hooks::emit::{Site, defect, emit};
+use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -68,6 +68,27 @@ impl Role {
 
 /// An epilogue's further outputs' parameters' and registers' prefixes.
 const OUTPUT: (&str, &str) = ("p_hook_o", "%hko");
+
+/// Where a kernel that stores a row of a thread's elements at once keeps an element's further outputs: the
+/// element's column among the row's `width`, each output's row stored after it (`Hooked::store_kept`) as the
+/// kernel stores its own, so their stores coalesce as the output's do.
+#[derive(Debug, Clone, Copy)]
+pub struct Kept {
+    pub column: u32,
+    pub width: u32,
+}
+
+/// The type a kernel's row store writes a further output of `dtype` as, where it writes one: a mask and an
+/// E5M2 output are stored at each element.
+const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
+    match dtype {
+        Dtype::F32 => Some(GemmOutputDType::F32),
+        Dtype::Bf16 => Some(GemmOutputDType::Bf16),
+        Dtype::F16 => Some(GemmOutputDType::F16),
+        Dtype::F8E4M3 => Some(GemmOutputDType::F8E4M3),
+        Dtype::F8E5M2 | Dtype::Pred => None,
+    }
+}
 
 /// An operand a GEMM reads through an element program: the type it lies in global memory as, and the program,
 /// whose one lane is each element widened to FP32 and whose one output is the element the product multiplies,
@@ -318,6 +339,19 @@ impl<'a> Hooked<'a> {
         element: Element<'_>,
         accurate: bool,
     ) -> String {
+        self.element_kept(body, lanes, element, accurate, None)
+    }
+
+    /// `element`, its further outputs a row store writes kept at `kept` where the kernel stores rows
+    /// (`store_kept`), the rest stored at the element.
+    pub fn element_kept(
+        &self,
+        body: &mut Vec<String>,
+        lanes: &[&str],
+        element: Element<'_>,
+        accurate: bool,
+        kept: Option<Kept>,
+    ) -> String {
         let (_, register) = self.role.sides();
         let sides: Vec<String> = (0..self.program.sides().len())
             .map(|side| format!("{register}{side}"))
@@ -343,16 +377,46 @@ impl<'a> Hooked<'a> {
             }
         };
         for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
-            store(
-                body,
-                &outputs[output],
-                made.dtype,
-                &format!("{}{output}", OUTPUT.1),
-                element,
-            );
+            match (kept, row_stored(made.dtype)) {
+                (Some(kept), Some(_)) => body.push(format!(
+                    "mov.f32 {KEPT}{}, {};",
+                    kept_index(output, kept.width, kept.column),
+                    outputs[output]
+                )),
+                _ => store(
+                    body,
+                    &outputs[output],
+                    made.dtype,
+                    &format!("{}{output}", OUTPUT.1),
+                    element,
+                ),
+            }
         }
         outputs[0].clone()
     }
+
+    /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the
+    /// kernel's own row store, given the row's registers, the type it writes and the output's address.
+    pub fn store_kept(
+        &self,
+        body: &mut Vec<String>,
+        width: u32,
+        mut stores: impl FnMut(&mut Vec<String>, &[String], GemmOutputDType, &str),
+    ) {
+        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
+            if let Some(dtype) = row_stored(made.dtype) {
+                let row: Vec<String> = (0..width)
+                    .map(|column| format!("{KEPT}{}", kept_index(output, width, column)))
+                    .collect();
+                stores(body, &row, dtype, &format!("{}{output}", OUTPUT.1));
+            }
+        }
+    }
+}
+
+/// The kept register of further output `output` (from 1) at `column` of a row of `width`.
+const fn kept_index(output: usize, width: u32, column: u32) -> u32 {
+    (output as u32 - 1) * width + column
 }
 
 /// `value` stored as `dtype` at `element`'s place in a `[rows, cols]` buffer at `base`.
@@ -365,7 +429,11 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
     body.push(format!("mul.wide.u32 %hkd0, %hkr0, {};", dtype.bytes()));
     body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
     match dtype {
-        Dtype::F32 | Dtype::Pred => body.push(format!("st.global.f32 [%hkd0], {value};")),
+        Dtype::F32 => body.push(format!("st.global.f32 [%hkd0], {value};")),
+        Dtype::Pred => {
+            body.push(format!("selp.u32 %hkr3, 1, 0, {value};"));
+            body.push("st.global.u8 [%hkd0], %hkr3;".into());
+        }
         Dtype::Bf16 => {
             body.push(format!("cvt.rn.bf16.f32 %hkh0, {value};"));
             body.push("st.global.b16 [%hkd0], %hkh0;".into());
@@ -381,7 +449,7 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
                 "e5m2x2"
             };
             body.push(format!(
-                "cvt.rn.satfinite.{pair}.f32 %hkh0, 0f00000000, {value};"
+                "cvt.rn.satfinite.{pair}.f32 %hkh0, {value}, {value};"
             ));
             body.push("cvt.u32.u16 %hkr3, %hkh0;".into());
             body.push("st.global.u8 [%hkd0], %hkr3;".into());
@@ -390,8 +458,9 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
 }
 
 /// One element of a GEMM's epilogue: the element program where the call gives one (`hook`, its lanes the
-/// accumulator or a gated pair's two, then the element's initial accumulator where accumulating), else the
-/// fused epilogue the request names; the FP32 register the kernel stores.
+/// accumulator or a gated pair's two, then the element's initial accumulator where accumulating; its further
+/// outputs kept where the kernel stores rows, `Kept`), else the fused epilogue the request names; the FP32
+/// register the kernel stores.
 #[allow(clippy::too_many_arguments)]
 pub fn epilogue_element(
     body: &mut Vec<String>,
@@ -400,13 +469,14 @@ pub fn epilogue_element(
     hook: Option<&Hooked<'_>>,
     lanes: &[&str],
     element: Element<'_>,
+    kept: Option<Kept>,
     bias_ptr: Option<&str>,
     res_ptr: Option<&str>,
     acc_in_ptr: Option<&str>,
 ) -> String {
     match (hook, lanes) {
         (Some(hooked), _) => {
-            let out = hooked.element(body, lanes, element, req.accurate);
+            let out = hooked.element_kept(body, lanes, element, req.accurate, kept);
             if acc_in_ptr.is_some() {
                 emit_epilogue_elem_f32(
                     body,

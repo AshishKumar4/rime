@@ -33,7 +33,7 @@ use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_tgmm_tile_header,
     emit_tgmm_transpose_stage, first_registers,
 };
-use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, epilogue_element};
+use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -467,9 +467,30 @@ pub(crate) fn emit_coalesced_row_stores(
     }
 }
 
-/// A gated pair's element: the program where one runs, guarded to the output's bounds (it stores its further
-/// outputs at the element), its lanes the gate's and up's registers, its result left in the gate's; else the
-/// fused pair in place.
+/// A program's further outputs kept over a row of `width` of a thread's elements, stored as the row's own
+/// (`emit_coalesced_row_stores`) from `%r_gcol` on, `tag` the row's.
+fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, width: u32, tag: &str) {
+    if let Some(hooked) = hooked {
+        hooked.store_kept(body, width, |body, row, dtype, base| {
+            emit_coalesced_row_stores(
+                body,
+                row,
+                dtype,
+                false,
+                false,
+                base,
+                "%r_grow",
+                "%r_gcol",
+                "%r_ldo",
+                &format!("{tag}_{}", base.trim_start_matches('%')),
+            );
+        });
+    }
+}
+
+/// A gated pair's element: the program where one runs, guarded to the output's bounds (its further outputs
+/// kept at `kept` for the row's stores, `store_kept`), its lanes the gate's and up's registers, its result left
+/// in the gate's; else the fused pair in place.
 #[allow(clippy::too_many_arguments)]
 fn emit_gated_element(
     body: &mut Vec<String>,
@@ -479,6 +500,7 @@ fn emit_gated_element(
     element: Element<'_>,
     (gate, up): (&str, &str),
     column: u32,
+    kept: Kept,
     skip: &str,
 ) {
     match hooked {
@@ -490,7 +512,7 @@ fn emit_gated_element(
             body.push(format!("setp.lt.u32 %p_col_ok, {}, {};", element.col, element.cols));
             body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
             body.push(format!("@!%p_store bra {skip};"));
-            let out = hooked.element(body, &[gate, up], element, req.accurate);
+            let out = hooked.element_kept(body, &[gate, up], element, req.accurate, Some(kept));
             body.push(format!("mov.f32 {gate}, {out};"));
             body.push(format!("{skip}:"));
         }
@@ -573,8 +595,9 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 emit_apply_epilogue_input_scales_f32(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
+                let kept = Some(Kept { column: c, width: 32 });
                 let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, None,
+                    body, req, round_pre_act, hooked, &[reg.as_str()], element, kept, bias_ptr, res_ptr, None,
                 );
                 if out != reg {
                     body.push(format!("mov.f32 {reg}, {out};"));
@@ -585,6 +608,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &regs, GemmOutputDType::MxFp8, req.tiled_scales,
                 "%rd_out", "%rd_os", None, "%r_grow", "%r_gcol", "%r_ldo",
             );
+            store_kept(body, hooked, 32, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !is_swiglu {
@@ -605,8 +629,9 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 emit_apply_epilogue_input_scales_f32(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
+                let kept = Some(Kept { column: c, width: 16 });
                 let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, None,
+                    body, req, round_pre_act, hooked, &[reg.as_str()], element, kept, bias_ptr, res_ptr, None,
                 );
                 if out != reg {
                     body.push(format!("mov.f32 {reg}, {out};"));
@@ -617,6 +642,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &regs, GemmOutputDType::NvFp4, req.tiled_scales,
                 "%rd_out", "%rd_os", out_tscale, "%r_grow", "%r_gcol", "%r_ldo",
             );
+            store_kept(body, hooked, 16, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if is_swiglu && req.output_dtype.is_block_quant() {
@@ -652,7 +678,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     let column = out_seg + seg_off + c;
                     emit_gated_element(
                         body, req, round_pre_act, hooked, element, (&g_reg, &u_reg), column,
-                        &format!("L_BSWQH_{p}_{b}_{c}"),
+                        Kept { column: c, width: blk_elems }, &format!("L_BSWQH_{p}_{b}_{c}"),
                     );
                 }
                 body.push(format!("add.u32 %r_gcol, %r_dcol, {};", out_seg + seg_off));
@@ -664,6 +690,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     body, &regs, req.output_dtype, req.tiled_scales,
                     "%rd_out", "%rd_os", out_tscale, "%r_grow", "%r_gcol", "%r_ldo",
                 );
+                store_kept(body, hooked, blk_elems, &format!("SWQ_{p}_{b}"));
                 body.push(format!("L_EPSWQ_{p}_{b}:"));
             }
         }
@@ -718,7 +745,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     let column = out_seg + seg_off + c;
                     emit_gated_element(
                         body, req, round_pre_act, hooked, element, (&g_reg, &u_reg), column,
-                        &format!("L_EPSWH_{p}_{seg_off}_{c}"),
+                        Kept { column: c, width: w }, &format!("L_EPSWH_{p}_{seg_off}_{c}"),
                     );
                 }
                 body.push(format!("add.u32 %r_gcol, %r_dcol, {};", out_seg + seg_off));
@@ -735,6 +762,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     "%r_ldo",
                     &format!("SW_{p}_{seg_off}"),
                 );
+                store_kept(body, hooked, w, &format!("SW_{p}_{seg_off}"));
                 seg_off += w;
             }
         }
@@ -802,8 +830,10 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 emit_apply_epilogue_input_scales_f32(
                     body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                 );
+                let kept = Some(Kept { column: i, width: chunk });
                 let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, acc_in_ptr,
+                    body, req, round_pre_act, hooked, &[reg.as_str()], element, kept, bias_ptr, res_ptr,
+                    acc_in_ptr,
                 );
                 if out != reg {
                     body.push(format!("mov.f32 {reg}, {out};"));
@@ -824,6 +854,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             "%r_ldo",
             "EL",
         );
+        store_kept(body, hooked, chunk, "EL");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
             body.push("add.u32 %r_ch, %r_ch, 1;".into());
@@ -862,8 +893,10 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     emit_apply_epilogue_input_scales_f32(
                         body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
                     );
+                    let kept = Some(Kept { column: c, width: chunk });
                     let out = epilogue_element(
-                        body, req, round_pre_act, hooked, &[reg.as_str()], element, bias_ptr, res_ptr, acc_in_ptr,
+                        body, req, round_pre_act, hooked, &[reg.as_str()], element, kept, bias_ptr, res_ptr,
+                        acc_in_ptr,
                     );
                     if out != reg {
                         body.push(format!("mov.f32 {reg}, {out};"));
@@ -885,6 +918,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 "%r_ldo",
                 &format!("EL_{ch}"),
             );
+            store_kept(body, hooked, chunk, &format!("EL_{ch}"));
         }
     }
 }

@@ -1189,7 +1189,7 @@ fn build_gmm_hopper(
                 let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
                 let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                 let out = epilogue_element(
-                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None,
+                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None, None,
                 );
                 emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
@@ -1211,7 +1211,7 @@ fn build_gmm_hopper(
                 );
                 let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                 let out = epilogue_element(
-                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, bias_ptr, res_ptr, acc_in_ptr,
+                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr, acc_in_ptr,
                 );
                 emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
@@ -1885,7 +1885,7 @@ fn build_gmm_mma_sync(
                     let element =
                         Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                     let out = epilogue_element(
-                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None,
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None, None,
                     );
                     emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
@@ -1912,7 +1912,7 @@ fn build_gmm_mma_sync(
                     let element =
                         Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                     let out = epilogue_element(
-                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, bias_ptr, res_ptr, acc_in_ptr,
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr, acc_in_ptr,
                     );
                     emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
@@ -2573,7 +2573,7 @@ fn build_gmm_weight_only_mxfp8(
             );
             let element = Element { row: r_reg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
             let out = epilogue_element(
-                &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gr.as_str(), ur.as_str()], element, None, None, None,
+                &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gr.as_str(), ur.as_str()], element, None, None, None, None,
             );
             emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo");
             body.push(format!("L_WME_G_{sub}:"));
@@ -2596,7 +2596,7 @@ fn build_gmm_weight_only_mxfp8(
                 let element =
                     Element { row: r_reg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                 let out = epilogue_element(
-                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, bias_ptr, res_ptr,
+                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr,
                     acc_in_ptr,
                 );
                 emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo");
