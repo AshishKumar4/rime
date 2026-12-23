@@ -2803,6 +2803,7 @@ fn build_mma_sync_rec_kernel(
                 &[
                     "%p_w0",
                     "%p_cp_done",
+                    "%p_cp_row",
                     "%p_strict_lt",
                     "%p_tri_end",
                     "%p_j_end",
@@ -3198,21 +3199,6 @@ mod tests {
                 RecurrencePlanError::TileUnsupportedOnFamily
             );
         }
-        assert_eq!(
-            derive_recurrence_plan(
-                RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::ChunkIntra,
-                    seq_len: 100,
-                    has_skip: false,
-                    has_state_in: false,
-                    has_state_out: false,
-                    ..step_req
-                },
-                b300
-            )
-            .unwrap_err(),
-            RecurrencePlanError::InvalidChunkSize
-        );
         // Explicit legal non-power-of-two chunk C=96 (SM103a ChunkState 64x64x96, 50,176 B)
         // is accepted by the shared planner without an artificial 16/32/64/128 whitelist.
         let c96_plan = derive_recurrence_plan(

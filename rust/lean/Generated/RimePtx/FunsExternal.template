@@ -59,6 +59,16 @@ axiom core.num.U64.saturating_mul : Std.U64 → Std.U64 → Result Std.U64
 @[rust_fun "core::num::{u64}::isqrt"]
 axiom core.num.U64.isqrt : Std.U64 → Result Std.U64
 
+/-- [core::option::{core::option::Option<T>}::and_then]:
+    Source: '/rustc/library/core/src/option.rs', lines 1539:4-1541:61
+    Name pattern: [core::option::{core::option::Option<@T>}::and_then]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::and_then"]
+axiom core.option.Option.and_then
+  {T : Type _} {U : Type _} {F : Type _} (opsfunctionFnOnceFTupleTOptionInst :
+  core.ops.function.FnOnce F T (Option U)) :
+  Option T → F → Result (Option U)
+
 /-- [core::str::{str}::as_bytes]:
     Source: '/rustc/library/core/src/str/mod.rs', lines 515:4-515:41
     Name pattern: [core::str::{str}::as_bytes]

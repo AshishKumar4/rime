@@ -155,7 +155,8 @@ fn emit_stage_gmem_2d_16(
     body.push(format!("rem.u32 %r_lc, %r_i, {smem_cols};"));
     // Zeros past the columns read and past the chunk's tokens (`%r_valid`: a tail's).
     body.push(format!("setp.lt.u32 %p_in, %r_lc, {cols};"));
-    body.push("setp.lt.and.u32 %p_in, %r_lr, %r_valid, %p_in;".into());
+    body.push("setp.lt.u32 %p_cp_row, %r_lr, %r_valid;".into());
+    body.push("and.pred %p_in, %p_in, %p_cp_row;".into());
     body.push("mov.b16 %h0, 0;".into());
     body.push(format!("@!%p_in bra L_SG_ST_{tag};"));
     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {g_stride_elems}, %r_lc;"));
@@ -215,7 +216,8 @@ pub(super) fn emit_copy_rows(
     // A tail's rows past its tokens: zeros, or its last token's row where they hold its value on.
     let read_row = match tail {
         Tail::Zeros => {
-            body.push("setp.lt.and.u32 %p_in, %r_lr, %r_valid_ld, %p_in;".into());
+            body.push("setp.lt.u32 %p_cp_row, %r_lr, %r_valid_ld;".into());
+            body.push("and.pred %p_in, %p_in, %p_cp_row;".into());
             "%r_lr"
         }
         Tail::Last => {
@@ -979,7 +981,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
             body.push("shl.b32 %r_idx, %r_tid, 2;".into());
             body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
-            body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
+            body.push("ld.global.u32 %r_g_word, [%rd_load_src];".into());
+            body.push("st.shared.u32 [%r_saddr], %r_g_word;".into());
             body.push(format!("L_GPH_{suffix}:"));
         }
         let mut copy = |src: &str, slot: usize, row: [u32; 3], core_matrix: bool, tail: Tail, tag: &str| {
@@ -1516,7 +1519,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_oob_s", "%p_ddone",
-                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_cp_done", "%p_rowok",
+                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_cp_done", "%p_cp_row", "%p_rowok",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
@@ -1532,7 +1535,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             PtxType::U32,
             &[
                 "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_last",
-                "%r_valid_ld", "%r_last_ld", "%r_lr_src",
+                "%r_valid_ld", "%r_last_ld", "%r_lr_src", "%r_g_word",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
                 "%r_dhf_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
                 "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
