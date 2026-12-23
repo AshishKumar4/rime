@@ -447,9 +447,10 @@ impl Stage4RecurrencePlan {
         Ok(ConvBackward { walk, sums, scratch })
     }
 
-    /// A conv backward's launches in order: its walk of every operand to `dx` (result 0) and `dstate_in` (its
-    /// last), then its sums to `dw` (result 1) and `db` (result 2), each through the one scratch buffer.
-    fn conv_backward_launches(&self, emitted: ConvBackward, operands: usize) -> Vec<Stage4LaunchInput> {
+    /// A conv backward's launches in order: its walk of every operand (each its walk's argument) to `dx` (result
+    /// 0) and `dstate_in` (its last), then its sums to `dw` (result 1) and `db` (result 2), each through the one
+    /// scratch buffer.
+    fn conv_backward_launches(&self, emitted: ConvBackward) -> Vec<Stage4LaunchInput> {
         let mut walked = vec![0];
         if self.has_state_in {
             walked.push(2 + u32::from(self.has_bias));
@@ -467,9 +468,9 @@ impl Stage4RecurrencePlan {
             zeroed_scratch_regions: Vec::new(),
             use_pdl,
         };
-        let operands = u32::try_from(operands).expect("a composite's operands fit u32");
+        let operands = (0..emitted.walk.formal_abi.arg_specs.len() as u32).collect();
         vec![
-            launch(emitted.walk, (0..operands).collect(), walked, self.uses_pdl),
+            launch(emitted.walk, operands, walked, self.uses_pdl),
             launch(emitted.sums, Vec::new(), summed, false),
         ]
     }
@@ -1432,7 +1433,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
             Err(reason) => return Ok(PlanOutcome::Declined(reason)),
         };
         let scratch = vec![emitted.scratch];
-        let launches = plan.conv_backward_launches(emitted, req.operands.len());
+        let launches = plan.conv_backward_launches(emitted);
         return finalize_stage4_plan_launches(
             req,
             target_sm,
@@ -1485,7 +1486,7 @@ pub fn compile_stage4_recurrence_kernel(
     if matches!(plan.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd) {
         let emitted = plan.emit_conv_backward().map_err(|err| emission_failure(plan.composite_name(), err))?;
         let scratch = vec![emitted.scratch];
-        let launches = plan.conv_backward_launches(emitted, req.operands.len());
+        let launches = plan.conv_backward_launches(emitted);
         return finalize_stage4_compile_launches(req, target_sm, scratch, launches, plan.composite_name());
     }
     let emitted = plan
