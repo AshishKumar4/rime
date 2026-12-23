@@ -2656,10 +2656,12 @@ mod tests {
                     assert!((f64::from(*g) - r).abs() <= 1e-4 * scale, "taps {taps}: {name}[{i}] {g} != {r}");
                 }
             }
-            // The same conv streamed for want of registers: its input and `state_in` gradients the held walk's.
+            // The same conv streamed for want of registers, a register file's share holding one streamed channel
+            // a thread as the held walk holds: its input and `state_in` gradients the held walk's.
             if !layout.streamed {
                 let mut narrow = b300;
                 narrow.thread_registers = 32;
+                narrow.block_registers = 40 * 1024;
                 let (streamed, narrow_layout) =
                     run_backward(&spec, narrow, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
                 assert!(narrow_layout.streamed, "{narrow_layout:?}");
