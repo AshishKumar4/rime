@@ -3645,7 +3645,7 @@ private theorem pick_decode_key_tile_spec
             | Ok t =>
               simp only [WP.spec_ok]
               have h0 : (0#u32 : Std.U32).val < bkv.val := by scalar_tac
-              refine ⟨?_, ?_⟩ <;> first | exact hfound1 | exact h0 | omega
+              refine ⟨?_, ?_⟩ <;> first | exact hfound1 | exact h0
             | Err e =>
               dsimp only
               have h16 : 16 ≤ bkv.val := by scalar_tac
@@ -3799,7 +3799,8 @@ private theorem plan_decode_forward_spec
           have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
           step as ⟨tiles, _⟩
           clear hi13_le
-          step as ⟨wave, _⟩
+          apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
+          intro wave _
           apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
           intro k hk
           exact ⟨hk.1, fun hd => absurd (hdirect.mpr hd) hnd, fun _ hpos => absurd hpos (by scalar_tac)⟩
@@ -3969,7 +3970,7 @@ theorem derive_attention_plan_sound
     · cases on_forward
       · exact plan_attention_decode_spec req facts gqa (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
       · -- The merge of the parts its split takes: the vector merge's plan, asking for those.
-        try simp only [↓reduceIte]
+        simp only [↓reduceIte]
         have hfwd := plan_decode_forward_spec { req with kind := .DecodeSplitKv } facts gqa (Or.inl rfl)
           hsq_pos hskv_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
         refine WP.spec_bind hfwd (fun r1 hr1 => ?_)
