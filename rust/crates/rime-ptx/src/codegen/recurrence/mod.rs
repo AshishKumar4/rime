@@ -34,7 +34,8 @@ pub use chunk_bwd::{
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts,
 };
 pub use conv1d::{
-    DepthwiseConv1dSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
+    ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout, emit_depthwise_conv1d_bwd_ptx,
+    emit_depthwise_conv1d_fwd_ptx,
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
@@ -3368,27 +3369,19 @@ mod tests {
             );
             assert_eq!(bwd.formal_abi.ret_specs.len(), 7); // dQ, dK, dV, dH0, dG, dBeta, dSkip
 
-            let cf = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: RecurrencePlanRequest {
+            let cf = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
                     uses_pdl: pdl,
                     ..conv_base
-                },
-            })
+                }))
             .unwrap();
             assert_eq!(cf.formal_abi.ret_specs.len(), 2);
 
-            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: RecurrencePlanRequest {
+            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
                     has_state_out: false,
                     uses_pdl: pdl,
                     ..conv_base
-                },
-            })
+                }))
             .unwrap();
             assert_eq!(cb.formal_abi.ret_specs.len(), 4); // dx, dw, dbias, d_state_in
             assert!(!cb.ptx_text.contains("red.global"), "conv1d_bwd must be zero-atomic");
@@ -3833,10 +3826,7 @@ mod tests {
         //        (`W=4`, `T=2 < 3` and `T=5 > 3`) AND the long-tap streaming loop (`W=31`,
         //        `T=5 < 30` and `T=35 > 30`)!
         {
-            let bwd_only_sout = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
-                target_sm: TargetSm::Sm100a,
-                io_dtype: ReductionIoDType::F32,
-                req: RecurrencePlanRequest {
+            let bwd_only_sout = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
                     dtype: MmaDType::Tf32,
                     decay: DecayKind::None,
@@ -3856,8 +3846,7 @@ mod tests {
                     uses_pdl: false,
                     requested_chunk_size: 0,
                     requested_value_block: 0,
-                },
-            })
+                }))
             .unwrap();
             let res_b = run_ptx_grid(
                 &bwd_only_sout.ptx_text,
@@ -3928,38 +3917,33 @@ mod tests {
                 requested_chunk_size: 0,
                 requested_value_block: 0,
             };
-            let cf_k = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec {
-                target_sm: TargetSm::Sm100a,
-                io_dtype: ReductionIoDType::F32,
-                req: conv_req,
-            })
+            let cf_k = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, conv_req))
             .unwrap();
-            let cb_k = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
-                target_sm: TargetSm::Sm100a,
-                io_dtype: ReductionIoDType::F32,
-                req: RecurrencePlanRequest {
+            let cb_k = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
                     has_state_out: true,
                     ..conv_req
-                },
-            })
+                }))
             .unwrap();
 
             let cx_in: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.31).sin()).collect();
             let cdy: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.57).cos() * 0.7).collect();
             let xf: Vec<f64> = cx_in.iter().map(|&v| v as f64).collect();
 
+            let crate::codegen::abi::GridDimRule::CeilDivArgDim { div, mul, .. } = cf_k.formal_abi.grid_rules[1] else {
+                panic!("a conv's programs are its spans' channel blocks");
+            };
             let fwd_res = run_ptx_grid(
                 &cf_k.ptx_text,
-                [b_dim as u32, 1],
+                [b_dim as u32, (seq_t as u32).div_ceil(div) * mul],
                 cf_k.threads_per_block,
-                0,
+                cf_k.smem_bytes,
                 &[
                     ("p_x", ParamVal::Buf(0)),
                     ("p_w", ParamVal::Buf(1)),
                     ("p_bias", ParamVal::Buf(2)),
                     ("p_state_in", ParamVal::Buf(3)),
-                    ("p_out", ParamVal::Buf(4)),
+                    ("p_out0", ParamVal::Buf(4)),
                     ("p_state_out", ParamVal::Buf(5)),
                     ("p_batch", ParamVal::U32(b_dim as u32)),
                     ("p_seq", ParamVal::U32(seq_t as u32)),

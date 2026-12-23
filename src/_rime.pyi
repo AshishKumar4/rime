@@ -2752,6 +2752,14 @@ def codegen_emit_recurrence_step_staged_ptx(
     stochastic_bf16_state: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    last_only: bool = False,
+    has_output: bool = True,
+    out_dtype: str | None = None,
+    has_write_gate: bool = False,
+    readout: str = "after",
+    has_own: bool = False,
+    gate_activation: str = "silu",
+    norm_rounded: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
     target_sm: str,
@@ -2842,6 +2850,10 @@ def codegen_emit_depthwise_conv1d_ptx(
     has_state_out: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    pieces: list[tuple[int, int, str]] | None = None,
+    has_valid: bool = False,
+    has_documents: bool = False,
+    norm_eps: float = 1e-6,
 ) -> GeneratedKernelDict: ...
 def codegen_derive_tma_2d(
     rows: int,

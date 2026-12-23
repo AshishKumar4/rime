@@ -29,7 +29,7 @@ use crate::codegen::ir::{
     encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
 use crate::codegen::legalize::{
-    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::plan::{
@@ -1468,7 +1468,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
+    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
     let kernel = PtxKernel {
         name: kernel_name,
         params,
@@ -2516,7 +2516,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let isa_plan = legalize_nvidia_request(legalize_req).map_err(RecurrencePlanError::Legalize)?;
+    let isa_plan = legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RecurrencePlanError::Legalize)?;
     let kernel = PtxKernel {
         name: kernel_name,
         params,
