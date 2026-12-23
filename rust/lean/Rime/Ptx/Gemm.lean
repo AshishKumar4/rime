@@ -5906,12 +5906,26 @@ private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRe
       · exact absurd h h2
 
 set_option maxHeartbeats 800000 in
+/-- `read_rows` never panics, and stages an operand read through a program (`GemmReads`) as `GemmRows` says: B lies as it
+did, an operand TMA did not load stays unloaded, and where B lies K-minor TMA still loads both operands or neither. -/
+@[step]
+private theorem read_rows_spec (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
+    (hboth : rows.b_n_minor = false → rows.b_tma = rows.a_tma) :
+    codegen.gemm.plan.read_rows rows reads ⦃ r =>
+      r.b_n_minor = rows.b_n_minor ∧ (rows.a_tma = false → r.a_tma = false) ∧
+        (r.b_n_minor = false → r.b_tma = r.a_tma) ⦄ := by
+  unfold codegen.gemm.plan.read_rows
+  cases ha : reads.a <;> cases hb : reads.b <;> cases hn : rows.b_n_minor <;> cases hat : rows.a_tma <;>
+    cases hbt : rows.b_tma <;>
+    simp_all [core.option.Option.is_some, core.option.Option.unwrap_or, lift, bind_ok, WP.spec_ok]
+
 /-- `derive_gemm_plan_for_b` never panics, and what it accepts is as `GemmPlanOk` says: every tile, stage, thread, split
 and TMEM column within what the device has, descriptors that are legal, and tensor cores that multiply every tile on
-Hopper and Blackwell, whether or not TMA can load its rows. If B lies K-minor, TMA loads both operands or neither. -/
+Hopper and Blackwell, whether or not TMA can load its rows, and whatever operands it reads through programs
+(`reads`). If B lies K-minor, TMA loads both operands or neither. -/
 theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
-    (facts : codegen.legalize.NvidiaTargetFacts) (b_n_minor : Bool) :
-    codegen.gemm.plan.derive_gemm_plan_for_b req facts b_n_minor ⦃ r =>
+    (facts : codegen.legalize.NvidiaTargetFacts) (b_n_minor : Bool) (reads : codegen.gemm.plan.GemmReads) :
+    codegen.gemm.plan.derive_gemm_plan_for_b req facts b_n_minor reads ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok p => GemmPlanOk p req facts ∧
@@ -6010,19 +6024,24 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
         intro _ _ h
         cases h
   intro b_tma hboth
-  apply WP.spec_mono (plan_gemm_rows_spec req facts { a_tma, b_tma, b_n_minor := minor } hm hn hk hpdl hclc
-    (fun h => ⟨(hgrp h).2.1, (hgrp h).2.2.1⟩) hnot_gemv hnot_merge hnot_wo htgmm
+  apply WP.spec_bind (read_rows_spec
+    { a_tma, b_tma, b_n_minor := minor, a_raw := req.dtype, b_raw := req.dtype } reads hboth)
+  intro rows hrows
+  obtain ⟨hrows_minor, hrows_a, hrows_both⟩ := hrows
+  apply WP.spec_mono (plan_gemm_rows_spec req facts rows hm hn hk hpdl hclc
+    (fun h => ⟨(hgrp h).2.1, (hgrp h).2.2.1⟩) hnot_gemv hnot_merge hnot_wo
+    (fun ht hmx hnv => hrows_a (htgmm ht hmx hnv))
     (fun h => by
       have : cores = false := by
         cases hc : cores
         · rfl
         · exact absurd (hcores.mp hc) h
-      simp [hminor, this])
-    hboth)
+      simp [hrows_minor, hminor, this])
+    hrows_both)
   intro r hr
   cases r with
   | Err _ => trivial
-  | Ok p => exact ⟨hr.1, fun h _ => hr.2 (by simp [hminor, h])⟩
+  | Ok p => exact ⟨hr.1, fun h _ => hr.2 (by simp [hrows_minor, hminor, h])⟩
 
 /-- `derive_gemm_plan` is the same for a B that lies K-minor. -/
 theorem derive_gemm_plan_sound (req : codegen.gemm.plan.GemmPlanRequest)
@@ -6032,7 +6051,7 @@ theorem derive_gemm_plan_sound (req : codegen.gemm.plan.GemmPlanRequest)
       | .Err _ => True
       | .Ok p => GemmPlanOk p req facts ∧ (MultipliesTiles req → p.b_uses_tma = p.uses_tma) ⦄ := by
   unfold codegen.gemm.plan.derive_gemm_plan
-  apply WP.spec_mono (derive_gemm_plan_for_b_sound req facts false)
+  apply WP.spec_mono (derive_gemm_plan_for_b_sound req facts false codegen.gemm.plan.GemmReads.NONE)
   intro r hr
   cases r with
   | Err _ => trivial

@@ -771,12 +771,21 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
   active_ctas : Std.U32
 
+/-- [rime_ptx::codegen::gemm::plan::GemmReads]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1956:0-1959:1
+    Visibility: public -/
+structure codegen.gemm.plan.GemmReads where
+  a : Option codegen.ir.MmaDType
+  b : Option codegen.ir.MmaDType
+
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1954:0-1958:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1969:0-1975:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool
   b_n_minor : Bool
+  a_raw : codegen.ir.MmaDType
+  b_raw : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
     Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 108:0-125:1
