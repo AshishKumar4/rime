@@ -84,6 +84,9 @@ pub struct AttentionPlanRequest {
     pub has_doc_ids: bool,
     pub accurate: bool,
     pub uses_pdl: bool,
+    /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes
+    /// (`AttentionSurface::keeps_probabilities`), which may take a tile of their own (`owns_probability_tile`).
+    pub keeps_probabilities: bool,
     /// Optional explicit overrides (`0` = hardware-derived).
     pub requested_block_q: u32,
     pub requested_block_kv: u32,
@@ -134,6 +137,9 @@ pub struct PrefillTileConfig {
     pub one_tile: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
+    /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
+    /// a call with the bias's gradient and a fill or a dropout.
+    pub keeps_probabilities: bool,
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -1112,21 +1118,36 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
 /// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail. Where its 512 columns hold not all
 /// three, one CTA of a tile accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient
 /// at the start and the tail past the wider.
+/// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
+/// reads probabilities other than `dV`'s (`keeps`) and `P` holds those of the `dV` that the CTA makes. A tile of keys that
+/// two CTAs share leaves `dV` to the other, whose `P` is its own.
+pub const fn owns_probability_tile(
+    family: NvidiaIsaFamily,
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
+    keeps: bool,
+) -> bool {
+    let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    keeps && key_grads && blackwell && !splits_key_tile(block_kv, head_dim, value_dim, key_grads)
+}
+
+/// Blackwell backward: whether each tile of keys takes two CTAs, where the gradients of its keys and values and its
+/// scratch (`max(block_kv, head_dim)` columns) pass the 512 columns of tensor memory.
+pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> bool {
+    let tail = if block_kv >= head_dim { block_kv } else { head_dim };
+    key_grads && head_dim as u64 + value_dim as u64 + tail as u64 > 512
+}
+
 pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
         return Some((tail, false));
     }
-    let grads = match head_dim.checked_add(value_dim) {
-        Some(v) => v,
-        None => return None,
-    };
-    let whole = match grads.checked_add(tail) {
-        Some(v) => v,
-        None => return None,
-    };
-    if whole <= 512 {
-        return Some((whole, false));
+    if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
+        // At most 512 columns, so no sum overflows.
+        return Some((head_dim + value_dim + tail, false));
     }
     let wider = if head_dim >= value_dim { head_dim } else { value_dim };
     match wider.checked_add(tail) {
@@ -1374,9 +1395,25 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        match s2.checked_add(p2) {
-            Some(v) => Ok(v),
-            None => Err(AttentionPlanError::SmemBudgetExceeded),
+        let s3 = match s2.checked_add(p2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let owns = owns_probability_tile(
+            cfg.family,
+            cfg.block_kv,
+            cfg.head_dim,
+            cfg.value_dim,
+            cfg.key_grads,
+            cfg.keeps_probabilities,
+        );
+        if owns {
+            match s3.checked_add(p_bytes) {
+                Some(v) => Ok(v),
+                None => Err(AttentionPlanError::SmemBudgetExceeded),
+            }
+        } else {
+            Ok(s3)
         }
     } else {
         let k_elems = match local_kv.checked_mul(cfg.head_dim) {
@@ -1501,6 +1538,7 @@ pub fn derive_prefill_resources(
     head_dim: u32,
     value_dim: u32,
     stages: u32,
+    keeps: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     let res = derive_prefill_resources(PrefillTileConfig {
@@ -1515,6 +1553,7 @@ pub fn derive_prefill_resources(
         cta_div: 1,
         one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
         key_grads: true,
+        keeps_probabilities: keeps,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
@@ -1545,18 +1584,19 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
+            req.keeps_probabilities,
         )?;
         return Ok((req.requested_block_kv, res));
     }
     if is_bwd {
         let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages)?;
+            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities)?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1568,6 +1608,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
+                    req.keeps_probabilities,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),

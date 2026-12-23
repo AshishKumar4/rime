@@ -19,3 +19,14 @@ pub mod recurrence;
 pub mod reduction;
 pub mod rows;
 pub mod tma;
+
+/// Emits murmur3's 32-bit finaliser of `word` in place (Dew's `dew._hashing.fmix32`), through `scratch`: every bit of the
+/// word reaches every bit of the result.
+pub(crate) fn emit_fmix32(body: &mut Vec<String>, word: &str, scratch: &str) {
+    for (shift, multiplier) in [(16, Some("0x85EBCA6B")), (13, Some("0xC2B2AE35")), (16, None)] {
+        body.extend([format!("shr.u32 {scratch}, {word}, {shift};"), format!("xor.b32 {word}, {word}, {scratch};")]);
+        if let Some(multiplier) = multiplier {
+            body.push(format!("mul.lo.u32 {word}, {word}, {multiplier};"));
+        }
+    }
+}

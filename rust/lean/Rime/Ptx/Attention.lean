@@ -71,15 +71,16 @@ def prefillPvK (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
 
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV stages with exact aligned PV K extent for V, and trailer for forward, whose `P` stays in registers or tensor
-memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward). -/
+memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward, with a third P where the CTA holds one
+(`owns`, `ownsProbTile`)). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-    (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages : Nat) : Nat :=
+    (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages : Nat) (owns : Bool) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
   if is_bwd = true then
     1024 +
     (alignedTileBytesNat dtype (block_kv * hd) + alignedTileBytesNat dtype (block_kv * dv)) +
     stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat dtype (local_q * dv)) +
-    2 * alignedTileBytesNat dtype (local_q * block_kv)
+    (if owns = true then 3 else 2) * alignedTileBytesNat dtype (local_q * block_kv)
   else
     stages * alignUp1024 (tileBytesNat dtype (local_kv * hd) +
                           tileBytesNat dtype (pv_k * dv)) +
@@ -110,6 +111,22 @@ past the wider; the tail alone without the keys' gradients (`keys`). -/
 def prefillBwdCols (bkv hd dv : Nat) (keys : Bool) : Nat :=
   if keys = false then max bkv hd
   else if hd + dv + max bkv hd ≤ 512 then hd + dv + max bkv hd else max hd dv + max bkv hd
+
+/-- Whether each tile of keys of a Blackwell backward takes two CTAs (`splits_key_tile`): the keys' and values' gradients
+and the tail pass 512 columns. -/
+def prefillSplitsKeyTile (bkv hd dv : Nat) (keys : Bool) : Bool :=
+  keys && decide (512 < hd + dv + max bkv hd)
+
+/-- Whether a backward CTA holds a third tile of probabilities (`owns_probability_tile`): on Blackwell, where the bias's
+gradient reads probabilities other than `dV`'s (`keeps`) and the CTA makes `dV` of a tile of keys it holds alone. -/
+def ownsProbTile (family : codegen.legalize.NvidiaIsaFamily) (bkv hd dv : Nat) (keys keeps : Bool) : Bool :=
+  if keeps then
+    if keys then
+      match family with
+      | .BlackwellTcgen05Tmem => !prefillSplitsKeyTile bkv hd dv keys
+      | _ => false
+    else false
+  else false
 
 /-- The columns `P` packs a Blackwell forward's `block_kv` scores into. -/
 def prefillPCols (dtype : codegen.ir.MmaDType) (bkv : Nat) : Nat :=
@@ -612,7 +629,9 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647 ∧
     PrefillFamilyTilesOk facts.family false p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
     prefillSmemBytesMin facts.family false req.dtype p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
-      p.block_kv.val p.stages.val ≤ p.smem_bytes.val ∧
+      p.block_kv.val p.stages.val
+      (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val true req.keeps_probabilities)
+      ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧
       prefillTmemNeed (walksOneTile false req.mask p.block_q.val p.block_kv.val) (prefillPCols req.dtype p.block_kv.val)
@@ -622,7 +641,9 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647 ∧
     PrefillFamilyTilesOk facts.family true p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
     prefillSmemBytesMin facts.family true req.dtype p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
-      p.block_kv.val p.stages.val ≤ p.smem_bytes.val ∧
+      p.block_kv.val p.stages.val
+      (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val true req.keeps_probabilities)
+      ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧
       prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val true ≤ p.tmem_columns.val))
@@ -1093,6 +1114,34 @@ private theorem blackwell_prefill_lookahead_spec (consumers block_kv head_dim st
             exact ⟨by decide, by decide, by rw [blackwellLookahead_eq_one (Or.inr (by omega))]; decide⟩
 
 @[step]
+private theorem splits_key_tile_spec (block_kv head_dim value_dim : Std.U32) (key_grads : Bool) :
+    codegen.attention.plan.splits_key_tile block_kv head_dim value_dim key_grads ⦃ b =>
+      b = prefillSplitsKeyTile block_kv.val head_dim.val value_dim.val key_grads ⦄ := by
+  unfold codegen.attention.plan.splits_key_tile prefillSplitsKeyTile
+  have htail :
+      (if block_kv ≥ head_dim then ok block_kv else ok head_dim) ⦃ t =>
+        t.val = max block_kv.val head_dim.val ⦄ := by
+    by_cases hge : block_kv ≥ head_dim
+    · simp only [hge, ↓reduceIte, WP.spec_ok]
+      have : head_dim.val ≤ block_kv.val := by scalar_tac
+      omega
+    · simp only [hge, ↓reduceIte, WP.spec_ok]
+      have : block_kv.val < head_dim.val := by scalar_tac
+      omega
+  apply WP.spec_bind htail
+  intro tail htv
+  cases key_grads
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, Bool.false_and]
+  · simp only [↓reduceIte, lift, bind_ok]
+    have hh : (UScalar.cast .U64 head_dim).val = head_dim.val := by scalar_tac
+    have hv : (UScalar.cast .U64 value_dim).val = value_dim.val := by scalar_tac
+    have ht : (UScalar.cast .U64 tail).val = tail.val := by scalar_tac
+    step as ⟨i2, hi2⟩
+    step as ⟨i4, hi4⟩
+    simp only [Bool.true_and, decide_eq_decide]
+    constructor <;> intro h <;> scalar_tac
+
+@[step]
 private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (key_grads : Bool) :
     codegen.attention.plan.backward_columns block_kv head_dim value_dim key_grads ⦃ o =>
       match o with
@@ -1117,47 +1166,46 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
     unfold prefillBwdCols
     simp only [↓reduceIte]
     exact htv
-  · simp only [↓reduceIte, lift, bind_ok]
-    cases hm : U32.checked_add head_dim value_dim with
-    | none => simp only [WP.spec_ok]
-    | some v =>
-      have hv := attn_u32_checked_add_some hm
-      dsimp only
-      cases ha : U32.checked_add v tail with
+  · simp only [↓reduceIte]
+    apply WP.spec_bind (splits_key_tile_spec block_kv head_dim value_dim true)
+    intro b hb
+    simp only [prefillSplitsKeyTile, Bool.true_and] at hb
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hle : head_dim.val + value_dim.val + max block_kv.val head_dim.val ≤ 512 := by
+        have := (decide_eq_false_iff_not.mp hb.symm)
+        omega
+      step as ⟨i, hi⟩
+      step as ⟨i1, hi1⟩
+      show i1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
+      unfold prefillBwdCols
+      simp only [Bool.true_eq_false, ↓reduceIte]
+      split <;> omega
+    · simp only [↓reduceIte]
+      have hgt : 512 < head_dim.val + value_dim.val + max block_kv.val head_dim.val :=
+        decide_eq_true_iff.mp hb.symm
+      have hwider :
+          (if head_dim ≥ value_dim then ok head_dim else ok value_dim) ⦃ w =>
+            w.val = max head_dim.val value_dim.val ⦄ := by
+        by_cases hge : head_dim ≥ value_dim
+        · simp only [hge, ↓reduceIte, WP.spec_ok]
+          have : value_dim.val ≤ head_dim.val := by scalar_tac
+          omega
+        · simp only [hge, ↓reduceIte, WP.spec_ok]
+          have : head_dim.val < value_dim.val := by scalar_tac
+          omega
+      apply WP.spec_bind hwider
+      intro wider hw
+      simp only [lift, bind_ok]
+      cases ha2 : U32.checked_add wider tail with
       | none => simp only [WP.spec_ok]
-      | some v1 =>
-        have hv1 := attn_u32_checked_add_some ha
-        dsimp only
-        by_cases hle : v1 ≤ 512#u32
-        · simp only [hle, ↓reduceIte, WP.spec_ok]
-          have h512 : v1.val ≤ 512 := by scalar_tac
-          show v1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
-          unfold prefillBwdCols
-          simp only [Bool.true_eq_false, ↓reduceIte]
-          split <;> omega
-        · simp only [hle, ↓reduceIte]
-          have h512 : ¬ v1.val ≤ 512 := by scalar_tac
-          have hwider :
-              (if head_dim ≥ value_dim then ok head_dim else ok value_dim) ⦃ w =>
-                w.val = max head_dim.val value_dim.val ⦄ := by
-            by_cases hge : head_dim ≥ value_dim
-            · simp only [hge, ↓reduceIte, WP.spec_ok]
-              have : value_dim.val ≤ head_dim.val := by scalar_tac
-              omega
-            · simp only [hge, ↓reduceIte, WP.spec_ok]
-              have : head_dim.val < value_dim.val := by scalar_tac
-              omega
-          apply WP.spec_bind hwider
-          intro wider hw
-          cases ha2 : U32.checked_add wider tail with
-          | none => simp only [WP.spec_ok]
-          | some v2 =>
-            have hv2 := attn_u32_checked_add_some ha2
-            simp only [WP.spec_ok]
-            show v2.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
-            unfold prefillBwdCols
-            simp only [Bool.true_eq_false, ↓reduceIte]
-            split <;> omega
+      | some v2 =>
+        have hv2 := attn_u32_checked_add_some ha2
+        simp only [WP.spec_ok]
+        show v2.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
+        unfold prefillBwdCols
+        simp only [Bool.true_eq_false, ↓reduceIte]
+        split <;> omega
 
 @[step]
 private theorem derive_prefill_tmem_spec
@@ -1646,6 +1694,17 @@ private theorem validate_prefill_tiles_spec
             · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
+/-- Whether a backward CTA holds a third tile of probabilities (`ownsProbTile`). -/
+private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaFamily)
+    (block_kv head_dim value_dim : Std.U32) (key_grads keeps : Bool) :
+    codegen.attention.plan.owns_probability_tile family block_kv head_dim value_dim key_grads keeps ⦃ b =>
+      b = ownsProbTile family block_kv.val head_dim.val value_dim.val key_grads keeps ⦄ := by
+  unfold codegen.attention.plan.owns_probability_tile ownsProbTile
+  cases family <;> cases keeps <;> cases key_grads <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  step as ⟨b, hb⟩
+  rw [← hb]
+  cases b <;> decide
+
 @[step]
 private theorem compute_prefill_smem_for_cfg_spec
     (cfg : codegen.attention.plan.PrefillTileConfig)
@@ -1657,7 +1716,8 @@ private theorem compute_prefill_smem_for_cfg_spec
       | .Err _ => True
       | .Ok smem =>
         prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
-          local_q.val local_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val ≤ smem.val ⦄ := by
+          local_q.val local_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val
+          (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ smem.val ⦄ := by
   unfold codegen.attention.plan.compute_prefill_smem_for_cfg
   simp only [lift, bind_ok]
   cases hm_q : U32.checked_mul local_q cfg.head_dim with
@@ -1740,7 +1800,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                           | .Ok smem =>
                             prefillSmemBytesMin cfg.family false cfg.dtype
                               local_q.val local_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val
-                                ≤ smem.val ⦄ := by
+                                (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ smem.val ⦄ := by
                       cases hm8 : U32.checked_mul v6 cfg.stages with
                        | none => simp only [WP.spec_ok]
                        | some v8 =>
@@ -1875,13 +1935,30 @@ private theorem compute_prefill_smem_for_cfg_spec
                                     | none => simp only [WP.spec_ok]
                                     | some v11 =>
                                       have hv11 := attn_u32_checked_add_some ha11
-                                      simp only [WP.spec_ok]
-                                      unfold prefillSmemBytesMin
-                                      dsimp only
-                                      simp only [↓reduceIte]
                                       rw [hv4, hr1, hr2] at hv9
                                       rw [hr3] at hv8
-                                      omega
+                                      dsimp only
+                                      -- A third tile of probabilities, where the CTA holds one.
+                                      apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim
+                                        cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
+                                      intro owns howns
+                                      rw [← howns]
+                                      cases owns
+                                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                                        unfold prefillSmemBytesMin
+                                        dsimp only
+                                        simp only [Bool.false_eq_true, ↓reduceIte]
+                                        omega
+                                      · simp only [↓reduceIte]
+                                        cases ha12 : U32.checked_add v11 val3 with
+                                        | none => simp only [WP.spec_ok]
+                                        | some v12 =>
+                                          have hv12 := attn_u32_checked_add_some ha12
+                                          simp only [WP.spec_ok]
+                                          unfold prefillSmemBytesMin
+                                          dsimp only
+                                          simp only [↓reduceIte]
+                                          omega
 
 @[step]
 private theorem derive_prefill_resources_spec
@@ -1893,7 +1970,7 @@ private theorem derive_prefill_resources_spec
       | .Ok res =>
         prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
           cfg.block_q.val cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val
-          ≤ res.smem_bytes.val ∧
+          (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ res.smem_bytes.val ∧
         128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
         res.tmem_columns.val ≤ 512 ∧
         (cfg.family = .BlackwellTcgen05Tmem →
@@ -2025,12 +2102,12 @@ private theorem derive_prefill_resources_spec
 
 private def PrefillCandOk
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
+    (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask) (keeps : Bool)
     (block_q block_kv head_dim value_dim stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
   PrefillFamilyTilesOk facts.family is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
   prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val value_dim.val block_kv.val
-    stages.val ≤ res.smem_bytes.val ∧
+    stages.val (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val true keeps) ≤ res.smem_bytes.val ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
@@ -2064,11 +2141,12 @@ private theorem walks_one_key_tile_spec (is_bwd : Bool) (mask : codegen.attentio
 private theorem try_prefill_candidate_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
-    (block_q block_kv head_dim value_dim stages : Std.U32) :
-    codegen.attention.plan.try_prefill_candidate facts is_bwd dtype mask block_q block_kv head_dim value_dim stages ⦃ r =>
+    (block_q block_kv head_dim value_dim stages : Std.U32) (keeps : Bool) :
+    codegen.attention.plan.try_prefill_candidate facts is_bwd dtype mask block_q block_kv head_dim value_dim stages
+      keeps ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok res => PrefillCandOk facts is_bwd dtype mask block_q block_kv head_dim value_dim stages res ⦄ := by
+      | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps block_q block_kv head_dim value_dim stages res ⦄ := by
   unfold codegen.attention.plan.try_prefill_candidate
   step as ⟨rv, hrv⟩
   cases rv with
@@ -2079,7 +2157,7 @@ private theorem try_prefill_candidate_spec
     apply WP.spec_bind
       (derive_prefill_resources_spec
         { family := facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-          one_tile, key_grads := true } rfl)
+          one_tile, key_grads := true, keeps_probabilities := keeps } rfl)
     intro rr hrr
     cases rr with
     | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2106,7 +2184,7 @@ private theorem pick_prefill_kv_spec
     codegen.attention.plan.pick_prefill_kv req facts is_bwd block_q stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => PrefillCandOk facts is_bwd req.dtype req.mask block_q p.1 req.head_dim req.value_dim stages p.2 ⦄ := by
+      | .Ok p => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities block_q p.1 req.head_dim req.value_dim stages p.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_kv
   by_cases hreq : req.requested_block_kv > 0#u32
   · simp only [hreq, ↓reduceIte]
@@ -2142,7 +2220,7 @@ private theorem pick_prefill_rows_spec
     codegen.attention.plan.pick_prefill_rows req facts rows stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => PrefillCandOk facts false req.dtype req.mask t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+      | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_rows
   step as ⟨r, hr⟩
   cases r with
@@ -2166,7 +2244,7 @@ private theorem pick_prefill_for_stages_spec
     codegen.attention.plan.pick_prefill_for_stages req facts is_bwd stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => PrefillCandOk facts is_bwd req.dtype req.mask t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+      | .Ok t => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_for_stages
   by_cases hreq : req.requested_block_q > 0#u32
   · simp only [hreq, ↓reduceIte]
@@ -2194,7 +2272,7 @@ private theorem pick_prefill_for_stages_spec
               (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
           match r with
           | .Err _ => True
-          | .Ok t => PrefillCandOk facts bwd req.dtype req.mask t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+          | .Ok t => PrefillCandOk facts bwd req.dtype req.mask req.keeps_probabilities t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
       intro bwd
       step as ⟨r, hr⟩
       cases r with
@@ -3820,7 +3898,7 @@ private theorem pick_prefill_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧ t.1.val ≤ 4 ∧
-          PrefillCandOk facts is_bwd req.dtype req.mask t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill
   apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaTargetFacts × Std.U32) =>
     p.1 = facts ∧ 1 ≤ p.2.val ∧ p.2.val ≤ 4)
@@ -3889,7 +3967,7 @@ private theorem plan_attention_prefill_spec
     have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
     have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
         1 ≤ st.val → st.val ≤ 4 →
-        PrefillCandOk facts is_bwd req.dtype req.mask bq bkv req.head_dim req.value_dim st res →
+        PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities bq bkv req.head_dim req.value_dim st res →
         (do
           let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
           ok (core.result.Result.Ok (E := codegen.attention.plan.AttentionPlanError)
