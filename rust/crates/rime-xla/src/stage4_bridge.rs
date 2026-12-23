@@ -1604,8 +1604,33 @@ pub(crate) fn finalize_stage4_compile_launches(
 
     let mut launches = Vec::with_capacity(launch_inputs.len());
     let mut emitted_list = Vec::with_capacity(launch_inputs.len());
-    for (input, evaluated) in launch_inputs.into_iter().zip(evaluated_all) {
+    for (li, (input, evaluated)) in launch_inputs.into_iter().zip(evaluated_all).enumerate() {
         let emitted = input.emitted;
+        if emitted
+            .formal_abi
+            .scratch_specs
+            .iter()
+            .any(|s| s.writes_output && !s.needs_initialized)
+        {
+            let kernel = emitted.module.kernels.first().ok_or_else(|| {
+                XlaError::Verification(format!(
+                    "Stage 4 {composite_name} launch {li} has empty PTX module"
+                ))
+            })?;
+            rime_ptx::codegen::protocol::verify_launch_scratch_coverage(
+                kernel,
+                &emitted.formal_abi,
+                target_sm,
+                &evaluated.args,
+                &evaluated.rets,
+                &input.free_scalars,
+            )
+            .map_err(|why| {
+                XlaError::Verification(format!(
+                    "Stage 4 {composite_name} launch {li} concrete scratch coverage failed: {why}"
+                ))
+            })?;
+        }
         let (payload, metrics) =
             assemble_or_wrap_ptx(emitted.ptx_text.clone(), target_sm, &emitted.symbol, req)?;
         let block_dims = emitted.formal_abi.required_block;
@@ -2330,5 +2355,154 @@ mod tests {
             }],
         };
         assert!(tma_resp.encode().is_ok());
+
+        // Concrete bound-launch scratch coverage in `finalize_stage4_compile_launches` must catch
+        // shape-dependent u32 byte-offset wrap (`512*x + 16*tid` wraps at batch=8_388_609, passes
+        // at batch=1024).
+        use rime_ptx::codegen::abi::ScratchFactor;
+        let dyn_buf_spec = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(2),
+            dims: [
+                DimConstraint::AnyPos,
+                DimConstraint::Fixed(128),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let u32_wrap_abi = FormalKernelAbi {
+            param_roles: vec![
+                FormalParamRole::DeviceArg(0),
+                FormalParamRole::Scratch(0),
+                FormalParamRole::DeviceRet(0),
+            ],
+            scalar_rules: vec![ScalarParamRule::Any; 3],
+            tma_expectations: Vec::new(),
+            arg_specs: vec![dyn_buf_spec],
+            ret_specs: vec![FormalBufferSpec {
+                dims: [
+                    DimConstraint::EqArgDim { arg: 0, dim: 0 },
+                    DimConstraint::Fixed(128),
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                ],
+                ..dyn_buf_spec
+            }],
+            scratch_specs: vec![FormalScratchSpec {
+                min_align: 16,
+                size_factors: [
+                    ScratchFactor::GridDim(0),
+                    ScratchFactor::Fixed(512),
+                    ScratchFactor::One,
+                    ScratchFactor::One,
+                ],
+                needs_initialized: false,
+                writes_output: true,
+            }],
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: Vec::new(),
+            required_block: [128, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [
+                GridDimRule::EqArgDim { arg: 0, dim: 0 },
+                GridDimRule::Fixed(1),
+                GridDimRule::Fixed(1),
+            ],
+            smem_bytes: 0,
+            subbyte_fp4: false,
+            starts: rime_ptx::codegen::abi::BufferStarts {
+                args: vec![16],
+                rets: vec![16],
+                scratches: vec![16],
+            },
+            ptx_blake3: [4; 32],
+        };
+        let u32_wrap_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r2, %r1, 512;
+            mul.lo.u32 %r3, %r0, 16;
+            add.u32 %r2, %r2, %r3;
+            cvt.u64.u32 %rd3, %r2;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let u32_wrap_kernel = rime_ptx::codegen::ir::PtxKernel {
+            name: "k_u32_wrap".into(),
+            params: vec![
+                rime_ptx::codegen::ir::PtxParam {
+                    name: "in".into(),
+                    kind: rime_ptx::codegen::ir::PtxParamKind::Scalar(
+                        rime_ptx::codegen::ir::PtxType::U64,
+                    ),
+                },
+                rime_ptx::codegen::ir::PtxParam {
+                    name: "scratch".into(),
+                    kind: rime_ptx::codegen::ir::PtxParamKind::Scalar(
+                        rime_ptx::codegen::ir::PtxType::U64,
+                    ),
+                },
+                rime_ptx::codegen::ir::PtxParam {
+                    name: "out".into(),
+                    kind: rime_ptx::codegen::ir::PtxParamKind::Scalar(
+                        rime_ptx::codegen::ir::PtxType::U64,
+                    ),
+                },
+            ],
+            directives: rime_ptx::codegen::ir::KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![u32_wrap_body.to_string()].into(),
+        };
+        let mut u32_wrap_emitted = k0.clone();
+        u32_wrap_emitted.symbol = "k_u32_wrap".into();
+        u32_wrap_emitted.module.kernels = vec![u32_wrap_kernel];
+        u32_wrap_emitted.formal_abi = u32_wrap_abi;
+        for (batch, expect_ok) in [(1024u64, true), (8_388_609u64, false)] {
+            let dyn_t = TensorDesc {
+                dtype: Dtype::F32,
+                dims: vec![batch, 128],
+                minor_to_major: vec![1, 0],
+            };
+            let dyn_scratch = vec![ScratchBufferSpec { size_bytes: batch * 512, align_bytes: 16 }];
+            let dyn_env = encode_scratch_envelope(&dyn_scratch, b"DYN_WRAP").unwrap();
+            let dyn_req = CompileKernelRequest {
+                backend_config: dyn_env,
+                target: b300_target(),
+                operands: vec![dyn_t.clone()],
+                results: vec![dyn_t],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let res = finalize_stage4_compile_launches(
+                &dyn_req,
+                TargetSm::Sm103a,
+                dyn_scratch,
+                vec![Stage4LaunchInput {
+                    emitted: u32_wrap_emitted.clone(),
+                    operand_indices: vec![0],
+                    result_indices: vec![0],
+                    scratch_bindings: vec![(0, 0)],
+                    free_scalars: Vec::new(),
+                    zeroed_scratch_regions: Vec::new(),
+                    use_pdl: false,
+                }],
+                "rime.test_dyn_u32_wrap",
+            );
+            assert_eq!(res.is_ok(), expect_ok, "batch={batch}: {res:?}");
+        }
     }
 }

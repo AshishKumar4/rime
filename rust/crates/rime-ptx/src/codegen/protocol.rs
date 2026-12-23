@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope};
 
+use rime_facts::TargetSm;
+
 use crate::codegen::abi::{
     BufferStarts, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, logical_pack_factor,
@@ -33,7 +35,8 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run, Watch,
+    AffineScope, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run, Watch,
+    verify_affine_scratch_coverage,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -483,11 +486,168 @@ struct Planned {
     origins: Vec<[u32; 3]>,
     /// The buffers it has to write every byte of, each with its slot in `launch.buffers`.
     owes: Vec<(OwedTarget, usize)>,
-    /// Uninitialized producer scratches on grids larger than `FULL_SCRATCH_CLUSTERS` that must
-    /// pass the sound CTA-affine tiling proof `(scratch_index, buffer_index)`.
+    /// Uninitialized producer scratches verified by symbolic per-store affine range/stride tiling
+    /// `(scratch_index, buffer_index)`.
     affine_scratches: Vec<(usize, usize)>,
+    /// Scope controlling which grid axes and scalar params are symbolically universal.
+    affine_scope: AffineScope,
     /// Its operands, for diagnostics.
     about: String,
+}
+
+fn storage_slot(abi: &FormalKernelAbi, ret: usize) -> usize {
+    abi.allowed_aliases
+        .iter()
+        .find(|rule| rule.required && usize::from(rule.ret_index) == ret)
+        .map_or(abi.arg_specs.len() + ret, |rule| rule.arg_index.into())
+}
+
+fn abi_wide_scope(abi: &FormalKernelAbi, grid: [u32; 3]) -> AffineScope {
+    let fixed_axes: [bool; 3] =
+        std::array::from_fn(|a| matches!(abi.grid_rules[a], GridDimRule::Fixed(_)));
+    let max_counts: [u64; 3] = std::array::from_fn(|a| match abi.grid_rules[a] {
+        GridDimRule::Fixed(_) => u64::from(grid[a] / abi.required_cluster[a]),
+        GridDimRule::CeilDivArgDimClamped { max, .. } => {
+            u64::from(max / abi.required_cluster[a]).max(1)
+        }
+        _ => u64::from(u32::MAX / abi.required_cluster[a]).max(1),
+    });
+    let fixed_params: Vec<bool> = abi
+        .param_roles
+        .iter()
+        .zip(&abi.scalar_rules)
+        .map(|(role, rule)| match role {
+            FormalParamRole::ScalarU32
+            | FormalParamRole::ScalarU64
+            | FormalParamRole::ScalarF32
+            | FormalParamRole::ScalarF64 => matches!(rule, ScalarParamRule::Fixed(_)),
+            _ => true,
+        })
+        .collect();
+    AffineScope::AbiWide { fixed_axes, max_counts, fixed_params }
+}
+
+/// Verifies that a concrete bound launch unconditionally writes every byte of every uninitialized
+/// producer scratch (`writes_output && !needs_initialized`) without finite-width wrap-around.
+/// Uses exhaustive simulation for `<= FULL_SCRATCH_CLUSTERS` clusters and exact symbolic
+/// per-store affine range/stride tiling for larger grids.
+pub fn verify_launch_scratch_coverage(
+    kernel: &PtxKernel,
+    abi: &FormalKernelAbi,
+    target_sm: TargetSm,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+    free_scalars: &[KernelParamBinding],
+) -> Result<(), String> {
+    let scratch_base = args.len() + rets.len();
+    let uninit_scratches: Vec<(usize, usize)> = abi
+        .scratch_specs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.writes_output && !s.needs_initialized)
+        .map(|(s, _)| (s, scratch_base + s))
+        .collect();
+    if uninit_scratches.is_empty() {
+        return Ok(());
+    }
+    let stmts = kernel.body.stmts()?;
+    let program = Program::lower(stmts)?;
+    let certified = abi
+        .eval_launch(target_sm, args, rets, free_scalars, None)
+        .map_err(|e| format!("concrete scratch launch certification failed: {e}"))?;
+    let grid = certified.grid();
+    let mut buffers = Vec::with_capacity(scratch_base + abi.scratch_specs.len());
+    for (i, contract) in args.iter().chain(rets).enumerate() {
+        let is_arg = i < args.len();
+        buffers.push(Buffer {
+            bytes: contract.checked_byte_len().unwrap_or(0),
+            first: 0,
+            words: None,
+            word_bytes: contract.dtype.element_bytes() as u32,
+            writable: !is_arg || (0..rets.len()).any(|ret| storage_slot(abi, ret) == i),
+            initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
+        });
+    }
+    for spec in &abi.scratch_specs {
+        let bytes = spec.eval_size_bytes(args, rets, grid)?;
+        buffers.push(Buffer {
+            bytes,
+            first: 0,
+            words: None,
+            word_bytes: 4,
+            writable: spec.writes_output,
+            initialized: spec.needs_initialized,
+        });
+    }
+    let mut params = Vec::with_capacity(abi.param_roles.len());
+    for (param, binding) in kernel.params.iter().zip(certified.bindings()) {
+        let value = match *binding {
+            KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer(arg.into()),
+            KernelParamBinding::DeviceRet(ret) => ParamValue::Buffer(storage_slot(abi, ret.into())),
+            KernelParamBinding::Scratch(s) => ParamValue::Buffer(scratch_base + usize::from(s)),
+            KernelParamBinding::ScalarU32(v) | KernelParamBinding::ScalarF32Bits(v) => {
+                ParamValue::Word(v.into())
+            }
+            KernelParamBinding::ScalarU64(v) | KernelParamBinding::ScalarF64Bits(v) => {
+                ParamValue::Word(v)
+            }
+            KernelParamBinding::TmaInput { spec, .. }
+            | KernelParamBinding::TmaOutput { spec, .. } => {
+                let row = spec
+                    .data_type
+                    .inner_box_bytes(spec.box_dim[0])
+                    .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
+                let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
+                ParamValue::TensorMap { box_bytes: row as u32 * rows }
+            }
+        };
+        params.push((param.name.clone(), value));
+    }
+    let cluster = abi.required_cluster;
+    let launch = Launch {
+        grid,
+        block: abi.required_block,
+        cluster,
+        smem_bytes: abi.smem_bytes,
+        params,
+        shared_symbol: kernel.extern_shared_sym.clone(),
+        buffers,
+        vector_reductions: target_reduces_vectors(target_sm),
+        in_bounds: true,
+        pending_tiles: Vec::new(),
+    };
+    let total_clusters = u64::from(grid[0] / cluster[0])
+        * u64::from(grid[1] / cluster[1])
+        * u64::from(grid[2] / cluster[2]);
+    if total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS) {
+        let mut origins = Vec::with_capacity(total_clusters as usize);
+        for z in 0..(grid[2] / cluster[2]) {
+            for y in 0..(grid[1] / cluster[1]) {
+                for x in 0..(grid[0] / cluster[0]) {
+                    origins.push([x * cluster[0], y * cluster[1], z * cluster[2]]);
+                }
+            }
+        }
+        let mut coverage = Coverage::new(&program, launch.smem_bytes);
+        let owed: Vec<usize> = uninit_scratches.iter().map(|&(_, b)| b).collect();
+        coverage.begin(std::iter::once((&launch, owed)));
+        let runs: Vec<Run<'_>> = origins
+            .iter()
+            .map(|&origin| Run { launch: &launch, index: 0, origin })
+            .collect();
+        if let Some((_, why)) = Queue::run(&program, &runs, 0, &mut coverage) {
+            return Err(why);
+        }
+        coverage.end(0);
+        for &(s, buf) in &uninit_scratches {
+            if let Some(byte) = coverage.strict_unwritten(0, buf) {
+                return Err(format!("nothing writes byte {byte} of scratch {s}"));
+            }
+        }
+        Ok(())
+    } else {
+        verify_affine_scratch_coverage(&program, &launch, &uninit_scratches, &AffineScope::Concrete)
+    }
 }
 
 /// Clusters to run, and the threads that do.
@@ -915,10 +1075,11 @@ impl Audit<'_> {
                 }
             }
             if !plan.affine_scratches.is_empty() {
-                Self::verify_affine_scratch_coverage(
+                verify_affine_scratch_coverage(
                     program,
                     &plan.launch,
                     &plan.affine_scratches,
+                    &plan.affine_scope,
                 )
                 .map_err(describe)?;
             }
@@ -926,154 +1087,9 @@ impl Audit<'_> {
         Ok(runs.len())
     }
 
-    /// Sound per-cluster affine tiling proof for uninitialized producer scratches on grids larger
-    /// than `FULL_SCRATCH_CLUSTERS`: verifies CTA-uniform control flow and affine store addresses,
-    /// probes the origin, basis clusters, and max corner, and proves exact contiguous tiling of
-    /// `[0, buffer.bytes)` across all clusters.
-    fn verify_affine_scratch_coverage(
-        program: &Program<'_>,
-        launch: &Launch,
-        scratches: &[(usize, usize)],
-    ) -> Result<(), String> {
-        if !program.cta_affine_uniform_stores() {
-            let s = scratches[0].0;
-            return Err(format!(
-                "uninitialized producer scratch {s} has CTA-dependent control or non-affine store addresses on grid {:?} (> {FULL_SCRATCH_CLUSTERS} clusters)",
-                launch.grid
-            ));
-        }
-        let counts = [
-            launch.grid[0] / launch.cluster[0],
-            launch.grid[1] / launch.cluster[1],
-            launch.grid[2] / launch.cluster[2],
-        ];
-        let mut probe_origins: Vec<[u32; 3]> = vec![[0, 0, 0]];
-        let mut axis_probe: [Option<usize>; 3] = [None; 3];
-        for a in 0..3 {
-            if counts[a] > 1 {
-                let mut o = [0u32; 3];
-                o[a] = launch.cluster[a];
-                axis_probe[a] = Some(probe_origins.len());
-                probe_origins.push(o);
-            }
-        }
-        let max_corner = [
-            (counts[0] - 1) * launch.cluster[0],
-            (counts[1] - 1) * launch.cluster[1],
-            (counts[2] - 1) * launch.cluster[2],
-        ];
-        let max_probe = probe_origins.iter().position(|&o| o == max_corner).unwrap_or_else(|| {
-            let idx = probe_origins.len();
-            probe_origins.push(max_corner);
-            idx
-        });
-
-        let mut probe_cov = Coverage::new(program, launch.smem_bytes);
-        let owed_bufs: Vec<usize> = scratches.iter().map(|&(_, b)| b).collect();
-        probe_cov.begin(probe_origins.iter().map(|_| (launch, owed_bufs.clone())));
-        let probe_runs: Vec<Run<'_>> = probe_origins
-            .iter()
-            .enumerate()
-            .map(|(index, &origin)| Run { launch, index, origin })
-            .collect();
-        if let Some((_, why)) = Queue::run(program, &probe_runs, 0, &mut probe_cov) {
-            return Err(why);
-        }
-        for i in 0..probe_origins.len() {
-            probe_cov.end(i);
-        }
-
-        for &(s, buf) in scratches {
-            let first = launch.buffers[buf].first;
-            let total_bytes = u128::from(launch.buffers[buf].bytes);
-            let Some((a0, end0)) = probe_cov.written_contiguous_range(0, buf, first) else {
-                return Err(format!(
-                    "uninitialized producer scratch {s} cluster (0,0,0) did not write one contiguous byte range"
-                ));
-            };
-            let width = end0 - a0;
-            if width == 0 {
-                return Err(format!(
-                    "uninitialized producer scratch {s} cluster (0,0,0) wrote 0 bytes"
-                ));
-            }
-            let mut active: Vec<(u128, u128)> = Vec::new();
-            let mut min_start = i128::from(a0);
-            let mut pred_max = i128::from(a0);
-            for a in 0..3 {
-                if let Some(p_idx) = axis_probe[a] {
-                    let Some((ae, ende)) = probe_cov.written_contiguous_range(p_idx, buf, first)
-                    else {
-                        return Err(format!(
-                            "uninitialized producer scratch {s} basis cluster on axis {a} did not write one contiguous byte range"
-                        ));
-                    };
-                    if ende - ae != width {
-                        return Err(format!(
-                            "uninitialized producer scratch {s} basis cluster on axis {a} width {} != {width}",
-                            ende - ae
-                        ));
-                    }
-                    let stride = i128::from(ae) - i128::from(a0);
-                    if stride == 0 {
-                        return Err(format!(
-                            "uninitialized producer scratch {s} axis {a} has zero byte stride across clusters"
-                        ));
-                    }
-                    let steps = i128::from(counts[a] - 1);
-                    pred_max += steps * stride;
-                    if stride < 0 {
-                        min_start += steps * stride;
-                    }
-                    active.push((u128::from(counts[a]), stride.unsigned_abs()));
-                }
-            }
-            let Some((am, endm)) = probe_cov.written_contiguous_range(max_probe, buf, first) else {
-                return Err(format!(
-                    "uninitialized producer scratch {s} max-corner cluster did not write one contiguous byte range"
-                ));
-            };
-            if i128::from(am) != pred_max || endm - am != width {
-                return Err(format!(
-                    "uninitialized producer scratch {s} max-corner cluster wrote [{am}, {endm}), expected [{pred_max}, {})",
-                    pred_max + i128::from(width)
-                ));
-            }
-            if min_start != 0 {
-                return Err(format!(
-                    "uninitialized producer scratch {s} affine tiling starts at byte {min_start}, leaving byte 0 unwritten"
-                ));
-            }
-            active.sort_by_key(|&(_, abs_s)| abs_s);
-            let mut covered = u128::from(width);
-            for (count, abs_s) in active {
-                if abs_s > covered {
-                    return Err(format!(
-                        "uninitialized producer scratch {s} affine tiling has a gap at byte {covered} (stride {abs_s})"
-                    ));
-                }
-                let span_ext = (count - 1)
-                    .checked_mul(abs_s)
-                    .and_then(|v| covered.checked_add(v))
-                    .ok_or_else(|| format!("uninitialized producer scratch {s} affine span overflow"))?;
-                covered = span_ext;
-            }
-            if covered != total_bytes {
-                return Err(format!(
-                    "uninitialized producer scratch {s} affine tiling covers {covered} B != declared {total_bytes} B"
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// The buffer that holds result `ret`: one that the ABI requires in place shares its operand's.
     fn storage(&self, ret: usize) -> usize {
-        self.abi
-            .allowed_aliases
-            .iter()
-            .find(|rule| rule.required && usize::from(rule.ret_index) == ret)
-            .map_or(self.abi.arg_specs.len() + ret, |rule| rule.arg_index.into())
+        storage_slot(self.abi, ret)
     }
 
     /// For each buffer, whether the kernel does anything with its address but read and write there.
@@ -1405,15 +1421,18 @@ impl Audit<'_> {
                 }
             }
         }
+        let has_free_scalars = self.free_scalars(0.0).next().is_some();
         for (s, spec) in abi.scratch_specs.iter().enumerate() {
             if spec.writes_output && !spec.needs_initialized {
                 if every {
                     owes.push((OwedTarget::Scratch(s), scratch_base + s));
-                } else {
+                }
+                if !every || has_free_scalars {
                     affine_scratches.push((s, scratch_base + s));
                 }
             }
         }
+        let affine_scope = abi_wide_scope(abi, grid);
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
@@ -1422,7 +1441,7 @@ impl Audit<'_> {
             dims(args),
             dims(rets)
         );
-        Ok(Some(Planned { launch, origins, owes, affine_scratches, about }))
+        Ok(Some(Planned { launch, origins, owes, affine_scratches, affine_scope, about }))
     }
 }
 
@@ -2248,8 +2267,247 @@ mod tests {
             needs_initialized: false,
             writes_output: true,
         };
-        // Unconditional dynamic-grid producer certifies cleanly (passes both Tier 1 and Tier 2).
-        assert!(audit_of(TargetSm::Sm90a, &params, &dyn_abi, write_body.into()).is_ok());
+        // 64-bit dynamic-grid addressing (`mul.wide.u32`) is wrap-free for all legal u32 grids,
+        // even alongside an unrelated data-predicated epilogue store on `out`.
+        let write_body_u64 = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(audit_of(TargetSm::Sm90a, &params, &dyn_abi, write_body_u64.into()).is_ok());
+
+        // 32-bit `mul.lo.u32(x, 32)` wraps at batch = 2^27, and `u32 offset = 512*x + 16*tid`
+        // wraps at batch = 8_388_609 (4 GiB): both must be rejected by ABI-wide certification,
+        // while concrete bound-launch verification accepts batch = 1024 and rejects batch = 8_388_609.
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &dyn_abi, write_body.into()).is_err(),
+            "u32 mul.lo.u32(x, 32) wraps past 2^27 under unbounded dynamic grid"
+        );
+        let u32_off_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r2, %r1, 512;
+            mul.lo.u32 %r3, %r0, 16;
+            add.u32 %r2, %r2, %r3;
+            cvt.u64.u32 %rd3, %r2;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &dyn_abi, u32_off_body.into()).is_err(),
+            "u32 byte offset 512*x + 16*tid must fail ABI-wide dynamic certification"
+        );
+        let u32_off_kernel = PtxKernel {
+            name: "u32_off".into(),
+            params: params
+                .iter()
+                .map(|(n, ty)| PtxParam { name: (*n).into(), kind: PtxParamKind::Scalar(*ty) })
+                .collect(),
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![u32_off_body.to_string()].into(),
+        };
+        let dyn_buf = |batch: u64| BufferContract {
+            dtype: BufferDType::F32,
+            rank: 2,
+            dims: [batch, 128, 1, 1, 1],
+        };
+        assert!(
+            verify_launch_scratch_coverage(
+                &u32_off_kernel,
+                &dyn_abi,
+                TargetSm::Sm90a,
+                &[dyn_buf(1024)],
+                &[dyn_buf(1024)],
+                &[],
+            )
+            .is_ok(),
+            "concrete batch=1024 does not wrap u32 byte offset"
+        );
+        assert!(
+            verify_launch_scratch_coverage(
+                &u32_off_kernel,
+                &dyn_abi,
+                TargetSm::Sm90a,
+                &[dyn_buf(8_388_609)],
+                &[dyn_buf(8_388_609)],
+                &[],
+            )
+            .is_err(),
+            "concrete batch=8_388_609 wraps u32 512*x + 16*tid and must be rejected"
+        );
+
+        // Guarding the scratch write with `%nctaid.x < 128` must be rejected under ABI-wide audit.
+        let nctaid_guard_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mov.u32 %r4, %nctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.lt.u32 %p1, %r4, 128;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &dyn_abi, nctaid_guard_body.into()).is_err(),
+            "%nctaid.x < 128 guarded scratch store must be rejected"
+        );
+
+        // Guarding a scratch write on a `ScalarParamRule::Any` parameter (`p_k < 2`) must be
+        // rejected even on a small fixed grid (4 CTAs), while an unrelated free scalar passes.
+        let mut free_scalar_abi = abi.clone();
+        free_scalar_abi.param_roles.push(FormalParamRole::ScalarU32);
+        free_scalar_abi.scalar_rules.push(ScalarParamRule::Any);
+        let free_scalar_params = [
+            ("in", PtxType::U64),
+            ("scratch", PtxType::U64),
+            ("out", PtxType::U64),
+            ("k", PtxType::U32),
+        ];
+        let scalar_guarded_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            ld.param.u32 %r4, [k];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.lt.u32 %p1, %r4, 2;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &free_scalar_params, &free_scalar_abi, scalar_guarded_body.into())
+                .is_err(),
+            "ScalarParamRule::Any guarded scratch write must be rejected"
+        );
+        assert!(
+            audit_of(TargetSm::Sm90a, &free_scalar_params, &free_scalar_abi, write_body_u64.into())
+                .is_ok(),
+            "unrelated ScalarParamRule::Any parameter must not block valid producer"
+        );
+
+        // Intermediate finite-width wrap counterexample on Fixed(128):
+        // delta = u64(u32(x - 3)) - u64(u32(x - 4)) - 1 is 0 at x=0,1,2,127, but -2^32 at x=3.
+        let wrap_trick_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            sub.u32 %r2, %r1, 3;
+            sub.u32 %r3, %r1, 4;
+            cvt.u64.u32 %rd5, %r2;
+            cvt.u64.u32 %rd6, %r3;
+            sub.u64 %rd5, %rd5, %rd6;
+            sub.u64 %rd5, %rd5, 1;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd1, %rd1, %rd5;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, wrap_trick_body.into()).is_err(),
+            "u64(u32(x-3)) - u64(u32(x-4)) - 1 wrap trick must be rejected"
+        );
+
+        // Non-common-stride counterexample on Fixed(128): 128 words (512 B) per CTA,
+        // threads 0..127 skip word 64 and thread 0 writes local words x+64, x+63, x+62, x-63
+        // (all affine, full coverage at x=0,1,2,127, but word 64 missed at x=3).
+        let mixed_stride_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 4;
+            add.u64 %rd5, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd5;
+            add.u64 %rd2, %rd2, %rd5;
+            ld.global.f32 %f0, [%rd0];
+            st.global.f32 [%rd2], %f0;
+            setp.eq.u32 %p0, %r0, 64;
+            @%p0 bra L_PATCH;
+            add.u64 %rd6, %rd1, %rd5;
+            st.global.f32 [%rd6], %f0;
+            bra L_DONE;
+            L_PATCH:
+            add.u32 %r2, %r1, 64;
+            mul.wide.u32 %rd7, %r2, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            add.u32 %r3, %r1, 63;
+            mul.wide.u32 %rd7, %r3, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            add.u32 %r4, %r1, 62;
+            mul.wide.u32 %rd7, %r4, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            add.u32 %r5, %r1, 1;
+            mul.wide.u32 %rd7, %r5, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, mixed_stride_body.into()).is_err(),
+            "different-stride stores leaving hole at x=3 must be rejected"
+        );
 
         for limit in [4u32, 100u32] {
             let guarded_body = format!(
@@ -2329,7 +2587,85 @@ mod tests {
         let cond_atom_err =
             audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, cond_atom_body.into())
                 .expect_err("data-predicated atomic on uninitialized scratch before write must fail");
-        assert!(cond_atom_err.contains("reads uninitialized"), "{cond_atom_err}");
+        assert!(cond_atom_err.contains("nothing zeroed"), "{cond_atom_err}");
+
+        // Data-predicated OOB load (`@%p1 ld.global.f32 [%rd1 + 2048]`) and data-branched OOB store
+        // (`@!%p1 bra L_SKIP; st.global.f32 [%rd1 + 2048], %f0; L_SKIP:`) must BOTH fail bounds.
+        let cond_oob_load_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 ld.global.f32 %f4, [%rd1 + 2048];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &ro_abi, cond_oob_load_body.into()).is_err(),
+            "data-predicated OOB global load must fail bounds check"
+        );
+        let branch_oob_store_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @!%p1 bra L_SKIP;
+            st.global.f32 [%rd1 + 2048], %f0;
+            L_SKIP:
+            add.u64 %rd1, %rd1, %rd3;
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, branch_oob_store_body.into()).is_err(),
+            "data-branched OOB global store must fail bounds check"
+        );
+
+        // Conditional vector IO must still record 16-byte alignment requirement in `starts`.
+        let mut align_abi = abi.clone();
+        align_abi.scratch_specs[0] = FormalScratchSpec::fixed(4, 2048, true, true);
+        let cond_vec_align_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let cond_align_audited =
+            audit_of(TargetSm::Sm90a, &params, &align_abi, cond_vec_align_body.into())
+                .expect("conditional vector IO audits");
+        assert_eq!(cond_align_audited.starts.scratches, vec![16]);
     }
 
     /// CTAs that take every 8th tile are run until one has had three, the first that uses a buffer again.
