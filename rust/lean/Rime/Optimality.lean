@@ -12,8 +12,8 @@ its price to that floor and NV's timing error `ε` on the family's prices:
 
 - (A) `kernel_gap`: a kernel priced at `P` and measured within `(1 + ε)·P` runs within `(1 + ε)·(P / floor)` of any
   run that does the same work, the fastest included;
-- (B) `choice_gap`: a planner that takes, among candidates, one priced at `P` while every candidate's floor is at
-  least `L`, runs within `(1 + ε)·(P / L)` of every candidate's run;
+- (B) `choice_gap`: a planner's choice among candidates, priced at `P`, runs within `(1 + ε)·(P / L)` of every
+  candidate's run, `L` the least of the candidates' floors;
 - (C) `plan_gap`: a plan chosen by bound-priced cost, its own floor `planCycles` least among the plans, runs within
   `(1 + ε)·(P / floor)` of any plan's run.
 
@@ -43,16 +43,18 @@ theorem kernel_gap (b : Bound) {ε P : ℚ} {T Topt : ℕ} (hε : 0 ≤ 1 + ε) 
     (T : ℚ) ≤ (1 + ε) * (P / b.cycles) * Topt :=
   gap hε hP (by exact_mod_cast hpos) (by exact_mod_cast Bound.cycles_le b hopt) htime
 
-/-- (B) A planner's choice among candidates `s`, priced at `P` and measured at `T ≤ (1 + ε)·P`, where every
-candidate's bound is at least `L > 0`, runs within `(1 + ε)·(P / L)` of every candidate's run: candidate `j`'s run of
-`Topt j` cycles, doing `j`'s work, is no faster than `j`'s bound. Pruning candidates whose bound exceeds a priced one
-and timing the rest keeps the fastest among those left. -/
-theorem choice_gap {ι : Type*} (s : Finset ι) (b : ι → Bound) {ε P : ℚ} {L : ℕ} {T : ℕ} (Topt : ι → ℕ)
-    (hε : 0 ≤ 1 + ε) (hP : 0 ≤ P) (hL : 0 < L) (hfloors : ∀ j ∈ s, L ≤ (b j).cycles)
-    (htime : (T : ℚ) ≤ (1 + ε) * P) (hopt : ∀ j ∈ s, ∀ t ∈ (b j).terms, t.demand.Met (Topt j)) :
-    ∀ j ∈ s, (T : ℚ) ≤ (1 + ε) * (P / L) * Topt j := by
+/-- (B) A planner's choice `i` among candidates `s`, priced at `price i` and measured at `T ≤ (1 + ε)·price i`, runs
+within `(1 + ε)·(price i / L)` of every candidate's run, `L` the least of the candidates' bounds: candidate `j`'s run of
+`Topt j` cycles, doing `j`'s work, is no faster than `j`'s bound, which is no less than `L`. Pruning candidates whose
+bound exceeds a priced one and timing the rest keeps the fastest among those left. -/
+theorem choice_gap {ι : Type*} (s : Finset ι) (b : ι → Bound) (price : ι → ℚ) {i : ι} (hi : i ∈ s) {ε : ℚ}
+    {T : ℕ} (Topt : ι → ℕ) (hε : 0 ≤ 1 + ε) (hP : 0 ≤ price i)
+    (hL : 0 < s.inf' ⟨i, hi⟩ fun j => (b j).cycles) (htime : (T : ℚ) ≤ (1 + ε) * price i)
+    (hopt : ∀ j ∈ s, ∀ t ∈ (b j).terms, t.demand.Met (Topt j)) :
+    ∀ j ∈ s, (T : ℚ) ≤ (1 + ε) * (price i / ((s.inf' ⟨i, hi⟩ fun j => (b j).cycles : ℕ) : ℚ)) * Topt j := by
   intro j hj
-  have hfloor : L ≤ Topt j := (hfloors j hj).trans (Bound.cycles_le (b j) (hopt j hj))
+  have hfloor : (s.inf' ⟨i, hi⟩ fun j => (b j).cycles) ≤ Topt j :=
+    (Finset.inf'_le (fun j => (b j).cycles) hj).trans (Bound.cycles_le (b j) (hopt j hj))
   exact gap hε hP (by exact_mod_cast hL) (by exact_mod_cast hfloor) htime
 
 /-- (C) A plan whose floor `planCycles launches dram` is least among the plans (`hleast`: every plan's floor is at
