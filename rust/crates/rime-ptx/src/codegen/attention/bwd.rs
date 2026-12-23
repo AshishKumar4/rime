@@ -3222,6 +3222,22 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
     align_up(spec.dtype.checked_tile_bytes(spec.block_q * spec.block_kv).unwrap_or(0), 1024)
 }
 
+/// Shared memory bytes and tensor memory columns of a delta call without a dropout.
+pub(super) fn attention_delta_resources(
+    spec: &AttentionCodegenSpec,
+    family: NvidiaIsaFamily,
+) -> (u32, u32) {
+    let bq = spec.block_q;
+    let bkv = spec.block_kv.min(bq);
+    let dv = spec.value_dim;
+    let tile = |rows: u32| align_up(spec.dtype.checked_tile_bytes(rows * dv).unwrap_or(0), 1024);
+    let smem = 1024 + tile(bq) + tile(bkv);
+    let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    // `dP`'s columns, a warp reading its rows' diagonal within them.
+    let tmem = if blackwell { bkv.next_power_of_two().max(32) } else { 0 };
+    (smem, tmem)
+}
+
 /// The kernel of a delta call without a dropout for the backward `spec` on `family`, its `params` the call's
 /// (`attention_params`): `D = rowsum(dO ∘ O)` of each query row, added into the call's other terms, formed by that backward's own
 /// `dP` product (`emit_dp_product`) over a tile of `dO` and the rows of `O` in `V`'s place, and read off its diagonal.
@@ -3239,10 +3255,8 @@ pub(super) fn build_attention_delta_kernel(
     let v_swz = effective_local_swizzle(spec.dtype, dv, spec.swizzle);
     let tile = |rows: u32| align_up(spec.dtype.checked_tile_bytes(rows * dv).unwrap_or(0), 1024);
     let (do_off, o_off) = (1024u32, 1024 + tile(bq));
-    let smem = o_off + tile(bkv);
+    let (smem, tmem) = attention_delta_resources(spec, family);
     let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    // `dP`'s columns, a warp reading its rows' diagonal within them.
-    let tmem = if blackwell { bkv.next_power_of_two().max(32) } else { 0 };
     let dp_family = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0 },
         NvidiaIsaFamily::HopperWgmmaTma => DpFamily::Wgmma,

@@ -2413,6 +2413,7 @@ def codegen_emit_swiglu_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 4096,
+    up_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mhc_collapsed_norm_ptx(
     target_sm: str,
@@ -2437,6 +2438,7 @@ def codegen_emit_mhc_stream_mix_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    branch_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,

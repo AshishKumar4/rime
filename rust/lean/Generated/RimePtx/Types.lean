@@ -1100,7 +1100,7 @@ structure codegen.reduction.ReductionLayout where
   smem_bytes : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::RowCacheTier]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 28:0-33:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 26:0-31:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.RowCacheTier where
@@ -1108,7 +1108,7 @@ inductive codegen.rows.plan.RowCacheTier where
 | Streaming : codegen.rows.plan.RowCacheTier
 
 /-- [rime_ptx::codegen::rows::plan::RowLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 37:0-51:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 35:0-49:1
     Visibility: public -/
 structure codegen.rows.plan.RowLaunchPlan where
   threads_per_block : Std.U32
@@ -1121,7 +1121,7 @@ structure codegen.rows.plan.RowLaunchPlan where
   cache_tier : codegen.rows.plan.RowCacheTier
 
 /-- [rime_ptx::codegen::rows::plan::RowSpecError]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 55:0-78:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 53:0-77:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.RowSpecError where
@@ -1146,12 +1146,13 @@ inductive codegen.rows.plan.RowSpecError where
 | InvalidRouteCount : codegen.rows.plan.RowSpecError
 | InvalidBlockQuantConfig : codegen.rows.plan.RowSpecError
 | InvalidChainConfig : codegen.rows.plan.RowSpecError
+| MixedPackedSwiglu : codegen.rows.plan.RowSpecError
 | Legalize :
   codegen.legalize.IsaLegalityError →
   codegen.rows.plan.RowSpecError
 
 /-- [rime_ptx::codegen::rows::plan::RowNormKind]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 82:0-85:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 81:0-84:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.RowNormKind where
@@ -1159,7 +1160,7 @@ inductive codegen.rows.plan.RowNormKind where
 | LayerNorm : codegen.rows.plan.RowNormKind
 
 /-- [rime_ptx::codegen::rows::plan::ResidualMode]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 98:0-105:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 97:0-104:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.ResidualMode where
@@ -1168,7 +1169,7 @@ inductive codegen.rows.plan.ResidualMode where
 | Injected : codegen.rows.plan.ResidualMode
 
 /-- [rime_ptx::codegen::rows::plan::GateForm]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 119:0-125:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 118:0-124:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.GateForm where
@@ -1179,7 +1180,7 @@ inductive codegen.rows.plan.GateForm where
 | GateFirstRounded : codegen.rows.plan.GateForm
 
 /-- [rime_ptx::codegen::rows::plan::GateActivation]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 153:0-156:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 152:0-155:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.GateActivation where
@@ -1187,7 +1188,7 @@ inductive codegen.rows.plan.GateActivation where
 | Sigmoid : codegen.rows.plan.GateActivation
 
 /-- [rime_ptx::codegen::rows::plan::RowNormEpilogue]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 178:0-181:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 177:0-180:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.RowNormEpilogue where
@@ -1195,7 +1196,7 @@ inductive codegen.rows.plan.RowNormEpilogue where
 | RowQuantizeFp8E4M3 : codegen.rows.plan.RowNormEpilogue
 
 /-- [rime_ptx::codegen::rows::plan::RowNormSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 194:0-225:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 193:0-224:1
     Visibility: public -/
 structure codegen.rows.plan.RowNormSpec where
   target_sm : rime_facts.TargetSm
@@ -1220,7 +1221,7 @@ structure codegen.rows.plan.RowNormSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::SwigluLayout]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 229:0-232:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 228:0-231:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.SwigluLayout where
@@ -1228,11 +1229,12 @@ inductive codegen.rows.plan.SwigluLayout where
 | Packed : codegen.rows.plan.SwigluLayout
 
 /-- [rime_ptx::codegen::rows::plan::SwigluSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 236:0-245:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 235:0-245:1
     Visibility: public -/
 structure codegen.rows.plan.SwigluSpec where
   target_sm : rime_facts.TargetSm
   io_dtype : codegen.reduction.ReductionIoDType
+  up_dtype : codegen.reduction.ReductionIoDType
   layout : codegen.rows.plan.SwigluLayout
   backward : Bool
   accurate : Bool
@@ -1241,7 +1243,7 @@ structure codegen.rows.plan.SwigluSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::MhcCollapsedNormSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 249:0-262:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 271:0-284:1
     Visibility: public -/
 structure codegen.rows.plan.MhcCollapsedNormSpec where
   target_sm : rime_facts.TargetSm
@@ -1258,7 +1260,7 @@ structure codegen.rows.plan.MhcCollapsedNormSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::StreamMixKind]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 266:0-271:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 288:0-293:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.StreamMixKind where
@@ -1266,11 +1268,12 @@ inductive codegen.rows.plan.StreamMixKind where
 | MhcResidualMix : codegen.rows.plan.StreamMixKind
 
 /-- [rime_ptx::codegen::rows::plan::MhcStreamMixSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 275:0-284:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 297:0-307:1
     Visibility: public -/
 structure codegen.rows.plan.MhcStreamMixSpec where
   target_sm : rime_facts.TargetSm
   io_dtype : codegen.reduction.ReductionIoDType
+  branch_dtype : codegen.reduction.ReductionIoDType
   kind : codegen.rows.plan.StreamMixKind
   streams : Std.U32
   backward : Bool
@@ -1279,7 +1282,7 @@ structure codegen.rows.plan.MhcStreamMixSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::SinkhornSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 288:0-297:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 311:0-320:1
     Visibility: public -/
 structure codegen.rows.plan.SinkhornSpec where
   target_sm : rime_facts.TargetSm
@@ -1292,7 +1295,7 @@ structure codegen.rows.plan.SinkhornSpec where
   threads_per_block : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::MixedSourcesKind]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 301:0-304:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 324:0-327:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.MixedSourcesKind where
@@ -1300,7 +1303,7 @@ inductive codegen.rows.plan.MixedSourcesKind where
 | Mixture : codegen.rows.plan.MixedSourcesKind
 
 /-- [rime_ptx::codegen::rows::plan::MixedSourcesSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 308:0-321:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 331:0-344:1
     Visibility: public -/
 structure codegen.rows.plan.MixedSourcesSpec where
   target_sm : rime_facts.TargetSm
@@ -1317,7 +1320,7 @@ structure codegen.rows.plan.MixedSourcesSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::BlockQuantFormat]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 325:0-330:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 348:0-353:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.BlockQuantFormat where
@@ -1325,7 +1328,7 @@ inductive codegen.rows.plan.BlockQuantFormat where
 | NvFp4 : codegen.rows.plan.BlockQuantFormat
 
 /-- [rime_ptx::codegen::rows::plan::BlockQuantizeSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 343:0-369:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 366:0-392:1
     Visibility: public -/
 structure codegen.rows.plan.BlockQuantizeSpec where
   target_sm : rime_facts.TargetSm
@@ -1346,7 +1349,7 @@ structure codegen.rows.plan.BlockQuantizeSpec where
   threads_per_block : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::RouterSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 373:0-381:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 396:0-404:1
     Visibility: public -/
 structure codegen.rows.plan.RouterSpec where
   target_sm : rime_facts.TargetSm
@@ -1358,7 +1361,7 @@ structure codegen.rows.plan.RouterSpec where
   threads_per_block : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::GatherRowKind]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 385:0-390:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 408:0-413:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.GatherRowKind where
@@ -1366,7 +1369,7 @@ inductive codegen.rows.plan.GatherRowKind where
 | GatherDot : codegen.rows.plan.GatherRowKind
 
 /-- [rime_ptx::codegen::rows::plan::GatherRowSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 394:0-405:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 417:0-428:1
     Visibility: public -/
 structure codegen.rows.plan.GatherRowSpec where
   target_sm : rime_facts.TargetSm
@@ -1381,11 +1384,12 @@ structure codegen.rows.plan.GatherRowSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::SinkhornPlan]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 554:0-567:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 577:0-594:1
     Visibility: public -/
 structure codegen.rows.plan.SinkhornPlan where
   threads_per_block : Std.U32
   warps_per_block : Std.U32
+  working_in_regs : Bool
   kept_checkpoints : Std.U32
   checkpoint_every : Std.U32
   per_thread_floats : Std.U32
@@ -1393,7 +1397,7 @@ structure codegen.rows.plan.SinkhornPlan where
   min_cta_per_sm : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::RowChainReduce]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1058:0-1073:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1219:0-1234:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.RowChainReduce where
@@ -1406,7 +1410,7 @@ inductive codegen.rows.plan.RowChainReduce where
 | Softmax : codegen.rows.plan.RowChainReduce
 
 /-- [rime_ptx::codegen::rows::plan::RowChainSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1091:0-1103:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1252:0-1264:1
     Visibility: public -/
 structure codegen.rows.plan.RowChainSpec where
   target_sm : rime_facts.TargetSm
@@ -1422,7 +1426,7 @@ structure codegen.rows.plan.RowChainSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::TopKMaskSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1109:0-1121:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1270:0-1282:1
     Visibility: public -/
 structure codegen.rows.plan.TopKMaskSpec where
   target_sm : rime_facts.TargetSm
@@ -1436,7 +1440,7 @@ structure codegen.rows.plan.TopKMaskSpec where
   threads_per_block : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::PrefixScanOp]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1125:0-1134:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1286:0-1295:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.PrefixScanOp where
@@ -1446,7 +1450,7 @@ inductive codegen.rows.plan.PrefixScanOp where
 | Affine : codegen.rows.plan.PrefixScanOp
 
 /-- [rime_ptx::codegen::rows::plan::ChunkedPrefixScanSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1149:0-1158:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1310:0-1319:1
     Visibility: public -/
 structure codegen.rows.plan.ChunkedPrefixScanSpec where
   target_sm : rime_facts.TargetSm

@@ -127,12 +127,12 @@ pub fn emit_smem_scalar_store_from_f32(
     }
 }
 
-fn emit_unpack_4xb32_to_8xf32(
+fn emit_unpack_b32s_to_f32s(
     body: &mut Vec<String>,
+    words: &[&str],
     dsts: &[&str],
     io_dtype: ReductionIoDType,
 ) {
-    let words = ["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"];
     for (i, &w) in words.iter().enumerate() {
         let lo = dsts[i * 2];
         let hi = dsts[i * 2 + 1];
@@ -153,8 +153,12 @@ fn emit_unpack_4xb32_to_8xf32(
     }
 }
 
-fn emit_pack_8xf32_to_4xb32(body: &mut Vec<String>, srcs: &[&str], io_dtype: ReductionIoDType) {
-    let words = ["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"];
+fn emit_pack_f32s_to_b32s(
+    body: &mut Vec<String>,
+    words: &[&str],
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
     for (i, &w) in words.iter().enumerate() {
         let lo = srcs[i * 2];
         let hi = srcs[i * 2 + 1];
@@ -193,7 +197,7 @@ pub fn emit_v4_global_load_to_f32(
             body.push(format!(
                 "ld.global.v4.b32 {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}}, [{ptr_u64}];"
             ));
-            emit_unpack_4xb32_to_8xf32(body, dsts, io_dtype);
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], dsts, io_dtype);
         }
     }
 }
@@ -214,12 +218,38 @@ pub fn emit_v4_global_store_from_f32(
             ));
         }
         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            emit_pack_8xf32_to_4xb32(body, srcs, io_dtype);
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], srcs, io_dtype);
             body.push(format!(
                 "st.global.v4.b32 [{ptr_u64}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
             ));
         }
     }
+}
+
+/// 64-bit coalesced global load of `4` BF16/FP16 elements into `4` f32 registers.
+/// Caller must ensure `ptr_u64` is 8-byte aligned.
+pub fn emit_v2_global_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    ptr_u64: &str,
+    io_dtype: ReductionIoDType,
+) {
+    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
+    body.push(format!("ld.global.v2.b32 {{%b_vp0, %b_vp1}}, [{ptr_u64}];"));
+    emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+}
+
+/// 64-bit coalesced global store of `4` BF16/FP16 elements from `4` f32 registers.
+/// Caller must ensure `ptr_u64` is 8-byte aligned.
+pub fn emit_v2_global_store_from_f32(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
+    emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
+    body.push(format!("st.global.v2.b32 [{ptr_u64}], {{%b_vp0, %b_vp1}};"));
 }
 
 /// Registers of the results a store loop writes together.
@@ -265,7 +295,7 @@ pub fn emit_v4_smem_load_to_f32(
             body.push(format!(
                 "ld.shared.v4.b32 {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}}, [{saddr_u32}];"
             ));
-            emit_unpack_4xb32_to_8xf32(body, dsts, io_dtype);
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], dsts, io_dtype);
         }
     }
 }
@@ -285,7 +315,7 @@ pub fn emit_v4_smem_store_from_f32(
             ));
         }
         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-            emit_pack_8xf32_to_4xb32(body, srcs, io_dtype);
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"], srcs, io_dtype);
             body.push(format!(
                 "st.shared.v4.b32 [{saddr_u32}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
             ));
@@ -312,7 +342,8 @@ pub fn emit_round_to_io_f32(body: &mut Vec<String>, reg_f32: &str, io_dtype: Red
 }
 
 /// Emits `sigmoid(x)` or `silu(x)` into `act_out` and optionally its derivative into `slope_out`.
-/// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x <= -88.0` -> `0.0` (no NaN at `-inf`).
+/// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x == -inf` / `x == +inf`
+/// against `inf * 0` NaNs without zeroing finite subnormal results such as `x = -88.0`.
 pub fn emit_gate_act_f32(
     body: &mut Vec<String>,
     x_reg: &str,
@@ -321,7 +352,7 @@ pub fn emit_gate_act_f32(
     act: GateActivation,
     accurate: bool,
 ) {
-    body.push(format!("setp.le.f32 %p_sig_zero, {x_reg}, 0fc2b00000;"));
+    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0fff800000;"));
     body.push(format!("neg.f32 %f_sig_tmp, {x_reg};"));
     body.push("mul.f32 %f_sig_tmp, %f_sig_tmp, 0f3fb8aa3b;".into()); // log2(e)
     if accurate {
@@ -340,7 +371,7 @@ pub fn emit_gate_act_f32(
             if let Some(s_out) = slope_out {
                 if accurate {
                     // Accurate `s(x) * s(-x)` avoids catastrophic `1 - s(x) == 0` cancellation for `x >= 16`.
-                    body.push(format!("setp.ge.f32 %p_sig_zero, {x_reg}, 0f42b00000;"));
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0f7f800000;"));
                     body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, 0f3fb8aa3b;"));
                     body.push("ex2.approx.f32 %f_one_m_sig, %f_one_m_sig;".into());
                     body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
@@ -360,8 +391,8 @@ pub fn emit_gate_act_f32(
             ));
             if let Some(s_out) = slope_out {
                 if accurate {
-                    // Accurate `s(x) * (1 + x * s(-x))` with `x >= 88` guard preventing `inf * 0` NaN.
-                    body.push(format!("setp.ge.f32 %p_sig_zero, {x_reg}, 0f42b00000;"));
+                    // Accurate `s(x) * (1 + x * s(-x))` with `±inf` guards preventing `inf * 0` NaN.
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0f7f800000;"));
                     body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, 0f3fb8aa3b;"));
                     body.push("ex2.approx.f32 %f_one_m_sig, %f_one_m_sig;".into());
                     body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
@@ -371,7 +402,7 @@ pub fn emit_gate_act_f32(
                     body.push("selp.f32 %f_one_m_sig, 0f00000000, %f_one_m_sig, %p_sig_zero;".into());
                     body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
                     body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
-                    body.push(format!("setp.le.f32 %p_sig_zero, {x_reg}, 0fc2b00000;"));
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0fff800000;"));
                     body.push(format!(
                         "selp.f32 {s_out}, 0f00000000, {s_out}, %p_sig_zero;"
                     ));
@@ -383,6 +414,10 @@ pub fn emit_gate_act_f32(
                     body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
                     body.push(format!(
                         "selp.f32 {s_out}, 0f00000000, {s_out}, %p_sig_zero;"
+                    ));
+                    body.push(format!("setp.eq.f32 %p_sig_zero, {x_reg}, 0f7f800000;"));
+                    body.push(format!(
+                        "selp.f32 {s_out}, 0f3f800000, {s_out}, %p_sig_zero;"
                     ));
                 }
             }
