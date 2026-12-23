@@ -23,8 +23,8 @@ pub(crate) mod staging;
 
 pub use gemv::{
     SplitKGemvSpec, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx, emit_splitk_gemv_ptx_with_facts, plan_splitk_gemv_merge_with_facts,
-    plan_splitk_gemv_with_facts,
+    emit_splitk_gemv_ptx, emit_splitk_gemv_ptx_hooked, emit_splitk_gemv_ptx_with_facts,
+    plan_splitk_gemv_hooked, plan_splitk_gemv_merge_with_facts, plan_splitk_gemv_with_facts,
 };
 pub use specialized::{
     BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx,
@@ -5632,6 +5632,162 @@ mod tests {
                 }
             }
         }
+
+        // 5. W read through its program (`plan_splitk_gemv_hooked`): routed experts' W packed as ternary words
+        //    (2-bit codes, word `w` of a 256-deep group holding depth `16c + w`) times each expert row's scale, a
+        //    dropped route still zero; and on an A100 a dense W lying as E4M3 bytes made twice itself in BF16.
+        {
+            use crate::codegen::hooks::{Binary, Bits, Builder, Convert, Dtype, Index, Kind};
+            use crate::codegen::rows::ptx_eval::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
+            let ternary = {
+                let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+                let code = b.lane(0).unwrap();
+                let one = b.integer(1).unwrap();
+                let high = b.bits(Bits::Shr, code, one).unwrap();
+                let mixed = b.bits(Bits::Xor, code, high).unwrap();
+                let nz = b.bits(Bits::And, mixed, one).unwrap();
+                let neg = b.bits(Bits::And, high, nz).unwrap();
+                let thirty_one = b.integer(31).unwrap();
+                let sign = b.bits(Bits::Shl, neg, thirty_one).unwrap();
+                let unit = b.integer(0x3F80_0000).unwrap();
+                let magnitude = b.bits(Bits::Mul, nz, unit).unwrap();
+                let bits = b.bits(Bits::Or, sign, magnitude).unwrap();
+                let value = b.convert(Convert::FromBits, bits).unwrap();
+                let scale = b.side(Dtype::F32, Index { group: true, ..Index::ROW }).unwrap();
+                let scaled = b.binary(Binary::Mul, value, scale).unwrap();
+                b.output(scaled, Dtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let packing = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
+            let (g, m_src, m_out, n, k) = (3usize, 2usize, 4usize, 20usize, 512usize);
+            let x: Vec<f32> = (0..m_src * k).map(|i| round_bf16((((i * 13 + 1) % 15) as f32 - 7.0) * 0.25)).collect();
+            let code = |e: usize, row: usize, depth: usize| ((e * 7 + row * 3 + depth * 5) % 3) as u32;
+            let mut words = vec![0_u32; g * n * (k / 16)];
+            for e in 0..g {
+                for row in 0..n {
+                    for depth in 0..k {
+                        let (group, within) = (depth / 256, depth % 256);
+                        words[(e * n + row) * (k / 16) + group * 16 + within % 16] |= code(e, row, depth) << (2 * (within / 16));
+                    }
+                }
+            }
+            let scales: Vec<f32> = (0..g * n).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
+            let routes = [2i32, 0, 99, 1];
+            let spec = SplitKGemvSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::SplitKGemv,
+                    gather_mode: GemmGatherMode::GatheredRows,
+                    output_dtype: GemmOutputDType::F32,
+                    m: m_out as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    groups: g as u32,
+                    requested_splits: 1,
+                    ..base
+                },
+                round_pre_act: false,
+            };
+            let hooks = Hooks { b: Some(Read { stored: Stored::Packed(packing), program: &ternary }), ..Hooks::default() };
+            let kernel = emit_splitk_gemv_ptx_hooked(spec, facts, hooks).unwrap();
+            let res = run_ptx_grid_3d(
+                &kernel.ptx_text,
+                [(n as u32).div_ceil(16), m_out as u32, 1],
+                kernel.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_routes", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_m_src", ParamVal::U32(m_src as u32)),
+                    ("p_m_out", ParamVal::U32(m_out as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_groups", ParamVal::U32(g as u32)),
+                    ("p_hook_b0", ParamVal::Buf(4)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    routes.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0xAAu8; m_out * n * 4],
+                    scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ],
+            );
+            let got = read_f32s(&res.buffers[3]);
+            for mo in 0..m_out {
+                let ms = mo / (m_out / m_src);
+                for c in 0..n {
+                    let want = match usize::try_from(routes[mo]).ok().filter(|e| *e < g) {
+                        None => 0.0,
+                        Some(e) => (0..k)
+                            .map(|depth| {
+                                let value = [0.0_f32, 1.0, -1.0][code(e, c, depth) as usize];
+                                f64::from(x[ms * k + depth]) * f64::from(round_bf16(value * scales[e * n + c]))
+                            })
+                            .sum::<f64>(),
+                    };
+                    let got = f64::from(got[mo * n + c]);
+                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "ternary ({mo}, {c}): {got} != {want}");
+                }
+            }
+
+            let doubled = {
+                let mut b = Builder::new(1);
+                let lane = b.lane(0).unwrap();
+                let two = b.constant(2.0).unwrap();
+                let made = b.binary(Binary::Mul, lane, two).unwrap();
+                b.output(made, Dtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let (m, n, k) = (3usize, 20usize, 200usize);
+            let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
+            let codes: Vec<u8> = (0..n * k).map(|i| f32_to_e4m3fn_satfinite(((i * 7 + 2) % 13) as f32 - 6.0)).collect();
+            let spec = SplitKGemvSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                req: GemmPlanRequest { output_dtype: GemmOutputDType::F32, n: n as u32, k: k as u32, requested_splits: 1, ..base },
+                round_pre_act: false,
+            };
+            let hooks = Hooks { b: Some(Read { stored: Stored::Elements(MmaDType::F8E4M3), program: &doubled }), ..Hooks::default() };
+            let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+            let kernel = emit_splitk_gemv_ptx_hooked(spec, sm80, hooks).unwrap();
+            let res = run_ptx_grid_3d(
+                &kernel.ptx_text,
+                [(n as u32).div_ceil(16), m as u32, 1],
+                kernel.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m_src", ParamVal::U32(m as u32)),
+                    ("p_m_out", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_groups", ParamVal::U32(1)),
+                ],
+                vec![bf16_bytes(&x), codes.clone(), vec![0u8; m * n * 4]],
+            );
+            let got = read_f32s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f64 = (0..k)
+                        .map(|depth| {
+                            let weight = round_bf16(2.0 * e4m3fn_to_f32(codes[c * k + depth]));
+                            f64::from(x[r * k + depth]) * f64::from(weight)
+                        })
+                        .sum();
+                    let got = f64::from(got[r * n + c]);
+                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "E4M3 ({r}, {c}): {got} != {want}");
+                }
+            }
+            // A program at the output is not a GEMV's: declined.
+            let epilogue = Hooks { epilogue: Some(&doubled), ..Hooks::default() };
+            assert!(matches!(plan_splitk_gemv_hooked(spec, sm80, epilogue), Err(GemmPlanError::ProgramUnfit)));
+        }
     }
 
     #[test]
@@ -7200,7 +7356,7 @@ mod tests {
             },
             sm90,
             GroupedCall {
-                hooks: Hooks { b: Some(Read { stored: MmaDType::Tf32, program: &read }), ..Hooks::default() },
+                hooks: Hooks { b: Some(Read { stored: Stored::Elements(MmaDType::Tf32), program: &read }), ..Hooks::default() },
                 ..GroupedCall::default()
             },
         )
@@ -7250,7 +7406,6 @@ mod tests {
         // 3. On an A100, whose mma.sync kernels stage an operand read through its program by threads: W lying as
         //    E4M3 bytes read as twice itself in BF16 (FP8 converted on sm80), then W packed as BitNet's ternary
         //    words (2-bit codes, word `w` of a 256-deep group holding depth `16c + w`) times each N row's scale.
-        use crate::codegen::gemm::hooked::{Packing, Plane, Stored};
         use crate::codegen::hooks::{Bits, Convert, Kind};
         use crate::codegen::rows::ptx_eval::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
         let ternary = {
@@ -8616,7 +8771,7 @@ mod tests {
             b.output(doubled, Dtype::Bf16).unwrap();
             b.finish().unwrap()
         };
-        let read_b = Hooks { b: Some(Read { stored: MmaDType::Tf32, program: &doubled }), ..Hooks::default() };
+        let read_b = Hooks { b: Some(Read { stored: Stored::Elements(MmaDType::Tf32), program: &doubled }), ..Hooks::default() };
         assert!(plan_stage4_gemm_hooked(sm80_dense, sm80_facts, read_b).is_ok());
         assert!(unfit(plan_stage4_gemm_hooked(Stage4GemmSpec { b_kn: true, ..sm80_dense }, sm80_facts, read_b)));
         let sm90_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -8634,7 +8789,7 @@ mod tests {
             b.output(lane, Dtype::F32).unwrap();
             b.finish().unwrap()
         };
-        let read_tf32 = Hooks { b: Some(Read { stored: MmaDType::Tf32, program: &tf32 }), ..Hooks::default() };
+        let read_tf32 = Hooks { b: Some(Read { stored: Stored::Elements(MmaDType::Tf32), program: &tf32 }), ..Hooks::default() };
         assert!(unfit(plan_stage4_gemm_hooked(tf32_kn, sm90_facts, read_tf32)));
         // A gated pair's program rounds as its own nodes say: a request rounding the pair before an activation the
         // program has none of is declined, not dropped.

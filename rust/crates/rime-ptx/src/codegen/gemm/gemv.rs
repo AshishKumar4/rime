@@ -25,10 +25,13 @@ use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gelu_f32,
     legalize_gemm_aux_request,
 };
+use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, Stored};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, PARTS_MERGED_AT_ONCE, derive_gemm_plan,
 };
+use crate::codegen::gemm::staging::emit_read_lanes;
+use crate::codegen::hooks::Extent;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
@@ -289,9 +292,24 @@ pub fn plan_splitk_gemv_with_facts(
     spec: SplitKGemvSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedGemmKernel, GemmPlanError> {
+    plan_splitk_gemv_hooked(spec, facts, Hooks::default())
+}
+
+/// [`plan_splitk_gemv_with_facts`], W read through its program where `hooks` names one (`hooked::Read`: W as it
+/// lies, its elements or packed codes, each made the product's element), its sides the kernel's last arguments.
+/// A GEMV runs W's program alone: one at A or at its output is declined, as one the product does not fit.
+pub fn plan_splitk_gemv_hooked(
+    spec: SplitKGemvSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<PlannedGemmKernel, GemmPlanError> {
     if !matches!(spec.req.kind, GemmKernelKind::SplitKGemv) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    if hooks.epilogue.is_some() || hooks.a.is_some() {
+        return Err(GemmPlanError::ProgramUnfit);
+    }
+    hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(GemmPlanError::UnsupportedDTypeOnTarget);
     }
@@ -341,7 +359,7 @@ pub fn plan_splitk_gemv_with_facts(
     )?;
 
     let kernel_name = format!(
-        "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}_{}",
+        "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if is_quant_w {
             format!("_{}", req.scale_mode.tag())
@@ -356,6 +374,7 @@ pub fn plan_splitk_gemv_with_facts(
         if spec.round_pre_act { "_rpa" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        hooks.tag(),
         arch,
     );
 
@@ -374,12 +393,15 @@ pub fn plan_splitk_gemv_with_facts(
         d_any
     };
     let eq_k = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let w_k_rule = if is_nvfp4_w {
-        DimConstraint::DivArgDim { arg: 0, dim: 1, div: 2 }
-    } else {
-        eq_k
+    // W read through its program lies as it is stored: its own type's elements, or packed words along K.
+    let w_k_rule = match hooks.b {
+        Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::ProgramUnfit)?,
+        None if is_nvfp4_w => DimConstraint::DivArgDim { arg: 0, dim: 1, div: 2 },
+        None => eq_k,
     };
-    let (w_mask, w_same_dtype) = if is_mxfp8_w {
+    let (w_mask, w_same_dtype) = if let Some(read) = hooks.b {
+        (read.stored.buffer_mask(), None)
+    } else if is_mxfp8_w {
         (fp8_u8_mask, None)
     } else if is_nvfp4_w {
         (u8_mask, None)
@@ -457,7 +479,7 @@ pub fn plan_splitk_gemv_with_facts(
         allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
     }
 
-    let ret_specs = if splits == 1 {
+    let mut ret_specs = if splits == 1 {
         vec![FormalBufferSpec {
             dtype_mask: out_mask,
             rank: Some(2),
@@ -512,6 +534,19 @@ pub fn plan_splitk_gemv_with_facts(
         param_roles.push(FormalParamRole::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
+    // W's program's sides over W's `[N, K]` (K X's, however W lies), a routed W's expert the group.
+    if let Some(read) = hooks.b {
+        let mut declared = Declared {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        let groups = if has_routes { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { DimConstraint::AnyPos };
+        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups };
+        Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
+    }
 
     let grid_n_div = if paired { block_n * 2 } else { block_n };
     let formal_abi = FormalKernelAbi { param_roles,
@@ -548,7 +583,19 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     spec: SplitKGemvSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    let planned = plan_splitk_gemv_with_facts(spec, facts)?;
+    emit_splitk_gemv_ptx_hooked(spec, facts, Hooks::default())
+}
+
+/// [`emit_splitk_gemv_ptx_with_facts`], W read through its program where `hooks` names one
+/// ([`plan_splitk_gemv_hooked`]): each thread's depths of W loaded as W lies, run through the program at their
+/// row and depth, and multiplied as the product's elements, as a tensor core multiplies them.
+pub fn emit_splitk_gemv_ptx_hooked(
+    spec: SplitKGemvSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_splitk_gemv_hooked(spec, facts, hooks)?;
+    let read = hooks.b;
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
@@ -610,6 +657,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
     body.push("ld.param.u32 %r_G, [p_groups];".into());
+    hooks.loads(&mut body);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("mov.u32 %r_nt, %ctaid.x;".into());
@@ -675,6 +723,8 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     } else if is_nvfp4_w {
         body.push("shr.u32 %r_wkbytes, %r_K, 1;".into());
         body.push("shr.u32 %r_wsfbytes, %r_K, 4;".into());
+    } else if let Some(read) = read {
+        read.emit_row_bytes(&mut body, "%r_K", "%r_wkbytes");
     } else {
         body.push("mov.u32 %r_wkbytes, %r_kbytes;".into());
     }
@@ -813,6 +863,45 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         }
         body.push(format!("add.u32 %r_kb, %r_kb, {k_lanes};"));
         body.push("bra L_QBLK_LOOP;".into());
+    } else if let Some(read) = read {
+        // W read through its program (`hooked::Read`): each thread's depths `k_lanes` apart, adjacent threads' at
+        // adjacent depths (so at adjacent words of a packed W's streams), each element or its codes loaded as W
+        // lies, made the product's element by the program at its row and depth, and multiplied by X's.
+        let hooked = Hooked::of(read.program, Role::B);
+        let lanes: Vec<String> = match read.stored {
+            Stored::Elements(_) => vec!["%f_w1".into()],
+            Stored::Packed(packing) => (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect(),
+        };
+        let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
+        let group = has_routes.then_some("%r_exp_safe");
+        let weighed = |body: &mut Vec<String>, row: &str, acc: &str| {
+            emit_read_lanes(body, read.stored, "%rd_wg", (row, "%r_K"), "%r_k", &lanes);
+            let element = Element { row, col: "%r_k", stored: row, group, rows: "%r_N", cols: "%r_K" };
+            let made = hooked.element(body, &lanes, element, req.accurate);
+            body.push(format!("mov.f32 %f_w0, {made};"));
+            emit_round_to_io_f32(body, "%f_w0", spec.io_dtype);
+            body.push(format!("fma.rn.f32 {acc}, %f_x0, %f_w0, {acc};"));
+        };
+        body.push("add.u32 %r_k, %r_ks, %r_kl;".into());
+        body.push("L_READ_LOOP:".into());
+        body.push(".pragma \"nounroll\";".into());
+        body.push("setp.ge.u32 %p_kdone, %r_k, %r_ke;".into());
+        body.push("@%p_kdone bra L_REDUCE;".into());
+        body.push(format!("mul.wide.u32 %rd_koff, %r_k, {elem_bytes};"));
+        body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
+        emit_scalar_load_to_f32(&mut body, "%f_x0", "%rd_ptr", spec.io_dtype);
+        for c in 0..cols_per_thread {
+            body.push(format!("@!%p_c{c} bra L_RC_{c};"));
+            body.push(format!("add.u32 %r_col, %r_cbase, {c};"));
+            weighed(&mut body, "%r_col", &format!("%f_g{c}"));
+            if paired {
+                body.push("add.u32 %r_col, %r_col, %r_ldo;".into());
+                weighed(&mut body, "%r_col", &format!("%f_u{c}"));
+            }
+            body.push(format!("L_RC_{c}:"));
+        }
+        body.push(format!("add.u32 %r_k, %r_k, {k_lanes};"));
+        body.push("bra L_READ_LOOP;".into());
     } else {
         // 16 bytes at a time (`LDG.E.128`) where X, W and all their rows start at a multiple of 16 bytes: `[k_start,
         // k_vec_end)` so, and the rest one by one.
@@ -1102,7 +1191,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         }
     }
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::Named { ty: PtxType::Pred, names: pred_names },
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1", "%h2"]),
@@ -1127,6 +1216,14 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         PtxRegDecl::Named { ty: PtxType::U64, names: u64_names },
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
+    if read.is_some() {
+        // Where W's elements or codes lie in its rows (`staging::emit_read_lanes`), and a packed W's codes.
+        reg_decls.extend([
+            PtxRegDecl::named(PtxType::U32, &["%r_sg_gw", "%r_sg_in", "%r_sg_wi", "%r_sg_sh"]),
+            PtxRegDecl::bank(PtxType::U32, "%r_sg_code", 2),
+            PtxRegDecl::named(PtxType::U64, &["%rd_sg_off", "%rd_sg_at"]),
+        ]);
+    }
 
     let kernel = PtxKernel {
         name: planned.kernel_name,
