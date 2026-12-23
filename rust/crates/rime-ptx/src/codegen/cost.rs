@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 
 use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
-use rime_facts::quote::{quote, sku_of};
+use rime_facts::quote::{quote, rank_key, sku_of};
 use rime_facts::work::{
     Chain, PricedTarget, Work, launch_seconds, mode_work_field, multiplied, nvfp4_product,
 };
@@ -43,6 +43,25 @@ fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityE
     PricedTarget::new(spec).map_err(unavailable)
 }
 
+fn score_launch<F, E>(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    work: Work,
+    (programs, resident, threads, shared): (i64, i64, u32, u32),
+    scorer: F,
+) -> Result<f64, IsaLegalityError>
+where
+    F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+{
+    let target = priced_target(facts)?;
+    let warps = f64::from(threads) / 32.0;
+    let analytic = launch_seconds(&work, programs, &target, resident, warps, None);
+    let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
+    let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
+    let launch = LaunchFeatureInput { work, programs, resident, warps, live_regs: 0.0, shared_bytes_cta: shared.into() };
+    scorer(sku, family, &[launch], analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+}
+
 /// What one launch of `work` over `programs` CTAs of `threads` threads and `shared` bytes each, `resident` to a
 /// multiprocessor, is quoted at on `facts`' device, for a kernel `family`. Live registers are not modelled here, and
 /// are none to the calibration, as for the receipts whose launches did not say.
@@ -50,15 +69,19 @@ fn quoted(
     facts: &NvidiaTargetFacts,
     family: &str,
     work: Work,
-    (programs, resident, threads, shared): (i64, i64, u32, u32),
+    geometry: (i64, i64, u32, u32),
 ) -> Result<f64, IsaLegalityError> {
-    let target = priced_target(facts)?;
-    let warps = f64::from(threads) / 32.0;
-    let analytic = launch_seconds(&work, programs, &target, resident, warps, None);
-    let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
-    let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
-    let launch = LaunchFeatureInput { work, programs, resident, warps, live_regs: 0.0, shared_bytes_cta: shared.into() };
-    quote(sku, family, &[launch], analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+    score_launch(facts, family, work, geometry, quote)
+}
+
+/// Within-group candidate rank key (lower is better) for selecting among candidates of one kernel `family`.
+fn ranked(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    work: Work,
+    geometry: (i64, i64, u32, u32),
+) -> Result<f64, IsaLegalityError> {
+    score_launch(facts, family, work, geometry, rank_key)
 }
 
 /// The tensor-core work of `flops` products of `dtype`.
@@ -431,11 +454,7 @@ impl RowPriceSpec {
 fn rows_resident(facts: &NvidiaTargetFacts, threads: u32, smem_bytes: u32) -> Result<i64, IsaLegalityError> {
     let target = priced_target(facts)?;
     let by_threads = i64::from(facts.resident_threads / threads.max(1));
-    let by_memory = if smem_bytes == 0 {
-        i64::MAX
-    } else {
-        i64::from(facts.max_smem_bytes / smem_bytes)
-    };
+    let by_memory = facts.max_smem_bytes.checked_div(smem_bytes).map_or(i64::MAX, i64::from);
     let by_blocks = target
         .spec()
         .architecture()
@@ -900,7 +919,20 @@ pub fn row_plan_seconds(
     quoted(facts, "rows", work, (programs, resident, threads, shared)).map_err(RowSpecError::Legalize)
 }
 
-/// `spec` with the legal `threads_per_block` whose calibrated `"rows"` quote is lowest. A nonzero
+/// Within-group candidate rank key for `spec` on `(rows, cols)` on `facts`' device, through
+/// `rime_facts::quote::rank_key` (lower is better; use [`row_plan_seconds`] for absolute seconds).
+pub fn row_plan_rank_key(
+    spec: RowPriceSpec,
+    rows: u32,
+    cols: u32,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, RowSpecError> {
+    let (work, programs, threads, shared) = row_launch_work(spec, rows, cols, facts)?;
+    let resident = rows_resident(facts, threads, shared).map_err(RowSpecError::Legalize)?;
+    ranked(facts, "rows", work, (programs, resident, threads, shared)).map_err(RowSpecError::Legalize)
+}
+
+/// `spec` with the legal `threads_per_block` whose `"rows"` [`rank_key`] is lowest. A nonzero
 /// `threads_per_block` that `spec` already states stays, and ties keep the integer planner's own choice.
 /// The planner's error stands only where no candidate thread count is legal.
 pub fn cheapest_row_spec(
@@ -910,17 +942,17 @@ pub fn cheapest_row_spec(
     facts: &NvidiaTargetFacts,
 ) -> Result<RowPriceSpec, RowSpecError> {
     if spec.requested_threads() > 0 {
-        let _ = row_plan_seconds(spec, rows, cols, facts)?;
+        let _ = row_plan_rank_key(spec, rows, cols, facts)?;
         return Ok(spec);
     }
     let own = row_launch_work(spec, rows, cols, facts).and_then(|(work, programs, threads, shared)| {
         let resident = rows_resident(facts, threads, shared).map_err(RowSpecError::Legalize)?;
-        let price = quoted(facts, "rows", work, (programs, resident, threads, shared))
+        let key = ranked(facts, "rows", work, (programs, resident, threads, shared))
             .map_err(RowSpecError::Legalize)?;
-        Ok((threads, price))
+        Ok((threads, key))
     });
     let (mut least, mut best) = match own {
-        Ok((threads, price)) => (price, Ok(spec.with_threads(threads))),
+        Ok((threads, key)) => (key, Ok(spec.with_threads(threads))),
         Err(err) => (f64::INFINITY, Err(err)),
     };
     let max_warps = facts.max_threads_per_block.min(1024) / 32;
@@ -935,9 +967,9 @@ pub fn cheapest_row_spec(
     for warps in candidates {
         let threads = warps * 32;
         let candidate = spec.with_threads(threads);
-        let Ok(price) = row_plan_seconds(candidate, rows, cols, facts) else { continue };
-        if price < least {
-            (least, best) = (price, Ok(candidate));
+        let Ok(key) = row_plan_rank_key(candidate, rows, cols, facts) else { continue };
+        if key < least {
+            (least, best) = (key, Ok(candidate));
         }
     }
     best
