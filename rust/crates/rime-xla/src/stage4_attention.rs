@@ -23,7 +23,7 @@ use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
@@ -40,22 +40,15 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for encoded Stage 4 FlashDecoding / QSA attention kernel plans (`"RXA4"`).
 pub const MAGIC_STAGE4_ATTENTION_PLAN: &[u8; 4] = b"RXA4";
 
-pub const COMPOSITE_ATTENTION_DECODE_SPLIT_KV: &str = "rime.attention_decode_split_kv";
-pub const COMPOSITE_ATTENTION_DECODE_MERGE: &str = "rime.attention_decode_merge";
-pub const COMPOSITE_ATTENTION_DECODE_DIRECT: &str = "rime.attention_decode_direct";
-pub const COMPOSITE_QSA_ATTENTION_FWD: &str = "rime.qsa_attention_fwd";
-pub const COMPOSITE_QSA_ATTENTION_BWD: &str = "rime.qsa_attention_bwd";
+pub use crate::schema::{
+    COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_ATTENTION_DECODE_MERGE,
+    COMPOSITE_ATTENTION_DECODE_SPLIT_KV, COMPOSITE_QSA_ATTENTION_BWD, COMPOSITE_QSA_ATTENTION_FWD,
+};
 
 /// Returns whether `composite_name` belongs to the Stage 4 FlashDecoding / QSA attention family.
 pub fn is_stage4_attention_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_ATTENTION_DECODE_SPLIT_KV
-            | COMPOSITE_ATTENTION_DECODE_MERGE
-            | COMPOSITE_ATTENTION_DECODE_DIRECT
-            | COMPOSITE_QSA_ATTENTION_FWD
-            | COMPOSITE_QSA_ATTENTION_BWD
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::AttentionDecodeQsa)
 }
 
 /// Canonical schedule kinds carried by `RXA4` (`Stage4AttentionPlan`).
@@ -488,6 +481,7 @@ impl Stage4AttentionPlan {
 fn build_attention_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
+    results_optional: bool,
 ) -> Result<Result<Stage4AttentionPlan, String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let accurate = attrs.take_bool("accurate", false)?;
@@ -496,7 +490,7 @@ fn build_attention_plan(
     let plan = match req.composite_name.as_str() {
         COMPOSITE_ATTENTION_DECODE_SPLIT_KV | COMPOSITE_ATTENTION_DECODE_DIRECT => {
             let is_direct = req.composite_name == COMPOSITE_ATTENTION_DECODE_DIRECT;
-            if req.operands.len() < 4 || req.results.len() != 2 {
+            if req.operands.len() < 4 || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!(
@@ -649,7 +643,7 @@ fn build_attention_plan(
                 Some(other) => return Ok(Err(format!("unsupported merge initial state {other:?}"))),
             };
             let count = 2 + usize::from(merge_sinks.is_some()) + merge_carried.map_or(0, |carried| 2 + usize::from(carried.values));
-            if req.operands.len() != count || req.results.len() != 2 {
+            if req.operands.len() != count || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!("rime.attention_decode_merge takes {count} operands (partial_o, partial_lse, then its sinks and carried state) and 2 results (out, lse)"),
@@ -671,7 +665,11 @@ fn build_attention_plan(
                     detail: "rime.attention_decode_merge requires partial_o [BH, Sq, splits, Dv] and partial_lse [BH, Sq, splits]".into(),
                 });
             }
-            let Some(io_dtype) = wire_dtype_to_io_dtype(req.results[0].dtype) else {
+            let io_dtype = if results_optional && req.results.is_empty() {
+                ReductionIoDType::F32
+            } else if let Some(dt) = wire_dtype_to_io_dtype(req.results[0].dtype) {
+                dt
+            } else {
                 return Ok(Err(format!(
                     "unsupported decode merge output dtype {:?}",
                     req.results[0].dtype
@@ -723,7 +721,7 @@ fn build_attention_plan(
             let is_bwd = req.composite_name == COMPOSITE_QSA_ATTENTION_BWD;
             let min_ops = if is_bwd { 8 } else { 3 };
             let min_rets = if is_bwd { 3 } else { 2 };
-            if req.operands.len() < min_ops || req.results.len() < min_rets {
+            if req.operands.len() < min_ops || (!results_optional && req.results.len() < min_rets) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!(
@@ -836,23 +834,30 @@ enum Stage4AttentionSpec {
 /// Plans one Stage 4 FlashDecoding / QSA attention composite inside XLA:GPU's HLO pass without
 /// emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_attention_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_stage4_attention_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     if req.has_inplace_accumulator {
-        return Ok(PlanOutcome::Declined(
+        return Ok(PlanResult::declined(
             "Stage 4 attention composites declare their own alias contracts without external accumulator".into(),
         ));
     }
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_attention_plan(req, target_sm)? {
+    let plan = match build_attention_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason}",
                 plan.composite_name()
             )));
@@ -872,6 +877,7 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
         backend_config,
         b"rime.xla.plan.stage4_attention.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
