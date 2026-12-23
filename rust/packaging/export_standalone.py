@@ -79,6 +79,7 @@ _REQUIRED_EXPORTED_PATHS: tuple[str, ...] = (
     "rust/Cargo.lock",
     "rust/verus/TRUST_SURFACE.json",
     "rust/packaging/release.py",
+    "rust/packaging/parts.py",
     "rust/packaging/rime/__init__.py",
     "rust/crates/rime-xla/bzlmod/MODULE.bazel",
     "rust/crates/rime-xla/bzlmod/BUILD.bazel",

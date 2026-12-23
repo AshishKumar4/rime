@@ -10,7 +10,7 @@ use rime_algebra::proofs::{
     self, Apart, DtypeInfo, Magnitude, NanGuardContext, NormTrack, SoftmaxTrack,
 };
 
-use crate::algebra_py::val_err;
+use crate::errors::val_err;
 
 fn parse_dtype(name: &str) -> PyResult<DtypeInfo> {
     DtypeInfo::from_name(name).ok_or_else(|| val_err(format!("unsupported dtype {name:?}")))

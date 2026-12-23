@@ -1,13 +1,11 @@
 """Standalone Python package for Rime, backed by its package-private `_rime` abi3-py312 extension."""
 
-from __future__ import annotations
+import importlib as _importlib
+import sys as _sys
 
-import importlib
-import sys
-
-_native = importlib.import_module("._rime", __name__)
+_native = _importlib.import_module("._rime", __name__)
 _mod_name = f"{__name__}._rime"
-if sys.modules.get(_mod_name) is not _native:
+if _sys.modules.get(_mod_name) is not _native:
     raise ImportError(
         f"expected package-private module {_mod_name!r}, got {getattr(_native, '__name__', None)!r}"
     )
