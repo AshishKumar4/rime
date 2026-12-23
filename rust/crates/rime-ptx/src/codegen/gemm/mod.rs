@@ -5407,23 +5407,33 @@ mod tests {
         }
 
         // 3. Partial vector-wave witness: BF16 unpaired K=192 (`128 + 64`) all ones MUST return
-        //    exact 192.0 (never 256.0 double-counting 128..191), wherever X and W start.
+        //    exact 192.0 (never 256.0 double-counting 128..191), wherever X and W start on the FMA lanes (a row a
+        //    block, asked for); the tensor cores' lanes read X and W in 16-byte words, which its ABI states.
         {
             let (m192, n192, k192) = (2usize, 16usize, 192usize);
             let ones_x = vec![1.0f32; m192 * k192];
             let ones_w = vec![1.0f32; n192 * k192];
+            let req_192 = GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                output_dtype: GemmOutputDType::F32,
+                m: m192 as u32,
+                n: n192 as u32,
+                k: k192 as u32,
+                requested_splits: 1,
+                ..base
+            };
+            let tensor = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req: req_192,
+                round_pre_act: false,
+            })
+            .unwrap();
+            assert_eq!((tensor.formal_abi.starts.args[0], tensor.formal_abi.starts.args[1]), (16, 16));
             let k_192_sp1 = emit_splitk_gemv_ptx(SplitKGemvSpec {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::SplitKGemv,
-                    output_dtype: GemmOutputDType::F32,
-                    m: m192 as u32,
-                    n: n192 as u32,
-                    k: k192 as u32,
-                    requested_splits: 1,
-                    ..base
-                },
+                req: GemmPlanRequest { requested_tile_m: 1, ..req_192 },
                 round_pre_act: false,
             })
             .unwrap();

@@ -1203,8 +1203,8 @@ pub fn emit_splitk_gemv_ptx_hooked(
 /// and its X rows alike, as the fragments' depths in that order: each of X's elements meets its own of W's once. A word
 /// past the part's end is zeros in both; rows past M and columns past N read row 0 and are not stored (a launch has one
 /// of each). One part's sums take the epilogue; more parts' FP32 sums are each part's, `[M, splits, N]` (a gated pair
-/// `[M, splits, 2, N/2]`), for [`emit_splitk_gemv_merge_ptx`]. Where X or W starts off a 16-byte boundary, each word's
-/// two elements load on their own.
+/// `[M, splits, 2, N/2]`), for [`emit_splitk_gemv_merge_ptx`]. X and W start at 16-byte boundaries, as its ABI
+/// states (`BufferStarts`) and XLA lays every buffer out.
 fn emit_tensor_gemv(
     spec: SplitKGemvSpec,
     facts: NvidiaTargetFacts,
@@ -1297,91 +1297,73 @@ fn emit_tensor_gemv(
         }
     }
 
-    // A step's runs: every lane's words loaded, then the fragments multiplied. Where X or W starts off a 16-byte
-    // boundary, the same loop loads each word's two elements on their own.
-    body.push("cvt.u32.u64 %r_tmp, %rd_x;".into());
-    body.push("cvt.u32.u64 %r_k, %rd_w;".into());
-    body.push("or.b32 %r_tmp, %r_tmp, %r_k;".into());
-    body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
-    body.push("setp.ne.u32 %p_un, %r_tmp, 0;".into());
+    // A step's runs: every lane's words loaded, then the fragments multiplied. X and W start at 16-byte
+    // boundaries, as the kernel's ABI states of each buffer it reads in 16-byte words (`BufferStarts`).
     body.push("mov.u32 %r_k, %r_ks;".into());
-    body.push("@%p_un bra L_TC_LOOP_UN;".into());
     let half_bytes = 32 * eb;
-    for (looped, whole_words) in [("L_TC_LOOP", true), ("L_TC_LOOP_UN", false)] {
-        body.push(format!("{looped}:"));
-        body.push(".pragma \"nounroll\";".into());
-        body.push("setp.ge.u32 %p_kdone, %r_k, %r_ke;".into());
-        body.push("@%p_kdone bra L_TC_SUMS;".into());
-        for s in 0..runs {
-            body.push(format!("add.u32 %r_kq, %r_k, {};", s * 64));
-            body.push("add.u32 %r_kq, %r_kq, %r_q8;".into());
-            body.push("setp.lt.u32 %p_k0, %r_kq, %r_ke;".into());
-            body.push("add.u32 %r_tmp, %r_kq, 32;".into());
-            body.push("setp.lt.u32 %p_k1, %r_tmp, %r_ke;".into());
-            body.push(format!("mul.wide.u32 %rd_koff, %r_kq, {eb};"));
-            let load = |body: &mut Vec<String>, words: [String; 8], base: &str, row_ok: Option<String>| {
-                for word in &words {
-                    body.push(format!("mov.b32 {word}, 0;"));
-                }
-                body.push(format!("add.u64 %rd_ptr, {base}, %rd_koff;"));
-                for (half, k_ok) in [(0u32, "%p_k0"), (1, "%p_k1")] {
-                    let ok = match &row_ok {
-                        Some(row_ok) => {
-                            body.push(format!("and.pred %p_ld, {row_ok}, {k_ok};"));
-                            "%p_ld"
-                        }
-                        None => k_ok,
-                    };
-                    let four = &words[half as usize * 4..half as usize * 4 + 4];
-                    let at = half * half_bytes;
-                    if whole_words {
-                        body.push(format!(
-                            "@{ok} ld.global.v4.b32 {{{}, {}, {}, {}}}, [%rd_ptr + {at}];",
-                            four[0], four[1], four[2], four[3]
-                        ));
-                    } else {
-                        for (w, word) in four.iter().enumerate() {
-                            let at = at + 2 * eb * w as u32;
-                            body.push(format!("@{ok} ld.global.b16 %h0, [%rd_ptr + {at}];"));
-                            body.push(format!("@{ok} ld.global.b16 %h1, [%rd_ptr + {}];", at + eb));
-                            body.push(format!("@{ok} mov.b32 {word}, {{%h0, %h1}};"));
-                        }
-                    }
-                }
-            };
-            for i in 0..fragments {
-                for h in 0..2 {
-                    let words = std::array::from_fn(|w| x_word(s, i, h, w as u32));
-                    load(&mut body, words, &format!("%rd_xr{}", i * 2 + h), Some(format!("%p_xr{}", i * 2 + h)));
-                }
+    body.push("L_TC_LOOP:".into());
+    body.push(".pragma \"nounroll\";".into());
+    body.push("setp.ge.u32 %p_kdone, %r_k, %r_ke;".into());
+    body.push("@%p_kdone bra L_TC_SUMS;".into());
+    for s in 0..runs {
+        body.push(format!("add.u32 %r_kq, %r_k, {};", s * 64));
+        body.push("add.u32 %r_kq, %r_kq, %r_q8;".into());
+        body.push("setp.lt.u32 %p_k0, %r_kq, %r_ke;".into());
+        body.push("add.u32 %r_tmp, %r_kq, 32;".into());
+        body.push("setp.lt.u32 %p_k1, %r_tmp, %r_ke;".into());
+        body.push(format!("mul.wide.u32 %rd_koff, %r_kq, {eb};"));
+        let load = |body: &mut Vec<String>, words: [String; 8], base: &str, row_ok: Option<String>| {
+            for word in &words {
+                body.push(format!("mov.b32 {word}, 0;"));
             }
-            for a in 0..atoms {
-                let words = std::array::from_fn(|w| w_word(s, a, w as u32));
-                load(&mut body, words, &format!("%rd_wr{a}"), None);
+            body.push(format!("add.u64 %rd_ptr, {base}, %rd_koff;"));
+            for (half, k_ok) in [(0u32, "%p_k0"), (1, "%p_k1")] {
+                let ok = match &row_ok {
+                    Some(row_ok) => {
+                        body.push(format!("and.pred %p_ld, {row_ok}, {k_ok};"));
+                        "%p_ld"
+                    }
+                    None => k_ok,
+                };
+                let four = &words[half as usize * 4..half as usize * 4 + 4];
+                body.push(format!(
+                    "@{ok} ld.global.v4.b32 {{{}, {}, {}, {}}}, [%rd_ptr + {}];",
+                    four[0], four[1], four[2], four[3], half * half_bytes
+                ));
+            }
+        };
+        for i in 0..fragments {
+            for h in 0..2 {
+                let words = std::array::from_fn(|w| x_word(s, i, h, w as u32));
+                load(&mut body, words, &format!("%rd_xr{}", i * 2 + h), Some(format!("%p_xr{}", i * 2 + h)));
             }
         }
-        for s in 0..runs {
-            for i in 0..fragments {
-                for a in 0..atoms {
-                    let d = format!("{{{}, {}, {}, {}}}", sum(i, a, 0), sum(i, a, 1), sum(i, a, 2), sum(i, a, 3));
-                    for j in 0..4 {
-                        let (lo, hi) = (2 * j, 2 * j + 1);
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.{dt}.{dt}.f32 {d}, {{{}, {}, {}, {}}}, {{{}, {}}}, {d};",
-                            x_word(s, i, 0, lo),
-                            x_word(s, i, 1, lo),
-                            x_word(s, i, 0, hi),
-                            x_word(s, i, 1, hi),
-                            w_word(s, a, lo),
-                            w_word(s, a, hi),
-                        ));
-                    }
-                }
-            }
+        for a in 0..atoms {
+            let words = std::array::from_fn(|w| w_word(s, a, w as u32));
+            load(&mut body, words, &format!("%rd_wr{a}"), None);
         }
-        body.push(format!("add.u32 %r_k, %r_k, {};", plan.tile_k));
-        body.push(format!("bra {looped};"));
     }
+    for s in 0..runs {
+        for i in 0..fragments {
+            for a in 0..atoms {
+                let d = format!("{{{}, {}, {}, {}}}", sum(i, a, 0), sum(i, a, 1), sum(i, a, 2), sum(i, a, 3));
+                for j in 0..4 {
+                    let (lo, hi) = (2 * j, 2 * j + 1);
+                    body.push(format!(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.{dt}.{dt}.f32 {d}, {{{}, {}, {}, {}}}, {{{}, {}}}, {d};",
+                        x_word(s, i, 0, lo),
+                        x_word(s, i, 1, lo),
+                        x_word(s, i, 0, hi),
+                        x_word(s, i, 1, hi),
+                        w_word(s, a, lo),
+                        w_word(s, a, hi),
+                    ));
+                }
+            }
+        }
+    }
+    body.push(format!("add.u32 %r_k, %r_k, {};", plan.tile_k));
+    body.push("bra L_TC_LOOP;".into());
 
     // Each sum's row and column: `c0, c1` row `g`, `c2, c3` row `g + 8`, columns `2q, 2q + 1` of the fragment.
     body.push("L_TC_SUMS:".into());
@@ -1439,7 +1421,7 @@ fn emit_tensor_gemv(
     let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
-            &["%p_kdone", "%p_low", "%p_un", "%p_k0", "%p_k1", "%p_ld", "%p_st", "%p_sig_zero"],
+            &["%p_kdone", "%p_low", "%p_k0", "%p_k1", "%p_ld", "%p_st", "%p_sig_zero"],
         ),
         PtxRegDecl::bank(PtxType::Pred, "%p_xr", row_lanes),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
