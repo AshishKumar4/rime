@@ -1828,10 +1828,10 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[2, 23, 256]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[2, 64, 256]),
+                tensor(Dtype::Bf16, &[2, 64, 256]),
                 tensor(Dtype::F32, &[256, 24]),
                 tensor(Dtype::F32, &[256]),
-                tensor(Dtype::F32, &[2, 23, 256]),
+                tensor(Dtype::Bf16, &[2, 23, 256]),
             ],
             attrs: vec![
                 ("has_bias".into(), AttrValue::Bool(true)),
@@ -1907,7 +1907,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::S32, &[1, 4096]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[1, 4096, 8192]),
+                tensor(Dtype::Bf16, &[1, 4096, 8192]),
                 tensor(Dtype::F32, &[8192, 10]),
                 tensor(Dtype::F32, &[8192]),
             ],
@@ -1988,7 +1988,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::S32, &[1, 4096]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[1, 4096, 4096]),
+                tensor(Dtype::Bf16, &[1, 4096, 4096]),
                 tensor(Dtype::F32, &[4096, 4]),
                 tensor(Dtype::F32, &[4096]),
             ],
@@ -2039,10 +2039,10 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::S32, &[2, 512]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[2, 512, 512]),
+                tensor(Dtype::Bf16, &[2, 512, 512]),
                 tensor(Dtype::F32, &[512, 48]),
                 tensor(Dtype::F32, &[512]),
-                tensor(Dtype::F32, &[2, 47, 512]),
+                tensor(Dtype::Bf16, &[2, 47, 512]),
             ],
             attrs: vec![
                 ("has_bias".into(), AttrValue::Bool(true)),
