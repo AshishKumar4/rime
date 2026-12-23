@@ -1662,7 +1662,7 @@ fn summarize_scratch_free_inner_loop(
         let mut post = inner_regs_0;
         if let Some(exit_pc) = inner.top_exit_pc {
             let mut dummy_batch = AccessBatch::default();
-            let mut dummy_written = LoopScratchSpans::new();
+            let mut dummy_pass = LoopScratchSpans::new();
             let Ok(Some(_)) = simulate_loop_range(
                 program,
                 inner,
@@ -1671,7 +1671,8 @@ fn summarize_scratch_free_inner_loop(
                 &mut post,
                 0,
                 ctx,
-                &mut dummy_written,
+                &empty_written,
+                &mut dummy_pass,
                 fixed_params,
                 false,
                 &mut dummy_batch,
