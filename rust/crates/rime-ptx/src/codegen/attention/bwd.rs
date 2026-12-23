@@ -2239,9 +2239,10 @@ pub(super) enum DpFamily {
 
 /// The product that forms `dP = dO · Vᵀ` of a tile in every backward (`[block_q, block_kv]` over the values' columns),
 /// from `dO` at `a` and `V`'s rows at `b` into `dst` (the registers `%f_dp`, or the tensor memory at `dst`).
-/// `rime.attention_delta` forms `D` by this same product (instruction, shape, operand roles and order of accumulation
-/// over the columns) with the rows of `O` in those of `V`: an element is a function of its row of `dO`, its row of `V`
-/// and that order alone, so a row of `O` that is bitwise one key's values gives that key's `dP` bitwise.
+/// `rime.attention_delta` forms `D` by this same product (instruction, operand roles and order of accumulation over the
+/// columns, no wider than its queries) with the rows of `O` in those of `V`: an element is a function of its row of `dO`,
+/// its row of `V` and that order alone, whatever the product's width, so a row of `O` that is bitwise one key's values
+/// gives that key's `dP` bitwise.
 fn emit_dp_product(body: &mut Vec<String>, spec: &AttentionCodegenSpec, family: DpFamily, (a, b): (&str, &str), dst: &str) {
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_dim, spec.swizzle);
     let (m, n, k) = (spec.block_q, spec.block_kv, spec.value_dim);
@@ -2924,6 +2925,8 @@ pub(super) fn build_attention_delta_kernel(
     family: NvidiaIsaFamily,
     params: Vec<PtxParam>,
 ) -> (PtxKernel, u32, u32) {
+    // A tile's diagonal lies in the rows of `O` of its own queries: its products are no wider than its queries.
+    let spec = &AttentionCodegenSpec { block_kv: spec.block_kv.min(spec.block_q), ..spec.clone() };
     let threads = 128u32;
     let (bq, bkv, dv) = (spec.block_q, spec.block_kv, spec.value_dim);
     let v_swz = effective_local_swizzle(spec.dtype, dv, spec.swizzle);

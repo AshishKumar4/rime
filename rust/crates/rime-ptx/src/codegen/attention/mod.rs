@@ -548,7 +548,7 @@ fn emit_attention_delta_ptx(
         target_sm: spec.target_sm,
         mma_dtype: spec.dtype,
         tile_m: spec.block_q,
-        tile_n: spec.block_kv,
+        tile_n: spec.block_kv.min(spec.block_q),
         tile_k: spec.value_dim,
         stages: 1,
         smem_bytes,
