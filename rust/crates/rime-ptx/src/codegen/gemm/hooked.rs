@@ -254,7 +254,7 @@ impl<'a> Hooks<'a> {
 
     /// Whether a kernel runs its operands' programs, B laid as the plan stages it: every family's,
     /// the tensor-core families' through their staging (`gemm::staging`), an `mma.sync` kernel's through its
-    /// threads' tiles (`staging::emit_stage_read_tile`), each staging B as it lies (`b_staged_as_it_lies`:
+    /// threads' settle of its copy (`staging::emit_settle_read_tile`), each staging B as it lies (`b_staged_as_it_lies`:
     /// K-minor, or N-minor where the tensor cores read its type so), not transposed into its stage.
     pub fn read_on(&self, b_staged_as_it_lies: bool) -> Result<(), GemmPlanError> {
         if b_staged_as_it_lies || self.b.is_none() {

@@ -14,7 +14,9 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Read, Role, epilogue_element};
+use crate::codegen::gemm::hooked::{
+    Declared, Element, Extents, Hooked, Hooks, Read, Role, Stored, epilogue_element,
+};
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
@@ -26,14 +28,14 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{
     build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, Staging, emit_stage_read_tile, stage_atom_bytes, stage_lbo_sbo, staged_reads,
-    with_tile_read_registers,
+    Coords, FETCH_LANES, ReadTile, Staging, emit_issue_read_tile, emit_settle_read_tile, stage_atom_bytes,
+    stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -1813,6 +1815,45 @@ fn build_stage4_mma_sync(
             }
     };
 
+    // Operands read through programs lie copied as stored (`staging::ReadTile`: in place where stored as the product's
+    // elements, else in raw slots after the placed tiles, A's then B's), and their programs make the stage's placed
+    // tiles once the copies land, before the product reads them (`staging::emit_settle_read_tile`).
+    let a_raw_bytes = a_read.map_or(0, |read| match read.stored {
+        Stored::Elements(stored) if stored == req.dtype => 0,
+        stored => raw_operand_bytes(stored.raw(), plan.tile_m, plan.tile_k).unwrap_or(0),
+    });
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (0, a_bytes + b_bytes)));
+    let b_tile = b_read
+        .map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
+    let settles = std::cell::Cell::new(0_u32);
+    let settled_compute = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+        if a_read.is_some() || b_read.is_some() {
+            let at = settles.get();
+            settles.set(at + 1);
+            body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
+            if let (Some(read), Some(tile)) = (a_read, a_tile) {
+                let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
+                emit_settle_read_tile(
+                    body, read, tile, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block, (sbase, 0),
+                    ("%r_K", "%r_kcoord"), rows, &format!("SA{at}"),
+                );
+            }
+            if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                let rows = if is_swiglu {
+                    TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+                } else {
+                    TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
+                };
+                emit_settle_read_tile(
+                    body, read, tile, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
+                    (sbase, a_bytes), ("%r_K", "%r_kcoord"), rows, &format!("SB{at}"),
+                );
+            }
+            body.push("bar.sync 0;".into());
+        }
+        emit_compute_stage(body, kidx, sbase);
+    };
+
     if uses_tma {
         body.push("mov.u32 %r_kidx, 0;".into());
         body.push("L_WS_CK:".into());
@@ -1855,11 +1896,11 @@ fn build_stage4_mma_sync(
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
                 body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
                 let a_rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-                // An operand read through its program is staged by threads (`staging::emit_stage_read_tile`).
-                if let Some(read) = a_read {
+                // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
+                if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
-                    emit_stage_read_tile(
-                        body, read, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block, (psbase, 0),
+                    emit_issue_read_tile(
+                        body, read.stored, tile, (plan.tile_m, plan.tile_k), plan.threads_per_block, psbase,
                         "%rd_a", ("%r_K", "%r_kcoord"), a_rows, &format!("MA_{itag}"),
                     );
                 } else {
@@ -1909,11 +1950,11 @@ fn build_stage4_mma_sync(
                         false,
                         &format!("MB_{itag}"),
                     );
-                } else if let Some(read) = b_read {
+                } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
-                    emit_stage_read_tile(
-                        body, read, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
-                        (psbase, a_bytes), "%rd_b", ("%r_K", "%r_kcoord"), b_row_src, &format!("MB_{itag}"),
+                    emit_issue_read_tile(
+                        body, read.stored, tile, (plan.tile_n, plan.tile_k), plan.threads_per_block, psbase,
+                        "%rd_b", ("%r_K", "%r_kcoord"), b_row_src, &format!("MB_{itag}"),
                     );
                 } else {
                     emit_stage_rowmajor_tile_to_smem(
@@ -1933,7 +1974,7 @@ fn build_stage4_mma_sync(
                     );
                 }
             },
-            emit_compute_stage,
+            settled_compute,
         );
     }
 

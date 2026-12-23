@@ -2202,7 +2202,21 @@ fn gemm_raw_bytes(
     if stages_rows(req, exec_family) {
         raw_stage_bytes(req, loaded, local_m, local_n, tile_k)
     } else {
-        Ok(0)
+        // An operand read through its program on threads' tiles (mma.sync) lying other than as the product's
+        // elements lies in a raw slot as stored, A's then B's, copied as the other is, and is made the product's
+        // elements once the copy lands.
+        let a = match loaded.a_raw {
+            RawOperand::Elements(dtype) if dtype == req.dtype => 0,
+            raw => raw_operand_bytes(raw, local_m, tile_k)?,
+        };
+        let b = match loaded.b_raw {
+            RawOperand::Elements(dtype) if dtype == req.dtype => 0,
+            raw => raw_operand_bytes(raw, local_n, tile_k)?,
+        };
+        match a.checked_add(b) {
+            Some(v) => Ok(v),
+            None => Err(GemmPlanError::SmemBudgetExceeded),
+        }
     }
 }
 

@@ -4777,11 +4777,7 @@ private theorem gemm_raw_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (local_m local_n tile_k : Std.U32) :
     codegen.gemm.plan.gemm_raw_bytes req f loaded local_m local_n tile_k ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.gemm_raw_bytes
-  step as ⟨b, _⟩
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]
-    step
+  step*
 
 /-- The types whose B the tensor cores read N-minor from stages whose swizzle keeps pieces of 16 bytes whole: BF16 and
 F16 in `wgmma`, and all but TF32 and those of 4 bits in `tcgen05` (PTX ISA 9.7.18.10.1). -/

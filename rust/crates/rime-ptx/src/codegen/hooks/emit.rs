@@ -310,31 +310,36 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
 /// `dst`, the value of `dtype` at the global address in `address`, as a program reads it: an FP32 value widened
 /// from its type, a mask's predicate, or an unsigned value zero-extended (`Dtype::kind`).
 pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst: &str) {
+    emit_load_in(body, "global", dtype, address, dst);
+}
+
+/// [`emit_load`] from state space `space` (`global`, or `shared` where a kernel staged the value).
+pub(crate) fn emit_load_in(body: &mut Vec<String>, space: &str, dtype: Dtype, address: &str, dst: &str) {
     match dtype {
-        Dtype::F32 => body.push(format!("ld.global.f32 {dst}, [{address}];")),
+        Dtype::F32 => body.push(format!("ld.{space}.f32 {dst}, [{address}];")),
         Dtype::Bf16 => {
-            body.push(format!("ld.global.b16 {HALF}0, [{address}];"));
+            body.push(format!("ld.{space}.b16 {HALF}0, [{address}];"));
             body.push(format!("cvt.f32.bf16 {dst}, {HALF}0;"));
         }
         Dtype::F16 => {
-            body.push(format!("ld.global.b16 {HALF}0, [{address}];"));
+            body.push(format!("ld.{space}.b16 {HALF}0, [{address}];"));
             body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
         }
         Dtype::F8E4M3 => {
-            body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::F8E5M2 => {
             // An E5M2 code is a half's upper byte.
-            body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::Pred => {
-            body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
         }
-        Dtype::U8 => body.push(format!("ld.global.u8 {dst}, [{address}];")),
-        Dtype::U32 => body.push(format!("ld.global.u32 {dst}, [{address}];")),
+        Dtype::U8 => body.push(format!("ld.{space}.u8 {dst}, [{address}];")),
+        Dtype::U32 => body.push(format!("ld.{space}.u32 {dst}, [{address}];")),
     }
 }
 
