@@ -1541,7 +1541,8 @@ pub fn derive_prefill_resources(
     head_dim: u32,
     value_dim: u32,
     stages: u32,
-    (keeps, staged): (bool, u32),
+    keeps: bool,
+    staged: u32,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     let res = derive_prefill_resources(PrefillTileConfig {
@@ -1589,19 +1590,19 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            (req.keeps_probabilities, req.staged_key_bytes),
+            req.keeps_probabilities, req.staged_key_bytes,
         )?;
         return Ok((req.requested_block_kv, res));
     }
     if is_bwd {
         let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, (req.keeps_probabilities, req.staged_key_bytes))?;
+            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes)?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, (req.keeps_probabilities, req.staged_key_bytes)) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, (req.keeps_probabilities, req.staged_key_bytes))
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1613,7 +1614,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    (req.keeps_probabilities, req.staged_key_bytes),
+                    req.keeps_probabilities, req.staged_key_bytes,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),
