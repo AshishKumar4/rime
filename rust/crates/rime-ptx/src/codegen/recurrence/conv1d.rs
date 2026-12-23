@@ -36,7 +36,7 @@ use crate::codegen::recurrence::plan::{
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
-    emit_gate_act_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32, io_to_buffer_dtype,
+    emit_gate_act_f32, emit_scalar_load_to_f32, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -164,7 +164,7 @@ pub fn derive_conv1d_layout(
     let total = spec.pieces.iter().try_fold(0u32, |sum, piece| sum.checked_add(piece.width));
     if spec.pieces.is_empty()
         || total != Some(channels)
-        || spec.pieces.iter().any(|piece| piece.width == 0 || (piece.head != 0 && piece.width % piece.head != 0))
+        || spec.pieces.iter().any(|piece| piece.width == 0 || (piece.head != 0 && !piece.width.is_multiple_of(piece.head)))
     {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
@@ -189,7 +189,7 @@ pub fn derive_conv1d_layout(
     candidates.extend([4u32, 2, 1].into_iter().filter(|&vec| vec > preferred));
     candidates.extend([4u32, 2, 1].into_iter().filter(|&vec| vec < preferred));
     let holds = |vec: u32| {
-        spec.pieces.iter().all(|piece| piece.width % vec == 0 && piece.head % vec == 0)
+        spec.pieces.iter().all(|piece| piece.width.is_multiple_of(vec) && piece.head.is_multiple_of(vec))
     };
     let fits = |vec: u32| thread_registers(per_channel, vec, scalars) <= budget;
     // A head a warp's butterfly sums within the budget, else the budget alone, a budget before the line a
@@ -2011,7 +2011,7 @@ mod tests {
             ];
             let layout = derive_conv1d_layout(&spec, facts, false).unwrap();
             let group = head / layout.vec;
-            assert!(layout.threads % 32 == 0 && layout.threads % group == 0, "head {head}: {layout:?}");
+            assert!(layout.threads.is_multiple_of(32) && layout.threads.is_multiple_of(group), "head {head}: {layout:?}");
             assert!(layout.threads <= facts.max_threads_per_block, "head {head}: {layout:?}");
         }
     }
