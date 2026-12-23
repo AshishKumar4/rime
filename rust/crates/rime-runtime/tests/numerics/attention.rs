@@ -1047,6 +1047,7 @@ fn attention_takes_its_whole_surface() {
             assert_near(&format!("{what} D (products: {products})"), &values(&mut stream, &got), &along, 1e-2);
             along_got = Some(got);
         }
+        let along_want = along;
         let along = along_got.expect("a delta of either form");
         // Each row's LSE tail and `D`, which a row of one key's `dQ` follows from.
         let (got_tails, got_deltas) = (values(&mut stream, &lse_tail), values(&mut stream, &along));
@@ -1072,6 +1073,8 @@ fn attention_takes_its_whole_surface() {
         }
         let rets: Vec<&Tensor> = wants.iter().map(|(_, got, _)| got).chain(&dbias).collect();
         stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+        // A band's gradient of each query's keys (`[1, Hq, Sq, BAND]`), whose keys a row's logits took gradients at.
+        let band_grads = matches!(bias.bias, Bias::Band { .. }).then(|| values(&mut stream, &dbias[0]));
         let mut checks: Vec<(String, Tensor, Vec<f64>)> = wants.into_iter().map(|(name, got, want)| (name.into(), got, want)).collect();
         let grads = bias.grads(call, &dlogit).into_iter().zip(dbias).enumerate();
         checks.extend(grads.map(|(i, (want, got))| (format!("dbias{i}"), got, want)));
@@ -1084,21 +1087,37 @@ fn attention_takes_its_whole_surface() {
             let one_hot = |row: usize, query: usize| (0..call.keys).filter(|key| sees(row, query, *key)).count() == 1;
             let sinkless = !(bshd && sinks_here);
             if name == "dq" && sinkless && fill.is_none_or(|fill| f64::from(fill) * std::f64::consts::LOG2_E < -150.0) {
-                for (row, query, head, col) in iproduct(b, sq, h).flat_map(|(row, query, head)| (0..call.width).map(move |col| (row, query, head, col))) {
-                    if one_hot(row, query) {
-                        let at = call.at((row, head, h), (query, sq), (col, call.width));
-                        let stat = (row * h + head) * sq + query;
-                        assert!(
-                            got[at] == 0.0,
-                            "{what}: dQ of a row of one key, row {row} query {query} head {head} column {col}: {} (LSE {} of {}, tail {}, D {})",
-                            got[at],
-                            got_sums[stat],
-                            sums[stat],
-                            got_tails[stat],
-                            got_deltas[stat]
-                        );
+                // Each such row's largest `dQ`, with what it follows from: its key's dropout weight and `dP`, and `D`, the
+                // kernel's and the reference's.
+                let mut off = Vec::new();
+                for (row, query, head) in iproduct(b, sq, h).filter(|&(row, query, _)| one_hot(row, query)) {
+                    let largest = (0..call.width).map(|col| got[call.at((row, head, h), (query, sq), (col, call.width))].abs()).fold(0.0f32, f32::max);
+                    if largest == 0.0 {
+                        continue;
                     }
+                    let key = (0..call.keys).find(|key| sees(row, query, *key)).unwrap_or(0);
+                    let stat = (row * h + head) * sq + query;
+                    let kv_head = head / (h / call.kv_heads);
+                    let dp: f64 = (0..call.value_width)
+                        .map(|c| {
+                            f64::from(cotangent_host[call.at((row, head, h), (query, sq), (c, call.value_width))])
+                                * values_wide[call.at((row, kv_head, call.kv_heads), (key, call.keys), (c, value_heads_width))]
+                        })
+                        .sum();
+                    let band_keys: Vec<(i64, f32)> = band_grads.as_ref().map_or(Vec::new(), |grads| {
+                        (0..BAND).map(|c| (i64::from(band_origin(query)) + c as i64, grads[(head * sq + query) * BAND + c])).filter(|(_, g)| *g != 0.0).collect()
+                    });
+                    off.push(format!(
+                        "row {row} query {query} head {head}: dQ up to {largest}, key {key} weighs {} and its dP {dp}, D {} of {}, LSE {} of {}, tail {}; the band's keys with gradients {band_keys:?}",
+                        drop_of(row, head, query, key),
+                        got_deltas[stat],
+                        along_want[stat],
+                        got_sums[stat],
+                        sums[stat],
+                        got_tails[stat],
+                    ));
                 }
+                assert!(off.is_empty(), "{what}: rows of one key with a dQ ({} of them): {}", off.len(), off.iter().take(6).cloned().collect::<Vec<_>>().join("; "));
             }
         }
     }
