@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
-    Context, DeviceAllocation, ForeignOwner, IntoResult, MemPool, RawDeviceBuffer, malloc_from_pool_async, sys,
+    Context, DeviceAllocation, ForeignOwner, IntoResult, MemPool, RawDeviceBuffer,
+    malloc_from_pool_async, sys,
 };
 use rime_ptx::codegen::tma::BufferDType;
 

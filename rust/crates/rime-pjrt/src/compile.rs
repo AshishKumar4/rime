@@ -525,6 +525,8 @@ impl Placer<'_> {
             if less.bytes < plan.bytes {
                 return Ok((again, own, less));
             }
+            self.tensors.truncate(graph.tensors.len());
+            self.memory.truncate(graph.tensors.len());
         }
         Ok((steps, graph, plan))
     }

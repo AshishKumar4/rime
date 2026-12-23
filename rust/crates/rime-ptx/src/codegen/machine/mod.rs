@@ -2409,6 +2409,33 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// Loads by the lanes of `mask` whose addresses tensor data picks, for all from the same `bytes` at `at`. Whether they
+    /// plainly may; if not, nothing is noted.
+    fn read_somewhere(
+        &mut self,
+        (c, w): (usize, usize),
+        mask: u32,
+        (at, bytes): (u32, u32),
+        access: Access,
+    ) -> Step<bool> {
+        let reader = if mask.is_power_of_two() { mask.trailing_zeros() as u8 } else { MANY_LANES };
+        let (mut found, mut seen) = (Vec::new(), Seen::NOTHING);
+        for (at, bytes) in pieces(at, bytes) {
+            let touched = bytes_in(at, bytes);
+            for part in parts(self.shared_span(at, bytes)?, touched, reader) {
+                let missing = part.words & !self.ctas[c].smem.pages[part.page].written(touched);
+                if missing != 0 || !self.may_follow((c, w), &part, Kind::Write, &mut seen) {
+                    return Ok(false);
+                }
+                found.push(part);
+            }
+        }
+        for part in &found {
+            self.ctas[c].smem.note_read(part, access.class, &self.events);
+        }
+        Ok(true)
+    }
+
     /// Whether `by` may write `bytes` of CTA `c`'s shared memory at `at`.
     fn check_write(&self, c: usize, by: Agent, (at, bytes): (u32, u32), overlap: Option<Overlap>) -> Step<()> {
         let span = self.shared_span(at, bytes)?;
@@ -4515,6 +4542,15 @@ impl<'a> Machine<'a> {
                 self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
             }
             return Ok(());
+        }
+        if base.is_some_and(|val| !val.is_known()) {
+            let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), addr)?;
+            if self.read_somewhere((c, w), mask, (at, last - at + total), access)? {
+                for &reg in dst {
+                    self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
+                }
+                return Ok(());
+            }
         }
         for lane in lanes(mask) {
             let place = (c, w, lane);

@@ -283,10 +283,11 @@ impl Sorter<'_> {
         [first, second]
     }
 
-    /// Where element `at` of tensor `of` is in the half of shared memory from `half` on.
-    fn shared(&mut self, half: &str, at: &str, of: usize) -> String {
-        let first = self.v("mad.lo.u32", &[at, &self.sort.of[of].bytes().to_string(), half]);
-        place(&first, self.offsets[of] as i64)
+    /// Where the element of tensor `of` that is `after` more than `at` is in the half of shared memory from `half` on.
+    fn shared(&mut self, half: &str, at: &str, of: usize, after: u64) -> String {
+        let bytes = self.sort.of[of].bytes();
+        let first = self.v("mad.lo.u32", &[at, &bytes.to_string(), half]);
+        place(&first, (self.offsets[of] + after * bytes) as i64)
     }
 
     fn load(&mut self, from: &str, of: usize) -> String {
@@ -311,10 +312,9 @@ impl Sorter<'_> {
         self.body.number(&pairs)
     }
 
-    /// Moves elements from the buffers to the half of shared memory from `half` on, or the other way. All of them are on
-    /// their way before the first arrives.
-    fn moves(&mut self, half: &str, elements: &[Moved], to_shared: bool) {
-        let bases = if to_shared { self.body.inputs.clone() } else { self.body.outputs.clone() };
+    /// Loads elements from the inputs into the half of shared memory from `half` on. All of them are on their way before
+    /// the first arrives.
+    fn bring(&mut self, half: &str, elements: &[Moved]) {
         // As many tensors at a time as there are registers for.
         let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
         for (tensor, ty) in self.sort.of.iter().enumerate() {
@@ -333,33 +333,37 @@ impl Sorter<'_> {
             }
             let mut late = Vec::new();
             for tensor in group {
-                let ty = self.sort.of[tensor];
-                let (bytes, to, suffix) = (ty.bytes(), bases[tensor].clone(), moved_as(ty));
-                // Those from one register on have one address.
-                let (mut far, mut near) = ((String::new(), String::new()), (String::new(), String::new()));
-                for Moved { inside: (at, count), buffer, shared } in elements {
-                    if far.0 != buffer.0 {
-                        far = (buffer.0.clone(), self.body.element_address(&to, &buffer.0, bytes));
-                    }
-                    if near.0 != shared.0 {
-                        near = (shared.0.clone(), self.v("mad.lo.u32", &[&shared.0, &bytes.to_string(), half]));
-                    }
-                    let far = place(&far.1, (buffer.1 * bytes) as i64);
-                    let near = place(&near.1, (shared.1 * bytes + self.offsets[tensor]) as i64);
-                    let (from, to) = if to_shared { (far, near) } else { (near, far) };
-                    let (from_space, to_space) = if to_shared { ("global", "shared") } else { ("shared", "global") };
-                    let element = self.body.out.op(moved_in(ty), &format!("ld.{from_space}.{suffix}"), &[&from]);
-                    late.push((at, count, format!("st.{to_space}.{suffix} {to}, {element};")));
+                let (ty, base) = (self.sort.of[tensor], self.body.inputs[tensor].clone());
+                for Moved { buffer, shared, .. } in elements {
+                    let from = self.body.element_address(&base, &buffer.0, ty.bytes());
+                    let from = place(&from, (buffer.1 * ty.bytes()) as i64);
+                    let element = self.body.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[&from]);
+                    late.push((tensor, shared, element));
                 }
             }
-            for (at, count, store) in late {
-                if to_shared {
-                    self.put(store);
-                } else {
-                    let inside = self.p("setp.lt.u32", &[at, count]);
-                    self.put(format!("@{inside} {store}"));
-                }
+            for (tensor, (at, after), element) in late {
+                let to = self.shared(half, at, tensor, *after);
+                self.put(format!("st.shared.{} {to}, {element};", moved_as(self.sort.of[tensor])));
             }
+        }
+    }
+
+    /// Stores elements from the half of shared memory from `half` on in the outputs, one after the other: they are not long
+    /// on their way, and a truth for each at once would be more than there are registers for.
+    fn give(&mut self, half: &str, elements: &[Moved]) {
+        for Moved { inside: (at, count), buffer, shared } in elements {
+            let next = self.body.out.label();
+            let outside = self.p("setp.ge.u32", &[at, count]);
+            self.put(format!("@{outside} bra {next};"));
+            for tensor in 0..self.sort.of.len() {
+                let (ty, base) = (self.sort.of[tensor], self.body.outputs[tensor].clone());
+                let from = self.shared(half, &shared.0, tensor, shared.1);
+                let element = self.load(&from, tensor);
+                let to = self.body.element_address(&base, &buffer.0, ty.bytes());
+                let to = place(&to, (buffer.1 * ty.bytes()) as i64);
+                self.put(format!("st.global.{} {to}, {element};", moved_as(ty)));
+            }
+            self.put(format!("{next}:"));
         }
     }
 
@@ -416,7 +420,7 @@ impl Sorter<'_> {
         let [first_half, second_half] = self.halves();
         let block = self.index(&self.block.clone());
         let elements = self.apart(&block, None);
-        self.moves(&first_half, &elements, true);
+        self.bring(&first_half, &elements);
         self.barrier();
 
         // The one run of a tile has all of it.
@@ -474,7 +478,7 @@ impl Sorter<'_> {
             }
             None => self.apart(&block, Some(keep)),
         };
-        self.moves(&halves[0], &elements, false);
+        self.give(&halves[0], &elements);
         Ok(runs.div_ceil(each))
     }
 
@@ -512,7 +516,7 @@ impl Sorter<'_> {
         let mut heads = Vec::with_capacity(self.compared.len());
         for tensor in 0..self.compared.len() {
             heads.push(if self.compared[tensor] {
-                let from = self.shared(half, at, tensor);
+                let from = self.shared(half, at, tensor, 0);
                 self.load(&from, tensor)
             } else {
                 String::new()
@@ -590,17 +594,17 @@ impl Sorter<'_> {
             let element = if self.compared[tensor] {
                 self.either(tensor, &heads[1][tensor], &heads[0][tensor], &second)
             } else {
-                let from = self.shared(from, &inside, tensor);
+                let from = self.shared(from, &inside, tensor, 0);
                 self.load(&from, tensor)
             };
-            let to = self.shared(to, at, tensor);
+            let to = self.shared(to, at, tensor, 0);
             self.put(format!("st.shared.{} {to}, {element};", moved_as(self.sort.of[tensor])));
         }
         let raised = [self.select(&one, &after, &second), self.select(&after, &two, &second)];
         self.set(&one, &raised[0]);
         self.set(&two, &raised[1]);
         for tensor in (0..self.sort.of.len()).filter(|tensor| self.compared[*tensor]).collect::<Vec<_>>() {
-            let from = self.shared(from, &next, tensor);
+            let from = self.shared(from, &next, tensor, 0);
             let element = self.load(&from, tensor);
             let first = self.either(tensor, &heads[0][tensor], &element, &second);
             let other = self.either(tensor, &element, &heads[1][tensor], &second);
@@ -683,7 +687,7 @@ impl Sorter<'_> {
             let shared = (self.thread.clone(), after);
             elements.push(Moved { inside: (at, count.clone()), buffer: (place, 0), shared });
         }
-        self.moves(&first_half, &elements, true);
+        self.bring(&first_half, &elements);
         self.barrier();
 
         let at = self.v("mul.lo.u32", &[&self.thread.clone(), &OWN.to_string()]);
@@ -699,7 +703,7 @@ impl Sorter<'_> {
         self.put(format!("{done}:"));
         self.barrier();
         let elements = self.side_by_side(&out, &count, tile.min(keep));
-        self.moves(&second_half, &elements, false);
+        self.give(&second_half, &elements);
         sort.lines.checked_mul(all).ok_or(LoopsError::TooLarge)
     }
 

@@ -261,9 +261,10 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     const LAYERS: usize = 12;
     let compiled = |back: bool, memory: Option<u64>| {
         let mut maker = Maker::new(1);
-        let of = (Element::F32, &[4096, 4096][..]);
+        // It takes less to bring a layer's weights together than to add up its results in parts.
+        let of = (Element::F32, &[1 << 15, 4096][..]);
         let mut x = maker.param(Element::F32, of.1);
-        let weights: Vec<Value> = (0..LAYERS).map(|_| maker.param(Element::F32, of.1)).collect();
+        let weights: Vec<Value> = (0..LAYERS).map(|_| maker.param(Element::F32, &[4096, 4096])).collect();
         for weight in weights.iter().chain(weights.iter().rev().filter(|_| back)) {
             let sum = maker.op(0, dot(&[], &[(1, 0)]), &[x, *weight], of);
             x = maker.op(0, Op::Unary(Unary::Tanh), &[sum], of);
@@ -273,7 +274,8 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
         let on = Target { device: Some(B200), devices: (0..8).collect(), memory };
         let compiled = compile(program, &anywhere(), &on).expect("a program");
-        let gathers: Vec<&Step> = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..))).collect();
+        let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+        let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };

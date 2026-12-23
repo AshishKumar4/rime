@@ -489,6 +489,8 @@ pub(crate) fn name_of(program: &Program, node: &Node) -> String {
     let op = match &node.op {
         Op::Unary(op) => format!("{op:?}").to_lowercase(),
         Op::Binary(op) => format!("{op:?}").to_lowercase(),
+        // A pass of one, and all the program has is that.
+        Op::Merge { .. } => "sort".into(),
         _ => op,
     };
     format!("{op} of ({}) into ({})", shapes(&node.operands), shapes(&node.results))
