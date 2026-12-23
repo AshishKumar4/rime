@@ -14,9 +14,9 @@
 //! once its rows have moved on, which is before the tensor cores have read them.
 //! What multiplies the stage does not see a difference, so it is the same code for either way of loading.
 
-use crate::codegen::gemm::epilogue::TileRowSource;
-use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Read, Role, Stored};
-use crate::codegen::hooks::emit::defect;
+use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
+use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Read, Role, Stored, element_type};
+use crate::codegen::hooks::emit::{defect, emit_load};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
@@ -680,6 +680,113 @@ pub(crate) fn staged_reads<'a>(
         })
     };
     (staged(hooks.a, Role::A, rows.0), staged(hooks.b, Role::B, rows.1))
+}
+
+/// The registers an `mma.sync` kernel staging an operand read through its program uses (`emit_stage_read_tile`):
+/// staging's own and those it reads through programs with.
+pub(crate) fn with_tile_read_registers(kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
+    with_read_registers(with_staging_registers(kernels), 1)
+}
+
+/// Stages a `[tile_rows, tile_k]` tile of an operand read through its program into row-major shared memory of
+/// `placed`, as `epilogue::emit_stage_rowmajor_tile_to_smem` lays one for an `mma.sync` kernel's `ldmatrix`: each 16
+/// bytes a thread's, each element loaded as the operand lies (`hooked::Stored`: its type's, or its codes from their
+/// words), run through the program at its row and depth, and zero past K or where the operand has no such row. The
+/// operand starts at `base`; K and the tile's first depth are in `k` and `k0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_read_tile(
+    body: &mut Vec<String>,
+    read: StagedRead<'_>,
+    placed: MmaDType,
+    (tile_rows, tile_k): (u32, u32),
+    threads: u32,
+    (sbase, smem_off): (&str, u32),
+    base: &str,
+    (k, k0): (&str, &str),
+    row_src: TileRowSource<'_>,
+    tag: &str,
+) {
+    let placed_bytes = element_bytes(placed);
+    let elements = 16 / placed_bytes;
+    let row_bytes = tile_k * placed_bytes;
+    let total = tile_rows * row_bytes;
+    let lanes: Vec<String> = match read.stored {
+        Stored::Elements(_) => vec!["%f_sg_e15".into()],
+        Stored::Packed(packing) => (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect(),
+    };
+    let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
+    let element = Element { row: "%r_lr", col: "%r_sg_kc", stored: "%r_lr", group: read.group, rows: read.rows, cols: k };
+    body.push(format!("sub.u32 %r_sg_klast, {k}, 1;"));
+    for v in 0..total.div_ceil(threads * 16) {
+        body.push(format!("mad.lo.u32 %r_off, %r_tid, 16, {};", v * threads * 16));
+        body.push(format!("setp.lt.u32 %p_v, %r_off, {total};"));
+        body.push(format!("@!%p_v bra L_RD_{tag}_{v};"));
+        body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
+        body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
+        body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+        if smem_off > 0 {
+            body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
+        }
+        // The chunk's row in the operand, and whether it has one.
+        body.push("setp.eq.u32 %p_k_in, %r_lr, %r_lr;".into());
+        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_RDR_{tag}_{v}"));
+        body.push(format!("div.u32 %r_lc, %r_lc, {placed_bytes};"));
+        body.push(format!("add.u32 %r_lc, %r_lc, {k0};"));
+        for e in 0..elements {
+            body.push(format!("add.u32 %r_sg_kc, %r_lc, {e};"));
+            body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+            body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
+            body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+            match read.stored {
+                Stored::Elements(stored) => {
+                    let bytes = element_bytes(stored);
+                    body.push(format!("mul.wide.u32 %rd_sg_off, %r_lr, {k};"));
+                    body.push("cvt.u64.u32 %rd_sg_at, %r_sg_kc;".into());
+                    body.push("add.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
+                    body.push(format!("mul.lo.u64 %rd_sg_off, %rd_sg_off, {bytes};"));
+                    body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_off;"));
+                    match element_type(stored) {
+                        Some(dtype) => emit_load(body, dtype, "%rd_sg_at", lanes[0]),
+                        None => defect(body, "a GEMM operand read through a program lies as packed elements"),
+                    }
+                }
+                Stored::Packed(packing) => {
+                    // Its row's words, `K / group * words` of them; each stream's word and code as staging reads them.
+                    body.push(format!("mul.lo.u32 %r_sg_gw, {k}, {};", packing.words));
+                    body.push(format!("div.u32 %r_sg_gw, %r_sg_gw, {};", packing.group));
+                    body.push("mul.wide.u32 %rd_sg_off, %r_lr, %r_sg_gw;".into());
+                    body.push(format!("div.u32 %r_sg_gw, %r_sg_kc, {};", packing.group));
+                    body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
+                    body.push(format!("rem.u32 %r_sg_in, %r_sg_kc, {};", packing.group));
+                    for (lane, plane) in lanes.iter().zip(packing.planes()) {
+                        let (block, words) = (plane.block(), u32::from(plane.words));
+                        body.push(format!("div.u32 %r_sg_wi, %r_sg_in, {block};"));
+                        body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_wi, {words}, %r_sg_gw;"));
+                        body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {words};"));
+                        body.push("add.u32 %r_sg_wi, %r_sg_wi, %r_sg_sh;".into());
+                        body.push(format!("add.u32 %r_sg_wi, %r_sg_wi, {};", plane.offset));
+                        body.push("cvt.u64.u32 %rd_sg_at, %r_sg_wi;".into());
+                        body.push("add.u64 %rd_sg_at, %rd_sg_off, %rd_sg_at;".into());
+                        body.push("shl.b64 %rd_sg_at, %rd_sg_at, 2;".into());
+                        body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_at;"));
+                        body.push(format!("ld.global.u32 {lane}, [%rd_sg_at];"));
+                        body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {block};"));
+                        body.push(format!("div.u32 %r_sg_sh, %r_sg_sh, {words};"));
+                        body.push(format!("mul.lo.u32 %r_sg_sh, %r_sg_sh, {};", plane.bits));
+                        body.push(format!("shr.u32 {lane}, {lane}, %r_sg_sh;"));
+                        if plane.bits < 32 {
+                            body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                        }
+                    }
+                }
+            }
+            let made = read.hooked.element(body, &lanes, element, false);
+            body.push(format!("selp.f32 %f_sg_e{e}, {made}, 0f00000000, %p_sg_kin;"));
+        }
+        emit_narrow(body, placed, elements);
+        body.push("st.shared.v4.b32 [%r_dst], {%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3};".into());
+        body.push(format!("L_RD_{tag}_{v}:"));
+    }
 }
 
 /// The element of `stored` at byte `offset` of the raw words `%r_sg_ro*`, widened to FP32 in `dst`.

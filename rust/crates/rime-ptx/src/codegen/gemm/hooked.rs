@@ -16,7 +16,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
 use crate::codegen::hooks::{Dtype, Extent, Kind, Program};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::tma::BufferDType;
 
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
@@ -135,8 +135,8 @@ impl Packing {
         let spans: Vec<Option<(u32, u32)>> = self
             .planes()
             .map(|plane| {
-                let whole = (1..=32).contains(&plane.bits) && 32 % u32::from(plane.bits) == 0 && plane.words > 0;
-                let blocks = (whole && self.group % plane.block() == 0).then(|| self.group / plane.block())?;
+                let whole = (1..=32).contains(&plane.bits) && 32_u32.is_multiple_of(u32::from(plane.bits)) && plane.words > 0;
+                let blocks = (whole && self.group.is_multiple_of(plane.block())).then(|| self.group / plane.block())?;
                 let first = u32::from(plane.offset);
                 let end = first.checked_add(blocks.checked_mul(u32::from(plane.words))?)?;
                 (end <= self.words).then_some((first, end))
@@ -252,17 +252,12 @@ impl<'a> Hooks<'a> {
         }
     }
 
-    /// Whether the kernels of `family` run its operands' programs, B laid as the plan stages it: those that stage
-    /// operands as the tensor cores read them (`gemm::staging`), B as it lies (`b_staged_as_it_lies`: K-minor, or
-    /// N-minor where the tensor cores read its type so), not transposed into its stage. An `mma.sync` kernel's
-    /// fragments do not yet.
-    pub fn read_on(&self, family: NvidiaIsaFamily, b_staged_as_it_lies: bool) -> Result<(), GemmPlanError> {
-        let staged = matches!(
-            family,
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-        );
-        let reads = self.a.is_some() || self.b.is_some();
-        if (staged || !reads) && (b_staged_as_it_lies || self.b.is_none()) {
+    /// Whether a kernel runs its operands' programs, B laid as the plan stages it: every family's,
+    /// the tensor-core families' through their staging (`gemm::staging`), an `mma.sync` kernel's through its
+    /// threads' tiles (`staging::emit_stage_read_tile`), each staging B as it lies (`b_staged_as_it_lies`:
+    /// K-minor, or N-minor where the tensor cores read its type so), not transposed into its stage.
+    pub fn read_on(&self, b_staged_as_it_lies: bool) -> Result<(), GemmPlanError> {
+        if b_staged_as_it_lies || self.b.is_none() {
             Ok(())
         } else {
             Err(GemmPlanError::ProgramUnfit)
@@ -357,7 +352,7 @@ impl Read<'_> {
         let kept = element_type(req.dtype);
         let lanes: Vec<Kind> = match self.stored {
             Stored::Elements(dtype) if element_type(dtype).is_some() => vec![Kind::F32],
-            Stored::Packed(packing) if packing.tiles() && req.k % packing.group == 0 => {
+            Stored::Packed(packing) if packing.tiles() && req.k.is_multiple_of(packing.group) => {
                 packing.planes().map(|_| Kind::U32).collect()
             }
             stored => {
