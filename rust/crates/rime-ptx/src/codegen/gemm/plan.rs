@@ -1732,13 +1732,11 @@ pub const GEMV_THREADS: u32 = 64;
 /// fragments' order); else, or where one is asked for, 1, a row a block on the FMA lanes: each row's own expert's
 /// matrix, f32 rows, or a matrix made from stored codes.
 pub fn gemv_rows(req: GemmPlanRequest, block_k: u32) -> u32 {
-    let dense = !matches!(req.gather_mode, GemmGatherMode::GatheredRows) && req.groups == 1;
-    let tensor = dense
-        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && req.k.is_multiple_of(8)
-        && block_k.is_multiple_of(64);
-    if req.requested_tile_m == 1 || !tensor {
+    let one_matrix = !matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let own_type = matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16);
+    let unscaled = matches!(req.scale_mode, GemmScaleMode::None);
+    let whole_words = req.k.is_multiple_of(8) && block_k.is_multiple_of(64);
+    if req.requested_tile_m == 1 || req.groups != 1 || !(one_matrix && own_type && unscaled && whole_words) {
         1
     } else if req.requested_tile_m > 0 {
         req.requested_tile_m
@@ -1751,7 +1749,11 @@ pub fn gemv_rows(req: GemmPlanRequest, block_k: u32) -> u32 {
 
 /// Whether a vector product's block multiplies `rows` rows: 1, 16 or 32, and those asked for where any are.
 pub const fn gemv_rows_hold(req: GemmPlanRequest, rows: u32) -> bool {
-    (rows == 1 || rows == 16 || rows == 32) && (req.requested_tile_m == 0 || req.requested_tile_m == rows)
+    if rows != 1 && rows != 16 && rows != 32 {
+        false
+    } else {
+        req.requested_tile_m == 0 || req.requested_tile_m == rows
+    }
 }
 
 /// Columns of a vector product's block: 16 on the FMA lanes; on the tensor cores four m16n8 fragments a warp, or two
@@ -1767,18 +1769,19 @@ pub const fn gemv_tile_n(rows: u32, paired: bool) -> u32 {
 }
 
 /// Registers a vector product's thread holds: its step's loads (the matrix's 16-byte words for each of its columns, and
-/// on the tensor cores the rows' fragments), its sums, and 32 for addresses, bounds and the epilogue.
+/// on the tensor cores the rows' fragments), its sums, its rows' 64-bit addresses, and 40 for bounds, steps and the
+/// epilogue.
 pub const fn gemv_registers(rows: u32, block_k: u32, paired: bool) -> u32 {
     if rows == 1 {
-        // Four columns (each a gate and an up of a pair): a word of X and of W each, a sum each.
+        // Four columns (each a gate and an up of a pair): a word of X and of W each, a sum and an address each.
         let columns = if paired { 8 } else { 4 };
-        columns * 4 + 4 + columns + 32
+        columns * 4 + 4 + columns + 2 * columns + 40
     } else {
-        // Four fragments of W a warp, 8 words each a 64-element run; two rows of each m16 fragment's X, 8 words each a
-        // run; four sums of each fragment of each m16 fragment.
+        // Four fragments of W a warp, 8 words each a 64-element run and an address each; two rows of each m16
+        // fragment's X, 8 words each a run and an address each; four sums of each fragment of each m16 fragment.
         let runs = block_k / 64;
         let fragments = rows / 16;
-        32 * runs + 16 * fragments * runs + 16 * fragments + 32
+        32 * runs + 8 + 16 * fragments * runs + 4 * fragments + 16 * fragments + 40
     }
 }
 
@@ -1798,11 +1801,11 @@ fn plan_splitk_gemv(
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let paired = req.epilogue.is_gated_packed();
     let out_n = if paired { req.n / 2 } else { req.n };
+    // A gated pair's halves, and the tensor cores' lanes, take 64-element runs.
+    let tensor = gemv_rows(req, 64) > 1;
     let block_k = if req.requested_tile_k > 0 {
         req.requested_tile_k
-    } else if paired {
-        64
-    } else if gemv_rows(req, 64) > 1 {
+    } else if paired || tensor {
         64
     } else {
         128
