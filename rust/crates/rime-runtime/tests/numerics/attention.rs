@@ -793,9 +793,9 @@ impl DropCase {
 }
 
 /// Every form a call states beside its tiles, forward and back, against 64-bit arithmetic:
-/// - heads of tokens laid out `[B, S, H, D]` over packed documents with their ids, sinks a head and values half as wide
-///   as the keys; a band of biases with a dropout that reads the places of its queries and keys, then a separable bias
-///   under a cap with a dropout, each with its gradients;
+/// - heads of tokens laid out `[B, S, H, D]` over packed documents with their ids and values half as wide as the keys: a
+///   band of biases with a dropout that reads the places of its queries and keys and a fill so large that a padded row's
+///   LSE rounds to it, then a separable bias under a cap with a dropout and sinks a head, each with its gradients;
 /// - `[BH, S, D]` with two runs and packed bits, values the keys' leading columns, a carried state and a backward of
 ///   `dQ` alone; a dense bias and its gradients, and a fill for the keys the spans hide;
 /// - on Blackwell, heads 256 wide as Qwen-class models train, whose backward gives each tile of keys two CTAs, `dV` in
@@ -809,8 +809,8 @@ fn attention_takes_its_whole_surface() {
     // Each call with its bias, fill, cap and dropout (its rate, and whether it reads places of the queries and keys).
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)));
     let cases = [
-        (call, band, None, None, Some((0.25, true))),
-        (call, Bias::Separable, Some(-1e9f32), Some(30.0), Some((0.1, false))),
+        (call, band, Some(-1e9f32), None, Some((0.25, true))),
+        (call, Bias::Separable, None, Some(30.0), Some((0.1, false))),
         (Call { layout: AttentionLayout::Bhsd, ..call }, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None),
     ];
     for (call, bias, fill, cap, dropout) in cases.into_iter().chain(blackwell.then_some(qwen)) {
