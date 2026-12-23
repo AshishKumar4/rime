@@ -2127,7 +2127,8 @@ mod tests {
             panic!("expected depthwise_conv1d_bwd of bf16 taps accepted");
         };
         let typed = Stage4RecurrencePlan::decode(&typed_plan.backend_config).unwrap();
-        assert_eq!(typed.encode().unwrap(), typed_plan.backend_config);
+        let envelope = crate::stage4_bridge::decode_scratch_envelope(&typed_plan.backend_config).unwrap();
+        assert_eq!(typed.encode().unwrap(), envelope.map_or(&typed_plan.backend_config[..], |e| e.inner_config));
         let conv = typed.conv.as_ref().unwrap();
         assert_eq!((conv.taps_dtype, conv.bias_dtype), (ReductionIoDType::Bf16, ReductionIoDType::Bf16));
         let typed_launches = compile_planned_launches(&typed_req, &typed_plan);
