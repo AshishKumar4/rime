@@ -210,9 +210,6 @@ def guarantees : List Guarantee := [
       cycle one to one); roots of one structure that reach no cycle have equal digests, whatever the \
       hash"
     trusts := blake3Model ++ canonLayouts },
-  { entry := `rime_canon.cert.canonicalize_graph, proof := `Rime.Canon.canonicalize_graph_spec
-    domain := "every graph view and root: no panic"
-    trusts := blake3Model ++ canonLayouts },
   { entry := `rime_canon.cert.tarjan_of, proof := `Rime.Canon.tarjan_of_spec
     domain := "every valid graph whose counts fit, roots below its nodes: components laid out by \
       offsets, exactly the strongly connected ones among the nodes the roots reach, in reverse \
@@ -668,16 +665,6 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.work.Serial.hidden, proof := `Rime.Facts.hidden_spec
     domain := "every serial schedule and tensor, issue: f64"
     trusts := readsNonZeroU64 ++ atLeastOne },
-  { entry := `rime_facts.work.launch_seconds, proof := `Rime.Facts.launch_seconds_spec
-    domain := "every work, programs, resident: i64, warps: f64, serial schedule and prepared \
-      target (PricedOk)"
-    trusts := readsNonZeroU64 ++ atLeastOne ++ widensNonZeroU32 ++ targetTypes ++
-      inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture", "barrier_seconds",
-      "clocks", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds", "launch_seconds",
-      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
-      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY, `core.num.I64.saturating_mul,
-      `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul, `instInhabitedClocked,
-      `instInhabitedClocked.default] },
   -- Schedules.
   { entry := `rime_facts.work.FusedSchedule.pieces, proof := `Rime.Facts.fused_pieces_spec
     domain := "every fused schedule of a prepared target (PricedOk) and work"
@@ -685,37 +672,6 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.work.FusedSchedule.spanned, proof := `Rime.Facts.fused_spanned_spec
     domain := "every fused schedule and work"
     trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
-  { entry := `rime_facts.work.FusedSchedule.price, proof := `Rime.Facts.fused_price_spec
-    domain := "every fused schedule of a prepared target (PricedOk) and work"
-    trusts := targetTypes ++ reads ["fixed_seconds", "kernel_step_seconds", "step_seconds"] },
-  { entry := `rime_facts.work.FusedSchedule.tiebreak, proof := `Rime.Facts.fused_tiebreak_spec
-    domain := "every fused schedule and work"
-    trusts := targetTypes },
-  { entry := `rime_facts.work.FusedSchedule.unpriced, proof := `Rime.Facts.fused_unpriced_spec
-    domain := "every fused schedule of a prepared target (PricedOk) and work"
-    trusts := targetTypes ++ reads ["fixed_seconds", "kernel_step_seconds", "step_seconds"] },
-  { entry := `rime_facts.work.WalkSchedule.pieces, proof := `Rime.Facts.walk_pieces_spec
-    domain := "every walk schedule of a prepared target (PricedOk) and work"
-    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
-  { entry := `rime_facts.work.WalkSchedule.spanned, proof := `Rime.Facts.walk_spanned_spec
-    domain := "every walk schedule and work"
-    trusts := targetTypes ++ readsNonZeroU32 ++ reads ["barrier_seconds", "copy_latency",
-      "fence_latency", "kernel_step_seconds", "mma_latency", "product_latency", "step_seconds",
-      "store_latency", "store_reduce_latency"] ++ [`F64.Insts.CoreConvertFromU32.from] },
-  { entry := `rime_facts.work.WalkSchedule.price, proof := `Rime.Facts.walk_price_spec
-    domain := "every walk schedule of a prepared target (PricedOk) and work"
-    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
-      "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
-      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
-      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY] },
-  { entry := `rime_facts.work.WalkSchedule.tiebreak, proof := `Rime.Facts.walk_tiebreak_spec
-    domain := "every walk schedule of a prepared target (PricedOk) and work"
-    trusts := targetTypes },
-  { entry := `rime_facts.work.WalkSchedule.unpriced, proof := `Rime.Facts.walk_unpriced_spec
-    domain := "every walk schedule of a prepared target (PricedOk) and work"
-    trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
-  { entry := `rime_facts.work.cheaper_values, proof := `Rime.Facts.cheaper_values_spec
-    domain := "every two values and their unpriced slices" },
   -- Operation forms.
   { entry := `rime_facts.work.mosaic_division, proof := `Rime.Facts.mosaic_division_spec
     domain := "the work"

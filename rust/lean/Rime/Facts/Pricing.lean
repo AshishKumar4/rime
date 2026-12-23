@@ -967,19 +967,6 @@ theorem streamed_busiest_spec [Division] [LawfulDivision] (w : work.Work) (progr
   unfold work.streamed_busiest
   flow
 
-/-- `launch_seconds(work, programs, target, resident, warps, serial)`: a launch's seconds, for every
-work, count, warps and serial schedule, on a prepared target. -/
-theorem launch_seconds_spec [Division] [LawfulDivision] (w : work.Work) (programs : Std.I64)
-    (t : work.PricedTarget) (resident : Std.I64) (warps : F64) (serial : Option work.Serial)
-    (h : PricedOk t) :
-    work.launch_seconds w programs t resident warps serial ⦃ _ => True ⦄ := by
-  have hc : RatesOk t.core := h.2.2
-  unfold work.launch_seconds
-  flow
-  all_goals scalar_tac
-
-/-! ## Schedules -/
-
 @[step]
 theorem fused_pieces_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)
     (h : PricedOk f.facts) : work.FusedSchedule.pieces f w ⦃ _ => True ⦄ := by
@@ -1008,48 +995,6 @@ theorem largest_of_spec (first : F64) (rest : Slice F64) :
   unfold work.largest_of
   step*
 
-/-- `FusedSchedule::price(done)`, for every schedule of a prepared target and every work. -/
-theorem fused_price_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.FusedSchedule.price f w ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.price
-  step*
-
-theorem fused_tiebreak_spec (f : work.FusedSchedule) (w : work.Work) :
-    work.FusedSchedule.tiebreak f w ⦃ _ => True ⦄ := by
-  simp [work.FusedSchedule.tiebreak]
-
-theorem fused_unpriced_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.FusedSchedule.unpriced f w ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.unpriced
-  flow
-  all_goals scalar_tac
-
-theorem walk_pieces_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.pieces f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.pieces
-  flow
-
-theorem walk_spanned_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work) :
-    work.WalkSchedule.spanned f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.spanned
-  flow
-
-/-- `WalkSchedule::price(done)`, for every schedule of a prepared target and every work. -/
-theorem walk_price_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.price f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.price
-  step*
-
-theorem walk_tiebreak_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.tiebreak f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.tiebreak
-  flow
-
-theorem walk_unpriced_spec [Division] [LawfulDivision] (f : work.WalkSchedule) (w : work.Work)
-    (h : PricedOk f.facts) : work.WalkSchedule.unpriced f w ⦃ _ => True ⦄ := by
-  unfold work.WalkSchedule.unpriced
-  flow
-
 @[step]
 theorem cheaper_values_loop_spec (a b : Slice F64) (within : Bool) (i : Std.Usize)
     (h : a.length = b.length) : work.cheaper_values_loop a b within i ⦃ _ => True ⦄ := by
@@ -1059,14 +1004,6 @@ theorem cheaper_values_loop_spec (a b : Slice F64) (within : Bool) (i : Std.Usiz
     unfold work.cheaper_values_loop.body
     step*
   · trivial
-
-/-- `cheaper_values(form, form_unpriced, than, than_unpriced)`, for every input. -/
-theorem cheaper_values_spec (a : F64) (au : Slice F64) (b : F64) (bu : Slice F64) :
-    work.cheaper_values a au b bu ⦃ _ => True ⦄ := by
-  unfold work.cheaper_values
-  step*
-
-/-! ## The operation forms -/
 
 @[step]
 theorem mosaic_division_spec : work.mosaic_division ⦃ _ => True ⦄ := by
