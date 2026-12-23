@@ -23,7 +23,7 @@ use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
@@ -39,26 +39,15 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for encoded Stage 4 GEMM / grouped-GEMM / GEMV / LinearCe plans (`"RXG4"`).
 pub const MAGIC_STAGE4_GEMM_PLAN: &[u8; 4] = b"RXG4";
 
-pub const COMPOSITE_STAGE4_GEMM: &str = "rime.gemm";
-pub const COMPOSITE_GROUPED_GMM: &str = "rime.grouped_gmm";
-pub const COMPOSITE_GROUPED_TGMM: &str = "rime.grouped_tgmm";
-pub const COMPOSITE_SPLITK_GEMV: &str = "rime.splitk_gemv";
-pub const COMPOSITE_SPLITK_GEMV_MERGE: &str = "rime.splitk_gemv_merge";
-pub const COMPOSITE_LINEAR_CE: &str = "rime.linear_ce";
-pub const COMPOSITE_LINEAR_CE_MERGE: &str = "rime.linear_ce_merge";
+pub use crate::schema::{
+    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE, COMPOSITE_LINEAR_CE_MERGE,
+    COMPOSITE_SPLITK_GEMV, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_STAGE4_GEMM,
+};
 
 /// Returns whether `composite_name` belongs to the Stage 4 GEMM / MoE / GEMV / LinearCe family.
 pub fn is_stage4_gemm_composite(composite_name: &str) -> bool {
-    matches!(
-        composite_name,
-        COMPOSITE_STAGE4_GEMM
-            | COMPOSITE_GROUPED_GMM
-            | COMPOSITE_GROUPED_TGMM
-            | COMPOSITE_SPLITK_GEMV
-            | COMPOSITE_SPLITK_GEMV_MERGE
-            | COMPOSITE_LINEAR_CE
-            | COMPOSITE_LINEAR_CE_MERGE
-    )
+    crate::schema::schema_for(composite_name)
+        .is_some_and(|s| s.family == crate::schema::CompositeFamily::Gemm)
 }
 
 fn kind_to_u8(kind: GemmKernelKind) -> u8 {
@@ -1013,6 +1002,7 @@ fn parse_gemv_gather_mode(
 fn build_gemm_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
+    results_optional: bool,
 ) -> Result<Result<Stage4GemmPlan, String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let kind = match req.composite_name.as_str() {
@@ -1033,7 +1023,7 @@ fn build_gemm_plan(
         GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm | GemmKernelKind::LinearCe => 3,
         GemmKernelKind::LinearCeMerge => 5,
     };
-    if req.operands.len() < min_ops || req.results.is_empty() {
+    if req.operands.len() < min_ops || (!results_optional && req.results.is_empty()) {
         return Err(XlaError::InvalidContract {
             composite: req.composite_name.clone(),
             detail: format!(
@@ -1127,12 +1117,17 @@ fn build_gemm_plan(
             let hooks = PlanHooks { epilogue, a: read_a, b: read_b };
             // The kernel's own results, an epilogue program's further outputs after them.
             let further = hooks.epilogue.as_ref().map_or(0, |program| program.outputs().len().saturating_sub(1));
-            let Some(own_results) = req.results.len().checked_sub(further).filter(|own| *own > 0).map(|own| &req.results[..own])
-            else {
-                return Ok(Err(format!(
-                    "a GEMM epilogue program making {further} further outputs beside {} results",
-                    req.results.len()
-                )));
+            let own_results = if results_optional && req.results.is_empty() {
+                &[][..]
+            } else {
+                let Some(own) = req.results.len().checked_sub(further).filter(|own| *own > 0).map(|own| &req.results[..own])
+                else {
+                    return Ok(Err(format!(
+                        "a GEMM epilogue program making {further} further outputs beside {} results",
+                        req.results.len()
+                    )));
+                };
+                own
             };
             if matches!(kind, GemmKernelKind::GroupedTgmm)
                 && dtype.is_block_scaled_fp4()
@@ -1368,6 +1363,11 @@ fn build_gemm_plan(
 
             let output_dtype = match explicit_output_dtype {
                 Some(dt) => dt,
+                None if results_optional && own_results.is_empty() => match req.operands[0].dtype {
+                    Dtype::Bf16 => GemmOutputDType::Bf16,
+                    Dtype::F16 => GemmOutputDType::F16,
+                    _ => GemmOutputDType::F32,
+                },
                 None => match infer_output_dtype(own_results, n, epilogue) {
                     Some(dt) => dt,
                     None => {
@@ -1557,35 +1557,43 @@ fn build_gemm_plan(
                 (m, n, k, 1)
             };
 
-            let res_rank = req.results[0].dims.len();
-            let paired = epilogue.is_gated_packed();
-            let inferred_splits = match res_rank {
-                2 => 1,
-                3 if !paired => match positive_u32_dim(req.results[0].dims[1], "splits") {
-                    Ok(s) if s >= 2 => s,
-                    Ok(_) => {
-                        return Ok(Err(
-                            "rime.splitk_gemv rank-3 partials require splits >= 2 (use rank-2 for splits=1)"
-                                .into(),
-                        ));
+            let (res_rank, inferred_splits) = if results_optional && req.results.is_empty() {
+                let splits = req_splits_attr.max(1);
+                let paired = epilogue.is_gated_packed();
+                let rank = if splits == 1 { 2 } else if paired { 4 } else { 3 };
+                (rank, splits)
+            } else {
+                let res_rank = req.results[0].dims.len();
+                let paired = epilogue.is_gated_packed();
+                let inferred_splits = match res_rank {
+                    2 => 1,
+                    3 if !paired => match positive_u32_dim(req.results[0].dims[1], "splits") {
+                        Ok(s) if s >= 2 => s,
+                        Ok(_) => {
+                            return Ok(Err(
+                                "rime.splitk_gemv rank-3 partials require splits >= 2 (use rank-2 for splits=1)"
+                                    .into(),
+                            ));
+                        }
+                        Err(reason) => return Ok(Err(reason)),
+                    },
+                    4 if paired => match positive_u32_dim(req.results[0].dims[1], "splits") {
+                        Ok(s) if s >= 2 => s,
+                        Ok(_) => {
+                            return Ok(Err(
+                                "rime.splitk_gemv rank-4 partials require splits >= 2 (use rank-2 for splits=1)"
+                                    .into(),
+                            ));
+                        }
+                        Err(reason) => return Ok(Err(reason)),
+                    },
+                    _ => {
+                        return Ok(Err(format!(
+                            "rime.splitk_gemv result rank {res_rank} incompatible with epilogue {epilogue:?}"
+                        )));
                     }
-                    Err(reason) => return Ok(Err(reason)),
-                },
-                4 if paired => match positive_u32_dim(req.results[0].dims[1], "splits") {
-                    Ok(s) if s >= 2 => s,
-                    Ok(_) => {
-                        return Ok(Err(
-                            "rime.splitk_gemv rank-4 partials require splits >= 2 (use rank-2 for splits=1)"
-                                .into(),
-                        ));
-                    }
-                    Err(reason) => return Ok(Err(reason)),
-                },
-                _ => {
-                    return Ok(Err(format!(
-                        "rime.splitk_gemv result rank {res_rank} incompatible with epilogue {epilogue:?}"
-                    )));
-                }
+                };
+                (res_rank, inferred_splits)
             };
             if req_splits_attr > 0 && req_splits_attr != inferred_splits {
                 return Ok(Err(format!(
@@ -1595,15 +1603,17 @@ fn build_gemm_plan(
             let requested_splits = inferred_splits;
             let output_dtype = match explicit_output_dtype {
                 Some(dt) => dt,
-                None if res_rank == 2 => match infer_output_dtype(&req.results, n, epilogue) {
-                    Some(dt) => dt,
-                    None => {
-                        return Ok(Err(format!(
-                            "cannot infer SplitKGemv output_dtype from result[0]={:?}",
-                            req.results[0].dtype
-                        )));
+                None if res_rank == 2 && !(results_optional && req.results.is_empty()) => {
+                    match infer_output_dtype(&req.results, n, epilogue) {
+                        Some(dt) => dt,
+                        None => {
+                            return Ok(Err(format!(
+                                "cannot infer SplitKGemv output_dtype from result[0]={:?}",
+                                req.results[0].dtype
+                            )));
+                        }
                     }
-                },
+                }
                 None => io_dtype_to_output_dtype(io_dtype),
             };
             Stage4GemmPlan {
@@ -1691,6 +1701,7 @@ fn build_gemm_plan(
             };
             let output_dtype = match explicit_output_dtype {
                 Some(dt) => dt,
+                None if results_optional && req.results.is_empty() => GemmOutputDType::Bf16,
                 None => match infer_output_dtype(&req.results, n, epilogue) {
                     Some(dt) => dt,
                     None => {
@@ -1706,7 +1717,10 @@ fn build_gemm_plan(
                     Ok(dt) => dt,
                     Err(reason) => return Ok(Err(reason)),
                 },
-                None => wire_dtype_to_io_dtype(req.results[0].dtype)
+                None => req
+                    .results
+                    .first()
+                    .and_then(|r| wire_dtype_to_io_dtype(r.dtype))
                     .unwrap_or(ReductionIoDType::Bf16),
             };
             let gather_mode = match parse_gemv_gather_mode(&mut attrs, false)? {
@@ -1809,7 +1823,14 @@ fn build_gemm_plan(
             };
             let has_bias = attrs.take_bool("has_bias", req.operands.len() == 4)?;
             let round_logits = attrs.take_bool("round_logits", false)?;
-            let emit_best = attrs.take_bool("emit_best", req.results.len() == 5)?;
+            let emit_best = attrs.take_bool(
+                "emit_best",
+                if results_optional && req.results.is_empty() {
+                    req.operands.len() >= 6
+                } else {
+                    req.results.len() == 5
+                },
+            )?;
             let accurate = attrs.take_bool("accurate", false)?;
             let requested_tile_m = attrs.take_u32("requested_tile_m", 0)?;
             let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
@@ -1879,7 +1900,14 @@ fn build_gemm_plan(
             if vocab_size == 0 {
                 return Ok(Err("rime.linear_ce_merge vocab_size must be positive".into()));
             }
-            let emit_best = attrs.take_bool("emit_best", req.results.len() == 5)?;
+            let emit_best = attrs.take_bool(
+                "emit_best",
+                if results_optional && req.results.is_empty() {
+                    req.operands.len() >= 6
+                } else {
+                    req.results.len() == 5
+                },
+            )?;
             let keep_oob_logsumexp = attrs.take_bool("keep_oob_logsumexp", false)?;
             let accurate = attrs.take_bool("accurate", false)?;
             let Ok(m) = positive_u32_dim(req.operands[0].dims[1], "M") else {
@@ -1952,18 +1980,25 @@ enum Stage4GemmKernelSpec<'a> {
 /// Plans one Stage 4 GEMM (`rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`) composite inside
 /// XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_gemm_composite_detailed(req, false)?.outcome)
+}
+
+pub(crate) fn plan_stage4_gemm_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_gemm_plan(req, target_sm)? {
+    let plan = match build_gemm_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "Stage 4 {} kernel rejected: {reason}",
                 plan.composite_name()
             )));
@@ -1987,7 +2022,7 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
             .iter()
             .find(|a| a.ret_index == 0)
         else {
-            return Ok(PlanOutcome::Declined(format!(
+            return Ok(PlanResult::declined(format!(
                 "in-place accumulator aliasing unsupported for {} with current launch plan",
                 plan.composite_name()
             )));
@@ -2012,6 +2047,7 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         backend_config,
         b"rime.xla.plan.stage4_gemm.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 
