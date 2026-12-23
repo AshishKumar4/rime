@@ -44,16 +44,22 @@ from parts import runtime_names, table_bytes  # noqa: E402  (beside this script,
 
 _FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 _PYTHON_ABI_TAG = "cp312-abi3"
-_REQUIRED_C_ABI_SYMBOLS = frozenset(
-    (
-        "rime_xla_abi_version",
-        "rime_xla_plan_region",
-        "rime_xla_compile_kernel",
-        "rime_xla_cubin_cache_get",
-        "rime_xla_cubin_cache_put",
-        "rime_xla_free_buf",
-    )
+_C_ABI_DECL_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_* \t]+?[ \t]+(rime_xla_[a-z0-9_]+)[ \t]*\(",
+    re.MULTILINE,
 )
+
+
+def required_c_abi_symbols(repo_root: Path) -> frozenset[str]:
+    """Derives the required `librime_xla` C ABI export set directly from `include/rime_xla.h`."""
+    header = repo_root / "rust" / "crates" / "rime-xla" / "include" / "rime_xla.h"
+    stripped = re.sub(
+        r"/\*.*?\*/|//[^\n]*", "", header.read_text(encoding="utf-8"), flags=re.DOTALL
+    )
+    syms = frozenset(_C_ABI_DECL_RE.findall(stripped))
+    if not syms:
+        raise ValueError(f"no rime_xla_* C ABI declarations found in {header}")
+    return syms
 _ELF_MACHINE_BY_ARCH = {"x86_64": 62, "aarch64": 183}
 _MACHO_CPUTYPE_BY_ARCH = {"x86_64": 0x01000007, "arm64": 0x0100000C, "aarch64": 0x0100000C}
 _PE_MACHINE_BY_ARCH = {"amd64": 0x8664, "x86_64": 0x8664, "arm64": 0xAA64, "aarch64": 0xAA64}
@@ -477,10 +483,14 @@ def _parse_elf64_soname(data: bytes) -> str | None:
 
 
 def verify_xla_cdylib(
-    lib_path: Path, arch: str, *, lib_bytes: bytes | None = None
+    lib_path: Path,
+    arch: str,
+    *,
+    required_symbols: frozenset[str],
+    lib_bytes: bytes | None = None,
 ) -> bytes:
     """Validates a Linux `librime_xla.so` cdylib: ELF64 arch, unversioned `DT_SONAME=librime_xla.so`,
-    and exact dynamic function export set equal to `_REQUIRED_C_ABI_SYMBOLS`."""
+    and exact dynamic function export set equal to `required_symbols` (derived from `rime_xla.h`)."""
     data = lib_bytes if lib_bytes is not None else lib_path.read_bytes()
     if not data:
         raise ValueError(f"XLA cdylib is empty: {lib_path}")
@@ -492,9 +502,9 @@ def verify_xla_cdylib(
     soname = _parse_elf64_soname(data)
     if soname != "librime_xla.so":
         raise ValueError(f"{lib_path} DT_SONAME is {soname!r}, expected 'librime_xla.so'")
-    if exports != _REQUIRED_C_ABI_SYMBOLS:
-        missing = sorted(_REQUIRED_C_ABI_SYMBOLS - exports)
-        extra = sorted(exports - _REQUIRED_C_ABI_SYMBOLS)
+    if exports != required_symbols:
+        missing = sorted(required_symbols - exports)
+        extra = sorted(exports - required_symbols)
         raise ValueError(
             f"{lib_path} dynamic export set mismatch: missing={missing} extra={extra}"
         )
@@ -1106,7 +1116,9 @@ def package_wheel(
                     glibc=glibc,
                     target_triple=f"{arch}-unknown-linux-gnu",
                 )
-            xla_lib_bytes = verify_xla_cdylib(xla_src, arch)
+            xla_lib_bytes = verify_xla_cdylib(
+                xla_src, arch, required_symbols=required_c_abi_symbols(repo_root)
+            )
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"
     init_text = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
@@ -1230,7 +1242,9 @@ def build_staticlib(
     return built
 
 
-def verify_staticlib_archive(staticlib: Path, target_triple: str) -> bytes:
+def verify_staticlib_archive(
+    staticlib: Path, target_triple: str, *, required_symbols: frozenset[str]
+) -> bytes:
     """Inspects every ELF64/Mach-O object member inside a Unix `.a` archive in pure Python,
     verifying target architecture and exported `rime_xla` C ABI function symbols without host `nm`;
     returns the verified byte snapshot so packaging never re-reads the file."""
@@ -1278,7 +1292,7 @@ def verify_staticlib_archive(staticlib: Path, target_triple: str) -> bytes:
                 raise ValueError(
                     f"{staticlib} ELF member machine {e_machine} disagrees with {target_triple!r}"
                 )
-            found.update(s for s in syms if s in _REQUIRED_C_ABI_SYMBOLS)
+            found.update(s for s in syms if s in required_symbols)
             obj_count += 1
         elif len(payload) >= 8 and payload[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
             if not expect_darwin:
@@ -1292,13 +1306,13 @@ def verify_staticlib_archive(staticlib: Path, target_triple: str) -> bytes:
                 )
             for s in syms:
                 normalized = s[1:] if s.startswith("_") else s
-                if normalized in _REQUIRED_C_ABI_SYMBOLS:
+                if normalized in required_symbols:
                     found.add(normalized)
             obj_count += 1
         pos = body_end + (body_end & 1)
     if obj_count == 0:
         raise ValueError(f"{staticlib} contains zero recognized ELF/Mach-O object members")
-    missing = sorted(_REQUIRED_C_ABI_SYMBOLS - found)
+    missing = sorted(required_symbols - found)
     if missing:
         raise RuntimeError(f"{staticlib} missing required C ABI symbol(s): {', '.join(missing)}")
     return data
@@ -1414,18 +1428,19 @@ def package_rime_xla_archive(
         )
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    required = required_c_abi_symbols(repo_root)
     lib_src = (
         prebuilt_lib
         if prebuilt_lib is not None
         else build_staticlib(repo_root, triple, target_dir=target_dir)
     )
-    lib_bytes = verify_staticlib_archive(lib_src, triple)
+    lib_bytes = verify_staticlib_archive(lib_src, triple, required_symbols=required)
 
     cdylib_bytes: bytes | None = None
     if "linux" in triple:
         arch = triple.split("-", 1)[0]
         if prebuilt_cdylib is not None:
-            cdylib_bytes = verify_xla_cdylib(prebuilt_cdylib, arch)
+            cdylib_bytes = verify_xla_cdylib(prebuilt_cdylib, arch, required_symbols=required)
         elif prebuilt_lib is not None:
             raise ValueError(
                 "Linux xla-archive packaging with --prebuilt-lib requires --prebuilt-xla-lib "
@@ -1439,7 +1454,7 @@ def package_rime_xla_archive(
                     target_triple=triple,
                     target_dir=target_dir,
                 )
-                cdylib_bytes = verify_xla_cdylib(so_src, arch)
+                cdylib_bytes = verify_xla_cdylib(so_src, arch, required_symbols=required)
 
     crate_dir = repo_root / "rust" / "crates" / "rime-xla"
     module_raw = (crate_dir / "bzlmod" / "MODULE.bazel").read_text(encoding="utf-8")
