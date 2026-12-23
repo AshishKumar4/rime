@@ -113,11 +113,14 @@ pub fn certify_kernel<P>(
         kernels: vec![kernel],
     };
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
-    crate::codegen::audit_dump::ptx(&symbol, &ptx_text);
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    let _dump = crate::codegen::audit_dump::begin(&symbol, &formal_abi.ptx_blake3, &ptx_text)
+        .map_err(EmitError::<P>::Internal)?;
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
-    let Audited { defects: known_defects, starts } =
-        audit_once(&module.kernels[0], &formal_abi, facts).map_err(EmitError::<P>::Internal)?;
+    let audited = audit_once(&module.kernels[0], &formal_abi, facts);
+    crate::codegen::audit_dump::result(&audited.as_ref().map(|a| a.defects.clone()).map_err(Clone::clone))
+        .map_err(EmitError::<P>::Internal)?;
+    let Audited { defects: known_defects, starts } = audited.map_err(EmitError::<P>::Internal)?;
     formal_abi.starts = starts;
     let new = known_defects.iter().find(|defect| !is_known(emitter, plan.family, defect.rule));
     if let Some(Defect { rule, what }) = new {
