@@ -20300,8 +20300,470 @@ def codegen.recurrence.plan.derive_chunked_v_swizzle
     then ok k_swizzle
     else codegen.gemm.plan.derive_gemm_swizzle family dtype value_block
 
+/-- [rime_ptx::codegen::recurrence::plan::rows_fit]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 328:0-333:1 -/
+def codegen.recurrence.plan.rows_fit
+  (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32)
+  (unit : Std.U32) :
+  Result Bool
+  := do
+  match stage with
+  | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok (tile_m = 64#u32)
+  | codegen.recurrence.RecurrenceStage.InterChunkState =>
+    core.num.U32.is_multiple_of tile_m unit
+  | codegen.recurrence.RecurrenceStage.ChunkOutput => ok (tile_m = 64#u32)
+
+/-- [rime_ptx::codegen::recurrence::plan::family_tiles]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 336:0-409:1 -/
+def codegen.recurrence.plan.family_tiles
+  (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (tile_m : Std.U32)
+  (tile_n : Std.U32) (tile_k : Std.U32) :
+  Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  match cfg.family with
+  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+    let (md, b) ←
+      match cfg.dtype with
+      | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
+      | codegen.ir.MmaDType.F16 => ok (codegen.ir.MmaDType.F16, true)
+      | codegen.ir.MmaDType.Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
+      | codegen.ir.MmaDType.F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+      | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+      | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+      | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
+    if b
+    then
+      let mk ← codegen.ir.MmaDType.mma_sync_k md
+      let b1 ← codegen.recurrence.plan.rows_fit cfg.stage tile_m 16#u32
+      if b1
+      then
+        if tile_n = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else
+          if tile_n > 128#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
+            if b2
+            then
+              if tile_k = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                let b3 ← core.num.U32.is_multiple_of tile_k mk
+                if b3
+                then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+    else
+      ok (core.result.Result.Err
+        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+    let (rs, b) ←
+      match cfg.stage with
+      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
+        ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
+      | codegen.recurrence.RecurrenceStage.InterChunkState =>
+        ok (codegen.recurrence.RecurrenceStage.InterChunkState, false)
+      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
+        ok (codegen.recurrence.RecurrenceStage.ChunkOutput, false)
+    if b
+    then
+      let wk ← codegen.ir.MmaDType.wgmma_k cfg.dtype
+      let b1 ←
+        match rs with
+        | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok false
+        | codegen.recurrence.RecurrenceStage.InterChunkState => ok true
+        | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
+      let max_n ← if b1
+                    then ok 128#u32
+                    else ok 256#u32
+      let b2 ← codegen.recurrence.plan.rows_fit rs tile_m 64#u32
+      if b2
+      then
+        if tile_n = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else
+          if tile_n > max_n
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
+            if b3
+            then
+              if tile_k = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                let b4 ← core.num.U32.is_multiple_of tile_k wk
+                if b4
+                then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+    else
+      let (md, b1) ←
+        match cfg.dtype with
+        | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
+        | codegen.ir.MmaDType.F16 => ok (codegen.ir.MmaDType.F16, true)
+        | codegen.ir.MmaDType.Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
+        | codegen.ir.MmaDType.F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+        | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+        | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+        | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
+      if b1
+      then
+        let wk ← codegen.ir.MmaDType.wgmma_k md
+        let b2 ←
+          match rs with
+          | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok false
+          | codegen.recurrence.RecurrenceStage.InterChunkState => ok true
+          | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
+        let max_n ← if b2
+                      then ok 128#u32
+                      else ok 256#u32
+        let b3 ← codegen.recurrence.plan.rows_fit rs tile_m 64#u32
+        if b3
+        then
+          if tile_n = 0#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            if tile_n > max_n
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
+              if b4
+              then
+                if tile_k = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  let b5 ← core.num.U32.is_multiple_of tile_k wk
+                  if b5
+                  then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                  else
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+    let b ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
+    if b
+    then
+      let b1 ←
+        match cfg.stage with
+        | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok true
+        | codegen.recurrence.RecurrenceStage.InterChunkState => ok false
+        | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
+      if b1
+      then
+        if tile_m != 128#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+        else
+          let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
+          if tile_m != 64#u32
+          then
+            if tile_m != 128#u32
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              if tile_n = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                if tile_n > 256#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
+                  if b2
+                  then
+                    if tile_k = 0#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                    else
+                      let b3 ← core.num.U32.is_multiple_of tile_k tc_k
+                      if b3
+                      then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                      else
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            if tile_n = 0#u32
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              if tile_n > 256#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
+                if b2
+                then
+                  if tile_k = 0#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                  else
+                    let b3 ← core.num.U32.is_multiple_of tile_k tc_k
+                    if b3
+                    then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                    else
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+    else
+      let (md, b1) ←
+        match cfg.dtype with
+        | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, false)
+        | codegen.ir.MmaDType.F16 => ok (codegen.ir.MmaDType.F16, false)
+        | codegen.ir.MmaDType.Tf32 => ok (codegen.ir.MmaDType.Tf32, true)
+        | codegen.ir.MmaDType.F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+        | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+        | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+        | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
+      if b1
+      then
+        let b2 ←
+          match cfg.stage with
+          | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok true
+          | codegen.recurrence.RecurrenceStage.InterChunkState => ok false
+          | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
+        if b2
+        then
+          let tc_k ← codegen.ir.MmaDType.tcgen05_k md
+          if tile_m != 64#u32
+          then
+            if tile_m != 128#u32
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              if tile_n = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                if tile_n > 256#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
+                  if b3
+                  then
+                    if tile_k = 0#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                    else
+                      let b4 ← core.num.U32.is_multiple_of tile_k tc_k
+                      if b4
+                      then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                      else
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            if tile_n = 0#u32
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              if tile_n > 256#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
+                if b3
+                then
+                  if tile_k = 0#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                  else
+                    let b4 ← core.num.U32.is_multiple_of tile_k tc_k
+                    if b4
+                    then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                    else
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+      else
+        let tc_k ← codegen.ir.MmaDType.tcgen05_k md
+        if tile_m != 64#u32
+        then
+          if tile_m != 128#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            if tile_n = 0#u32
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              if tile_n > 256#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
+                if b2
+                then
+                  if tile_k = 0#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                  else
+                    let b3 ← core.num.U32.is_multiple_of tile_k tc_k
+                    if b3
+                    then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                    else
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else
+          if tile_n = 0#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            if tile_n > 256#u32
+            then
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
+              if b2
+              then
+                if tile_k = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                else
+                  let b3 ← core.num.U32.is_multiple_of tile_k tc_k
+                  if b3
+                  then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                  else
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+    let (md, b) ←
+      match cfg.dtype with
+      | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
+      | codegen.ir.MmaDType.F16 => ok (codegen.ir.MmaDType.F16, true)
+      | codegen.ir.MmaDType.Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
+      | codegen.ir.MmaDType.F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+      | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+      | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+      | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
+    if b
+    then
+      let mk ← codegen.ir.MmaDType.mma_sync_k md
+      let b1 ← codegen.recurrence.plan.rows_fit cfg.stage tile_m 16#u32
+      if b1
+      then
+        if tile_n = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+        else
+          if tile_n > 128#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+          else
+            let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
+            if b2
+            then
+              if tile_k = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+              else
+                let b3 ← core.num.U32.is_multiple_of tile_k mk
+                if b3
+                then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+      else
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+    else
+      ok (core.result.Result.Err
+        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+
 /-- [rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 306:0-392:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 306:0-324:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_chunked_recurrence_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -20336,11 +20798,14 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
             let b ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
             if b
             then
-              let b1 ←
+              let (dk, b1) ←
                 match cfg.decay with
-                | codegen.recurrence.DecayKind.None => ok false
-                | codegen.recurrence.DecayKind.PerHead => ok false
-                | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                | codegen.recurrence.DecayKind.None =>
+                  ok (codegen.recurrence.DecayKind.None, false)
+                | codegen.recurrence.DecayKind.PerHead =>
+                  ok (codegen.recurrence.DecayKind.PerHead, false)
+                | codegen.recurrence.DecayKind.PerKeyDim =>
+                  ok (codegen.recurrence.DecayKind.PerKeyDim, true)
               if b1
               then
                 ok (core.result.Result.Err
@@ -20357,561 +20822,8 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
                   | codegen.recurrence.RecurrenceStage.ChunkOutput =>
                     ok (codegen.recurrence.RecurrenceStage.ChunkOutput,
                       cfg.chunk_size, cfg.value_block, cfg.key_dim)
-                match cfg.family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  let (md, b2) ←
-                    match cfg.dtype with
-                    | codegen.ir.MmaDType.Bf16 =>
-                      ok (codegen.ir.MmaDType.Bf16, true)
-                    | codegen.ir.MmaDType.F16 =>
-                      ok (codegen.ir.MmaDType.F16, true)
-                    | codegen.ir.MmaDType.Tf32 =>
-                      ok (codegen.ir.MmaDType.Tf32, false)
-                    | codegen.ir.MmaDType.F8E4M3 =>
-                      ok (codegen.ir.MmaDType.F8E4M3, false)
-                    | codegen.ir.MmaDType.F8E5M2 =>
-                      ok (codegen.ir.MmaDType.F8E5M2, false)
-                    | codegen.ir.MmaDType.NvFp4 =>
-                      ok (codegen.ir.MmaDType.NvFp4, false)
-                    | codegen.ir.MmaDType.MxFp4 =>
-                      ok (codegen.ir.MmaDType.MxFp4, false)
-                  if b2
-                  then
-                    let mk ← codegen.ir.MmaDType.mma_sync_k md
-                    let b3 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    let rows_ok ←
-                      if b3
-                      then core.num.U32.is_multiple_of tile_m 16#u32
-                      else ok (tile_m = 64#u32)
-                    if rows_ok
-                    then
-                      if tile_n = 0#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n > 128#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b4
-                          then
-                            if tile_k = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b5 ← core.num.U32.is_multiple_of tile_k mk
-                              if b5
-                              then
-                                ok (core.result.Result.Ok (tile_m, tile_n,
-                                  tile_k))
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                  let b2 ←
-                    match rs with
-                    | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                      ok true
-                    | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                      ok false
-                    | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                      ok false
-                  if b2
-                  then
-                    let wk ← codegen.ir.MmaDType.wgmma_k cfg.dtype
-                    let b3 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    let max_n ← if b3
-                                  then ok 128#u32
-                                  else ok 256#u32
-                    let b4 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    let rows_ok ←
-                      if b4
-                      then core.num.U32.is_multiple_of tile_m 64#u32
-                      else ok (tile_m = 64#u32)
-                    if rows_ok
-                    then
-                      if tile_n = 0#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n > max_n
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          let b5 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b5
-                          then
-                            if tile_k = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b6 ← core.num.U32.is_multiple_of tile_k wk
-                              if b6
-                              then
-                                ok (core.result.Result.Ok (tile_m, tile_n,
-                                  tile_k))
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    let (md, b3) ←
-                      match cfg.dtype with
-                      | codegen.ir.MmaDType.Bf16 =>
-                        ok (codegen.ir.MmaDType.Bf16, true)
-                      | codegen.ir.MmaDType.F16 =>
-                        ok (codegen.ir.MmaDType.F16, true)
-                      | codegen.ir.MmaDType.Tf32 =>
-                        ok (codegen.ir.MmaDType.Tf32, false)
-                      | codegen.ir.MmaDType.F8E4M3 =>
-                        ok (codegen.ir.MmaDType.F8E4M3, false)
-                      | codegen.ir.MmaDType.F8E5M2 =>
-                        ok (codegen.ir.MmaDType.F8E5M2, false)
-                      | codegen.ir.MmaDType.NvFp4 =>
-                        ok (codegen.ir.MmaDType.NvFp4, false)
-                      | codegen.ir.MmaDType.MxFp4 =>
-                        ok (codegen.ir.MmaDType.MxFp4, false)
-                    if b3
-                    then
-                      let wk ← codegen.ir.MmaDType.wgmma_k md
-                      let b4 ←
-                        match rs with
-                        | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                          ok false
-                        | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                          ok true
-                        | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                          ok false
-                      let max_n ← if b4
-                                    then ok 128#u32
-                                    else ok 256#u32
-                      let b5 ←
-                        match rs with
-                        | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                          ok false
-                        | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                          ok true
-                        | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                          ok false
-                      let rows_ok ←
-                        if b5
-                        then core.num.U32.is_multiple_of tile_m 64#u32
-                        else ok (tile_m = 64#u32)
-                      if rows_ok
-                      then
-                        if tile_n = 0#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n > max_n
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b6 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b6
-                            then
-                              if tile_k = 0#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b7 ←
-                                  core.num.U32.is_multiple_of tile_k wk
-                                if b7
-                                then
-                                  ok (core.result.Result.Ok (tile_m, tile_n,
-                                    tile_k))
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  if b
-                  then
-                    let b2 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    if b2
-                    then
-                      if tile_m != 128#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                      else
-                        let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
-                        if tile_m != 64#u32
-                        then
-                          if tile_m != 128#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              if tile_n > 256#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b3 ←
-                                  core.num.U32.is_multiple_of tile_n 8#u32
-                                if b3
-                                then
-                                  if tile_k = 0#u32
-                                  then
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                  else
-                                    let b4 ←
-                                      core.num.U32.is_multiple_of tile_k tc_k
-                                    if b4
-                                    then
-                                      ok (core.result.Result.Ok (tile_m,
-                                        tile_n, tile_k))
-                                    else
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n > 256#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b3 ←
-                                core.num.U32.is_multiple_of tile_n 8#u32
-                              if b3
-                              then
-                                if tile_k = 0#u32
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  let b4 ←
-                                    core.num.U32.is_multiple_of tile_k tc_k
-                                  if b4
-                                  then
-                                    ok (core.result.Result.Ok (tile_m, tile_n,
-                                      tile_k))
-                                  else
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                  else
-                    let (md, b2) ←
-                      match cfg.dtype with
-                      | codegen.ir.MmaDType.Bf16 =>
-                        ok (codegen.ir.MmaDType.Bf16, false)
-                      | codegen.ir.MmaDType.F16 =>
-                        ok (codegen.ir.MmaDType.F16, false)
-                      | codegen.ir.MmaDType.Tf32 =>
-                        ok (codegen.ir.MmaDType.Tf32, true)
-                      | codegen.ir.MmaDType.F8E4M3 =>
-                        ok (codegen.ir.MmaDType.F8E4M3, false)
-                      | codegen.ir.MmaDType.F8E5M2 =>
-                        ok (codegen.ir.MmaDType.F8E5M2, false)
-                      | codegen.ir.MmaDType.NvFp4 =>
-                        ok (codegen.ir.MmaDType.NvFp4, false)
-                      | codegen.ir.MmaDType.MxFp4 =>
-                        ok (codegen.ir.MmaDType.MxFp4, false)
-                    if b2
-                    then
-                      let b3 ←
-                        match rs with
-                        | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                          ok true
-                        | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                          ok false
-                        | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                          ok false
-                      if b3
-                      then
-                        let tc_k ← codegen.ir.MmaDType.tcgen05_k md
-                        if tile_m != 64#u32
-                        then
-                          if tile_m != 128#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              if tile_n > 256#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b4 ←
-                                  core.num.U32.is_multiple_of tile_n 8#u32
-                                if b4
-                                then
-                                  if tile_k = 0#u32
-                                  then
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                  else
-                                    let b5 ←
-                                      core.num.U32.is_multiple_of tile_k tc_k
-                                    if b5
-                                    then
-                                      ok (core.result.Result.Ok (tile_m,
-                                        tile_n, tile_k))
-                                    else
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n > 256#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b4 ←
-                                core.num.U32.is_multiple_of tile_n 8#u32
-                              if b4
-                              then
-                                if tile_k = 0#u32
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  let b5 ←
-                                    core.num.U32.is_multiple_of tile_k tc_k
-                                  if b5
-                                  then
-                                    ok (core.result.Result.Ok (tile_m, tile_n,
-                                      tile_k))
-                                  else
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                    else
-                      let tc_k ← codegen.ir.MmaDType.tcgen05_k md
-                      if tile_m != 64#u32
-                      then
-                        if tile_m != 128#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n > 256#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b3 ←
-                                core.num.U32.is_multiple_of tile_n 8#u32
-                              if b3
-                              then
-                                if tile_k = 0#u32
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  let b4 ←
-                                    core.num.U32.is_multiple_of tile_k tc_k
-                                  if b4
-                                  then
-                                    ok (core.result.Result.Ok (tile_m, tile_n,
-                                      tile_k))
-                                  else
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n = 0#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n > 256#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b3
-                            then
-                              if tile_k = 0#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b4 ←
-                                  core.num.U32.is_multiple_of tile_k tc_k
-                                if b4
-                                then
-                                  ok (core.result.Result.Ok (tile_m, tile_n,
-                                    tile_k))
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  let (md, b2) ←
-                    match cfg.dtype with
-                    | codegen.ir.MmaDType.Bf16 =>
-                      ok (codegen.ir.MmaDType.Bf16, true)
-                    | codegen.ir.MmaDType.F16 =>
-                      ok (codegen.ir.MmaDType.F16, true)
-                    | codegen.ir.MmaDType.Tf32 =>
-                      ok (codegen.ir.MmaDType.Tf32, false)
-                    | codegen.ir.MmaDType.F8E4M3 =>
-                      ok (codegen.ir.MmaDType.F8E4M3, false)
-                    | codegen.ir.MmaDType.F8E5M2 =>
-                      ok (codegen.ir.MmaDType.F8E5M2, false)
-                    | codegen.ir.MmaDType.NvFp4 =>
-                      ok (codegen.ir.MmaDType.NvFp4, false)
-                    | codegen.ir.MmaDType.MxFp4 =>
-                      ok (codegen.ir.MmaDType.MxFp4, false)
-                  if b2
-                  then
-                    let mk ← codegen.ir.MmaDType.mma_sync_k md
-                    let b3 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    let rows_ok ←
-                      if b3
-                      then core.num.U32.is_multiple_of tile_m 16#u32
-                      else ok (tile_m = 64#u32)
-                    if rows_ok
-                    then
-                      if tile_n = 0#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n > 128#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b4
-                          then
-                            if tile_k = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b5 ← core.num.U32.is_multiple_of tile_k mk
-                              if b5
-                              then
-                                ok (core.result.Result.Ok (tile_m, tile_n,
-                                  tile_k))
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+                codegen.recurrence.plan.family_tiles
+                  { cfg with stage := rs, decay := dk } tile_m tile_n tile_k
             else
               let (rs, tile_m, tile_n, tile_k) ←
                 match cfg.stage with
@@ -20924,559 +20836,42 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
                 | codegen.recurrence.RecurrenceStage.ChunkOutput =>
                   ok (codegen.recurrence.RecurrenceStage.ChunkOutput,
                     cfg.chunk_size, cfg.value_block, cfg.key_dim)
-              match cfg.family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                let (md, b1) ←
-                  match cfg.dtype with
-                  | codegen.ir.MmaDType.Bf16 =>
-                    ok (codegen.ir.MmaDType.Bf16, true)
-                  | codegen.ir.MmaDType.F16 =>
-                    ok (codegen.ir.MmaDType.F16, true)
-                  | codegen.ir.MmaDType.Tf32 =>
-                    ok (codegen.ir.MmaDType.Tf32, false)
-                  | codegen.ir.MmaDType.F8E4M3 =>
-                    ok (codegen.ir.MmaDType.F8E4M3, false)
-                  | codegen.ir.MmaDType.F8E5M2 =>
-                    ok (codegen.ir.MmaDType.F8E5M2, false)
-                  | codegen.ir.MmaDType.NvFp4 =>
-                    ok (codegen.ir.MmaDType.NvFp4, false)
-                  | codegen.ir.MmaDType.MxFp4 =>
-                    ok (codegen.ir.MmaDType.MxFp4, false)
-                if b1
-                then
-                  let mk ← codegen.ir.MmaDType.mma_sync_k md
-                  let b2 ←
-                    match rs with
-                    | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                      ok false
-                    | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                      ok true
-                    | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                      ok false
-                  let rows_ok ←
-                    if b2
-                    then core.num.U32.is_multiple_of tile_m 16#u32
-                    else ok (tile_m = 64#u32)
-                  if rows_ok
-                  then
-                    if tile_n = 0#u32
-                    then
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      if tile_n > 128#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b3
-                        then
-                          if tile_k = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b4 ← core.num.U32.is_multiple_of tile_k mk
-                            if b4
-                            then
-                              ok (core.result.Result.Ok (tile_m, tile_n,
-                                tile_k))
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                else
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                let b1 ←
-                  match rs with
-                  | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                    ok true
-                  | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                    ok false
-                  | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
-                if b1
-                then
-                  let wk ← codegen.ir.MmaDType.wgmma_k cfg.dtype
-                  let b2 ←
-                    match rs with
-                    | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                      ok false
-                    | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                      ok true
-                    | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                      ok false
-                  let max_n ← if b2
-                                then ok 128#u32
-                                else ok 256#u32
-                  let b3 ←
-                    match rs with
-                    | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                      ok false
-                    | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                      ok true
-                    | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                      ok false
-                  let rows_ok ←
-                    if b3
-                    then core.num.U32.is_multiple_of tile_m 64#u32
-                    else ok (tile_m = 64#u32)
-                  if rows_ok
-                  then
-                    if tile_n = 0#u32
-                    then
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      if tile_n > max_n
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        let b4 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b4
-                        then
-                          if tile_k = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b5 ← core.num.U32.is_multiple_of tile_k wk
-                            if b5
-                            then
-                              ok (core.result.Result.Ok (tile_m, tile_n,
-                                tile_k))
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                else
-                  let (md, b2) ←
-                    match cfg.dtype with
-                    | codegen.ir.MmaDType.Bf16 =>
-                      ok (codegen.ir.MmaDType.Bf16, true)
-                    | codegen.ir.MmaDType.F16 =>
-                      ok (codegen.ir.MmaDType.F16, true)
-                    | codegen.ir.MmaDType.Tf32 =>
-                      ok (codegen.ir.MmaDType.Tf32, false)
-                    | codegen.ir.MmaDType.F8E4M3 =>
-                      ok (codegen.ir.MmaDType.F8E4M3, false)
-                    | codegen.ir.MmaDType.F8E5M2 =>
-                      ok (codegen.ir.MmaDType.F8E5M2, false)
-                    | codegen.ir.MmaDType.NvFp4 =>
-                      ok (codegen.ir.MmaDType.NvFp4, false)
-                    | codegen.ir.MmaDType.MxFp4 =>
-                      ok (codegen.ir.MmaDType.MxFp4, false)
-                  if b2
-                  then
-                    let wk ← codegen.ir.MmaDType.wgmma_k md
-                    let b3 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    let max_n ← if b3
-                                  then ok 128#u32
-                                  else ok 256#u32
-                    let b4 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    let rows_ok ←
-                      if b4
-                      then core.num.U32.is_multiple_of tile_m 64#u32
-                      else ok (tile_m = 64#u32)
-                    if rows_ok
-                    then
-                      if tile_n = 0#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n > max_n
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          let b5 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b5
-                          then
-                            if tile_k = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b6 ← core.num.U32.is_multiple_of tile_k wk
-                              if b6
-                              then
-                                ok (core.result.Result.Ok (tile_m, tile_n,
-                                  tile_k))
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                if b
-                then
-                  let b1 ←
-                    match rs with
-                    | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                      ok true
-                    | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                      ok false
-                    | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                      ok false
-                  if b1
-                  then
-                    if tile_m != 128#u32
-                    then
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                    else
-                      let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
-                      if tile_m != 64#u32
-                      then
-                        if tile_m != 128#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n > 256#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b2 ←
-                                core.num.U32.is_multiple_of tile_n 8#u32
-                              if b2
-                              then
-                                if tile_k = 0#u32
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  let b3 ←
-                                    core.num.U32.is_multiple_of tile_k tc_k
-                                  if b3
-                                  then
-                                    ok (core.result.Result.Ok (tile_m, tile_n,
-                                      tile_k))
-                                  else
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n = 0#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n > 256#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b2
-                            then
-                              if tile_k = 0#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b3 ←
-                                  core.num.U32.is_multiple_of tile_k tc_k
-                                if b3
-                                then
-                                  ok (core.result.Result.Ok (tile_m, tile_n,
-                                    tile_k))
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                else
-                  let (md, b1) ←
-                    match cfg.dtype with
-                    | codegen.ir.MmaDType.Bf16 =>
-                      ok (codegen.ir.MmaDType.Bf16, false)
-                    | codegen.ir.MmaDType.F16 =>
-                      ok (codegen.ir.MmaDType.F16, false)
-                    | codegen.ir.MmaDType.Tf32 =>
-                      ok (codegen.ir.MmaDType.Tf32, true)
-                    | codegen.ir.MmaDType.F8E4M3 =>
-                      ok (codegen.ir.MmaDType.F8E4M3, false)
-                    | codegen.ir.MmaDType.F8E5M2 =>
-                      ok (codegen.ir.MmaDType.F8E5M2, false)
-                    | codegen.ir.MmaDType.NvFp4 =>
-                      ok (codegen.ir.MmaDType.NvFp4, false)
-                    | codegen.ir.MmaDType.MxFp4 =>
-                      ok (codegen.ir.MmaDType.MxFp4, false)
-                  if b1
-                  then
-                    let b2 ←
-                      match rs with
-                      | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                        ok true
-                      | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                        ok false
-                      | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                        ok false
-                    if b2
-                    then
-                      let tc_k ← codegen.ir.MmaDType.tcgen05_k md
-                      if tile_m != 64#u32
-                      then
-                        if tile_m != 128#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            if tile_n > 256#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b3 ←
-                                core.num.U32.is_multiple_of tile_n 8#u32
-                              if b3
-                              then
-                                if tile_k = 0#u32
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  let b4 ←
-                                    core.num.U32.is_multiple_of tile_k tc_k
-                                  if b4
-                                  then
-                                    ok (core.result.Result.Ok (tile_m, tile_n,
-                                      tile_k))
-                                  else
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n = 0#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n > 256#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b3
-                            then
-                              if tile_k = 0#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b4 ←
-                                  core.num.U32.is_multiple_of tile_k tc_k
-                                if b4
-                                then
-                                  ok (core.result.Result.Ok (tile_m, tile_n,
-                                    tile_k))
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
-                  else
-                    let tc_k ← codegen.ir.MmaDType.tcgen05_k md
-                    if tile_m != 64#u32
-                    then
-                      if tile_m != 128#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n = 0#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          if tile_n > 256#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
-                            if b2
-                            then
-                              if tile_k = 0#u32
-                              then
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let b3 ←
-                                  core.num.U32.is_multiple_of tile_k tc_k
-                                if b3
-                                then
-                                  ok (core.result.Result.Ok (tile_m, tile_n,
-                                    tile_k))
-                                else
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      if tile_n = 0#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if tile_n > 256#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          let b2 ← core.num.U32.is_multiple_of tile_n 8#u32
-                          if b2
-                          then
-                            if tile_k = 0#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                            else
-                              let b3 ←
-                                core.num.U32.is_multiple_of tile_k tc_k
-                              if b3
-                              then
-                                ok (core.result.Result.Ok (tile_m, tile_n,
-                                  tile_k))
-                              else
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                let (md, b1) ←
-                  match cfg.dtype with
-                  | codegen.ir.MmaDType.Bf16 =>
-                    ok (codegen.ir.MmaDType.Bf16, true)
-                  | codegen.ir.MmaDType.F16 =>
-                    ok (codegen.ir.MmaDType.F16, true)
-                  | codegen.ir.MmaDType.Tf32 =>
-                    ok (codegen.ir.MmaDType.Tf32, false)
-                  | codegen.ir.MmaDType.F8E4M3 =>
-                    ok (codegen.ir.MmaDType.F8E4M3, false)
-                  | codegen.ir.MmaDType.F8E5M2 =>
-                    ok (codegen.ir.MmaDType.F8E5M2, false)
-                  | codegen.ir.MmaDType.NvFp4 =>
-                    ok (codegen.ir.MmaDType.NvFp4, false)
-                  | codegen.ir.MmaDType.MxFp4 =>
-                    ok (codegen.ir.MmaDType.MxFp4, false)
-                if b1
-                then
-                  let mk ← codegen.ir.MmaDType.mma_sync_k md
-                  let b2 ←
-                    match rs with
-                    | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                      ok false
-                    | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                      ok true
-                    | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                      ok false
-                  let rows_ok ←
-                    if b2
-                    then core.num.U32.is_multiple_of tile_m 16#u32
-                    else ok (tile_m = 64#u32)
-                  if rows_ok
-                  then
-                    if tile_n = 0#u32
-                    then
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      if tile_n > 128#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        let b3 ← core.num.U32.is_multiple_of tile_n 8#u32
-                        if b3
-                        then
-                          if tile_k = 0#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
-                            let b4 ← core.num.U32.is_multiple_of tile_k mk
-                            if b4
-                            then
-                              ok (core.result.Result.Ok (tile_m, tile_n,
-                                tile_k))
-                            else
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                  else
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                else
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+              codegen.recurrence.plan.family_tiles { cfg with stage := rs }
+                tile_m tile_n tile_k
+
+/-- [rime_ptx::codegen::recurrence::plan::chunked_threads]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 414:0-430:1 -/
+def codegen.recurrence.plan.chunked_threads
+  (family : codegen.legalize.NvidiaIsaFamily)
+  (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32) :
+  Result (Option Std.U32)
+  := do
+  let state ←
+    match stage with
+    | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok false
+    | codegen.recurrence.RecurrenceStage.InterChunkState => ok true
+    | codegen.recurrence.RecurrenceStage.ChunkOutput => ok false
+  match family with
+  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+    if state
+    then let i ← tile_m / 16#u32
+         ok (U32.checked_mul i 32#u32)
+    else ok (some 128#u32)
+  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+    let consumers ← if state
+                      then tile_m / 64#u32
+                      else ok 1#u32
+    let i ← consumers + 1#u32
+    ok (U32.checked_mul i 128#u32)
+  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok (some 128#u32)
+  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+    if state
+    then let i ← tile_m / 16#u32
+         ok (U32.checked_mul i 32#u32)
+    else ok (some 128#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::round_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 394:0-409:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 432:0-447:1 -/
 def codegen.recurrence.plan.round_tmem_cols
   (raw : Std.U32) :
   Result (core.result.Result Std.U32
@@ -21501,7 +20896,7 @@ def codegen.recurrence.plan.round_tmem_cols
           else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunked_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 411:0-526:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 449:0-564:1 -/
 def codegen.recurrence.plan.compute_chunked_smem
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
   Result (core.result.Result Std.U32
@@ -21744,30 +21139,8 @@ def codegen.recurrence.plan.compute_chunked_smem
                                   codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
                               | some v13 => ok (core.result.Result.Ok v13)
 
-/-- [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources::{impl core::ops::function::FnOnce<(u32,), core::option::Option<u32>> for rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources::{closure}}::call_once]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 568:77-568:103 -/
-def
-  codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32.call_once
-  (c : codegen.recurrence.plan.derive_chunked_recurrence_resources.closure)
-  (tupled_args : Std.U32) :
-  Result (Option Std.U32)
-  := do
-  ok (U32.checked_mul tupled_args 128#u32)
-
-/-- Trait implementation: [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources::{impl core::ops::function::FnOnce<(u32,), core::option::Option<u32>> for rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources::{closure}}]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 568:77-568:103 -/
-@[reducible]
-def
-  codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-  : core.ops.function.FnOnce
-  codegen.recurrence.plan.derive_chunked_recurrence_resources.closure Std.U32
-  (Option Std.U32) := {
-  call_once :=
-    codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32.call_once
-}
-
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 530:0-582:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 568:0-608:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_recurrence_resources
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -21779,141 +21152,68 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (tile_m, tile_n, tile_k) := val
-    let r1 ← codegen.recurrence.plan.compute_chunked_smem cfg
+    let o ←
+      codegen.recurrence.plan.chunked_threads cfg.family cfg.stage tile_m
+    let r1 ←
+      core.option.Option.ok_or o
+        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let (rs, b) ←
-        match cfg.stage with
-        | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-          ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
-        | codegen.recurrence.RecurrenceStage.InterChunkState =>
-          ok (codegen.recurrence.RecurrenceStage.InterChunkState, false)
-        | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-          ok (codegen.recurrence.RecurrenceStage.ChunkOutput, false)
-      let direct_pkd_gram ←
-        if b
+      let r2 ← codegen.recurrence.plan.compute_chunked_smem cfg
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (rs, b) ←
+          match cfg.stage with
+          | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
+            ok (codegen.recurrence.RecurrenceStage.IntraChunkSolve, true)
+          | codegen.recurrence.RecurrenceStage.InterChunkState =>
+            ok (codegen.recurrence.RecurrenceStage.InterChunkState, false)
+          | codegen.recurrence.RecurrenceStage.ChunkOutput =>
+            ok (codegen.recurrence.RecurrenceStage.ChunkOutput, false)
+        let direct_pkd_gram ←
+          if b
+          then
+            match cfg.decay with
+            | codegen.recurrence.DecayKind.None => ok false
+            | codegen.recurrence.DecayKind.PerHead => ok false
+            | codegen.recurrence.DecayKind.PerKeyDim => ok true
+          else ok false
+        let is_blackwell_dc ←
+          match cfg.family with
+          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+            ok false
+        if is_blackwell_dc
         then
-          match cfg.decay with
-          | codegen.recurrence.DecayKind.None => ok false
-          | codegen.recurrence.DecayKind.PerHead => ok false
-          | codegen.recurrence.DecayKind.PerKeyDim => ok true
-        else ok false
-      let (nif, is_blackwell_dc) ←
-        match cfg.family with
-        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-          ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-          ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-          ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-          ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
-      if is_blackwell_dc
-      then
-        if direct_pkd_gram
-        then
-          let row_tiles ←
-            match nif with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-              match rs with
-              | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok 4#u32
-              | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                tile_m / 16#u32
-              | codegen.recurrence.RecurrenceStage.ChunkOutput => ok 4#u32
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-              match rs with
-              | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok 1#u32
-              | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                tile_m / 64#u32
-              | codegen.recurrence.RecurrenceStage.ChunkOutput => ok 1#u32
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 1#u32
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              match rs with
-              | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok 4#u32
-              | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                tile_m / 16#u32
-              | codegen.recurrence.RecurrenceStage.ChunkOutput => ok 4#u32
-          let o ←
-            match nif with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-              ok (U32.checked_mul row_tiles 32#u32)
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-              do
-              let o1 ← lift (U32.checked_add row_tiles 1#u32)
-              core.option.Option.and_then
-                codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                o1 ()
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-              ok (some 128#u32)
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok (U32.checked_mul row_tiles 32#u32)
-          let r2 ←
-            core.option.Option.ok_or o
-              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
-          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val2 =>
+          if direct_pkd_gram
+          then
             ok (core.result.Result.Ok
               {
                 tile_m,
                 tile_n,
                 tile_k,
-                smem_bytes := val1,
+                smem_bytes := val2,
                 tmem_columns := 0#u32,
-                threads_per_block := val2,
+                threads_per_block := val1,
                 direct_pkd_gram
               })
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              codegen.recurrence.plan.ChunkedRecurrenceResources
-              (core.convert.FromSame
-              codegen.recurrence.plan.RecurrencePlanError) residual
-        else
-          match rs with
-          | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-            let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
-            if b1
-            then
-              let o ← lift (U32.checked_add cfg.chunk_size 8#u32)
-              match o with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
-              | some v =>
-                let r2 ← codegen.recurrence.plan.round_tmem_cols v
-                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-                match cf2 with
-                | core.ops.control_flow.ControlFlow.Continue val2 =>
-                  let row_tiles ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok 4#u32
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok 1#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok 1#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok 4#u32
-                  let o1 ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok (U32.checked_mul row_tiles 32#u32)
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      do
-                      let o2 ← lift (U32.checked_add row_tiles 1#u32)
-                      core.option.Option.and_then
-                        codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                        o2 ()
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok (some 128#u32)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok (U32.checked_mul row_tiles 32#u32)
-                  let r3 ←
-                    core.option.Option.ok_or o1
-                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
+          else
+            match rs with
+            | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
+              let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
+              if b1
+              then
+                let o1 ← lift (U32.checked_add cfg.chunk_size 8#u32)
+                match o1 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
+                | some v =>
+                  let r3 ← codegen.recurrence.plan.round_tmem_cols v
                   let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                   match cf3 with
                   | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -21922,9 +21222,9 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                         tile_m,
                         tile_n,
                         tile_k,
-                        smem_bytes := val1,
-                        tmem_columns := val2,
-                        threads_per_block := val3,
+                        smem_bytes := val2,
+                        tmem_columns := val3,
+                        threads_per_block := val1,
                         direct_pkd_gram
                       })
                   | core.ops.control_flow.ControlFlow.Break residual =>
@@ -21932,42 +21232,9 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                       codegen.recurrence.plan.ChunkedRecurrenceResources
                       (core.convert.FromSame
                       codegen.recurrence.plan.RecurrencePlanError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    codegen.recurrence.plan.ChunkedRecurrenceResources
-                    (core.convert.FromSame
-                    codegen.recurrence.plan.RecurrencePlanError) residual
-            else
-              let r2 ← codegen.recurrence.plan.round_tmem_cols cfg.chunk_size
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let row_tiles ←
-                  match nif with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok 4#u32
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 1#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok 1#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok 4#u32
-                let o ←
-                  match nif with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok (U32.checked_mul row_tiles 32#u32)
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                    do
-                    let o1 ← lift (U32.checked_add row_tiles 1#u32)
-                    core.option.Option.and_then
-                      codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                      o1 ()
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok (some 128#u32)
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok (U32.checked_mul row_tiles 32#u32)
+              else
                 let r3 ←
-                  core.option.Option.ok_or o
-                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
+                  codegen.recurrence.plan.round_tmem_cols cfg.chunk_size
                 let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
                 | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -21976,9 +21243,9 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                       tile_m,
                       tile_n,
                       tile_k,
-                      smem_bytes := val1,
-                      tmem_columns := val2,
-                      threads_per_block := val3,
+                      smem_bytes := val2,
+                      tmem_columns := val3,
+                      threads_per_block := val1,
                       direct_pkd_gram
                     })
                 | core.ops.control_flow.ControlFlow.Break residual =>
@@ -21986,64 +21253,23 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                     codegen.recurrence.plan.ChunkedRecurrenceResources
                     (core.convert.FromSame
                     codegen.recurrence.plan.RecurrencePlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.recurrence.plan.ChunkedRecurrenceResources
-                  (core.convert.FromSame
-                  codegen.recurrence.plan.RecurrencePlanError) residual
-          | codegen.recurrence.RecurrenceStage.InterChunkState =>
-            let o ← lift (U32.checked_mul cfg.value_block 2#u32)
-            match o with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
-            | some v =>
-              let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
-              if b1
-              then
-                let o1 ← lift (U32.checked_add v 8#u32)
-                match o1 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
-                | some v1 =>
-                  let r2 ← codegen.recurrence.plan.round_tmem_cols v1
-                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-                  match cf2 with
-                  | core.ops.control_flow.ControlFlow.Continue val2 =>
-                    let row_tiles ←
-                      match nif with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        tile_m / 16#u32
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        tile_m / 64#u32
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok 1#u32
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        tile_m / 16#u32
-                    let o2 ←
-                      match nif with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok (U32.checked_mul row_tiles 32#u32)
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        do
-                        let o3 ← lift (U32.checked_add row_tiles 1#u32)
-                        core.option.Option.and_then
-                          codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                          o3 ()
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok (some 128#u32)
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok (U32.checked_mul row_tiles 32#u32)
-                    let r3 ←
-                      core.option.Option.ok_or o2
-                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
+            | codegen.recurrence.RecurrenceStage.InterChunkState =>
+              let o1 ← lift (U32.checked_mul cfg.value_block 2#u32)
+              match o1 with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
+              | some v =>
+                let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
+                if b1
+                then
+                  let o2 ← lift (U32.checked_add v 8#u32)
+                  match o2 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
+                  | some v1 =>
+                    let r3 ← codegen.recurrence.plan.round_tmem_cols v1
                     let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -22052,9 +21278,9 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                           tile_m,
                           tile_n,
                           tile_k,
-                          smem_bytes := val1,
-                          tmem_columns := val2,
-                          threads_per_block := val3,
+                          smem_bytes := val2,
+                          tmem_columns := val3,
+                          threads_per_block := val1,
                           direct_pkd_gram
                         })
                     | core.ops.control_flow.ControlFlow.Break residual =>
@@ -22062,166 +21288,58 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                         codegen.recurrence.plan.ChunkedRecurrenceResources
                         (core.convert.FromSame
                         codegen.recurrence.plan.RecurrencePlanError) residual
+                else
+                  let r3 ← codegen.recurrence.plan.round_tmem_cols v
+                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    ok (core.result.Result.Ok
+                      {
+                        tile_m,
+                        tile_n,
+                        tile_k,
+                        smem_bytes := val2,
+                        tmem_columns := val3,
+                        threads_per_block := val1,
+                        direct_pkd_gram
+                      })
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.recurrence.plan.ChunkedRecurrenceResources
+                      (core.convert.FromSame
+                      codegen.recurrence.plan.RecurrencePlanError) residual
+            | codegen.recurrence.RecurrenceStage.ChunkOutput =>
+              let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
+              if b1
+              then
+                let o1 ← lift (U32.checked_add cfg.value_block 8#u32)
+                match o1 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
+                | some v =>
+                  let r3 ← codegen.recurrence.plan.round_tmem_cols v
+                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                  match cf3 with
+                  | core.ops.control_flow.ControlFlow.Continue val3 =>
+                    ok (core.result.Result.Ok
+                      {
+                        tile_m,
+                        tile_n,
+                        tile_k,
+                        smem_bytes := val2,
+                        tmem_columns := val3,
+                        threads_per_block := val1,
+                        direct_pkd_gram
+                      })
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                       codegen.recurrence.plan.ChunkedRecurrenceResources
                       (core.convert.FromSame
                       codegen.recurrence.plan.RecurrencePlanError) residual
               else
-                let r2 ← codegen.recurrence.plan.round_tmem_cols v
-                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-                match cf2 with
-                | core.ops.control_flow.ControlFlow.Continue val2 =>
-                  let row_tiles ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      tile_m / 16#u32
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      tile_m / 64#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok 1#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      tile_m / 16#u32
-                  let o1 ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok (U32.checked_mul row_tiles 32#u32)
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      do
-                      let o2 ← lift (U32.checked_add row_tiles 1#u32)
-                      core.option.Option.and_then
-                        codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                        o2 ()
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok (some 128#u32)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok (U32.checked_mul row_tiles 32#u32)
-                  let r3 ←
-                    core.option.Option.ok_or o1
-                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
-                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                  match cf3 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    ok (core.result.Result.Ok
-                      {
-                        tile_m,
-                        tile_n,
-                        tile_k,
-                        smem_bytes := val1,
-                        tmem_columns := val2,
-                        threads_per_block := val3,
-                        direct_pkd_gram
-                      })
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      codegen.recurrence.plan.ChunkedRecurrenceResources
-                      (core.convert.FromSame
-                      codegen.recurrence.plan.RecurrencePlanError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    codegen.recurrence.plan.ChunkedRecurrenceResources
-                    (core.convert.FromSame
-                    codegen.recurrence.plan.RecurrencePlanError) residual
-          | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-            let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 cfg.dtype
-            if b1
-            then
-              let o ← lift (U32.checked_add cfg.value_block 8#u32)
-              match o with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.TmemBudgetExceeded)
-              | some v =>
-                let r2 ← codegen.recurrence.plan.round_tmem_cols v
-                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-                match cf2 with
-                | core.ops.control_flow.ControlFlow.Continue val2 =>
-                  let row_tiles ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok 4#u32
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok 1#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok 1#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok 4#u32
-                  let o1 ←
-                    match nif with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok (U32.checked_mul row_tiles 32#u32)
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      do
-                      let o2 ← lift (U32.checked_add row_tiles 1#u32)
-                      core.option.Option.and_then
-                        codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                        o2 ()
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok (some 128#u32)
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok (U32.checked_mul row_tiles 32#u32)
-                  let r3 ←
-                    core.option.Option.ok_or o1
-                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
-                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                  match cf3 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    ok (core.result.Result.Ok
-                      {
-                        tile_m,
-                        tile_n,
-                        tile_k,
-                        smem_bytes := val1,
-                        tmem_columns := val2,
-                        threads_per_block := val3,
-                        direct_pkd_gram
-                      })
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      codegen.recurrence.plan.ChunkedRecurrenceResources
-                      (core.convert.FromSame
-                      codegen.recurrence.plan.RecurrencePlanError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    codegen.recurrence.plan.ChunkedRecurrenceResources
-                    (core.convert.FromSame
-                    codegen.recurrence.plan.RecurrencePlanError) residual
-            else
-              let r2 ←
-                codegen.recurrence.plan.round_tmem_cols cfg.value_block
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let row_tiles ←
-                  match nif with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok 4#u32
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 1#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok 1#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok 4#u32
-                let o ←
-                  match nif with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok (U32.checked_mul row_tiles 32#u32)
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                    do
-                    let o1 ← lift (U32.checked_add row_tiles 1#u32)
-                    core.option.Option.and_then
-                      codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-                      o1 ()
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok (some 128#u32)
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok (U32.checked_mul row_tiles 32#u32)
                 let r3 ←
-                  core.option.Option.ok_or o
-                    codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
+                  codegen.recurrence.plan.round_tmem_cols cfg.value_block
                 let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
                 | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -22230,9 +21348,9 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                       tile_m,
                       tile_n,
                       tile_k,
-                      smem_bytes := val1,
-                      tmem_columns := val2,
-                      threads_per_block := val3,
+                      smem_bytes := val2,
+                      tmem_columns := val3,
+                      threads_per_block := val1,
                       direct_pkd_gram
                     })
                 | core.ops.control_flow.ControlFlow.Break residual =>
@@ -22240,68 +21358,22 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                     codegen.recurrence.plan.ChunkedRecurrenceResources
                     (core.convert.FromSame
                     codegen.recurrence.plan.RecurrencePlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.recurrence.plan.ChunkedRecurrenceResources
-                  (core.convert.FromSame
-                  codegen.recurrence.plan.RecurrencePlanError) residual
-      else
-        let row_tiles ←
-          match nif with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-            match rs with
-            | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok 4#u32
-            | codegen.recurrence.RecurrenceStage.InterChunkState =>
-              tile_m / 16#u32
-            | codegen.recurrence.RecurrenceStage.ChunkOutput => ok 4#u32
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-            match rs with
-            | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok 1#u32
-            | codegen.recurrence.RecurrenceStage.InterChunkState =>
-              tile_m / 64#u32
-            | codegen.recurrence.RecurrenceStage.ChunkOutput => ok 1#u32
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 1#u32
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            match rs with
-            | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok 4#u32
-            | codegen.recurrence.RecurrenceStage.InterChunkState =>
-              tile_m / 16#u32
-            | codegen.recurrence.RecurrenceStage.ChunkOutput => ok 4#u32
-        let o ←
-          match nif with
-          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-            ok (U32.checked_mul row_tiles 32#u32)
-          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-            do
-            let o1 ← lift (U32.checked_add row_tiles 1#u32)
-            core.option.Option.and_then
-              codegen.recurrence.plan.derive_chunked_recurrence_resources.closure.Insts.CoreOpsFunctionFnOnceTupleU32OptionU32
-              o1 ()
-          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-            ok (some 128#u32)
-          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-            ok (U32.checked_mul row_tiles 32#u32)
-        let r2 ←
-          core.option.Option.ok_or o
-            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily
-        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val2 =>
+        else
           ok (core.result.Result.Ok
             {
               tile_m,
               tile_n,
               tile_k,
-              smem_bytes := val1,
+              smem_bytes := val2,
               tmem_columns := 0#u32,
-              threads_per_block := val2,
+              threads_per_block := val1,
               direct_pkd_gram
             })
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            codegen.recurrence.plan.ChunkedRecurrenceResources
-            (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError)
-            residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          codegen.recurrence.plan.ChunkedRecurrenceResources
+          (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError)
+          residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         codegen.recurrence.plan.ChunkedRecurrenceResources
@@ -22313,7 +21385,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunked_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 584:0-616:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 610:0-642:1 -/
 def codegen.recurrence.plan.try_chunked_candidate
   (facts : codegen.legalize.NvidiaTargetFacts)
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -22421,7 +21493,7 @@ def codegen.recurrence.plan.try_chunked_candidate
         residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_vb_divisor]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 618:0-633:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 644:0-659:1 -/
 def codegen.recurrence.plan.try_vb_divisor
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22453,7 +21525,7 @@ def codegen.recurrence.plan.try_vb_divisor
       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 635:0-681:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 661:0-707:1 -/
 def codegen.recurrence.plan.pick_chunked_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22648,7 +21720,7 @@ def codegen.recurrence.plan.pick_chunked_vb
               | core.result.Result.Err _ => ok r128
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_size]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 685:0-694:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 711:0-720:1 -/
 def codegen.recurrence.plan.try_chunk_size
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22673,7 +21745,7 @@ def codegen.recurrence.plan.try_chunk_size
       residual
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 696:0-725:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 722:0-751:1 -/
 def codegen.recurrence.plan.pick_chunked_for_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22711,7 +21783,7 @@ def codegen.recurrence.plan.pick_chunked_for_stages
           | core.result.Result.Err _ => ok r64
 
 /-- [rime_ptx::codegen::recurrence::plan::check_conv1d_caps]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 727:0-747:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 753:0-773:1 -/
 def codegen.recurrence.plan.check_conv1d_caps
   (req : codegen.recurrence.plan.RecurrencePlanRequest) :
   Result (core.result.Result Unit codegen.recurrence.plan.RecurrencePlanError)
@@ -22820,7 +21892,7 @@ def codegen.recurrence.plan.check_conv1d_caps
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_conv1d]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 749:0-778:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 775:0-804:1 -/
 def codegen.recurrence.plan.plan_conv1d
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -22920,7 +21992,7 @@ def codegen.recurrence.plan.plan_conv1d
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::step_or_bwd_state_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 780:0-793:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 806:0-819:1 -/
 def codegen.recurrence.plan.step_or_bwd_state_ok
   (is_bwd : Bool) (is_pool : Bool) (has_state_in : Bool) (has_state_out : Bool)
   :
@@ -22936,7 +22008,7 @@ def codegen.recurrence.plan.step_or_bwd_state_ok
     else ok true
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_step_or_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 795:0-865:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 821:0-891:1 -/
 def codegen.recurrence.plan.plan_step_or_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -23534,7 +22606,7 @@ def codegen.recurrence.plan.plan_step_or_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunked]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 867:0-922:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 893:0-948:1 -/
 def codegen.recurrence.plan.plan_chunked
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -23685,7 +22757,7 @@ def codegen.recurrence.plan.plan_chunked
                             ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunk_bwd_g_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 924:0-956:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 950:0-982:1 -/
 def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
   (decay : codegen.recurrence.DecayKind) (chunk_size : Std.U32)
   (key_dim : Std.U32) :
@@ -23728,7 +22800,7 @@ def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
         | some v2 => ok (core.result.Result.Ok v2)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 985:0-1204:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1011:0-1230:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -24098,7 +23170,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
         codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1207:0-1219:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1233:0-1245:1 -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
   Result (core.result.Result Std.U32
@@ -24121,7 +23193,7 @@ def codegen.recurrence.plan.chunk_bwd_smem_bytes
       | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1223:0-1240:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1249:0-1266:1 -/
 def codegen.recurrence.plan.chunk_bwd_tmem_cols
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   (chunk_size : Std.U32) (vb : Std.U32) :
@@ -24153,7 +23225,7 @@ def codegen.recurrence.plan.chunk_bwd_tmem_cols
       ok (core.result.Result.Ok slice)
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1242:40-1276:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1268:40-1302:1 -/
 def codegen.recurrence.plan.try_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24243,7 +23315,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1278:0-1300:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1304:0-1326:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24284,7 +23356,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_vb
               chunk_size 16#u32 1#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1306:0-1319:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1332:0-1345:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24316,7 +23388,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunk_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1322:0-1387:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1348:0-1413:1 -/
 def codegen.recurrence.plan.plan_chunk_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool) :
@@ -24792,7 +23864,7 @@ def codegen.recurrence.plan.plan_chunk_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1407:0-1513:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1433:0-1539:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_smem_layout
   (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
@@ -25837,7 +24909,7 @@ def codegen.recurrence.plan.derive_staged_step_smem_layout
                                                       })
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1517:0-1572:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1543:0-1598:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -26145,7 +25217,7 @@ def codegen.recurrence.plan.derive_staged_step_plan
                 codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1575:0-1605:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1601:0-1631:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)

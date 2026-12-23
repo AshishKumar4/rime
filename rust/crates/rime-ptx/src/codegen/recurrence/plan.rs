@@ -320,6 +320,25 @@ pub fn validate_chunked_recurrence_tiles(
         RecurrenceStage::InterChunkState => (cfg.key_dim, cfg.value_block, cfg.chunk_size),
         RecurrenceStage::ChunkOutput => (cfg.chunk_size, cfg.value_block, cfg.key_dim),
     };
+    family_tiles(cfg, tile_m, tile_n, tile_k)
+}
+
+/// Whether a stage's tile of `tile_m` key rows is products of `unit` rows its MMA takes: a chunk's state holds any
+/// number of them, and every other stage's tile is one product of 64 rows.
+fn rows_fit(stage: RecurrenceStage, tile_m: u32, unit: u32) -> bool {
+    match stage {
+        RecurrenceStage::InterChunkState => tile_m.is_multiple_of(unit),
+        RecurrenceStage::IntraChunkSolve | RecurrenceStage::ChunkOutput => tile_m == 64,
+    }
+}
+
+/// A stage's tile `tile_m × tile_n × tile_k`, where `cfg`'s family's MMA takes it in `cfg`'s dtype.
+fn family_tiles(
+    cfg: ChunkedRecurrenceConfig,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+) -> Result<(u32, u32, u32), RecurrencePlanError> {
     match cfg.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             if cfg.dtype.is_block_scaled_fp4() {
@@ -356,12 +375,11 @@ pub fn validate_chunked_recurrence_tiles(
                 256
             };
             // A chunk's state holds its key rows as m64 products, a consumer warpgroup's each.
-            let rows_ok = if matches!(cfg.stage, RecurrenceStage::InterChunkState) {
-                tile_m.is_multiple_of(64)
-            } else {
-                tile_m == 64
-            };
-            if !rows_ok || tile_n == 0 || tile_n > max_n || !tile_n.is_multiple_of(8) {
+            if !rows_fit(cfg.stage, tile_m, 64)
+                || tile_n == 0
+                || tile_n > max_n
+                || !tile_n.is_multiple_of(8)
+            {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);
             }
             if tile_k == 0 || !tile_k.is_multiple_of(wk) {
@@ -375,18 +393,38 @@ pub fn validate_chunked_recurrence_tiles(
             }
             let mk = cfg.dtype.mma_sync_k();
             // A chunk's state holds its key rows as m16 products, a warp's each.
-            let rows_ok = if matches!(cfg.stage, RecurrenceStage::InterChunkState) {
-                tile_m.is_multiple_of(16)
-            } else {
-                tile_m == 64
-            };
-            if !rows_ok || tile_n == 0 || tile_n > 128 || !tile_n.is_multiple_of(8) {
+            if !rows_fit(cfg.stage, tile_m, 16)
+                || tile_n == 0
+                || tile_n > 128
+                || !tile_n.is_multiple_of(8)
+            {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);
             }
             if tile_k == 0 || !tile_k.is_multiple_of(mk) {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);
             }
             Ok((tile_m, tile_n, tile_k))
+        }
+    }
+}
+
+/// The threads of a stage's CTA. A chunk's state is one product per row tile of its keys (`tile_m`): a consumer
+/// warpgroup's m64 on Hopper beside its producer warpgroup, a warp's m16 under `mma.sync`. Every other stage's tile is
+/// one product, which `mma.sync` takes as four warps; Blackwell's tensor memory takes any tile with one warpgroup.
+fn chunked_threads(family: NvidiaIsaFamily, stage: RecurrenceStage, tile_m: u32) -> Option<u32> {
+    let state = matches!(stage, RecurrenceStage::InterChunkState);
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let consumers = if state { tile_m / 64 } else { 1 };
+            (consumers + 1).checked_mul(128)
+        }
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => Some(128),
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            if state {
+                (tile_m / 16).checked_mul(32)
+            } else {
+                Some(128)
+            }
         }
     }
 }
@@ -531,6 +569,8 @@ pub fn derive_chunked_recurrence_resources(
     cfg: ChunkedRecurrenceConfig,
 ) -> Result<ChunkedRecurrenceResources, RecurrencePlanError> {
     let (tile_m, tile_n, tile_k) = validate_chunked_recurrence_tiles(cfg)?;
+    let threads_per_block = chunked_threads(cfg.family, cfg.stage, tile_m)
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let smem_bytes = compute_chunked_smem(cfg)?;
     let direct_pkd_gram = matches!(cfg.stage, RecurrenceStage::IntraChunkSolve)
         && matches!(cfg.decay, DecayKind::PerKeyDim);
@@ -556,20 +596,6 @@ pub fn derive_chunked_recurrence_resources(
     } else {
         0
     };
-    // A chunk's state is one product per row tile of its keys (`tile_m`): a consumer warpgroup's m64 on
-    // Hopper beside its producer warpgroup, a warp's m16 under `mma.sync`; every other stage's tile is one.
-    let row_tiles = match (cfg.family, cfg.stage) {
-        (NvidiaIsaFamily::HopperWgmmaTma, RecurrenceStage::InterChunkState) => tile_m / 64,
-        (NvidiaIsaFamily::BlackwellTcgen05Tmem, _) | (NvidiaIsaFamily::HopperWgmmaTma, _) => 1,
-        (_, RecurrenceStage::InterChunkState) => tile_m / 16,
-        _ => 4,
-    };
-    let threads_per_block = match cfg.family {
-        NvidiaIsaFamily::HopperWgmmaTma => row_tiles.checked_add(1).and_then(|wgs| wgs.checked_mul(128)),
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => Some(128),
-        _ => row_tiles.checked_mul(32),
-    }
-    .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     Ok(ChunkedRecurrenceResources {
         tile_m,
         tile_n,
