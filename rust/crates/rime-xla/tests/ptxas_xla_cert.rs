@@ -2180,7 +2180,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(64), Operand(3)],
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(4096), Operand(3)],
         },
         CertCase {
             label: "rec_chunk_output_b300_gdn_lab",
@@ -2202,7 +2202,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(64), Operand(3)],
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(4096), Operand(3)],
         },
         // 30-34. Stage 5.2 multi-hop fused GEMM / GroupedGmm epilogue C ABI certs on B300.
         CertCase {
