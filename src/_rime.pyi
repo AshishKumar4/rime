@@ -2934,6 +2934,24 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
 ) -> GeneratedKernelDict: ...
+def codegen_emit_recurrence_chunk_fwd_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int,
+    *,
+    stage: str = "wu",
+    io_dtype: str = "bf16",
+    decay: str = "per_head",
+    has_state_in: bool = False,
+    has_state_out: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    requested_chunk_size: int = 0,
+    requested_value_block: int = 0,
+) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
     *,
