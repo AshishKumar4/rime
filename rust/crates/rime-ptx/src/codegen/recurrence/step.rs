@@ -2135,6 +2135,113 @@ pub struct RecurrenceStagedStepSpec {
     /// When `true`, the gated norm rounds its normalized rows to `out_dtype` before the weight, taken in
     /// that dtype, multiplies them, the product rounded again (Mamba-2's `MambaRMSNormGated`).
     pub norm_rounded: bool,
+    /// Where the decay and the write gate come from (`StepGates`).
+    pub gates: StepGates,
+}
+
+/// Where a step's decay and write gate come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepGates {
+    /// Formed before the launch: `g`, the base-2 log decay (`F32 [rows, S, Hv]`, a key dimension's `[rows, S,
+    /// Hv, Dk]`), and `beta`, the write gate (`F32 [rows, S, Hv]`).
+    Given,
+    /// Formed in the launch from their pre-activations by the gate law (`GateLaw`): `gate` (`[rows, S, Hv]`, a
+    /// key dimension's `[rows, S, Hv, Dk]`, the tokens' dtype), `log_a` (`F32 [Hv]`), `gbias` (`F32 [Hv]`, a key
+    /// dimension's `[Hv, Dk]`) and, a sigmoid write gate's, `beta`'s pre-activation (`[rows, S, Hv]`, the tokens'
+    /// dtype).
+    Law(GateLaw),
+    /// A rated decay (Mamba-2's): `rate` (`F32 [Hv]`, at most zero) times the write gate `beta` (`F32 [rows, S,
+    /// Hv]`), the decay's log a head's.
+    Rated,
+}
+
+impl StepGates {
+    /// Whether the launch reads a `beta` operand where it writes through a gate: all but a law whose write gate
+    /// is its step.
+    pub const fn reads_beta(self) -> bool {
+        !matches!(self, StepGates::Law(GateLaw { write_step: true, .. }))
+    }
+
+    /// The kernel name's tag of the gates' form.
+    fn tag(self) -> String {
+        match self {
+            StepGates::Given => String::new(),
+            StepGates::Rated => "rated".into(),
+            StepGates::Law(law) => {
+                let mut tag = String::from("gl");
+                if let Some(bound) = law.bound_bits {
+                    tag.push_str(&format!("b{bound:08x}"));
+                }
+                if let Some((lo, hi)) = law.limit_bits {
+                    tag.push_str(&format!("l{lo:08x}{hi:08x}"));
+                }
+                if law.write_step {
+                    tag.push_str("ws");
+                }
+                tag
+            }
+        }
+    }
+}
+
+/// The gate law (Dew's `gate_law`): the log decay `-exp(log_a) softplus(gate + gbias)`, the softplus step clipped
+/// to `limit` where given (Mamba-2's), or `bound sigmoid(exp(log_a) (gate + gbias))` where bounded (Kimi's); the
+/// write gate `sigmoid(beta)`, or the step itself (Mamba-2's `dt`). The softplus is torch's, `x` past 20.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateLaw {
+    /// The bound's bits, a bounded decay's.
+    pub bound_bits: Option<u32>,
+    /// The step's limits' bits.
+    pub limit_bits: Option<(u32, u32)>,
+    /// Whether the write gate is the step.
+    pub write_step: bool,
+}
+
+/// `log2(e)`, a natural exponent's `2^(x log2 e)`.
+const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
+
+/// `ln(2)`, a base-2 logarithm's natural one.
+const LN_2_BITS: u32 = 0x3f31_7218;
+
+/// `x` past which torch's softplus is `x` itself.
+const SOFTPLUS_THRESHOLD_BITS: u32 = 0x41a0_0000;
+
+/// `value = sigmoid(value)`, `1 / (1 + exp(-value))`, through one `ex2` and one reciprocal.
+fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
+    body.push(format!("mul.f32 %f_gl, {value}, 0f{:08x};", (-std::f32::consts::LOG2_E).to_bits()));
+    body.push(format!("{ex2} %f_gl, %f_gl;"));
+    body.push("add.f32 %f_gl, %f_gl, 0f3f800000;".into());
+    body.push(format!("rcp.approx.f32 {value}, %f_gl;"));
+}
+
+/// The gate law (`GateLaw`) of the pre-activation `pre` (`gate + gbias`) at the head's rate `%f_rate` (`exp(log_a)`):
+/// the decay `exp(log decay)` into `decay`, and the softplus step into `%f_step` where the law takes one.
+fn emit_gate_law(body: &mut Vec<String>, law: GateLaw, pre: &str, decay: &str, ex2: &str) {
+    match law.bound_bits {
+        Some(bound) => {
+            body.push(format!("mul.f32 %f_step, %f_rate, {pre};"));
+            emit_sigmoid(body, "%f_step", ex2);
+            body.push(format!("mul.f32 %f_gl, %f_step, 0f{bound:08x};"));
+        }
+        None => {
+            // torch's softplus, `log(1 + exp(x))`, `x` itself past its threshold.
+            body.push(format!("mul.f32 %f_gl, {pre}, 0f{LOG2_E_BITS:08x};"));
+            body.push(format!("{ex2} %f_gl, %f_gl;"));
+            body.push("add.f32 %f_gl, %f_gl, 0f3f800000;".into());
+            body.push("lg2.approx.f32 %f_gl, %f_gl;".into());
+            body.push(format!("mul.f32 %f_step, %f_gl, 0f{LN_2_BITS:08x};"));
+            body.push(format!("setp.gt.f32 %p_gl, {pre}, 0f{SOFTPLUS_THRESHOLD_BITS:08x};"));
+            body.push(format!("selp.f32 %f_step, {pre}, %f_step, %p_gl;"));
+            if let Some((lo, hi)) = law.limit_bits {
+                body.push(format!("max.f32 %f_step, %f_step, 0f{lo:08x};"));
+                body.push(format!("min.f32 %f_step, %f_step, 0f{hi:08x};"));
+            }
+            body.push("mul.f32 %f_gl, %f_rate, %f_step;".into());
+            body.push("neg.f32 %f_gl, %f_gl;".into());
+        }
+    }
+    body.push(format!("mul.f32 %f_gl, %f_gl, 0f{LOG2_E_BITS:08x};"));
+    body.push(format!("{ex2} {decay}, %f_gl;"));
 }
 
 fn emit_shared_load_to_f32(
@@ -2442,6 +2549,10 @@ fn plan_recurrence_step_staged_internal(
     if spec.has_write_gate && !req.delta_rule {
         tags.push("wg".into());
     }
+    let gates_tag = spec.gates.tag();
+    if !gates_tag.is_empty() {
+        tags.push(gates_tag);
+    }
     if spec.readout != StagedReadout::After {
         tags.push(spec.readout.tag().into());
     }
@@ -2598,41 +2709,53 @@ fn plan_recurrence_step_staged_internal(
     });
     scalar_rules.push(ScalarParamRule::Any);
 
-    match req.decay {
-        DecayKind::None => {}
-        DecayKind::PerHead => {
-            params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [eq_b, eq_s, DimConstraint::Fixed(hv), d_any, d_any],
-                same_dtype_as_arg: None,
-            });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-        DecayKind::PerKeyDim => {
-            params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(4),
-                dims: [eq_b, eq_s, DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), d_any],
-                same_dtype_as_arg: None,
-            });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-    }
-    if reads_beta {
-        params.push(PtxParam { name: "p_beta".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    // The decay and the write gate: formed before the launch (`StepGates::Given`), or their pre-activations and
+    // the law's per-head parameters (`StepGates::Law`), or a rated decay's rate (`StepGates::Rated`).
+    let mut gate_arg = |params: &mut Vec<PtxParam>, name: &str, spec_: FormalBufferSpec| {
+        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(3),
-            dims: [eq_b, eq_s, DimConstraint::Fixed(hv), d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(spec_);
         scalar_rules.push(ScalarParamRule::Any);
+    };
+    let tokened = |mask: u32, vector: bool| FormalBufferSpec {
+        dtype_mask: mask,
+        rank: Some(if vector { 4 } else { 3 }),
+        dims: [eq_b, eq_s, DimConstraint::Fixed(hv), if vector { DimConstraint::Fixed(dk) } else { d_any }, d_any],
+        same_dtype_as_arg: None,
+    };
+    let headed = |vector: bool| FormalBufferSpec {
+        dtype_mask: f32_mask,
+        rank: Some(if vector { 2 } else { 1 }),
+        dims: [DimConstraint::Fixed(hv), if vector { DimConstraint::Fixed(dk) } else { d_any }, d_any, d_any, d_any],
+        same_dtype_as_arg: None,
+    };
+    let vector = matches!(req.decay, DecayKind::PerKeyDim);
+    // A step written through needs a write gate to be, a softplus step and one a head; a rated decay is its
+    // write gate's, a head's.
+    let contradicts = match spec.gates {
+        StepGates::Given => false,
+        StepGates::Law(law) => {
+            law.write_step && (!reads_beta || law.bound_bits.is_some() || !matches!(req.decay, DecayKind::PerHead))
+        }
+        StepGates::Rated => !reads_beta || !matches!(req.decay, DecayKind::PerHead),
+    };
+    if contradicts {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    }
+    match (spec.gates, req.decay) {
+        (_, DecayKind::None) => {}
+        (StepGates::Given, _) => gate_arg(&mut params, "p_g", tokened(f32_mask, vector)),
+        (StepGates::Law(_), _) => {
+            gate_arg(&mut params, "p_gate", tokened(io_mask, vector));
+            gate_arg(&mut params, "p_log_a", headed(false));
+            gate_arg(&mut params, "p_gbias", headed(vector));
+        }
+        (StepGates::Rated, _) => gate_arg(&mut params, "p_rate", headed(false)),
+    }
+    if reads_beta && spec.gates.reads_beta() {
+        // A law's sigmoid write gate reads its pre-activation in the tokens' dtype; a given or rated one, fp32.
+        let mask = if matches!(spec.gates, StepGates::Law(_)) { io_mask } else { f32_mask };
+        gate_arg(&mut params, "p_beta", tokened(mask, false));
     }
     if req.has_skip {
         params.push(PtxParam { name: "p_skip".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -2928,11 +3051,17 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
     body.push("ld.param.u64 %rd_sin, [p_state_in];".into());
     body.push("cvta.to.global.u64 %rd_sin, %rd_sin;".into());
-    if !matches!(req.decay, DecayKind::None) {
-        body.push("ld.param.u64 %rd_g, [p_g];".into());
-        body.push("cvta.to.global.u64 %rd_g, %rd_g;".into());
+    let gate_params: &[(&str, &str)] = match (spec.gates, req.decay) {
+        (_, DecayKind::None) => &[],
+        (StepGates::Given, _) => &[("p_g", "%rd_g")],
+        (StepGates::Law(_), _) => &[("p_gate", "%rd_g"), ("p_log_a", "%rd_log_a"), ("p_gbias", "%rd_gbias")],
+        (StepGates::Rated, _) => &[("p_rate", "%rd_rate")],
+    };
+    for (param, reg) in gate_params {
+        body.push(format!("ld.param.u64 {reg}, [{param}];"));
+        body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
     }
-    if reads_beta {
+    if reads_beta && spec.gates.reads_beta() {
         body.push("ld.param.u64 %rd_beta, [p_beta];".into());
         body.push("cvta.to.global.u64 %rd_beta, %rd_beta;".into());
     }
@@ -3069,6 +3198,29 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         }
     }
     body.push("bar.sync 0;".into());
+
+    // The head's gate constants: the law's rate `exp(log_a)` and a decay a head's bias, or a rated decay's rate.
+    if !matches!(req.decay, DecayKind::None) {
+        match spec.gates {
+            StepGates::Given => {}
+            StepGates::Law(_) => {
+                body.push("mul.wide.u32 %rd_off, %r_h, 4;".into());
+                body.push("add.u64 %rd_ptr, %rd_log_a, %rd_off;".into());
+                body.push("ld.global.f32 %f_rate, [%rd_ptr];".into());
+                body.push(format!("mul.f32 %f_rate, %f_rate, 0f{LOG2_E_BITS:08x};"));
+                body.push(format!("{ex2} %f_rate, %f_rate;"));
+                if matches!(req.decay, DecayKind::PerHead) {
+                    body.push("add.u64 %rd_ptr, %rd_gbias, %rd_off;".into());
+                    body.push("ld.global.f32 %f_gbias, [%rd_ptr];".into());
+                }
+            }
+            StepGates::Rated => {
+                body.push("mul.wide.u32 %rd_off, %r_h, 4;".into());
+                body.push("add.u64 %rd_ptr, %rd_rate, %rd_off;".into());
+                body.push("ld.global.f32 %f_rate, [%rd_ptr];".into());
+            }
+        }
+    }
 
     // 2. Rolled outer token loop: `for %r_t = 0 .. %r_S`.
     body.push("mov.u32 %r_t, 0;".into());
@@ -3297,23 +3449,64 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("bar.sync 0;".into());
     }
 
+    // The token's decay and write gate: as given, rated, or by the gate law from their pre-activations.
     body.push("mov.f32 %f_g_head, 0f3f800000;".into());
+    let law = match spec.gates {
+        StepGates::Law(law) => Some(law),
+        StepGates::Given | StepGates::Rated => None,
+    };
     if matches!(req.decay, DecayKind::PerHead) {
-        body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_g, %rd_off;".into());
-        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+        match spec.gates {
+            StepGates::Given => {
+                body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
+                body.push("add.u64 %rd_ptr, %rd_g, %rd_off;".into());
+                body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+            }
+            StepGates::Law(law) => {
+                body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {io_eb};"));
+                body.push("add.u64 %rd_ptr, %rd_g, %rd_off;".into());
+                emit_scalar_load_to_f32(&mut body, "%f_pre", "%rd_ptr", spec.io_dtype);
+                body.push("add.f32 %f_pre, %f_pre, %f_gbias;".into());
+                emit_gate_law(&mut body, law, "%f_pre", "%f_g_head", ex2);
+            }
+            StepGates::Rated => {
+                // The rate times the write gate, the decay's natural log.
+                body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
+                body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
+                body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                body.push("mul.f32 %f_tmp, %f_tmp, %f_rate;".into());
+                body.push(format!("mul.f32 %f_tmp, %f_tmp, 0f{LOG2_E_BITS:08x};"));
+                body.push(format!("{ex2} %f_g_head, %f_tmp;"));
+            }
+        }
     } else if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push(format!("mul.lo.u64 %rd_grow, %rd_rth, {dk_f32_bytes};"));
+        let g_eb = if law.is_some() { io_eb } else { 4 };
+        body.push(format!("mul.lo.u64 %rd_grow, %rd_rth, {};", dk * g_eb));
         body.push("add.u64 %rd_grow, %rd_g, %rd_grow;".into());
         body.push("mov.u32 %r_i, %r_tid;".into());
         body.push("L_STG_G:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
         body.push("@%p_done bra L_STG_GE;".into());
-        body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
+        body.push(format!("mul.wide.u32 %rd_off, %r_i, {g_eb};"));
         body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
-        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+        match law {
+            None => {
+                body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+            }
+            Some(law) => {
+                emit_scalar_load_to_f32(&mut body, "%f_pre", "%rd_ptr", spec.io_dtype);
+                // The key dimension's bias, `gbias [Hv, Dk]`.
+                body.push(format!("mul.wide.u32 %rd_off, %r_h, {};", dk * 4));
+                body.push("add.u64 %rd_ptr, %rd_gbias, %rd_off;".into());
+                body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
+                body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+                body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                body.push("add.f32 %f_pre, %f_pre, %f_tmp;".into());
+                emit_gate_law(&mut body, law, "%f_pre", "%f_tmp", ex2);
+            }
+        }
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
@@ -3324,9 +3517,21 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
     body.push("mov.f32 %f_beta, 0f3f800000;".into());
     if reads_beta {
-        body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
-        body.push("ld.global.f32 %f_beta, [%rd_ptr];".into());
+        match law {
+            // The law's step itself, Mamba-2's `dt`.
+            Some(GateLaw { write_step: true, .. }) => body.push("mov.f32 %f_beta, %f_step;".into()),
+            Some(_) => {
+                body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {io_eb};"));
+                body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
+                emit_scalar_load_to_f32(&mut body, "%f_beta", "%rd_ptr", spec.io_dtype);
+                emit_sigmoid(&mut body, "%f_beta", ex2);
+            }
+            None => {
+                body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
+                body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
+                body.push("ld.global.f32 %f_beta, [%rd_ptr];".into());
+            }
+        }
     }
     // The own write's weight `(q * own)^T ((beta k) c^T)` is `s c`, `s = sum_k (q own)_k (beta k)_k` a head's
     // one sum, the write gate scaling the key before it enters it as the write does.
@@ -3604,7 +3809,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_wqk", "%p_done", "%p_sdone", "%p_kdone", "%p_act", "%p_fin",
-                "%p_sig_zero", "%p_lane0", "%p_w0", "%p_inw",
+                "%p_sig_zero", "%p_lane0", "%p_w0", "%p_inw", "%p_gl",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -3630,7 +3835,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 "%rd_v", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_qk_off", "%rd_sin", "%rd_sin_h",
                 "%rd_sout", "%rd_sout_t", "%rd_s_off", "%rd_s_step", "%rd_g", "%rd_grow",
                 "%rd_beta", "%rd_skip", "%rd_own", "%rd_act", "%rd_z", "%rd_zrow", "%rd_ow", "%rd_out",
-                "%rd_orow", "%rd_v_off", "%rd_smem", "%rd_t", "%rd_off", "%rd_ptr",
+                "%rd_orow", "%rd_v_off", "%rd_smem", "%rd_t", "%rd_off", "%rd_ptr", "%rd_log_a", "%rd_gbias",
+                "%rd_rate",
             ],
         ),
         PtxRegDecl::named(
@@ -3639,7 +3845,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 "%f_g_head", "%f_beta", "%f_skip", "%f_tmp", "%f_tok", "%f_acc", "%f_hv", "%f_tw",
                 "%f_nh", "%f_qv", "%f_kv", "%f_vv", "%f_dec", "%f_h", "%f_y0", "%f_y1", "%f_vh",
                 "%f_corr", "%f_wr", "%f_sq", "%f_inv", "%f_zv", "%f_ow", "%f_sig_tmp",
-                "%f_one_m_sig", "%f_shfl", "%f_wacc", "%f_own",
+                "%f_one_m_sig", "%f_shfl", "%f_wacc", "%f_own", "%f_pre", "%f_gl", "%f_step", "%f_rate",
+                "%f_gbias",
             ],
         ),
     ];
@@ -3724,6 +3931,7 @@ mod staged_tests {
             has_own: false,
             gate_activation: GateActivation::Silu,
             norm_rounded: false,
+            gates: StepGates::Given,
         };
         let kern = emit_recurrence_step_staged_ptx(spec).unwrap();
 
@@ -3960,6 +4168,7 @@ mod staged_tests {
             has_own: false,
             gate_activation: GateActivation::Silu,
             norm_rounded: false,
+            gates: StepGates::Given,
         };
         let verify = RecurrenceStagedStepSpec { last_only: true, ..every };
         let fold = RecurrenceStagedStepSpec { last_only: true, has_output: false, has_gated_rmsnorm: false, ..every };
@@ -4040,11 +4249,34 @@ mod staged_tests {
         state: Vec<f32>,
         log_g: Vec<f32>,
         beta: Vec<f32>,
+        /// The gates' pre-activations a law reads (`StepGates::Law`), each in the dtype its operand takes, and a
+        /// rated decay's rate; `log_g` and `beta` the host's law of them.
+        gate: Vec<f32>,
+        log_a: Vec<f32>,
+        gbias: Vec<f32>,
+        beta_raw: Vec<f32>,
+        rate: Vec<f32>,
         skip: Vec<f32>,
         own: Vec<f32>,
         active: Vec<i32>,
         z: Vec<f32>,
         weight: Vec<f32>,
+    }
+
+    /// The gate law of `pre` at `rate` on the host: `(base-2 log decay, the softplus step)`.
+    fn host_law(law: GateLaw, pre: f32, rate: f32) -> (f32, f32) {
+        let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let (log_decay, step) = match law.bound_bits {
+            Some(bound) => (f32::from_bits(bound) * sigmoid(rate * pre), 0.0),
+            None => {
+                let mut step = if pre > 20.0 { pre } else { pre.exp().ln_1p() };
+                if let Some((lo, hi)) = law.limit_bits {
+                    step = step.clamp(f32::from_bits(lo), f32::from_bits(hi));
+                }
+                (-rate * step, step)
+            }
+        };
+        (log_decay * std::f32::consts::LOG2_E, step)
     }
 
     fn held_in(dtype: ReductionIoDType, x: f32) -> f32 {
@@ -4094,6 +4326,38 @@ mod staged_tests {
                 ]
             };
             let decay_width = if matches!(req.decay, DecayKind::PerKeyDim) { dk } else { 1 };
+            let gated = |v: Vec<f32>| v.into_iter().map(|x| held_in(spec.io_dtype, x)).collect::<Vec<_>>();
+            let gate = gated(pattern(rows * steps * hv * decay_width, 3, 7, 0.4));
+            let log_a: Vec<f32> = (0..hv).map(|h| -0.5 + 0.3 * h as f32).collect();
+            let gbias: Vec<f32> = (0..hv * decay_width).map(|i| 0.1 * ((i % 4) as f32) - 0.15).collect();
+            let beta_raw = gated(pattern(rows * steps * hv, 5, 9, 0.5));
+            let rate: Vec<f32> = (0..hv).map(|h| -0.1 - 0.15 * h as f32).collect();
+            let mut log_g: Vec<f32> = (0..rows * steps * hv * decay_width).map(|i| -0.2 * ((i % 5) as f32 + 1.0)).collect();
+            let mut beta: Vec<f32> = (0..rows * steps * hv).map(|i| 0.2 + 0.15 * ((i % 4) as f32)).collect();
+            match spec.gates {
+                StepGates::Given => {}
+                StepGates::Rated => {
+                    for (at, g) in log_g.iter_mut().enumerate() {
+                        *g = rate[at % hv] * beta[at] * std::f32::consts::LOG2_E;
+                    }
+                }
+                StepGates::Law(law) => {
+                    for (at, g) in log_g.iter_mut().enumerate() {
+                        let (token_head, i) = (at / decay_width, at % decay_width);
+                        let h = token_head % hv;
+                        let (log_decay, step) =
+                            host_law(law, gate[at] + gbias[h * decay_width + i], log_a[h].exp());
+                        *g = log_decay;
+                        if i == 0 {
+                            beta[token_head] = if law.write_step {
+                                step
+                            } else {
+                                1.0 / (1.0 + (-beta_raw[token_head]).exp())
+                            };
+                        }
+                    }
+                }
+            }
             Self {
                 spec,
                 rows,
@@ -4103,8 +4367,13 @@ mod staged_tests {
                 taps: pattern(total_c * kw.max(1), 11, 9, 0.15).into_iter().map(|x| held_in(spec.taps_dtype, x)).collect(),
                 cbias: pattern(total_c, 1, 7, 0.05).into_iter().map(|x| held_in(spec.cbias_dtype, x)).collect(),
                 state: pattern(rows * hv * dk * dv, 13, 17, 0.05).into_iter().map(|x| held_in(spec.state_dtype, x)).collect(),
-                log_g: (0..rows * steps * hv * decay_width).map(|i| -0.2 * ((i % 5) as f32 + 1.0)).collect(),
-                beta: (0..rows * steps * hv).map(|i| 0.2 + 0.15 * ((i % 4) as f32)).collect(),
+                log_g,
+                beta,
+                gate,
+                log_a,
+                gbias,
+                beta_raw,
+                rate,
                 skip: (0..hv).map(|h| 0.5 - 0.25 * h as f32).collect(),
                 own: (0..hv * dk).map(|i| 0.3 * ((i % 3) as f32) - 0.2).collect(),
                 active: (0..rows * steps).map(|i| i32::from(i % 3 != 2)).collect(),
@@ -4292,10 +4561,25 @@ mod staged_tests {
             }
             operand("p_state_in", bytes_of(spec.state_dtype, &self.state));
             if !matches!(req.decay, DecayKind::None) {
-                operand("p_g", f32_bytes(&self.log_g));
+                match spec.gates {
+                    StepGates::Given => {
+                        operand("p_g", f32_bytes(&self.log_g));
+                    }
+                    StepGates::Law(_) => {
+                        operand("p_gate", bytes_of(spec.io_dtype, &self.gate));
+                        operand("p_log_a", f32_bytes(&self.log_a));
+                        operand("p_gbias", f32_bytes(&self.gbias));
+                    }
+                    StepGates::Rated => {
+                        operand("p_rate", f32_bytes(&self.rate));
+                    }
+                }
             }
-            if req.delta_rule || spec.has_write_gate {
-                operand("p_beta", f32_bytes(&self.beta));
+            if (req.delta_rule || spec.has_write_gate) && spec.gates.reads_beta() {
+                match spec.gates {
+                    StepGates::Law(_) => operand("p_beta", bytes_of(spec.io_dtype, &self.beta_raw)),
+                    StepGates::Given | StepGates::Rated => operand("p_beta", f32_bytes(&self.beta)),
+                };
             }
             if req.has_skip {
                 operand("p_skip", f32_bytes(&self.skip));
@@ -4372,6 +4656,7 @@ mod staged_tests {
             has_own: false,
             gate_activation: GateActivation::Silu,
             norm_rounded: false,
+            gates: StepGates::Given,
         }
     }
 
@@ -4392,6 +4677,22 @@ mod staged_tests {
             spec.gate_first = true;
             spec.norm_rounded = true;
             spec.norm_eps_bits = 1e-5f32.to_bits();
+            // Its gates formed in the launch: the softplus step clipped to its limit, the step its write gate.
+            spec.gates = StepGates::Law(GateLaw {
+                bound_bits: None,
+                limit_bits: Some((0.3f32.to_bits(), 1.2f32.to_bits())),
+                write_step: true,
+            });
+            spec
+        };
+        let gdn = {
+            // The gated delta rule (Qwen3.5's): its conv, its gates formed in the launch from the gate's and the
+            // write's pre-activations, its l2 norms and its silu-gated norm.
+            let mut spec = staged_spec(Bf16, F32, DecayKind::PerHead, true, (4, 2, 8, 8, 4));
+            spec.req.has_silu = true;
+            spec.qk_l2norm = true;
+            spec.has_gated_rmsnorm = true;
+            spec.gates = StepGates::Law(GateLaw { bound_bits: None, limit_bits: None, write_step: false });
             spec
         };
         let rwkv6 = {
@@ -4412,6 +4713,8 @@ mod staged_tests {
             spec.has_gated_rmsnorm = true;
             spec.gate_activation = GateActivation::Sigmoid;
             spec.has_active = true;
+            // Its bounded decay a key dimension's, formed in the launch.
+            spec.gates = StepGates::Law(GateLaw { bound_bits: Some((-5.0f32).to_bits()), limit_bits: None, write_step: false });
             spec
         };
         let mamba3 = {
@@ -4421,9 +4724,11 @@ mod staged_tests {
             spec.has_write_gate = true;
             spec.has_active = true;
             spec.out_dtype = F32;
+            // A rated decay, the rate times the write gate, formed in the launch.
+            spec.gates = StepGates::Rated;
             spec
         };
-        for (name, spec) in [("mamba2", mamba2), ("rwkv6", rwkv6), ("kimi", kimi), ("mamba3", mamba3)] {
+        for (name, spec) in [("mamba2", mamba2), ("gdn", gdn), ("rwkv6", rwkv6), ("kimi", kimi), ("mamba3", mamba3)] {
             let staged = Staged::new(spec, 2, 3);
             let (want_out, want_states) = staged.reference();
             let (got_out, got_states) = staged.run();
@@ -4490,6 +4795,7 @@ mod staged_tests {
             has_own: false,
             gate_activation: GateActivation::Silu,
             norm_rounded: false,
+            gates: StepGates::Given,
         };
         let zkern_no_norm = emit_recurrence_step_staged_ptx(zspec_no_norm).unwrap();
         let res = run_ptx_grid(
