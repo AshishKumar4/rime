@@ -2099,30 +2099,46 @@ pub fn parse_ptx_body<T: AsRef<str>>(items: &[T]) -> Result<Vec<PtxStmt>, String
     Ok(stmts)
 }
 
-/// A kernel body: its typed statements, or the first emitted statement that is not one.
+/// A kernel body: its typed statements, or the first emitted statement that is not one, and the rings its engines
+/// printed in it (`sync_check`), which `certify_kernel` checks against the kernel's ABI.
 ///
 /// Emitters assemble text and convert it here; the defect travels with the kernel so that
 /// `certify_kernel` reports it as the codegen defect it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PtxBody(Result<Vec<PtxStmt>, String>);
+pub struct PtxBody(Result<Vec<PtxStmt>, String>, Vec<crate::codegen::sync_check::Ring>);
 
 impl PtxBody {
+    /// A body refused for `defect`, which travels with the kernel as a parse defect does.
+    pub(crate) fn refused(defect: String) -> Self {
+        Self(Err(defect), Vec::new())
+    }
+
+    /// This body, holding the `rings` it was checked against.
+    pub(crate) fn with_rings(self, rings: &[crate::codegen::sync_check::Ring]) -> Self {
+        Self(self.0, rings.to_vec())
+    }
+
     pub fn stmts(&self) -> Result<&[PtxStmt], String> {
         match &self.0 {
             Ok(stmts) => Ok(stmts),
             Err(defect) => Err(defect.clone()),
         }
     }
+
+    /// The rings its engines printed in it.
+    pub(crate) fn rings(&self) -> &[crate::codegen::sync_check::Ring] {
+        &self.1
+    }
 }
 
 impl From<Vec<String>> for PtxBody {
     fn from(text: Vec<String>) -> Self {
-        Self(parse_ptx_body(&text))
+        Self(parse_ptx_body(&text), Vec::new())
     }
 }
 
 impl From<Vec<PtxStmt>> for PtxBody {
     fn from(stmts: Vec<PtxStmt>) -> Self {
-        Self(Ok(stmts))
+        Self(Ok(stmts), Vec::new())
     }
 }

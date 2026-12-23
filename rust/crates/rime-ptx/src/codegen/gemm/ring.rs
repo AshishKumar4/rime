@@ -47,6 +47,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::sync_check::{CONSUMERS, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
@@ -96,44 +97,37 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
     derive_drain_chunk_cols_capped(tile_n, 32)
 }
 
-/// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage ring K-loop shared by Ampere/Ada
-/// `cp.async`, SM120 TMA, and hybrid `cp.async` A + TMA W `mma.sync` dense and grouped kernels.
+/// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage `cp.async` ring K-loop (Ampere/Ada and skinny
+/// `mxfp8_w` `mma.sync` dense and grouped kernels): its counters restart a tile, its prologue fills every slot (a
+/// group committed on each even past the launch's steps), and each step waits for all but `S - 1` groups, multiplies,
+/// releases its slot (`emit_slot_release`) and refills it `S` steps ahead; a ring of one slot issues, waits for every
+/// group and multiplies each step.
 ///
-/// Precondition: caller initializes consumer `(%r_stage, %r_par)` and producer `%r_pstage` once
-/// before the tile loop (carrying ring state globally across persistent tiles, so multi-tile TMA
-/// mbarrier parities never drift or require per-tile re-init).
+/// Precondition: a ring of one slot needs `(%r_stage, %r_par)` started before the tile loop.
 ///
-/// Scratch registers used beyond caller's `(%r_stage, %r_par, %r_pstage, %r_kidx, %r_sbase,
-/// %r_boff, %r_fbar)`: `%r_pk`, `%r_plim`, `%r_psbase`, `%r_pbar`, `%p_pref`, `%p_kdone`,
-/// `%p_wait`, `%p_wrap`.
-#[allow(clippy::too_many_arguments)]
+/// Scratch registers used beyond `(%r_stage, %r_par, %r_pstage, %r_kidx, %r_sbase)`: `%r_pk`, `%r_psbase`,
+/// `%p_pref`, `%p_kdone`, `%p_wrap`. `emit_issue_stage` is given the step, the slot's base, the barrier register
+/// (`%r_pbar`, which a `cp.async` ring never sets) and its tag.
 pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body: &mut Vec<String>,
     stages: u32,
-    uses_cp_async: bool,
-    uses_tma: bool,
-    bars_reg: &str,
     stage_stride: u32,
     (kt_reg, steps): (&str, Option<u32>),
     tag: &str,
     mut emit_issue_stage: FIssue,
     mut emit_compute_stage: FCompute,
-) where
+) -> RingSkeleton
+where
     FIssue: FnMut(&mut Vec<String>, &str, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
     // A ring as deep as the launch's steps where they are known (`steps`, a depth its ABI pins): slots past them would
     // only hold the empty groups the waits count, so each wait drains more than the step it reads.
     let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
-    let prefetch_depth = stages.saturating_sub(1);
     // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
-    let refills = |issued: u32| steps.is_none_or(|kt| kt > issued);
-
-    if uses_cp_async && !uses_tma && prefetch_depth > 0 {
-        // Pure `cp.async` ring (Ampere/Ada, skinny `mxfp8_w`): reset stage indices per tile so
-        // tile `t+1` refills slot `0` freed by tile `t`, prefill all `stages` slots (emitting
-        // `cp.async.commit_group` on every slot even past `kt`), and always drain strictly
-        // `stages - 1` pending groups (zero `wait_group 0` stalls or cross-stage `NeededWaits`).
+    let refills = steps.is_none_or(|kt| kt > stages);
+    let ring = RingSkeleton { tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills };
+    if stages > 1 {
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_pstage, 0;".into());
         body.push("mov.u32 %r_pk, 0;".into());
@@ -156,11 +150,11 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {kt_reg};"));
         body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push(format!("cp.async.wait_group {prefetch_depth};"));
+        body.push(format!("cp.async.wait_group {};", stages - 1));
         body.push("bar.sync 0;".into());
         emit_compute_stage(body, "%r_kidx", "%r_sbase");
         emit_slot_release(body, false);
-        if refills(stages) {
+        if refills {
             body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
             body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
             body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
@@ -174,99 +168,20 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push(format!("bra L_K_LOOP_{tag};"));
         body.push(format!("L_K_DONE_{tag}:"));
-        return;
+        return ring;
     }
-
-    if prefetch_depth > 0 {
-        // 1. Prologue: prefetch `min(kt, stages - 1)` K-tiles into consecutive empty ring slots.
-        body.push("mov.u32 %r_pk, 0;".into());
-        body.push(format!("min.u32 %r_plim, {kt_reg}, {prefetch_depth};"));
-        body.push(format!("L_PRE_{tag}:"));
-        body.push("setp.ge.u32 %p_kdone, %r_pk, %r_plim;".into());
-        body.push(format!("@%p_kdone bra L_PRE_DONE_{tag};"));
-        body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
-        if uses_tma {
-            body.push("shl.b32 %r_boff, %r_pstage, 3;".into());
-            body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
-        }
-        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_P"));
-        if uses_cp_async {
-            body.push("cp.async.commit_group;".into());
-        }
-        body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
-        body.push("add.u32 %r_pk, %r_pk, 1;".into());
-        body.push(format!("bra L_PRE_{tag};"));
-        body.push(format!("L_PRE_DONE_{tag}:"));
-    }
-
-    // 2. Steady-state ring loop: issue `k + (stages - 1)` into the free slot, wait on `k`, compute
-    //    `mma.sync`, release `k` with `emit_slot_release` (generic proxy fence + bar.sync 0).
     body.push("mov.u32 %r_kidx, 0;".into());
     body.push(format!("L_K_LOOP_{tag}:"));
     body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {kt_reg};"));
     body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
-
-    if prefetch_depth > 0 {
-        body.push(format!("add.u32 %r_pk, %r_kidx, {prefetch_depth};"));
-        body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
-        if refills(prefetch_depth) {
-            body.push(format!("@!%p_pref bra L_NO_PREF_{tag};"));
-            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
-            if uses_tma {
-                body.push("shl.b32 %r_boff, %r_pstage, 3;".into());
-                body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
-            }
-            emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
-            if uses_cp_async {
-                body.push("cp.async.commit_group;".into());
-            }
-            body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
-            body.push(format!("L_NO_PREF_{tag}:"));
-        }
-    } else {
-        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
-        if uses_tma {
-            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-            body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
-        }
-        emit_issue_stage(body, "%r_kidx", "%r_psbase", "%r_pbar", &format!("{tag}_S"));
-        if uses_cp_async {
-            body.push("cp.async.commit_group;".into());
-        }
-    }
-
+    body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
+    emit_issue_stage(body, "%r_kidx", "%r_psbase", "%r_pbar", &format!("{tag}_S"));
+    body.push("cp.async.commit_group;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    if uses_cp_async {
-        if prefetch_depth > 0 {
-            body.push(format!("@!%p_pref bra L_WAIT0_{tag};"));
-            body.push(format!("cp.async.wait_group {prefetch_depth};"));
-            body.push(format!("bra L_WAIT_DONE_{tag};"));
-            body.push(format!("L_WAIT0_{tag}:"));
-            body.push("cp.async.wait_group 0;".into());
-            body.push(format!("L_WAIT_DONE_{tag}:"));
-        } else {
-            body.push("cp.async.wait_group 0;".into());
-        }
-        body.push("bar.sync 0;".into());
-    }
-    if uses_tma {
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push(format!("add.u32 %r_fbar, {bars_reg}, %r_boff;"));
-        body.push(format!("L_SPIN_{tag}:"));
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;"
-                .into(),
-        );
-        body.push(format!("@!%p_wait bra L_SPIN_{tag};"));
-    }
-
+    body.push("cp.async.wait_group 0;".into());
+    body.push("bar.sync 0;".into());
     emit_compute_stage(body, "%r_kidx", "%r_sbase");
-    emit_slot_release(body, uses_tma);
-
+    emit_slot_release(body, false);
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -274,6 +189,143 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
     body.push(format!("bra L_K_LOOP_{tag};"));
     body.push(format!("L_K_DONE_{tag}:"));
+    ring
+}
+
+/// Mode C: a warp-specialized mbarrier ring, copying warps beside multiplying ones (`sm_80`'s `cp.async` copiers or
+/// `sm_120a`'s TMA producer and gathered-`A` stagers): `stages` slots `stride` bytes apart from `%r_smem`, each with
+/// its full barrier among the 8-byte mbarriers from `full` (complete once its stage is written) and its empty one from
+/// `empty` (the consumers' arrival frees it). Each side walks the launch's K steps (`%r_kt`) with its own `%r_stage` and
+/// `%r_par`, which start at zero before its walk ([`WsRing::start`]), waiting with `wait` (`try_wait.parity`, or
+/// Ampere's `test_wait`) and arriving with `arrive`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WsRing<'a> {
+    pub stages: u32,
+    pub stride: u32,
+    pub full: &'a str,
+    pub empty: &'a str,
+    pub wait: &'a str,
+    pub arrive: &'a str,
+}
+
+/// How a producer's stage completes its slot's full barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrival<'a> {
+    /// Its TMA loads complete the `u32` bytes of transactions its one producing thread expects of the barrier first.
+    Transactions(u32),
+    /// Its threads' `cp.async` copies each arrive once they land (the spelling given, `.noinc`), then each thread does.
+    Copies(&'a str),
+}
+
+impl WsRing<'_> {
+    /// The side's counters at the start of its walk: slot 0, phase 0.
+    pub(crate) fn start(body: &mut Vec<String>) {
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_par, 0;".into());
+    }
+
+    /// One step along the ring: the next slot, and the next phase where the slots wrap.
+    fn step(&self, body: &mut Vec<String>) {
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", self.stages));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+    }
+
+    /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
+    /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
+    /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
+    /// thread 0's arrival on its empty barrier.
+    pub(crate) fn consume<F: FnOnce(&mut Vec<String>, &str, &str)>(
+        &self,
+        body: &mut Vec<String>,
+        async_writes: bool,
+        compute: F,
+    ) -> Ring {
+        let (id, threads) = CONSUMERS;
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_WS_CK:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_WS_CK_DONE;".into());
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
+        body.push("L_WS_SPIN_F:".into());
+        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
+        body.push("@!%p_wait bra L_WS_SPIN_F;".into());
+        compute(body, "%r_kidx", "%r_sbase");
+        if async_writes {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push(format!("bar.sync {id}, {threads};"));
+        body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.empty));
+        body.push(format!("{} [%r_fbar];", self.arrive));
+        body.push("L_WS_SKIP_E:".into());
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_WS_CK;".into());
+        body.push("L_WS_CK_DONE:".into());
+        self.side(WsRole::Consumer { async_writes })
+    }
+
+    fn side(&self, role: WsRole) -> Ring {
+        Ring::WarpSpecialized(WsSide {
+            stages: self.stages,
+            stride: self.stride,
+            full: self.full.into(),
+            empty: self.empty.into(),
+            wait: self.wait.into(),
+            arrive: self.arrive.into(),
+            role,
+        })
+    }
+
+    /// A producer's walk of the K steps (loop `k_loop`, leaving to `done`): each step waits for its slot's empty
+    /// barrier at the phase before the consumers' (its first lap passes at once), then `issue`s its stage into the slot
+    /// (given the step's index, the slot's base and the barrier register, `%r_kidx`, `%r_psbase`, `%r_pbar`; for
+    /// `Transactions` the slot's full barrier, which the loads complete, for `Copies` still its empty one), and
+    /// completes the slot's full barrier as `arrival` does. `role` names its spin (`L_<role>_SPIN_E`).
+    pub(crate) fn produce<F: FnOnce(&mut Vec<String>, &str, &str, &str)>(
+        &self,
+        body: &mut Vec<String>,
+        (role, k_loop, done): (&str, &str, &str),
+        arrival: Arrival<'_>,
+        issue: F,
+    ) -> Ring {
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push(format!("{k_loop}:"));
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push(format!("@%p_kdone bra {done};"));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.empty));
+        body.push("xor.b32 %r_epar, %r_par, 1;".into());
+        body.push(format!("L_{role}_SPIN_E:"));
+        body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
+        body.push(format!("@!%p_wait bra L_{role}_SPIN_E;"));
+        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {}, %r_smem;", self.stride));
+        match arrival {
+            Arrival::Transactions(bytes) => {
+                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
+                body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
+                issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
+            }
+            Arrival::Copies(copies_arrive) => {
+                issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
+                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
+                body.push(format!("{copies_arrive} [%r_pbar];"));
+                body.push(format!("{} [%r_pbar];", self.arrive));
+            }
+        }
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push(format!("bra {k_loop};"));
+        let arrival = match arrival {
+            Arrival::Transactions(bytes) => OwnedArrival::Transactions(bytes),
+            Arrival::Copies(spelling) => OwnedArrival::Copies(spelling.into()),
+        };
+        self.side(WsRole::Producer { role: role.into(), k_loop: k_loop.into(), done: done.into(), arrival })
+    }
 }
 
 /// Emits coalesced 16-byte `st.global.v4` stores (or 8-byte `st.global.v2.b32` for 8-col `F8E4M3`,

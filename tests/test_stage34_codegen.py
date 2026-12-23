@@ -975,11 +975,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         output_dtype="f32", input_tiled_scales=True,
     )
     assert tgmm_nv_ow["zeroed_ret_indices"] == []
-    # Grouped gmm and tgmm still reject unsupported step_scales_1x128 cleanly.
-    with pytest.raises(ValueError):
-        rime.codegen_emit_grouped_gmm_ptx(
-            "sm_100a", 128, 128, 256, 4, dtype="f8e4m3", scale_mode="step_scales_1x128"
-        )
+    # Grouped gmm emits blockwise-FP8 step_scales_1x128 on Blackwell tcgen05;
+    # grouped tgmm still rejects step_scales_1x128 on tcgen05 cleanly.
+    gmm_step = rime.codegen_emit_grouped_gmm_ptx(
+        "sm_100a", 128, 128, 256, 4, dtype="f8e4m3", scale_mode="step_scales_1x128"
+    )
+    assert "tcgen05.mma" in gmm_step["ptx_text"]
     with pytest.raises(ValueError):
         rime.codegen_emit_grouped_tgmm_ptx(
             "sm_100a", 128, 128, 256, 4, dtype="f8e4m3", scale_mode="step_scales_1x128"
@@ -1038,10 +1039,16 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
 
 
 def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
-    # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128).
+    # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128);
+    # split decode refuses sinks (sinks fold at merge).
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch(
+            "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+            mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+        )
     plan_dec = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
-        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
     )
     assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
     assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16

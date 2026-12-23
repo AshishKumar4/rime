@@ -996,6 +996,9 @@ fn attention_takes_its_whole_surface() {
         // the queries alone on `[BH, S, D]`.
         let cotangent_host = filled(b * h * sq * call.value_width, 7);
         let (along, [dq, dk, dv], dlogit) = reference.backward([&q_wide, &k_wide], (&weights, &out), &wide(&cotangent_host));
+        // The call of a separable bias is deterministic: its CTAs take turns at `dQ` and its queries' terms, its warps
+        // add each key's term in their order, and every gradient is the same bits launch after launch.
+        let deterministic = bias.bias == Bias::Separable;
         let surface = AttentionSurface {
             layout,
             spans: Some(spans_form),
@@ -1005,13 +1008,14 @@ fn attention_takes_its_whole_surface() {
             bias_grads: true,
             fill: fill.is_some(),
             dropout: form,
+            deterministic,
             ..AttentionSurface::default()
         };
         let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
         // `D` alone by the backward's own products (a delta call on the backward's layout: `O` in `D`'s place and the
         // other terms, here none, in `dQ`'s zeros', which `D` adds into), against the reference's.
-        let delta_surface = AttentionSurface { delta: true, dq_only: true, bias_grads: false, ..surface };
+        let delta_surface = AttentionSurface { delta: true, dq_only: true, bias_grads: false, deterministic: false, ..surface };
         let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
         let along_got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
         let mut delta_args = vec![q.clone(), k.clone()];
@@ -1029,32 +1033,50 @@ fn attention_takes_its_whole_surface() {
         assert_near(&format!("{what} D"), &values(&mut stream, &along_got), &along, 1e-2);
         let along = along_got;
         let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
-        let dq_got = zeros(&mut stream, &call.dims(h, sq, call.width));
-        let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| zeros(&mut stream, &sizes(dims))).collect();
-        let mut args = vec![q.clone(), k.clone()];
-        if !values_in_key {
-            args.push(v.clone());
+        // A deterministic call's launches, two of them, give the same bits.
+        let mut runs: Vec<Vec<Vec<f32>>> = Vec::new();
+        for _ in 0..if deterministic { 2 } else { 1 } {
+            let dq_got = zeros(&mut stream, &call.dims(h, sq, call.width));
+            let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| zeros(&mut stream, &sizes(dims))).collect();
+            let mut args = vec![q.clone(), k.clone()];
+            if !values_in_key {
+                args.push(v.clone());
+            }
+            args.extend([d_out.clone(), lse.clone()]);
+            args.extend(fill.map(|_| lse_tail.clone()));
+            args.extend([along.clone(), dq_got.clone()]);
+            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros.
+            let counters: Vec<Tensor> = if deterministic {
+                [call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()).collect()
+            } else {
+                Vec::new()
+            };
+            args.extend(counters.iter().cloned());
+            args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+            args.extend(bias.operands(&gpu, &mut stream));
+            args.extend(drop_operands(&mut stream));
+            args.extend(dbias.iter().cloned());
+            let arg_refs: Vec<&Tensor> = args.iter().collect();
+            let mut gots = vec![dq_got];
+            if bshd {
+                gots.push(zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.width)));
+                gots.push(zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.value_width)));
+            }
+            let rets: Vec<&Tensor> = gots.iter().chain(&counters).chain(&dbias).collect();
+            stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+            runs.push(gots.iter().chain(&dbias).map(|got| values(&mut stream, got)).collect());
         }
-        args.extend([d_out, lse]);
-        args.extend(fill.map(|_| lse_tail));
-        args.extend([along, dq_got.clone()]);
-        args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
-        args.extend(bias.operands(&gpu, &mut stream));
-        args.extend(drop_operands(&mut stream));
-        args.extend(dbias.iter().cloned());
-        let arg_refs: Vec<&Tensor> = args.iter().collect();
-        let mut wants = vec![("dq", dq_got, dq)];
+        let mut wants = vec![("dq".to_string(), dq)];
         if bshd {
-            wants.push(("dk", zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.width)), dk));
-            wants.push(("dv", zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.value_width)), dv));
+            wants.extend([("dk".to_string(), dk), ("dv".to_string(), dv)]);
         }
-        let rets: Vec<&Tensor> = wants.iter().map(|(_, got, _)| got).chain(&dbias).collect();
-        stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
-        let mut checks: Vec<(String, Tensor, Vec<f64>)> = wants.into_iter().map(|(name, got, want)| (name.into(), got, want)).collect();
-        let grads = bias.grads(call, &dlogit).into_iter().zip(dbias).enumerate();
-        checks.extend(grads.map(|(i, (want, got))| (format!("dbias{i}"), got, want)));
-        for (name, got, want) in checks {
-            assert_near(&format!("{what} backward {name}"), &values(&mut stream, &got), &want, 0.02);
+        wants.extend(bias.grads(call, &dlogit).into_iter().enumerate().map(|(i, want)| (format!("dbias{i}"), want)));
+        for (at, (name, want)) in wants.iter().enumerate() {
+            assert_near(&format!("{what} backward {name}"), &runs[0][at], want, 0.02);
+            if let Some(again) = runs.get(1) {
+                let same = runs[0][at].iter().zip(&again[at]).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{what}: a deterministic call's {name} differs between launches");
+            }
         }
     }
 }

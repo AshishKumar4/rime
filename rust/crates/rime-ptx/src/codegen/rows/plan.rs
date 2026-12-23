@@ -358,6 +358,8 @@ pub const BLOCK_QUANT_DUAL_SMEM_BYTES: u32 = 4352;
 /// SMEM workspace for `O(V)` 3-pass 11/11/10-bit SMEM radix-select Top-K
 /// (`2048 × 4` histogram + `128` warp prefix + `32` broadcast state = `8,352` B, 128B-aligned = `8,448` B).
 pub const TOPK_RADIX_WORKSPACE_BYTES: u32 = 8448;
+/// Minimum per-thread register budget for the 3-pass SMEM radix-select Top-K kernel (`scan.rs`).
+pub const TOPK_RADIX_REGISTERS: u32 = 80;
 
 /// Complete specification for warp-native block-scaled quantization (row-major, transposed,
 /// dual-orientation single-read MXFP8, 3D `[B, R, D]` batching, `live` row masking, in-register
@@ -687,9 +689,15 @@ pub const fn derive_sinkhorn_plan(
     };
     let per_thread_floats = base_floats + kept_checkpoints * hh;
     let smem_bytes = threads * per_thread_floats * 4;
+    let live_regs = if working_in_regs {
+        work_floats + ROW_CONTROL_REGISTERS
+    } else {
+        ROW_CONTROL_REGISTERS
+    };
     let fits_two = smem_bytes <= facts.max_smem_bytes / 2
         && threads <= 512
-        && threads * 2 <= facts.resident_threads;
+        && threads * 2 <= facts.resident_threads
+        && live_regs <= facts.block_registers / (threads * 2);
     let min_cta_per_sm = if fits_two { 2u32 } else { 1u32 };
     Ok(SinkhornPlan {
         threads_per_block: threads,
@@ -1407,6 +1415,9 @@ const fn validate_topk_radix_plan(
             Ok(p) => p,
             Err(e) => return Err(e),
         };
+        if facts.block_registers / plan.threads_per_block < TOPK_RADIX_REGISTERS {
+            return Err(RowSpecError::ThreadsExceedHardwareLimit);
+        }
         let extra = TOPK_RADIX_WORKSPACE_BYTES;
         let total = match plan.reduce_scratch_bytes.checked_add(extra) {
             Some(v) => v,
@@ -1417,7 +1428,8 @@ const fn validate_topk_radix_plan(
         } else {
             let fits_two = total <= facts.max_smem_bytes / 2
                 && plan.threads_per_block <= 512
-                && plan.threads_per_block * 2 <= facts.resident_threads;
+                && plan.threads_per_block * 2 <= facts.resident_threads
+                && TOPK_RADIX_REGISTERS <= facts.block_registers / (plan.threads_per_block * 2);
             Ok(RowLaunchPlan {
                 stage_smem_bytes: extra,
                 total_smem_bytes: total,
