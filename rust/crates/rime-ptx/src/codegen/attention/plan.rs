@@ -14,8 +14,6 @@ use crate::codegen::legalize::{
 };
 use rime_facts::work::split_parts;
 
-/// Maximum attention pipeline ring stages.
-pub const ATTENTION_MAX_STAGES: u32 = 4;
 /// CUDA maximum `grid.y` / `grid.z` launch extent (`65,535`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65_535;
 /// CUDA maximum `grid.x` launch extent (`2^31 - 1`).
@@ -137,6 +135,8 @@ pub struct PrefillTileConfig {
     pub one_tile: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
+    /// Backward: whether the CTA makes the queries' gradient. A delta call (`D` alone) makes no gradient.
+    pub query_grads: bool,
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
@@ -319,81 +319,6 @@ pub fn derive_decode_gqa_group_tile(
     }
 }
 
-/// Computes exact SMEM and TMEM resources for tensor-core GQA-packed KV-once FlashDecoding
-/// (`gqa_ratio >= 8`, `head_dim == value_dim`, `Bf16`/`F16`, `seq_q == 1`, `tile_m = 64`).
-#[allow(clippy::question_mark, clippy::manual_range_contains)] fn try_decode_tensor_core(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    block_kv: u32,
-    stages: u32,
-) -> Option<(u32, u32, u32)> {
-    if gqa_ratio < 8
-        || req.seq_q != 1
-        || req.head_dim != req.value_dim
-        || !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
-        || req.head_dim < 16
-        || req.head_dim > 256
-        || !req.head_dim.is_multiple_of(16)
-        || block_kv < 16
-        || block_kv > 128
-        || !block_kv.is_multiple_of(16)
-    {
-        return None;
-    }
-    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let q_bytes = match checked_aligned_tile_bytes(req.dtype, 64 * req.head_dim) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2 * stages) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let p_bytes = if is_blackwell_dc {
-        match checked_aligned_tile_bytes(req.dtype, 64 * block_kv) {
-            Ok(v) => v,
-            Err(_) => return None,
-        }
-    } else {
-        0
-    };
-    let s1 = match 1024u32.checked_add(q_bytes) {
-        Some(v) => v,
-        None => return None,
-    };
-    let s2 = match s1.checked_add(kv_bytes) {
-        Some(v) => v,
-        None => return None,
-    };
-    let smem_bytes = match s2.checked_add(p_bytes) {
-        Some(v) => v,
-        None => return None,
-    };
-    if smem_bytes > facts.max_smem_bytes {
-        return None;
-    }
-    // Decode has one warpgroup of 64 rows, and the scores of one tile at a time.
-    let tmem_columns = match derive_prefill_tmem(
-        facts.family,
-        false,
-        false,
-        64,
-        block_kv,
-        req.head_dim,
-        req.head_dim,
-        true,
-        0,
-        1,
-        facts.max_tmem_columns,
-    ) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let g_tile = if gqa_ratio > 64 { 64 } else { gqa_ratio };
-    Some((g_tile, smem_bytes, tmem_columns))
-}
-
 fn compute_scalar_scratch_smem(
     dqk_mult: u32,
     head_dim: u32,
@@ -453,88 +378,6 @@ fn decode_default_block_kv(page_size: u32, prefer_64: bool) -> u32 {
     }
 }
 
-fn try_decode_tc_aligned(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    block_kv: u32,
-    stages: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    match validate_paged_kv_alignment(req.page_size, block_kv) {
-        Ok(()) => {}
-        Err(_) => return None,
-    }
-    if let Some((g_tile, smem_bytes, tmem_columns)) =
-        try_decode_tensor_core(req, facts, gqa_ratio, block_kv, stages)
-    {
-        return Some((block_kv, g_tile, smem_bytes, tmem_columns));
-    }
-    None
-}
-
-fn pick_decode_tc_candidate(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    default_block_kv: u32,
-    prefer_64: bool,
-    stages: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if req.requested_block_kv > 0 {
-        return try_decode_tc_aligned(req, facts, gqa_ratio, req.requested_block_kv, stages);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, default_block_kv, stages) {
-        return Some(found);
-    }
-    let pref = if prefer_64 { 64 } else { 32 };
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, pref, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 32, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 48, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 16, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 64, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 96, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 80, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 112, stages) {
-        return Some(found);
-    }
-    try_decode_tc_aligned(req, facts, gqa_ratio, 128, stages)
-}
-
-/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`, with as many stages
-/// as overlap its loads, or the most that some tile leaves room for.
-fn pick_decode_tc(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    default_block_kv: u32,
-    prefer_64: bool,
-) -> Option<(u32, u32, u32, u32, u32)> {
-    let mut stages = overlapped_stages(facts.family, false);
-    while stages > 0 {
-        if let Some((bkv, g_tile, smem, tmem)) =
-            pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, stages)
-        {
-            return Some((stages, bkv, g_tile, smem, tmem));
-        }
-        stages -= 1;
-    }
-    None
-}
-
 /// The splits of a decode kernel, and the shared memory of its blocks: `tile_bytes`, or for a merge the FP32 weight of
 /// each split.
 fn decode_splits(
@@ -565,14 +408,19 @@ fn decode_splits(
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
     let bytes = if matches!(req.kind, AttentionScheduleKind::DecodeMerge) {
-        splits * 4
+        decode_merge_smem_bytes(splits)
     } else {
-        tile_bytes
+        Some(tile_bytes)
     };
-    if bytes > facts.max_smem_bytes {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
+    match bytes {
+        Some(bytes) => {
+            if bytes > facts.max_smem_bytes {
+                return Err(AttentionPlanError::SmemBudgetExceeded);
+            }
+            Ok((splits, bytes))
+        }
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
     }
-    Ok((splits, bytes))
 }
 
 fn plan_attention_decode(
@@ -582,45 +430,17 @@ fn plan_attention_decode(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_decode_caps(req)?;
     let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
-    let is_bw_or_hop = matches!(
-        facts.family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    );
-    let prefer_64 = is_bw_or_hop
-        && gqa_ratio >= 8
-        && req.seq_q == 1
-        && req.head_dim == req.value_dim
-        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16);
-    let default_block_kv = if req.requested_block_kv > 0 {
-        req.requested_block_kv
-    } else {
-        decode_default_block_kv(req.page_size, prefer_64)
-    };
+    // Tensor cores decode on the prefill forward (`plan_decode_forward`); this is the vector kernel's plan.
+    let block_kv = if req.requested_block_kv > 0 { req.requested_block_kv } else { decode_default_block_kv(req.page_size, false) };
     let threads_per_block: u32 = 128;
     if threads_per_block > facts.max_threads_per_block {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    let tc_choice = pick_decode_tc(req, facts, gqa_ratio, default_block_kv, prefer_64);
-    let (stages, block_kv, uses_tensor_core, gqa_group_tile, tile_bytes, tmem_columns) = if is_merge {
-        let merge_bkv = match tc_choice {
-            Some((_, tc_bkv, _, _, _)) => tc_bkv,
-            None => {
-                validate_paged_kv_alignment(req.page_size, default_block_kv)?;
-                default_block_kv
-            }
-        };
-        (1u32, merge_bkv, false, 1u32, 0u32, 0u32)
-    } else if let Some((tc_stages, tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
-        (tc_stages, tc_bkv, true, g_tile, tc_smem, tc_tmem)
+    validate_paged_kv_alignment(req.page_size, block_kv)?;
+    let (gqa_group_tile, tile_bytes) = if is_merge {
+        (1, 0)
     } else {
-        validate_paged_kv_alignment(req.page_size, default_block_kv)?;
-        let (g_blk, sc_smem) = derive_decode_gqa_group_tile(
-            gqa_ratio,
-            req.head_dim,
-            req.value_dim,
-            facts.max_smem_bytes,
-        )?;
-        (1u32, default_block_kv, false, g_blk, sc_smem, 0u32)
+        derive_decode_gqa_group_tile(gqa_ratio, req.head_dim, req.value_dim, facts.max_smem_bytes)?
     };
     let (kv_splits, smem_bytes) = decode_splits(req, facts, block_kv, tile_bytes)?;
     Ok(AttentionLaunchPlan {
@@ -632,16 +452,177 @@ fn plan_attention_decode(
         gqa_ratio,
         gqa_packed_q: gqa_ratio > 1,
         gqa_group_tile,
-        uses_tensor_core,
-        stages,
+        uses_tensor_core: false,
+        stages: 1,
         cluster_ctas: 1,
         uses_cta_group_2: false,
         threads_per_block,
         smem_bytes,
-        tmem_columns,
+        tmem_columns: 0,
         kv_splits,
         page_size: req.page_size,
         swizzle: SwizzleMode::None,
+    })
+}
+
+/// Whether a decode call (`DecodeDirect` or `DecodeSplitKv`) runs on the prefill forward over a cache
+/// (`plan_decode_forward`): where tensor cores take its type and the forward's tiles its heads. The vector kernels
+/// (`plan_attention_decode`) take the rest: fp32, and heads past the forward's tiles (MLA's 576 and 512).
+pub fn decode_runs_on_forward(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
+    match dtype {
+        MmaDType::Bf16 | MmaDType::F16 => {
+            match validate_prefill_tiles(family, false, dtype, 64, 16, head_dim, value_dim, false) {
+                Ok(()) => true,
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The shared memory of a merge of `splits` parts (`decode::plan_decode_merge_with_facts`): a weight a part, then the
+/// carried values', in 16-byte units.
+pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
+    match splits.checked_add(1) {
+        Some(weights) => match weights.checked_mul(4) {
+            Some(bytes) => checked_align_up(bytes, 16),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`: one
+/// warpgroup's, Blackwell's product of 128 and 64 elsewhere, or two warpgroups of Hopper where the packed queries need
+/// them.
+const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32 {
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && gqa_ratio as u64 * seq_q as u64 > 64
+    {
+        128
+    } else {
+        64
+    }
+}
+
+/// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
+/// the largest power of two that divides the group up to `rows`.
+pub const fn decode_packed_heads(gqa_ratio: u32, rows: u32) -> u32 {
+    let mut packed = rows;
+    while packed > 1 && !gqa_ratio.is_multiple_of(packed) {
+        packed /= 2;
+    }
+    packed
+}
+
+/// Whether tiles of `block_kv` keys line up with pages of `page_size` keys (0: rows) so that a tensor map's box places a
+/// page or a tile: the pages hold whole tiles, or tiles whole pages of at least 8 keys.
+pub const fn decode_pages_line_up(page_size: u32, block_kv: u32) -> bool {
+    page_size == 0
+        || page_size.is_multiple_of(block_kv)
+        || block_kv.is_multiple_of(page_size) && page_size.is_multiple_of(8)
+}
+
+/// The tile of a decode on the forward (`plan_decode_forward`), `tile_req` asking for its rows: the one asked
+/// for; else, over pages of 8 keys or more, the largest that the pages line up with that the planner takes; else the
+/// planner's own, whose keys gather a row at a time.
+fn pick_decode_key_tile(
+    tile_req: AttentionPlanRequest,
+    page_size: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
+    if tile_req.requested_block_kv > 0 {
+        return pick_prefill(tile_req, facts, false);
+    }
+    // From 128 keys down to 16, until one is found.
+    let mut found = Err(AttentionPlanError::InvalidPageAlignment);
+    let mut block_kv = if page_size >= 8 && page_size.is_multiple_of(8) { 128 } else { 0 };
+    while block_kv >= 16 {
+        if decode_pages_line_up(page_size, block_kv) {
+            found = pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false);
+        }
+        block_kv = match found {
+            Ok(_) => 0,
+            Err(_) => block_kv / 2,
+        };
+    }
+    match found {
+        Ok(tile) => Ok(tile),
+        Err(_) => pick_prefill(tile_req, facts, false),
+    }
+}
+
+/// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
+/// (`AttentionSurface::cache`, where `decode_runs_on_forward`): a tile packs a key head's query heads, `gqa_group_tile`
+/// of them (`decode_packed_heads`), over `block_q / gqa_group_tile` queries, so that its keys stream once for all of
+/// them; its tile of keys is `pick_decode_key_tile`'s; and a split call takes the parts of its keys that fill the
+/// multiprocessors (`split_parts`) unless some are asked for. Its grid, `(query tiles * groups, B, Hkv * splits)` packed
+/// and `(query tiles, B, Hq * splits)` otherwise, is within CUDA's. `seq_kv` is the keys a batch row's walk can reach;
+/// documents come as the forward's spans, not ids.
+fn plan_decode_forward(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    gqa_ratio: u32,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
+    let parts_of_direct = direct && req.requested_splits > 1;
+    if req.has_doc_ids || parts_of_direct {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    let rows = decode_rows(facts.family, gqa_ratio, req.seq_q);
+    let packed = decode_packed_heads(gqa_ratio, rows);
+    // A cache's queries sit at the ends of their rows' keys, so that no window walks one tile (`output_over_scores`):
+    // the tile's resources are those of a walk over every key.
+    let tile_req = AttentionPlanRequest {
+        kind: AttentionScheduleKind::PrefillForward,
+        seq_q: req.seq_q.saturating_mul(packed),
+        mask: AttentionMask::Full,
+        page_size: 0,
+        requested_block_q: rows,
+        requested_splits: 1,
+        ..req
+    };
+    let (stages, block_q, block_kv, res) = pick_decode_key_tile(tile_req, req.page_size, facts)?;
+    // The grid of one split: its tiles of queries (`block_q / packed` queries each, and groups of a key head's heads,
+    // packed), batch rows and heads.
+    let q_tiles = (req.seq_q as u64 * packed as u64 - 1) / block_q as u64 + 1;
+    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
+    let grid_x = q_tiles.saturating_mul(groups as u64);
+    let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
+    if grid_x > CUDA_MAX_GRID_X as u64 || req.batch > CUDA_MAX_GRID_YZ || heads > CUDA_MAX_GRID_YZ {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let kv_splits = if direct {
+        1
+    } else if req.requested_splits > 0 {
+        req.requested_splits
+    } else {
+        let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64);
+        let tiles = (req.seq_kv - 1) / block_kv + 1;
+        split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
+    };
+    if (heads as u64).saturating_mul(kv_splits as u64) > CUDA_MAX_GRID_YZ as u64 {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q,
+        block_kv,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: packed > 1,
+        gqa_group_tile: packed,
+        uses_tensor_core: true,
+        stages,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block: res.threads_per_block,
+        smem_bytes: res.smem_bytes,
+        tmem_columns: res.tmem_columns,
+        kv_splits,
+        page_size: req.page_size,
+        swizzle: derive_gemm_swizzle(facts.family, req.dtype, req.head_dim),
     })
 }
 
@@ -1113,11 +1094,6 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
     !is_bwd && window_size == 1 && block_kv.is_multiple_of(block_q)
 }
 
-/// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
-/// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
-/// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail. Where its 512 columns hold not all
-/// three, one CTA of a tile accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient
-/// at the start and the tail past the wider.
 /// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
 /// reads probabilities other than `dV`'s (`keeps`) and `P` holds those of the `dV` that the CTA makes. A tile of keys that
 /// two CTAs share leaves `dV` to the other, whose `P` is its own.
@@ -1140,10 +1116,21 @@ pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_g
     key_grads && head_dim as u64 + value_dim as u64 + tail as u64 > 512
 }
 
-pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_grads: bool) -> Option<(u32, bool)> {
+/// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
+/// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
+/// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail, and a delta call's (no gradient)
+/// the scores and `dP` alone. Where its 512 columns hold not all three, one CTA of a tile accumulates `dV` from the
+/// probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail past the wider.
+pub const fn backward_columns(
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
+    query_grads: bool,
+) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
-        return Some((tail, false));
+        return Some((if query_grads { tail } else { block_kv }, false));
     }
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
@@ -1168,6 +1155,7 @@ pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_
     head_dim: u32,
     value_dim: u32,
     key_grads: bool,
+    query_grads: bool,
     p_cols: u32,
     stages: u32,
     max_tmem_columns: u32,
@@ -1176,7 +1164,7 @@ pub const fn backward_columns(block_kv: u32, head_dim: u32, value_dim: u32, key_
         return Ok(0);
     }
     let needed = if is_bwd {
-        match backward_columns(block_kv, head_dim, value_dim, key_grads) {
+        match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads) {
             Some((columns, _)) => columns,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         }
@@ -1504,6 +1492,7 @@ pub fn derive_prefill_resources(
         cfg.head_dim,
         cfg.value_dim,
         cfg.key_grads,
+        cfg.query_grads,
         p_cols,
         cfg.stages,
         512,
@@ -1553,6 +1542,7 @@ pub fn derive_prefill_resources(
         cta_div: 1,
         one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
         key_grads: true,
+        query_grads: true,
         keeps_probabilities: keeps,
     })?;
     if res.smem_bytes > facts.max_smem_bytes {
@@ -1698,9 +1688,6 @@ fn check_prefill_caps(
     if req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    if req.requested_stages > ATTENTION_MAX_STAGES {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
-    }
     let grid_y_heads = if is_bwd {
         req.num_kv_heads
     } else {
@@ -1748,6 +1735,21 @@ fn plan_attention_prefill(
     })
 }
 
+/// The vector kernels' plan of a decode call (`DecodeSplitKv`, `DecodeDirect` or `DecodeMerge`), as
+/// `derive_attention_plan` plans those the forward takes not (`decode_runs_on_forward`).
+pub fn derive_vector_decode_plan(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let gqa_ratio = check_attention_request(req, facts)?;
+    match req.kind {
+        AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeMerge | AttentionScheduleKind::DecodeDirect => {
+            plan_attention_decode(req, facts, gqa_ratio)
+        }
+        _ => Err(AttentionPlanError::TileUnsupportedOnFamily),
+    }
+}
+
 /// Derives a complete, hardware-certified `AttentionLaunchPlan` for prefill, FlashDecoding
 /// (split-KV + paged KV + GQA packing), or QSA (sinks + packed doc IDs + asymmetric `D_qk`/`D_v`).
 pub fn derive_attention_plan(
@@ -1755,10 +1757,25 @@ pub fn derive_attention_plan(
     facts: NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let gqa_ratio = check_attention_request(req, facts)?;
+    let on_forward = decode_runs_on_forward(facts.family, req.dtype, req.head_dim, req.value_dim);
     match req.kind {
-        AttentionScheduleKind::DecodeSplitKv
-        | AttentionScheduleKind::DecodeMerge
-        | AttentionScheduleKind::DecodeDirect => plan_attention_decode(req, facts, gqa_ratio),
+        AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeDirect => {
+            if on_forward {
+                plan_decode_forward(req, facts, gqa_ratio)
+            } else {
+                plan_attention_decode(req, facts, gqa_ratio)
+            }
+        }
+        // The merge of the parts the split it follows plans.
+        AttentionScheduleKind::DecodeMerge => {
+            if on_forward {
+                let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..req };
+                let parts = plan_decode_forward(split, facts, gqa_ratio)?;
+                plan_attention_decode(AttentionPlanRequest { requested_splits: parts.kv_splits, ..req }, facts, gqa_ratio)
+            } else {
+                plan_attention_decode(req, facts, gqa_ratio)
+            }
+        }
         AttentionScheduleKind::QsaForward | AttentionScheduleKind::QsaBackward => {
             plan_attention_qsa(req, facts, gqa_ratio)
         }
