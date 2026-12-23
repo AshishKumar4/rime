@@ -74,6 +74,9 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
             }
         }
     }
+    if names.is_empty() {
+        return;
+    }
     let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
     steps.extend(order.drain(..).filter_map(|nth| old[nth].take()));
     steps.iter_mut().for_each(|step| rename(step, &names));

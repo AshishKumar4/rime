@@ -110,15 +110,15 @@ pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], scales: &Has
             vec![vec![0]]
         }
         Op::Convert if holds(to, element(&node.operands[0])) => vec![vec![0]],
-        Op::Unary(Unary::Negate) if to.is_integer() => vec![vec![0]],
-        Op::Binary(Binary::Subtract) if to.is_integer() => vec![vec![0, 1]],
-        Op::Binary(Binary::Multiply) | Op::Dot(_) if to.is_integer() => vec![vec![0], vec![1]],
-        Op::Fma if to.is_integer() => vec![vec![0, 2], vec![1, 2]],
+        Op::Unary(Unary::Negate) if to != Element::Pred => vec![vec![0]],
+        Op::Binary(Binary::Subtract) if to != Element::Pred => vec![vec![0, 1]],
+        Op::Binary(Binary::Multiply) | Op::Dot(_) if to != Element::Pred => vec![vec![0], vec![1]],
+        Op::Fma if to != Element::Pred => vec![vec![0, 2], vec![1, 2]],
         Op::Binary(Binary::Multiply) => {
             let scaled = |nth: &usize| is_scale(1 - nth, |by| 0.0 < by && by <= 1.0);
             [0, 1].into_iter().filter(scaled).map(|nth| vec![nth]).collect()
         }
-        Op::Binary(Binary::Divide) if is_scale(1, |by| (1.0..f64::INFINITY).contains(&by)) => vec![vec![0]],
+        Op::Binary(Binary::Divide) if to.class() == Class::Float => vec![vec![0]],
         Op::Select => vec![vec![1, 2]],
         Op::Binary(Binary::Add) | Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
         Op::Concatenate { .. } => vec![all.collect()],
