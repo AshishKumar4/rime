@@ -2647,6 +2647,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
         emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")

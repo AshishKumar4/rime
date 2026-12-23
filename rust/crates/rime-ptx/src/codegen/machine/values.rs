@@ -261,6 +261,14 @@ const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
             ];
             sem::joined(16, high, low)
         }
+        ScalarOp::CvtF16x2E5m2x2 => {
+            let (high, low) = (sem::low(8, a / 256), sem::low(8, a));
+            let [high, low] = [
+                sem::convert(E5M2, F16, Nearest, false, high),
+                sem::convert(E5M2, F16, Nearest, false, low),
+            ];
+            sem::joined(16, high, low)
+        }
 
         ScalarOp::DivApproxF32
         | ScalarOp::DivFullF32
