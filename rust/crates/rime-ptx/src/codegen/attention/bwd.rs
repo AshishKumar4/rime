@@ -116,12 +116,13 @@ pub(super) fn emit_turn_wait(body: &mut Vec<String>, spec: &AttentionCodegenSpec
                 "min.u32 %r_turns, %r_turns, %r_tk_last;".into(),
             ]);
             if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask() {
-                // And where the tile starts below its last query's reach: `j >= ceil((i bq + 2 - bkv - window) / bkv)`.
+                // And where the tile's last key reaches its first query (`emit_q_loop_bounds`): `(j + 1) bkv > i bq + 1 -
+                // window`, so `j >= max(i bq + 1 - window, 0) / bkv`, in unsigned words whatever the window.
+                let reach = window_size - 1;
                 body.extend([
                     format!("mul.lo.u32 %r_tk_first, %r_tq, {bq};"),
-                    format!("add.u32 %r_tk_first, %r_tk_first, {};", 2 + bkv - 1),
-                    format!("sub.u32 %r_tk_first, %r_tk_first, {};", bkv + window_size),
-                    "max.s32 %r_tk_first, %r_tk_first, 0;".into(),
+                    format!("max.u32 %r_tk_first, %r_tk_first, {reach};"),
+                    format!("sub.u32 %r_tk_first, %r_tk_first, {reach};"),
                     format!("div.u32 %r_tk_first, %r_tk_first, {bkv};"),
                 ]);
             }
@@ -991,7 +992,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         ("%p_active_q", "%p_active_q")
     };
     if surface::bias_sums_columns(spec) {
-        surface::emit_lane_columns(&mut body);
+        surface::emit_lane_columns(&mut body, "%r_tid");
     }
     // Waits for the products of the tile before into the gradients of the keys, toggling the phase where `toggle`: `dV`
     // and `dK`, or where each tile of keys takes two CTAs, the one that this CTA holds.
