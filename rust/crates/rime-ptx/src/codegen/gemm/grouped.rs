@@ -41,7 +41,7 @@ use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_slot_bytes,
+    GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{
     build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
@@ -1460,6 +1460,8 @@ fn build_gmm_mma_sync(
     let tile_k = plan.tile_k;
     let a_bytes = req.dtype.checked_tile_bytes(tile_m * tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
+    // An operand read through its program lies in its stage as its copy (`plan::gemm_stages`), B's after A's.
+    let a_region = a_read.map_or(a_bytes, |read| raw_operand_bytes(read.stored.raw(), tile_m, tile_k).unwrap_or(a_bytes));
     let row_bytes = req.dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes_w = if w_uses_tma {
         tma_atom_bytes(req.dtype, plan.swizzle, tile_k)
@@ -1701,14 +1703,11 @@ fn build_gmm_mma_sync(
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
-    // Operands read through programs lie copied as stored (`staging::ReadTile`: in place where stored as the product's
-    // elements, else in raw slots after the placed tiles, A's then B's), and the products' fragments are made from the
-    // copies, element by element, through their programs (`staging::emit_read_fragment`).
-    let a_raw_bytes =
-        a_read.map_or(0, |read| raw_slot_bytes(read.stored.raw(), req.dtype, tile_m, tile_k).unwrap_or(0));
-    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, (tile_m, tile_k), (0, a_bytes + b_bytes)));
-    let b_tile =
-        b_read.map(|read| ReadTile::of(read.stored, req.dtype, (tile_n, tile_k), (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
+    // Operands read through programs lie copied as stored, each its stage's region (`staging::ReadTile`), and the
+    // products' fragments are made from the copies, element by element, through their programs
+    // (`staging::emit_read_fragment`).
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, tile_k, 0));
+    let b_tile = b_read.map(|read| ReadTile::of(read.stored, tile_k, a_region));
     let a_row_src = if has_gather {
         TileRowSource::Gathered { base_row: "%r_arow", row_lim: "%r_gend", gather_ptr: "%rd_gath", m_src: "%r_M_src" }
     } else {
@@ -1748,7 +1747,7 @@ fn build_gmm_mma_sync(
                 let a_atom_off = a_atom_idx * a_swz_atom_bytes;
                 let b_atom_idx = ks / subtiles_per_atom_w;
                 let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
-                let b_atom_off = a_bytes + b_atom_idx * b_swz_atom_bytes;
+                let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
                 for mi in 0..m_atoms {
                     if is_block_scaled_in {
                         body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
@@ -1951,7 +1950,7 @@ fn build_gmm_mma_sync(
                         tile_k,
                         threads_per_block,
                         psbase,
-                        a_bytes,
+                        a_region,
                         "%rd_wg",
                         "%r_N",
                         "%r_K",
@@ -1974,7 +1973,7 @@ fn build_gmm_mma_sync(
                         tile_k,
                         threads_per_block,
                         psbase,
-                        a_bytes,
+                        a_region,
                         "%rd_wg",
                         "%r_kbytes",
                         "%r_koff",
@@ -2179,7 +2178,7 @@ fn build_gmm_mma_sync(
             gw,
             "%r_ldo",
             "%r_pbar",
-            a_bytes,
+            a_region,
             if is_gated { 4 } else { 0 },
             None,
         );
