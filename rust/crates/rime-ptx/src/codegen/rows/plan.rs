@@ -162,6 +162,15 @@ impl GateActivation {
             Self::Sigmoid => "sig",
         }
     }
+
+    /// The activation an attribute or a keyword names: `silu` or `sigmoid`.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "silu" => Ok(Self::Silu),
+            "sigmoid" => Ok(Self::Sigmoid),
+            other => Err(format!("unknown gate activation {other:?} (expected 'silu' or 'sigmoid')")),
+        }
+    }
 }
 
 /// Optional fused epilogue on forward row norm output.
