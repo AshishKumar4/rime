@@ -42,7 +42,7 @@ impl StepGates {
     }
 
     /// The kernel name's tag of the gates' form.
-    fn tag(self) -> String {
+    pub(crate) fn tag(self) -> String {
         match self {
             StepGates::Given => String::new(),
             StepGates::Rated => "rated".into(),

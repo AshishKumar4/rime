@@ -10,8 +10,6 @@
 //!   chunk's entering state `H_c` kept, `V_new = U - W H_c`, then `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T
 //!   V_new`, a CTA a head's block of values, the next chunk's operands copied while one is worked on.
 
-use rime_facts::TargetSm;
-
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
@@ -1380,6 +1378,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
 
 #[cfg(test)]
 mod tests {
+    use rime_facts::TargetSm;
+
     use super::*;
     use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid};
     use crate::codegen::recurrence::plan::RecurrencePlanRequest;
