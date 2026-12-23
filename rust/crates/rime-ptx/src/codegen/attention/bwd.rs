@@ -995,6 +995,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     if surface::bias_sums_rows(spec) {
         body.push("mov.f32 %f_grow0, 0f00000000;".into());
     }
+    if spec.surface.delta {
+        body.push("mov.f32 %f_dsum0, 0f00000000;".into());
+    }
     let add_bias_grads = |body: &mut Vec<String>, col_base: u32| {
         body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col_base};"));
         let place = (col_base == 0, col_base + 8 >= spec.block_kv);
@@ -1044,6 +1047,11 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
                 body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_drop;"));
             }
+            // A delta call sums `P z dP` of the row, with the very `z dP` its backward subtracts `D` from.
+            if spec.surface.delta {
+                body.push(format!("fma.rn.f32 %f_dsum0, %f_p{c}, %f_s{c}, %f_dsum0;"));
+                continue;
+            }
             body.push(format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"));
             if bias_grads {
                 // A hidden key's probability is none here; a row the CTA lacks takes no gradient.
@@ -1059,18 +1067,20 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             body.push(format!("mul.f32 %f_s{c}, %f_p{c}, %f_s{c};"));
             body.push(format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"));
         }
-        emit_store_8_elems_swizzled(
-            &mut body,
-            spec.dtype,
-            p_swizzle,
-            spec.block_q,
-            spec.block_kv,
-            "%r_ds_addr",
-            "%r_local_q",
-            col_base,
-            "%f_s",
-            Some("%p_active_q"),
-        );
+        if !spec.surface.delta {
+            emit_store_8_elems_swizzled(
+                &mut body,
+                spec.dtype,
+                p_swizzle,
+                spec.block_q,
+                spec.block_kv,
+                "%r_ds_addr",
+                "%r_local_q",
+                col_base,
+                "%f_s",
+                Some("%p_active_q"),
+            );
+        }
         if bias_grads && chunk + 1 < s_col_chunks {
             add_bias_grads(&mut body, col_base);
         }
@@ -1082,6 +1092,18 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
 
+    // A delta call adds the row's part of `D` into it (`ptr_dq`) and leaves the products of gradients out.
+    if spec.surface.delta {
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_q_tok;".into(),
+            "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
+            "shl.b64 %rd_off, %rd_off, 2;".into(),
+            "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
+            "@%p_load_q red.global.add.f32 [%rd_ptr], %f_dsum0;".into(),
+            "bra L_DELTA_STEPPED;".into(),
+        ]);
+    }
     // Steps 5–7 write disjoint TMEM slices (`tmem_scr`, `tmem_dv`, `tmem_dk`) from read-only SMEM
     // (`dS`, `K`, `P`, `dO`, `Q`) and commit to dedicated mbarriers (`dq_bar`, `dv_bar`, `dk_bar`)
     // so that `dQ`, issued first, is added to memory while `tcgen05` still runs `dV` and `dK`.
@@ -1178,6 +1200,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 lanes_of_four("%f_s", c)
             ));
         }
+    }
+    if spec.surface.delta {
+        body.push("L_DELTA_STEPPED:".into());
     }
     if split {
         body.extend(["bra L_STEP_DONE;".into(), "L_VALUES_STEP:".into()]);
