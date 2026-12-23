@@ -2539,33 +2539,14 @@ pub fn check_operands_and_grid_against_abi(
             return Err(violation);
         }
     }
-    let limits = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
+    let mut deferred_grid_abi = abi.clone();
     for axis in 0..3 {
-        let rule = abi.grid_rules[axis];
-        if matches!(rule, GridDimRule::EqRetDim { .. }) {
-            continue;
-        }
-        let cluster = abi.required_cluster[axis];
-        match eval_grid_rule(rule, args, &[]) {
-            None => return Err(AbiError::GridUndefined { axis: axis as u8, rule }),
-            Some(extent) => {
-                if extent == 0 || extent > limits[axis] as u64 {
-                    return Err(AbiError::GridOutOfRange {
-                        axis: axis as u8,
-                        extent,
-                        max: limits[axis],
-                    });
-                }
-                if !positive_multiple(Some(extent), cluster as u64) {
-                    return Err(AbiError::GridSplitsCluster {
-                        axis: axis as u8,
-                        extent,
-                        cluster,
-                    });
-                }
-            }
+        if matches!(deferred_grid_abi.grid_rules[axis], GridDimRule::EqRetDim { .. }) {
+            let cluster = deferred_grid_abi.required_cluster[axis].max(1);
+            deferred_grid_abi.grid_rules[axis] = GridDimRule::Fixed(cluster);
         }
     }
+    eval_grid(&deferred_grid_abi, args, &[])?;
     Ok(())
 }
 
