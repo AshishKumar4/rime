@@ -1662,10 +1662,10 @@ pub fn emit_decode_merge_ptx_with_facts(
     let mut reg_decls = reg_decls;
     if spec.gate.is_some() {
         reg_decls.extend([
-            PtxRegDecl::named(PtxType::F32, &["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gt0", "%f_gt1", "%f_gt2"]),
+            PtxRegDecl::named(PtxType::F32, &surface::GATE_ACT_F32S),
             PtxRegDecl::named(PtxType::B32, &["%r_gcv"]),
             PtxRegDecl::named(PtxType::U64, &["%rd_gate_row", "%rd_gate_at"]),
-            PtxRegDecl::named(PtxType::Pred, &["%p_gz"]),
+            PtxRegDecl::named(PtxType::Pred, &surface::GATE_ACT_PREDS),
         ]);
     }
     let kernel = PtxKernel {
@@ -1731,7 +1731,7 @@ mod plan_only_tests {
             page_size: 0,
             mask: AttentionMask::Causal,
             softcap: false,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: false,
@@ -1756,6 +1756,7 @@ mod plan_only_tests {
             req: AttentionPlanRequest {
                 kind: AttentionScheduleKind::DecodeDirect,
                 requested_splits: 1,
+                has_sinks: true,
                 ..base_req
             },
             ..split_spec
