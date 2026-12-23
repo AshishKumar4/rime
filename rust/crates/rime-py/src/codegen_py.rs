@@ -2812,7 +2812,8 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     norm_rounded=false,
     gates="given",
     gate_bound=None,
-    gate_limit=None,
+    gate_limit_lo=None,
+    gate_limit_hi=None,
     write_step=false,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -2858,7 +2859,8 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     norm_rounded: bool,
     gates: &str,
     gate_bound: Option<f32>,
-    gate_limit: Option<(f32, f32)>,
+    gate_limit_lo: Option<f32>,
+    gate_limit_hi: Option<f32>,
     write_step: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
@@ -2868,7 +2870,11 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         "rated" => StepGates::Rated,
         "law" => StepGates::Law(GateLaw {
             bound_bits: gate_bound.map(f32::to_bits),
-            limit_bits: gate_limit.map(|(lo, hi)| (lo.to_bits(), hi.to_bits())),
+            limit_bits: match (gate_limit_lo, gate_limit_hi) {
+                (Some(lo), Some(hi)) => Some((lo.to_bits(), hi.to_bits())),
+                (None, None) => None,
+                _ => return Err(val_err("gate_limit_lo and gate_limit_hi come together")),
+            },
             write_step,
         }),
         other => return Err(val_err(format!("gates {other:?}: given, rated or law"))),

@@ -2795,7 +2795,8 @@ def codegen_emit_recurrence_step_staged_ptx(
     norm_rounded: bool = False,
     gates: str = "given",
     gate_bound: float | None = None,
-    gate_limit: tuple[float, float] | None = None,
+    gate_limit_lo: float | None = None,
+    gate_limit_hi: float | None = None,
     write_step: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
