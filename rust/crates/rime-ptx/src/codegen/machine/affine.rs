@@ -406,23 +406,6 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
             Sym::Affine { buf: None, base, coeff } if fits_range(base, coeff, max_idx, 0, i32_max) => a,
             _ => Sym::Unknown,
         },
-        ScalarOp::AddS32 | ScalarOp::SubS32 => {
-            let (Sym::Affine { buf: None, base: ab, coeff: ac }, Sym::Affine { buf: None, base: bb, coeff: bc }) =
-                (a, b)
-            else {
-                return Sym::Unknown;
-            };
-            if !fits_range(ab, ac, max_idx, 0, i32_max) || !fits_range(bb, bc, max_idx, 0, i32_max) {
-                return Sym::Unknown;
-            }
-            let sign = if matches!(op, ScalarOp::AddS32) { 1 } else { -1 };
-            match add_affine(ab, ac, bb, bc, sign) {
-                Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, i32_max) => {
-                    Sym::Affine { buf: None, base: rb, coeff: rc }
-                }
-                _ => Sym::Unknown,
-            }
-        }
         ScalarOp::AddU32 | ScalarOp::SubU32 => {
             let (Sym::Affine { buf: None, base: ab, coeff: ac }, Sym::Affine { buf: None, base: bb, coeff: bc }) =
                 (a, b)
@@ -2149,7 +2132,7 @@ pub(crate) fn verify_affine_scratch_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::ir::PtxBody;
+    use crate::codegen::inst::PtxBody;
     use crate::codegen::machine::Buffer;
 
     fn run_affine(
