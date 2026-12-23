@@ -440,9 +440,9 @@ fn eval_data_op(
         PtxInst::Load { space: Space::Param, dst, addr, .. } => {
             regs[dst[0] as usize] = match regs[reg_of(&addr.base) as usize] {
                 Sym::Param(idx) if addr.offset == 0 => match launch.params.get(idx).map(|(_, v)| v) {
-                    Some(ParamValue::Buffer(b)) => Sym::Affine {
-                        buf: Some(*b),
-                        base: 0,
+                    Some(ParamValue::Buffer { buffer, offset }) => Sym::Affine {
+                        buf: Some(*buffer),
+                        base: i128::from(*offset),
                         coeff: [0, 0, 0],
                     },
                     Some(ParamValue::Word(w)) => {
@@ -573,7 +573,8 @@ pub(super) fn compute_may_point_to_scratch(
     let mut may_scratch = vec![false; program.n_regs];
     for &(reg, ref constant) in &program.constants {
         if let Constant::Symbol(name) = constant
-            && let Some((_, ParamValue::Buffer(b))) = launch.params.iter().find(|(p, _)| p == name)
+            && let Some((_, ParamValue::Buffer { buffer: b, .. })) =
+                launch.params.iter().find(|(p, _)| p == name)
             && scratch_set.contains(b)
         {
             may_scratch[reg as usize] = true;

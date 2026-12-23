@@ -36,12 +36,13 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    AffineScope, AxisSizeBound, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds,
-    Run, ScratchSizeBound, ScratchTarget, Watch, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, ParamValue, Program,
+    Rounds, Run, ScratchSizeBound, ScratchTarget, Watch, verify_affine_scratch_coverage,
 };
+use crate::codegen::semantics::Swizzle;
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
-    BufferContract, BufferDType, KernelParamBinding, target_reduces_vectors,
+    BufferContract, BufferDType, KernelParamBinding, TmaSwizzle, target_reduces_vectors,
 };
 
 /// Tiles assumed along a looped dimension whose tile the ABI does not state.
@@ -358,8 +359,11 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
         let copied = exp.data_type.inner_box_bytes(exp.box_dim[0]).unwrap_or(0);
         // A tensor map strides rows in multiples of what its address has to be one of.
         refine(inner, 8 * exp.interleave.required_addr_alignment() / bits, Some(copied * 8 / bits), false);
-        if last > 0 {
-            refine(DimRef { dim: last - 1, ..inner }, 1, Some(exp.box_dim[1].into()), false);
+        // Each outer dimension the box takes more than one of: rows, past any head of `[B, S, H, D]` it takes one of.
+        for (outer, &extent) in exp.box_dim.iter().enumerate().take(last + 1).skip(1) {
+            if extent > 1 {
+                refine(DimRef { dim: last - outer, ..inner }, 1, Some(extent.into()), false);
+            }
         }
     }
     free
@@ -436,18 +440,24 @@ enum Integers {
     Alternating,
     /// `0..=end` split evenly, as group offsets are.
     Split { end: u64 },
+    /// 0 in the first integer operand and `end` in every one past it: bounds `[start, end)` in the first two then hold
+    /// every element, however late their place, while the operands past them agree, as ids that must match do, and
+    /// hold bits.
+    Raised { end: u64 },
     Negative,
     Largest,
 }
 
 impl Integers {
-    fn at(self, i: u64, n: u64) -> u32 {
+    /// Element `i` of `n` of the integer operand that `before` integer operands precede.
+    fn at(self, i: u64, n: u64, before: u64) -> u32 {
         match self {
             Self::Zero => 0,
             Self::Index => i as u32,
             Self::Reversed => (n - 1 - i) as u32,
             Self::Alternating => (i & 1) as u32,
             Self::Split { end } => (i * end / (n - 1).max(1)) as u32,
+            Self::Raised { end } => (before.min(1) * end) as u32,
             Self::Negative => u32::MAX,
             Self::Largest => i32::MAX as u32,
         }
@@ -545,12 +555,15 @@ fn build_launch(
     let scratch_base = args.len() + rets.len();
     let steered = integers.is_some() && args.iter().any(|arg| is_integer(arg.dtype));
     let mut buffers = Vec::with_capacity(scratch_base + abi.scratch_specs.len());
+    let mut integers_before = 0;
     for (i, contract) in args.iter().chain(rets).enumerate() {
         let is_arg = i < args.len();
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
-            (is_arg && is_integer(contract.dtype))
-                .then(|| (0..count).map(|e| ints.at(e, count)).collect())
+            (is_arg && is_integer(contract.dtype)).then(|| {
+                integers_before += 1;
+                (0..count).map(|e| ints.at(e, count, integers_before - 1)).collect()
+            })
         });
         buffers.push(Buffer {
             bytes: contract.checked_byte_len().unwrap_or(0),
@@ -577,9 +590,13 @@ fn build_launch(
     let mut params = Vec::with_capacity(abi.param_roles.len());
     for (param, binding) in kernel.params.iter().zip(certified.bindings()) {
         let value = match *binding {
-            KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer(arg.into()),
-            KernelParamBinding::DeviceRet(ret) => ParamValue::Buffer(storage_slot(abi, ret.into())),
-            KernelParamBinding::Scratch(s) => ParamValue::Buffer(scratch_base + usize::from(s)),
+            KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer { buffer: arg.into(), offset: 0 },
+            KernelParamBinding::DeviceRet(ret) => {
+                ParamValue::Buffer { buffer: storage_slot(abi, ret.into()), offset: 0 }
+            }
+            KernelParamBinding::Scratch(s) => {
+                ParamValue::Buffer { buffer: scratch_base + usize::from(s), offset: 0 }
+            }
             KernelParamBinding::ScalarU32(v) | KernelParamBinding::ScalarF32Bits(v) => {
                 ParamValue::Word(v.into())
             }
@@ -593,7 +610,19 @@ fn build_launch(
                     .inner_box_bytes(spec.box_dim[0])
                     .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
                 let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
-                ParamValue::TensorMap { box_bytes: row as u32 * rows }
+                let swizzle = match spec.swizzle {
+                    TmaSwizzle::None => Swizzle::None,
+                    TmaSwizzle::B32 => Swizzle::B32,
+                    TmaSwizzle::B64 => Swizzle::B64,
+                    TmaSwizzle::B128 => Swizzle::B128,
+                    other => {
+                        return Err(format!(
+                            "tensor map of `{}`: {other:?} is not modelled",
+                            param.name
+                        ));
+                    }
+                };
+                ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle })
             }
         };
         params.push((param.name.clone(), value));
@@ -1024,7 +1053,7 @@ impl<'r, 'l> Queue<'r, 'l> {
             };
             coverage.pipelines.start(self.before + first);
             let watch = Watch { left: &let_go, needless: &self.done[first] };
-            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage) {
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, None) {
                 Ok(Some(same)) => {
                     let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
                     same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));
@@ -1145,11 +1174,7 @@ impl Audit<'_> {
             return Err("no launch satisfies the kernel's own ABI".into());
         }
         if let Some(pc) = self.missed() {
-            return Err(format!(
-                "`{}` ran in none of {} audited launches",
-                self.program.text(pc),
-                self.launches
-            ));
+            return Err(format!("{} ran in none of {} audited launches", self.program.place(pc), self.launches));
         }
         for (s, spec) in self.abi.scratch_specs.iter().enumerate() {
             if spec.writes_output && !spec.needs_initialized && !self.checked_scratches[s] {
@@ -1455,12 +1480,15 @@ impl Audit<'_> {
             .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
             .collect();
         let split = |end: u64| Integers::Split { end };
-        let steered = args.iter().any(|arg| is_integer(arg.dtype));
+        let integer_operands = args.iter().filter(|arg| is_integer(arg.dtype)).count();
+        let steered = integer_operands > 0;
         let most = ends.last().copied().unwrap_or(0);
+        // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
+        let raised = (integer_operands > 1).then_some(Integers::Raised { end: most });
         let contents = match (steered, values) {
             (false, _) => vec![Integers::Zero],
             (true, Values::Ordinary) => vec![split(most)],
-            (true, Values::Uniform) => vec![Integers::Zero, Integers::Largest],
+            (true, Values::Uniform) => [Integers::Zero, Integers::Largest].into_iter().chain(raised).collect(),
             (true, Values::All) => [
                 split(most),
                 Integers::Zero,
@@ -1471,6 +1499,7 @@ impl Audit<'_> {
                 Integers::Largest,
             ]
             .into_iter()
+            .chain(raised)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
@@ -4201,6 +4230,7 @@ mod tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
         emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")

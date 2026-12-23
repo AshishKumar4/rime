@@ -2,13 +2,17 @@
 
 use std::collections::BTreeSet;
 
-use super::partition;
-use crate::compile::{Action, Compiled, Step, Target, compile};
+use super::{Speeds, partition};
+use crate::ahead::exposed;
+use crate::Error;
+use crate::compile::{Action, Compiled, Step, Target, Until, compile, finish};
 use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
-use crate::number::Element;
+use crate::number::{Element, Number};
 use crate::options::{Options, Which};
-use crate::program::{Along, Binary, Composite, Dot, Function, Gather, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{
+    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Unary, Value,
+};
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
 /// The axes of eight devices, two by two by two, as other meshes have them too: one of the first two together, and one of
@@ -31,6 +35,11 @@ fn over(dims: Vec<Dim>) -> Sharding {
     Sharding { devices: ORDER.to_vec(), dims, replicated: Vec::new() }
 }
 
+/// The devices of [`ORDER`] in the order of a mesh whose last axis is that one's first.
+fn turned() -> Vec<u32> {
+    (0..8).map(|number| ORDER[number >> 1 | (number & 1) << 2]).collect()
+}
+
 /// Some way to split a tensor of the extents `dims`, all of whose parts are of one size if it is to be `even`.
 fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
     let mut free: Vec<Axis> = Vec::new();
@@ -46,7 +55,8 @@ fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
         free.extend(&axes);
         found.push(Dim { axes, open: maker.random.below(3) == 0 });
     }
-    over(found)
+    let devices = if maker.random.below(3) == 0 { turned() } else { ORDER.to_vec() };
+    Sharding { devices, ..over(found) }
 }
 
 /// `program` for one device, which has all of every tensor.
@@ -90,6 +100,20 @@ fn part(bytes: &[u8], shape: &Shape, split: Option<&Split>, device: usize) -> Ve
 /// Checks that as many devices as `options` say compute what one does of `program`, by its definition and as compiled for a device, which is
 /// returned.
 fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) -> Compiled {
+    // No program fits into nothing.
+    check_by(program, options, maker, name, (|maker| (maker.random.below(2) == 0).then_some(0), compile))
+}
+
+type Compiler = fn(Program, &Options, &Target) -> Result<Compiled, Error>;
+
+/// [`check`] where a device has as many bytes of memory as `memory` says, if it says so, and `by` compiles.
+fn check_by(
+    program: &Program,
+    options: &Options,
+    maker: &mut Maker,
+    name: &str,
+    (memory, by): (fn(&mut Maker) -> Option<u64>, Compiler),
+) -> Compiled {
     let whole = alone(program);
     let one = compile(whole.clone(), &Options::default(), &Target::default()).expect("a program for one device");
     let shape = |value: &Value| whole.values[*value].clone();
@@ -97,11 +121,10 @@ fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) ->
     let inputs: Vec<Vec<u8>> = body.args.iter().map(|arg| maker.random.tensor(&shape(arg))).collect();
     let want = run(&one, &vec![inputs.clone()]).remove(0);
     let count = options.partitions as usize;
-    // No program fits into nothing.
-    let memory = (maker.random.below(2) == 0).then_some(0);
+    let memory = memory(maker);
     let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory };
     let [defined, compiled] = [&Target::default(), &on].map(|target| {
-        compile(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
+        by(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
     });
     for compiled in [&defined, &compiled] {
         let own = |device: usize| -> Vec<Vec<u8>> {
@@ -228,6 +251,30 @@ fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
     program
 }
 
+/// What two meshes say of one tensor is compared by the devices, in whatever order each has them: nothing is exchanged
+/// where both say the same, and what has no axis of the first is refused.
+#[test]
+fn meshes_may_have_the_devices_in_another_order() {
+    let compiled = |devices: Vec<u32>, axis: Axis| {
+        let mut maker = Maker::new(1);
+        let x = maker.param(Element::S32, &[16]);
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[16]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 8;
+        program.functions[0].params[0].sharding = Some(over(vec![along(&[Axis { stride: 4, size: 2 }])]));
+        program.functions[0].results[0] = Some(Sharding { devices, ..over(vec![along(&[axis])]) });
+        let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
+        compile(program, &anywhere(), &on).map(|compiled| exchanges(&compiled.steps).len())
+    };
+    // The first axis of one is the last of the other.
+    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }).ok(), Some(0));
+    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).ok(), Some(1));
+    let mut swapped = ORDER.to_vec();
+    swapped.swap(0, 7);
+    let refused = compiled(swapped, Axis { stride: 4, size: 2 }).expect_err("devices in no order of the first mesh's axes");
+    assert!(refused.to_string().contains("share no axes"), "{refused}");
+}
+
 /// Nothing is exchanged that need not be, and results stay as they are made.
 #[test]
 fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
@@ -254,15 +301,191 @@ fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
     assert_eq!([0, 1, 2].map(|nth| counts(&halves, nth)), [Some(vec![1, 2]), Some(vec![2, 1]), None]);
 }
 
+/// What a loop sums of parts of a batch, as gradients, is added up over devices once, after the loop: also where it scales
+/// them down, and where the sum is of a wider type.
+#[test]
+fn a_loop_that_sums_shares_exchanges_the_sum() {
+    for (own, sum) in [(Element::S32, Element::S32), (Element::F32, Element::F32), (Element::F16, Element::F32)] {
+        let mut maker = Maker::new(5);
+        let to: &[u64] = &[8, 4];
+        let (x, y) = (maker.param(own, &[16, 8]), maker.param(own, &[16, 4]));
+        let state = [maker.splat(0, Element::S32, &[], 0), maker.splat(0, sum, to, 3)];
+        let (condition, turn) = (maker.body(&state), maker.body(&state));
+        let counter = maker.program.bodies[condition].args[0];
+        let limit = maker.splat(condition, Element::S32, &[], 5);
+        let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+        maker.program.bodies[condition].results = vec![more];
+        let [counter, before] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+        let grads = maker.op(turn, dot(&[], &[(0, 0)]), &[x, y], (own, to));
+        let grads = if own == sum { grads } else { maker.op(turn, Op::Convert, &[grads], (sum, to)) };
+        let (scale, scaled) = if sum.is_integer() {
+            (counter, Op::Binary(Binary::Multiply))
+        } else {
+            (maker.splat(turn, sum, &[], 4), Op::Binary(Binary::Divide))
+        };
+        let scale = maker.op(turn, Op::Broadcast { dims: Vec::new() }, &[scale], (sum, to));
+        let grads = maker.op(turn, scaled, &[grads, scale], (sum, to));
+        let after = maker.op(turn, Op::Binary(Binary::Add), &[before, grads], (sum, to));
+        let one = maker.splat(turn, Element::S32, &[], 1);
+        let next = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
+        maker.program.bodies[turn].results = vec![next, after];
+        let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+        maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+        let mut program = maker.returns(&results[1..]);
+        program.partitions = 8;
+        for param in &mut program.functions[0].params {
+            param.sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+        }
+        let compiled = check(&program, &anywhere(), &mut maker, "a sum of shares");
+        let outside = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..))).count();
+        assert_eq!((outside, exchanges(&compiled.steps).len()), (1, 1), "{own:?}: {:#?}", compiled.steps);
+    }
+}
+
+const WIDTH: u64 = 4096;
+
+fn bytes_of(element: Element, val: f64) -> Vec<u8> {
+    let mut bytes = vec![0; element.bytes()];
+    Number::Float(val).write(element, &mut bytes);
+    bytes
+}
+
+/// Two rows of [`WIDTH`] elements, of `vals`, which devices have one each of.
+fn rows(maker: &mut Maker, element: Element, vals: [f64; 2]) -> Value {
+    let bytes = vals.iter().flat_map(|val| bytes_of(element, *val).repeat(WIDTH as usize)).collect();
+    let x = maker.op(0, Op::Constant(Literal { bytes, splat: false }), &[], (element, &[2, WIDTH]));
+    maker.op(0, Op::Constrain(over(vec![along(&[MODEL]), along(&[])])), &[x], (element, &[2, WIDTH]))
+}
+
+/// The sum of [`rows`].
+fn sum_of_rows(maker: &mut Maker, element: Element, vals: [f64; 2]) -> Value {
+    let x = rows(maker, element, vals);
+    maker.reduce(0, x, &[0], Binary::Add, 0)
+}
+
+/// Checks that devices compute `first` and one by it, which tells the signs of zeros apart, as one does.
+fn first_and_inverse(mut maker: Maker, first: Value, name: &str) {
+    let to = maker.shape(first).element;
+    let one = maker.splat(0, to, &[1], 1);
+    let inverse = maker.op(0, Op::Binary(Binary::Divide), &[one, first], (to, &[1]));
+    let mut program = maker.returns(&[first, inverse]);
+    program.partitions = 8;
+    check(&program, &anywhere(), &mut maker, name);
+}
+
+/// A sum of floats is whole before anything is done to it that its shares do not bear: they may be infinite where it is
+/// not, a sum of theirs has no sign where it is zero, and is not rounded when they are wider, unless it is added to sums.
+/// It would be cheaper later here, when less is left of it.
+#[test]
+fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
+    use Element::{Bf16, F16, F32, S32};
+    let by = Op::Binary;
+    let cases = [
+        // More than there are numbers for, one way and the other; a zero with a sign; nothing by nothing.
+        (F16, [32768.0, -32768.0], by(Binary::Add), None),
+        (F16, [256.0, -256.0], by(Binary::Multiply), Some(256.0)),
+        (F16, [256.0, -256.0], by(Binary::Divide), Some(1.0 / 256.0)),
+        (F32, [1.0, -1.0], Op::Unary(Unary::Negate), None),
+        (F32, [1.0, 0.0], by(Binary::Divide), Some(0.0)),
+        (F32, [1.0, 0.0], by(Binary::Multiply), Some(f64::INFINITY)),
+    ];
+    for (element, rows, op, with) in cases {
+        let mut maker = Maker::new(1);
+        let sum = sum_of_rows(&mut maker, element, rows);
+        let mut operands = vec![sum];
+        if let Some(val) = with {
+            let constant = Op::Constant(Literal { bytes: bytes_of(element, val), splat: true });
+            operands.push(maker.op(0, constant, &[], (element, &[WIDTH])));
+        } else if matches!(op, Op::Binary(_)) {
+            // It is added to itself.
+            operands.push(sum);
+        }
+        let made = maker.op(0, op.clone(), &operands, (element, &[WIDTH]));
+        let first = maker.op(0, Op::Slice { start: vec![0], stride: vec![1] }, &[made], (element, &[1]));
+        first_and_inverse(maker, first, &format!("{op:?} of {rows:?}"));
+    }
+
+    // Digits that a narrower type has none for: 256 and 1 make 256 in BF16, and 257 in F32. A turn of a loop makes the
+    // sum wider, and adds to it what is no sum: a zero, the largest of ones, or what the loop holds and turns to its
+    // negative each time. Or it adds the sum to a total that the loop holds, which the turn reads too. Each time the sum
+    // is rounded to BF16 first.
+    #[derive(Clone, Copy, Debug)]
+    enum Plus {
+        Nothing,
+        Zero,
+        Largest,
+        Held,
+        Total,
+    }
+    for plus in [Plus::Nothing, Plus::Zero, Plus::Largest, Plus::Held, Plus::Total] {
+        let mut maker = Maker::new(1);
+        let sum = sum_of_rows(&mut maker, Bf16, [256.0, 1.0]);
+        let ones = rows(&mut maker, F32, [1.0, 1.0]);
+        let largest = maker.reduce(0, ones, &[0], Binary::Maximum, 0);
+        let (wide, single) = ((F32, &[WIDTH][..]), (F32, &[1][..]));
+        let starts: [(Element, &[u64], i64); 4] = [(S32, &[], 0), (F32, &[1], 0), (F32, &[WIDTH], 1), (F32, &[WIDTH], 0)];
+        let state = starts.map(|(element, dims, val)| maker.splat(0, element, dims, val));
+        let (condition, turn) = (maker.body(&state), maker.body(&state));
+        let counter = maker.program.bodies[condition].args[0];
+        let limit = maker.splat(condition, S32, &[], 1);
+        let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+        maker.program.bodies[condition].results = vec![more];
+        let [counter, _, held, total] = maker.program.bodies[turn].args[..] else { unreachable!("it has four") };
+        let widened = maker.op(turn, Op::Convert, &[sum], wide);
+        let made = match plus {
+            Plus::Nothing => widened,
+            Plus::Zero => {
+                let zero = maker.splat(turn, F32, &[WIDTH], 0);
+                maker.op(turn, by(Binary::Add), &[widened, zero], wide)
+            }
+            Plus::Largest => maker.op(turn, by(Binary::Add), &[widened, largest], wide),
+            Plus::Held => maker.op(turn, by(Binary::Add), &[widened, held], wide),
+            Plus::Total => maker.op(turn, by(Binary::Add), &[total, widened], wide),
+        };
+        let first = maker.op(turn, Op::Slice { start: vec![0], stride: vec![1] }, &[made], single);
+        let turned = maker.op(turn, Op::Unary(Unary::Negate), &[held], wide);
+        let one = maker.splat(turn, S32, &[], 1);
+        let next = maker.op(turn, by(Binary::Add), &[counter, one], (S32, &[]));
+        let total = if matches!(plus, Plus::Total) { made } else { total };
+        maker.program.bodies[turn].results = vec![next, first, turned, total];
+        let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+        maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+        first_and_inverse(maker, results[1], &format!("a wide sum plus {plus:?}"));
+    }
+}
+
+/// So it is of every result of a fold of several tensors, whatever the first of them bears.
+#[test]
+fn sums_that_are_folded_together_are_whole_where_one_has_to_be() {
+    let mut maker = Maker::new(1);
+    let sums = [(Element::F32, 1.0), (Element::F16, 32768.0)].map(|(element, most)| {
+        sum_of_rows(&mut maker, element, [most, -most])
+    });
+    let zeros = [Element::F32, Element::F16].map(|element| maker.splat(0, element, &[], 0));
+    let body = maker.body(&[zeros, zeros].concat());
+    let args = maker.program.bodies[body].args.clone();
+    let both = [0, 1].map(|nth| {
+        let to = maker.shape(args[nth]).element;
+        maker.op(body, Op::Binary(Binary::Add), &[args[nth], args[2 + nth]], (to, &[]))
+    });
+    maker.program.bodies[body].results = both.to_vec();
+    let results = zeros.map(|zero| maker.like(zero));
+    maker.node(0, Op::Reduce { dims: vec![0], body }, &[sums, zeros].concat(), results.to_vec());
+    let mut program = maker.returns(&results);
+    program.partitions = 8;
+    check(&program, &anywhere(), &mut maker, "two sums");
+}
+
 /// Weights that each layer brings together are in memory for a few layers, and not all of them from the start. Those that
-/// are used again on the way back are brought together again only where there is no memory to hold them until then.
+/// are used again on the way back are brought together again only where there is no memory to hold them until then. However
+/// that is, the device waits for the first of them alone: the others come while it computes the layers before theirs.
 #[test]
 fn layers_hold_only_the_weights_they_are_about_to_use() {
     const LAYERS: usize = 12;
     let compiled = |back: bool, memory: Option<u64>| {
         let mut maker = Maker::new(1);
-        // It takes less to bring a layer's weights together than to add up its results in parts.
-        let of = (Element::F32, &[1 << 15, 4096][..]);
+        // It takes less to bring a layer's weights together than to add up its results in parts, and less than the layer.
+        let of = (Element::F32, &[1 << 16, 4096][..]);
         let mut x = maker.param(Element::F32, of.1);
         let weights: Vec<Value> = (0..LAYERS).map(|_| maker.param(Element::F32, &[4096, 4096])).collect();
         for weight in weights.iter().chain(weights.iter().rev().filter(|_| back)) {
@@ -277,6 +500,8 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
+        let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200)));
+        assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
     let (gathers, tensors, few) = compiled(false, None);
@@ -288,6 +513,117 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     let held = 2 * LAYERS - gathers;
     assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= held + 4, "{tensors} tensors of {gathers}");
     assert!(few < less && less < all, "{less} bytes of {all}, and {few} on the way there");
+}
+
+/// A loop of `layers` layers, each of which uses its weights of all that devices hold in parts, as JAX's scan of a model's
+/// layers does where they are split as FSDP splits them, and where they and the rows of the batch are `kept` so in the
+/// loop, says so. A layer keeps
+/// what it makes between -1 and 1, so that every sum of its products is exact, however it is added up.
+fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool) -> Program {
+    use Element::{F32, S32};
+    let x = maker.param(F32, &[batch, width]);
+    let weights = maker.param(F32, &[layers, width, width]);
+    let state = [maker.splat(0, S32, &[], 0), x];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let counter = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, S32, &[], layers as i64);
+    let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![more];
+    let [counter, x] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let zero = maker.splat(turn, S32, &[], 0);
+    let layer = maker.op(turn, Op::DynamicSlice, &[weights, counter, zero, zero], (F32, &[1, width, width]));
+    let split = over(vec![along(&[]), along(&[DATA]), along(&[])]);
+    let layer = if kept { maker.op(turn, Op::Constrain(split), &[layer], (F32, &[1, width, width])) } else { layer };
+    let layer = maker.op(turn, Op::Reshape, &[layer], (F32, &[width, width]));
+    let y = maker.op(turn, dot(&[], &[(1, 0)]), &[x, layer], (F32, &[batch, width]));
+    let [low, high] = [-1, 1].map(|end| maker.splat(turn, F32, &[], end));
+    let y = maker.op(turn, Op::Clamp, &[low, y, high], (F32, &[batch, width]));
+    let rows = over(vec![along(&[DATA]), along(&[])]);
+    let y = if kept { maker.op(turn, Op::Constrain(rows), &[y], (F32, &[batch, width])) } else { y };
+    let one = maker.splat(turn, S32, &[], 1);
+    let next = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (S32, &[]));
+    maker.program.bodies[turn].results = vec![next, y];
+    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let mut program = maker.returns(&results[1..]);
+    program.partitions = 8;
+    program.functions[0].params[0].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+    program.functions[0].params[1].sharding = Some(over(vec![along(&[]), along(&[DATA]), along(&[])]));
+    program
+}
+
+/// How often `steps` gather, counting each turn of their loops; and how often before any loop.
+fn gathers(steps: &[Step]) -> (u32, u32) {
+    let is_gather = |step: &Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+    let mut all = 0;
+    for step in steps {
+        all += match &step.action {
+            Action::Loop { until: Until::Count(count), steps, .. } => count * gathers(steps).0,
+            _ => u32::from(is_gather(step)),
+        };
+    }
+    let first_loop = steps.iter().position(|step| matches!(step.action, Action::Loop { .. })).unwrap_or(steps.len());
+    (all, steps[..first_loop].iter().filter(|step| is_gather(step)).count() as u32)
+}
+
+/// Layers in a loop gather each layer's weights during the turn before, behind its work, and none twice or in vain, with
+/// any number of layers. They do so also where nothing says to keep the weights split in the loop and all of them would
+/// fit, as gathering all of them before the loop would be waited for. Where two layers' weights do not fit the device,
+/// the loop stays as it was.
+#[test]
+fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
+    for layers in 2..=5 {
+        let mut maker = Maker::new(layers);
+        let program = scanned(&mut maker, layers, [64, 8], true);
+        // So small a turn hides no exchange: its loop gathers ahead where nothing is gathered before it.
+        let ahead: Compiler = |program, options, target| {
+            let mut local = partition(&program, options, target.device.as_ref(), false)?;
+            if target.device.is_some() {
+                assert!(crate::next::ahead(&mut local)?, "a loop that gathers ahead");
+            }
+            finish(local, target, String::new())
+        };
+        check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
+    }
+    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory };
+    let shape = [1 << 16, 4096];
+    for layers in [6, 7] {
+        let compiled = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(None)).expect("a program");
+        assert_eq!(gathers(&compiled.steps), (layers as u32, 1), "{layers}: {:#?}", compiled.steps);
+        let turn = compiled.steps.iter().find_map(|step| match &step.action {
+            Action::Loop { steps, .. } => Some(steps),
+            _ => None,
+        });
+        let turn = turn.expect("a loop of pairs of turns");
+        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(Some(&B200)));
+        assert!(waits < 0.5 * one, "{layers}: {waits} s of waiting in a turn, where an exchange takes {one}");
+        // One layer's weights less than the loop that gathers ahead has: it gathers in each turn, after nothing.
+        let tight = compiled.bytes() - 1;
+        let kept = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(Some(tight))).expect("a program");
+        assert_eq!(gathers(&kept.steps), (layers as u32, 0), "{layers} in {tight} bytes");
+    }
+}
+
+/// Weights that only the second of two kernels needs come while the first one runs, though no memory is of use to both.
+#[test]
+fn an_exchange_goes_behind_a_kernel_where_nothing_is_shared() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::F32, &[1 << 16, 4096]);
+    let whole = maker.param(Element::F32, &[4096, 4096]);
+    let apart = maker.param(Element::F32, &[4096, 2048]);
+    let first = maker.op(0, dot(&[], &[(1, 0)]), &[x, whole], (Element::F32, &[1 << 16, 4096]));
+    let second = maker.op(0, dot(&[], &[(1, 0)]), &[first, apart], (Element::F32, &[1 << 16, 2048]));
+    let mut program = maker.returns(&[second]);
+    program.partitions = 8;
+    for (param, axes) in program.functions[0].params.iter_mut().zip([&[DATA][..], &[], &[DATA]]) {
+        param.sharding = Some(over(vec![along(axes), along(&[])]));
+    }
+    let on = Target { device: Some(B200), devices: (0..8).collect(), memory: None };
+    let compiled = compile(program, &anywhere(), &on).expect("a program");
+    let found = exchanges(&compiled.steps);
+    assert!(matches!(found[..], [Kind::AllGather { .. }]), "{found:?}");
+    let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200)));
+    assert!(waits < 0.01 * one, "{waits} s of waiting, where the exchange takes {one}: {:#?}", compiled.steps);
 }
 
 /// What devices do by themselves along one axis is split along the others as anything is, and what is around it as it says.
@@ -333,7 +669,7 @@ fn composites_stay_whole_where_devices_have_whole_rows() {
         let mut dims = vec![along(&[]), along(&[])];
         dims[dim] = along(&[DATA]);
         program.functions[0].params[0].sharding = Some(over(dims));
-        let local = partition(&program, &anywhere(), None).expect("what a device does");
+        let local = partition(&program, &anywhere(), None, true).expect("what a device does");
         let nodes = local.program.bodies.iter().flat_map(|body| &body.nodes);
         assert_eq!(nodes.filter(|node| matches!(node.op, Op::Composite(_))).count(), usize::from(stays));
         check(&program, &anywhere(), &mut maker, "sums");

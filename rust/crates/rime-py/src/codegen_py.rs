@@ -20,8 +20,8 @@ use rime_ptx::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask,
-    AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
+    InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
@@ -228,6 +228,27 @@ fn codegen_emit_gemm_ptx<'py>(
     softcap=false,
     gqa_ratio=1,
     swizzle="b128",
+    value_dim=None,
+    layout="bhsd",
+    heads=1,
+    spans=None,
+    span_ids=false,
+    span_bits=false,
+    initial=None,
+    values_in_key=false,
+    accurate=false,
+    dq_only=false,
+    bias=None,
+    bias_rows=true,
+    bias_heads=true,
+    band_width=0,
+    band_queries=true,
+    band_origin_rows=true,
+    bias_grads=false,
+    fill=false,
+    dropout=None,
+    drop_queries=false,
+    drop_keys=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -249,7 +270,83 @@ fn codegen_emit_attention_ptx<'py>(
     softcap: bool,
     gqa_ratio: u32,
     swizzle: &str,
+    value_dim: Option<u32>,
+    layout: &str,
+    heads: u32,
+    spans: Option<u32>,
+    span_ids: bool,
+    span_bits: bool,
+    initial: Option<&str>,
+    values_in_key: bool,
+    accurate: bool,
+    dq_only: bool,
+    bias: Option<&str>,
+    bias_rows: bool,
+    bias_heads: bool,
+    band_width: u32,
+    band_queries: bool,
+    band_origin_rows: bool,
+    bias_grads: bool,
+    fill: bool,
+    dropout: Option<f64>,
+    drop_queries: bool,
+    drop_keys: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if spans.is_none() && (span_ids || span_bits) {
+        return Err(val_err("span_ids and span_bits describe spans: set spans"));
+    }
+    if dropout.is_some_and(|rate| !(0.0..1.0).contains(&rate)) {
+        return Err(val_err(format!("dropout is a rate in [0, 1), got {dropout:?}")));
+    }
+    if dropout.is_none() && (drop_queries || drop_keys) {
+        return Err(val_err("drop_queries and drop_keys describe a dropout: set dropout"));
+    }
+    // Each axis flag describes a form that has the axis.
+    let (axes, band_axes) = ((bias_rows, bias_heads) != (true, true), (band_width, band_queries, band_origin_rows) != (0, true, true));
+    match bias {
+        None | Some("separable") if axes || band_axes => {
+            return Err(val_err(format!("bias {bias:?} takes no bias_rows, bias_heads or band arguments")));
+        }
+        Some("key" | "dense") if band_axes => return Err(val_err(format!("bias {bias:?} takes no band arguments"))),
+        _ => {}
+    }
+    let surface = AttentionSurface {
+        layout: match layout {
+            "bhsd" => AttentionLayout::Bhsd,
+            "bshd" => AttentionLayout::Bshd,
+            other => return Err(val_err(format!("unknown attention layout {other:?}"))),
+        },
+        heads,
+        spans: spans.map(|runs| KeySpans { runs, ids: span_ids, bits: span_bits }),
+        initial: match initial {
+            None => None,
+            Some("sinks_head") => Some(InitialState::Sinks { per_query: false }),
+            Some("sinks_query") => Some(InitialState::Sinks { per_query: true }),
+            Some("carried") => Some(InitialState::Carried { values: false }),
+            Some("carried_values") => Some(InitialState::Carried { values: true }),
+            Some(other) => return Err(val_err(format!("unknown attention initial state {other:?}"))),
+        },
+        values_in_key,
+        accurate,
+        dq_only,
+        bias: match bias {
+            None => None,
+            Some("key") => Some(Bias::Key { rows: bias_rows, heads: bias_heads }),
+            Some("dense") => Some(Bias::Dense { rows: bias_rows, heads: bias_heads }),
+            Some("separable") => Some(Bias::Separable),
+            Some("band") => Some(Bias::Band {
+                width: band_width,
+                rows: bias_rows,
+                heads: bias_heads,
+                queries: band_queries,
+                origin_rows: band_origin_rows,
+            }),
+            Some(other) => return Err(val_err(format!("unknown attention bias {other:?}"))),
+        },
+        bias_grads,
+        fill,
+        dropout: dropout.map(|rate| Dropout::of_rate(rate, drop_queries, drop_keys)),
+    };
     let dir = match direction {
         "forward" | "fwd" => AttentionDirection::Forward,
         "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
@@ -267,6 +364,7 @@ fn codegen_emit_attention_ptx<'py>(
         block_q,
         block_kv,
         head_dim,
+        value_dim: value_dim.unwrap_or(head_dim),
         stages,
         cluster_ctas,
         allow_nonportable_cluster,
@@ -276,6 +374,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
+        surface,
     };
     let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
     kernel_to_py(py, &generated)
@@ -2333,6 +2432,7 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     requested_block_kv=0,
     requested_stages=0,
     requested_splits=0,
+    keeps_probabilities=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_attention_launch<'py>(
@@ -2359,6 +2459,7 @@ fn codegen_plan_attention_launch<'py>(
     requested_block_kv: u32,
     requested_stages: u32,
     requested_splits: u32,
+    keeps_probabilities: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
@@ -2383,6 +2484,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_block_kv,
         requested_stages,
         requested_splits,
+        keeps_probabilities,
     };
     let plan = derive_attention_plan(req, facts)
         .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2491,6 +2593,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_block_kv,
             requested_stages: 0,
             requested_splits,
+            keeps_probabilities: false,
         },
         kv_head_major_pages,
     };
@@ -2581,6 +2684,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_block_kv,
             requested_stages: 0,
             requested_splits: 0,
+            keeps_probabilities: false,
         },
     };
     let generated = if backward {

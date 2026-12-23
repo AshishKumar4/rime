@@ -2117,15 +2117,7 @@ fn emit_salted_bf16_to_uh0(body: &mut Vec<String>, state_f32: &str, key_f32: &st
     body.push("mul.lo.u32 %r_sb1, %r_sb1, 0x9E3779B1;".into());
     body.push("mad.lo.u32 %r_sb1, %r_sb2, 0x85EBCA77, %r_sb1;".into());
     body.push("xor.b32 %r_sb1, %r_sb0, %r_sb1;".into());
-    // `fmix32`:
-    body.push("shr.u32 %r_sb2, %r_sb1, 16;".into());
-    body.push("xor.b32 %r_sb1, %r_sb1, %r_sb2;".into());
-    body.push("mul.lo.u32 %r_sb1, %r_sb1, 0x85EBCA6B;".into());
-    body.push("shr.u32 %r_sb2, %r_sb1, 13;".into());
-    body.push("xor.b32 %r_sb1, %r_sb1, %r_sb2;".into());
-    body.push("mul.lo.u32 %r_sb1, %r_sb1, 0xC2B2AE35;".into());
-    body.push("shr.u32 %r_sb2, %r_sb1, 16;".into());
-    body.push("xor.b32 %r_sb1, %r_sb1, %r_sb2;".into());
+    crate::codegen::emit_fmix32(body, "%r_sb1", "%r_sb2");
     // Add low 16 noise bits to finite `state_f32` (exponent < 255), fall back to `cvt.rn.bf16.f32`
     // for non-finite values so Inf/NaN never wrap.
     body.push("and.b32 %r_sb2, %r_sb0, 0x7F800000;".into());
@@ -3394,7 +3386,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 mod staged_tests {
     use super::*;
     use crate::codegen::ir::MmaDType;
-    use crate::codegen::rows::ptx_eval::{
+    use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid,
         s32_bytes,
     };
@@ -3699,7 +3691,7 @@ mod staged_tests {
                 vec![0u8; 16 * 4],
             ],
         );
-        let got = crate::codegen::rows::ptx_eval::read_f32s(&res.buffers[4]);
+        let got = crate::codegen::machine::launch::read_f32s(&res.buffers[4]);
         assert_eq!(got, vec![0.0, 0.0, 0.0, 0.0]);
 
         // 2. Exact zero `norm_eps=0.0` with `q_scale=1.0`, equal tiny readout `y = 1e-4`, and
@@ -3741,7 +3733,7 @@ mod staged_tests {
             ],
         );
         let want_silu1 = 1.0f32 / (1.0f32 + (-1.0f32).exp());
-        let got_eps0 = crate::codegen::rows::ptx_eval::read_f32s(&eps0_res.buffers[6]);
+        let got_eps0 = crate::codegen::machine::launch::read_f32s(&eps0_res.buffers[6]);
         for (i, &v) in got_eps0.iter().enumerate() {
             assert!(
                 (v - want_silu1).abs() < 1e-3,
