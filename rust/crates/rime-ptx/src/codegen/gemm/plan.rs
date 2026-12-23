@@ -2015,6 +2015,24 @@ pub fn raw_operand_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, 
     }
 }
 
+/// Bytes of a tile of `rows` rows of `inner` depths copied as it lies, rows back to back from the step's first
+/// depth (an `mma.sync` stage's operand, `staging::emit_copy_rows`): its placed tile's where it lies as the
+/// product's elements.
+pub fn copy_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
+    let row_bytes = match raw.row_bytes(inner) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    let bytes = match rows.checked_mul(row_bytes) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    match checked_align_up(bytes, 16) {
+        Some(v) => Ok(v),
+        None => Err(GemmPlanError::SmemBudgetExceeded),
+    }
+}
+
 /// How a GEMM's operands lie in global memory, where threads read each through an element program
 /// (`gemm::hooked::Read`) rather than as the product's own type: such an operand is staged, never loaded by TMA,
 /// and so is a B that lies K-minor beside it (`GemmLaunchPlan::uses_tma`).
@@ -2331,8 +2349,8 @@ fn gemm_ring(
             requested_stages,
         );
     }
-    let a = raw_operand_bytes(loaded.a_raw, tile_m, tile_k)?;
-    let b = raw_operand_bytes(loaded.b_raw, tile_n, tile_k)?;
+    let a = copy_bytes(loaded.a_raw, tile_m, tile_k)?;
+    let b = copy_bytes(loaded.b_raw, tile_n, tile_k)?;
     let copies = match a.checked_add(b) {
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),

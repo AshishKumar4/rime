@@ -41,7 +41,7 @@ use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
+    GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
 };
 use crate::codegen::gemm::ring::{
     build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
@@ -1461,7 +1461,7 @@ fn build_gmm_mma_sync(
     let a_bytes = req.dtype.checked_tile_bytes(tile_m * tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
     // An operand read through its program lies in its stage as its copy (`plan::gemm_stages`), B's after A's.
-    let a_region = a_read.map_or(a_bytes, |read| raw_operand_bytes(read.stored.raw(), tile_m, tile_k).unwrap_or(a_bytes));
+    let a_region = a_read.map_or(a_bytes, |read| copy_bytes(read.stored.raw(), tile_m, tile_k).unwrap_or(a_bytes));
     let row_bytes = req.dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes_w = if w_uses_tma {
         tma_atom_bytes(req.dtype, plan.swizzle, tile_k)
