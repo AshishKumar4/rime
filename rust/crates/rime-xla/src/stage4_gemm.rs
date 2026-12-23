@@ -17,7 +17,7 @@ use rime_ptx::codegen::gemm::{
     plan_linear_ce_merge_with_facts, plan_splitk_gemv_merge_with_facts, plan_splitk_gemv_with_facts,
     plan_stage4_gemm_hooked, validate_gemm_round_pre_act,
 };
-use rime_ptx::codegen::gemm::{Hooks, Read};
+use rime_ptx::codegen::gemm::{Hooks, Packing, Plane, Read, Stored};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -304,17 +304,80 @@ pub struct Stage4GemmPlan {
 
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
 /// attribute as `Program::canonical` text: `hook`, its epilogue's; `prologue_a` and `prologue_b`, an
-/// operand's, which lies as that operand's own type (`gemm::Read`).
+/// operand's, which lies as that operand's own type (`gemm::Read`), or packed as `prologue_b_packing` says
+/// (`packing_of`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanHooks {
     pub epilogue: Option<Program>,
-    pub a: Option<(MmaDType, Program)>,
-    pub b: Option<(MmaDType, Program)>,
+    pub a: Option<(Stored, Program)>,
+    pub b: Option<(Stored, Program)>,
+}
+
+/// A packed operand's `Packing` from its composite's text: `g{group} w{words}` and each stream's
+/// `p{bits}.{words}.{offset}`, space apart (`gemm::Packing`, `gemm::Plane`).
+fn packing_of(text: &str) -> Option<Packing> {
+    let mut fields = text.split(' ');
+    let group = fields.next()?.strip_prefix('g')?.parse().ok()?;
+    let words = fields.next()?.strip_prefix('w')?.parse().ok()?;
+    let mut planes = [None, None];
+    for (at, field) in fields.enumerate() {
+        let mut parts = field.strip_prefix('p')?.split('.');
+        let plane = Plane {
+            bits: parts.next()?.parse().ok()?,
+            words: parts.next()?.parse().ok()?,
+            offset: parts.next()?.parse().ok()?,
+        };
+        *planes.get_mut(at)? = Some(plane);
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    Some(Packing { group, words, planes })
+}
+
+/// A read operand's `Stored` on the wire: its tag, then its element type's, or its packing's counts.
+fn encode_stored(out: &mut Vec<u8>, stored: Stored) {
+    match stored {
+        Stored::Elements(dtype) => {
+            out.push(0);
+            out.push(mma_dtype_to_u8(dtype));
+        }
+        Stored::Packed(packing) => {
+            out.push(1);
+            out.extend_from_slice(&packing.group.to_le_bytes());
+            out.extend_from_slice(&packing.words.to_le_bytes());
+            out.push(packing.planes().count() as u8);
+            for plane in packing.planes() {
+                out.push(plane.bits);
+                out.extend_from_slice(&plane.words.to_le_bytes());
+                out.extend_from_slice(&plane.offset.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn decode_stored(cur: &mut PlanCursor<'_>) -> Result<Stored, XlaError> {
+    match cur.read_u8()? {
+        0 => Ok(Stored::Elements(mma_dtype_from_u8(cur.read_u8()?)?)),
+        1 => {
+            let (group, words) = (cur.read_u32()?, cur.read_u32()?);
+            let mut planes = [None, None];
+            let count = usize::from(cur.read_u8()?);
+            if count == 0 || count > planes.len() {
+                return Err(XlaError::Wire(format!("a packed GEMM operand of {count} streams")));
+            }
+            for plane in planes.iter_mut().take(count) {
+                *plane = Some(Plane { bits: cur.read_u8()?, words: cur.read_u16()?, offset: cur.read_u16()? });
+            }
+            Ok(Stored::Packed(Packing { group, words, planes }))
+        }
+        tag => Err(XlaError::Wire(format!("unknown GEMM read operand tag {tag}"))),
+    }
 }
 
 impl PlanHooks {
     pub fn hooks(&self) -> Hooks<'_> {
-        fn read(read: &Option<(MmaDType, Program)>) -> Option<Read<'_>> {
+        fn read(read: &Option<(Stored, Program)>) -> Option<Read<'_>> {
             read.as_ref().map(|(stored, program)| Read { stored: *stored, program })
         }
         Hooks { epilogue: self.epilogue.as_ref(), a: read(&self.a), b: read(&self.b) }
@@ -797,7 +860,7 @@ impl Stage4GemmPlan {
                     encode_program(&mut out, program)?;
                 }
                 for (stored, program) in [&self.hooks.a, &self.hooks.b].into_iter().flatten() {
-                    out.push(mma_dtype_to_u8(*stored));
+                    encode_stored(&mut out, *stored);
                     encode_program(&mut out, program)?;
                 }
             }
@@ -913,7 +976,7 @@ impl Stage4GemmPlan {
                 scatter = (flags & 0x80) != 0;
                 for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
                     if (flags & bit) != 0 {
-                        let stored = mma_dtype_from_u8(cur.read_u8()?)?;
+                        let stored = decode_stored(&mut cur)?;
                         *read = Some((stored, decode_program(&mut cur)?));
                     }
                 }
@@ -1106,16 +1169,22 @@ fn build_gemm_plan(
                     )));
                 }
             };
-            // An operand read through a program lies as its own type, and is multiplied as its program makes it.
+            // An operand read through a program lies as its own type, or packed in 32-bit words as its packing
+            // says, and is multiplied as its program makes it.
             let mut reads = [None, None];
-            for (at, (read, program)) in reads.iter_mut().zip([prologue_a, prologue_b]).enumerate() {
+            let packings = [attrs.take_str("prologue_a_packing")?, attrs.take_str("prologue_b_packing")?];
+            for (at, ((read, program), packing)) in reads.iter_mut().zip([prologue_a, prologue_b]).zip(packings).enumerate() {
                 let Some(program) = program else { continue };
-                let stored = wire_dtype_to_mma_dtype(req.operands[at].dtype);
+                let stored = match (packing, req.operands[at].dtype) {
+                    (Some(text), Dtype::U32) => packing_of(text).map(Stored::Packed),
+                    (None, dtype) => wire_dtype_to_mma_dtype(dtype).map(Stored::Elements),
+                    (Some(_), _) => None,
+                };
                 match (stored, multiplied_as(&program)) {
                     (Some(stored), Some(_)) => *read = Some((stored, program)),
                     _ => {
                         return Ok(Err(format!(
-                            "a GEMM operand of {:?} read through a program making {:?}",
+                            "a GEMM operand of {:?} (packed as {packing:?}) read through a program making {:?}",
                             req.operands[at].dtype,
                             program.outputs().first().map(|output| output.dtype),
                         )));

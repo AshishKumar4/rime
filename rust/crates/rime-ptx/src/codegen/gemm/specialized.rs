@@ -31,7 +31,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan,
-    next_tmem_pow2, raw_operand_bytes,
+    next_tmem_pow2, raw_operand_bytes, RawOperand,
 };
 use crate::codegen::gemm::ring::emit_coalesced_row_stores;
 use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
@@ -1205,7 +1205,7 @@ pub fn plan_chained_gemm_with_facts(
                 NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
             );
         let operand = |rows: u32| {
-            let raw = if staged { raw_operand_bytes(spec.dtype, rows, plan.tile_k).ok()? } else { 0 };
+            let raw = if staged { raw_operand_bytes(RawOperand::Elements(spec.dtype), rows, plan.tile_k).ok()? } else { 0 };
             spec.dtype.checked_tile_bytes(rows * plan.tile_k)?.checked_add(raw)
         };
         let weights = operand(plan.tile_n)?.checked_mul(p_cnt as u32)?;
