@@ -856,6 +856,8 @@ pub(super) fn emit_bias_grad_points(body: &mut Vec<String>, spec: &AttentionCode
             format!("and.pred %p_bias_s, %p_bias_s, %p_bias_q{slot};"),
             "sub.u32 %r_bias_c, %r_bias_c, 3;".into(),
         ]);
+        // Each term one at a time from its own column, which a key before the band's first leaves past its last: no
+        // address derives from another's.
         for c in 0..4u32 {
             if c > 0 {
                 body.push("add.u32 %r_bias_c, %r_bias_c, 1;".into());
@@ -863,7 +865,9 @@ pub(super) fn emit_bias_grad_points(body: &mut Vec<String>, spec: &AttentionCode
             body.extend([
                 format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
                 "and.pred %p_bias, %p_bias, %p_bias_s;".into(),
-                format!("@%p_bias red.global.add.f32 [%rd_sf_ptr + {}], {g}{};", 4 * c, group + c),
+                "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
+                format!("add.u64 %rd_sf_ptr, %rd_dbias_row{slot}, %rd_sf;"),
+                format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {g}{};", group + c),
             ]);
         }
     }

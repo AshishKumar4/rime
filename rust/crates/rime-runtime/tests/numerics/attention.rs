@@ -663,9 +663,10 @@ fn span_operands(gpu: &Gpu, stream: &mut Stream, call: Call, spans: KeySpans, op
     tensors
 }
 
-/// The keys a band of [`BAND`] keys starts at for each query, in steps of 8.
+/// The key a band of [`BAND`] keys starts at for each query: one apart, so that bands begin inside every group of four
+/// keys a gradient adds at once.
 fn band_origin(query: usize) -> i32 {
-    ((query as i32 - 40).max(0) / 8) * 8
+    (query as i32 - 41).max(0)
 }
 
 /// The keys a band holds.
