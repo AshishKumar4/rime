@@ -162,7 +162,7 @@ fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDe
         PtxRegDecl::bank(PtxType::F32, "%f_sg_e", 16),
         // A packed operand's codes, a stream each (`hooked::Packing`), and where each lies in its row's words.
         PtxRegDecl::bank(PtxType::U32, "%r_sg_code", 2),
-        PtxRegDecl::named(PtxType::U32, &["%r_sg_g0", "%r_sg_gw", "%r_sg_in", "%r_sg_wi", "%r_sg_sh"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_sg_g0", "%r_sg_kw", "%r_sg_gw", "%r_sg_in", "%r_sg_wi", "%r_sg_sh"]),
         PtxRegDecl::bank(PtxType::B16, "%rs_sg_h", 2),
         PtxRegDecl::named(PtxType::B32, &["%b_sg_pair"]),
     ]);
@@ -546,13 +546,16 @@ impl StagedRows<'_> {
                 for e in 0..elements {
                     body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {};", first + e));
                     body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+                    // Its codes where the slot holds them: past K, the step's first depth's, which the slot has
+                    // (the element is zero whatever they are); its sides at its depth clamped within K.
+                    body.push("selp.u32 %r_sg_kw, %r_sg_kc, %r_sg_k0, %p_sg_kin;".into());
                     body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
                     body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
                     // The element's group's first word in the slot, and its depth within the group.
-                    body.push(format!("div.u32 %r_sg_gw, %r_sg_kc, {group};"));
+                    body.push(format!("div.u32 %r_sg_gw, %r_sg_kw, {group};"));
                     body.push("sub.u32 %r_sg_gw, %r_sg_gw, %r_sg_g0;".into());
                     body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
-                    body.push(format!("rem.u32 %r_sg_in, %r_sg_kc, {group};"));
+                    body.push(format!("rem.u32 %r_sg_in, %r_sg_kw, {group};"));
                     for (lane, plane) in lanes.iter().zip(packing.planes()) {
                         let (block, words) = (plane.block(), u32::from(plane.words));
                         // Word `offset + (in / block) * words + in % words`; the code `(in % block) / words`.
@@ -572,7 +575,7 @@ impl StagedRows<'_> {
                         }
                     }
                     let lane = format!("%f_sg_e{e}");
-                    let made = read.hooked.element(body, &lanes, element_row, false);
+                    let made = read.hooked.element(body, &lanes, element_row, read.accurate);
                     body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
                 }
                 emit_narrow(body, placed, elements);
