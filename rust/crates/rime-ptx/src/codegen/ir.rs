@@ -493,16 +493,22 @@ pub struct SmemMatrixDesc {
 
 /// Reads a shared-memory matrix descriptor (`encode_smem_matrix_desc`'s and `encode_tcgen05_smem_desc`'s inverse).
 pub const fn decode_smem_matrix_desc(desc: u64) -> SmemMatrixDesc {
+    // Each offset keeps 14 bits of 16-byte units, at bits 0, 16 and 32; the swizzle is bits 62 and 63.
+    let code = desc / (1 << 62);
+    let swizzle = if code == 0 {
+        SwizzleMode::None
+    } else if code == 1 {
+        SwizzleMode::B128
+    } else if code == 2 {
+        SwizzleMode::B64
+    } else {
+        SwizzleMode::B32
+    };
     SmemMatrixDesc {
-        start: ((desc & 0x3fff) << 4) as u32,
-        lbo: ((desc >> 16 & 0x3fff) << 4) as u32,
-        sbo: ((desc >> 32 & 0x3fff) << 4) as u32,
-        swizzle: match desc >> 62 {
-            0 => SwizzleMode::None,
-            1 => SwizzleMode::B128,
-            2 => SwizzleMode::B64,
-            _ => SwizzleMode::B32,
-        },
+        start: (desc % (1 << 14) * 16) as u32,
+        lbo: (desc / (1 << 16) % (1 << 14) * 16) as u32,
+        sbo: (desc / (1 << 32) % (1 << 14) * 16) as u32,
+        swizzle,
     }
 }
 
@@ -518,12 +524,14 @@ pub struct Tcgen05Shape {
 
 /// Reads M, N and the majors of a `tcgen05.mma` instruction descriptor; `scaled` kinds keep M in 128-row units.
 pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
-    let m = if scaled { (idesc >> 27 & 3) * 128 } else { (idesc >> 24 & 0x1f) * 16 };
+    // M is bits 24..29 in 16-row units, or 27..29 in 128-row units for the scaled kinds; N bits 17..23 in 8-column
+    // units; the majors bits 15 and 16.
+    let m = if scaled { idesc / (1 << 27) % 4 * 128 } else { idesc / (1 << 24) % 32 * 16 };
     Tcgen05Shape {
         m,
-        n: (idesc >> 17 & 0x3f) * 8,
-        a_mn_major: idesc >> 15 & 1 == 1,
-        b_mn_major: idesc >> 16 & 1 == 1,
+        n: idesc / (1 << 17) % 64 * 8,
+        a_mn_major: idesc / (1 << 15) % 2 == 1,
+        b_mn_major: idesc / (1 << 16) % 2 == 1,
     }
 }
 
