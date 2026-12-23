@@ -67,10 +67,29 @@ jobs:
   ci:
     name: Verify and build release artifacts
     needs: verify-version
+    # Those ci.yml's jobs ask for, skipped here or not.
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/ci.yml
     with:
       upload_artifacts: true
       expected_version: ${{ needs.verify-version.outputs.wheel_version }}
+
+  # Main's own run leaves a commit this release's tag names to the run above (ci.yml's `passed`), so where that did not
+  # pass, or was stopped, main's begins.
+  main:
+    name: Check main where this run did not
+    needs: ci
+    if: ${{ always() && github.event_name == 'push' && needs.ci.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   publish-release:
     name: Verify checksums and publish release
