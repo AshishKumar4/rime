@@ -10,6 +10,7 @@
 
 use rime_facts::TargetSm;
 
+use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
@@ -17,7 +18,8 @@ use crate::codegen::ir::{
     PtxType, align_up,
 };
 use crate::codegen::legalize::{
-    IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request,
+    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts,
+    legalize_nvidia_request_with_facts,
 };
 use crate::codegen::rows::primitives::{
     ReduceOp as BlockReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32 as emit_load_to_f32,
@@ -173,9 +175,31 @@ pub const fn validate_reduction_spec(
     }
 }
 
-/// Emits one complete certified PTX row/block reduction kernel across ALL NVIDIA SMs.
-pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, EmitError<ReductionSpecError>> {
+/// Emission-free ISA plan, layout, and formal launch ABI shared by Stage 4 `reduction`
+/// plan-only admission and compile-time PTX emission.
+#[derive(Debug, Clone)]
+pub struct PlannedReductionKernel {
+    pub target_sm: TargetSm,
+    pub layout: ReductionLayout,
+    pub isa_plan: LegalizedIsaPlan,
+    pub formal_abi: FormalKernelAbi,
+}
+
+/// Plans one Stage 4 row/block reduction kernel against caller-supplied `facts` without emitting
+/// PTX or running `audit_protocol`.
+pub fn plan_reduction_kernel_with_facts(
+    spec: ReductionSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedReductionKernel, ReductionSpecError> {
+    if facts.target_sm != spec.target_sm {
+        return Err(ReductionSpecError::Legalize(
+            IsaLegalityError::CatalogFactUnavailable,
+        ));
+    }
     let layout = validate_reduction_spec(spec)?;
+    if matches!(spec.epilogue, ReductionEpilogue::RowQuantizeFp8E4M3) && !facts.supports_fp8 {
+        return Err(ReductionSpecError::Fp8QuantizeRequiresSm89OrNewer);
+    }
     let legalize_req = IsaRequest {
         target_sm: spec.target_sm,
         mma_dtype: spec.io_dtype.to_mma_dtype(),
@@ -194,8 +218,32 @@ pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, Emi
         uses_clc: false,
         uses_pdl: spec.uses_pdl,
     };
-    let plan = legalize_nvidia_request(legalize_req).map_err(ReductionSpecError::Legalize)?;
+    let isa_plan =
+        legalize_nvidia_request_with_facts(legalize_req, facts).map_err(ReductionSpecError::Legalize)?;
+    let formal_abi = build_reduction_formal_abi(spec, layout);
+    Ok(PlannedReductionKernel {
+        target_sm: spec.target_sm,
+        layout,
+        isa_plan,
+        formal_abi,
+    })
+}
+
+/// Emits one complete certified PTX row/block reduction kernel across ALL NVIDIA SMs.
+pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, EmitError<ReductionSpecError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(ReductionSpecError::Legalize)?;
+    emit_reduction_kernel_with_facts(spec, facts)
+}
+
+/// Emits one complete certified PTX row/block reduction kernel against explicit [`NvidiaTargetFacts`].
+pub fn emit_reduction_kernel_with_facts(
+    spec: ReductionSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<ReductionSpecError>> {
+    let planned = plan_reduction_kernel_with_facts(spec, facts)?;
+    let layout = planned.layout;
+    let plan = planned.isa_plan;
+    let formal_abi = planned.formal_abi;
 
     let arch_tag = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let prec_tag = if spec.accurate { "acc" } else { "fast" };
@@ -766,7 +814,6 @@ pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, Emi
         body: body.into(),
     };
 
-    let formal_abi = build_reduction_formal_abi(spec, layout);
     certify_kernel(Emitter::Reduction, facts, plan, 0, kernel, formal_abi)
 }
 
@@ -1048,6 +1095,60 @@ mod tests {
             crate::codegen::ir::audit_kernel_ir(k).unwrap();
         }
         assert!(ln_acc.ptx_text.contains("L_ln_var:"));
+    }
+
+    #[test]
+    fn planned_reduction_matches_emitted_and_honors_facts() {
+        let sm80_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let sm103_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let spec = ReductionSpec {
+            target_sm: TargetSm::Sm80,
+            kind: ReductionKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            epilogue: ReductionEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            has_residual: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 256,
+            row_width_hint: 2048,
+        };
+        assert!(plan_reduction_kernel_with_facts(spec, sm103_facts).is_err());
+        assert!(emit_reduction_kernel_with_facts(spec, sm103_facts).is_err());
+
+        let planned = plan_reduction_kernel_with_facts(spec, sm80_facts).unwrap();
+        let emitted = emit_reduction_kernel_with_facts(spec, sm80_facts).unwrap();
+        assert_eq!(planned.isa_plan, emitted.plan);
+        let mut norm_abi = emitted.formal_abi.clone();
+        norm_abi.ptx_blake3 = [0u8; 32];
+        norm_abi.starts = Default::default();
+        assert_eq!(planned.formal_abi, norm_abi);
+
+        let mut tight_sm80 = sm80_facts;
+        tight_sm80.max_smem_bytes = planned.formal_abi.smem_bytes.saturating_sub(16);
+        assert!(plan_reduction_kernel_with_facts(spec, tight_sm80).is_err());
+        assert!(emit_reduction_kernel_with_facts(spec, tight_sm80).is_err());
+
+        // Same-SM narrowed `supports_fp8 = false` on Sm89 must reject RowQuantizeFp8E4M3 in both
+        // planning and emission.
+        let fp8_spec = ReductionSpec {
+            target_sm: TargetSm::Sm89,
+            epilogue: ReductionEpilogue::RowQuantizeFp8E4M3,
+            ..spec
+        };
+        let sm89_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let mut sm89_no_fp8 = sm89_facts;
+        sm89_no_fp8.supports_fp8 = false;
+        assert!(plan_reduction_kernel_with_facts(fp8_spec, sm89_facts).is_ok());
+        assert!(matches!(
+            plan_reduction_kernel_with_facts(fp8_spec, sm89_no_fp8),
+            Err(ReductionSpecError::Fp8QuantizeRequiresSm89OrNewer)
+        ));
+        assert!(matches!(
+            emit_reduction_kernel_with_facts(fp8_spec, sm89_no_fp8),
+            Err(EmitError::Plan(ReductionSpecError::Fp8QuantizeRequiresSm89OrNewer))
+        ));
     }
 }
 

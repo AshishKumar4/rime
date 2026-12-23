@@ -18,10 +18,12 @@ use rime_ptx::codegen::legalize::NvidiaIsaFamily;
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
-    derive_chunked_v_swizzle, derive_recurrence_plan, emit_recurrence_ptx_with_facts, tma_row_swizzle_ok,
+    derive_chunked_v_swizzle, derive_recurrence_plan, emit_recurrence_ptx_with_facts,
+    plan_recurrence_with_facts, tma_row_swizzle_ok,
 };
 use rime_ptx::codegen::reduction::{
-    ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
+    ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec,
+    emit_reduction_kernel_with_facts, plan_reduction_kernel_with_facts,
 };
 
 use crate::plan::PlanOutcome;
@@ -30,10 +32,11 @@ use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
-    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
-    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
-    parse_swizzle_str, planned_emission, positive_u32_dim, swizzle_from_u8, swizzle_to_u8,
-    validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
+    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8,
+    mma_dtype_to_u8, parse_attention_mask_attr, parse_attention_scale_softcap_attrs,
+    parse_recurrence_decay_attr, parse_swizzle_str, planned_emission, positive_u32_dim,
+    swizzle_from_u8, swizzle_to_u8, validate_attention_scale_softcap_bits,
+    wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, DeviceTarget, OutputAlias, RegionPlanRequest,
@@ -211,34 +214,11 @@ impl Stage4FamilyPlan {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
         match *self {
-            Self::Reduction {
-                target_sm,
-                kind,
-                io_dtype,
-                epilogue,
-                has_weight,
-                has_bias,
-                has_residual,
-                accurate,
-                uses_pdl,
-                threads_per_block,
-                row_width_hint,
-                ..
-            } => {
-                let spec = ReductionSpec {
-                    target_sm,
-                    kind,
-                    io_dtype,
-                    epilogue,
-                    has_weight,
-                    has_bias,
-                    has_residual,
-                    accurate,
-                    uses_pdl,
-                    threads_per_block,
-                    row_width_hint,
-                };
-                emit_reduction_kernel(spec)
+            Self::Reduction { .. } => {
+                let spec = self.reduction_spec().ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
+                })?;
+                emit_reduction_kernel_with_facts(spec, facts)
                     .map_err(emit_reason)
             }
             Self::Attention {
@@ -280,37 +260,80 @@ impl Stage4FamilyPlan {
                 emit_attention_ptx_with_facts(&spec, facts)
                     .map_err(emit_reason)
             }
-            Self::Recurrence {
-                target_sm,
-                stage,
-                decay,
-                delta_rule,
-                dtype,
-                chunk_size,
-                key_dim,
-                value_block,
-                stages,
-                uses_pdl,
-                swizzle,
-            } => {
-                let spec = RecurrenceCodegenSpec {
-                    symbol: self.canonical_symbol(encoded_plan),
-                    target_sm,
-                    stage,
-                    decay,
-                    delta_rule,
-                    dtype,
-                    chunk_size,
-                    key_dim,
-                    value_block,
-                    stages,
-                    uses_pdl,
-                    swizzle,
-                };
+            Self::Recurrence { .. } => {
+                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
+                })?;
                 emit_recurrence_ptx_with_facts(&spec, facts)
                     .map_err(emit_reason)
             }
         }
+    }
+
+    fn reduction_spec(&self) -> Option<ReductionSpec> {
+        let Self::Reduction {
+            target_sm,
+            kind,
+            io_dtype,
+            epilogue,
+            has_weight,
+            has_bias,
+            has_residual,
+            accurate,
+            uses_pdl,
+            threads_per_block,
+            row_width_hint,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        Some(ReductionSpec {
+            target_sm,
+            kind,
+            io_dtype,
+            epilogue,
+            has_weight,
+            has_bias,
+            has_residual,
+            accurate,
+            uses_pdl,
+            threads_per_block,
+            row_width_hint,
+        })
+    }
+
+    fn recurrence_spec(&self, encoded_plan: &[u8]) -> Option<RecurrenceCodegenSpec> {
+        let Self::Recurrence {
+            target_sm,
+            stage,
+            decay,
+            delta_rule,
+            dtype,
+            chunk_size,
+            key_dim,
+            value_block,
+            stages,
+            uses_pdl,
+            swizzle,
+        } = *self
+        else {
+            return None;
+        };
+        Some(RecurrenceCodegenSpec {
+            symbol: self.canonical_symbol(encoded_plan),
+            target_sm,
+            stage,
+            decay,
+            delta_rule,
+            dtype,
+            chunk_size,
+            key_dim,
+            value_block,
+            stages,
+            uses_pdl,
+            swizzle,
+        })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1140,12 +1163,73 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let backend_config = plan.encode();
+    let output_aliases = plan.required_output_aliases();
+    let scalar_f32_bits = plan.scalar_f32_bits();
+    if let Some(spec) = plan.reduction_spec() {
+        let facts = match device_facts(
+            plan.target_sm(),
+            req.target.smem_per_block_optin,
+            req.target.sm_count,
+        ) {
+            Ok(f) => f,
+            Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        };
+        let planned = match plan_reduction_kernel_with_facts(spec, facts) {
+            Ok(p) => p,
+            Err(reason) => {
+                return Ok(PlanOutcome::Declined(format!(
+                    "Stage 4 {} kernel rejected: {reason:?}",
+                    plan.composite_name()
+                )));
+            }
+        };
+        return finalize_stage4_plan_abi(
+            req,
+            target_sm,
+            &planned.formal_abi,
+            planned.isa_plan.ptx_version,
+            output_aliases,
+            &scalar_f32_bits,
+            backend_config,
+            b"rime.xla.plan.stage4_families.v1",
+            plan.composite_name(),
+        );
+    }
+    if let Some(spec) = plan.recurrence_spec(&backend_config) {
+        let facts = match device_facts(
+            plan.target_sm(),
+            req.target.smem_per_block_optin,
+            req.target.sm_count,
+        ) {
+            Ok(f) => f,
+            Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        };
+        let planned = match plan_recurrence_with_facts(&spec, facts).map_err(emit_reason) {
+            Ok(p) => p,
+            Err(EmitError::Plan(reason)) => {
+                return Ok(PlanOutcome::Declined(format!(
+                    "Stage 4 {} kernel rejected: {reason}",
+                    plan.composite_name()
+                )));
+            }
+            Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
+        };
+        return finalize_stage4_plan_abi(
+            req,
+            target_sm,
+            &planned.formal_abi,
+            planned.isa_plan.ptx_version,
+            output_aliases,
+            &scalar_f32_bits,
+            backend_config,
+            b"rime.xla.plan.stage4_families.v1",
+            plan.composite_name(),
+        );
+    }
     let emitted = match planned_emission(plan.emit_kernel(&backend_config, &req.target), plan.composite_name())? {
         Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let output_aliases = plan.required_output_aliases();
-    let scalar_f32_bits = plan.scalar_f32_bits();
     finalize_stage4_plan(
         req,
         target_sm,
