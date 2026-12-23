@@ -184,7 +184,7 @@ impl Format {
             return self.zero(negative);
         }
         // The exponent of the last digit that there is room for.
-        let first = 127 - digits.leading_zeros() as i32;
+        let first = length(digits) as i32 - 1;
         let wanted = exponent + first - self.fraction as i32;
         let mut last = if wanted < self.least() { self.least() } else { wanted };
         let mut kept = if last <= exponent {
@@ -225,13 +225,40 @@ const fn kept(rounding: Rounding, negative: bool, digits: u128, cut: u32, more: 
     whole + up as u64
 }
 
+/// How many binary digits a number has: none if it is zero.
+const fn length(val: u128) -> u32 {
+    let (mut left, mut found, mut by) = (val, 0, 64);
+    // What is left has at most twice as many as `by`.
+    while by > 0 {
+        if left >= 1 << by {
+            left /= 1 << by;
+            found += by;
+        }
+        by /= 2;
+    }
+    found + left as u32
+}
+
+/// The largest number whose square is not more than `val`.
+const fn root(val: u128) -> u128 {
+    let (mut root, mut place) = (0, 1 << 63);
+    // Its square is not more than `val`, and that of it and two of `place` is.
+    while place > 0 {
+        if (root + place) * (root + place) <= val {
+            root += place;
+        }
+        place /= 2;
+    }
+    root
+}
+
 const fn exact(value: Value) -> Exact {
     Exact { negative: value.negative, digits: value.digits as u128, exponent: value.exponent, more: false }
 }
 
 /// The same number, which is not zero, of 126 digits.
 const fn filled(a: Exact) -> Exact {
-    let by = a.digits.leading_zeros() - 2;
+    let by = 126 - length(a.digits);
     Exact { digits: a.digits << by, exponent: a.exponent - by as i32, ..a }
 }
 
@@ -335,7 +362,7 @@ pub const fn div(of: Format, rounding: Rounding, a: u64, b: u64) -> u64 {
         (Kind::Number, Kind::Number) if x.digits == 0 => of.zero(negative),
         (Kind::Number, Kind::Number) => {
             // So many digits that the quotient has two more than are kept.
-            let by = of.fraction + 4 + x.digits.leading_zeros() - y.digits.leading_zeros();
+            let by = of.fraction + 4 + length(y.digits as u128) - length(x.digits as u128);
             let (all, over) = ((x.digits as u128) << by, y.digits as u128);
             let exponent = x.exponent - y.exponent - by as i32;
             of.round(rounding, false, Exact { negative, digits: all / over, exponent, more: all % over != 0 })
@@ -353,12 +380,12 @@ pub const fn sqrt(of: Format, rounding: Rounding, a: u64) -> u64 {
         Kind::Number if x.negative => of.invalid(),
         Kind::Number => {
             // Two digits more than are kept, of an even power.
-            let least = 2 * (of.fraction + 3) + x.digits.leading_zeros() - 63;
+            let least = 2 * (of.fraction + 3) + 1 - length(x.digits as u128);
             let by = least + (x.exponent - least as i32).rem_euclid(2) as u32;
             let all = (x.digits as u128) << by;
-            let root = all.isqrt();
+            let digits = root(all);
             let exponent = (x.exponent - by as i32) / 2;
-            of.round(rounding, false, Exact { negative: false, digits: root, exponent, more: root * root != all })
+            of.round(rounding, false, Exact { negative: false, digits, exponent, more: digits * digits != all })
         }
     }
 }
@@ -436,6 +463,11 @@ pub const fn convert(from: Format, to: Format, rounding: Rounding, saturates: bo
         }
         Kind::Nan => to.nan(),
     }
+}
+
+/// `a`, or the zero of its sign if it is a number too small to be normal.
+pub const fn flushed(of: Format, a: u64) -> u64 {
+    if of.magnitude(a) < 1 << of.fraction { of.zero(of.is_negative(a)) } else { a }
 }
 
 /// A whole number that is next to `a`, as a float of the same type.
@@ -560,12 +592,47 @@ pub const fn shr(signed: bool, width: u32, a: u64, by: u64) -> u64 {
     wrapped(width, number(signed, width, a).div_euclid(1 << by))
 }
 
+/// The last `width` bits of `a`, as moves and conversions between integers keep them.
+pub const fn low(width: u32, a: u64) -> u64 {
+    (a as u128 % (1 << width)) as u64
+}
+
+/// The integer of `width` bits in `a`, below zero or not, as one of 64.
+pub const fn extended(width: u32, a: u64) -> u64 {
+    wrapped(64, number(true, width, a))
+}
+
+/// `width` bits of `high`, and as many of `low` after them.
+pub const fn joined(width: u32, high: u64, low: u64) -> u64 {
+    high % (1 << width) * (1 << width) + low % (1 << width)
+}
+
+pub const fn not(width: u32, a: u64) -> u64 {
+    low(width, u64::MAX) - low(width, a)
+}
+
+pub const fn select(first: bool, a: u64, b: u64) -> u64 {
+    if first { a } else { b }
+}
+
+/// 32 bits of `high` and `low` side by side, `by` places before the last, or as many as there are of `high`.
+pub const fn funnel(low: u64, high: u64, by: u64) -> u64 {
+    let all = joined(32, high, low);
+    let by = by % (1 << 32);
+    all / (1 << if by > 32 { 32 } else { by }) % (1 << 32)
+}
+
 pub const fn clz(width: u32, a: u64) -> u64 {
-    (number(false, width, a) as u64).leading_zeros() as u64 - (64 - width) as u64
+    (width - length(low(width, a) as u128)) as u64
 }
 
 pub const fn popc(width: u32, a: u64) -> u64 {
-    (number(false, width, a) as u64).count_ones() as u64
+    let (mut left, mut ones) = (low(width, a), 0);
+    while left > 0 {
+        ones += left % 2;
+        left /= 2;
+    }
+    ones
 }
 
 // --- addresses ----------------------------------------------------------------------------------
@@ -607,6 +674,67 @@ pub const fn box_address(swizzle: Swizzle, to: u32, row: u32, row_bytes: u32, by
     swizzle.apply(to + row * apart + byte)
 }
 
+/// Where an operand of `wgmma` or `tcgen05` is in shared memory, by its descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Matrix {
+    pub start: u32,
+    /// How many bytes its atoms are apart, one way and the other: along K and then every 8 rows, unless it is swizzled
+    /// or lies with its rows next to each other.
+    pub leading: u32,
+    pub stride: u32,
+    /// The line of 128 bytes of the swizzle that it starts at.
+    pub first_line: u32,
+    pub swizzle: Swizzle,
+}
+
+/// Where element `k` of row `row` of A, or of a column of B, is. An element has so many `bytes`, and those next to each
+/// other are of one row, or of one `k` if the operand is not `by_row`.
+pub const fn operand_address(of: Matrix, bytes: u32, by_row: bool, row: u32, k: u32) -> u32 {
+    let Matrix { start, leading, stride, first_line, swizzle } = of;
+    let (span, in_chunk) = (swizzle.span(), 16 / bytes);
+    let at = if by_row && span == 0 {
+        row % 8 * 16 + row / 8 * stride + k % in_chunk * bytes + k / in_chunk * leading
+    } else if by_row {
+        row % 8 * span + row / 8 * stride + k * bytes
+    } else if span == 0 {
+        row % in_chunk * bytes + row / in_chunk * stride + k % 8 * 16 + k / 8 * leading
+    } else {
+        let in_line = span / bytes;
+        row % in_line * bytes + row / in_line * leading + k % 8 * span + k / 8 * stride
+    };
+    // The swizzle counts lines from so many before where it starts.
+    let before = 128 * ((8 - first_line % 8) % 8);
+    swizzle.apply(start + at + before) - before
+}
+
+/// The row and the column of the product that value `nth` of `lane` is, in warp `warp` of the four that share `wgmma`.
+/// `mma.sync` has it as the first of them does.
+pub const fn accumulator_place(warp: u32, lane: u32, nth: u32) -> (u32, u32) {
+    (16 * warp + lane / 4 + 8 * (nth / 2 % 2), 2 * (lane % 4) + nth % 2 + 8 * (nth / 4))
+}
+
+/// The row of A and the four bytes of its 32 that register `nth` of `lane` has, in warp `warp` of four. Of `mma.sync`, B
+/// has a column where A has a row, whose halves are in registers 0 and 2.
+pub const fn fragment_place(warp: u32, lane: u32, nth: u32) -> (u32, u32) {
+    (16 * warp + lane / 4 + 8 * (nth % 2), lane % 4 + 4 * (nth / 2))
+}
+
+/// The lane of tensor memory with row `row` of a product of so many `rows`, which starts at lane `first`: 64 rows are 16
+/// in each warp's.
+pub const fn product_lane(rows: u32, first: u32, row: u32) -> u32 {
+    if rows == 64 { first + 32 * (row / 16) + row % 16 } else { first + row }
+}
+
+/// The lane and the column of the word with the scales of `row` of A.
+pub const fn row_scale(first: u32, row: u32) -> (u32, u32) {
+    (tmem_lane(first) + row, tmem_column(first) + row / 32)
+}
+
+/// The same of column `column` of B, for the products of `row`.
+pub const fn column_scale(first: u32, row: u32, column: u32) -> (u32, u32) {
+    (tmem_lane(first) + 32 * (row / 32) + column % 32, tmem_column(first) + column / 32)
+}
+
 /// The lane and the column that an address in tensor memory names.
 pub const fn tmem_lane(at: u32) -> u32 {
     at / (1 << 16)
@@ -614,6 +742,52 @@ pub const fn tmem_lane(at: u32) -> u32 {
 
 pub const fn tmem_column(at: u32) -> u32 {
     at % (1 << 16)
+}
+
+// --- barriers -----------------------------------------------------------------------------------
+
+/// The most arrivals and the most bytes that an mbarrier counts (PTX ISA, table 43).
+pub const BARRIER_MOST: u32 = (1 << 20) - 1;
+
+/// What an mbarrier counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Barrier {
+    /// How many phases have ended. The barrier itself has only whether that is an odd number.
+    pub phases: u32,
+    /// The arrivals that each phase waits for.
+    pub count: u32,
+    /// Those that the current one still waits for.
+    pub left: u32,
+    /// The bytes that were announced and did not come yet, or came before that.
+    pub bytes: i64,
+}
+
+/// What no phase can count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overrun {
+    Arrivals,
+    Bytes,
+}
+
+/// The barrier after so many more `arrivals`, and with so many more `bytes` to come, or fewer: as soon as nothing is left
+/// of either, the next phase starts.
+pub const fn arrive(of: Barrier, arrivals: u32, bytes: i64) -> Result<Barrier, Overrun> {
+    if arrivals > of.left {
+        return Err(Overrun::Arrivals);
+    }
+    let (left, bytes) = (of.left - arrivals, of.bytes + bytes);
+    if bytes > BARRIER_MOST as i64 || bytes < -(BARRIER_MOST as i64) {
+        return Err(Overrun::Bytes);
+    }
+    if left == 0 && bytes == 0 {
+        return Ok(Barrier { phases: of.phases + 1, left: of.count, bytes, ..of });
+    }
+    Ok(Barrier { left, bytes, ..of })
+}
+
+/// Whether a wait for `parity` is through: the last phase that ended had it.
+pub const fn has_ended(phases: u32, parity: u32) -> bool {
+    phases % 2 != parity
 }
 
 // --- lanes --------------------------------------------------------------------------------------
@@ -854,6 +1028,11 @@ mod tests {
             assert_eq!(own, [u64::from(p.max(q) as u32), u64::from(x.min(y)), i.min(j) as u64]);
             let less = [int_compare(Comparison::Lt, true, 32, a, b), int_compare(Comparison::Ge, false, 64, a, b)];
             assert_eq!(less, [p < q, a >= b]);
+            assert_eq!([low(32, a), low(64, a), not(32, a), not(64, a)], [x.into(), a, (!x).into(), !a]);
+            assert_eq!(extended(32, a), i64::from(p) as u64);
+            assert_eq!(joined(16, a, b), u64::from(x << 16 | y & 0xffff));
+            let pair = u64::from(y) << 32 | u64::from(x);
+            assert_eq!(funnel(a, b, c % 40), u64::from((pair >> (c % 40).min(32)) as u32));
             assert_eq!([clz(32, a), clz(64, a), popc(32, a), popc(64, a)], [
                 x.leading_zeros(), a.leading_zeros(), x.count_ones(), a.count_ones(),
             ].map(u64::from));
@@ -865,6 +1044,27 @@ mod tests {
             let want = [a.checked_shl(by as u32), a.checked_shr(by as u32)].map(Option::unwrap_or_default);
             assert_eq!(own, [want[0], want[1], (i >> by.min(63)) as u64], "{a} {by}");
         }
+    }
+
+    #[test]
+    fn a_phase_ends_once_all_arrived_and_all_bytes_came() {
+        let start = Barrier { phases: 0, count: 2, left: 2, bytes: 0 };
+        // In whichever order they are told of, and none of them ends it twice.
+        for order in [[(1, 64), (1, 0), (0, -64)], [(0, -64), (1, 0), (1, 64)], [(1, 0), (0, -64), (1, 64)]] {
+            let steps = order.iter().scan(start, |of, (arrivals, bytes)| {
+                *of = arrive(*of, *arrivals, *bytes).expect("no more than it counts");
+                Some(of.phases)
+            });
+            assert_eq!(steps.collect::<Vec<_>>(), [0, 0, 1], "{order:?}");
+        }
+        let next = arrive(start, 2, 0).expect("both at once");
+        assert_eq!(next, Barrier { phases: 1, ..start });
+        assert_eq!([0, 1].map(|parity| has_ended(next.phases, parity)), [true, false]);
+        assert_eq!([0, 1].map(|parity| has_ended(start.phases, parity)), [false, true]);
+        assert_eq!(arrive(start, 3, 0), Err(Overrun::Arrivals));
+        let most = i64::from(BARRIER_MOST);
+        assert_eq!(arrive(start, 0, most).map(|of| of.bytes), Ok(most));
+        assert_eq!([most + 1, -most - 1].map(|bytes| arrive(start, 0, bytes)), [Err(Overrun::Bytes); 2]);
     }
 
     #[test]
@@ -883,6 +1083,37 @@ mod tests {
         assert_eq!(box_address(Swizzle::B64, 1024, 3, 48, 20), Swizzle::B64.apply(1024 + 3 * 64 + 20));
         assert_eq!(box_address(Swizzle::None, 1024, 3, 48, 20), 1024 + 3 * 48 + 20);
         assert_eq!((tmem_lane(5 << 16 | 7), tmem_column(5 << 16 | 7)), (5, 7));
+        // A box of 64 rows as wide as its pattern is an operand, by its rows and by its columns.
+        for (swizzle, span) in [(Swizzle::B32, 32), (Swizzle::B64, 64), (Swizzle::B128, 128)] {
+            let of = Matrix { start: 2048, leading: 64 * span, stride: 8 * span, first_line: 0, swizzle };
+            for (row, k) in (0..64).flat_map(|row| (0..span / 2).map(move |k| (row, k))) {
+                let own = box_address(swizzle, 2048, row, span, 2 * k);
+                assert_eq!([operand_address(of, 2, true, row, k), operand_address(of, 2, false, k, row)], [own; 2]);
+                // One that starts at the pattern's third line is the same one from there.
+                let later = Matrix { start: 1024 + 256, first_line: 2, ..of };
+                assert_eq!(operand_address(later, 2, true, row, k) + 1024 - 256, own);
+            }
+            // The next atom is after all 64 rows.
+            assert_eq!(operand_address(of, 2, false, span / 2, 3), box_address(swizzle, 2048 + 64 * span, 3, span, 0));
+        }
+        // Without a pattern, each 16 bytes of 8 rows lie together: elements of 2 bytes, every one at its own place.
+        let of = Matrix { start: 512, leading: 128, stride: 256, first_line: 0, swizzle: Swizzle::None };
+        for by_row in [true, false] {
+            let mut all: Vec<u32> = (0..256).map(|nth| operand_address(of, 2, by_row, nth / 16, nth % 16)).collect();
+            assert_eq!(all[1], if by_row { 514 } else { 512 + 16 });
+            all.sort_unstable();
+            assert_eq!(all, (512..1024).step_by(2).collect::<Vec<u32>>());
+        }
+        // All that the lanes of four warps hold of a product with 32 columns, and of A, is all there is.
+        let lanes = || (0..4).flat_map(|warp| (0..32).map(move |lane| (warp, lane)));
+        let mut own: Vec<(u32, u32)> =
+            lanes().flat_map(|(warp, lane)| (0..16).map(move |nth| accumulator_place(warp, lane, nth))).collect();
+        own.sort_unstable();
+        assert_eq!(own, (0..64).flat_map(|row| (0..32).map(move |column| (row, column))).collect::<Vec<_>>());
+        let mut own: Vec<(u32, u32)> =
+            lanes().flat_map(|(warp, lane)| (0..4).map(move |nth| fragment_place(warp, lane, nth))).collect();
+        own.sort_unstable();
+        assert_eq!(own, (0..64).flat_map(|row| (0..8).map(move |word| (row, word))).collect::<Vec<_>>());
 
         // Lanes 0 to 31 as one segment, and in fours.
         let from = |shuffle, lane, by, limit| shuffle_source(shuffle, lane, by, limit);

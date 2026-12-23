@@ -3463,7 +3463,6 @@ mod tests {
         use crate::codegen::abi::{validate_runtime_buffers, validate_stage4_launch_against_abi};
         use crate::codegen::rows::ptx_eval::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
-            run_ptx_grid_with_opts,
         };
         use crate::codegen::tma::{BufferDType as Bt, KernelParamBinding as Kpb};
 
@@ -3554,14 +3553,13 @@ mod tests {
             ("p_n", ParamVal::U32(128)),
             ("p_k", ParamVal::U32(192)),
         ];
-        let h_res = run_ptx_grid_with_opts(
+        let h_res = run_ptx_grid(
             &h_k.ptx_text,
             [1, 2],
             h_k.threads_per_block,
             h_k.smem_bytes,
             &h_params,
             vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
-            true,
         );
         let empty_bar0_off = h_plan.stage_stride_bytes * h_plan.stages + h_plan.stages * 8;
         assert_eq!(
@@ -3582,25 +3580,24 @@ mod tests {
             }
         }
         // Mutation witness: deferring the non-issuing producer guard past `L_SPIN_EMPTY` (the
-        // pre-fix bug) MUST deadlock under delayed producer warps!
+        // pre-fix bug) MUST fail, though it takes producer warps that come late for it to deadlock!
         let mut_ptx = h_k
             .ptx_text
             .replacen("@!%p_t0 bra L_PROD_EXIT;", "", 1)
             .replacen("L_PROD_ISSUE:", "L_PROD_ISSUE:\n    @!%p_t0 bra L_PROD_ADV;", 1)
             .replacen("add.u32 %r_stage, %r_stage, 1;", "L_PROD_ADV:\n    add.u32 %r_stage, %r_stage, 1;", 1);
         let mut_failed = std::panic::catch_unwind(|| {
-            run_ptx_grid_with_opts(
+            run_ptx_grid(
                 &mut_ptx,
                 [1, 1],
                 h_k.threads_per_block,
                 h_k.smem_bytes,
                 &h_params,
                 vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
-                true,
             )
         })
         .is_err();
-        assert!(mut_failed, "pre-fix non-issuing producer polling empty_bar must deadlock under delayed warps");
+        assert!(mut_failed, "pre-fix non-issuing producer polling empty_bar must be refused, however late warps come");
 
         // 2. Partial runtime buffer overlap on optional `accumulate=true` alias MUST be rejected
         // (distinct F32 C[128,256] vs output shifted +512 B into C), while disjoint and exact

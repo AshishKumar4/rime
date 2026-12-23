@@ -640,7 +640,7 @@ impl<'r, 'l> Queue<'r, 'l> {
             };
             coverage.pipelines.start(self.before + first);
             let watch = Watch { left: &let_go, needless: &self.done[first] };
-            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage) {
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, None) {
                 Ok(Some(same)) => {
                     let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
                     same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));

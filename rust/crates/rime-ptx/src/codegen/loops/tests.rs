@@ -3,57 +3,11 @@ use std::collections::HashMap;
 use rime_facts::TargetSm;
 
 use super::*;
-use crate::codegen::inst::{Addr, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Space, SpecialReg};
-use crate::codegen::machine::eval_scalar;
-use crate::codegen::rows::ptx_eval::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
+use crate::codegen::numbers::{self, Argument, reduced};
+use crate::codegen::rows::ptx_eval::{f16_to_f32, f32_to_bf16, f32_to_f16};
 
 const TARGETS: [TargetSm; 6] =
     [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a];
-
-/// What `op` computes, with the target's approximations as good as they can be.
-fn scalar(op: ScalarOp, args: [u64; 3]) -> u64 {
-    if let Some(val) = eval_scalar(op, args) {
-        return val;
-    }
-    let [a, b] = [args[0], args[1]].map(|bits| f32::from_bits(bits as u32));
-    let val = match op {
-        ScalarOp::CvtF32Bf16 => bf16_to_f32(args[0] as u16),
-        ScalarOp::CvtF32F16 => f16_to_f32(args[0] as u16),
-        ScalarOp::CvtBf16F32 => return f32_to_bf16(a).into(),
-        ScalarOp::CvtF16F32 => return f32_to_f16(a).into(),
-        ScalarOp::DivFullF32 => a / b,
-        ScalarOp::Ex2F32 => a.exp2(),
-        ScalarOp::RcpF32 => 1.0 / a,
-        ScalarOp::RsqrtF32 => 1.0 / a.sqrt(),
-        ScalarOp::TanhF32 => a.tanh(),
-        other => panic!("{other:?} is not one of a loop's"),
-    };
-    val.to_bits().into()
-}
-
-/// What `op` makes of an element in memory and another.
-fn reduced(op: RedOp, old: u64, new: u64) -> u64 {
-    let words = [old, new].map(|bits| bits as u32);
-    let ([a, b], [c, d]) = (words, words.map(|bits| bits as i32));
-    let (x, y) = (old as i64, new as i64);
-    match op {
-        RedOp::AddF32 => (f32::from_bits(a) + f32::from_bits(b)).to_bits().into(),
-        RedOp::AddF64 => (f64::from_bits(old) + f64::from_bits(new)).to_bits(),
-        RedOp::AddU32 => a.wrapping_add(b).into(),
-        RedOp::AddU64 => old.wrapping_add(new),
-        RedOp::AndB32 | RedOp::AndB64 => old & new,
-        RedOp::MaxS32 => (c.max(d) as u32).into(),
-        RedOp::MaxS64 => x.max(y) as u64,
-        RedOp::MaxU32 => a.max(b).into(),
-        RedOp::MaxU64 => old.max(new),
-        RedOp::MinS32 => (c.min(d) as u32).into(),
-        RedOp::MinS64 => x.min(y) as u64,
-        RedOp::MinU32 => a.min(b).into(),
-        RedOp::MinU64 => old.min(new),
-        RedOp::OrB32 | RedOp::OrB64 => old | new,
-        RedOp::XorB32 | RedOp::XorB64 => old ^ new,
-    }
-}
 
 /// Runs the kernel for `loops` on buffers that start `shift` bytes past an aligned address. Outputs start as `0xa5`.
 fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
@@ -74,165 +28,14 @@ fn run(loops: &Loops, inputs: &[Vec<u8>], shift: u64) -> Vec<Vec<u8>> {
     (0..loops.outputs.len()).map(|nth| memory[places[&format!("out{nth}")]].clone()).collect()
 }
 
-/// A thread of a block, by its number, that has got to statement `at`.
-struct Thread<'k> {
-    number: u64,
-    at: usize,
-    registers: HashMap<&'k Reg, u64>,
-    is_over: bool,
-}
-
-/// Runs all of `kernel`, whose parameters are the buffers `places` names, on `memory`: the threads of a block one after
-/// the other, each as far as it gets without others.
+/// Runs all of `kernel`, whose parameters are the buffers `places` names, on `memory`.
 fn launch(kernel: &GeneratedKernel, places: &HashMap<String, usize>, memory: &mut [Vec<u8>], shift: u64) {
-    let body = kernel.module.kernels[0].body.stmts().expect("statements");
-    let labels: HashMap<&str, usize> = body.iter().enumerate().filter_map(|(at, statement)| match statement {
-        PtxStmt::Label(name) => Some((name.as_str(), at)),
-        PtxStmt::Op { .. } => None,
-    }).collect();
-    let threads = u64::from(kernel.threads_per_block);
-    let GridDimRule::Fixed(grid) = kernel.formal_abi.grid_rules[0] else {
-        panic!("the grid is fixed");
-    };
-    for block in 0..u64::from(grid) {
-        let mut shared = vec![0xa5; kernel.smem_bytes as usize];
-        let start = |number| Thread { number, at: 0, registers: HashMap::new(), is_over: false };
-        let mut all: Vec<Thread<'_>> = (0..threads).map(start).collect();
-        while all.iter().any(|thread| !thread.is_over) {
-            for thread in &mut all {
-                go_on(thread, (body, &labels), (block, places), (memory, &mut shared), shift);
-            }
-            let mut votes = false;
-            for warp in all.chunks_mut(32).filter(|warp| !warp[0].is_over) {
-                let at = warp[0].at;
-                if let PtxStmt::Op { inst: PtxInst::VoteBallot { dst, pred, .. }, .. } = &body[at] {
-                    assert!(warp.iter().all(|lane| lane.at == at && !lane.is_over), "a vote of some lanes");
-                    let count = warp.iter().enumerate().map(|(nth, lane)| lane.registers[pred] << nth).sum();
-                    for lane in warp {
-                        lane.registers.insert(dst, count);
-                        lane.at += 1;
-                    }
-                    votes = true;
-                }
-            }
-            if !votes {
-                all.iter_mut().filter(|thread| !thread.is_over).for_each(|thread| thread.at += 1);
-            }
-        }
-    }
-}
-
-/// Runs `thread` until it is over or waits for others.
-fn go_on<'k>(
-    thread: &mut Thread<'k>,
-    (body, labels): (&'k [PtxStmt], &HashMap<&str, usize>),
-    (block, places): (u64, &HashMap<String, usize>),
-    (memory, shared): (&mut [Vec<u8>], &mut Vec<u8>),
-    shift: u64,
-) {
-    let Thread { number, at, registers, is_over } = thread;
-    while !*is_over {
-        let PtxStmt::Op { guard, inst } = &body[*at] else {
-            *at += 1;
-            continue;
-        };
-        if matches!(inst, PtxInst::VoteBallot { .. } | PtxInst::BarSync { .. }) {
-            return;
-        }
-        *at += 1;
-        if guard.as_ref().is_some_and(|guard| (registers[&guard.pred] != 0) == guard.negated) {
-            continue;
-        }
-        let get = |operand: &Operand, registers: &HashMap<&Reg, u64>| match operand {
-            Operand::Reg(register) => registers[register],
-            Operand::Imm(bits) => bits.bits(),
-            Operand::Special(SpecialReg::Ctaid(_)) => block,
-            Operand::Special(_) => *number,
-            Operand::Symbol(name) if name == sort::SHARED => 0,
-            Operand::Symbol(name) => (places[name] as u64 + 1) << 40 | shift,
-        };
-        // Where memory of `bytes` bytes is, which has to be aligned.
-        let place = |addr: &Addr, bytes: usize, registers: &HashMap<&Reg, u64>| {
-            let address = get(&addr.base, registers).wrapping_add(addr.offset as u64);
-            assert!(address.is_multiple_of(bytes as u64), "{bytes} bytes at {address:#x}");
-            let offset = (address & ((1 << 40) - 1)) - shift;
-            ((address >> 40) as usize - 1, offset as usize)
-        };
-        match inst {
-            PtxInst::Scalar { op, dst, srcs } => {
-                let mut args = [0; 3];
-                srcs.iter().zip(&mut args).for_each(|(from, to)| *to = get(from, registers));
-                registers.insert(dst, scalar(*op, args));
-            }
-            PtxInst::Load { ty, dst, addr, .. } if matches!(addr.base, Operand::Symbol(_)) => {
-                assert_eq!(ty.bytes(), 8);
-                let pointer = get(&addr.base, registers);
-                registers.insert(&dst[0], pointer);
-            }
-            PtxInst::Load { space: Space::Shared, ty, dst, addr } => {
-                let (first, bytes) = (get(&addr.base, registers) + addr.offset as u64, ty.bytes() as usize);
-                let mut val = [0; 8];
-                val[..bytes].copy_from_slice(&shared[first as usize..][..bytes]);
-                registers.insert(&dst[0], u64::from_le_bytes(val));
-            }
-            PtxInst::Store { space: Space::Shared, ty, addr, src } => {
-                let (first, bytes) = (get(&addr.base, registers) + addr.offset as u64, ty.bytes() as usize);
-                let val = get(&src[0], registers).to_le_bytes();
-                shared[first as usize..][..bytes].copy_from_slice(&val[..bytes]);
-            }
-            PtxInst::Load { ty, dst, addr, .. } => {
-                let bytes = ty.bytes() as usize;
-                let (buffer, offset) = place(addr, bytes * dst.len(), registers);
-                for (nth, register) in dst.iter().enumerate() {
-                    let mut val = [0; 8];
-                    val[..bytes].copy_from_slice(&memory[buffer][offset + nth * bytes..][..bytes]);
-                    registers.insert(register, u64::from_le_bytes(val));
-                }
-            }
-            PtxInst::Store { ty, addr, src, .. } => {
-                let bytes = ty.bytes() as usize;
-                let (buffer, offset) = place(addr, bytes * src.len(), registers);
-                for (nth, val) in src.iter().enumerate() {
-                    let val = get(val, registers).to_le_bytes();
-                    memory[buffer][offset + nth * bytes..][..bytes].copy_from_slice(&val[..bytes]);
-                }
-            }
-            PtxInst::RedGlobal { op, addr, src } => {
-                let bytes = op.bytes() as usize;
-                let (buffer, offset) = place(addr, bytes * src.len(), registers);
-                for (own, val) in memory[buffer][offset..].chunks_exact_mut(bytes).zip(src) {
-                    let mut old = [0; 8];
-                    old[..bytes].copy_from_slice(own);
-                    let sum = reduced(*op, u64::from_le_bytes(old), get(val, registers));
-                    own.copy_from_slice(&sum.to_le_bytes()[..bytes]);
-                }
-            }
-            PtxInst::AtomGlobalCas { ty, dst, addr, old, new } => {
-                let bytes = ty.bytes() as usize;
-                let (buffer, offset) = place(addr, bytes, registers);
-                let own = &mut memory[buffer][offset..offset + bytes];
-                let mut was = [0; 8];
-                was[..bytes].copy_from_slice(own);
-                if own[..] == get(old, registers).to_le_bytes()[..bytes] {
-                    own.copy_from_slice(&get(new, registers).to_le_bytes()[..bytes]);
-                }
-                registers.insert(dst, u64::from_le_bytes(was));
-            }
-            PtxInst::Unpack { dst, src } => {
-                let word = registers[src];
-                for (nth, half) in dst.iter().enumerate() {
-                    registers.insert(half, word >> (16 * nth) & 0xffff);
-                }
-            }
-            PtxInst::Pack { dst, srcs } => {
-                let word = srcs.iter().rev().fold(0, |word, half| word << 16 | registers[half] & 0xffff);
-                registers.insert(dst, word);
-            }
-            PtxInst::Bra { target } => *at = labels[target.as_str()],
-            PtxInst::Ret => *is_over = true,
-            other => panic!("{other:?} is not one of a loop's"),
-        }
-    }
+    let first = shift as usize;
+    let arguments: Vec<(&str, Argument)> =
+        places.iter().map(|(name, buffer)| (name.as_str(), Argument::Buffer { buffer: *buffer, first })).collect();
+    let shifted = memory.iter().map(|bytes| [vec![0xa5; first], bytes.clone()].concat()).collect();
+    let run = numbers::launch(kernel, &arguments, shifted).unwrap_or_else(|why| panic!("{why}"));
+    memory.iter_mut().zip(run.buffers).for_each(|(bytes, after)| bytes.copy_from_slice(&after[first..]));
 }
 
 fn floats(vals: &[f32]) -> Vec<u8> {
