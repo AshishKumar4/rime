@@ -43,15 +43,122 @@ pub(crate) enum AffineScope {
     },
 }
 
+/// Per-axis guaranteed lower bound on a scratch buffer's factor along one grid axis:
+/// either constant `1` (independent of that axis) or `max(1, (slope * n + offset) / div)`
+/// for cluster count `n in [1, max_counts[a]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AxisSizeBound {
+    Const,
+    Linear {
+        slope: i128,
+        offset: i128,
+        div: i128,
+    },
+}
+
+/// Multilinear guaranteed lower bound on a scratch buffer's byte length across all launches
+/// admitted by an ABI: `base_bytes * prod_a bound_a(counts[a])`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScratchSizeBound {
+    pub(crate) base_bytes: i128,
+    pub(crate) axes: [AxisSizeBound; 3],
+}
+
+impl ScratchSizeBound {
+    fn axis_endpoints(bound: AxisSizeBound, fixed: bool, count: u64, max_count: u64) -> Vec<(i128, i128, i128)> {
+        if fixed {
+            return vec![(i128::from(count), 1, 1)];
+        }
+        let max_n = i128::from(max_count);
+        match bound {
+            AxisSizeBound::Const => {
+                if max_n <= 1 {
+                    vec![(1, 1, 1)]
+                } else {
+                    vec![(1, 1, 1), (max_n, 1, 1)]
+                }
+            }
+            AxisSizeBound::Linear { slope, offset, div } => {
+                let mut pts = Vec::with_capacity(4);
+                // Largest n >= 0 with slope * n + offset <= div.
+                let n_break = if div >= offset {
+                    ((div - offset) / slope).min(max_n)
+                } else {
+                    0
+                };
+                if n_break >= 1 {
+                    pts.push((1, 1, 1));
+                    if n_break > 1 {
+                        pts.push((n_break, 1, 1));
+                    }
+                }
+                let lin_start = (n_break + 1).max(1);
+                if lin_start <= max_n {
+                    pts.push((lin_start, slope * lin_start + offset, div));
+                    if max_n > lin_start {
+                        pts.push((max_n, slope * max_n + offset, div));
+                    }
+                }
+                pts
+            }
+        }
+    }
+
+    fn check_access_bounds(
+        &self,
+        base: i128,
+        total: i128,
+        coeff: [i128; 3],
+        fixed_axes: [bool; 3],
+        counts: [u64; 3],
+        max_counts: [u64; 3],
+    ) -> bool {
+        let p0 = Self::axis_endpoints(self.axes[0], fixed_axes[0], counts[0], max_counts[0]);
+        let p1 = Self::axis_endpoints(self.axes[1], fixed_axes[1], counts[1], max_counts[1]);
+        let p2 = Self::axis_endpoints(self.axes[2], fixed_axes[2], counts[2], max_counts[2]);
+        for &(n0, num0, den0) in &p0 {
+            for &(n1, num1, den1) in &p1 {
+                for &(n2, num2, den2) in &p2 {
+                    let Some((lo, hi)) = affine_bounds(base, coeff, [n0 - 1, n1 - 1, n2 - 1]) else {
+                        return false;
+                    };
+                    let Some(end) = hi.checked_add(total) else {
+                        return false;
+                    };
+                    let Some(lhs) = den0
+                        .checked_mul(den1)
+                        .and_then(|d| d.checked_mul(den2))
+                        .and_then(|d| end.checked_mul(d))
+                    else {
+                        return false;
+                    };
+                    let Some(rhs) = self
+                        .base_bytes
+                        .checked_mul(num0)
+                        .and_then(|v| v.checked_mul(num1))
+                        .and_then(|v| v.checked_mul(num2))
+                    else {
+                        return false;
+                    };
+                    if lo < 0 || lhs > rhs {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Scratch buffer target verified by [`verify_affine_scratch_coverage`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScratchTarget {
     pub(crate) scratch: usize,
     pub(crate) buffer: usize,
     pub(crate) must_cover: bool,
-    /// Per grid axis, whether this scratch buffer's byte length does NOT grow with that axis
-    /// (so bounds must hold against `max_idx[a]` even under `AbiWide`).
-    pub(crate) size_fixed_on_axis: [bool; 3],
+    /// Guaranteed multilinear lower bound on this scratch buffer's byte length across all
+    /// launches admitted by the ABI (`None` under `Concrete`, which uses exact `buffer.bytes`).
+    pub(crate) abi_size_bound: Option<ScratchSizeBound>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,7 +545,11 @@ fn reject_reachable_scratch_accesses(
             }
         };
         match &op.inst {
-            PtxInst::Ret => {}
+            PtxInst::Ret => {
+                if op.guard.is_some() {
+                    enqueue(at + 1);
+                }
+            }
             PtxInst::Bra { .. } => {
                 enqueue(op.target);
                 if op.guard.is_some() {
@@ -577,6 +688,8 @@ struct CheckCtx<'a> {
     may_scratch: &'a [bool],
     targets: HashMap<usize, ScratchTarget>,
     fixed_axes: [bool; 3],
+    counts: [u64; 3],
+    max_counts: [u64; 3],
     max_idx: [i128; 3],
     concrete_idx: [i128; 3],
     may_writes: ScratchSpans,
@@ -628,15 +741,22 @@ impl CheckCtx<'_> {
                     ));
                 }
                 let buf_bytes = i128::from(buf.bytes);
-                let bound_idx: [i128; 3] = std::array::from_fn(|a| {
-                    if target.size_fixed_on_axis[a] { self.max_idx[a] } else { self.concrete_idx[a] }
-                });
                 let wide_ok = affine_bounds(base, coeff, self.max_idx).is_some_and(|(lo, hi)| {
                     lo >= 0 && hi.checked_add(total).is_some_and(|e| e <= i128::from(u64::MAX))
                 });
-                let buf_ok = affine_bounds(base, coeff, bound_idx)
+                let concrete_ok = affine_bounds(base, coeff, self.concrete_idx)
                     .is_some_and(|(lo, hi)| lo >= 0 && hi + total <= buf_bytes);
-                if !wide_ok || !buf_ok {
+                let abi_size_ok = target.abi_size_bound.is_none_or(|bound| {
+                    bound.check_access_bounds(
+                        base,
+                        total,
+                        coeff,
+                        self.fixed_axes,
+                        self.counts,
+                        self.max_counts,
+                    )
+                });
+                if !wide_ok || !concrete_ok || !abi_size_ok {
                     return Err(format!(
                         "scratch access at `{stmt_text}` may exceed bounds of buffer {b} ({buf_bytes} B)"
                     ));
@@ -751,6 +871,8 @@ pub(crate) fn verify_affine_scratch_coverage(
         may_scratch: &may_scratch,
         targets: scratches.iter().map(|t| (t.buffer, *t)).collect(),
         fixed_axes,
+        counts,
+        max_counts,
         max_idx,
         concrete_idx,
         may_writes: HashMap::new(),

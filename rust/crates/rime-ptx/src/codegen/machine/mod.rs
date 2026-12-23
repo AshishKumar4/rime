@@ -31,7 +31,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(crate) use affine::{AffineScope, ScratchTarget, verify_affine_scratch_coverage};
+pub(crate) use affine::{
+    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, verify_affine_scratch_coverage,
+};
 pub(crate) use followers::{Run, Watch};
 #[cfg(test)]
 pub(crate) use values::eval_scalar;
@@ -812,6 +814,9 @@ pub(crate) struct Launch {
     pub(crate) vector_reductions: bool,
     /// Check that every address stays inside its buffer: only where the integer operands do too.
     pub(crate) in_bounds: bool,
+    /// Whether this launch needs per-cluster sparse scratch read/write conflict tracking
+    /// (enabled only for writable scratches on small grids not already proven symbolically).
+    pub(crate) track_scratch_races: bool,
     /// Tiles `clusterlaunchcontrol` still hands out, in order, before it reports none left.
     pub(crate) pending_tiles: Vec<[u32; 3]>,
 }
@@ -896,24 +901,84 @@ impl Bytes {
         let at = word * 64 + self.words[word].trailing_ones() as usize;
         (at < self.len).then_some(at)
     }
+}
 
+/// Sparse set of half-open byte intervals `[start, end)` for O(touched ranges) cross-cluster
+/// scratch race detection without allocating full-buffer bitmaps.
+#[derive(Debug, Clone, Default)]
+struct Spans(Vec<(usize, usize)>);
+
+impl Spans {
+    fn insert(&mut self, span: Range<usize>) {
+        if span.start >= span.end {
+            return;
+        }
+        if let Some(last) = self.0.last_mut()
+            && span.start <= last.1
+            && last.0 <= span.end
+        {
+            last.0 = last.0.min(span.start);
+            last.1 = last.1.max(span.end);
+            return;
+        }
+        self.0.push((span.start, span.end));
+    }
+
+    fn insert_lanes(&mut self, mask: u32, at: &[u64; LANES], bytes: u32) {
+        let mut span = 0..0;
+        for lane in lanes(mask) {
+            let offset = (at[lane] & ((1 << BUFFER_SHIFT) - 1)) as usize;
+            if offset != span.end {
+                self.insert(std::mem::replace(&mut span, offset..offset));
+            }
+            span.end = offset + bytes as usize;
+        }
+        self.insert(span);
+    }
+
+    fn normalize(&mut self) {
+        if self.0.len() <= 1 {
+            return;
+        }
+        self.0.sort_unstable_by_key(|&(s, _)| s);
+        let mut write = 0usize;
+        for i in 1..self.0.len() {
+            let (s, e) = self.0[i];
+            if s <= self.0[write].1 {
+                self.0[write].1 = self.0[write].1.max(e);
+            } else {
+                write += 1;
+                self.0[write] = (s, e);
+            }
+        }
+        self.0.truncate(write + 1);
+    }
+
+    /// First overlapping byte between two normalized interval lists.
     fn first_intersection(&self, other: &Self) -> Option<usize> {
-        for (i, (&a, &b)) in self.words.iter().zip(&other.words).enumerate() {
-            let both = a & b;
-            if both != 0 {
-                let at = i * 64 + both.trailing_zeros() as usize;
-                if at < self.len.min(other.len) {
-                    return Some(at);
-                }
+        let (mut i, mut j) = (0, 0);
+        while i < self.0.len() && j < other.0.len() {
+            let (a0, a1) = self.0[i];
+            let (b0, b1) = other.0[j];
+            let lo = a0.max(b0);
+            if lo < a1.min(b1) {
+                return Some(lo);
+            }
+            if a1 < b1 {
+                i += 1;
+            } else {
+                j += 1;
             }
         }
         None
     }
 
-    fn or_with(&mut self, other: &Self) {
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a |= b;
+    fn union_with(&mut self, other: &Self) {
+        if other.0.is_empty() {
+            return;
         }
+        self.0.extend_from_slice(&other.0);
+        self.normalize();
     }
 }
 
@@ -970,25 +1035,21 @@ pub(crate) struct Moves {
 
 #[derive(Debug, Clone, Default)]
 struct ScratchClusterAccess {
-    any_written: Bytes,
-    any_read: Bytes,
+    any_written: Spans,
+    any_read: Spans,
     race: Option<usize>,
 }
 
 impl ScratchClusterAccess {
-    fn empty(len: usize) -> Self {
-        Self { any_written: Bytes::none_of(len), any_read: Bytes::none_of(len), race: None }
-    }
-
-    fn merge(&mut self, written: &Bytes, read: &Bytes, prior_race: Option<usize>) {
+    fn merge(&mut self, written: &Spans, read: &Spans, prior_race: Option<usize>) {
         if self.race.is_none() {
             self.race = prior_race
                 .or_else(|| self.any_written.first_intersection(written))
                 .or_else(|| self.any_written.first_intersection(read))
                 .or_else(|| self.any_read.first_intersection(written));
         }
-        self.any_written.or_with(written);
-        self.any_read.or_with(read);
+        self.any_written.union_with(written);
+        self.any_read.union_with(read);
     }
 }
 
@@ -1031,7 +1092,7 @@ impl Coverage {
             let scratch_access = launch
                 .buffers
                 .iter()
-                .map(|b| b.is_scratch.then(|| ScratchClusterAccess::empty((b.first + b.bytes) as usize)))
+                .map(|b| (launch.track_scratch_races && b.is_scratch && b.writable).then(ScratchClusterAccess::default))
                 .collect();
             LaunchCoverage { written, scratch_access, ..LaunchCoverage::default() }
         });
@@ -1047,7 +1108,7 @@ impl Coverage {
             launch
                 .scratch_access
                 .iter()
-                .map(|slot| slot.as_ref().map(|s| ScratchClusterAccess::empty(s.any_written.len)))
+                .map(|slot| slot.as_ref().map(|_| ScratchClusterAccess::default()))
                 .collect()
         };
         let launches = self.launches.iter();
@@ -1594,9 +1655,9 @@ pub(crate) struct Machine<'a> {
     conditional_store: bool,
     /// Per result that has to be zeroed before anything is added to it, what this cluster wrote of it.
     unzeroed: Vec<Option<Bytes>>,
-    /// Per scratch buffer, every byte this cluster may write or read (for cross-cluster race detection).
-    scratch_writes: Vec<Option<Bytes>>,
-    scratch_reads: Vec<Option<Bytes>>,
+    /// Per writable scratch buffer, sparse byte intervals this cluster may write or read.
+    scratch_writes: Vec<Option<Spans>>,
+    scratch_reads: Vec<Option<Spans>>,
     /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
     may_scratch: Vec<bool>,
     /// The statement being executed.
@@ -1670,10 +1731,12 @@ impl<'a> Machine<'a> {
             .filter(|(_, b)| b.is_scratch)
             .map(|(i, _)| i)
             .collect();
-        let scratch_writes: Vec<Option<Bytes>> = launch
+        let track_any_scratch_race = launch.track_scratch_races
+            && launch.buffers.iter().any(|b| b.is_scratch && b.writable);
+        let scratch_writes: Vec<Option<Spans>> = launch
             .buffers
             .iter()
-            .map(|b| b.is_scratch.then(|| Bytes::none_of((b.first + b.bytes) as usize)))
+            .map(|b| (launch.track_scratch_races && b.is_scratch && b.writable).then(Spans::default))
             .collect();
         let scratch_reads = scratch_writes.clone();
         let may_scratch = if scratch_set.is_empty() {
@@ -1708,8 +1771,8 @@ impl<'a> Machine<'a> {
             may_scratch,
             pc: 0,
         };
-        if !scratch_set.is_empty() {
-            // Run each cluster independently so exact per-cluster scratch read/write sets are
+        if track_any_scratch_race {
+            // Run each cluster independently so exact per-cluster sparse read/write spans are
             // recorded for cross-cluster race detection.
             machine.followers.keep(0);
         }
@@ -3543,14 +3606,16 @@ impl<'a> Machine<'a> {
             launch.rounds = launch.rounds.most(rounds);
             launch.conditional_store |= self.conditional_store;
         }
-        if self.launch.pending_tiles.is_empty() {
+        if self.launch.pending_tiles.is_empty() && self.launch.track_scratch_races {
             let launch = &mut self.coverage.launches[self.index];
             for (slot, (w, r)) in launch
                 .scratch_access
                 .iter_mut()
-                .zip(self.scratch_writes.iter().zip(&self.scratch_reads))
+                .zip(self.scratch_writes.iter_mut().zip(&mut self.scratch_reads))
             {
                 if let (Some(acc), Some(w), Some(r)) = (slot, w, r) {
+                    w.normalize();
+                    r.normalize();
                     acc.merge(w, r, None);
                 }
             }

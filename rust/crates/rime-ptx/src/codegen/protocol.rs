@@ -36,8 +36,8 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    AffineScope, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run,
-    ScratchTarget, Watch, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds,
+    Run, ScratchSizeBound, ScratchTarget, Watch, verify_affine_scratch_coverage,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -608,34 +608,152 @@ fn build_launch(
         buffers,
         vector_reductions: target_reduces_vectors(target_sm),
         in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
+        track_scratch_races: false,
         pending_tiles: Vec::new(),
     })
 }
 
-fn scratch_size_fixed_on_axis(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> [bool; 3] {
-    let has_dynamic_tensor_factor = spec.size_factors.iter().any(|f| match *f {
-        ScratchFactor::ArgDim { arg, dim } | ScratchFactor::CeilDivArgDim { arg, dim, .. } => {
-            !matches!(
-                abi.arg_specs.get(usize::from(arg)).and_then(|s| s.dims.get(usize::from(dim))),
-                Some(DimConstraint::Fixed(_))
-            )
-        }
-        ScratchFactor::RetDim { ret, dim } => !matches!(
-            abi.ret_specs.get(usize::from(ret)).and_then(|s| s.dims.get(usize::from(dim))),
-            Some(DimConstraint::Fixed(_))
-        ),
-        _ => false,
-    });
-    std::array::from_fn(|a| {
-        !has_dynamic_tensor_factor
-            && !spec
-                .size_factors
-                .iter()
-                .any(|f| matches!(f, ScratchFactor::GridDim(ax) if usize::from(*ax) == a))
-    })
+fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
+    match constraint {
+        Some(DimConstraint::Fixed(v))
+        | Some(DimConstraint::MultipleOf(v))
+        | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
+        _ => 1,
+    }
 }
 
-fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize) -> Vec<ScratchTarget> {
+fn arg_dim_axis_bound(abi: &FormalKernelAbi, arg: u8, dim: u8) -> Option<(usize, AxisSizeBound)> {
+    for a in 0..3 {
+        let cluster = i128::from(abi.required_cluster[a]);
+        match abi.grid_rules[a] {
+            GridDimRule::EqArgDim { arg: ga, dim: gd } if ga == arg && gd == dim => {
+                return Some((a, AxisSizeBound::Linear { slope: cluster, offset: 0, div: 1 }));
+            }
+            GridDimRule::CeilDivArgDim { arg: ga, dim: gd, div: gdiv, mul: gmul }
+            | GridDimRule::CeilDivArgDimClamped { arg: ga, dim: gd, div: gdiv, mul: gmul, .. }
+                if ga == arg && gd == dim && gdiv > 0 && gmul > 0 =>
+            {
+                let (gd_i, gm_i) = (i128::from(gdiv), i128::from(gmul));
+                return Some((
+                    a,
+                    AxisSizeBound::Linear {
+                        slope: cluster * gd_i,
+                        offset: (1 - gd_i) * gm_i,
+                        div: gm_i,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> ScratchSizeBound {
+    fn bind_axis(
+        axes: &mut [AxisSizeBound; 3],
+        base_bytes: &mut i128,
+        axis: usize,
+        bound: AxisSizeBound,
+    ) {
+        if matches!(axes[axis], AxisSizeBound::Const) {
+            axes[axis] = bound;
+        } else if let AxisSizeBound::Linear { slope, offset, div } = bound {
+            let at_one = ((slope + offset).max(1) / div).max(1);
+            *base_bytes = base_bytes.saturating_mul(at_one);
+        }
+    }
+    let mut base_bytes: i128 = 1;
+    let mut axes = [AxisSizeBound::Const; 3];
+    for factor in &spec.size_factors {
+        match *factor {
+            ScratchFactor::One => {}
+            ScratchFactor::Fixed(v) => base_bytes = base_bytes.saturating_mul(i128::from(v)),
+            ScratchFactor::GridDim(ax) => {
+                let a = usize::from(ax);
+                match abi.grid_rules[a] {
+                    GridDimRule::Fixed(g) => base_bytes = base_bytes.saturating_mul(i128::from(g)),
+                    _ => bind_axis(
+                        &mut axes,
+                        &mut base_bytes,
+                        a,
+                        AxisSizeBound::Linear {
+                            slope: i128::from(abi.required_cluster[a]),
+                            offset: 0,
+                            div: 1,
+                        },
+                    ),
+                }
+            }
+            ScratchFactor::ArgDim { arg, dim } => {
+                let c = abi
+                    .arg_specs
+                    .get(usize::from(arg))
+                    .and_then(|s| s.dims.get(usize::from(dim)));
+                if let Some(DimConstraint::Fixed(v)) = c {
+                    base_bytes = base_bytes.saturating_mul(i128::from(*v));
+                } else if let Some((a, bound)) = arg_dim_axis_bound(abi, arg, dim) {
+                    bind_axis(&mut axes, &mut base_bytes, a, bound);
+                } else {
+                    base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
+                }
+            }
+            ScratchFactor::CeilDivArgDim { arg, dim, div } => {
+                let d = i128::from(div.max(1));
+                let c = abi
+                    .arg_specs
+                    .get(usize::from(arg))
+                    .and_then(|s| s.dims.get(usize::from(dim)));
+                if let Some(DimConstraint::Fixed(v)) = c {
+                    base_bytes = base_bytes.saturating_mul((i128::from(*v) + d - 1) / d);
+                } else if let Some((a, AxisSizeBound::Linear { slope, offset, div: bdiv })) =
+                    arg_dim_axis_bound(abi, arg, dim)
+                {
+                    bind_axis(
+                        &mut axes,
+                        &mut base_bytes,
+                        a,
+                        AxisSizeBound::Linear { slope, offset, div: bdiv * d },
+                    );
+                } else {
+                    let lb = min_dim_lower_bound(c);
+                    base_bytes = base_bytes.saturating_mul(((lb + d - 1) / d).max(1));
+                }
+            }
+            ScratchFactor::RetDim { ret, dim } => {
+                let c = abi
+                    .ret_specs
+                    .get(usize::from(ret))
+                    .and_then(|s| s.dims.get(usize::from(dim)));
+                if let Some(DimConstraint::Fixed(v)) = c {
+                    base_bytes = base_bytes.saturating_mul(i128::from(*v));
+                } else if let Some(a) = (0..3).find(|&a| {
+                    matches!(abi.grid_rules[a], GridDimRule::EqRetDim { ret: gr, dim: gd } if gr == ret && gd == dim)
+                }) {
+                    bind_axis(
+                        &mut axes,
+                        &mut base_bytes,
+                        a,
+                        AxisSizeBound::Linear {
+                            slope: i128::from(abi.required_cluster[a]),
+                            offset: 0,
+                            div: 1,
+                        },
+                    );
+                } else if let Some(DimConstraint::EqArgDim { arg, dim: ad }) = c
+                    && let Some((a, bound)) = arg_dim_axis_bound(abi, *arg, *ad)
+                {
+                    bind_axis(&mut axes, &mut base_bytes, a, bound);
+                } else {
+                    base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
+                }
+            }
+        }
+    }
+    ScratchSizeBound { base_bytes, axes }
+}
+
+fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
     abi.scratch_specs
         .iter()
         .enumerate()
@@ -643,7 +761,7 @@ fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize) -> Vec<ScratchTar
             scratch: s,
             buffer: scratch_base + s,
             must_cover: spec.writes_output && !spec.needs_initialized,
-            size_fixed_on_axis: scratch_size_fixed_on_axis(abi, spec),
+            abi_size_bound: abi_wide.then(|| scratch_size_bound(abi, spec)),
         })
         .collect()
 }
@@ -664,19 +782,20 @@ pub fn verify_launch_scratch_coverage(
         return Ok(());
     }
     let scratch_base = args.len() + rets.len();
-    let targets = scratch_targets(abi, scratch_base);
+    let targets = scratch_targets(abi, scratch_base, false);
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
     let certified = abi
         .eval_launch(target_sm, args, rets, free_scalars, None)
         .map_err(|e| format!("concrete scratch launch certification failed: {e}"))?;
-    let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None)?;
+    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None)?;
     let grid = launch.grid;
     let cluster = launch.cluster;
     let total_clusters = u64::from(grid[0] / cluster[0])
         * u64::from(grid[1] / cluster[1])
         * u64::from(grid[2] / cluster[2]);
     if total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS) {
+        launch.track_scratch_races = abi.scratch_specs.iter().any(|s| s.writes_output);
         let mut origins = Vec::with_capacity(total_clusters as usize);
         for z in 0..(grid[2] / cluster[2]) {
             for y in 0..(grid[1] / cluster[1]) {
@@ -1417,7 +1536,7 @@ impl Audit<'_> {
         };
         let steered = args.iter().any(|arg| is_integer(arg.dtype));
         let scratch_base = args.len() + rets.len();
-        let launch = build_launch(
+        let mut launch = build_launch(
             self.kernel,
             abi,
             self.facts.target_sm,
@@ -1467,14 +1586,17 @@ impl Audit<'_> {
             AffineScope::AbiWide { fixed_axes, fixed_params, .. }
                 if fixed_axes.contains(&false) || fixed_params.contains(&false)
         );
-        for target in scratch_targets(abi, scratch_base) {
+        let run_affine = !every || has_open_abi;
+        for target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
-            if !every || has_open_abi {
+            if run_affine {
                 affine_scratches.push(target);
             }
         }
+        launch.track_scratch_races =
+            !run_affine && abi.scratch_specs.iter().any(|s| s.writes_output);
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
@@ -2707,8 +2829,10 @@ mod tests {
             "cross-cluster read-write race on 4-CTA initialized writable scratch must fail"
         );
 
-        // Fixed-size scratch (`65536 B`) on clamped dynamic grid (`max = 256 > sweep 65`):
-        // batch=129 writes past 65536 B even though swept launches (<=65) fit -> must be rejected.
+        // Fixed-size scratch (`65536 B`) and slow-growing `CeilDivArgDim(batch, 256) * 65536` or
+        // unrelated dynamic `ArgDim(0, 1) * 65536` on clamped dynamic grid (`max = 256 > sweep 65`)
+        // all overrun by batch=129..256 and must be rejected, while `CeilDivArgDim(batch, 128) * 65536`
+        // holds for every batch >= 1 and must pass.
         let mut fixed_clamped256_abi = dyn_abi.clone();
         fixed_clamped256_abi.grid_rules[0] =
             GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 256 };
@@ -2717,6 +2841,105 @@ mod tests {
             audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, write_body_u64.into())
                 .is_err(),
             "fixed 65536 B scratch under clamped grid max=256 overruns at batch=129 and must fail"
+        );
+        let mut ceil256_clamped256_abi = fixed_clamped256_abi.clone();
+        ceil256_clamped256_abi.scratch_specs[0] = FormalScratchSpec {
+            min_align: 16,
+            size_factors: [
+                ScratchFactor::CeilDivArgDim { arg: 0, dim: 0, div: 256 },
+                ScratchFactor::Fixed(65536),
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            needs_initialized: true,
+            writes_output: true,
+        };
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &ceil256_clamped256_abi, write_body_u64.into())
+                .is_err(),
+            "CeilDivArgDim(batch, 256) * 65536 overruns at batch=129 (66048 > 65536) and must fail"
+        );
+        let mut ceil128_clamped256_abi = ceil256_clamped256_abi.clone();
+        ceil128_clamped256_abi.scratch_specs[0].size_factors[0] =
+            ScratchFactor::CeilDivArgDim { arg: 0, dim: 0, div: 128 };
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &ceil128_clamped256_abi, write_body_u64.into())
+                .is_ok(),
+            "CeilDivArgDim(batch, 128) * 65536 always holds >= 512*grid.x bytes and must pass"
+        );
+        let mut unrelated_dim_abi = fixed_clamped256_abi.clone();
+        unrelated_dim_abi.arg_specs[0].rank = Some(3);
+        unrelated_dim_abi.arg_specs[0].dims = [
+            DimConstraint::AnyPos,
+            DimConstraint::Fixed(128),
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ];
+        unrelated_dim_abi.ret_specs[0].rank = Some(3);
+        unrelated_dim_abi.ret_specs[0].dims = [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::Fixed(128),
+            DimConstraint::EqArgDim { arg: 0, dim: 2 },
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ];
+        unrelated_dim_abi.zeroed_ret_indices = vec![0];
+        unrelated_dim_abi.scratch_specs[0].size_factors = [
+            ScratchFactor::ArgDim { arg: 0, dim: 2 },
+            ScratchFactor::Fixed(65536),
+            ScratchFactor::One,
+            ScratchFactor::One,
+        ];
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &unrelated_dim_abi, write_body_u64.into()).is_err(),
+            "unrelated dynamic ArgDim(0, 2) * 65536 does not grow with grid.x and must fail"
+        );
+
+        // Predicated double-ret fallthrough OOB on `Fixed(128)`: samples 0,1,2,127 return early
+        // via `@(ctaid.x < 3) ret` or `@(ctaid.x > 3) ret`, while CTA 3 falls through both and
+        // writes OOB -> CFG BFS must follow fallthrough past guarded `ret` and reject it.
+        let guarded_ret_oob_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.lt.u32 %p1, %r1, 3;
+            @%p1 ret;
+            setp.gt.u32 %p2, %r1, 3;
+            @%p2 ret;
+            st.global.f32 [%rd1 + 65536], %f0;
+            L_DONE: ret;";
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed128_abi, guarded_ret_oob_body.into()).is_err(),
+            "fallthrough past guarded ret allowing CTA 3 OOB store must be rejected"
+        );
+
+        // Sparse scratch race tracking: a 512 MiB initialized writable scratch on a 4-CTA closed
+        // grid must audit cleanly without dense bitmap allocation AND still catch a byte-0 race.
+        let mut big_512m_abi = abi.clone();
+        big_512m_abi.scratch_specs[0] =
+            FormalScratchSpec::fixed(16, 512 * 1024 * 1024, true, true);
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &big_512m_abi, write_body_u64.into()).is_ok(),
+            "512 MiB initialized writable scratch must audit cleanly with sparse spans"
+        );
+        let big_race_body = extra_oob_body.replace("[%rd1 + 65536]", "[%rd1]");
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &big_512m_abi, big_race_body).is_err(),
+            "512 MiB initialized writable scratch must still reject cross-CTA write race"
         );
 
         // `cp.async` tail copies (`src_bytes = 0` zero-fill and `src_bytes = 4` final 4 valid
