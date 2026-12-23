@@ -17,7 +17,7 @@
 use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read, Role, Stored, element_type};
 use crate::codegen::hooks::emit::{defect, emit_load, emit_load_in};
-use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes, raw_slot_bytes};
+use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
@@ -761,18 +761,10 @@ pub(crate) struct ReadTile {
 }
 
 impl ReadTile {
-    /// Where `read`'s tile of `(rows, tile_k)` lies in a stage whose placed tile starts at `placed` bytes, its raw slot
-    /// at `slot`: in its placed tile's place where its rows fit there, else in the slot (`plan::raw_slot_bytes`).
-    pub(crate) fn of(
-        read: Stored,
-        placed_dtype: MmaDType,
-        (rows, tile_k): (u32, u32),
-        (placed, slot): (u32, u32),
-    ) -> Self {
-        let row_bytes = read.raw().row_bytes(tile_k).unwrap_or(0);
-        // In its placed tile's place where it fits there, else in its raw slot: the planner's one rule.
-        let raw = if matches!(raw_slot_bytes(read.raw(), placed_dtype, rows, tile_k), Ok(0)) { placed } else { slot };
-        Self { raw, row_bytes }
+    /// Where `read`'s tile of `tile_k` depths lies: its copy as stored, each row `row_bytes` long from the step's first
+    /// depth (its first group's first word where packed), at `region` bytes into its stage (`plan::gemm_stages`).
+    pub(crate) fn of(read: Stored, tile_k: u32, region: u32) -> Self {
+        Self { raw: region, row_bytes: read.raw().row_bytes(tile_k).unwrap_or(0) }
     }
 }
 

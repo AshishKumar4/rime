@@ -28,7 +28,7 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_slot_bytes,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop};
 use crate::codegen::gemm::staging::{
@@ -1391,6 +1391,8 @@ fn build_stage4_mma_sync(
     let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, req.accurate);
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
+    // An operand read through its program lies in its stage as its copy (`plan::gemm_stages`), B's after A's.
+    let a_region = a_read.map_or(a_bytes, |read| raw_operand_bytes(read.stored.raw(), plan.tile_m, plan.tile_k).unwrap_or(a_bytes));
     let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
     let atom_bytes = if uses_tma {
         tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k)
@@ -1590,14 +1592,11 @@ fn build_stage4_mma_sync(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
-    // Operands read through programs lie copied as stored (`staging::ReadTile`: in place where stored as the product's
-    // elements, else in raw slots after the placed tiles, A's then B's), and the products' fragments are made from the
-    // copies, element by element, through their programs (`staging::emit_read_fragment`).
-    let a_raw_bytes =
-        a_read.map_or(0, |read| raw_slot_bytes(read.stored.raw(), req.dtype, plan.tile_m, plan.tile_k).unwrap_or(0));
-    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, (plan.tile_m, plan.tile_k), (0, a_bytes + b_bytes)));
-    let b_tile = b_read
-        .map(|read| ReadTile::of(read.stored, req.dtype, (plan.tile_n, plan.tile_k), (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
+    // Operands read through programs lie copied as stored, each its stage's region (`staging::ReadTile`), and the
+    // products' fragments are made from the copies, element by element, through their programs
+    // (`staging::emit_read_fragment`).
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, plan.tile_k, 0));
+    let b_tile = b_read.map(|read| ReadTile::of(read.stored, plan.tile_k, a_region));
     let a_row_src = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
     let b_row_src = if is_swiglu {
         TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
@@ -1657,7 +1656,7 @@ fn build_stage4_mma_sync(
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                             }
                             emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                            let b_base_off = a_bytes + b_blk_off;
+                            let b_base_off = a_region + b_blk_off;
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
@@ -1820,7 +1819,7 @@ fn build_stage4_mma_sync(
                                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                                 }
                                 emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                                let b_base_off = a_bytes + b_blk_off;
+                                let b_base_off = a_region + b_blk_off;
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
@@ -1923,7 +1922,7 @@ fn build_stage4_mma_sync(
                         plan.tile_k,
                         plan.threads_per_block,
                         psbase,
-                        a_bytes,
+                        a_region,
                         "%rd_b",
                         "%r_N",
                         "%r_K",
@@ -1946,7 +1945,7 @@ fn build_stage4_mma_sync(
                         plan.tile_k,
                         plan.threads_per_block,
                         psbase,
-                        a_bytes,
+                        a_region,
                         "%rd_b",
                         "%r_kbytes",
                         "%r_koff",
@@ -2209,7 +2208,7 @@ fn build_stage4_mma_sync(
             "%r_bcol",
             "%r_ldo",
             "%r_pbar",
-            a_bytes,
+            a_region,
             if is_swiglu { 4 } else { 0 },
             None,
         );
