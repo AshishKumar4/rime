@@ -2460,6 +2460,7 @@ mod tests {
                 dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             }],
+            scratch_specs: Vec::new(),
             allowed_aliases: Vec::new(),
             zeroed_ret_indices: vec![0],
             required_block: [32, 1, 1],
@@ -2468,7 +2469,7 @@ mod tests {
             smem_bytes: 0,
             subbyte_fp4: false,
             tma_expectations: Vec::new(),
-            starts: BufferStarts { args: vec![4], rets: vec![4] },
+            starts: BufferStarts { args: vec![4], rets: vec![4], scratches: Vec::new() },
             ptx_blake3: [0xAB; 32],
         };
         let abi_spec = encode_formal_abi(&abi).unwrap();

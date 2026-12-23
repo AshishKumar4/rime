@@ -757,6 +757,13 @@ fn parse_param_bindings_list(bindings: &Bound<'_, PyList>) -> PyResult<Vec<Kerne
                     .extract()?;
                 KernelParamBinding::DeviceRet(idx)
             }
+            "scratch" => {
+                let idx: u8 = d
+                    .get_item("index")?
+                    .ok_or_else(|| val_err("scratch missing `index`"))?
+                    .extract()?;
+                KernelParamBinding::Scratch(idx)
+            }
             "tma_input" => {
                 let idx: u8 = d
                     .get_item("index")?
