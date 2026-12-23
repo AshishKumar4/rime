@@ -3968,6 +3968,7 @@ mod tests {
                 128,
                 64,
                 64,
+                64,
                 false,
             ),
             Err(crate::codegen::attention::plan::AttentionPlanError::UnsupportedDTypeOnTarget)

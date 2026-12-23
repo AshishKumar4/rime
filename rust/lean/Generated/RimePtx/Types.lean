@@ -140,7 +140,7 @@ inductive codegen.tma.BufferDType where
 | F4E2M1Fn : codegen.tma.BufferDType
 
 /-- [rime_ptx::codegen::abi::FormalParamRole]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 154:0-163:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 168:0-177:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.FormalParamRole where
@@ -199,7 +199,7 @@ inductive codegen.tma.KernelParamBinding where
 | ScalarF64Bits : Std.U64 → codegen.tma.KernelParamBinding
 
 /-- [rime_ptx::codegen::abi::DimConstraint]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 198:0-226:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 212:0-240:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.DimConstraint where
@@ -239,7 +239,7 @@ inductive codegen.abi.DimConstraint where
   codegen.abi.DimConstraint
 
 /-- [rime_ptx::codegen::abi::FormalBufferSpec]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 230:0-237:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 244:0-251:1
     Visibility: public -/
 structure codegen.abi.FormalBufferSpec where
   dtype_mask : Std.U16
@@ -248,7 +248,7 @@ structure codegen.abi.FormalBufferSpec where
   same_dtype_as_arg : Option Std.U8
 
 /-- [rime_ptx::codegen::abi::ScalarParamRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 241:0-250:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 255:0-264:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.ScalarParamRule where
@@ -264,7 +264,7 @@ inductive codegen.abi.ScalarParamRule where
 | Fixed : Std.U32 → codegen.abi.ScalarParamRule
 
 /-- [rime_ptx::codegen::abi::GridDimRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 254:0-261:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 268:0-275:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.GridDimRule where
@@ -286,7 +286,7 @@ inductive codegen.abi.GridDimRule where
   codegen.abi.GridDimRule
 
 /-- [rime_ptx::codegen::abi::AliasRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 265:0-269:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 279:0-283:1
     Visibility: public -/
 structure codegen.abi.AliasRule where
   arg_index : Std.U8
@@ -294,14 +294,14 @@ structure codegen.abi.AliasRule where
   required : Bool
 
 /-- [rime_ptx::codegen::abi::BufferStarts]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 274:0-277:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 288:0-291:1
     Visibility: public -/
 structure codegen.abi.BufferStarts where
   args : alloc.vec.Vec Std.U8
   rets : alloc.vec.Vec Std.U8
 
 /-- [rime_ptx::codegen::abi::FormalKernelAbi]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 281:0-298:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 295:0-312:1
     Visibility: public -/
 structure codegen.abi.FormalKernelAbi where
   param_roles : alloc.vec.Vec codegen.abi.FormalParamRole
@@ -320,7 +320,7 @@ structure codegen.abi.FormalKernelAbi where
   ptx_blake3 : Array Std.U8 32#usize
 
 /-- [rime_ptx::codegen::abi::BufferRef]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1326:0-1329:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1340:0-1343:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.BufferRef where
@@ -350,7 +350,7 @@ inductive codegen.tma.TmaSpecError where
 | ArithmeticOverflow : codegen.tma.TmaSpecError
 
 /-- [rime_ptx::codegen::abi::AbiError]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1334:0-1363:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1348:0-1377:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.AbiError where
@@ -415,7 +415,7 @@ inductive codegen.abi.AbiError where
   codegen.abi.AbiError
 
 /-- [rime_ptx::codegen::abi::CertifiedLaunch]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1374:0-1377:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1388:0-1391:1
     Visibility: public -/
 structure codegen.abi.CertifiedLaunch where
   grid : Array Std.U32 3#usize
@@ -430,7 +430,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 70:0-74:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 80:0-84:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -588,7 +588,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 122:0-133:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 122:0-137:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -597,12 +597,14 @@ structure codegen.attention.plan.PrefillTileConfig where
   block_q : Std.U32
   block_kv : Std.U32
   head_dim : Std.U32
+  value_dim : Std.U32
   stages : Std.U32
   cta_div : Std.U32
   one_tile : Bool
+  key_grads : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 137:0-142:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 141:0-146:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
