@@ -4589,6 +4589,13 @@ private theorem output_steps_spec (dtype : codegen.ir.MmaDType) (tile_m tile_n t
   split_ifs <;> simp only [WP.spec_ok]
 
 @[step]
+private theorem copies_beside_spec
+    (req : codegen.gemm.plan.GemmPlanRequest) (exec_family : codegen.legalize.NvidiaIsaFamily) :
+    codegen.gemm.plan.copies_beside req exec_family ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.copies_beside
+  cases exec_family <;> cases req.kind <;> cases req.scale_mode <;> simp [WP.spec_ok]
+
+@[step]
 private theorem uses_blackwell_warp_spec_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
     (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool) :
@@ -4913,7 +4920,11 @@ private theorem gemm_threads_spec (req : codegen.gemm.plan.GemmPlanRequest)
     · have hf : f ≠ .HopperWgmmaTma := fun h => by have := hb.mpr h; simp at this
       simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨w⟩
-      cases w <;> simp [hf]
+      cases w
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨w2⟩
+        cases w2 <;> simp [hf]
+      · simp [hf]
     · simp only [↓reduceIte]
       step as ⟨g, hg⟩
       cases g

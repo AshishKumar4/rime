@@ -135,6 +135,7 @@ class SkuBoundsSummaryDict(TypedDict):
     smsps: int
     clock_mhz: int
     dram_bytes_per_cycle: float | None
+    l2_bytes_per_cycle: float | None
     l1_bytes_per_cycle: float | None
     sm_in_bytes_per_cycle: float | None
     tma_bytes_per_cycle: float | None
@@ -1054,6 +1055,8 @@ def facts_extract_residual_features(
     rime_seconds: float | None = None,
     sm_clock_mhz: float | None = None,
 ) -> tuple[float, list[float]]: ...
+def facts_quote(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
+def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
 def facts_reduction_prim_names() -> list[str]: ...
@@ -2236,6 +2239,15 @@ class GeneratedKernelDict(TypedDict):
     ptx_text: str
     ptx_blake3: str
 
+class ConvScratchDict(TypedDict):
+    sums_bytes: int
+    slab_bytes: int
+
+class ConvBackwardDict(TypedDict):
+    walk: GeneratedKernelDict
+    sums: GeneratedKernelDict
+    scratch: ConvScratchDict
+
 class TmaPlanDict(TypedDict):
     rank: int
     dtype: str
@@ -2971,7 +2983,6 @@ def codegen_emit_depthwise_conv1d_ptx(
     channels: int,
     conv_width: int,
     *,
-    backward: bool = False,
     io_dtype: str = "bf16",
     has_bias: bool = True,
     has_silu: bool = True,
@@ -2983,7 +2994,30 @@ def codegen_emit_depthwise_conv1d_ptx(
     has_valid: bool = False,
     has_documents: bool = False,
     norm_eps: float = 1e-6,
+    taps_dtype: str = "f32",
+    bias_dtype: str = "f32",
 ) -> GeneratedKernelDict: ...
+def codegen_emit_depthwise_conv1d_bwd_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    conv_width: int,
+    *,
+    io_dtype: str = "bf16",
+    has_bias: bool = True,
+    has_silu: bool = True,
+    has_state_in: bool = False,
+    has_state_out: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    pieces: list[tuple[int, int, str]] | None = None,
+    has_valid: bool = False,
+    has_documents: bool = False,
+    norm_eps: float = 1e-6,
+    taps_dtype: str = "f32",
+    bias_dtype: str = "f32",
+) -> ConvBackwardDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,
