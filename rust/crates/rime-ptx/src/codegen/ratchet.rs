@@ -52,6 +52,7 @@ pub enum Emitter {
     TopKMask,
     PrefixScan,
     Loops,
+    Sort,
 }
 
 /// Rules an emitter's kernels of one ISA family are known to break.

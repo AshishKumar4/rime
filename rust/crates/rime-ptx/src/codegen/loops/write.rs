@@ -100,8 +100,28 @@ fn shares(part: &Part, loops: &Loops, sums: bool) -> Shares {
     found
 }
 
-const fn is_half(ty: Ty) -> bool {
+pub(super) const fn is_half(ty: Ty) -> bool {
     matches!(ty, Ty::Bf16 | Ty::F16)
+}
+
+/// The registers that the bits of an element are in on their way from memory or to it.
+pub(super) const fn moved_in(ty: Ty) -> Bank {
+    match ty.bytes() {
+        8 => Bank::B64,
+        2 if is_half(ty) => Bank::B16,
+        _ => Bank::B32,
+    }
+}
+
+/// What a load or store of one element moves.
+pub(super) const fn moved_as(ty: Ty) -> &'static str {
+    match ty.bytes() {
+        1 => "u8",
+        2 if is_half(ty) => "b16",
+        2 => "u16",
+        4 => "b32",
+        _ => "b64",
+    }
 }
 
 /// What does not have to be worked out again.
@@ -124,14 +144,14 @@ pub(super) struct Needs {
     pub(super) fold: bool,
 }
 
-struct Body<'a> {
-    out: Writer,
+pub(super) struct Body<'a> {
+    pub(super) out: Writer,
     loops: &'a Loops,
     /// The base address of each input and output.
-    inputs: Vec<String>,
-    outputs: Vec<String>,
+    pub(super) inputs: Vec<String>,
+    pub(super) outputs: Vec<String>,
     /// Whether indices take 64 bits.
-    wide: bool,
+    pub(super) wide: bool,
     part: &'a Part,
     types: Vec<Ty>,
     needs: Vec<Needs>,
@@ -152,41 +172,13 @@ pub(super) fn write(loops: &Loops, sums: bool) -> Result<Written, LoopsError> {
     let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, sums)).collect();
     let steps = shares.iter().try_fold(0u64, |sum, part| sum.checked_add(part.threads));
     let steps = steps.filter(|steps| *steps < u64::MAX).ok_or(LoopsError::TooLarge)?;
-    let mut out = Writer::default();
-    let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
-    let (inputs, outputs) = (named("in", loops.inputs.len()), named("out", loops.outputs.len()));
-    let params = [&inputs[..], &outputs[..]].concat();
-    let mut pointer = |name: &String| {
-        let at = out.reg(Bank::B64);
-        out.put(format!("ld.param.u64 {at}, [{name}];"));
-        out.op(Bank::B64, "cvta.to.global.u64", &[&at])
-    };
-    let inputs: Vec<String> = inputs.iter().map(&mut pointer).collect();
-    let outputs: Vec<String> = outputs.iter().map(&mut pointer).collect();
-
     let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
-    let wide = largest > i128::from(i32::MAX);
-    let mut body = Body {
-        out,
-        loops,
-        inputs,
-        outputs,
-        wide,
-        part: &loops.parts[0],
-        types: Vec::new(),
-        needs: Vec::new(),
-        axis: None,
-        folds: false,
-        counters: Vec::new(),
-        vectors: false,
-        known: Vec::new(),
-        held: Vec::new(),
-    };
+    let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX));
     let threads = super::threads(steps);
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
-    let step = if wide {
+    let step = if body.wide {
         let first = body.out.op(Bank::B64, "mul.wide.u32", &[&block, &threads.to_string()]);
         let thread = body.out.op(Bank::B64, "cvt.u64.u32", &[&thread]);
         body.out.op(Bank::B64, "add.u64", &[&first, &thread])
@@ -233,23 +225,77 @@ fn largest(part: &Part) -> i128 {
 }
 
 impl<'a> Body<'a> {
+    /// A body that has loaded the addresses of so many inputs and outputs, and their parameters' names. It computes
+    /// numbers as `loops` do.
+    pub(super) fn new(loops: &'a Loops, (inputs, outputs): (usize, usize), wide: bool) -> (Self, Vec<String>) {
+        let mut out = Writer::default();
+        let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
+        let (inputs, outputs) = (named("in", inputs), named("out", outputs));
+        let params = [&inputs[..], &outputs[..]].concat();
+        let mut pointer = |name: &String| {
+            let at = out.reg(Bank::B64);
+            out.put(format!("ld.param.u64 {at}, [{name}];"));
+            out.op(Bank::B64, "cvta.to.global.u64", &[&at])
+        };
+        let inputs: Vec<String> = inputs.iter().map(&mut pointer).collect();
+        let outputs: Vec<String> = outputs.iter().map(&mut pointer).collect();
+        let body = Self {
+            out,
+            loops,
+            inputs,
+            outputs,
+            wide,
+            part: &loops.parts[0],
+            types: Vec::new(),
+            needs: Vec::new(),
+            axis: None,
+            folds: false,
+            counters: Vec::new(),
+            vectors: false,
+            known: Vec::new(),
+            held: Vec::new(),
+        };
+        (body, params)
+    }
+
+    /// The number that the loops, which are one step that stores one, make of inputs whose bits are in `given`.
+    pub(super) fn number(&mut self, given: &[String]) -> Result<String, LoopsError> {
+        let (loops, part) = (self.loops, &self.loops.parts[0]);
+        self.part = part;
+        self.types = part.types(&loops.inputs)?;
+        self.needs = needs(part, None);
+        self.known = vec![HashMap::new()];
+        for (nth, node) in part.nodes.iter().enumerate() {
+            if let Node::Load { input, .. } = node {
+                let (ty, bits) = (loops.inputs[*input].ty, &given[*input]);
+                if is_half(ty) {
+                    self.know(Known::Raw(nth, 0), bits);
+                } else {
+                    let element = self.element(ty, bits, 0);
+                    self.know(Known::Node(nth, 0), &element);
+                }
+            }
+        }
+        Ok(self.node(part.stores[0].of, 0))
+    }
+
     /// The bank of indices.
-    const fn bank(&self) -> Bank {
+    pub(super) const fn bank(&self) -> Bank {
         if self.wide { Bank::B64 } else { Bank::B32 }
     }
 
     /// An operation on indices.
-    fn index_op(&mut self, op: &str, args: &[&str]) -> String {
+    pub(super) fn index_op(&mut self, op: &str, args: &[&str]) -> String {
         let bits = if self.wide { 64 } else { 32 };
         self.out.op(self.bank(), &format!("{op}.u{bits}"), args)
     }
 
-    fn below(&mut self, at: &str, limit: u64) -> String {
+    pub(super) fn below(&mut self, at: &str, limit: u64) -> String {
         let bits = if self.wide { 64 } else { 32 };
         self.out.op(Bank::Pred, &format!("setp.lt.u{bits}"), &[at, &limit.to_string()])
     }
 
-    fn leave_unless_below(&mut self, at: &str, limit: u64, to: &str) {
+    pub(super) fn leave_unless_below(&mut self, at: &str, limit: u64, to: &str) {
         let inside = self.below(at, limit);
         self.out.put(format!("@!{inside} bra {to};"));
     }
@@ -339,13 +385,13 @@ impl<'a> Body<'a> {
     }
 
     /// A register of its own with what `from` holds.
-    fn copy(&mut self, bank: Bank, from: &str) -> String {
+    pub(super) fn copy(&mut self, bank: Bank, from: &str) -> String {
         let to = self.out.reg(bank);
         self.set(bank, &to, from);
         to
     }
 
-    fn set(&mut self, bank: Bank, to: &str, from: &str) {
+    pub(super) fn set(&mut self, bank: Bank, to: &str, from: &str) {
         let op = match bank {
             Bank::Pred => "mov.pred",
             Bank::B16 => "mov.b16",
@@ -490,6 +536,13 @@ impl<'a> Body<'a> {
 
     // --- memory -------------------------------------------------------------------------------
 
+    /// Where element number `index` is of those of `bytes` bytes from `base` on.
+    pub(super) fn element_address(&mut self, base: &str, index: &str, bytes: u64) -> String {
+        let op = if self.wide { "mul.lo.u64" } else { "mul.wide.u32" };
+        let offset = self.out.op(Bank::B64, op, &[index, &bytes.to_string()]);
+        self.out.op(Bank::B64, "add.u64", &[base, &offset])
+    }
+
     /// Where the element at `at` of the buffer at `base` is, in step `step` of the vector: a register, and how many
     /// bytes from there.
     fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
@@ -497,13 +550,7 @@ impl<'a> Body<'a> {
         let known = by.is_some().then(|| self.find(&Known::Address(key.0, key.1))).flatten();
         let address = known.unwrap_or_else(|| {
             let index = self.index(at, if by.is_some() { 0 } else { step });
-            let size = bytes.to_string();
-            let offset = if self.wide {
-                self.out.op(Bank::B64, "mul.lo.u64", &[&index, &size])
-            } else {
-                self.out.op(Bank::B64, "mul.wide.u32", &[&index, &size])
-            };
-            let address = self.out.op(Bank::B64, "add.u64", &[base, &offset]);
+            let address = self.element_address(base, &index, bytes);
             if by.is_some() {
                 self.know(Known::Address(key.0, key.1), &address);
             }
@@ -519,20 +566,8 @@ impl<'a> Body<'a> {
         let per = VECTOR / ty.bytes();
         if !(self.vectors && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.needs))) {
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
-            let from = place(&address, offset);
-            return match ty {
-                Ty::S64 | Ty::U64 | Ty::F64 => self.out.op(Bank::B64, "ld.global.b64", &[&from]),
-                Ty::S32 | Ty::U32 | Ty::F32 => self.out.op(Bank::B32, "ld.global.b32", &[&from]),
-                Ty::Bf16 | Ty::F16 => self.out.op(Bank::B16, "ld.global.b16", &[&from]),
-                Ty::S16 | Ty::U16 => {
-                    let word = self.out.op(Bank::B32, "ld.global.u16", &[&from]);
-                    self.element(ty, &word, 0)
-                }
-                Ty::Pred | Ty::S8 | Ty::U8 => {
-                    let word = self.out.op(Bank::B32, "ld.global.u8", &[&from]);
-                    self.element(ty, &word, 0)
-                }
-            };
+            let bits = self.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[&place(&address, offset)]);
+            return if is_half(ty) { bits } else { self.element(ty, &bits, 0) };
         }
         let first = step / per * per;
         let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
@@ -585,6 +620,7 @@ impl<'a> Body<'a> {
         let base = self.outputs[*output].clone();
         let per = VECTOR / ty.bytes();
         let vectors = self.vectors && !self.folds;
+        let tried = by.filter(|by| reduction(*by, ty).is_none());
         let mut step = 0;
         while step < count {
             let elements = if vectors { per } else { 1 };
@@ -594,6 +630,12 @@ impl<'a> Body<'a> {
             }
             let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
             let to = place(&address, offset);
+            if let Some(by) = tried {
+                let guard = when.map(|when| self.node(when, step));
+                self.combine(by, ty, (&to, &values[0]), guard.as_deref());
+                step += elements;
+                continue;
+            }
             let statement = if let Some(op) = by.and_then(|by| reduction(by, ty)) {
                 if vectors {
                     // Sums of floats of 32 bits, the only ones that have vectors.
@@ -606,19 +648,30 @@ impl<'a> Body<'a> {
                 let op = if ty.bytes() == 8 { "st.global.v2.b64" } else { "st.global.v4.b32" };
                 format!("{op} {to}, {{{}}};", words.join(", "))
             } else {
-                let op = match ty {
-                    Ty::Bf16 | Ty::F16 => "b16",
-                    Ty::S16 | Ty::U16 => "u16",
-                    Ty::Pred | Ty::S8 | Ty::U8 => "u8",
-                    ty if ty.bytes() == 8 => "b64",
-                    _ => "b32",
-                };
-                format!("st.global.{op} {to}, {};", values[0])
+                format!("st.global.{} {to}, {};", moved_as(ty), values[0])
             };
             let guard = when.map(|when| self.node(when, step));
             self.out.put(guard.map_or(statement.clone(), |guard| format!("@{guard} {statement}")));
             step += elements;
         }
+    }
+
+    /// Has the element at `to` become what `by` makes of it and `val`, where `guard` is true. Others change it too, so it is
+    /// put there only if what is there is still what it was made of, and else made again.
+    fn combine(&mut self, by: Binary, ty: Ty, (to, val): (&str, &str), guard: Option<&str>) {
+        let (bank, bits) = if ty.bytes() == 8 { (Bank::B64, 64) } else { (Bank::B32, 32) };
+        let (again, done) = (self.out.label(), self.out.label());
+        if let Some(guard) = guard {
+            self.out.put(format!("@!{guard} bra {done};"));
+        }
+        let old = self.out.op(bank, &format!("ld.global.b{bits}"), &[to]);
+        self.out.put(format!("{again}:"));
+        let new = self.out.binary(by, ty, &old, val);
+        let found = self.out.op(bank, &format!("atom.global.cas.b{bits}"), &[to, &old, &new]);
+        let other = self.out.op(Bank::Pred, &format!("setp.ne.u{bits}"), &[&found, &old]);
+        self.set(bank, &old, &found);
+        self.out.put(format!("@{other} bra {again};"));
+        self.out.put(format!("{done}:"));
     }
 
     /// The words that hold `values` side by side.
@@ -826,7 +879,7 @@ impl<'a> Body<'a> {
     }
 }
 
-fn place(address: &str, offset: i64) -> String {
+pub(super) fn place(address: &str, offset: i64) -> String {
     if offset == 0 { format!("[{address}]") } else { format!("[{address} + {offset}]") }
 }
 

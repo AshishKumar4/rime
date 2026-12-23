@@ -876,7 +876,7 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
             PtxInst::Bra { target } if !labels.contains_key(target.as_str()) => {
                 return Err(format!("`{stmt}` branches to an undefined label"));
             }
-            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
+            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } | PtxInst::AtomGlobalCas { .. } => {
                 stores_globally = true;
             }
             _ => {}

@@ -323,6 +323,8 @@ struct Op {
     target: usize,
     /// Index in [`Program::loops`] of the loop this `bra` repeats.
     repeats: Option<usize>,
+    /// Whether that loop is over some time whatever it reads from memory: see [`Program::counts`].
+    counts: bool,
     uses: Vec<u32>,
     defs: Vec<u32>,
     stmt: usize,
@@ -402,6 +404,7 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
         PtxInst::Scalar { .. }
         | PtxInst::Load { space: Space::Global, .. }
         | PtxInst::Store { space: Space::Global, .. }
+        | PtxInst::AtomGlobalCas { .. }
         | PtxInst::RedGlobal { .. } => Vec::new(),
         PtxInst::TmaLoad { dst, map, bar, .. } => {
             let mut decide: Vec<u32> = bases(&[dst, bar]);
@@ -482,18 +485,21 @@ impl<'a> Program<'a> {
             let plain = inst.is_local() || matches!(inst, PtxInst::Bra { .. });
             let (differs, around) = (false, Around::default());
             ops.push(Op {
-                guard, inst, target, repeats, uses, defs, stmt: index, plain, srcs, differs, decides, around,
+                guard, inst, target, repeats, counts: false, uses, defs, stmt: index, plain, srcs, differs, decides, around,
             });
         }
         for (pc, op) in ops.iter_mut().enumerate() {
-            if let PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } = op.inst {
+            if let PtxInst::Store { space: Space::Global, .. }
+            | PtxInst::RedGlobal { .. }
+            | PtxInst::AtomGlobalCas { .. } = op.inst
+            {
                 op.around = Around::new(&loops, pc);
             }
         }
         let uses = |want: fn(&PtxInst<u32>) -> bool| ops.iter().any(|op| want(&op.inst));
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
         let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
-        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobal { .. }));
+        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobal { .. } | PtxInst::AtomGlobalCas { .. }));
         let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
         let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
@@ -513,7 +519,62 @@ impl<'a> Program<'a> {
             n_regs,
         };
         program.find_differences();
+        for Loop { first, last } in program.loops.clone() {
+            program.ops[last].counts = program.counts(first..last + 1);
+        }
         Ok(program)
+    }
+
+    /// Whether the loop `turn` is over some time whatever is read from memory in it: every turn comes to one of its ends
+    /// that goes by numbers which the thread itself changes each time. That these get there is not shown.
+    fn counts(&self, turn: Range<usize>) -> bool {
+        let ops = &self.ops[turn.clone()];
+        let any = |of: &[bool], regs: &[u32]| regs.iter().any(|reg| of[*reg as usize]);
+        // What is made of what is read, and what runs or not by that.
+        let (mut read, mut swayed) = (vec![false; self.n_regs], vec![false; ops.len()]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (nth, op) in ops.iter().enumerate() {
+                let reads = matches!(
+                    op.inst,
+                    PtxInst::Load { space: Space::Global | Space::Shared, .. }
+                        | PtxInst::AtomSharedAddU32 { .. }
+                        | PtxInst::AtomGlobalCas { .. }
+                );
+                if !reads && !swayed[nth] && !any(&read, &op.uses) {
+                    continue;
+                }
+                for reg in &op.defs {
+                    grew |= !std::mem::replace(&mut read[*reg as usize], true);
+                }
+                if matches!(op.inst, PtxInst::Bra { .. }) && turn.contains(&op.target) {
+                    // It skips what is up to its target, or repeats that, or begins the next turn without the rest.
+                    let to = op.target - turn.start;
+                    let between = if to > nth { nth + 1..to } else if to > 0 { to..nth } else { nth + 1..ops.len() };
+                    for at in between {
+                        grew |= !std::mem::replace(&mut swayed[at], true);
+                    }
+                }
+            }
+        }
+        // What is another each time: all that is written in the loop, but for what is made of none of that.
+        let mut changes = vec![false; self.n_regs];
+        ops.iter().flat_map(|op| &op.defs).for_each(|reg| changes[*reg as usize] = true);
+        loop {
+            let mut still = vec![false; self.n_regs];
+            let changing = ops.iter().filter(|op| any(&changes, &op.uses));
+            changing.flat_map(|op| &op.defs).for_each(|reg| still[*reg as usize] = true);
+            if still == changes {
+                break;
+            }
+            changes = still;
+        }
+        ops.iter().enumerate().any(|(nth, op)| {
+            let is_end = matches!(op.inst, PtxInst::Bra { .. }) && (nth + 1 == ops.len() || !turn.contains(&op.target));
+            let by = op.guard.as_ref().map(|guard| guard.pred as usize);
+            is_end && !swayed[nth] && by.is_some_and(|pred| changes[pred] && !read[pred])
+        })
     }
 
     /// Finds the instructions whose registers may differ between clusters or launches: those that a CTA's
@@ -537,6 +598,7 @@ impl<'a> Program<'a> {
                 PtxInst::Load { space: Space::Global, .. }
                     | PtxInst::Store { space: Space::Global, .. }
                     | PtxInst::RedGlobal { .. }
+                    | PtxInst::AtomGlobalCas { .. }
                     | PtxInst::CpAsync { .. }
             );
             op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
@@ -616,8 +678,9 @@ impl<'a> Program<'a> {
     }
 
     /// Whether lanes may differ in taking the forward branch at `pc`: only where nothing up to its
-    /// join synchronizes, exits or leaves the region. True where the region loops. A warp-uniform
-    /// predicate (`vote.sync.ballot.b32` etc.) may additionally skip warp-local TMEM data ops.
+    /// join synchronizes, exits, leaves the region or may stay in it forever. True where the region
+    /// loops. A warp-uniform predicate (`vote.sync.ballot.b32` etc.) may additionally skip
+    /// warp-local TMEM data ops.
     fn check_optional(&self, pc: usize, warp_uniform: bool) -> Result<bool, String> {
         let join = self.ops[pc].target;
         if join <= pc {
@@ -628,6 +691,9 @@ impl<'a> Program<'a> {
             let inside = match &op.inst {
                 PtxInst::Bra { .. } => {
                     loops |= op.target <= at;
+                    if op.target <= at && !op.counts {
+                        self.check_retry(at)?;
+                    }
                     op.target > pc && op.target <= join
                 }
                 PtxInst::Tcgen05Ld { .. }
@@ -644,6 +710,50 @@ impl<'a> Program<'a> {
             }
         }
         Ok(loops)
+    }
+
+    /// Whether the branch at `pc`, back to an instruction before it, is only taken because another thread was faster: all
+    /// that is done in between and that others see is one exchange with what an element was, and it is done again with what
+    /// the element is instead. One of the threads that want the same element always gets it, so none waits forever.
+    fn check_retry(&self, pc: usize) -> Result<(), String> {
+        let branch = &self.ops[pc];
+        let between = &self.ops[branch.target..pc];
+        let is_retry = || {
+            let mut swaps = between.iter().filter(|op| matches!(op.inst, PtxInst::AtomGlobalCas { .. }));
+            let (swap, None) = (swaps.next()?, swaps.next()) else {
+                return None;
+            };
+            let PtxInst::AtomGlobalCas { dst: found, addr, old, .. } = &swap.inst else {
+                return None;
+            };
+            let (found, old, guard) = (*found, reg_of(old), branch.guard.as_ref()?);
+            let [.., compared, moved] = between else {
+                return None;
+            };
+            let is_quiet = |op: &Op| {
+                matches!(
+                    op.inst,
+                    PtxInst::Scalar { .. } | PtxInst::Unpack { .. } | PtxInst::Pack { .. } | PtxInst::AtomGlobalCas { .. }
+                )
+            };
+            let does = |op: &Op, any: [ScalarOp; 2]| matches!(op.inst, PtxInst::Scalar { op, .. } if any.contains(&op));
+            // Every turn has `reg` from `op` and from nothing else.
+            let writes = |reg: u32| between.iter().filter(|op| op.defs.contains(&reg)).count();
+            let gives = |op: &Op, reg: u32| op.guard.is_none() && op.defs == [reg] && writes(reg) == 1;
+            let holds = between.iter().all(is_quiet)
+                && writes(reg_of(&addr.base)) == 0
+                && gives(swap, found)
+                && does(compared, [ScalarOp::SetpNeU32, ScalarOp::SetpNeU64])
+                && compared.srcs.contains(&found)
+                && compared.srcs.contains(&old)
+                && !guard.negated
+                && gives(compared, guard.pred)
+                && does(moved, [ScalarOp::MovB32, ScalarOp::MovB64])
+                && moved.srcs == [found]
+                && gives(moved, old);
+            holds.then_some(())
+        };
+        is_retry().ok_or_else(|| "a backward branch".into())
     }
 }
 
@@ -1801,6 +1911,10 @@ impl<'a> Machine<'a> {
         let warp_uniform = mask == ALL_LANES
             && op.guard.as_ref().is_some_and(|g| self.ctas[c].warps[w].regs.is_uniform(g.pred));
         let (region, next, loops) = match &op.inst {
+            PtxInst::Bra { .. } if op.target <= pc => {
+                program.check_retry(pc).map_err(decides)?;
+                (op.target..pc, pc + 1, true)
+            }
             PtxInst::Bra { .. } => {
                 let loops = program.check_optional(pc, warp_uniform).map_err(decides)?;
                 (pc + 1..op.target, op.target, loops)
@@ -1868,6 +1982,11 @@ impl<'a> Machine<'a> {
                 }
             }
             PtxInst::Store { .. } | PtxInst::RedGlobal { .. } => self.conditional_store = true,
+            PtxInst::AtomGlobalCas { dst, .. } => {
+                self.conditional_store = true;
+                self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                self.followers.same(warp, *dst, mask);
+            }
             PtxInst::Tcgen05Ld { .. } | PtxInst::Tcgen05St { .. } | PtxInst::Tcgen05Wait { .. }
                 if mask == ALL_LANES =>
             {
@@ -2361,6 +2480,33 @@ impl<'a> Machine<'a> {
             self.ctas[c].smem.note_read(&part, access.class, &self.events);
         }
         Ok(())
+    }
+
+    /// Loads by the lanes of `mask` whose addresses tensor data picks, for all from the same `bytes` at `at`. Whether they
+    /// plainly may; if not, nothing is noted.
+    fn read_somewhere(
+        &mut self,
+        (c, w): (usize, usize),
+        mask: u32,
+        (at, bytes): (u32, u32),
+        access: Access,
+    ) -> Step<bool> {
+        let reader = if mask.is_power_of_two() { mask.trailing_zeros() as u8 } else { MANY_LANES };
+        let (mut found, mut seen) = (Vec::new(), Seen::NOTHING);
+        for (at, bytes) in pieces(at, bytes) {
+            let touched = bytes_in(at, bytes);
+            for part in parts(self.shared_span(at, bytes)?, touched, reader) {
+                let missing = part.words & !self.ctas[c].smem.pages[part.page].written(touched);
+                if missing != 0 || !self.may_follow((c, w), &part, Kind::Write, &mut seen) {
+                    return Ok(false);
+                }
+                found.push(part);
+            }
+        }
+        for part in &found {
+            self.ctas[c].smem.note_read(part, access.class, &self.events);
+        }
+        Ok(true)
     }
 
     /// Whether `by` may write `bytes` of CTA `c`'s shared memory at `at`.
@@ -3386,6 +3532,11 @@ impl<'a> Machine<'a> {
             PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobal { .. } => {
                 self.global_store((c, w), op, mask)?;
             }
+            PtxInst::AtomGlobalCas { dst, .. } => {
+                self.global_store((c, w), op, mask)?;
+                self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
+                self.followers.same(warp, *dst, mask);
+            }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
@@ -3764,6 +3915,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Store { .. }
             | PtxInst::AtomSharedAddU32 { .. }
             | PtxInst::RedGlobal { .. }
+            | PtxInst::AtomGlobalCas { .. }
             | PtxInst::NoUnroll
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
@@ -4346,8 +4498,9 @@ impl<'a> Machine<'a> {
     /// A store or reduction into global memory.
     fn global_store(&mut self, (c, w): (usize, usize), op: &Op, mask: u32) -> Step<()> {
         let (addr, src, bytes, adds) = match &op.inst {
-            PtxInst::Store { ty, addr, src, .. } => (addr, src, ty.bytes(), false),
-            PtxInst::RedGlobal { op, addr, src } => (addr, src, op.bytes(), true),
+            PtxInst::Store { ty, addr, src, .. } => (addr, &src[..], ty.bytes(), false),
+            PtxInst::RedGlobal { op, addr, src } => (addr, &src[..], op.bytes(), true),
+            PtxInst::AtomGlobalCas { ty, addr, new, .. } => (addr, std::slice::from_ref(new), ty.bytes(), true),
             _ => return Err("is no store".into()),
         };
         let total = bytes * src.len() as u32;
@@ -4463,6 +4616,16 @@ impl<'a> Machine<'a> {
             }
             return Ok(());
         }
+        if base.is_some_and(|val| !val.is_known()) {
+            let (at, last) = self.shared_range((c, w, mask.trailing_zeros() as usize), addr)?;
+            // Data that picks one place picks none: what is there and whether it is aligned are known.
+            if at != last && self.read_somewhere((c, w), mask, (at, last - at + total), access)? {
+                for &reg in dst {
+                    self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
+                }
+                return Ok(());
+            }
+        }
         for lane in lanes(mask) {
             let place = (c, w, lane);
             let base = self.operand(place, &addr.base);
@@ -4474,7 +4637,9 @@ impl<'a> Machine<'a> {
                     self.check_aligned(at, total)?;
                 }
                 let by = self.agent(c, w, lane, Proxy::Generic);
-                self.shared_read(c, by, at, last - at + total, access.by_lane(lane))?;
+                for (at, bytes) in pieces(at, last - at + total) {
+                    self.shared_read(c, by, at, bytes, access.by_lane(lane))?;
+                }
                 if at == last {
                     let vals: Vec<Val> =
                         (0..dst.len() as u32).map(|i| load_word(&self.ctas[c].smem, at + i * bytes, bytes)).collect();
@@ -4856,6 +5021,16 @@ fn merged(old: Val, new: Val, touched: u8) -> Val {
     }
     let mask = (0..4).filter(|b| touched >> b & 1 == 1).fold(0u64, |m, b| m | 0xff << (8 * b));
     Val::known(old.bits & !mask | new.bits & mask)
+}
+
+/// The `bytes` bytes from `at` on as some of one word, then whole words, then some of another: each where it starts, and
+/// how many bytes it has.
+fn pieces(at: u32, bytes: u32) -> impl Iterator<Item = (u32, u32)> {
+    let end = at.saturating_add(bytes);
+    let first = at.next_multiple_of(4).min(end);
+    let last = (end / 4 * 4).max(first);
+    let ends = [(at, first), (first, last), (last, end)];
+    ends.into_iter().filter(|(from, to)| from < to).map(|(from, to)| (from, to - from))
 }
 
 /// The bytes of each word that `bytes` bytes from `at` cover.

@@ -375,6 +375,7 @@ spelled! {
         MovU64 = "mov.u64",
         MulF32 = "mul.f32",
         MulF64 = "mul.f64",
+        MulHiU64 = "mul.hi.u64",
         MulLoU32 = "mul.lo.u32",
         MulLoU64 = "mul.lo.u64",
         MulRnF32 = "mul.rn.f32",
@@ -740,6 +741,8 @@ pub enum PtxInst<R = Reg> {
     Load { space: Space, ty: PtxType, dst: Vec<R>, addr: Addr<R> },
     Store { space: Space, ty: PtxType, addr: Addr<R>, src: Vec<Operand<R>> },
     AtomSharedAddU32 { dst: R, addr: Addr<R>, src: Operand<R> },
+    /// `atom.global.cas`: where memory is `old` it becomes `new`, and what was there is in `dst`.
+    AtomGlobalCas { ty: PtxType, dst: R, addr: Addr<R>, old: Operand<R>, new: Operand<R> },
     /// Vectors are only of `AddF32`.
     RedGlobal { op: RedOp, addr: Addr<R>, src: Vec<Operand<R>> },
     // --- collectives --------------------------------------------------------------------------
@@ -912,6 +915,10 @@ impl<R> PtxInst<R> {
             Self::AtomSharedAddU32 { dst, addr, src } => {
                 let (addr, src) = (addr.map(f), src.map(f));
                 PtxInst::AtomSharedAddU32 { dst: f(Def, dst), addr, src }
+            }
+            Self::AtomGlobalCas { ty, dst, addr, old, new } => {
+                let (addr, old, new) = (addr.map(f), old.map(f), new.map(f));
+                PtxInst::AtomGlobalCas { ty: *ty, dst: f(Def, dst), addr, old, new }
             }
             Self::RedGlobal { op, addr, src } => {
                 PtxInst::RedGlobal { op: *op, addr: addr.map(f), src: map_operands(src, f) }
@@ -1086,6 +1093,7 @@ impl<R> PtxInst<R> {
                 once(&mut addr.base).chain(src).collect()
             }
             Self::AtomSharedAddU32 { addr, src, .. } => vec![&mut addr.base, src],
+            Self::AtomGlobalCas { addr, old, new, .. } => vec![&mut addr.base, old, new],
             Self::Shfl { lane, limit, mask, .. } => vec![lane, limit, mask],
             Self::VoteBallot { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
             Self::MmaSync { scales, .. } => {
@@ -1156,6 +1164,7 @@ impl<R> PtxInst<R> {
                 | Self::Load { .. }
                 | Self::Store { .. }
                 | Self::AtomSharedAddU32 { .. }
+                | Self::AtomGlobalCas { .. }
                 | Self::RedGlobal { .. }
                 | Self::NoUnroll
         )
@@ -1232,6 +1241,7 @@ impl<R> PtxInst<R> {
                 format!("st.{}.{}{}", space.text(), vector_modifier(src.len()), &ty.as_ptx()[1..])
             }
             Self::AtomSharedAddU32 { .. } => "atom.shared.add.u32".into(),
+            Self::AtomGlobalCas { ty, .. } => format!("atom.global.cas{}", ty.as_ptx()),
             Self::RedGlobal { op: RedOp::AddF32, src, .. } => {
                 format!("red.global.add.{}f32", vector_modifier(src.len()))
             }
@@ -1371,6 +1381,7 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Load { dst, addr, .. } => write!(f, " {}, {addr}", Lanes(dst)),
             Self::Store { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
             Self::AtomSharedAddU32 { dst, addr, src } => write!(f, " {dst}, {addr}, {src}"),
+            Self::AtomGlobalCas { dst, addr, old, new, .. } => write!(f, " {dst}, {addr}, {old}, {new}"),
             Self::RedGlobal { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
             Self::Shfl { dst, src, lane, limit, mask, .. } => {
                 write!(f, " {dst}, {src}, {lane}, {limit}, {mask}")
@@ -1892,6 +1903,13 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             dst: args.reg()?,
             addr: args.addr()?,
             src: args.operand()?,
+        }),
+        (_, "atom.global.cas.b32" | "atom.global.cas.b64") => Some(PtxInst::AtomGlobalCas {
+            ty: if opcode.ends_with("b64") { PtxType::B64 } else { PtxType::B32 },
+            dst: args.reg()?,
+            addr: args.addr()?,
+            old: args.operand()?,
+            new: args.operand()?,
         }),
         (_, "red.global.add.v4.f32") => {
             Some(PtxInst::RedGlobal { op: RedOp::AddF32, addr: args.addr()?, src: args.lanes(4)? })
