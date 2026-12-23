@@ -1,0 +1,31 @@
+name: Part
+on:
+  push:
+    branches: ["scratch/salty-fft"]
+permissions:
+  contents: read
+jobs:
+  pjrt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/rust
+            ~/.rustup/toolchains
+          key: quick-none
+          restore-keys: quick-
+      - run: echo "DEW_RUST_HOME=$HOME/.cache/dew/rust" >> "$GITHUB_ENV"
+      - run: sh tools/rust_toolchain.sh rustup component add clippy
+      - name: Clippy
+        run: sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml -p rime-pjrt --all-targets --locked -- -D warnings
+      - name: Tests
+        if: always()
+        run: timeout --signal=KILL 900 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --release --locked --no-fail-fast
