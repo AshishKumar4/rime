@@ -476,9 +476,10 @@ pub fn emit_attention_ptx_with_facts(
             let bound = f32::from_bits(rounds.bound);
             surface.dropout.is_some() || !(bound.is_finite() && bound >= 1.0) || !rounds.codes_exact_in(spec.dtype)
         })
-        // A gate is a whole forward's (a split call's merge takes it) or its delta call's; its scale is finite.
+        // A gate is a whole forward's (a split call's merge takes it) or its delta call's; its scale is finite. A dropout's
+        // delta call walks the output gradient through the gate that a gated delta call returns.
         || surface.gate.is_some_and(|gate| {
-            !(forward && spec.kv_splits <= 1 || surface.delta)
+            !(forward && spec.kv_splits <= 1 || surface.delta && surface.dropout.is_none())
                 || gate.keeps_ungated && !forward
                 || !f32::from_bits(gate.scale).is_finite()
         })
