@@ -789,30 +789,6 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, merge=True, round_logits=True)
     assert gmm_k["tmem_columns"] > 0 and gmm_k["uses_tma"] is True
     assert tgmm_k["tmem_columns"] > 0
-    hook_fwd = rime.codegen_emit_gemm_hook_epilogue_ptx(
-        "sm_103a",
-        [{"op": "round_to", "io_dtype": "bf16"}, {"op": "bias_col", "side": 0}, {"op": "silu"}],
-        out_dtype="bf16",
-        cotangent_dtype="bf16",
-        num_sides=1,
-    )
-    assert hook_fwd["read_rounded_alone"] is True and hook_fwd["passes_cotangent_narrow"] is True
-    hook_vjp = rime.codegen_emit_gemm_hook_epilogue_ptx(
-        "sm_103a",
-        [{"op": "gated_mul", "gate_act": "gelu", "pre_round": "bf16"}, {"op": "scale_const", "scale": 0.5}],
-        out_dtype="bf16",
-        cotangent_dtype="bf16",
-        backward=True,
-    )
-    assert hook_vjp["read_rounded_alone"] is True and hook_vjp["accumulators"] == 2
-    assert (
-        rime.codegen_validate_generated_ptx(hook_fwd["ptx_text"], hook_fwd["symbol"], hook_fwd["abi_spec"])[0]
-        == hook_fwd["ptx_blake3"]
-    )
-    assert (
-        rime.codegen_validate_generated_ptx(hook_vjp["ptx_text"], hook_vjp["symbol"], hook_vjp["abi_spec"])[0]
-        == hook_vjp["ptx_blake3"]
-    )
     assert kernels[5]["ptx_version"] == (8, 4)
     assert not kernels[6]["uses_tma"]
     assert not kernels[11]["uses_tma"]
@@ -1386,6 +1362,27 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             [("f32", [8, 12, 12])],
             {"iters": 4},
         )
+    # A program built through Rime's one hook Builder rides a GEMM composite's `hook` attribute: silu(acc +
+    # bias[col]) and the biased sum kept as a further output, its side and that output the composite's own.
+    builder = rime.HookBuilder(1)
+    acc = builder.lane(0)
+    biased = builder.binary("add", acc, builder.side("f32", False, "-", "*"))
+    builder.output(builder.unary("silu", biased), "bf16")
+    builder.output(biased, "f32")
+    program = builder.finish()
+    hooked = rime.codegen_plan_xla_composite(
+        "sm_103a",
+        "rime.gemm",
+        [("bf16", [256, 128]), ("bf16", [512, 128]), ("f32", [512])],
+        [("bf16", [256, 512]), ("f32", [256, 512])],
+        {"hook": program},
+    )
+    assert hooked["admitted"] is True and hooked["plan_digest"] is not None, hooked
+    unread = rime.HookBuilder(1)
+    unread.side("f32", False, "-", "*")
+    unread.output(unread.lane(0), "bf16")
+    with pytest.raises(ValueError):
+        unread.finish()
     # Planner and emitter both refuse unscaled FP4 grouped_tgmm (`scale_mode="none"`).
     with pytest.raises(ValueError):
         rime.codegen_plan_gemm_launch(

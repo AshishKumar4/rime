@@ -2115,6 +2115,30 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) != 0;
             st.set(&a[0], u64::from(x || y));
         }
+        "not.pred" => {
+            let x = st.get(&a[1], t, cx, cy, nx) != 0;
+            st.set(&a[0], u64::from(!x));
+        }
+        // NaN where either is, as `max.NaN`/`min.NaN` (hook programs' `Binary::Max`/`Min`).
+        "max.NaN.f32" | "min.NaN.f32" => {
+            let x = st.get_f32(&a[1], t, cx, cy, nx);
+            let y = st.get_f32(&a[2], t, cx, cy, nx);
+            let made = if x.is_nan() || y.is_nan() {
+                f32::NAN
+            } else if op.starts_with("max") {
+                x.max(y)
+            } else {
+                x.min(y)
+            };
+            st.set_f32(&a[0], made);
+        }
+        "div.full.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx) / st.get_f32(&a[2], t, cx, cy, nx)),
+        "rcp.approx.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx)),
+        "rsqrt.approx.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx).sqrt()),
+        "cvt.rmi.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).floor()),
+        "cvt.rpi.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).ceil()),
+        "cvt.rni.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).round_ties_even()),
+        "cvt.rzi.f32.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).trunc()),
         "selp.u16" | "selp.u32" | "selp.f32" => {
             let x = st.get(&a[1], t, cx, cy, nx);
             let y = st.get(&a[2], t, cx, cy, nx);
@@ -2176,6 +2200,7 @@ fn exec_scalar(
                         "gt" => x > y,
                         "ge" => x >= y,
                         "nan" => x.is_nan() || y.is_nan(),
+                        "neu" => x != y,
                         _ => panic!("unsupported setp.f32 cmp {cmp}"),
                     }
                 }

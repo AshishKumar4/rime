@@ -22,8 +22,6 @@ pub enum Emitter {
     BatchedGemm,
     SplitKGemv,
     SplitKGemvMerge,
-    HookEpilogue,
-    HookEpilogueVjp,
     AttentionForward,
     AttentionBackward,
     Decode,
