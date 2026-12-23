@@ -320,6 +320,25 @@ pub fn validate_chunked_recurrence_tiles(
         RecurrenceStage::InterChunkState => (cfg.key_dim, cfg.value_block, cfg.chunk_size),
         RecurrenceStage::ChunkOutput => (cfg.chunk_size, cfg.value_block, cfg.key_dim),
     };
+    family_tiles(cfg, tile_m, tile_n, tile_k)
+}
+
+/// Whether a stage's tile of `tile_m` key rows is products of `unit` rows its MMA takes: a chunk's state holds any
+/// number of them, and every other stage's tile is one product of 64 rows.
+fn rows_fit(stage: RecurrenceStage, tile_m: u32, unit: u32) -> bool {
+    match stage {
+        RecurrenceStage::InterChunkState => tile_m.is_multiple_of(unit),
+        RecurrenceStage::IntraChunkSolve | RecurrenceStage::ChunkOutput => tile_m == 64,
+    }
+}
+
+/// A stage's tile `tile_m × tile_n × tile_k`, where `cfg`'s family's MMA takes it in `cfg`'s dtype.
+fn family_tiles(
+    cfg: ChunkedRecurrenceConfig,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+) -> Result<(u32, u32, u32), RecurrencePlanError> {
     match cfg.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             if cfg.dtype.is_block_scaled_fp4() {
@@ -355,7 +374,12 @@ pub fn validate_chunked_recurrence_tiles(
             } else {
                 256
             };
-            if tile_m != 64 || tile_n == 0 || tile_n > max_n || !tile_n.is_multiple_of(8) {
+            // A chunk's state holds its key rows as m64 products, a consumer warpgroup's each.
+            if !rows_fit(cfg.stage, tile_m, 64)
+                || tile_n == 0
+                || tile_n > max_n
+                || !tile_n.is_multiple_of(8)
+            {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);
             }
             if tile_k == 0 || !tile_k.is_multiple_of(wk) {
@@ -368,13 +392,39 @@ pub fn validate_chunked_recurrence_tiles(
                 return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
             }
             let mk = cfg.dtype.mma_sync_k();
-            if tile_m != 64 || tile_n == 0 || tile_n > 128 || !tile_n.is_multiple_of(8) {
+            // A chunk's state holds its key rows as m16 products, a warp's each.
+            if !rows_fit(cfg.stage, tile_m, 16)
+                || tile_n == 0
+                || tile_n > 128
+                || !tile_n.is_multiple_of(8)
+            {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);
             }
             if tile_k == 0 || !tile_k.is_multiple_of(mk) {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);
             }
             Ok((tile_m, tile_n, tile_k))
+        }
+    }
+}
+
+/// The threads of a stage's CTA. A chunk's state is one product per row tile of its keys (`tile_m`): a consumer
+/// warpgroup's m64 on Hopper beside its producer warpgroup, a warp's m16 under `mma.sync`. Every other stage's tile is
+/// one product, which `mma.sync` takes as four warps; Blackwell's tensor memory takes any tile with one warpgroup.
+fn chunked_threads(family: NvidiaIsaFamily, stage: RecurrenceStage, tile_m: u32) -> Option<u32> {
+    let state = matches!(stage, RecurrenceStage::InterChunkState);
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let consumers = if state { tile_m / 64 } else { 1 };
+            (consumers + 1).checked_mul(128)
+        }
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => Some(128),
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            if state {
+                (tile_m / 16).checked_mul(32)
+            } else {
+                Some(128)
+            }
         }
     }
 }
@@ -519,11 +569,12 @@ pub fn derive_chunked_recurrence_resources(
     cfg: ChunkedRecurrenceConfig,
 ) -> Result<ChunkedRecurrenceResources, RecurrencePlanError> {
     let (tile_m, tile_n, tile_k) = validate_chunked_recurrence_tiles(cfg)?;
+    let threads_per_block = chunked_threads(cfg.family, cfg.stage, tile_m)
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let smem_bytes = compute_chunked_smem(cfg)?;
     let direct_pkd_gram = matches!(cfg.stage, RecurrenceStage::IntraChunkSolve)
         && matches!(cfg.decay, DecayKind::PerKeyDim);
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let tmem_columns: u32 = if is_blackwell_dc && !direct_pkd_gram {
         let base: u32 = match cfg.stage {
             RecurrenceStage::IntraChunkSolve => cfg.chunk_size,
@@ -545,7 +596,6 @@ pub fn derive_chunked_recurrence_resources(
     } else {
         0
     };
-    let threads_per_block: u32 = if is_hopper { 256 } else { 128 };
     Ok(ChunkedRecurrenceResources {
         tile_m,
         tile_n,
@@ -656,16 +706,15 @@ fn pick_chunked_vb(
     }
 }
 
-fn try_chunk_divisor(
+/// A chunk size `c`'s value block, resources and swizzles; a sequence's last chunk a tail of the tokens `c`
+/// leaves, which the kernels mask.
+fn try_chunk_size(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
     stage: RecurrenceStage,
     stages: u32,
     c: u32,
 ) -> Result<(u32, u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
-    if !req.seq_len.is_multiple_of(c) {
-        return Err(RecurrencePlanError::InvalidChunkSize);
-    }
     let (vb, res, k_swz, v_swz) = pick_chunked_vb(req, facts, stage, c, stages)?;
     Ok((c, vb, res, k_swz, v_swz))
 }
@@ -677,22 +726,22 @@ fn pick_chunked_for_stages(
     stages: u32,
 ) -> Result<(u32, u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
     if req.requested_chunk_size > 0 {
-        return try_chunk_divisor(req, facts, stage, stages, req.requested_chunk_size);
+        return try_chunk_size(req, facts, stage, stages, req.requested_chunk_size);
     }
     // Prefer `C = 64` first so forward (`ChunkIntra`/`ChunkState`/`ChunkOutput`) and backward
     // (`ChunkBwdDqDh`/`ChunkBwdWyKey`) auto-select one coherent training chunk size across all SMs;
     // explicit `requested_chunk_size = 128` remains supported on Blackwell DC / Hopper forward.
-    let r64 = try_chunk_divisor(req, facts, stage, stages, 64);
+    let r64 = try_chunk_size(req, facts, stage, stages, 64);
     if let Ok(found) = r64 {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 128) {
+    if let Ok(found) = try_chunk_size(req, facts, stage, stages, 128) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 32) {
+    if let Ok(found) = try_chunk_size(req, facts, stage, stages, 32) {
         return Ok(found);
     }
-    match try_chunk_divisor(req, facts, stage, stages, 16) {
+    match try_chunk_size(req, facts, stage, stages, 16) {
         Ok(found) => Ok(found),
         Err(last_err) => match r64 {
             Ok(_) => Err(last_err),
@@ -1324,10 +1373,11 @@ fn plan_chunk_bwd(
     } else {
         64
     };
-    if chunk_size != 64 || !req.seq_len.is_multiple_of(chunk_size) {
+    // The trained geometry: chunks of 64 tokens, a sequence's last a tail of the rest, which the kernels mask.
+    if chunk_size != 64 {
         return Err(RecurrencePlanError::InvalidChunkSize);
     }
-    let num_chunks = req.seq_len / chunk_size;
+    let num_chunks = req.seq_len.div_ceil(chunk_size);
     let bh = (req.batch as u64) * (req.num_heads as u64);
     if is_wy_key {
         if num_chunks > CUDA_MAX_GRID_X || bh > (CUDA_MAX_GRID_YZ as u64) {

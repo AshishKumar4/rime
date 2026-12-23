@@ -5882,6 +5882,129 @@ mod tests {
     }
 
     #[test]
+    fn behavioral_witness_tensor_gemv_multiplies_every_row_by_each_load_of_w() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, run_ptx_grid, run_ptx_grid_3d};
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let round_bf16 = |x: f32| -> f32 {
+            let b = x.to_bits();
+            let round = ((b >> 16) & 1) + 0x7FFF;
+            f32::from_bits(b.wrapping_add(round) & 0xFFFF_0000)
+        };
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        // Rows of one block or of two, columns past a block's 64, K past a whole run of 64, in one part or in several
+        // merged, plain, with a bias, and as a gated pair: each the product of X's rows by W's.
+        for (m, out_n, k, splits, epilogue, rows) in [
+            (1usize, 72usize, 200usize, 1u32, GemmEpilogue::Plain, 16u32),
+            (5, 72, 200, 3, GemmEpilogue::Bias, 16),
+            (16, 64, 256, 1, GemmEpilogue::Bias, 16),
+            (17, 40, 136, 2, GemmEpilogue::SwigluPacked, 32),
+            (32, 24, 64, 1, GemmEpilogue::SwigluPacked, 32),
+            (33, 24, 200, 1, GemmEpilogue::Plain, 32),
+        ] {
+            let gated = epilogue.is_gated_packed();
+            let n = if gated { 2 * out_n } else { out_n };
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: false,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: splits,
+            };
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            assert_eq!(plan.tile_m, rows, "{m} rows");
+            let spec = SplitKGemvSpec { target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16, req, round_pre_act: false };
+            let kernel = emit_splitk_gemv_ptx(spec).unwrap();
+            assert!(kernel.ptx_text.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+            let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
+            let w: Vec<f32> = (0..n * k).map(|i| round_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)).collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 9.0) * 0.05).collect();
+            let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let fused_bias = splits == 1 && epilogue.has_bias();
+            let mut params = vec![("p_x", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1))];
+            let mut buffers = vec![bf16_bytes(&x), bf16_bytes(&w)];
+            if fused_bias {
+                params.push(("p_bias", ParamVal::Buf(2)));
+                buffers.push(bias_bytes.clone());
+            }
+            let out_at = buffers.len();
+            params.push(("p_out", ParamVal::Buf(out_at)));
+            buffers.push(vec![0u8; if splits == 1 { m * out_n * 2 } else { m * splits as usize * n * 4 }]);
+            params.extend([
+                ("p_m_src", ParamVal::U32(m as u32)),
+                ("p_m_out", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_groups", ParamVal::U32(1)),
+            ]);
+            let grid = [out_n.div_ceil(plan.tile_n as usize) as u32, m.div_ceil(rows as usize) as u32, splits];
+            let ran = run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, 0, &params, buffers);
+            let got = if splits == 1 {
+                read_bf16s(&ran.buffers[out_at])
+            } else {
+                let merge = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+                    req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, ..req },
+                    ..spec
+                })
+                .unwrap();
+                let mut params = vec![
+                    ("p_partials", ParamVal::Buf(0)),
+                    ("p_bias", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_out_n", ParamVal::U32(out_n as u32)),
+                ];
+                if !epilogue.has_bias() {
+                    params.remove(1);
+                }
+                let merged = run_ptx_grid(
+                    &merge.ptx_text,
+                    [out_n.div_ceil(128) as u32, m as u32],
+                    merge.threads_per_block,
+                    0,
+                    &params,
+                    vec![ran.buffers[out_at].clone(), bias_bytes, vec![0u8; m * out_n * 2]],
+                );
+                read_bf16s(&merged.buffers[2])
+            };
+            for r in 0..m {
+                let dot = |c: usize| -> f64 { (0..k).map(|kk| f64::from(x[r * k + kk]) * f64::from(w[c * k + kk])).sum() };
+                for c in 0..out_n {
+                    let want = match epilogue {
+                        GemmEpilogue::SwigluPacked => {
+                            let gate = dot(c);
+                            gate / (1.0 + (-gate).exp()) * dot(out_n + c)
+                        }
+                        GemmEpilogue::Bias => dot(c) + f64::from(bias[c]),
+                        _ => dot(c),
+                    };
+                    let had = f64::from(got[r * out_n + c]);
+                    assert!(
+                        (had - want).abs() <= 1e-2 * want.abs().max(1.0),
+                        "{m} rows {epilogue:?} in {splits} at ({r}, {c}): got {had}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn behavioral_witness_stage4_theme6_linear_ce_vocab_tiles_bias_round_and_nan_best() {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid,
