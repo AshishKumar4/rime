@@ -8,8 +8,8 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, InitialState, KeySpans, PrefillTileConfig,
-    derive_attention_plan, derive_prefill_resources, walks_one_key_tile, emit_attention_ptx_with_facts,
+    AttentionScheduleKind, AttentionSurface, CUDA_MAX_GRID_YZ, InitialState, KeySpans, PrefillTileConfig,
+    derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -941,10 +941,17 @@ fn build_family_plan(
                         Ok(f) => f,
                         Err(reason) => return Ok(Err(reason)),
                     };
-                    // Factor flattened `BH_q = BH_kv * gqa_ratio` as `batch = BH_kv`,
-                    // `num_q_heads = gqa_ratio`, `num_kv_heads = 1` so both forward
-                    // (`batch * num_q_heads = BH_q`) and backward (`batch * num_kv_heads = BH_kv`)
-                    // grid.y checks and GQA ratio derivation remain exact.
+                    // The planner checks the grid's rows as `batch * heads`. Flattened `[BH, S, D]` factors
+                    // `BH_q = BH_kv * gqa_ratio` as `batch = BH_kv`, `num_q_heads = gqa_ratio`, `num_kv_heads = 1`,
+                    // so forward (`BH_q`) and backward (`BH_kv`) rows stay exact; `[B, S, H, D]` launches its batch
+                    // rows on the grid's rows and its heads on the third axis, which takes them whole.
+                    let (plan_batch, plan_q_heads) = match surface.layout {
+                        AttentionLayout::Bhsd => (bh_kv, gqa_ratio),
+                        AttentionLayout::Bshd => (bh_q / heads, 1),
+                    };
+                    if surface.layout == AttentionLayout::Bshd && heads > CUDA_MAX_GRID_YZ {
+                        return Ok(Err(format!("rime.attention {heads} heads exceed the grid's {CUDA_MAX_GRID_YZ}")));
+                    }
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
                             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
@@ -953,10 +960,10 @@ fn build_family_plan(
                             }
                         },
                         dtype,
-                        batch: bh_kv,
+                        batch: plan_batch,
                         seq_q,
                         seq_kv,
-                        num_q_heads: gqa_ratio,
+                        num_q_heads: plan_q_heads,
                         num_kv_heads: 1,
                         head_dim,
                         value_dim,
@@ -1078,7 +1085,7 @@ fn build_family_plan(
                                     value_dim,
                                     stages: st,
                                     cta_div,
-                                    one_tile: walks_one_key_tile(is_bwd, mask, bq, bkv),
+                                    one_tile: output_over_scores(is_bwd, mask, (bq, bkv), &surface),
                                     key_grads: !surface.dq_only,
                                 }) else {
                                     continue;
@@ -1649,6 +1656,32 @@ mod tests {
             let wire = compiled.encode().unwrap();
             let decoded = CompileKernelResponse::decode(&wire).unwrap();
             assert_eq!(decoded, compiled);
+
+            // Values the keys' leading 32 columns: XLA passes the keys once, so one map of them serves both.
+            let in_key = |laid: bool| {
+                (
+                    vec![tensor(Dtype::Bf16, &[4, 256, 64], laid), tensor(Dtype::Bf16, &[4, 256, 64], laid)],
+                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid)],
+                )
+            };
+            let (operands, results) = in_key(false);
+            let mut attrs = fwd_req.attrs.clone();
+            attrs.extend([("values".into(), AttrValue::Str("key".into())), ("value_dim".into(), AttrValue::I64(32))]);
+            let PlanOutcome::Accepted(plan) = plan_region(&RegionPlanRequest { operands, results, attrs, ..fwd_req }).unwrap() else {
+                panic!("expected attention fwd of values in the keys accepted on sm_{}.{}", dev.sm_major, dev.sm_minor);
+            };
+            let (operands, results) = in_key(true);
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands,
+                results,
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(compiled.tma_descriptors.len(), if expect_tma { 2 } else { 0 });
         }
 
         // Backward attention on Hopper sm_90a: 4 TMA inputs (Q, K, V, dO) + required alias (ret 0 -> op 6).

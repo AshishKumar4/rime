@@ -74,6 +74,13 @@ impl Default for AttentionSurface {
     }
 }
 
+impl AttentionSurface {
+    /// Whether a carried sum of values is in the output before the first key.
+    pub fn starts_with_values(&self) -> bool {
+        matches!(self.initial, Some(InitialState::Carried { values: true }))
+    }
+}
+
 /// `log2(e)` as an `f32` immediate.
 const LOG2E: &str = "0f3FB8AA3B";
 
@@ -326,12 +333,18 @@ pub(super) fn emit_span_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpe
         body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
     }
     if spans.bits {
+        // A batch row's words, `ceil(Skv / 32) * Sq`, pass 2^32 at long sequences: the offset is worked in 64 bits.
         body.extend([
             "add.u32 %r_sf_words, %r_seq_kv, 31;".into(),
             "shr.u32 %r_sf_words, %r_sf_words, 5;".into(),
-            "mul.lo.u32 %r_sf_w, %r_sf_words, %r_seq_q;".into(),
+            "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
+            "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),
+            "mul.wide.u32 %rd_sf, %r_sf_words, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_sf_ptr, %r_batch;".into(),
+            "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+            "add.u64 %rd_sf_bits, %rd_sf_bits, %rd_sf;".into(),
         ]);
-        at_row(body, "%rd_sf_bits", "ptr_key_bits", "%r_sf_w", 1);
     }
 }
 
@@ -723,7 +736,7 @@ pub(super) fn emit_initial_row(
 
 /// Whether the forward's output starts from a carried sum of values.
 pub(super) fn starts_with_values(spec: &AttentionCodegenSpec) -> bool {
-    matches!(spec.surface.initial, Some(InitialState::Carried { values: true }))
+    spec.surface.starts_with_values()
 }
 
 /// Emits `dst = 1 / src`: IEEE where the call is accurate.

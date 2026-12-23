@@ -1505,7 +1505,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,
     inner_elems: u32,
-    rows: u32,
+    (rows, outer_box): (u32, u32),
     dst_reg: &str,
     tmap_reg: &str,
     col_base_reg: Option<&str>,
@@ -1518,7 +1518,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
     let num_atoms = row_bytes.checked_div(atom_bytes).unwrap_or(1);
     let atom_elems = tma_physical_inner_elems(dtype, inner_elems) / num_atoms.max(1);
     let atom_tile_bytes = rows * atom_bytes;
-    let outer_box = crate::codegen::recurrence::plan::tma_outer_box_dim(rows).max(1);
+    let outer_box = outer_box.max(1);
     let outer_subtiles = rows.checked_div(outer_box).unwrap_or(1).max(1);
     let outer_tile_bytes = outer_box * atom_bytes;
     let row_reg = match at {
@@ -1580,7 +1580,7 @@ pub(crate) fn emit_tma_tile_atoms(
         dtype,
         swizzle,
         inner_elems,
-        rows,
+        (rows, crate::codegen::recurrence::plan::tma_outer_box_dim(rows)),
         dst_reg,
         tmap_reg,
         None,

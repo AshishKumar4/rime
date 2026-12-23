@@ -53,13 +53,21 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::{
     IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
-    isa_family_for, legalize_nvidia_request,
+    isa_family_for, legalize_nvidia_request_with_facts,
 };
+use crate::codegen::recurrence::plan::tma_outer_box_dim;
 use crate::codegen::tma::{
     check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset, target_supports_tma,
     tma_atom_bytes, tma_atom_subtile_offset,
 };
 use surface::Side;
+
+/// Whether a Blackwell forward's output lies over its one tile's scores past `P` in tensor memory: where every CTA walks a
+/// single tile of keys of `(block_q, block_kv)` under `mask`, and no carried sum of values is in the output before the
+/// scores are.
+pub fn output_over_scores(is_bwd: bool, mask: AttentionMask, (block_q, block_kv): (u32, u32), surface: &AttentionSurface) -> bool {
+    walks_one_key_tile(is_bwd, mask, block_q, block_kv) && !surface.starts_with_values()
+}
 
 /// Forward vs backward attention lowering pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -313,7 +321,7 @@ impl AttentionCodegenSpec {
             value_dim: self.value_dim,
             stages: self.stages,
             cta_div,
-            one_tile: walks_one_key_tile(is_bwd, self.mask, self.block_q, self.block_kv),
+            one_tile: output_over_scores(is_bwd, self.mask, (self.block_q, self.block_kv), &self.surface),
             key_grads: !self.surface.dq_only,
         })
         .map_err(map_plan_err)?;
@@ -361,7 +369,7 @@ impl AttentionCodegenSpec {
     }
 }
 
-/// Legalizes `spec` through `legalize_nvidia_request` and emits native FlashAttention PTX.
+/// Legalizes `spec` for its target's facts and emits native FlashAttention PTX.
 pub fn emit_attention_ptx(
     spec: &AttentionCodegenSpec,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
@@ -390,11 +398,19 @@ pub fn emit_attention_ptx_with_facts(
     if surface.spans.is_some_and(|spans| spans.runs == 0)
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
+        || surface.initial.is_some() && !forward
     {
         return Err(AttentionPlanError::InvalidDimensions.into());
     }
-    // A stage that no tile can reach would only take up shared memory.
-    let spec = &AttentionCodegenSpec { stages: spec.stages.min(spec.most_tiles()), ..spec.clone() };
+    // A stage that no tile can reach would only take up shared memory. Values in the keys come through the keys' one map
+    // (XLA binds a buffer once), so the queries and keys take the swizzle that fits the values a CTA reads.
+    let cta_div = if spec.uses_cta_group_2 && forward { 2 } else { 1 };
+    let swizzle = if surface.values_in_key {
+        effective_local_swizzle(spec.dtype, spec.value_dim / cta_div, spec.swizzle)
+    } else {
+        spec.swizzle
+    };
+    let spec = &AttentionCodegenSpec { stages: spec.stages.min(spec.most_tiles()), swizzle, ..spec.clone() };
     if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
@@ -406,7 +422,7 @@ pub fn emit_attention_ptx_with_facts(
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
         spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
-    let plan = legalize_nvidia_request(req).map_err(AttentionPlanError::Legalize)?;
+    let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
     // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
     // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -421,7 +437,7 @@ pub fn emit_attention_ptx_with_facts(
         tile_k: pv_k,
         ..req
     };
-    legalize_nvidia_request(pv_req).map_err(AttentionPlanError::Legalize)?;
+    legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
     if matches!(spec.direction, AttentionDirection::BackwardDkvDq) {
         for width in [spec.head_dim, spec.value_dim] {
             let dk_dv_req = IsaRequest {
@@ -430,7 +446,7 @@ pub fn emit_attention_ptx_with_facts(
                 tile_k: spec.block_q,
                 ..req
             };
-            legalize_nvidia_request(dk_dv_req).map_err(AttentionPlanError::Legalize)?;
+            legalize_nvidia_request_with_facts(dk_dv_req, facts).map_err(AttentionPlanError::Legalize)?;
         }
     }
 
@@ -635,7 +651,9 @@ fn build_attention_formal_abi(
         let qk_swz = if forward { spec.swizzle } else { effective_local_swizzle(spec.dtype, spec.head_dim, spec.swizzle) };
         tma_expectations.push(map(0, local_q, spec.head_dim, qk_swz)?);
         tma_expectations.push(map(1, local_kv, spec.head_dim, qk_swz)?);
-        tma_expectations.push(map(2, spec.block_kv, local_dv, v_swz)?);
+        // Values in the keys come through the keys' map.
+        let v_rows = if surface.values_in_key { local_kv } else { spec.block_kv };
+        tma_expectations.push(map(2, v_rows, local_dv, v_swz)?);
         if !forward {
             tma_expectations.push(map(3, spec.block_q, spec.value_dim, v_swz)?);
         }
@@ -1192,7 +1210,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let p_cols = pv_k / per_col;
     // Tensor memory, as the planner counts it: warpgroup `g` has the scores of slot `b` at column `g * span + b * block_kv`,
     // then its output; where every CTA walks one tile of keys, its output lies over that tile's scores past `P`.
-    let (o_col, span) = if walks_one_key_tile(false, spec.mask, spec.block_q, spec.block_kv) {
+    let (o_col, span) = if output_over_scores(false, spec.mask, (spec.block_q, spec.block_kv), &spec.surface) {
         (p_cols, spec.block_kv.max(p_cols + spec.value_dim))
     } else {
         (lookahead * spec.block_kv, lookahead * spec.block_kv + spec.value_dim)
@@ -1664,12 +1682,14 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%r_load_bar",
         local_kv,
     );
+    // Values in the keys come through the keys' map, its boxes of `local_kv` rows.
+    let v_box = if spec.surface.values_in_key { local_kv } else { tma_outer_box_dim(pv_k) };
     emit_tma_tile_atoms_offset(
         &mut body,
         spec.dtype,
         v_swz,
         local_dv,
-        pv_k,
+        (pv_k, v_box),
         "%r_load_v",
         "%rd_tmap_v",
         pair.then_some("%r_v_col_base"),
@@ -1867,14 +1887,14 @@ fn build_blackwell_tcgen05_attn_kernel(
     // A carried sum of values is in the output before the first tile, which rescales it as any tile does.
     let carried = surface::starts_with_values(spec);
     if several || carried {
-        body.push(format!("@%p_first_kv bra {};", if carried { "L_SM_RESCALE" } else { "L_SM_KEPT" }));
-        wait(&mut body, "%r_obar", "%r_opar", "SM_O", false);
-        // The data decides whether the output is rescaled, so the fence that orders it comes first, unconditionally.
-        body.extend([
-            "tcgen05.fence::after_thread_sync;".into(),
-            "L_SM_RESCALE:".into(),
-            "@!%p_rescale bra L_SM_KEPT;".into(),
-        ]);
+        // A single tile is every row's first: only the carry is in the output, which no product wrote.
+        if several {
+            body.push(format!("@%p_first_kv bra {};", if carried { "L_SM_RESCALE" } else { "L_SM_KEPT" }));
+            wait(&mut body, "%r_obar", "%r_opar", "SM_O", false);
+            // The data decides whether the output is rescaled, so the fence that orders it comes first, unconditionally.
+            body.push("tcgen05.fence::after_thread_sync;".into());
+        }
+        body.extend(["L_SM_RESCALE:".into(), "@!%p_rescale bra L_SM_KEPT;".into()]);
         for chunk in 0..o_chunks {
             if chunk > 0 {
                 body.push("tcgen05.wait::st.sync.aligned;".into());

@@ -270,6 +270,9 @@ fn codegen_emit_attention_ptx<'py>(
     accurate: bool,
     dq_only: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if spans.is_none() && (span_ids || span_bits) {
+        return Err(val_err("span_ids and span_bits describe spans: set spans"));
+    }
     let surface = AttentionSurface {
         layout: match layout {
             "bhsd" => AttentionLayout::Bhsd,
