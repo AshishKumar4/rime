@@ -459,8 +459,8 @@ private theorem norm_stage_rows_count_spec
   unfold codegen.rows.plan.norm_stage_rows_count
   cases gf <;> cases dt <;> simp [codegen.rows.plan.GateForm.is_gate_first]
 
-/-- Certified SMEM workspace, register feasibility, and checkpoint coverage invariant for every
-accepted `SinkhornPlan`. -/
+/-- Certified register/SMEM workspace, register feasibility, and checkpoint coverage invariant for
+every accepted `SinkhornPlan`. -/
 def SinkhornPlanOk (p : codegen.rows.plan.SinkhornPlan)
     (dim iters : Std.U32) (backward : Bool) (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   1 ≤ dim.val ∧
@@ -471,10 +471,13 @@ def SinkhornPlanOk (p : codegen.rows.plan.SinkhornPlan)
   p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   p.threads_per_block.val % 32 = 0 ∧
   48 ≤ min facts.thread_registers.val (facts.block_registers.val / p.threads_per_block.val) ∧
+  (p.working_in_regs = true →
+    (if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val else dim.val * dim.val) ≤
+      min facts.thread_registers.val (facts.block_registers.val / p.threads_per_block.val) - 48) ∧
   p.per_thread_floats.val =
-    (if backward = true then
-      5 * (dim.val * dim.val) + 2 * dim.val + p.kept_checkpoints.val * (dim.val * dim.val)
-    else dim.val * dim.val) ∧
+    (if p.working_in_regs = true then 0
+     else if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val
+     else dim.val * dim.val) + p.kept_checkpoints.val * (dim.val * dim.val) ∧
   p.smem_bytes.val = p.threads_per_block.val * p.per_thread_floats.val * 4 ∧
   p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   p.smem_bytes.val % 128 = 0 ∧

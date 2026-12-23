@@ -1465,8 +1465,13 @@ pub fn emit_sinkhorn_ptx_with_facts(
         arch,
     );
 
-    let mut body = Vec::with_capacity(384);
-    body.push("// Stage 4 fused softmax + Sinkhorn (1 matrix/thread, SMEM-backed zero-spill)".into());
+    let mut body = Vec::with_capacity(512);
+    let uses_smem = plan.smem_bytes > 0;
+    body.push(if plan.working_in_regs {
+        "// Stage 4 fused softmax + Sinkhorn (1 matrix/thread, register-resident)".into()
+    } else {
+        "// Stage 4 fused softmax + Sinkhorn (1 matrix/thread, SMEM-backed zero-spill)".into()
+    });
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -1479,8 +1484,10 @@ pub fn emit_sinkhorn_ptx_with_facts(
     body.push("mov.u32 %r_tid, %tid.x; mov.u32 %r_cta, %ctaid.x;".into());
     body.push(format!("mad.lo.u32 %r_m, %r_cta, {threads}, %r_tid;"));
     body.push("setp.ge.u32 %p_oob, %r_m, %r_rows; @%p_oob bra L_exit;".into());
-    body.push("mov.u64 %rd_smem_tmp, smem_sk; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
-    body.push(format!("mad.lo.u32 %r_base, %r_tid, {}, %r_smem_base;", per_thread_floats * 4));
+    if uses_smem {
+        body.push("mov.u64 %rd_smem_tmp, smem_sk; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
+        body.push(format!("mad.lo.u32 %r_base, %r_tid, {}, %r_smem_base;", per_thread_floats * 4));
+    }
     body.push(format!("mul.wide.u32 %rd_row_off, %r_m, {};", hh * elem_bytes));
     body.push("add.u64 %rd_in_row, %rd_in, %rd_row_off;".into());
     body.push("add.u64 %rd_out_row, %rd_out, %rd_row_off;".into());
@@ -1498,6 +1505,242 @@ pub fn emit_sinkhorn_ptx_with_facts(
         }
     };
 
+    if plan.working_in_regs {
+        // Unrolled register-resident path: holds working matrices directly in FP32 registers
+        // (0 B SMEM on forward, SMEM used strictly for backward checkpoints when `kept > 0`).
+        let emit_load_reg_mat = |body: &mut Vec<String>, row_ptr: &str, bank: &str| {
+            let v4_elems = 16 / elem_bytes;
+            if (hh * elem_bytes).is_multiple_of(16) && hh.is_multiple_of(v4_elems) {
+                let mut idx = 0u32;
+                while idx < hh {
+                    let byte_off = idx * elem_bytes;
+                    if byte_off == 0 {
+                        body.push(format!("mov.u64 %rd_ptr, {row_ptr};"));
+                    } else {
+                        body.push(format!("add.u64 %rd_ptr, {row_ptr}, {byte_off};"));
+                    }
+                    let regs: Vec<String> = (0..v4_elems).map(|k| format!("{bank}{}", idx + k)).collect();
+                    let refs: Vec<&str> = regs.iter().map(String::as_str).collect();
+                    emit_v4_global_load_to_f32(body, &refs, "%rd_ptr", spec.io_dtype);
+                    idx += v4_elems;
+                }
+            } else {
+                for idx in 0..hh {
+                    let byte_off = idx * elem_bytes;
+                    if byte_off == 0 {
+                        body.push(format!("mov.u64 %rd_ptr, {row_ptr};"));
+                    } else {
+                        body.push(format!("add.u64 %rd_ptr, {row_ptr}, {byte_off};"));
+                    }
+                    emit_scalar_load_to_f32(body, &format!("{bank}{idx}"), "%rd_ptr", spec.io_dtype);
+                }
+            }
+        };
+
+        let emit_store_reg_mat = |body: &mut Vec<String>, bank: &str| {
+            let lanes = results_per_store(hh, spec.io_dtype);
+            let mut idx = 0u32;
+            while idx < hh {
+                for k in 0..lanes {
+                    body.push(format!("mov.f32 %f_w{k}, {bank}{};", idx + k as u32));
+                }
+                let byte_off = idx * elem_bytes;
+                if byte_off == 0 {
+                    body.push("mov.u64 %rd_ptr, %rd_out_row;".into());
+                } else {
+                    body.push(format!("add.u64 %rd_ptr, %rd_out_row, {byte_off};"));
+                }
+                emit_results_store(body, "%rd_ptr", lanes, spec.io_dtype);
+                idx += lanes as u32;
+            }
+        };
+
+        let emit_reg_norm_lines = |body: &mut Vec<String>, src: &str, dst: &str, sums: Option<&str>, by_col: bool| {
+            for i in 0..h {
+                body.push("mov.f32 %f_sum, %f_eps;".into());
+                for j in 0..h {
+                    let idx = if by_col { j * h + i } else { i * h + j };
+                    body.push(format!("add.f32 %f_sum, %f_sum, {src}{idx};"));
+                }
+                if let Some(sb) = sums {
+                    body.push(format!("mov.f32 {sb}{i}, %f_sum;"));
+                }
+                if !spec.accurate {
+                    body.push("rcp.approx.ftz.f32 %f_rcp, %f_sum;".into());
+                }
+                for j in 0..h {
+                    let idx = if by_col { j * h + i } else { i * h + j };
+                    if spec.accurate {
+                        body.push(format!("div.rn.f32 {dst}{idx}, {src}{idx}, %f_sum;"));
+                    } else {
+                        body.push(format!("mul.f32 {dst}{idx}, {src}{idx}, %f_rcp;"));
+                    }
+                }
+            }
+        };
+
+        // Load logits once into `%f_rp` (backward) or `%f_rs` (forward) and compute row-wise softmax.
+        let sm_bank = if spec.backward { "%f_rp" } else { "%f_rs" };
+        emit_load_reg_mat(&mut body, "%rd_in_row", sm_bank);
+        for r in 0..h {
+            body.push(format!("mov.f32 %f_max, {sm_bank}{};", r * h));
+            for c in 1..h {
+                body.push(format!("max.f32 %f_max, %f_max, {sm_bank}{};", r * h + c));
+            }
+            body.push("mov.f32 %f_sum, 0f00000000;".into());
+            for c in 0..h {
+                let idx = r * h + c;
+                body.push(format!(
+                    "sub.f32 {sm_bank}{idx}, {sm_bank}{idx}, %f_max; mul.f32 {sm_bank}{idx}, {sm_bank}{idx}, 0f3fb8aa3b; {ex2_inst} {sm_bank}{idx}, {sm_bank}{idx}; add.f32 %f_sum, %f_sum, {sm_bank}{idx};"
+                ));
+            }
+            if !spec.accurate {
+                body.push("rcp.approx.ftz.f32 %f_rcp, %f_sum;".into());
+            }
+            for c in 0..h {
+                let idx = r * h + c;
+                if spec.accurate {
+                    body.push(format!("div.rn.f32 {sm_bank}{idx}, {sm_bank}{idx}, %f_sum;"));
+                    if !spec.backward {
+                        body.push(format!("add.f32 {sm_bank}{idx}, {sm_bank}{idx}, %f_eps;"));
+                    }
+                } else if !spec.backward {
+                    body.push(format!("fma.rn.f32 {sm_bank}{idx}, {sm_bank}{idx}, %f_rcp, %f_eps;"));
+                } else {
+                    body.push(format!("mul.f32 {sm_bank}{idx}, {sm_bank}{idx}, %f_rcp;"));
+                }
+            }
+        }
+
+        if !spec.backward {
+            emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+            if spec.iters > 1 {
+                body.push("mov.u32 %r_it, 1;".into());
+                body.push(format!("L_fit: setp.ge.u32 %p_d0, %r_it, {}; @%p_d0 bra L_fite;", spec.iters));
+                emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, false);
+                emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+                body.push("add.u32 %r_it, %r_it, 1; bra L_fit; L_fite:".into());
+            }
+            emit_store_reg_mat(&mut body, "%f_rs");
+        } else {
+            // Backward with all 5 working matrices + line sums in registers; checkpoints (if any) at `%r_base`.
+            emit_load_reg_mat(&mut body, "%rd_cot_row", "%f_rct");
+
+            let emit_reg_pull_line = |body: &mut Vec<String>, found: &str, sums: &str, by_col: bool| {
+                for i in 0..h {
+                    body.push("mov.f32 %f_sum, 0f00000000;".into());
+                    for j in 0..h {
+                        let idx = if by_col { j * h + i } else { i * h + j };
+                        body.push(format!("fma.rn.f32 %f_sum, %f_rct{idx}, {found}{idx}, %f_sum;"));
+                    }
+                    if !spec.accurate {
+                        body.push(format!("rcp.approx.ftz.f32 %f_rcp, {sums}{i};"));
+                    }
+                    for j in 0..h {
+                        let idx = if by_col { j * h + i } else { i * h + j };
+                        body.push(format!("sub.f32 %f_rct{idx}, %f_rct{idx}, %f_sum;"));
+                        if spec.accurate {
+                            body.push(format!("div.rn.f32 %f_rct{idx}, %f_rct{idx}, {sums}{i};"));
+                        } else {
+                            body.push(format!("mul.f32 %f_rct{idx}, %f_rct{idx}, %f_rcp;"));
+                        }
+                    }
+                }
+            };
+
+            let emit_save_ckpt = |body: &mut Vec<String>, addr_reg: &str| {
+                for idx in 0..hh {
+                    body.push(format!("st.shared.f32 [{addr_reg} + {}], %f_rs{idx};", idx * 4));
+                }
+            };
+            let emit_load_ckpt = |body: &mut Vec<String>, addr_reg: &str| {
+                for idx in 0..hh {
+                    body.push(format!("ld.shared.f32 %f_rs{idx}, [{addr_reg} + {}];", idx * 4));
+                }
+            };
+
+            if spec.iters > 1 {
+                if kept > 0 {
+                    for idx in 0..hh {
+                        body.push(format!("add.f32 %f_rs{idx}, %f_rp{idx}, %f_eps;"));
+                    }
+                    emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+                    emit_save_ckpt(&mut body, "%r_base");
+                    if kept > 1 {
+                        body.push("mov.u32 %r_c, 1;".into());
+                        body.push(format!("L_ck_fwd: setp.ge.u32 %p_d0, %r_c, {kept}; @%p_d0 bra L_ck_fwde;"));
+                        body.push("mov.u32 %r_it, 0;".into());
+                        body.push(format!("L_ck_adv: setp.ge.u32 %p_d0, %r_it, {every}; @%p_d0 bra L_ck_adve;"));
+                        emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, false);
+                        emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+                        body.push("add.u32 %r_it, %r_it, 1; bra L_ck_adv; L_ck_adve:".into());
+                        body.push(format!("mad.lo.u32 %r_ck_src, %r_c, {mat_bytes}, %r_base;"));
+                        emit_save_ckpt(&mut body, "%r_ck_src");
+                        body.push("add.u32 %r_c, %r_c, 1; bra L_ck_fwd; L_ck_fwde:".into());
+                    }
+
+                    body.push(format!("mov.u32 %r_round, {};", spec.iters - 1));
+                    body.push("L_br: setp.eq.u32 %p_d0, %r_round, 0; @%p_d0 bra L_bre;".into());
+                    body.push("sub.u32 %r_r0, %r_round, 1;".into());
+                    if every == 1 {
+                        body.push("mov.u32 %r_c, %r_r0; mov.u32 %r_rem, 0;".into());
+                    } else {
+                        body.push(format!("div.u32 %r_c, %r_r0, {every}; rem.u32 %r_rem, %r_r0, {every};"));
+                    }
+                    body.push(format!("mad.lo.u32 %r_ck_src, %r_c, {mat_bytes}, %r_base;"));
+                    emit_load_ckpt(&mut body, "%r_ck_src");
+                    if every > 1 {
+                        body.push("mov.u32 %r_it, 0;".into());
+                        body.push("L_rp: setp.ge.u32 %p_d0, %r_it, %r_rem; @%p_d0 bra L_rpe;".into());
+                        emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, false);
+                        emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+                        body.push("add.u32 %r_it, %r_it, 1; bra L_rp; L_rpe:".into());
+                    }
+                    emit_reg_norm_lines(&mut body, "%f_rs", "%f_rrw", Some("%f_rsr"), false);
+                    emit_reg_norm_lines(&mut body, "%f_rrw", "%f_rcn", Some("%f_rsc"), true);
+                    emit_reg_pull_line(&mut body, "%f_rcn", "%f_rsc", true);
+                    emit_reg_pull_line(&mut body, "%f_rrw", "%f_rsr", false);
+                    body.push("sub.u32 %r_round, %r_round, 1; bra L_br; L_bre:".into());
+                } else {
+                    body.push(format!("mov.u32 %r_round, {};", spec.iters - 1));
+                    body.push("L_br: setp.eq.u32 %p_d0, %r_round, 0; @%p_d0 bra L_bre;".into());
+                    for idx in 0..hh {
+                        body.push(format!("add.f32 %f_rs{idx}, %f_rp{idx}, %f_eps;"));
+                    }
+                    emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+                    body.push("mov.u32 %r_it, 1;".into());
+                    body.push("L_rp: setp.ge.u32 %p_d0, %r_it, %r_round; @%p_d0 bra L_rpe;".into());
+                    emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, false);
+                    emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
+                    body.push("add.u32 %r_it, %r_it, 1; bra L_rp; L_rpe:".into());
+                    emit_reg_norm_lines(&mut body, "%f_rs", "%f_rrw", Some("%f_rsr"), false);
+                    emit_reg_norm_lines(&mut body, "%f_rrw", "%f_rcn", Some("%f_rsc"), true);
+                    emit_reg_pull_line(&mut body, "%f_rcn", "%f_rsc", true);
+                    emit_reg_pull_line(&mut body, "%f_rrw", "%f_rsr", false);
+                    body.push("sub.u32 %r_round, %r_round, 1; bra L_br; L_bre:".into());
+                }
+            }
+            for idx in 0..hh {
+                body.push(format!("add.f32 %f_rs{idx}, %f_rp{idx}, %f_eps;"));
+            }
+            emit_reg_norm_lines(&mut body, "%f_rs", "%f_rcn", Some("%f_rsc"), true);
+            emit_reg_pull_line(&mut body, "%f_rcn", "%f_rsc", true);
+
+            // Pull back through initial row softmax (`p * (dp - sum(dp * p))`).
+            for r in 0..h {
+                body.push("mov.f32 %f_sum, 0f00000000;".into());
+                for c in 0..h {
+                    let idx = r * h + c;
+                    body.push(format!("fma.rn.f32 %f_sum, %f_rct{idx}, %f_rp{idx}, %f_sum;"));
+                }
+                for c in 0..h {
+                    let idx = r * h + c;
+                    body.push(format!("sub.f32 %f_rct{idx}, %f_rct{idx}, %f_sum; mul.f32 %f_rct{idx}, %f_rp{idx}, %f_rct{idx};"));
+                }
+            }
+            emit_store_reg_mat(&mut body, "%f_rct");
+        }
+    } else {
     // Helper: normalize matrix at `src_base` -> `dst_base` along columns (`by_col=true`) or rows,
     // optionally saving line sums to `sums_base`.
     let emit_norm_lines = |body: &mut Vec<String>, src_base: &str, dst_base: &str, sums_base: Option<&str>, by_col: bool, tag: &str| {
@@ -1516,6 +1759,9 @@ pub fn emit_sinkhorn_ptx_with_facts(
         if let Some(sb) = sums_base {
             body.push(format!("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, {sb}, %r_off; st.shared.f32 [%r_saddr], %f_sum;"));
         }
+        if !spec.accurate {
+            body.push("rcp.approx.ftz.f32 %f_rcp, %f_sum;".into());
+        }
         body.push("mov.u32 %r_j, 0;".into());
         body.push(format!("L_{tag}_w: setp.ge.u32 %p_d1, %r_j, {h}; @%p_d1 bra L_{tag}_we;"));
         if by_col {
@@ -1524,7 +1770,11 @@ pub fn emit_sinkhorn_ptx_with_facts(
             body.push(format!("mad.lo.u32 %r_idx, %r_i, {h}, %r_j;"));
         }
         body.push(format!("shl.b32 %r_off, %r_idx, 2; add.u32 %r_saddr, {src_base}, %r_off; ld.shared.f32 %f_v, [%r_saddr];"));
-        emit_div(body, "%f_v", "%f_v", "%f_sum");
+        if spec.accurate {
+            body.push("div.rn.f32 %f_v, %f_v, %f_sum;".into());
+        } else {
+            body.push("mul.f32 %f_v, %f_v, %f_rcp;".into());
+        }
         body.push(format!("add.u32 %r_saddr, {dst_base}, %r_off; st.shared.f32 [%r_saddr], %f_v;"));
         body.push("add.u32 %r_j, %r_j, 1;".into());
         body.push(format!("bra L_{tag}_w; L_{tag}_we: add.u32 %r_i, %r_i, 1; bra L_{tag}_o; L_{tag}_oe:"));
@@ -1742,6 +1992,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
         body.push("add.u32 %r_j, %r_j, 1; bra L_bsw; L_bswe: add.u32 %r_i, %r_i, 1; bra L_bsm; L_bsme:".into());
         write_matrix(&mut body, "%r_b_ct");
     }
+    }
 
     body.push("L_exit:".into());
     if spec.uses_pdl {
@@ -1750,23 +2001,34 @@ pub fn emit_sinkhorn_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_eps", "%f_v", "%f_f", "%f_max", "%f_sum", "%f_den", "%f_rcp"]),
         PtxRegDecl::named(PtxType::F32, &RESULTS),
-        PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3", "%b_cvt"]),
         PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_tid", "%r_cta", "%r_m", "%r_smem_base", "%r_base", "%r_b_st", "%r_b_rw", "%r_b_cn", "%r_b_ct", "%r_b_sr", "%r_b_sc", "%r_b_ck", "%r_c", "%r_r0", "%r_rem", "%r_ck_src", "%r_i", "%r_j", "%r_idx", "%r_off", "%r_saddr", "%r_it", "%r_round", "%r_cvt"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_cot", "%rd_out", "%rd_smem_tmp", "%rd_row_off", "%rd_in_row", "%rd_cot_row", "%rd_out_row", "%rd_coff", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d0", "%p_d1"]),
     ];
+    if plan.working_in_regs {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rs", hh));
+        if spec.backward {
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rp", hh));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rrw", hh));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rcn", hh));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rct", hh));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rsr", h));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rsc", h));
+        }
+    }
 
     finalize_planned_row_kernel(
         Emitter::Sinkhorn,
         facts,
         planned,
         kernel_name,
-        Some("smem_sk".into()),
+        uses_smem.then(|| "smem_sk".into()),
         reg_decls,
         body,
     )

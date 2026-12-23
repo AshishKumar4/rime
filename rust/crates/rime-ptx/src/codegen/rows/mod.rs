@@ -175,13 +175,31 @@ mod tests {
         let ctas_p4 = derive_persistent_ctas(12_288, 4, 4, h100).unwrap();
         assert_eq!(ctas_p4 % 4, 0);
 
-        // Sinkhorn H=4 I=20 B200 keeps all 19 checkpoints (stride=1); H=8 I=20 B200 128t fits cleanly in SMEM!
+        // Sinkhorn H=4 I=20 B200 forward is register-resident (0 B SMEM); backward keeps working
+        // state in registers and all 19 checkpoints in SMEM; H=8 I=20 backward uses SMEM cleanly!
+        let sk4_fwd = derive_sinkhorn_plan(4, 20, false, 4, b200).unwrap();
+        assert!(sk4_fwd.working_in_regs);
+        assert_eq!(sk4_fwd.smem_bytes, 0);
+        assert_eq!(sk4_fwd.per_thread_floats, 0);
+
+        let sk8_fwd = derive_sinkhorn_plan(8, 20, false, 4, b200).unwrap();
+        assert!(sk8_fwd.working_in_regs);
+        assert_eq!(sk8_fwd.smem_bytes, 0);
+
+        let sk16_fwd = derive_sinkhorn_plan(16, 20, false, 4, b200).unwrap();
+        assert!(!sk16_fwd.working_in_regs);
+        assert_eq!(sk16_fwd.per_thread_floats, 256);
+        assert!(sk16_fwd.smem_bytes > 0 && sk16_fwd.smem_bytes <= b200.max_smem_bytes);
+
         let sk4 = derive_sinkhorn_plan(4, 20, true, 4, b200).unwrap();
+        assert!(sk4.working_in_regs);
         assert_eq!(sk4.kept_checkpoints, 19);
         assert_eq!(sk4.checkpoint_every, 1);
+        assert_eq!(sk4.per_thread_floats, 19 * 16);
         assert!(sk4.smem_bytes <= b200.max_smem_bytes);
 
         let sk8 = derive_sinkhorn_plan(8, 20, true, 4, b200).unwrap();
+        assert!(!sk8.working_in_regs);
         assert_eq!(sk8.threads_per_block, 128);
         assert_eq!(sk8.kept_checkpoints, 1);
         assert!(sk8.smem_bytes <= b200.max_smem_bytes);
@@ -1008,10 +1026,42 @@ mod tests {
             ],
             vec![f32_bytes(&logits4), f32_bytes(&cot4), vec![0u8; 64]],
         );
-        // Zero replay rounds (`L_rp_r_oe`), 18 checkpoint-advance rounds (`L_ck_r_oe`), 19 capture rounds (`L_br_r_oe`).
-        assert_eq!(sk4_res.label_hits.get("L_rp_r_oe").copied().unwrap_or(0), 0);
-        assert_eq!(sk4_res.label_hits.get("L_ck_r_oe").copied().unwrap_or(0), 18);
-        assert_eq!(sk4_res.label_hits.get("L_br_r_oe").copied().unwrap_or(0), 19);
+        // Zero replay rounds (`L_rp`), 18 checkpoint-advance rounds (`L_ck_adve`), 19 capture rounds (`L_br` hits 20 incl. exit).
+        assert_eq!(sk4_res.label_hits.get("L_rp").copied().unwrap_or(0), 0);
+        assert_eq!(sk4_res.label_hits.get("L_ck_adve").copied().unwrap_or(0), 18);
+        assert_eq!(sk4_res.label_hits.get("L_br").copied().unwrap_or(0), 20);
+
+        // Register-resident 4x4 forward uses 0 B SMEM and matches f64 truth.
+        let sk4_fwd = emit_sinkhorn_ptx(SinkhornSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 4,
+            iters: 20,
+            backward: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        assert_eq!(sk4_fwd.smem_bytes, 0);
+        let sk4_fwd_res = run_ptx_grid(
+            &sk4_fwd.ptx_text,
+            [1, 1],
+            sk4_fwd.threads_per_block,
+            sk4_fwd.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_eps", ParamVal::F32(eps)),
+            ],
+            vec![f32_bytes(&logits4), vec![0u8; 64]],
+        );
+        let got_fwd4 = read_f32s(&sk4_fwd_res.buffers[1]);
+        let exp_fwd4 = sinkhorn_fwd_f64(&logits4.iter().map(|&v| v as f64).collect::<Vec<_>>(), 4, 20, eps as f64);
+        for (idx, (&g, &e)) in got_fwd4.iter().zip(exp_fwd4.iter()).enumerate() {
+            assert!((g as f64 - e).abs() < 1e-5, "H4 I20 fwd[{idx}]={g}, exp={e}");
+        }
 
         let grad4 = read_f32s(&sk4_res.buffers[2]);
         let l4_f64: Vec<f64> = logits4.iter().map(|&v| v as f64).collect();

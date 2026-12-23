@@ -572,16 +572,20 @@ pub const fn derive_persistent_ctas(
     }
 }
 
-/// Certified SMEM-backed launch and checkpoint plan for Sinkhorn forward/backward.
+/// Certified launch, residency, and checkpoint plan for Sinkhorn forward/backward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkhornPlan {
     pub threads_per_block: u32,
     pub warps_per_block: u32,
+    /// `true` when per-thread working matrices fit in `per_thread_regs - ROW_CONTROL_REGISTERS`
+    /// and live in registers (0 SMEM for working state; SMEM used only for backward checkpoints).
+    pub working_in_regs: bool,
     /// Number of checkpoint matrices kept per thread in SMEM (`0` on forward / `iters == 1` / tight SMEM).
     pub kept_checkpoints: u32,
     /// Rounds between saved checkpoints (`1` on forward or full checkpointing).
     pub checkpoint_every: u32,
-    /// Total f32 workspace elements per thread in SMEM (`hh` forward; `5*hh + 2*h + kept*hh` backward).
+    /// Total f32 workspace elements per thread in SMEM (`0` when forward is register-resident;
+    /// `kept*hh` when backward working state is in registers; `hh` / `5*hh + 2*h + kept*hh` in SMEM).
     pub per_thread_floats: u32,
     /// Exact 128B-aligned dynamic SMEM bytes (`threads_per_block * per_thread_floats * 4 <= max_smem_bytes`).
     pub smem_bytes: u32,
@@ -589,11 +593,12 @@ pub struct SinkhornPlan {
     pub min_cta_per_sm: u32,
 }
 
-/// Pure Aeneas-extractable SMEM workspace and checkpoint planner for Sinkhorn forward/backward.
+/// Pure Aeneas-extractable register/SMEM workspace and checkpoint planner for Sinkhorn forward/backward.
 ///
-/// Certifies exact per-thread SMEM workspace (`5*h*h + 2*h + kept*h*h` floats backward, `h*h` forward),
-/// exact 128B-aligned CTA SMEM `<= facts.max_smem_bytes`, constant scalar register feasibility, and
-/// complete checkpoint coverage across all `iters - 1` backward rounds.
+/// Derives residency from `per_thread_regs - ROW_CONTROL_REGISTERS`: keeps working state in registers
+/// whenever `hh` (forward) or `5*hh + 2*h` (backward) fits, placing in SMEM only what exceeds the
+/// register budget plus backward checkpoints, while certifying 128B-aligned SMEM `<= max_smem_bytes`
+/// and complete checkpoint coverage across all `iters - 1` backward rounds.
 pub const fn derive_sinkhorn_plan(
     dim: u32,
     iters: u32,
@@ -623,11 +628,12 @@ pub const fn derive_sinkhorn_plan(
     if per_thread_regs < ROW_CONTROL_REGISTERS {
         return Err(RowSpecError::SinkhornRegistersExceeded);
     }
+    let avail_work_regs = per_thread_regs - ROW_CONTROL_REGISTERS;
     let hh = match dim.checked_mul(dim) {
         Some(v) => v,
         None => return Err(RowSpecError::SmemBudgetInsufficient),
     };
-    let base_floats = if backward {
+    let work_floats = if backward {
         let work = match SINKHORN_WORKING_MATRICES.checked_mul(hh) {
             Some(v) => v,
             None => return Err(RowSpecError::SmemBudgetInsufficient),
@@ -643,6 +649,8 @@ pub const fn derive_sinkhorn_plan(
     } else {
         hh
     };
+    let working_in_regs = work_floats <= avail_work_regs;
+    let base_floats = if working_in_regs { 0u32 } else { work_floats };
     let thread_floats = match threads.checked_mul(base_floats) {
         Some(v) => v,
         None => return Err(RowSpecError::SmemBudgetInsufficient),
@@ -658,7 +666,14 @@ pub const fn derive_sinkhorn_plan(
         (0u32, 1u32)
     } else {
         let rounds = iters - 1;
-        let per_ckpt_smem = threads * hh * 4;
+        let ckpt_floats = match threads.checked_mul(hh) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let per_ckpt_smem = match ckpt_floats.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
         let avail_ckpt_smem = facts.max_smem_bytes - base_smem;
         let max_kept = avail_ckpt_smem / per_ckpt_smem;
         let used_kept = if max_kept < rounds { max_kept } else { rounds };
@@ -679,6 +694,7 @@ pub const fn derive_sinkhorn_plan(
     Ok(SinkhornPlan {
         threads_per_block: threads,
         warps_per_block: warps,
+        working_in_regs,
         kept_checkpoints,
         checkpoint_every,
         per_thread_floats,
