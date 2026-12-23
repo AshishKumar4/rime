@@ -2052,7 +2052,7 @@ fn build_gmm_mma_sync(
             false,
             "%r_bars",
             stage_stride,
-            "%r_kt",
+            ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k))),
             "GM",
             |body, pk, psbase, _pbar, itag| {
                 body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
@@ -2775,7 +2775,7 @@ fn build_gmm_weight_only_mxfp8(
         false,
         "%r_bars",
         stage_stride,
-        "%r_kt",
+        ("%r_kt", None),
         "WM",
         |body, pk, psbase, _pbar, itag| {
             // 1. Stage `A[16, tile_k]` (`Bf16`/`F16`) via 16B `cp.async.cg`.

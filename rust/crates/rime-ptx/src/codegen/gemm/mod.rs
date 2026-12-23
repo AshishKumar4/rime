@@ -7607,108 +7607,111 @@ mod tests {
             b.output(scaled, Dtype::Bf16).unwrap();
             b.finish().unwrap()
         };
-        let packing = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
-        // Deep enough that the ring's loop copies steps past its first stages.
-        let (m_out, n, k) = (24u32, 16u32, 1024u32);
-        let a: Vec<f32> = (0..(m_out * k) as usize)
-            .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
-            .collect();
-        let codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 5 + 2) % 9) as f32 - 4.0)).collect();
-        let ternary_code = |g: usize, row: usize, depth: usize| ((g * 7 + row * 3 + depth * 5) % 3) as u32;
-        let mut words = vec![0_u32; groups as usize * n as usize * (k as usize / 16)];
-        for g in 0..groups as usize {
-            for row in 0..n as usize {
-                for depth in 0..k as usize {
-                    let (group, within) = (depth / 256, depth % 256);
-                    let word = (g * n as usize + row) * (k as usize / 16) + group * 16 + within % 16;
-                    words[word] |= ternary_code(g, row, depth) << (2 * (within / 16));
+        // Two groups at a shallow depth, and one group deep enough that the ring's loop copies the steps past
+        // its first stages (a CTA's tiles one at a time drain the ring between them, so the deep one is one tile).
+        for (groups, k, offsets) in [(2u32, 256u32, vec![0u32, 10, 24]), (1, 1024, vec![0, 24])] {
+            let packing = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
+            let (m_out, n) = (24u32, 16u32);
+            let a: Vec<f32> = (0..(m_out * k) as usize)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
+                .collect();
+            let codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 5 + 2) % 9) as f32 - 4.0)).collect();
+            let ternary_code = |g: usize, row: usize, depth: usize| ((g * 7 + row * 3 + depth * 5) % 3) as u32;
+            let mut words = vec![0_u32; groups as usize * n as usize * (k as usize / 16)];
+            for g in 0..groups as usize {
+                for row in 0..n as usize {
+                    for depth in 0..k as usize {
+                        let (group, within) = (depth / 256, depth % 256);
+                        let word = (g * n as usize + row) * (k as usize / 16) + group * 16 + within % 16;
+                        words[word] |= ternary_code(g, row, depth) << (2 * (within / 16));
+                    }
                 }
             }
-        }
-        let scales: Vec<f32> = (0..n as usize).map(|row| 0.5 + row as f32 * 0.25).collect();
-        let (nvfp4, nvfp4_program) = nvfp4_natural(true);
-        let e2m1_codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| ((i * 7 + 3) % 16) as u8).collect();
-        let block_scales: Vec<u8> =
-            (0..(groups * n * k / 16) as usize).map(|i| f32_to_e4m3fn_satfinite(0.25 + (i % 5) as f32 * 0.375)).collect();
-        let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let sm80 = sm80_2cta;
-        for format in ["e4m3", "ternary", "nvfp4"] {
-            let (stored, program) = match format {
-                "e4m3" => (Stored::Elements(MmaDType::F8E4M3), &read),
-                "ternary" => (Stored::Packed(packing), &ternary),
-                _ => (Stored::Packed(nvfp4), &nvfp4_program),
-            };
-            let kernel = emit_grouped_gmm_ptx_called(
-                GroupedGemmSpec {
-                    target_sm: TargetSm::Sm80,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::GroupedGmm,
-                        output_dtype: GemmOutputDType::F32,
-                        epilogue: GemmEpilogue::Plain,
-                        m: m_out,
-                        n,
-                        k,
-                        groups,
-                        uses_pdl: false,
-                        ..base
+            let scales: Vec<f32> = (0..n as usize).map(|row| 0.5 + row as f32 * 0.25).collect();
+            let (nvfp4, nvfp4_program) = nvfp4_natural(true);
+            let e2m1_codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| ((i * 7 + 3) % 16) as u8).collect();
+            let block_scales: Vec<u8> =
+                (0..(groups * n * k / 16) as usize).map(|i| f32_to_e4m3fn_satfinite(0.25 + (i % 5) as f32 * 0.375)).collect();
+            let offsets: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let sm80 = sm80_2cta;
+            for format in ["e4m3", "ternary", "nvfp4"] {
+                let (stored, program) = match format {
+                    "e4m3" => (Stored::Elements(MmaDType::F8E4M3), &read),
+                    "ternary" => (Stored::Packed(packing), &ternary),
+                    _ => (Stored::Packed(nvfp4), &nvfp4_program),
+                };
+                let kernel = emit_grouped_gmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: TargetSm::Sm80,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedGmm,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            m: m_out,
+                            n,
+                            k,
+                            groups,
+                            uses_pdl: false,
+                            ..base
+                        },
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
                     },
-                    b_kn: false,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                sm80,
-                GroupedCall { hooks: Hooks { b: Some(Read { stored, program }), ..Hooks::default() }, ..GroupedCall::default() },
-            )
-            .unwrap();
-            let grid_x = match kernel.formal_abi.grid_rules[0] {
-                GridDimRule::Fixed(count) => count,
-                _ => 1,
-            };
-            let w_bytes = match format {
-                "e4m3" => codes.clone(),
-                "ternary" => words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                _ => nvfp4_words(&e2m1_codes),
-            };
-            let mut params = vec![
-                ("p_a", ParamVal::Buf(0)),
-                ("p_w", ParamVal::Buf(1)),
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_out", ParamVal::Buf(3)),
-                ("p_groups", ParamVal::U32(groups)),
-                ("p_n", ParamVal::U32(n)),
-                ("p_k", ParamVal::U32(k)),
-                ("p_m_src", ParamVal::U32(m_out)),
-                ("p_m_out", ParamVal::U32(m_out)),
-            ];
-            let mut buffers = vec![bf16_bytes(&a), w_bytes, offsets.clone(), f32_bytes(&vec![999.0; (m_out * n) as usize])];
-            match format {
-                "e4m3" => {}
-                "ternary" => buffers.push(f32_bytes(&scales)),
-                _ => buffers.push(block_scales.clone()),
-            }
-            if buffers.len() > 4 {
-                params.push(("p_hook_b0", ParamVal::Buf(4)));
-            }
-            let res = run_ptx_grid(&kernel.ptx_text, [grid_x, 1], kernel.threads_per_block, kernel.smem_bytes, &params, buffers);
-            let out = read_f32s(&res.buffers[3]);
-            for r in 0..m_out as usize {
-                let g = usize::from(r >= 10);
-                for c in 0..n as usize {
-                    let want: f64 = (0..k as usize)
-                        .map(|kk| {
-                            let at = (g * n as usize + c) * k as usize + kk;
-                            let weight = match format {
-                                "e4m3" => 2.0 * e4m3fn_to_f32(codes[at]),
-                                "ternary" => [0.0_f32, 1.0, -1.0][ternary_code(g, c, kk) as usize] * scales[c],
-                                _ => e2m1(e2m1_codes[at]) * e4m3fn_to_f32(block_scales[at / 16]),
-                            };
-                            let weight = bf16_to_f32(f32_to_bf16(weight));
-                            f64::from(a[r * k as usize + kk]) * f64::from(weight)
-                        })
-                        .sum();
-                    let got = f64::from(out[r * n as usize + c]);
-                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "sm80 {format} ({r}, {c}): {got} != {want}");
+                    sm80,
+                    GroupedCall { hooks: Hooks { b: Some(Read { stored, program }), ..Hooks::default() }, ..GroupedCall::default() },
+                )
+                .unwrap();
+                let grid_x = match kernel.formal_abi.grid_rules[0] {
+                    GridDimRule::Fixed(count) => count,
+                    _ => 1,
+                };
+                let w_bytes = match format {
+                    "e4m3" => codes.clone(),
+                    "ternary" => words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    _ => nvfp4_words(&e2m1_codes),
+                };
+                let mut params = vec![
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups)),
+                    ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)),
+                    ("p_m_src", ParamVal::U32(m_out)),
+                    ("p_m_out", ParamVal::U32(m_out)),
+                ];
+                let mut buffers = vec![bf16_bytes(&a), w_bytes, offsets.clone(), f32_bytes(&vec![999.0; (m_out * n) as usize])];
+                match format {
+                    "e4m3" => {}
+                    "ternary" => buffers.push(f32_bytes(&scales)),
+                    _ => buffers.push(block_scales.clone()),
+                }
+                if buffers.len() > 4 {
+                    params.push(("p_hook_b0", ParamVal::Buf(4)));
+                }
+                let res = run_ptx_grid(&kernel.ptx_text, [grid_x, 1], kernel.threads_per_block, kernel.smem_bytes, &params, buffers);
+                let out = read_f32s(&res.buffers[3]);
+                for r in 0..m_out as usize {
+                    let g = usize::from(groups > 1 && r >= 10);
+                    for c in 0..n as usize {
+                        let want: f64 = (0..k as usize)
+                            .map(|kk| {
+                                let at = (g * n as usize + c) * k as usize + kk;
+                                let weight = match format {
+                                    "e4m3" => 2.0 * e4m3fn_to_f32(codes[at]),
+                                    "ternary" => [0.0_f32, 1.0, -1.0][ternary_code(g, c, kk) as usize] * scales[c],
+                                    _ => e2m1(e2m1_codes[at]) * e4m3fn_to_f32(block_scales[at / 16]),
+                                };
+                                let weight = bf16_to_f32(f32_to_bf16(weight));
+                                f64::from(a[r * k as usize + kk]) * f64::from(weight)
+                            })
+                            .sum();
+                        let got = f64::from(out[r * n as usize + c]);
+                        assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "sm80 {format} ({r}, {c}): {got} != {want}");
+                    }
                 }
             }
         }

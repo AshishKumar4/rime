@@ -5011,7 +5011,21 @@ def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize
 private theorem copy_bytes_spec (raw : codegen.gemm.plan.RawOperand) (rows inner : Std.U32) :
     codegen.gemm.plan.copy_bytes raw rows inner ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.copy_bytes
-  step*
+  step as ⟨o⟩
+  cases o with
+  | none => simp only [WP.spec_ok]
+  | some row =>
+    dsimp only
+    rw [show lift (U32.checked_mul rows row) = ok (U32.checked_mul rows row) from rfl, bind_ok]
+    cases hm : U32.checked_mul rows row with
+    | none => simp only [WP.spec_ok]
+    | some bytes =>
+      dsimp only
+      apply WP.spec_bind (checked_align_up_spec bytes 16#u32)
+      intro o1 _
+      cases o1 with
+      | none => simp only [WP.spec_ok]
+      | some v => simp only [WP.spec_ok]
 
 /-- `ring_stage_bytes` never panics. -/
 @[step]
@@ -5020,7 +5034,12 @@ private theorem ring_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (loaded : codegen.gemm.plan.GemmRows) (extra : Std.U32) :
     codegen.gemm.plan.ring_stage_bytes req f tile_m tile_n tile_k cta_group loaded extra ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.ring_stage_bytes
-  step*
+  step as ⟨b, _⟩
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases req.scale_mode <;> simp only [bind_ok] <;> step*
+  · simp only [↓reduceIte]
+    step*
 
 /-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, 6]` (`≥ 2` when auto-derived), a
 1024-byte-aligned positive stride, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
@@ -5056,11 +5075,6 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
       | .Ok res =>
         GemmStagesOk req f facts tile_m.val res.1.val res.2.1.val res.2.2.val ∧ 1 ≤ tile_k.val ⦄ := by
   unfold codegen.gemm.plan.gemm_stages
-  dsimp only
-  by_cases hk : tile_k = 0#u32
-  · simp only [hk, ↓reduceIte, WP.spec_ok]
-  simp only [hk, ↓reduceIte]
-  have hk1 : 1 ≤ tile_k.val := by scalar_tac
   step as ⟨scale_bytes⟩
   simp only [lift, bind_ok]
   split
@@ -5079,6 +5093,10 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   rintro ⟨f1, requested⟩ hf1
   dsimp only [uncurry] at hf1 ⊢
   subst f1
+  by_cases hk : tile_k = 0#u32
+  · simp only [hk, ↓reduceIte, WP.spec_ok]
+  simp only [hk, ↓reduceIte]
+  have hk1 : 1 ≤ tile_k.val := by scalar_tac
   step as ⟨r, hr⟩
   cases r with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
