@@ -187,6 +187,7 @@ fn parse_attention_surface(
         query_scales: attrs.take_bool("query_scales", false)?,
         key_scales: attrs.take_bool("key_scales", false)?,
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
+        delta: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -492,6 +493,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         query_scales: flags & 64 != 0,
         key_scales: flags & 128 != 0,
         rounds,
+        delta: false,
     })
 }
 
@@ -615,6 +617,7 @@ impl Stage4FamilyPlan {
         let hex = to_hex(&dw.finalize().0);
         let prefix = match self {
             Self::Reduction { .. } => "rime_s4_red",
+            Self::Attention { surface: AttentionSurface { delta: true, .. }, .. } => "rime_s4_attn_delta",
             Self::Attention {
                 direction: AttentionDirection::Forward,
                 ..
@@ -687,8 +690,7 @@ impl Stage4FamilyPlan {
                     kv_splits,
                     packed_heads,
                 };
-                emit_attention_ptx_with_facts(&spec, facts)
-                    .map_err(emit_reason)
+                emit_attention_ptx_with_facts(&spec, facts).map_err(emit_reason)
             }
             Self::Recurrence { .. } => {
                 let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
@@ -838,7 +840,7 @@ impl Stage4FamilyPlan {
                 out.push(2);
                 out.push(match direction {
                     AttentionDirection::Forward => 0,
-                    AttentionDirection::BackwardDkvDq => 1,
+                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta),
                 });
                 out.push(mma_dtype_to_u8(dtype));
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
@@ -948,9 +950,10 @@ impl Stage4FamilyPlan {
                 }
             }
             2 => {
-                let direction = match cur.read_u8()? {
-                    0 => AttentionDirection::Forward,
-                    1 => AttentionDirection::BackwardDkvDq,
+                let (direction, delta) = match cur.read_u8()? {
+                    0 => (AttentionDirection::Forward, false),
+                    1 => (AttentionDirection::BackwardDkvDq, false),
+                    2 => (AttentionDirection::BackwardDkvDq, true),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -978,7 +981,7 @@ impl Stage4FamilyPlan {
                 let softcap_val_bits = if softcap { Some(cur.read_u32()?) } else { None };
                 validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
                 let value_dim = cur.read_u32()?;
-                let surface = decode_attention_surface(&mut cur)?;
+                let surface = AttentionSurface { delta, ..decode_attention_surface(&mut cur)? };
                 let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
                 if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
@@ -1124,11 +1127,14 @@ fn build_family_plan(
             else {
                 return Ok(Err("unsupported operand 0 dtype for rime.attention".into()));
             };
-            let direction = match attrs.take_req_str("direction")? {
-                "forward" | "fwd" => AttentionDirection::Forward,
-                "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
+            // `delta`: the backward's `D` pre-pass, planned as the backward it serves.
+            let (direction, delta) = match attrs.take_req_str("direction")? {
+                "forward" | "fwd" => (AttentionDirection::Forward, false),
+                "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
+                "delta" => (AttentionDirection::BackwardDkvDq, true),
                 other => return Ok(Err(format!("unsupported attention direction {other:?}"))),
             };
+
             let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
                 Err(reason) => return Ok(Err(reason)),
@@ -1163,6 +1169,8 @@ fn build_family_plan(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
             }
+            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`).
+            let surface = AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),

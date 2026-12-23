@@ -639,13 +639,24 @@ fn surface_kernel(
     (surface, softcap): (AttentionSurface, bool),
     pair: bool,
 ) -> GeneratedKernel {
+    emit_attention_ptx(&surface_spec(target_sm, direction, call, (surface, softcap), pair)).unwrap()
+}
+
+/// The spec of `surface_kernel`.
+fn surface_spec(
+    target_sm: TargetSm,
+    direction: AttentionDirection,
+    call: Call,
+    (surface, softcap): (AttentionSurface, bool),
+    pair: bool,
+) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
         _ => [64, 64, 1, 2],
     };
-    emit_attention_ptx(&AttentionCodegenSpec {
+    AttentionCodegenSpec {
         symbol: "surface".into(),
         target_sm,
         direction,
@@ -666,8 +677,7 @@ fn surface_kernel(
         surface: AttentionSurface { heads: call.heads as u32, ..surface },
         kv_splits: 1,
         packed_heads: 1,
-    })
-    .unwrap()
+    }
 }
 
 /// Uploads the spans' operands that `spans` states.
@@ -997,8 +1007,25 @@ fn attention_takes_its_whole_surface() {
         };
         let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
-        let along: Vec<f32> = along.iter().map(|x| *x as f32).collect();
-        let along = f32s(&mut stream, &call.stats(), &along);
+        // `D` alone by the backward's own products (a delta call on the backward's layout: `O` in `D`'s place and the
+        // other terms, here none, in `dQ`'s zeros', which `D` adds into), against the reference's.
+        let delta_surface = AttentionSurface { delta: true, dq_only: true, bias_grads: false, ..surface };
+        let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
+        let along_got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let mut delta_args = vec![q.clone(), k.clone()];
+        if !values_in_key {
+            delta_args.push(v.clone());
+        }
+        delta_args.extend([d_out.clone(), lse.clone()]);
+        delta_args.extend(fill.map(|_| lse_tail.clone()));
+        delta_args.extend([output.clone(), along_got.clone()]);
+        delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        delta_args.extend(bias.operands(&gpu, &mut stream));
+        delta_args.extend(drop_operands(&mut stream));
+        let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
+        stream.run(delta.launch(&delta_refs, &[&along_got], &scalars).unwrap()).unwrap();
+        assert_near(&format!("{what} D"), &values(&mut stream, &along_got), &along, 1e-2);
+        let along = along_got;
         let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
         let dq_got = zeros(&mut stream, &call.dims(h, sq, call.width));
         let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| zeros(&mut stream, &sizes(dims))).collect();

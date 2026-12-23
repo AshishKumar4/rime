@@ -177,6 +177,10 @@ pub struct AttentionSurface {
     pub key_scales: bool,
     /// Forward only: the values take each row's probabilities rounded to codes at its maximum.
     pub rounds: Option<Rounds>,
+    /// Backward only: the call's `D` in place of its gradients (`rime.attention_delta`), each row's `rowsum(dO ∘ O)` by
+    /// the backward's own `dP` product, or, with a dropout, `Σ P z dP` by its own walk, added into the other terms the
+    /// call passes in the place of `dQ`'s zeros (`O` in the place of `D`).
+    pub delta: bool,
 }
 
 impl Default for AttentionSurface {
@@ -198,6 +202,7 @@ impl Default for AttentionSurface {
             query_scales: false,
             key_scales: false,
             rounds: None,
+            delta: false,
         }
     }
 }
@@ -498,6 +503,14 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         f32s.extend(slots.iter().map(|slot| format!("%f_peak{slot}")));
         b32s.extend(["%r_kv_wrap", "%r_kv_shift", "%r_walk", "%r_peak_tx"].map(String::from));
         preds.push("%p_peak".into());
+    }
+    if spec.surface.delta {
+        // Each row's part of `D` (`emit_two_row_bwd_p_and_ds_stage`).
+        f32s.extend(slots.iter().map(|slot| format!("%f_dsum{slot}")));
+        preds.extend(["%p_dlead", "%p_dvalid"].map(String::from));
+        // The lanes' sum (`emit_lane_sum`), whose registers a delta call shares with no bias's gradient.
+        b32s.extend(["%r_gsh_in", "%r_gsh_out"].map(String::from));
+        f32s.push("%f_gshfl".into());
     }
     if spec.surface.spans.is_some() || spec.surface.starts_with_state() {
         preds.push("%p_sf_in".into());

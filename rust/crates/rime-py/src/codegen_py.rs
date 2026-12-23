@@ -380,12 +380,16 @@ fn codegen_emit_attention_ptx<'py>(
         query_scales,
         key_scales,
         rounds: rounds.map(Rounds::of),
+        delta: false,
     };
-    let dir = match direction {
-        "forward" | "fwd" => AttentionDirection::Forward,
-        "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
+    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`).
+    let (dir, delta) = match direction {
+        "forward" | "fwd" => (AttentionDirection::Forward, false),
+        "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
+        "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
+
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
     if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
         return Err(val_err("sliding_window mask requires window_size >= 1"));
@@ -408,7 +412,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface,
+        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
         kv_splits,
         packed_heads,
     };
