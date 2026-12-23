@@ -2032,7 +2032,9 @@ mod tests {
             results: tailed(&wy_req.results),
             ..wy_req.clone()
         };
-        for (req, grid) in [(&dqdh_tail, [4, 1, 1]), (&wy_tail, [4, 2, 1])] {
+        // The dq/dh walk a program a sequence (its chunks in turn); the WY/key backward a program a chunk (x) of a
+        // sequence (y): 101 tokens two chunks.
+        for (req, grid) in [(&dqdh_tail, [4, 1, 1]), (&wy_tail, [2, 4, 1])] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
                 panic!("expected {} over a tail accepted", req.composite_name);
             };
