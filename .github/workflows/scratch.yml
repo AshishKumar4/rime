@@ -51,10 +51,20 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-            rust/lean/.lake/build
-          key: rime-lean-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
+          key: rime-lean-toolchains-${{ hashFiles('tools/aeneas_lean.sh', 'rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain', 'rust/lean/aeneas-ieee754.patch', 'rust/Cargo.lock') }}
           restore-keys: |
-            rime-lean-
+            rime-lean-toolchains-
+
+      - name: Restore main's extractions and the proofs it built
+        if: ${{ hashFiles('.scratch/lean') != '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/verify/extracted
+            rust/lean/.lake/build
+          key: rime-lean-built-${{ github.run_id }}
+          restore-keys: |
+            rime-lean-built-
 
       # A lane's own last build, which only its branch can read, over main's: the Rust it built, the crates Charon
       # extracted and the proofs Lake built, so a run rebuilds what the lane changed since its last. No toolchain, which
