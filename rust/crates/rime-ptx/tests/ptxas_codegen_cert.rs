@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, emit_attention_ptx,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
+    AttentionScheduleKind, AttentionSurface, FlashDecodeSpec, GateActivation, InitialState, KeySpans, OutputGate,
+    QsaAttentionSpec, emit_attention_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -618,6 +619,7 @@ ptxas: &Path, version: Version) -> Report {
             block_q: bq,
             block_kv: bkv,
             head_dim: hd,
+            value_dim: hd,
             stages,
             cluster_ctas: cluster,
             allow_nonportable_cluster: false,
@@ -627,6 +629,7 @@ ptxas: &Path, version: Version) -> Report {
             softcap: true,
             gqa_ratio: 4,
             swizzle: swz,
+            surface: Default::default(),
         };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
@@ -638,6 +641,38 @@ ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        // Each form a call states beside its tiles: tokens' heads, spans of runs, ids and bits, a start of sinks or a
+        // carried state, a gate on the output, narrower values, IEEE division.
+        for (form, surface) in [
+            (
+                "surface",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 2, ids: true, bits: true }),
+                    initial: Some(InitialState::Sinks { per_query: true }),
+                    gate: Some(OutputGate { activation: GateActivation::Silu, per_channel: false, dtype: ReductionIoDType::Bf16 }),
+                    accurate: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "carried",
+                AttentionSurface {
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    initial: Some(InitialState::Carried { values: true }),
+                    gate: Some(OutputGate { activation: GateActivation::Softplus, per_channel: true, dtype: ReductionIoDType::F32 }),
+                    values_in_key: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+        ] {
+            let label = format!("{label}_{form}");
+            let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
     }
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
@@ -649,6 +684,7 @@ ptxas: &Path, version: Version) -> Report {
             block_q: 128,
             block_kv: 16,
             head_dim: 128,
+            value_dim: 128,
             stages: 2,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
@@ -658,6 +694,7 @@ ptxas: &Path, version: Version) -> Report {
             softcap: false,
             gqa_ratio: 1,
             swizzle: SwizzleMode::B128,
+            surface: Default::default(),
         };
         let generated = emit_attention_ptx(&fp8_bkv16)
             .unwrap_or_else(|e| panic!("emit attn_fwd_fp8_bkv16_sm100a: {e}"));
@@ -691,6 +728,7 @@ ptxas: &Path, version: Version) -> Report {
             block_q: bq,
             block_kv: bkv,
             head_dim: hd,
+            value_dim: hd,
             stages: 2,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
@@ -700,6 +738,7 @@ ptxas: &Path, version: Version) -> Report {
             softcap: true,
             gqa_ratio: 4,
             swizzle: swz,
+            surface: Default::default(),
         };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
@@ -711,6 +750,35 @@ ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        // Tokens' heads with spans of runs, ids and bits and IEEE division; the queries' gradient alone, of values in the
+        // keys, narrower than they are.
+        for (form, surface) in [
+            (
+                "surface",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 2, ids: true, bits: true }),
+                    accurate: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "dq",
+                AttentionSurface {
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                    values_in_key: true,
+                    dq_only: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+        ] {
+            let label = format!("{label}_{form}");
+            let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
     }
     report
 }
@@ -2696,6 +2764,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             block_q: l4_plan.block_q,
             block_kv: l4_plan.block_kv,
             head_dim: l4_plan.head_dim,
+            value_dim: l4_plan.head_dim,
             stages: l4_plan.stages,
             cluster_ctas: l4_plan.cluster_ctas,
             allow_nonportable_cluster: false,
@@ -2705,6 +2774,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             softcap: true,
             gqa_ratio: l4_plan.gqa_ratio,
             swizzle: l4_plan.swizzle,
+            surface: Default::default(),
         })
         .unwrap();
         check_clean_cubin(

@@ -1487,10 +1487,20 @@ pub const fn tma_physical_inner_elems(
     }
 }
 
-/// Emits contiguous swizzle-atom `cp.async.bulk.tensor.3d` loads covering `inner_elems` elements
-/// across `rows` rows starting at optional runtime column register `col_base_reg`.
+/// Where a tile's rows lie in a tensor map past its inner dimension.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TileRows<'a> {
+    /// `[BH, S, D]`: rows from token `row` on of head `bh` (coordinates `{col, row, bh}`).
+    Heads { row: &'a str, bh: &'a str },
+    /// `[B, S, H, D]`: rows from token `row` on of head `head` of batch row `batch` (coordinates `{col, head, row, batch}`).
+    Tokens { head: &'a str, row: &'a str, batch: &'a str },
+}
+
+/// Emits contiguous swizzle-atom `cp.async.bulk.tensor` loads covering `inner_elems` elements across `rows` rows at `at`,
+/// starting at optional runtime column register `col_base_reg`. A box of a head's rows lands in shared memory as a box of
+/// `[BH, S, D]` does: its unit dimensions add nothing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tma_3d_atoms_offset(
+pub(crate) fn emit_tma_tile_atoms_offset(
     body: &mut Vec<String>,
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,
@@ -1500,8 +1510,7 @@ pub(crate) fn emit_tma_3d_atoms_offset(
     tmap_reg: &str,
     col_base_reg: Option<&str>,
     tmp_col_reg: &str,
-    row_reg: &str,
-    bh_reg: &str,
+    at: TileRows<'_>,
     bar_expr: &str,
 ) {
     let row_bytes = dtype.checked_tile_bytes(inner_elems).unwrap_or(0);
@@ -1512,6 +1521,9 @@ pub(crate) fn emit_tma_3d_atoms_offset(
     let outer_box = crate::codegen::recurrence::plan::tma_outer_box_dim(rows).max(1);
     let outer_subtiles = rows.checked_div(outer_box).unwrap_or(1).max(1);
     let outer_tile_bytes = outer_box * atom_bytes;
+    let row_reg = match at {
+        TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } => row,
+    };
     for atom in 0..num_atoms {
         let col_off = atom * atom_elems;
         let col_expr = match col_base_reg {
@@ -1538,17 +1550,21 @@ pub(crate) fn emit_tma_3d_atoms_offset(
                 ));
                 "%r_tma_row".to_string()
             };
+            let (rank, coords) = match at {
+                TileRows::Heads { bh, .. } => (3, format!("{col_expr}, {row_expr}, {bh}")),
+                TileRows::Tokens { head, batch, .. } => (4, format!("{col_expr}, {head}, {row_expr}, {batch}")),
+            };
             body.push(format!(
-                "@%p_w0 cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{col_expr}, {row_expr}, {bh_reg}}}], [{bar_expr}];"
+                "@%p_w0 cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar_expr}];"
             ));
         }
     }
 }
 
-/// Emits contiguous swizzle-atom `cp.async.bulk.tensor.3d` loads covering `inner_elems` elements
+/// Emits contiguous swizzle-atom `cp.async.bulk.tensor` loads covering `inner_elems` elements
 /// across `rows` rows (e.g. splitting `head_dim=128` BF16 into two `64`-elem `128B` atoms).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tma_3d_atoms(
+pub(crate) fn emit_tma_tile_atoms(
     body: &mut Vec<String>,
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,
@@ -1556,11 +1572,10 @@ pub(crate) fn emit_tma_3d_atoms(
     rows: u32,
     dst_reg: &str,
     tmap_reg: &str,
-    row_reg: &str,
-    bh_reg: &str,
+    at: TileRows<'_>,
     bar_expr: &str,
 ) {
-    emit_tma_3d_atoms_offset(
+    emit_tma_tile_atoms_offset(
         body,
         dtype,
         swizzle,
@@ -1570,8 +1585,7 @@ pub(crate) fn emit_tma_3d_atoms(
         tmap_reg,
         None,
         "",
-        row_reg,
-        bh_reg,
+        at,
         bar_expr,
     );
 }

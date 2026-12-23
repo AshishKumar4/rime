@@ -2,15 +2,15 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    FlashDecodeSpec, QsaAttentionSpec, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
+    AttentionSurface, FlashDecodeSpec, GateActivation, InitialState, KeySpans, OutputGate, QsaAttentionSpec, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Scalar, Tensor};
+use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
 
 use crate::common::load;
 use crate::{assert_near, device, sizes, upload, values};
@@ -116,6 +116,7 @@ fn attention(
         block_q,
         block_kv,
         head_dim: HEAD_DIM as u32,
+        value_dim: HEAD_DIM as u32,
         stages,
         cluster_ctas,
         allow_nonportable_cluster: false,
@@ -125,6 +126,7 @@ fn attention(
         softcap: false,
         gqa_ratio: 1,
         swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, HEAD_DIM as u32),
+        surface: Default::default(),
     })
     .unwrap()
 }
@@ -335,5 +337,418 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
     let results = [("dq", &dq, QUERIES), ("dk", &dk, KEYS), ("dv", &dv, KEYS)];
     for ((name, got, count), want) in results.into_iter().zip(&expected) {
         assert_near(name, &by_head(values(&mut stream, got), count), want, 0.02);
+    }
+}
+
+/// A call of `heads` query heads to a batch row, `heads / kv_heads` of them to a head of keys, of heads `width` wide and
+/// values `value_width` wide, laid out as `layout` says.
+#[derive(Clone, Copy)]
+struct Call {
+    layout: AttentionLayout,
+    batch: usize,
+    heads: usize,
+    kv_heads: usize,
+    queries: usize,
+    keys: usize,
+    width: usize,
+    value_width: usize,
+}
+
+impl Call {
+    /// Where element `col` of token `token` of head `head` of batch row `row` of `heads` heads `width` wide lies.
+    fn at(&self, (row, head, heads): (usize, usize, usize), (token, tokens): (usize, usize), (col, width): (usize, usize)) -> usize {
+        match self.layout {
+            AttentionLayout::Bhsd => ((row * heads + head) * tokens + token) * width + col,
+            AttentionLayout::Bshd => ((row * tokens + token) * heads + head) * width + col,
+        }
+    }
+
+    /// The dimensions of a tensor of `heads` heads of `tokens` tokens, `width` wide.
+    fn dims(&self, heads: usize, tokens: usize, width: usize) -> Vec<u64> {
+        match self.layout {
+            AttentionLayout::Bhsd => sizes(&[self.batch * heads, tokens, width]),
+            AttentionLayout::Bshd => sizes(&[self.batch, tokens, heads, width]),
+        }
+    }
+
+    /// The statistics' dimensions: `[BH, Sq]`, or `[B, Hq, Sq]`.
+    fn stats(&self) -> Vec<u64> {
+        match self.layout {
+            AttentionLayout::Bhsd => sizes(&[self.batch * self.heads, self.queries]),
+            AttentionLayout::Bshd => sizes(&[self.batch, self.heads, self.queries]),
+        }
+    }
+}
+
+/// What a call states of its keys and the state it starts from, as the reference reads them.
+struct Reference<'a> {
+    call: Call,
+    sees: &'a dyn Fn(usize, usize, usize) -> bool,
+    /// The logit and, where the state carries them, sum of values a row of batch row, head and query starts from, with its
+    /// weight: `(m, l, acc)`.
+    initial: &'a dyn Fn(usize, usize, usize) -> Option<(f64, f64, Vec<f64>)>,
+    /// The values: their own, or the keys' leading columns.
+    values: &'a [f64],
+    value_heads_width: usize,
+}
+
+impl Reference<'_> {
+    /// The weights of each key and the start (`P`, `[B, Hq, Sq, Skv]`, and the start's share), the output
+    /// (`[B, Hq, Sq, Dv]`) and `log2` of what each row's weights were divided by.
+    #[allow(clippy::type_complexity)]
+    fn forward(&self, q: &[f64], k: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let c = self.call;
+        let group = c.heads / c.kv_heads;
+        let (mut weights, mut out, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+        for (row, head, query) in iproduct(c.batch, c.heads, c.queries) {
+            let logits: Vec<Option<f64>> = (0..c.keys)
+                .map(|key| {
+                    (self.sees)(row, query, key).then(|| {
+                        let dot: f64 = (0..c.width)
+                            .map(|d| {
+                                q[c.at((row, head, c.heads), (query, c.queries), (d, c.width))]
+                                    * k[c.at((row, head / group, c.kv_heads), (key, c.keys), (d, c.width))]
+                            })
+                            .sum();
+                        dot * scale_of(c.width)
+                    })
+                })
+                .collect();
+            let start = (self.initial)(row, head, query);
+            let peak = logits.iter().flatten().chain(start.as_ref().map(|s| &s.0)).fold(f64::NEG_INFINITY, |a, b| a.max(*b));
+            let total: f64 = logits.iter().flatten().map(|l| (l - peak).exp()).sum::<f64>()
+                + start.as_ref().map_or(0.0, |s| s.1 * (s.0 - peak).exp());
+            let mut acc = vec![0.0; c.value_width];
+            if let Some((m, _, values)) = &start {
+                acc.iter_mut().zip(values).for_each(|(a, v)| *a += v * (m - peak).exp());
+            }
+            for (key, logit) in logits.iter().enumerate() {
+                let weight = logit.map_or(0.0, |l| (l - peak).exp() / total);
+                weights.push(weight);
+                for (d, a) in acc.iter_mut().enumerate() {
+                    *a += weight * total
+                        * self.values[c.at((row, head / group, c.kv_heads), (key, c.keys), (d, self.value_heads_width))];
+                }
+            }
+            out.extend(acc.iter().map(|a| if total > 0.0 { a / total } else { 0.0 }));
+            sums.push(total.log2() + peak * std::f64::consts::LOG2_E);
+        }
+        (weights, out, sums)
+    }
+}
+
+fn iproduct(a: usize, b: usize, c: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    (0..a).flat_map(move |i| (0..b).flat_map(move |j| (0..c).map(move |l| (i, j, l))))
+}
+
+/// The factor of a product of heads `width` wide.
+fn scale_of(width: usize) -> f64 {
+    1.0 / (width as f64).sqrt()
+}
+
+/// `len` numbers in multiples of 1/8, which BF16 holds.
+fn filled(len: usize, seed: usize) -> Vec<f32> {
+    (0..len).map(|i| ((i * 37 + i / 64 * 11 + seed) % 23) as f32 / 8.0 - 1.375).collect()
+}
+
+/// `values` of a call laid out `[B, Hq, Sq, W]`, laid out as the call is.
+fn laid(call: Call, values: &[f64], width: usize) -> Vec<f64> {
+    let mut out = vec![0.0; values.len()];
+    for (at, value) in values.iter().enumerate() {
+        let (col, token, head, row) =
+            (at % width, at / width % call.queries, at / width / call.queries % call.heads, at / width / call.queries / call.heads);
+        out[call.at((row, head, call.heads), (token, call.queries), (col, width))] = *value;
+    }
+    out
+}
+
+/// The spans' operands of `call`: each query's `runs` intervals (`[B, Sq, runs]`), ids of queries and keys and packed bits
+/// (`[B, ceil(Skv / 32), Sq]`) where given.
+struct Spans {
+    starts: Vec<i32>,
+    ends: Vec<i32>,
+    query_ids: Vec<i32>,
+    key_ids: Vec<i32>,
+    bits: Vec<i32>,
+}
+
+/// Packed documents, a padded tail and two forms of their bounds: batch row 0 bounds each query to its document's keys up
+/// to it; batch row 1 bounds it to the keys up to it, and its ids keep its documents apart.
+fn documents(call: Call) -> (Spans, impl Fn(usize, usize, usize) -> bool) {
+    let cut = |row: usize| if row == 0 { 70 } else { 100 };
+    let id = move |row: usize, token: usize| -> i32 {
+        if row == 1 && token >= call.queries - 10 { 0 } else if token < cut(row) { 1 } else { 2 }
+    };
+    let mut spans = Spans { starts: vec![], ends: vec![], query_ids: vec![], key_ids: vec![], bits: vec![] };
+    for row in 0..call.batch {
+        for query in 0..call.queries {
+            let (start, end) = match (row, id(row, query)) {
+                (_, 0) => (0, 0),
+                (0, doc) => (if doc == 1 { 0 } else { cut(0) }, query + 1),
+                _ => (0, query + 1),
+            };
+            spans.starts.push(start as i32);
+            spans.ends.push(end as i32);
+            spans.query_ids.push(id(row, query));
+        }
+        spans.key_ids.extend((0..call.keys).map(|key| id(row, key)));
+    }
+    let sees = move |row: usize, query: usize, key: usize| {
+        let doc = id(row, query);
+        doc != 0 && key <= query && id(row, key) == doc
+    };
+    (spans, sees)
+}
+
+/// Two runs, a prefix of 32 keys and the 48 up to the query, of which the bits keep about seven in ten.
+fn selected(call: Call) -> (Spans, impl Fn(usize, usize, usize) -> bool) {
+    let kept = |query: usize, key: usize| (query * 7 + key * 13) % 10 < 7;
+    let runs = |query: usize| [(0, 32), (query.saturating_sub(47), query + 1)];
+    let mut spans = Spans { starts: vec![], ends: vec![], query_ids: vec![], key_ids: vec![], bits: vec![] };
+    let words = call.keys.div_ceil(32);
+    for _ in 0..call.batch {
+        for query in 0..call.queries {
+            for (start, end) in runs(query) {
+                spans.starts.push(start as i32);
+                spans.ends.push(end as i32);
+            }
+        }
+        for word in 0..words {
+            for query in 0..call.queries {
+                let bits = (0..32).filter(|b| word * 32 + b < call.keys && kept(query, word * 32 + b));
+                spans.bits.push(bits.fold(0u32, |w, b| w | 1 << b) as i32);
+            }
+        }
+    }
+    let sees = move |_: usize, query: usize, key: usize| {
+        runs(query).iter().any(|&(start, end)| start <= key && key < end) && kept(query, key)
+    };
+    (spans, sees)
+}
+
+/// A forward or backward of `call` with `surface` on a tile of `target_sm`: on a Blackwell forward, a CTA of 128 rows or
+/// a `pair` of them.
+fn surface_kernel(
+    target_sm: TargetSm,
+    direction: AttentionDirection,
+    call: Call,
+    surface: AttentionSurface,
+    pair: bool,
+) -> GeneratedKernel {
+    let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
+    let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
+        (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
+        (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
+        _ => [64, 64, 1, 2],
+    };
+    emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "surface".into(),
+        target_sm,
+        direction,
+        dtype: MmaDType::Bf16,
+        block_q,
+        block_kv,
+        head_dim: call.width as u32,
+        value_dim: call.value_width as u32,
+        stages,
+        cluster_ctas,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: cluster_ctas == 2,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap: false,
+        gqa_ratio: (call.heads / call.kv_heads) as u32,
+        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, call.width as u32),
+        surface: AttentionSurface { heads: call.heads as u32, ..surface },
+    })
+    .unwrap()
+}
+
+/// Uploads the spans' operands that `spans` states.
+fn span_operands(gpu: &Gpu, stream: &mut Stream, call: Call, spans: KeySpans, operands: &Spans) -> Vec<Tensor> {
+    let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| {
+        gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap()
+    };
+    let bounds: &[usize] = if spans.runs == 1 { &[call.batch, call.queries] } else { &[call.batch, call.queries, spans.runs as usize] };
+    let mut tensors = vec![i32s(stream, bounds, &operands.starts), i32s(stream, bounds, &operands.ends)];
+    if spans.ids {
+        tensors.push(i32s(stream, &[call.batch, call.queries], &operands.query_ids));
+        tensors.push(i32s(stream, &[call.batch, call.keys], &operands.key_ids));
+    }
+    if spans.bits {
+        tensors.push(i32s(stream, &[call.batch, call.keys.div_ceil(32), call.queries], &operands.bits));
+    }
+    tensors
+}
+
+/// Heads of tokens laid out `[B, S, H, D]`, packed documents with their ids, sinks a head, values half as wide as the keys
+/// and a gate on the output; then `[BH, S, D]` with two runs and packed bits, values the keys' leading columns and a
+/// carried state: every form a call states beside its tiles, forward and back, against 64-bit arithmetic.
+#[test]
+fn attention_takes_its_whole_surface() {
+    let (gpu, mut stream, target_sm) = device();
+    let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
+    let group = call.heads / call.kv_heads;
+    let scale = Scalar::F32((scale_of(call.width) * std::f64::consts::LOG2_E) as f32);
+    for layout in [AttentionLayout::Bshd, AttentionLayout::Bhsd] {
+        let call = Call { layout, ..call };
+        let bshd = layout == AttentionLayout::Bshd;
+        // Packed documents with sinks and a gate on `[B, S, H, D]`; two runs of selected keys over values in the keys
+        // with a carried state on `[BH, S, D]`.
+        let (spans_form, operands, sees): (KeySpans, Spans, Box<dyn Fn(usize, usize, usize) -> bool>) = if bshd {
+            let (operands, sees) = documents(call);
+            (KeySpans { runs: 1, ids: true, bits: false }, operands, Box::new(sees))
+        } else {
+            let (operands, sees) = selected(call);
+            (KeySpans { runs: 2, ids: false, bits: true }, operands, Box::new(sees))
+        };
+        let values_in_key = !bshd;
+        let q_host = filled(call.batch * call.heads * call.queries * call.width, 1);
+        let k_host = filled(call.batch * call.kv_heads * call.keys * call.width, 2);
+        let v_host = filled(call.batch * call.kv_heads * call.keys * call.value_width, 5);
+        let upload_at = |stream: &mut Stream, heads: usize, tokens: usize, width: usize, values: &[f32]| {
+            upload(&gpu, stream, &call.dims(heads, tokens, width), values)
+        };
+        let q = upload_at(&mut stream, call.heads, call.queries, call.width, &q_host);
+        let k = upload_at(&mut stream, call.kv_heads, call.keys, call.width, &k_host);
+        let v = upload_at(&mut stream, call.kv_heads, call.keys, call.value_width, &v_host);
+        let (q_wide, k_wide) = (wide(&q_host), wide(&k_host));
+        let (values_wide, value_heads_width) = if values_in_key { (k_wide.clone(), call.width) } else { (wide(&v_host), call.value_width) };
+        let sinks = [-1.0f32, 0.5, 2.0, -0.25];
+        let carried_m: Vec<f32> = (0..call.batch * call.heads * call.queries).map(|i| (i % 5) as f32 * 0.25 - 0.5).collect();
+        let carried_l: Vec<f32> = (0..carried_m.len()).map(|i| 0.5 + (i % 3) as f32 * 0.5).collect();
+        let carried_acc = filled(carried_m.len() * call.value_width, 9);
+        let initial = |row: usize, head: usize, query: usize| -> Option<(f64, f64, Vec<f64>)> {
+            if bshd {
+                Some((f64::from(sinks[head]), 1.0, vec![0.0; call.value_width]))
+            } else {
+                let at = (row * call.heads + head) * call.queries + query;
+                let acc = (0..call.value_width).map(|d| f64::from(carried_acc[at * call.value_width + d])).collect();
+                Some((f64::from(carried_m[at]), f64::from(carried_l[at]), acc))
+            }
+        };
+        let reference = Reference { call, sees: &sees, initial: &initial, values: &values_wide, value_heads_width };
+        let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
+
+        // Forward.
+        let gate_host = filled(call.batch * call.heads * call.queries * call.value_width, 3);
+        let surface = AttentionSurface {
+            layout,
+            spans: Some(spans_form),
+            initial: Some(if bshd { InitialState::Sinks { per_query: false } } else { InitialState::Carried { values: true } }),
+            gate: bshd.then_some(OutputGate { activation: GateActivation::Sigmoid, per_channel: true, dtype: ReductionIoDType::Bf16 }),
+            values_in_key,
+            accurate: !bshd,
+            ..AttentionSurface::default()
+        };
+        let forward = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, call, surface, !bshd));
+        let mut args = vec![q.clone(), k.clone()];
+        if !values_in_key {
+            args.push(v.clone());
+        }
+        args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        let f32s = |stream: &mut Stream, dims: &[u64], values: &[f32]| gpu.from_host(stream, BufferDType::F32, dims, values).unwrap();
+        if bshd {
+            args.push(f32s(&mut stream, &sizes(&[call.heads]), &sinks));
+            args.push(upload_at(&mut stream, call.heads, call.queries, call.value_width, &gate_host));
+        } else {
+            let acc = laid(call, &wide(&carried_acc), call.value_width);
+            let acc: Vec<f32> = acc.iter().map(|x| *x as f32).collect();
+            args.push(f32s(&mut stream, &call.stats(), &carried_m));
+            args.push(f32s(&mut stream, &call.stats(), &carried_l));
+            args.push(f32s(&mut stream, &call.dims(call.heads, call.queries, call.value_width), &acc));
+        }
+        let output = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.heads, call.queries, call.value_width)).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let arg_refs: Vec<&Tensor> = args.iter().collect();
+        stream.run(forward.launch(&arg_refs, &[&output, &lse], &[scale]).unwrap()).unwrap();
+        let gated: Vec<f64> = if bshd {
+            // The gate lies as the output does.
+            let out = laid(call, &out, call.value_width);
+            out.iter().zip(wide(&gate_host)).map(|(o, g)| o / (1.0 + (-g).exp())).collect()
+        } else {
+            laid(call, &out, call.value_width)
+        };
+        let what = format!("{layout:?} forward");
+        assert_near(&format!("{what} outputs"), &values(&mut stream, &output), &gated, 0.01);
+        assert_near(&format!("{what} sums"), &values(&mut stream, &lse), &sums, 1e-4);
+
+        // Backward, from the forward's statistics: of every operand on `[B, S, H, D]`, of the queries alone on `[BH, S, D]`.
+        let cotangent_host = filled(call.batch * call.heads * call.queries * call.value_width, 7);
+        let cotangent = wide(&cotangent_host);
+        let by_head = |laid_out: &[f64], width: usize| -> Vec<f64> {
+            let mut out = vec![0.0; laid_out.len()];
+            for (row, head, token) in iproduct(call.batch, call.heads, call.queries) {
+                for d in 0..width {
+                    out[((row * call.heads + head) * call.queries + token) * width + d] =
+                        laid_out[call.at((row, head, call.heads), (token, call.queries), (d, width))];
+                }
+            }
+            out
+        };
+        let dout = by_head(&cotangent, call.value_width);
+        // `D` of each row, its output (with the start's share) against the cotangent.
+        let along: Vec<f64> = out.chunks(call.value_width).zip(dout.chunks(call.value_width))
+            .map(|(o, c)| o.iter().zip(c).map(|(o, c)| o * c).sum()).collect();
+        let (mut dq, mut dk, mut dv) = (
+            vec![0.0; q_wide.len()],
+            vec![0.0; k_wide.len()],
+            vec![0.0; call.batch * call.kv_heads * call.keys * call.value_width],
+        );
+        for (at, (row, head, query)) in iproduct(call.batch, call.heads, call.queries).enumerate() {
+            for key in 0..call.keys {
+                let p = weights[at * call.keys + key];
+                if p == 0.0 {
+                    continue;
+                }
+                let kv = (row, head / group, call.kv_heads);
+                let dp: f64 = (0..call.value_width)
+                    .map(|d| dout[at * call.value_width + d] * values_wide[call.at(kv, (key, call.keys), (d, value_heads_width))])
+                    .sum();
+                let ds = p * (dp - along[at]) * scale_of(call.width);
+                for d in 0..call.width {
+                    dq[call.at((row, head, call.heads), (query, call.queries), (d, call.width))] +=
+                        ds * k_wide[call.at(kv, (key, call.keys), (d, call.width))];
+                    dk[call.at(kv, (key, call.keys), (d, call.width))] +=
+                        ds * q_wide[call.at((row, head, call.heads), (query, call.queries), (d, call.width))];
+                }
+                for d in 0..call.value_width {
+                    dv[call.at(kv, (key, call.keys), (d, call.value_width))] += p * dout[at * call.value_width + d];
+                }
+            }
+        }
+        let surface = AttentionSurface {
+            layout,
+            spans: Some(spans_form),
+            values_in_key,
+            dq_only: !bshd,
+            ..AttentionSurface::default()
+        };
+        let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, surface, false));
+        let d_out = upload_at(&mut stream, call.heads, call.queries, call.value_width, &cotangent_host);
+        let along: Vec<f32> = along.iter().map(|x| *x as f32).collect();
+        let along = f32s(&mut stream, &call.stats(), &along);
+        let zeros = |stream: &mut Stream, heads: usize, tokens: usize, width: usize| {
+            gpu.zeros(stream, BufferDType::F32, &call.dims(heads, tokens, width)).unwrap()
+        };
+        let dq_got = zeros(&mut stream, call.heads, call.queries, call.width);
+        let mut args = vec![q.clone(), k.clone()];
+        if !values_in_key {
+            args.push(v.clone());
+        }
+        args.extend([d_out, lse, along, dq_got.clone()]);
+        args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        let arg_refs: Vec<&Tensor> = args.iter().collect();
+        let what = format!("{layout:?} backward");
+        if bshd {
+            let dk_got = zeros(&mut stream, call.kv_heads, call.keys, call.width);
+            let dv_got = zeros(&mut stream, call.kv_heads, call.keys, call.value_width);
+            stream.run(back.launch(&arg_refs, &[&dq_got, &dk_got, &dv_got], &[scale]).unwrap()).unwrap();
+            assert_near(&format!("{what} dk"), &values(&mut stream, &dk_got), &dk, 0.02);
+            assert_near(&format!("{what} dv"), &values(&mut stream, &dv_got), &dv, 0.02);
+        } else {
+            stream.run(back.launch(&arg_refs, &[&dq_got], &[scale]).unwrap()).unwrap();
+        }
+        assert_near(&format!("{what} dq"), &values(&mut stream, &dq_got), &dq, 0.02);
     }
 }

@@ -350,8 +350,11 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
         let copied = exp.data_type.inner_box_bytes(exp.box_dim[0]).unwrap_or(0);
         // A tensor map strides rows in multiples of what its address has to be one of.
         refine(inner, 8 * exp.interleave.required_addr_alignment() / bits, Some(copied * 8 / bits), false);
-        if last > 0 {
-            refine(DimRef { dim: last - 1, ..inner }, 1, Some(exp.box_dim[1].into()), false);
+        // Each outer dimension the box takes more than one of: rows, past any head of `[B, S, H, D]` it takes one of.
+        for outer in 1..=last {
+            if exp.box_dim[outer] > 1 {
+                refine(DimRef { dim: last - outer, ..inner }, 1, Some(exp.box_dim[outer].into()), false);
+            }
         }
     }
     free
