@@ -72,7 +72,7 @@ use crate::codegen::legalize::{
     isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
-    check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms, emit_tma_swizzle, target_supports_tma,
+    check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_swizzle, target_supports_tma, TileRows,
     tma_atom_bytes, tma_atom_subtile_offset,
 };
 
@@ -1215,7 +1215,7 @@ fn emit_chunk_tma(
     let bytes = keys + values.map_or(0, |(rows, cols)| tile_bytes(rows, cols));
     body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {bytes};"));
     body.push(format!("mul.lo.u32 %r_load_row, {chunk}, {};", spec.chunk_size));
-    emit_tma_3d_atoms(
+    emit_tma_tile_atoms(
         body,
         spec.dtype,
         spec.swizzle,
@@ -1223,14 +1223,13 @@ fn emit_chunk_tma(
         spec.chunk_size,
         "%r_sbase",
         "%rd_tmap_k",
-        "%r_load_row",
-        "%r_bh",
+        TileRows::Heads { row: "%r_load_row", bh: "%r_bh" },
         "%r_bar",
     );
     if let Some((rows, cols)) = values {
         body.push(format!("add.u32 %r_load_v, %r_sbase, {keys};"));
         body.push(format!("mul.lo.u32 %r_load_row, {chunk}, {rows};"));
-        emit_tma_3d_atoms(
+        emit_tma_tile_atoms(
             body,
             spec.dtype,
             spec.v_swizzle(family),
@@ -1238,8 +1237,7 @@ fn emit_chunk_tma(
             rows,
             "%r_load_v",
             "%rd_tmap_v",
-            "%r_load_row",
-            "%r_bh",
+            TileRows::Heads { row: "%r_load_row", bh: "%r_bh" },
             "%r_bar",
         );
     }
@@ -2026,7 +2024,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         format!("add.u32 %r_v_addr, %r_k_addr, {k_tile_bytes};"),
         format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"),
     ]);
-    emit_tma_3d_atoms(
+    emit_tma_tile_atoms(
         &mut body,
         spec.dtype,
         spec.swizzle,
@@ -2034,8 +2032,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         spec.chunk_size,
         "%r_k_addr",
         "%rd_tmap_k",
-        "%r_chunk_row",
-        "%r_bh",
+        TileRows::Heads { row: "%r_chunk_row", bh: "%r_bh" },
         "%r_bar",
     );
     if loads_b {
@@ -2045,7 +2042,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         } else {
             "%r_chunk_row"
         };
-        emit_tma_3d_atoms(
+        emit_tma_tile_atoms(
             &mut body,
             spec.dtype,
             v_swz,
@@ -2053,8 +2050,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             b_rows,
             "%r_v_addr",
             "%rd_tmap_v",
-            b_row_coord,
-            "%r_bh",
+            TileRows::Heads { row: b_row_coord, bh: "%r_bh" },
             "%r_bar",
         );
     }

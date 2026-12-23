@@ -120,6 +120,20 @@ pub fn derive_expected_tma_spec(
     })
 }
 
+/// The map of a head's rows of `[B, S, H, D]` (rank 4): `rows` tokens of one head, `inner_box` wide, which lands in shared
+/// memory as the box of `[BH, S, D]` does (`derive_expected_tma_spec`).
+pub fn derive_expected_head_tma_spec(
+    param_index: u8,
+    rows: u32,
+    inner_box: u32,
+    mma_dtype: MmaDType,
+    swizzle: SwizzleMode,
+) -> Result<FormalTmaExpectation, String> {
+    let rows_of_heads = derive_expected_tma_spec(param_index, 3, rows, inner_box, mma_dtype, swizzle)?;
+    let [inner, rows, ..] = rows_of_heads.box_dim;
+    Ok(FormalTmaExpectation { rank: 4, box_dim: [inner, 1, rows, 1, 1], ..rows_of_heads })
+}
+
 #[inline]
 pub const fn dtype_bit(dt: BufferDType) -> u16 {
     1u16 << (dt as u8)
