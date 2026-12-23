@@ -6171,6 +6171,7 @@ mod kani_proofs {
             && spec.block_q == 256
             && spec.block_kv == 64
             && spec.head_dim == 128
+            && spec.value_dim == 128
             && spec.stages == 2
             && spec.cluster_ctas == 2
             && !spec.allow_nonportable_cluster
@@ -6185,6 +6186,7 @@ mod kani_proofs {
             && spec.block_q == 128
             && spec.block_kv == 64
             && spec.head_dim == 128
+            && spec.value_dim == 128
             && spec.stages == 2
             && spec.cluster_ctas == 1
             && !spec.allow_nonportable_cluster
