@@ -4292,23 +4292,23 @@ private theorem gemv_rows_hold_spec (req : codegen.gemm.plan.GemmPlanRequest) (r
       have : rows = 1#u32 := by simpa using h1
       rw [this]; rfl
     simp only [Bool.false_eq_true, ↓reduceIte]
-    split_ifs <;> simp only [WP.spec_ok] <;> first | (intro _; omega) | omega
+    split_ifs <;> simp only [WP.spec_ok] <;> intro _ <;> omega
   · simp only [↓reduceIte]
     cases h16 : (rows != 16#u32)
     · have hv : rows.val = 16 := by
         have : rows = 16#u32 := by simpa using h16
         rw [this]; rfl
       simp only [Bool.false_eq_true, ↓reduceIte]
-      split_ifs <;> simp only [WP.spec_ok] <;> first | (intro _; omega) | omega
+      split_ifs <;> simp only [WP.spec_ok] <;> intro _ <;> omega
     · simp only [↓reduceIte]
       cases h32 : (rows != 32#u32)
       · have hv : rows.val = 32 := by
           have : rows = 32#u32 := by simpa using h32
           rw [this]; rfl
         simp only [Bool.false_eq_true, ↓reduceIte]
-        split_ifs <;> simp only [WP.spec_ok] <;> first | (intro _; omega) | omega
+        split_ifs <;> simp only [WP.spec_ok] <;> intro _ <;> omega
       · simp only [↓reduceIte, WP.spec_ok]
-        first | (intro h; cases h) | trivial
+        intro h; cases h
 
 /-- A vector product's block is 16 columns on the FMA lanes, 32 or 64 on the tensor cores. -/
 @[step]
@@ -4353,15 +4353,17 @@ private theorem gemv_registers_spec (rows block_k : Std.U32) (paired : Bool)
     step as ⟨fragments, hfr⟩
     have hruns4 : runs.val ≤ 4 := by omega
     have hfr2 : fragments.val ≤ 2 := by omega
-    step as ⟨i, hi⟩
-    step as ⟨i1, hi1⟩
-    step as ⟨i2, hi2⟩
-    step as ⟨i3, hi3⟩
-    step as ⟨i4, hi4⟩
-    step as ⟨i5, hi5⟩
-    step as ⟨i6, hi6⟩
-    step as ⟨i7, hi7⟩
-    step as ⟨r, hr⟩
+    step with U32.mul_spec as ⟨i, hi⟩
+    step with U32.add_spec as ⟨i1, hi1⟩
+    step with U32.mul_spec as ⟨i2, hi2⟩
+    have hi2_le : i2.val ≤ 32 := by omega
+    step with U32.mul_spec as ⟨i3, hi3⟩
+    have hi3_le : i3.val ≤ 128 := by rw [hi3]; exact Nat.mul_le_mul hi2_le hruns4
+    step with U32.add_spec as ⟨i4, hi4⟩
+    step with U32.mul_spec as ⟨i5, hi5⟩
+    step with U32.add_spec as ⟨i6, hi6⟩
+    step with U32.add_spec as ⟨i7, hi7⟩
+    step with U32.add_spec as ⟨r, hr⟩
     omega
 
 /-- Blocks a multiprocessor holds at once, at least one, of threads and registers above none. -/
@@ -4410,7 +4412,7 @@ private theorem plan_splitk_gemv_spec
       step as ⟨q, hq⟩
       omega
   intro out_n hout_n_pos
-  step as ⟨_, _⟩
+  step as ⟨_⟩
   apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
   · split_ifs <;> simp only [WP.spec_ok]
   intro block_k _
@@ -4444,18 +4446,18 @@ private theorem plan_splitk_gemv_spec
   have htpbhw : threads_per_block.val ≤ facts.max_threads_per_block.val := by scalar_tac
   have hm32 : req.m.val ≤ U32.max := by scalar_tac
   have hk32 : req.k.val ≤ U32.max := by scalar_tac
-  step as ⟨rows, _⟩
+  step as ⟨rows⟩
   step as ⟨holds, hholds⟩
   cases holds
-  · simp only [Bool.false_eq_true, ↓reduceIte, Bool.not_false, WP.spec_ok]
-  simp only [↓reduceIte, Bool.not_true, Bool.false_eq_true]
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
   have hrows : rows.val = 1 ∨ rows.val = 16 ∨ rows.val = 32 := hholds rfl
   have hrows0 : rows.val ≠ 0 := by omega
-  step as ⟨tile_n, htn⟩
+  step as ⟨tile_n, htn1, htn2⟩
   have htn16 : 16 ≤ tile_n.val := by
     by_cases h1 : rows.val = 1
-    · rw [htn.1 h1]
-    · rcases htn.2 h1 with h | h <;> omega
+    · rw [htn1 h1]
+    · rcases htn2 h1 with h | h <;> omega
   step as ⟨i, hi⟩
   step as ⟨i1, hi1⟩
   have hi1_hi : i1.val < 2 ^ 28 := by
@@ -4522,9 +4524,9 @@ private theorem plan_splitk_gemv_spec
   have hshape : (rows.val = 1 ∧ tile_n.val = 16) ∨
       ((rows.val = 16 ∨ rows.val = 32) ∧ (tile_n.val = 32 ∨ tile_n.val = 64)) := by
     rcases hrows with h | h | h
-    · exact Or.inl ⟨h, htn.1 h⟩
-    · exact Or.inr ⟨Or.inl h, htn.2 (by omega)⟩
-    · exact Or.inr ⟨Or.inr h, htn.2 (by omega)⟩
+    · exact Or.inl ⟨h, htn1 h⟩
+    · exact Or.inr ⟨Or.inl h, htn2 (by omega)⟩
+    · exact Or.inr ⟨Or.inr h, htn2 (by omega)⟩
   simp only [GemmPlanOk]
   exact ⟨trivial, by omega, fun h => absurd ⟨h.1, h.2.1⟩ hns,
     fun h => absurd h.1 hngm, by omega, by omega,
