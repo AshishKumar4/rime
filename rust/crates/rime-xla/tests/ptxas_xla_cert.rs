@@ -99,6 +99,7 @@ struct CertCase {
     expect_tma: usize,
     expect_pdl: bool,
     expect_aliases: Vec<OutputAlias>,
+    /// Every launch's bindings, in launch order.
     expect_bindings: Vec<KernelArgBinding>,
 }
 
@@ -226,33 +227,30 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
     };
 
-    if compiled.launches.len() != 1 {
-        failures.push(format!(
-            "{}: expected 1 launch, got {}",
-            case.label,
-            compiled.launches.len()
-        ));
-        return;
-    }
-    let launch = &compiled.launches[0];
-    let CompiledKernelPayload::Cubin(ref cubin) = launch.payload else {
-        failures.push(format!("{}: expected CUBIN payload, got PTX", case.label));
+    let Some(launch) = compiled.launches.first() else {
+        failures.push(format!("{}: compiled no launch", case.label));
         return;
     };
-    if !cubin.starts_with(b"\x7fELF") {
-        failures.push(format!("{}: CUBIN missing ELF magic header", case.label));
-        return;
-    }
-    let Some(metrics) = launch.metrics else {
-        failures.push(format!("{}: CUBIN missing KernelMetrics", case.label));
-        return;
-    };
-    if metrics.registers == 0 || metrics.frame_bytes != 0 {
-        failures.push(format!(
-            "{}: invalid metrics regs={} frame_bytes={}",
-            case.label, metrics.registers, metrics.frame_bytes
-        ));
-        return;
+    for (index, each) in compiled.launches.iter().enumerate() {
+        let CompiledKernelPayload::Cubin(ref cubin) = each.payload else {
+            failures.push(format!("{}: launch {index} expected CUBIN payload, got PTX", case.label));
+            return;
+        };
+        if !cubin.starts_with(b"\x7fELF") {
+            failures.push(format!("{}: launch {index} CUBIN missing ELF magic header", case.label));
+            return;
+        }
+        let Some(metrics) = each.metrics else {
+            failures.push(format!("{}: launch {index} CUBIN missing KernelMetrics", case.label));
+            return;
+        };
+        if metrics.registers == 0 || metrics.frame_bytes != 0 {
+            failures.push(format!(
+                "{}: launch {index} invalid metrics regs={} frame_bytes={}",
+                case.label, metrics.registers, metrics.frame_bytes
+            ));
+            return;
+        }
     }
     if launch.tma_descriptors.len() != case.expect_tma {
         failures.push(format!(
@@ -270,10 +268,12 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         ));
         return;
     }
-    if launch.arg_bindings != case.expect_bindings {
+    let bindings: Vec<KernelArgBinding> =
+        compiled.launches.iter().flat_map(|each| each.arg_bindings.iter().cloned()).collect();
+    if bindings != case.expect_bindings {
         failures.push(format!(
             "{}: arg_bindings {:?} != expected {:?}",
-            case.label, launch.arg_bindings, case.expect_bindings
+            case.label, bindings, case.expect_bindings
         ));
         return;
     }
@@ -1811,7 +1811,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
         },
         CertCase {
-            label: "conv1d_bwd_b300_w24_stream_dsout",
+            label: "conv1d_bwd_b300_w24_dsout",
             composite: COMPOSITE_DEPTHWISE_CONV1D_BWD,
             target: b300,
             operands: vec![
@@ -1838,6 +1838,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_tma: 0,
             expect_pdl: false,
             expect_aliases: Vec::new(),
+            // The walk to `dx` and `dstate_in`, then the sums to `dw` and `db`, through one scratch.
             expect_bindings: vec![
                 Operand(0),
                 Operand(1),
@@ -1846,12 +1847,232 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(4),
                 Operand(5),
                 Res(0),
-                Res(1),
-                Res(2),
                 Res(3),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
                 ScalarU32(2),
                 ScalarU32(64),
                 ScalarU32(256),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                Res(1),
+                Res(2),
+            ],
+        },
+        // Row 19648: a packed conv's plans at the lab's shapes, spill-free: Qwen4's per-layer embedding's ten
+        // taps over 8192 channels, and a delta rule's four over 4096 in its normalized pieces.
+        CertCase {
+            label: "conv1d_fwd_b300_w10_c8192_packed",
+            composite: COMPOSITE_DEPTHWISE_CONV1D_FWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 8192]),
+                tensor(Dtype::F32, &[8192, 10]),
+                tensor(Dtype::F32, &[8192]),
+                tensor(Dtype::S32, &[1, 4096]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[1, 4096, 8192])],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(1),
+                ScalarU32(4096),
+                ScalarU32(8192),
+            ],
+        },
+        CertCase {
+            label: "conv1d_bwd_b300_w10_c8192_packed",
+            composite: COMPOSITE_DEPTHWISE_CONV1D_BWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 8192]),
+                tensor(Dtype::F32, &[8192, 10]),
+                tensor(Dtype::Bf16, &[1, 4096, 8192]),
+                tensor(Dtype::F32, &[8192]),
+                tensor(Dtype::S32, &[1, 4096]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 4096, 8192]),
+                tensor(Dtype::F32, &[8192, 10]),
+                tensor(Dtype::F32, &[8192]),
+            ],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Res(0),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                ScalarU32(1),
+                ScalarU32(4096),
+                ScalarU32(8192),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                Res(1),
+                Res(2),
+            ],
+        },
+        CertCase {
+            label: "conv1d_fwd_b300_w4_c4096_packed_pieces",
+            composite: COMPOSITE_DEPTHWISE_CONV1D_FWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 4096]),
+                tensor(Dtype::F32, &[4096, 4]),
+                tensor(Dtype::F32, &[4096]),
+                tensor(Dtype::S32, &[1, 4096]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 1024]),
+                tensor(Dtype::Bf16, &[1, 4096, 1024]),
+                tensor(Dtype::Bf16, &[1, 4096, 2048]),
+            ],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+                ("piece_heads".into(), AttrValue::I64List(vec![128, 128, 0])),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(1),
+                ScalarU32(4096),
+                ScalarU32(4096),
+            ],
+        },
+        CertCase {
+            label: "conv1d_bwd_b300_w4_c4096_packed_pieces",
+            composite: COMPOSITE_DEPTHWISE_CONV1D_BWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 4096]),
+                tensor(Dtype::F32, &[4096, 4]),
+                tensor(Dtype::Bf16, &[1, 4096, 1024]),
+                tensor(Dtype::Bf16, &[1, 4096, 1024]),
+                tensor(Dtype::Bf16, &[1, 4096, 2048]),
+                tensor(Dtype::F32, &[4096]),
+                tensor(Dtype::S32, &[1, 4096]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 4096, 4096]),
+                tensor(Dtype::F32, &[4096, 4]),
+                tensor(Dtype::F32, &[4096]),
+            ],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+                ("piece_heads".into(), AttrValue::I64List(vec![128, 128, 0])),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Res(0),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                ScalarU32(1),
+                ScalarU32(4096),
+                ScalarU32(4096),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                Res(1),
+                Res(2),
+            ],
+        },
+        CertCase {
+            // A filter of 48 taps, past a thread's registers, streams (`emit_streamed_backward`): normalized
+            // query and key pieces, fp32 values, packed documents and a valid mask, compensated sums.
+            label: "conv1d_bwd_b300_w48_streamed_pieces",
+            composite: COMPOSITE_DEPTHWISE_CONV1D_BWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 512, 512]),
+                tensor(Dtype::F32, &[512, 48]),
+                tensor(Dtype::Bf16, &[2, 512, 128]),
+                tensor(Dtype::Bf16, &[2, 512, 128]),
+                tensor(Dtype::F32, &[2, 512, 256]),
+                tensor(Dtype::F32, &[512]),
+                tensor(Dtype::Bf16, &[2, 47, 512]),
+                tensor(Dtype::Bf16, &[2, 47, 512]),
+                tensor(Dtype::S32, &[2, 512]),
+                tensor(Dtype::S32, &[2, 512]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[2, 512, 512]),
+                tensor(Dtype::F32, &[512, 48]),
+                tensor(Dtype::F32, &[512]),
+                tensor(Dtype::F32, &[2, 47, 512]),
+            ],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_state_in".into(), AttrValue::Bool(true)),
+                ("has_state_out".into(), AttrValue::Bool(true)),
+                ("has_valid".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+                ("piece_heads".into(), AttrValue::I64List(vec![64, 64, 0])),
+                ("accurate".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Operand(7),
+                Operand(8),
+                Operand(9),
+                Res(0),
+                Res(3),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                ScalarU32(2),
+                ScalarU32(512),
+                ScalarU32(512),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                Res(1),
+                Res(2),
             ],
         },
         CertCase {
@@ -1882,6 +2103,52 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(4),
                 Operand(3),
             ],
+        },
+        // Row 19648: the gated delta rule's chunked plans at a lab shape (128-wide keys and values, 64-token
+        // chunks, 32 rows of heads over 4,096 tokens) as the plan chooses them, spill-free.
+        CertCase {
+            label: "rec_inter_state_b300_gdn_lab",
+            composite: COMPOSITE_RECURRENCE,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 4096, 128]),
+                tensor(Dtype::Bf16, &[32, 4096, 128]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+            ],
+            results: vec![tensor(Dtype::F32, &[32, 64, 128, 128])],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(64), Operand(3)],
+        },
+        CertCase {
+            label: "rec_chunk_output_b300_gdn_lab",
+            composite: COMPOSITE_RECURRENCE,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 4096, 128]),
+                tensor(Dtype::Bf16, &[32, 8192, 128]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+                tensor(Dtype::F32, &[32, 64, 64]),
+            ],
+            results: vec![tensor(Dtype::F32, &[32, 64, 64, 128])],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("chunk_output".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(64), Operand(3)],
         },
         // 30-34. Stage 5.2 multi-hop fused GEMM / GroupedGmm epilogue C ABI certs on B300.
         CertCase {

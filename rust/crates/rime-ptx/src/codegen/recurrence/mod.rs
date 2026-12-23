@@ -3469,15 +3469,20 @@ mod tests {
             .unwrap();
             assert_eq!(cf.formal_abi.ret_specs.len(), 2);
 
-            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
-                    has_state_out: false,
-                    uses_pdl: pdl,
-                    ..conv_base
-                }))
-            .unwrap();
-            assert_eq!(cb.formal_abi.ret_specs.len(), 4); // dx, dw, dbias, d_state_in
-            assert!(!cb.ptx_text.contains("red.global"), "conv1d_bwd must be zero-atomic");
+            let cb_spec = DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                has_state_out: false,
+                uses_pdl: pdl,
+                ..conv_base
+            });
+            let cb = emit_depthwise_conv1d_bwd_ptx(cb_spec.clone()).unwrap();
+            assert_eq!(cb.formal_abi.ret_specs.len(), 2); // dx, d_state_in
+            let cb_sums =
+                conv1d::emit_depthwise_conv1d_bwd_sums_ptx_with_facts(cb_spec, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
+            assert_eq!(cb_sums.formal_abi.ret_specs.len(), 2); // dw, dbias
+            for kernel in [&cb, &cb_sums] {
+                assert!(!kernel.ptx_text.contains("red.global"), "conv1d_bwd must be zero-atomic");
+            }
         }
     }
 
@@ -3915,11 +3920,10 @@ mod tests {
         //    (a) Exact boundary-state cotangent witness (`W=4, T=2, dy=0, d_final_state=[1,2,3]` ->
         //        `d_state_in=[0,0,1], dx=[2,3]`), and
         //    (b) Finite-difference verification of `(dx, dw, dbias, d_state_in)` with BOTH nonzero
-        //        `dy` and nonzero `d_final_state` across BOTH the short-tap register-shift path
-        //        (`W=4`, `T=2 < 3` and `T=5 > 3`) AND the long-tap streaming loop (`W=31`,
-        //        `T=5 < 30` and `T=35 > 30`)!
+        //        `dy` and nonzero `d_final_state` across BOTH the held walk (`W=4`, `T=2 < 3` and
+        //        `T=5 > 3`) AND the streamed walk (`W=31`, `T=5 < 30` and `T=35 > 30`).
         {
-            let bwd_only_sout = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, RecurrencePlanRequest {
+            let bwd_only_sout = DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
                     dtype: MmaDType::Tf32,
                     decay: DecayKind::None,
@@ -3939,39 +3943,20 @@ mod tests {
                     uses_pdl: false,
                     requested_chunk_size: 0,
                     requested_value_block: 0,
-                }))
-            .unwrap();
-            let res_b = run_ptx_grid(
-                &bwd_only_sout.ptx_text,
-                [1, 1],
-                bwd_only_sout.threads_per_block,
-                0,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_dy", ParamVal::Buf(2)),
-                    ("p_state_in", ParamVal::Buf(3)),
-                    ("p_dstate_out", ParamVal::Buf(4)),
-                    ("p_dx", ParamVal::Buf(5)),
-                    ("p_dw", ParamVal::Buf(6)),
-                    ("p_dstate_in", ParamVal::Buf(7)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq", ParamVal::U32(2)),
-                    ("p_channels", ParamVal::U32(1)),
-                ],
+                });
+            let (boundary, _) = conv1d::run_conv_backward(
+                &bwd_only_sout,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap(),
                 vec![
-                    f32_bytes(&[4.0, 5.0]),
-                    f32_bytes(&[0.5, -0.25, 0.75, 1.0]),
-                    f32_bytes(&[0.0, 0.0]),
-                    f32_bytes(&[1.0, 2.0, 3.0]),
-                    f32_bytes(&[1.0, 2.0, 3.0]),
-                    vec![0u8; 2 * 4],
-                    vec![0u8; 4 * 4],
-                    vec![0u8; 3 * 4],
+                    ("p_x", f32_bytes(&[4.0, 5.0])),
+                    ("p_w", f32_bytes(&[0.5, -0.25, 0.75, 1.0])),
+                    ("p_dy0", f32_bytes(&[0.0, 0.0])),
+                    ("p_state_in", f32_bytes(&[1.0, 2.0, 3.0])),
+                    ("p_dstate_out", f32_bytes(&[1.0, 2.0, 3.0])),
                 ],
             );
-            assert_eq!(read_f32s(&res_b.buffers[5]), vec![2.0, 3.0]);
-            assert_eq!(read_f32s(&res_b.buffers[7]), vec![0.0, 0.0, 1.0]);
+            assert_eq!(boundary[0], vec![2.0, 3.0]);
+            assert_eq!(boundary[1], vec![0.0, 0.0, 1.0]);
         }
 
         for (w_len, seq_t, b_dim, c_dim) in [
@@ -4012,12 +3997,11 @@ mod tests {
             };
             let cf_k = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, conv_req))
             .unwrap();
-            let cb_k = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
-                    has_state_out: true,
-                    ..conv_req
-                }))
-            .unwrap();
+            let cb_k = DepthwiseConv1dSpec::whole(TargetSm::Sm100a, ReductionIoDType::F32, RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                has_state_out: true,
+                ..conv_req
+            });
 
             let cx_in: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.31).sin()).collect();
             let cdy: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.57).cos() * 0.7).collect();
@@ -4097,43 +4081,19 @@ mod tests {
                 assert!(((g as f64) - r).abs() < 1e-6, "conv W={w_len} T={seq_t} sout[{i}]={g}, ref={r}");
             }
 
-            let cb_res = run_ptx_grid(
-                &cb_k.ptx_text,
-                [1, 1],
-                cb_k.threads_per_block,
-                0,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_dy", ParamVal::Buf(2)),
-                    ("p_bias", ParamVal::Buf(3)),
-                    ("p_state_in", ParamVal::Buf(4)),
-                    ("p_dstate_out", ParamVal::Buf(5)),
-                    ("p_dx", ParamVal::Buf(6)),
-                    ("p_dw", ParamVal::Buf(7)),
-                    ("p_dbias", ParamVal::Buf(8)),
-                    ("p_dstate_in", ParamVal::Buf(9)),
-                    ("p_batch", ParamVal::U32(b_dim as u32)),
-                    ("p_seq", ParamVal::U32(seq_t as u32)),
-                    ("p_channels", ParamVal::U32(c_dim as u32)),
-                ],
+            let ([got_dx, got_dsin, got_dw, got_dbias], cb_layout) = conv1d::run_conv_backward(
+                &cb_k,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap(),
                 vec![
-                    f32_bytes(&cx_in),
-                    f32_bytes(&cw),
-                    f32_bytes(&cdy),
-                    f32_bytes(&cbias),
-                    f32_bytes(&s_init),
-                    f32_bytes(&ds_out),
-                    vec![0u8; b_dim * seq_t * c_dim * 4],
-                    vec![0u8; c_dim * w_len * 4],
-                    vec![0u8; c_dim * 4],
-                    vec![0u8; b_dim * s_len * c_dim * 4],
+                    ("p_x", f32_bytes(&cx_in)),
+                    ("p_w", f32_bytes(&cw)),
+                    ("p_dy0", f32_bytes(&cdy)),
+                    ("p_bias", f32_bytes(&cbias)),
+                    ("p_state_in", f32_bytes(&s_init)),
+                    ("p_dstate_out", f32_bytes(&ds_out)),
                 ],
             );
-            let got_dx = read_f32s(&cb_res.buffers[6]);
-            let got_dw = read_f32s(&cb_res.buffers[7]);
-            let got_dbias = read_f32s(&cb_res.buffers[8]);
-            let got_dsin = read_f32s(&cb_res.buffers[9]);
+            assert_eq!(cb_layout.streamed, w_len == 31, "a 31-tap filter streams: {cb_layout:?}");
             for (i, &g) in got_dx.iter().enumerate() {
                 let mut xp = xf.clone(); let mut xm = xf.clone(); xp[i] += eps; xm[i] -= eps;
                 let fd = (conv_fwd_and_loss(&xp, &wf, &cbf, &sif).2 - conv_fwd_and_loss(&xm, &wf, &cbf, &sif).2) / (2.0 * eps);
