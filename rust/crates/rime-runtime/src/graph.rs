@@ -40,7 +40,7 @@ enum State {
     Unbuilt(Box<Prepared>),
     Built {
         executable: Arc<Executable>,
-        /// The operations that use arguments, and their nodes.
+        /// The operations that use arguments, in loops and out of them, and their nodes.
         uses: Vec<(sys::CUgraphNode, Action)>,
         /// Whether the nodes have the addresses of the layout, all of them.
         current: bool,
@@ -575,9 +575,9 @@ fn rebind(
             Action::Copy { from, to } => layout.copy(context, from, to),
             _ => unreachable!("no other operation can use an argument"),
         };
-        // SAFETY: the node is of the graph that `executable` was made of, and of no loop. `&mut Graph` keeps
-        // other threads off both. The context is current, only addresses change, and the submission that runs it
-        // holds what is there.
+        // SAFETY: the node is of the graph that `executable` was made of, or of a loop in it: see `set_node`.
+        // `&mut Graph` keeps other threads off both. The context is current, only addresses change, and the
+        // submission that runs it holds what is there.
         unsafe { set_node(launchable, node, &mut params) }?;
     }
     Ok(())
@@ -772,7 +772,7 @@ struct Builder<'a> {
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
     executable: Executable,
-    /// The nodes of operations that use arguments.
+    /// The nodes of operations that use arguments, those in loops among them.
     uses: Vec<(sys::CUgraphNode, Action)>,
 }
 
@@ -794,16 +794,15 @@ impl Builder<'_> {
         let mut loops = plan.loops.iter();
         for (node, waits) in frame.nodes.into_iter().zip(&plan.plan.waits) {
             let waits: Vec<sys::CUgraphNode> = waits.iter().map(|&first| nodes[first]).collect();
-            if self.layout.uses_arguments(&node) {
-                let added = self.plain(graph, &waits, &node.action)?;
-                self.uses.push((added, node.action));
-                nodes.push(added);
-                continue;
-            }
+            let given = self.layout.uses_arguments(&node);
             nodes.push(match node.action {
                 Action::Collective { .. } => self.collective(graph, &waits)?,
                 Action::Launch { .. } | Action::Fill { .. } | Action::Copy { .. } => {
-                    self.plain(graph, &waits, &node.action)?
+                    let added = self.plain(graph, &waits, &node.action)?;
+                    if given {
+                        self.uses.push((added, node.action));
+                    }
+                    added
                 }
                 Action::Count {
                     condition,
