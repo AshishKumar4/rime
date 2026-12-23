@@ -1542,7 +1542,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
             let mut idx = 0u32;
             while idx < hh {
                 for k in 0..lanes {
-                    body.push(format!("mov.f32 %f_w{k}, {bank}{};", idx + k as u32));
+                    body.push(format!("mov.f32 %f_w{k}, {bank}{};", idx + k));
                 }
                 let byte_off = idx * elem_bytes;
                 if byte_off == 0 {
@@ -1551,7 +1551,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
                     body.push(format!("add.u64 %rd_ptr, %rd_out_row, {byte_off};"));
                 }
                 emit_results_store(body, "%rd_ptr", lanes, spec.io_dtype);
-                idx += lanes as u32;
+                idx += lanes;
             }
         };
 
