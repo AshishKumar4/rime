@@ -337,7 +337,7 @@ fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
     let (width, by) = (4096, Op::Binary);
     let cases = [
         // More than there are numbers for, one way and the other; a zero with a sign; nothing by nothing; and digits that a
-        // narrower type has none for.
+        // narrower type has none for, also where one is added.
         (F16, [32768.0, -32768.0], by(Binary::Add), None, F16),
         (F16, [256.0, -256.0], by(Binary::Multiply), Some(256.0), F16),
         (F16, [256.0, -256.0], by(Binary::Divide), Some(1.0 / 256.0), F16),
@@ -345,6 +345,7 @@ fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
         (F32, [1.0, 0.0], by(Binary::Divide), Some(0.0), F32),
         (F32, [1.0, 0.0], by(Binary::Multiply), Some(f64::INFINITY), F32),
         (Bf16, [256.0, 1.0], Op::Convert, None, F32),
+        (Bf16, [256.0, 1.0], Op::Convert, Some(1.0), F32),
     ];
     for (element, rows, op, with, to) in cases {
         let mut maker = Maker::new(1);
@@ -358,14 +359,21 @@ fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
         let x = maker.op(0, Op::Constrain(over(vec![along(&[MODEL]), along(&[])])), &[x], (element, &[2, width]));
         let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
         let mut operands = vec![sum];
-        if let Some(val) = with {
+        let mut is_more = false;
+        if let (Op::Convert, Some(_)) = (&op, with) {
+            is_more = true;
+        } else if let Some(val) = with {
             let constant = Op::Constant(Literal { bytes: bytes_of(val), splat: true });
             operands.push(maker.op(0, constant, &[], (element, &[width])));
         } else if matches!(op, Op::Binary(_)) {
             // It is added to itself.
             operands.push(sum);
         }
-        let made = maker.op(0, op.clone(), &operands, (to, &[width]));
+        let mut made = maker.op(0, op.clone(), &operands, (to, &[width]));
+        if is_more {
+            let one = maker.splat(0, to, &[width], 1);
+            made = maker.op(0, Op::Binary(Binary::Add), &[made, one], (to, &[width]));
+        }
         let first = maker.op(0, Op::Slice { start: vec![0], stride: vec![1] }, &[made], (to, &[1]));
         let one = maker.splat(0, to, &[1], 1);
         let inverse = maker.op(0, Op::Binary(Binary::Divide), &[one, first], (to, &[1]));
@@ -373,6 +381,36 @@ fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
         program.partitions = 8;
         check(&program, &anywhere(), &mut maker, &format!("{op:?} of {rows:?}"));
     }
+}
+
+/// So it is of every result of a fold of several tensors, whatever the first of them bears.
+#[test]
+fn sums_that_are_folded_together_are_whole_where_one_has_to_be() {
+    let mut maker = Maker::new(1);
+    let sums = [(Element::F32, 1.0), (Element::F16, 32768.0)].map(|(element, most)| {
+        let of = |val: f64| {
+            let mut bytes = vec![0; element.bytes()];
+            Number::Float(val).write(element, &mut bytes);
+            bytes
+        };
+        let bytes = [most, -most].iter().flat_map(|row| of(*row).repeat(4096)).collect();
+        let x = maker.op(0, Op::Constant(Literal { bytes, splat: false }), &[], (element, &[2, 4096]));
+        let x = maker.op(0, Op::Constrain(over(vec![along(&[MODEL]), along(&[])])), &[x], (element, &[2, 4096]));
+        maker.reduce(0, x, &[0], Binary::Add, 0)
+    });
+    let zeros = [Element::F32, Element::F16].map(|element| maker.splat(0, element, &[], 0));
+    let body = maker.body(&[zeros, zeros].concat());
+    let args = maker.program.bodies[body].args.clone();
+    let both = [0, 1].map(|nth| {
+        let to = maker.shape(args[nth]).element;
+        maker.op(body, Op::Binary(Binary::Add), &[args[nth], args[2 + nth]], (to, &[]))
+    });
+    maker.program.bodies[body].results = both.to_vec();
+    let results = zeros.map(|zero| maker.like(zero));
+    maker.node(0, Op::Reduce { dims: vec![0], body }, &[sums, zeros].concat(), results.to_vec());
+    let mut program = maker.returns(&results);
+    program.partitions = 8;
+    check(&program, &anywhere(), &mut maker, "two sums");
 }
 
 /// Weights that each layer brings together are in memory for a few layers, and not all of them from the start. Those that

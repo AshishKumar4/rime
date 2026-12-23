@@ -72,7 +72,10 @@ fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
 pub(super) struct Floats {
     /// Those that are one number in all of a tensor.
     scales: HashMap<Value, f64>,
-    /// Those that something else is done with than to add them to more, after they were moved or scaled at most.
+    /// Those that are sums: what folds make, what loops hold from turn to turn, zeros, and what is made of sums by moving
+    /// them, scaling them down, making them wider or adding them to each other.
+    sums: HashSet<Value>,
+    /// Those that something else is done with than to add them to sums, after they were moved or scaled at most.
     apart: HashSet<Value>,
 }
 
@@ -93,17 +96,39 @@ impl Floats {
             };
             found.scales.extend(val.map(|val| (node.results[0], val)));
         }
+        // What a loop does may come before or after what is around it.
+        let mut known = 0;
+        for node in nodes() {
+            if let Op::While { body, .. } = &node.op {
+                found.sums.extend(&program.bodies[*body].args);
+            }
+        }
+        while known < found.sums.len() {
+            known = found.sums.len();
+            for node in nodes() {
+                let is_known = |nth: usize| found.sums.contains(&node.operands[nth]);
+                let is_sum = match &node.op {
+                    Op::Reduce { .. } | Op::Dot(_) | Op::Scatter(_) => true,
+                    Op::Constant(_) => found.scales.get(&node.results[0]) == Some(&0.0),
+                    Op::Binary(Binary::Add) => is_known(0) && is_known(1),
+                    Op::Convert => is_known(0),
+                    op => is_move(op) && is_known(0) || found.scaled(node).any(is_known),
+                };
+                if is_sum {
+                    found.sums.extend(&node.results);
+                }
+            }
+        }
         found.apart = program.bodies.iter().flat_map(|body| &body.results).copied().collect();
-        // What is done with a value inside a loop may come before or after the loop.
-        let mut before = 0;
-        while before < found.apart.len() {
-            before = found.apart.len();
+        let mut known = 0;
+        while known < found.apart.len() {
+            known = found.apart.len();
             for node in nodes() {
                 let is_kept = is_move(&node.op) || found.scaled(node).next().is_some();
-                if matches!(node.op, Op::Binary(Binary::Add)) || is_kept && !found.apart.contains(&node.results[0]) {
-                    continue;
+                let adds = matches!(node.op, Op::Binary(Binary::Add)) && node.operands.iter().all(|of| found.sums.contains(of));
+                if !adds && !(is_kept && !found.apart.contains(&node.results[0])) {
+                    found.apart.extend(node.operands.iter().chain(&node.captures));
                 }
-                found.apart.extend(node.operands.iter().chain(&node.captures));
             }
         }
         found
@@ -138,7 +163,7 @@ const fn is_move(op: &Op) -> bool {
 /// - The other sign of a sum that is zero is none of the sums of its shares with the other sign, and `1 / x` tells them
 ///   apart. So floats are not negated or subtracted.
 /// - Shares of a wider type are not rounded to the narrower one when they are added up. That is so only where the wider
-///   sum is added to more, as gradients of 16 bits to those of 32. XLA does the same there
+///   sum is added to other sums, as gradients of 16 bits to those of 32. XLA does the same there
 ///   (`xla_gpu_enable_reassociation_for_converted_ar`).
 pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Floats) -> Vec<Vec<usize>> {
     let element = |value: &Value| program.values[*value].element;
@@ -148,7 +173,7 @@ pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Flo
         return Vec::new();
     }
     let all = 0..node.operands.len();
-    let adds = to.is_integer() || is_wide(to);
+    let adds = node.results.iter().map(element).all(|to| to.is_integer() || is_wide(to));
     match &node.op {
         op if is_move(op) => vec![vec![0]],
         Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
