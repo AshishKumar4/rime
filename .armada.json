@@ -1,0 +1,24 @@
+{
+ "name": "rime",
+ "environment": {
+  "base": "cloudflare/debian-trixie",
+  "setup": "tools/ci/setup.sh",
+  "install": "tools/ci/lean_environment.sh",
+  "key": [
+   "rust-toolchain.toml",
+   "rust/Cargo.lock",
+   "rust/lean/aeneas-ieee754.patch",
+   "rust/lean/lake-manifest.json",
+   "rust/lean/lakefile.toml",
+   "rust/lean/lean-toolchain",
+   "tools/aeneas_lean.sh",
+   "tools/rust_toolchain.sh"
+  ]
+ },
+ "history": "commit",
+ "size": "large",
+ "task": {
+  "command": ["sh", "tools/aeneas_lean.sh", "--check"],
+  "timeout": 1500
+ }
+}

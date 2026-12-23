@@ -17,7 +17,7 @@
 # rust/lean/Rime/Float/Model.lean's IEEE 754 data); elan, which installs the Lean that rust/lean/lean-toolchain
 # names; and Lake's packages, Mathlib's downloaded build among them. A crate's extraction is kept there too (or under
 # $DEW_EXTRACTED), by the crate's own build (tools/rust_inputs.py's `crate-digest`) and the pins it is made with, and
-# made again only as one of them changes.
+# made again only as one of them changes. Lake keeps Rime's built proofs in its own cache (rust/lean/lakefile.toml).
 set -eu
 opam_version=2.6.1
 ocaml_version=5.3.0
@@ -313,6 +313,8 @@ fi
 $prove || exit 0
 # Build every proof, the audit of the guarantees among them, against the packages kept for this machine (which
 # one build at a time writes); --write pins them again first, and fetches Mathlib's build for the new pin.
+# Rime's lakefile has Lake keep what it builds in its artifact cache; the packages' own builds stay where they are.
+export LAKE_ARTIFACT_CACHE=false
 cd "$lean"
 (
   flock 9
