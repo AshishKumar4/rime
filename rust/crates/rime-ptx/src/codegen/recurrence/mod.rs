@@ -5721,6 +5721,14 @@ mod tests {
             norm_eps_bits: 1e-6f32.to_bits(),
             norm_round_in: false,
             stochastic_bf16_state: false,
+            last_only: false,
+            has_output: true,
+            out_dtype: ReductionIoDType::Bf16,
+            has_write_gate: false,
+            readout: crate::codegen::recurrence::step::StagedReadout::After,
+            has_own: false,
+            gate_activation: crate::codegen::recurrence::step::GateActivation::Silu,
+            norm_rounded: false,
         };
         assert_planned_matches_emitted(
             "step_staged",
@@ -5781,10 +5789,10 @@ mod tests {
             RecurrenceKernelKind::DepthwiseConv1dFwd,
             RecurrenceKernelKind::DepthwiseConv1dBwd,
         ] {
-            let spec = DepthwiseConv1dSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: RecurrencePlanRequest {
+            let spec = DepthwiseConv1dSpec::whole(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest {
                     kind,
                     dtype: MmaDType::Bf16,
                     decay: DecayKind::None,
@@ -5805,14 +5813,14 @@ mod tests {
                     requested_chunk_size: 0,
                     requested_value_block: 0,
                 },
-            };
+            );
             let (planned, emitted) = match kind {
                 RecurrenceKernelKind::DepthwiseConv1dFwd => (
-                    plan_depthwise_conv1d_fwd_with_facts(spec, facts).unwrap(),
+                    plan_depthwise_conv1d_fwd_with_facts(spec.clone(), facts).unwrap(),
                     emit_depthwise_conv1d_fwd_ptx_with_facts(spec, facts).unwrap(),
                 ),
                 _ => (
-                    plan_depthwise_conv1d_bwd_with_facts(spec, facts).unwrap(),
+                    plan_depthwise_conv1d_bwd_with_facts(spec.clone(), facts).unwrap(),
                     emit_depthwise_conv1d_bwd_ptx_with_facts(spec, facts).unwrap(),
                 ),
             };
