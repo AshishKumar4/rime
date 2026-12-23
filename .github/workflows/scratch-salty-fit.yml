@@ -1,0 +1,30 @@
+name: Fit
+on:
+  push:
+    branches: ["scratch/salty-fit"]
+permissions:
+  contents: read
+jobs:
+  fit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Fit and score
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          gh release download v0.1.8 -R AshishKumar4/rime -p 'rime-0.1.8-cp312-abi3-manylinux_2_28_x86_64.whl' -D "$RUNNER_TEMP"
+          uv venv -p 3.12 "$RUNNER_TEMP/f" && uv pip install --python "$RUNNER_TEMP/f/bin/python" "$RUNNER_TEMP"/rime-*.whl numpy
+          mkdir -p out && "$RUNNER_TEMP/f/bin/python" tools/fit_calibrator.py cm-rows.jsonl out/residual_calibrator.bin | tee out/report.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fit
+          path: out
