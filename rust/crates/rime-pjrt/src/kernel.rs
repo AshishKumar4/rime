@@ -2,7 +2,7 @@
 
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
-use rime_xla::loops::{Loops, compile_loops};
+use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 use rime_xla::wire::{AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
@@ -14,13 +14,20 @@ use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
 /// A kernel that computes one operation, or many in one loop, with all a launch of it needs.
 #[derive(Debug)]
 pub struct Kernel {
-    /// The composite it computes, or what loops are called.
+    /// The composite it computes, or `loops` or `sort`.
     pub name: String,
     pub code: EmittedKernel,
-    /// What it computes, where that is loops.
-    pub loops: Option<Loops>,
+    /// What it computes, where that is no composite.
+    pub plain: Option<Plain>,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
+}
+
+/// What a kernel computes that nothing but the program names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Plain {
+    Loops(Loops),
+    Sort(Sort),
 }
 
 const fn dtype(element: Element) -> Option<Dtype> {
@@ -125,13 +132,17 @@ pub(crate) enum Found {
 }
 
 impl Kernel {
-    /// The kernel for `loops` on `target`.
-    pub(crate) fn for_loops(loops: &Loops, target: &DeviceTarget) -> Result<Self, Error> {
-        let code = compile_loops(loops, target).map_err(|why| match why {
+    /// The kernel for `plain` on `target`.
+    pub(crate) fn for_plain(plain: Plain, target: &DeviceTarget) -> Result<Self, Error> {
+        let (name, code, updates) = match &plain {
+            Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
+            Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
+        };
+        let code = code.map_err(|why| match why {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
-            _ => Error::internal(format!("{loops:?}: {why}")),
+            _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
-        Ok(Self { name: "loops".into(), code, updates: loops.in_place.clone(), loops: Some(loops.clone()) })
+        Ok(Self { name: name.into(), code, updates, plain: Some(plain) })
     }
 
     /// The kernel for `node` on `target`, where Rime has one.
@@ -179,6 +190,6 @@ impl Kernel {
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        Ok(Found::Kernel(Box::new(Self { name, code: compiled.emitted, updates, loops: None })))
+        Ok(Found::Kernel(Box::new(Self { name, code: compiled.emitted, updates, plain: None })))
     }
 }

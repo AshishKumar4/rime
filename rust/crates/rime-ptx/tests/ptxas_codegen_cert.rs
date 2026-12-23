@@ -25,10 +25,10 @@ use rime_ptx::codegen::gemm::{
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::NvidiaIsaFamily;
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::pipeline::OverlapRule;
 use rime_ptx::codegen::loops::{
-    self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Store, Ty, Unary, has_binary, has_reduction,
+    self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Sort, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
 };
 use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
@@ -3378,7 +3378,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         ));
     }
     // Rows that go where integers say, if there is such a place, and are combined there in every way there is.
-    let ways = [Binary::Add, Binary::And, Binary::Maximum, Binary::Minimum, Binary::Or, Binary::Xor];
+    let ways = [Binary::Add, Binary::And, Binary::Maximum, Binary::Minimum, Binary::Multiply, Binary::Or, Binary::Xor];
     for (ty, by) in TYPES.into_iter().flat_map(|ty| ways.map(Some).into_iter().chain([None]).map(move |by| (ty, by))) {
         if by.is_some_and(|by| !has_reduction(by, ty)) {
             continue;
@@ -3441,6 +3441,34 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         for (label, kernel) in &kernels {
             let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
             check_clean_cubin(label, &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).expect("facts");
+        // Whole and by their first few, by one of many, and of more elements than a signed index of 32 bits counts.
+        for (label, of, (lines, length, wanted), most) in [
+            ("sort_pairs", vec![Ty::F32, Ty::S32], (3, 20_000, 20_000), 9),
+            ("sort_first", vec![Ty::Bf16, Ty::S32], (70, 32_000, 50), 9),
+            ("sort_short", vec![Ty::F64], (1000, 48, 48), 9),
+            ("sort_types", TYPES.to_vec(), (1, 3000, 3000), 9),
+            ("sort_large", vec![Ty::U8], (1, many, many), 2),
+        ] {
+            let mut left = length;
+            let bytes = of.iter().map(|ty| ty.bytes()).sum();
+            for pass in loops::passes(length, wanted, bytes, &facts).expect("passes").into_iter().take(most) {
+                let nodes = [0, 1].map(|input| Node::Load { input, at: Index::default() }).into_iter();
+                let nodes = nodes.chain([Node::Compare(Compare::Lt, 0, 1)]).collect();
+                let part = Part { nodes, stores: vec![Store::new(0, Index::default(), 2)], ..Part::default() };
+                let one = |ty: Ty| Buffer { ty, count: 1 };
+                let before = Loops {
+                    inputs: of.iter().flat_map(|ty| [one(*ty); 2]).collect(),
+                    outputs: vec![one(Ty::Pred)],
+                    parts: vec![part],
+                    in_place: Vec::new(),
+                };
+                let sort = Sort { of: of.clone(), lines, length: left, pass, before };
+                let kernel = loops::emit_sort(&sort, &facts).unwrap_or_else(|why| panic!("{label} ({sm}), {pass:?}: {why}"));
+                check_clean_cubin(label, &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+                left = pass.left(left);
+            }
         }
     }
     report

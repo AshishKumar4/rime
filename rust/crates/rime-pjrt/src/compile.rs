@@ -12,18 +12,17 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
-use rime_xla::loops::Loops;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
-use crate::composed::for_loops;
+use crate::composed::for_kernels;
 use crate::eval::literal;
 use crate::exchange::Exchange;
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
 use crate::fuse::Fuser;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, partition};
@@ -133,8 +132,8 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     }
     let fingerprint = to_hex(&fingerprint(&program, options, target));
     let mut local = partition(&program, options, target.device.as_ref())?;
-    if target.device.is_some() {
-        for_loops(&mut local.program);
+    if let Some(device) = &target.device {
+        for_kernels(&mut local.program, device)?;
     }
     let (mut without, mut refused) = (BTreeSet::new(), BTreeSet::new());
     let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut refused)?;
@@ -173,7 +172,7 @@ struct Placer<'p> {
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
     /// Kernels by what they compute.
-    kernels: HashMap<Loops, Arc<Kernel>>,
+    kernels: HashMap<Plain, Arc<Kernel>>,
     /// Tensors that loops have for the time of a turn.
     inside: BTreeSet<usize>,
 }
@@ -363,7 +362,8 @@ impl Placer<'_> {
             Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => Action::Launch(kernel),
-            Doing::Loops(loops) => Action::Launch(self.kernel(*loops)?),
+            Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let elements = reads.iter().map(|value| self.program.values[*value].element).collect();
                 // It takes no tensor twice, and none that the caller gives.
@@ -458,14 +458,14 @@ impl Placer<'_> {
         Step { action: Action::Loop { until, own, steps: turn }, reads, writes }
     }
 
-    /// The kernel for `loops`, made once.
-    fn kernel(&mut self, loops: Loops) -> Result<Arc<Kernel>, Error> {
-        if let Some(kernel) = self.kernels.get(&loops) {
+    /// The kernel for `plain`, made once.
+    fn kernel(&mut self, plain: Plain) -> Result<Arc<Kernel>, Error> {
+        if let Some(kernel) = self.kernels.get(&plain) {
             return Ok(Arc::clone(kernel));
         }
         let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
-        let kernel = Arc::new(Kernel::for_loops(&loops, device)?);
-        self.kernels.insert(loops, Arc::clone(&kernel));
+        let kernel = Arc::new(Kernel::for_plain(plain.clone(), device)?);
+        self.kernels.insert(plain, Arc::clone(&kernel));
         Ok(kernel)
     }
 

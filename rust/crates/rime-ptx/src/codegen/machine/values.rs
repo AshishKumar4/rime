@@ -117,6 +117,7 @@ pub(crate) fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::MovPred => a & 1,
         ScalarOp::MulF32 | ScalarOp::MulRnF32 => f(fa * fb),
         ScalarOp::MulLoU32 => a32.wrapping_mul(b32).into(),
+        ScalarOp::MulHiU64 => ((u128::from(a) * u128::from(b)) >> 64) as u64,
         ScalarOp::MulLoU64 => a.wrapping_mul(b),
         ScalarOp::MulWideU32 => u64::from(a32) * u64::from(b32),
         ScalarOp::NegF32 => f(-fa),
