@@ -689,7 +689,7 @@ mod tests {
                 facts,
             )
             .unwrap();
-            assert!(!fwd_k.module.entry.params.iter().any(|p| p.name == "p_streams"));
+            assert!(!fwd_k.module.kernels[0].params.iter().any(|p| p.name == "p_streams"));
         }
 
         // Backward with BOTH formed prologue AND S-lane AtOnce cotangent hook (Parted, Row, RowSums).
@@ -740,8 +740,8 @@ mod tests {
             facts,
         )
         .unwrap();
-        assert!(!bwd_k.module.entry.params.iter().any(|p| p.name == "p_streams"));
-        assert!(!bwd_k.module.entry.params.iter().any(|p| p.name == "p_dstreams"));
+        assert!(!bwd_k.module.kernels[0].params.iter().any(|p| p.name == "p_streams"));
+        assert!(!bwd_k.module.kernels[0].params.iter().any(|p| p.name == "p_dstreams"));
 
         let pre: Vec<f32> = (0..rows * streams).map(|i| 0.25 + 0.15 * (i as f32)).collect();
         let rates: Vec<f32> = (0..rows * streams).map(|i| 0.8 + 0.1 * (i as f32)).collect();
