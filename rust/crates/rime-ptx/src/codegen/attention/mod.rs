@@ -1832,7 +1832,7 @@ fn emit_lse_store_regs(
     body.push("st.global.f32 [%rd_lse], %f_lse;".into());
     // What of `m + log2(l)` the rounded LSE lost, exactly (Knuth's two-sum, whichever is larger): `ulp(lse)` of `log2(l)`
     // where the peak is large (2^-18 at 46), and all of it where a fill's logit is so large that the sum rounds to `m`.
-    // A row of no keys has none.
+    // A row of no keys (an LSE of `-inf`) has none.
     if spec.keeps_tail() {
         body.extend([
             format!("sub.f32 %f_lse_tail, %f_lse, {m_reg};"),
@@ -1840,7 +1840,7 @@ fn emit_lse_store_regs(
             format!("sub.f32 %f_lse_ta, {m_reg}, %f_lse_ta;"),
             "sub.f32 %f_lse_tail, %f_log_l, %f_lse_tail;".into(),
             "add.f32 %f_lse_tail, %f_lse_ta, %f_lse_tail;".into(),
-            "testp.finite.f32 %p_lse_tf, %f_lse;".into(),
+            "setp.gt.f32 %p_lse_tf, %f_lse, 0fFF800000;".into(),
             "selp.f32 %f_lse_tail, %f_lse_tail, 0f00000000, %p_lse_tf;".into(),
             "ld.param.u64 %rd_lse, [ptr_lse_tail];".into(),
             "cvta.to.global.u64 %rd_lse, %rd_lse;".into(),
