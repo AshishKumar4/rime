@@ -16,7 +16,7 @@ use rime_facts::work::{
 
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::attention::plan::{
-    ATTENTION_MAX_STAGES, AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
+    AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
     blackwell_prefill_consumers, derive_attention_plan,
 };
 use crate::codegen::gemm::plan::{
@@ -327,21 +327,26 @@ pub fn cheapest_attention_request(
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
     let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
-    let stages: Vec<u32> = (1..=ATTENTION_MAX_STAGES).collect();
     let mut best = own.map(|_| req);
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
-            for stages in asked(req.requested_stages, &stages) {
+            // Rings as deep as shared memory holds: a deeper one only takes more, so the first that no plan holds ends them.
+            let mut stages = req.requested_stages.max(1);
+            loop {
                 let tile = AttentionPlanRequest {
                     requested_block_q: block_q,
                     requested_block_kv: block_kv,
                     requested_stages: stages,
                     ..req
                 };
-                let Ok(plan) = derive_attention_plan(tile, *facts) else { continue };
+                let Ok(plan) = derive_attention_plan(tile, *facts) else { break };
                 if let Some(price) = attention_plan_seconds(&tile, &plan, facts)?.filter(|price| *price < least) {
                     (least, best) = (price, Ok(tile));
                 }
+                if req.requested_stages > 0 {
+                    break;
+                }
+                stages += 1;
             }
         }
     }

@@ -87,4 +87,4 @@ From Python, `CanonSession` and `RegionBuilder` build canonical graphs and typed
 ## Next steps
 
 - Learn how Rime rewrites and extracts fused DAGs in [Verified e-graph & MILP extraction](/tutorials/verified-extraction/).
-- See how coding agents drive Rime in [Using Rime from AI agents](/tutorials/agent-workflow/).
+- Drive Rime from a script or a coding agent in [Driving Rime from scripts and agents](/tutorials/agent-workflow/).

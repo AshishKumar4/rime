@@ -348,6 +348,12 @@ pub(crate) fn emit_producer(
     body.push("bra L_PROD_K;".into());
 }
 
+/// The groups of `cp.async` copies a thread may leave on their way when it waits for all but its last `pending`:
+/// `cp.async.wait_group` takes at most 7, so a deeper ring waits for more of them, its stages all held.
+const fn pending_groups(pending: u32) -> u32 {
+    if pending < 7 { pending } else { 7 }
+}
+
 /// Emits a step loop all threads run. `step` multiplies step `%r_kidx` from stage `%r_sbase` and must have
 /// finished reading the stage, and tensor memory, when it ends; `store` then writes what need not hold either
 /// up. The loop leaves through `exit`.
@@ -368,7 +374,7 @@ pub(crate) fn emit_shared_ring(
     match copies {
         Copies::Tma { bar, .. } => emit_spin(body, "L_SPIN_LOADED", bar, "%r_par"),
         Copies::CpAsync { tensor_cores } => {
-            body.push(format!("cp.async.wait_group {};", ring.stages - 1));
+            body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
             if tensor_cores {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
@@ -458,7 +464,7 @@ pub(crate) fn emit_overlapped_ring(
     }
     // Waits until `pending` or fewer of this thread's loads are on their way, and then for the block.
     let arrive = |body: &mut Vec<String>, pending: u32| {
-        body.push(format!("cp.async.wait_group {pending};"));
+        body.push(format!("cp.async.wait_group {};", pending_groups(pending)));
         body.push("fence.proxy.async.shared::cta;".into());
         body.push("bar.sync 0;".into());
     };

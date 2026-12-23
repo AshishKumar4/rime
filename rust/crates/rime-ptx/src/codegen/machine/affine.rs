@@ -588,7 +588,10 @@ fn inst_global_base(inst: &PtxInst<u32>) -> Option<u32> {
         PtxInst::Load { space: Space::Global, addr, .. }
         | PtxInst::Store { space: Space::Global, addr, .. }
         | PtxInst::RedGlobal { addr, .. }
-        | PtxInst::AtomGlobalCas { addr, .. } => Some(reg_of(&addr.base)),
+        | PtxInst::AtomGlobalCas { addr, .. }
+        | PtxInst::AtomGlobalAddU32 { addr, .. }
+        | PtxInst::LoadAcquireU32 { addr, .. }
+        | PtxInst::StoreReleaseU32 { addr, .. } => Some(reg_of(&addr.base)),
         PtxInst::CpAsync { src, .. } => Some(reg_of(&src.base)),
         _ => None,
     }
@@ -668,7 +671,7 @@ pub(super) fn compute_may_point_to_scratch(
                 PtxInst::Load { space: Space::Param, addr, .. } => {
                     may_scratch[reg_of(&addr.base) as usize]
                 }
-                PtxInst::Load { space: Space::Shared | Space::Global, .. } => mem_tainted,
+                PtxInst::Load { space: Space::Shared | Space::Global, .. } | PtxInst::LoadAcquireU32 { .. } => mem_tainted,
                 PtxInst::Store { space: Space::Shared | Space::Global, src, .. } => {
                     if !mem_tainted && src.iter().any(|s| may_scratch[reg_of(s) as usize]) {
                         mem_tainted = true;
@@ -676,8 +679,10 @@ pub(super) fn compute_may_point_to_scratch(
                     }
                     false
                 }
-                PtxInst::AtomGlobalCas { new, .. } => {
-                    if !mem_tainted && may_scratch[reg_of(new) as usize] {
+                PtxInst::AtomGlobalCas { new: src, .. }
+                | PtxInst::AtomGlobalAddU32 { src, .. }
+                | PtxInst::StoreReleaseU32 { src, .. } => {
+                    if !mem_tainted && may_scratch[reg_of(src) as usize] {
                         mem_tainted = true;
                         grew = true;
                     }
@@ -739,6 +744,17 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
                 align: bytes,
                 write: true,
                 reads_prior: true,
+            })
+        }
+        PtxInst::AtomGlobalAddU32 { addr, .. } | PtxInst::LoadAcquireU32 { addr, .. } | PtxInst::StoreReleaseU32 { addr, .. } => {
+            let write = !matches!(inst, PtxInst::LoadAcquireU32 { .. });
+            Some(GlobalAccess {
+                base_reg: reg_of(&addr.base),
+                offset: addr.offset,
+                bytes: 4,
+                align: 4,
+                write,
+                reads_prior: !matches!(inst, PtxInst::StoreReleaseU32 { .. }),
             })
         }
         PtxInst::CpAsync { src, src_bytes, .. } => {

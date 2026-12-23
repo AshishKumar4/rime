@@ -68,10 +68,16 @@ pub struct DepthwiseConv1dSpec {
     pub has_documents: bool,
     /// The l2 norm's `eps`, its bits.
     pub norm_eps_bits: u32,
+    /// The taps' dtype `w [C, K]` as they are held, and the backward's taps gradient's: widened in registers,
+    /// the gradient rounded once from its fp32 sums.
+    pub taps_dtype: ReductionIoDType,
+    /// The bias's dtype `[C]` as it is held, and the backward's bias gradient's.
+    pub bias_dtype: ReductionIoDType,
 }
 
 impl DepthwiseConv1dSpec {
-    /// The conv of `req` writing one piece of every channel, unnormalized, in `io_dtype`, unmasked.
+    /// The conv of `req` writing one piece of every channel, unnormalized, in `io_dtype`, unmasked, its taps and
+    /// bias fp32.
     pub fn whole(target_sm: TargetSm, io_dtype: ReductionIoDType, req: RecurrencePlanRequest) -> Self {
         Self {
             target_sm,
@@ -81,7 +87,21 @@ impl DepthwiseConv1dSpec {
             has_valid: false,
             has_documents: false,
             norm_eps_bits: 1e-6f32.to_bits(),
+            taps_dtype: ReductionIoDType::F32,
+            bias_dtype: ReductionIoDType::F32,
         }
+    }
+
+    /// Its kernels' name tags of taps and a bias held in other dtypes than fp32.
+    fn params_tag(&self) -> String {
+        let mut tag = String::new();
+        if self.taps_dtype != ReductionIoDType::F32 {
+            tag.push_str(&format!("_w{}", self.taps_dtype.tag()));
+        }
+        if self.req.has_bias && self.bias_dtype != ReductionIoDType::F32 {
+            tag.push_str(&format!("_bb{}", self.bias_dtype.tag()));
+        }
+        tag
     }
 }
 
@@ -343,23 +363,65 @@ fn emit_inverse_norm(body: &mut Vec<String>, total: &str, dst: &str, eps_bits: u
 
 
 
-/// The thread's taps `[vec][K]` and bias from fp32 `w [C, K]` and `bias [C]`, zero past the piece.
-fn emit_taps(body: &mut Vec<String>, taps: &[Vec<String>], bias: Option<&[String]>, count: u32) {
-    body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", count * 4));
+/// The `dtype` element `at` elements past `%rd_ptr`, widened to fp32 into `dst` where `%p_live` holds, zero
+/// where it does not.
+fn emit_element_load(body: &mut Vec<String>, dst: &str, at: u32, dtype: ReductionIoDType) {
+    body.push(format!("mov.f32 {dst}, 0f00000000;"));
+    if dtype == ReductionIoDType::F32 {
+        body.push(format!("@%p_live ld.global.f32 {dst}, [%rd_ptr+{}];", at * 4));
+        return;
+    }
+    body.push("mov.b32 %b_v0, 0;".into());
+    body.push(format!("@%p_live ld.global.b16 %h0, [%rd_ptr+{}];", at * 2));
+    body.push("@%p_live mov.b32 %b_v0, {%h0, %h0};".into());
+    emit_widened(body, "%b_v0", dst, None, dtype);
+}
+
+/// fp32 `src` rounded once to `dtype`, stored `at` elements past `%rd_ptr` where `%p_live` holds.
+fn emit_element_store(body: &mut Vec<String>, src: &str, at: u32, dtype: ReductionIoDType) {
+    match dtype {
+        ReductionIoDType::F32 => body.push(format!("@%p_live st.global.f32 [%rd_ptr+{}], {src};", at * 4)),
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            body.push(format!("cvt.rn.{}.f32 %h0, {src};", if dtype == ReductionIoDType::Bf16 { "bf16" } else { "f16" }));
+            body.push(format!("@%p_live st.global.b16 [%rd_ptr+{}], %h0;", at * 2));
+        }
+    }
+}
+
+/// The thread's taps `[vec][K]` and bias from `w [C, K]` and `bias [C]` as they are held (`spec.taps_dtype`,
+/// `spec.bias_dtype`), widened, zero past the piece.
+fn emit_taps(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, taps: &[Vec<String>], bias: Option<&[String]>) {
+    let count = spec.req.conv_width;
+    body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", count * spec.taps_dtype.element_bytes()));
     body.push("add.u64 %rd_ptr, %rd_w, %rd_el;".into());
     for (v, lane) in taps.iter().enumerate() {
         for (j, tap) in lane.iter().enumerate() {
-            body.push(format!("mov.f32 {tap}, 0f00000000;"));
-            body.push(format!("@%p_live ld.global.f32 {tap}, [%rd_ptr+{}];", (v * count as usize + j) * 4));
+            emit_element_load(body, tap, v as u32 * count + j as u32, spec.taps_dtype);
         }
     }
     if let Some(bias) = bias {
-        body.push("mul.wide.u32 %rd_el, %r_c, 4;".into());
+        body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", spec.bias_dtype.element_bytes()));
         body.push("add.u64 %rd_ptr, %rd_bias, %rd_el;".into());
         for (v, b) in bias.iter().enumerate() {
-            body.push(format!("mov.f32 {b}, 0f00000000;"));
-            body.push(format!("@%p_live ld.global.f32 {b}, [%rd_ptr+{}];", v * 4));
+            emit_element_load(body, b, v as u32, spec.bias_dtype);
         }
+    }
+}
+
+/// `%rd_wrow`: the thread's first channel's taps in `w [C, K]` as they are held.
+fn emit_taps_row(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec) {
+    body.push(format!("mul.wide.u32 %rd_wrow, %r_c, {};", spec.req.conv_width * spec.taps_dtype.element_bytes()));
+    body.push("add.u64 %rd_wrow, %rd_w, %rd_wrow;".into());
+}
+
+/// Each of the thread's channels' tap `index` (a u32 register; `%f_tw`, widened) times its `factors` added to
+/// `sums`: a streamed walk's tap at a time from `%rd_wrow`.
+fn emit_tap_fma(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, index: &str, factors: &[String], sums: &[String]) {
+    body.push(format!("mul.wide.u32 %rd_el, {index}, {};", spec.taps_dtype.element_bytes()));
+    body.push("add.u64 %rd_ptr, %rd_wrow, %rd_el;".into());
+    for (v, (factor, sum)) in factors.iter().zip(sums).enumerate() {
+        emit_element_load(body, "%f_tw", v as u32 * spec.req.conv_width, spec.taps_dtype);
+        body.push(format!("fma.rn.f32 {sum}, {factor}, %f_tw, {sum};"));
     }
 }
 
@@ -465,13 +527,8 @@ fn emit_streamed_preactivation(
             body.push(format!("selp.f32 {}, {}, 0f00000000, %p_m0;", lane[0], lane[0]));
         }
     }
-    body.push("mul.wide.u32 %rd_el, %r_j, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_wrow, %rd_el;".into());
-    for (v, (lane, a)) in inputs.iter().zip(pre).enumerate() {
-        body.push("mov.f32 %f_tw, 0f00000000;".into());
-        body.push(format!("@%p_live ld.global.f32 %f_tw, [%rd_ptr+{}];", v as u32 * count * 4));
-        body.push(format!("fma.rn.f32 {a}, {}, %f_tw, {a};", lane[0]));
-    }
+    let factors: Vec<String> = inputs.iter().map(|lane| lane[0].clone()).collect();
+    emit_tap_fma(body, spec, "%r_j", &factors, pre);
     body.push("add.u32 %r_j, %r_j, 1;".into());
     body.push(format!("setp.lt.u32 %p_more, %r_j, {count};"));
     body.push(format!("@%p_more bra L_{tag}_J;"));
@@ -564,11 +621,11 @@ fn conv1d_fwd_planned(
     if spec.pieces.iter().any(|piece| piece.head != 0) && spec.norm_eps_bits != 1e-6f32.to_bits() {
         kernel_name.push_str(&format!("_e{:08x}", spec.norm_eps_bits));
     }
+    kernel_name.push_str(&spec.params_tag());
     kernel_name.push('_');
     kernel_name.push_str(arch);
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let f32_mask = dtype_bit(BufferDType::F32);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
     let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
@@ -587,9 +644,9 @@ fn conv1d_fwd_planned(
         arg_specs.push(spec_);
     };
     arg("p_x", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, fixed_c, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_w", FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any], same_dtype_as_arg: None });
+    arg("p_w", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any], same_dtype_as_arg: None });
     if req.has_bias {
-        arg("p_bias", FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+        arg("p_bias", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
     }
     if req.has_state_in {
         arg("p_state_in", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
@@ -715,11 +772,10 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         let tag = format!("P{index}");
         body.push(format!("L_{tag}:"));
         if layout.streamed {
-            emit_taps(&mut body, &vec![Vec::new(); vec as usize], req.has_bias.then_some(&bias[..]), count);
-            body.push(format!("mul.wide.u32 %rd_wrow, %r_c, {};", count * 4));
-            body.push("add.u64 %rd_wrow, %rd_w, %rd_wrow;".into());
+            emit_taps(&mut body, &spec, &vec![Vec::new(); vec as usize], req.has_bias.then_some(&bias[..]));
+            emit_taps_row(&mut body, &spec);
         } else {
-            emit_taps(&mut body, &taps, req.has_bias.then_some(&bias[..]), count);
+            emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
             for j in 0..hist as usize {
                 body.push(format!("sub.u32 %r_pos, %r_t0, {};", hist as usize - j));
                 emit_window_input(&mut body, &spec, &window, &docs, j);
@@ -1144,9 +1200,8 @@ fn emit_streamed_backward(
     let (eb, tokens, walked) = (spec.io_dtype.element_bytes(), layout.tokens, layout.tokens + req.conv_width - 1);
     let row_bytes = block_row_bytes(layout);
     let inputs: Vec<Vec<String>> = lanes.inputs.iter().map(|input| vec![input.clone()]).collect();
-    emit_taps(body, &vec![Vec::new(); lanes.bias.len()], req.has_bias.then_some(lanes.bias), count);
-    body.push(format!("mul.wide.u32 %rd_wrow, %r_c, {};", count * 4));
-    body.push("add.u64 %rd_wrow, %rd_w, %rd_wrow;".into());
+    emit_taps(body, spec, &vec![Vec::new(); lanes.bias.len()], req.has_bias.then_some(lanes.bias));
+    emit_taps_row(body, spec);
     body.push(format!("mul.lo.u64 %rd_el, %rd_prog, {};", u64::from(walked) * row_bytes));
     body.push("add.u64 %rd_el, %rd_el, %rd_lane;".into());
     body.push("add.u64 %rd_slab, %rd_slabs, %rd_el;".into());
@@ -1218,13 +1273,7 @@ fn emit_streamed_backward(
         }
     }
     body.push(format!("sub.u32 %r_k, {hist}, %r_j;"));
-    body.push("mul.wide.u32 %rd_el, %r_k, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_wrow, %rd_el;".into());
-    for (v, (d, x)) in token.dpre.iter().zip(lanes.dx).enumerate() {
-        body.push("mov.f32 %f_tw, 0f00000000;".into());
-        body.push(format!("@%p_live ld.global.f32 %f_tw, [%rd_ptr+{}];", v as u32 * count * 4));
-        body.push(format!("fma.rn.f32 {x}, {d}, %f_tw, {x};"));
-    }
+    emit_tap_fma(body, spec, "%r_k", token.dpre, lanes.dx);
     body.push("add.u32 %r_j, %r_j, 1;".into());
     body.push(format!("setp.le.u32 %p_more, %r_j, {hist};"));
     body.push("@%p_more bra L_DI;".into());
@@ -1326,13 +1375,7 @@ fn emit_streamed_backward(
             }
         }
         body.push("sub.u32 %r_k, %r_i, %r_t;".into());
-        body.push("mul.wide.u32 %rd_el, %r_k, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_wrow, %rd_el;".into());
-        for (v, (d, x)) in token.dpre.iter().zip(lanes.dx).enumerate() {
-            body.push("mov.f32 %f_tw, 0f00000000;".into());
-            body.push(format!("@%p_live ld.global.f32 %f_tw, [%rd_ptr+{}];", v as u32 * count * 4));
-            body.push(format!("fma.rn.f32 {x}, {d}, %f_tw, {x};"));
-        }
+        emit_tap_fma(body, spec, "%r_k", token.dpre, lanes.dx);
         body.push("add.u32 %r_t, %r_t, 1;".into());
         body.push("setp.le.u32 %p_more, %r_t, %r_i;".into());
         body.push("@%p_more bra L_ST;".into());
@@ -1432,11 +1475,11 @@ fn conv1d_bwd_planned(
     if spec.pieces.iter().any(|piece| piece.head != 0) && spec.norm_eps_bits != 1e-6f32.to_bits() {
         kernel_name.push_str(&format!("_e{:08x}", spec.norm_eps_bits));
     }
+    kernel_name.push_str(&spec.params_tag());
     kernel_name.push('_');
     kernel_name.push_str(arch);
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let f32_mask = dtype_bit(BufferDType::F32);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
     let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
@@ -1456,7 +1499,7 @@ fn conv1d_bwd_planned(
     };
     let (rows, tokens) = (DimConstraint::Fixed(req.batch), DimConstraint::Fixed(req.seq_len));
     arg("p_x".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [rows, tokens, fixed_c, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_w".into(), FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any], same_dtype_as_arg: None });
+    arg("p_w".into(), FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any], same_dtype_as_arg: None });
     for (index, piece) in spec.pieces.iter().enumerate() {
         arg(format!("p_dy{index}"), FormalBufferSpec {
             dtype_mask: dtype_bit(io_to_buffer_dtype(piece.out_dtype)),
@@ -1466,7 +1509,7 @@ fn conv1d_bwd_planned(
         });
     }
     if req.has_bias {
-        arg("p_bias".into(), FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+        arg("p_bias".into(), FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
     }
     if req.has_state_in {
         arg("p_state_in".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, held, fixed_c, d_any, d_any], same_dtype_as_arg: Some(0) });
@@ -1614,7 +1657,7 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         };
         emit_streamed_backward(&mut body, &spec, &layout, &dys, token, &walk);
     } else {
-        emit_taps(&mut body, &taps, req.has_bias.then_some(&bias[..]), count);
+        emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
         // The window at the walk's first token, `t0 + tokens + K - 2`: positions `t0 + tokens - 1 + j`.
         for j in 0..=hist {
             body.push(format!("add.u32 %r_pos, %r_t0, {};", tokens - 1 + j));
@@ -1848,24 +1891,26 @@ fn conv1d_bwd_sums_planned(
     let slots = conv1d_sum_slots(req);
     let programs = req.batch.checked_mul(layout.spans).ok_or(RecurrencePlanError::InvalidDimensions)?;
     let mut kernel_name = format!(
-        "rime_rec_conv1d_bwd_sums_w{count}_t{}_v{}_n{programs}{}{}",
+        "rime_rec_conv1d_bwd_sums_w{count}_t{}_v{}_n{programs}{}{}{}",
         layout.threads,
         layout.vec,
         if req.has_bias { "_b" } else { "" },
         if req.accurate { "_acc" } else { "" },
+        spec.params_tag(),
     );
     for piece in &spec.pieces {
         kernel_name.push_str(&format!("_p{}", piece.width));
     }
     kernel_name.push('_');
     kernel_name.push_str(arch);
-    let f32_mask = dtype_bit(BufferDType::F32);
+    let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
+    let bias_mask = dtype_bit(io_to_buffer_dtype(spec.bias_dtype));
     let d_any = DimConstraint::AnyPos;
     let fixed_c = DimConstraint::Fixed(channels);
     let mut params = vec![PtxParam { name: "p_scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
     let mut param_roles = vec![FormalParamRole::Scratch(0)];
     let mut ret_specs = vec![FormalBufferSpec {
-        dtype_mask: f32_mask,
+        dtype_mask: taps_mask,
         rank: Some(2),
         dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any],
         same_dtype_as_arg: None,
@@ -1873,7 +1918,7 @@ fn conv1d_bwd_sums_planned(
     params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     param_roles.push(FormalParamRole::DeviceRet(0));
     if req.has_bias {
-        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+        ret_specs.push(FormalBufferSpec { dtype_mask: bias_mask, rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
         params.push(PtxParam { name: "p_db".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(1));
     }
@@ -1901,7 +1946,7 @@ fn conv1d_bwd_sums_planned(
 }
 
 /// Emits a causal depthwise conv1d backward's second launch: each channel's tap and bias gradients `dw [C, K]`
-/// and `db [C]` fp32, the sums its walk's programs wrote to its scratch (`emit_depthwise_conv1d_bwd_ptx`) added
+/// and `db [C]` in their parameters' dtypes (`taps_dtype`, `bias_dtype`), rounded once, the sums its walk's programs wrote to its scratch (`emit_depthwise_conv1d_bwd_ptx`) added
 /// program by program in order (compensated under `accurate`). A program is a channel block's (`grid.x`) tap
 /// or bias (`grid.y`), each thread its walk's lanes: it reads the scratch's padded rows whole and unguarded, and
 /// only its stores keep to the piece's channels.
@@ -1964,17 +2009,17 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     body.push(format!("mul.wide.u32 %rd_el, %r_c, {count};"));
     body.push("cvt.u64.u32 %rd_k, %r_slot;".into());
     body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
-    body.push("mad.lo.u64 %rd_ptr, %rd_el, 4, %rd_dw;".into());
+    body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, %rd_dw;", spec.taps_dtype.element_bytes()));
     for (v, total) in totals.iter().enumerate() {
-        body.push(format!("@%p_live st.global.f32 [%rd_ptr+{}], {total};", v as u32 * count * 4));
+        emit_element_store(&mut body, total, v as u32 * count, spec.taps_dtype);
     }
     if req.has_bias {
         body.push("bra.uni L_EXIT;".into());
         body.push("L_BIAS:".into());
-        body.push("mul.wide.u32 %rd_el, %r_c, 4;".into());
+        body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", spec.bias_dtype.element_bytes()));
         body.push("add.u64 %rd_ptr, %rd_db, %rd_el;".into());
         for (v, total) in totals.iter().enumerate() {
-            body.push(format!("@%p_live st.global.f32 [%rd_ptr+{}], {total};", v * 4));
+            emit_element_store(&mut body, total, v as u32, spec.bias_dtype);
         }
     }
     body.push("L_EXIT:".into());
@@ -2005,8 +2050,9 @@ pub(crate) fn run_conv_backward(
     use crate::codegen::machine::launch::{ParamVal, f16_to_f32, read_bf16s, read_f32s, run_ptx_grid_3d};
     let req = spec.req;
     let eb = spec.io_dtype.element_bytes() as usize;
-    // The input's and `state_in`'s gradients as the walk writes them, in the input's dtype.
-    let read_io = |bytes: &[u8]| match spec.io_dtype {
+    // Each gradient as its launch writes it: the input's and `state_in`'s in the input's dtype, the taps' and
+    // bias's in theirs.
+    let read_as = |dtype: ReductionIoDType, bytes: &[u8]| match dtype {
         ReductionIoDType::F32 => read_f32s(bytes),
         ReductionIoDType::Bf16 => read_bf16s(bytes),
         ReductionIoDType::F16 => bytes.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes(*b))).collect(),
@@ -2059,15 +2105,15 @@ pub(crate) fn run_conv_backward(
         &[("p_scratch", ParamVal::Buf(0)), ("p_dw", ParamVal::Buf(1)), ("p_db", ParamVal::Buf(2))],
         vec![
             walked.buffers[sums_at].clone(),
-            vec![0xAA; channels * taps * 4],
-            vec![0xAA; if req.has_bias { channels * 4 } else { 0 }],
+            vec![0xAA; channels * taps * spec.taps_dtype.element_bytes() as usize],
+            vec![0xAA; if req.has_bias { channels * spec.bias_dtype.element_bytes() as usize } else { 0 }],
         ],
     );
     let grads = [
-        read_io(&walked.buffers[dx]),
-        read_io(&walked.buffers[dsin]),
-        read_f32s(&summed.buffers[1]),
-        read_f32s(&summed.buffers[2]),
+        read_as(spec.io_dtype, &walked.buffers[dx]),
+        read_as(spec.io_dtype, &walked.buffers[dsin]),
+        read_as(spec.taps_dtype, &summed.buffers[1]),
+        read_as(spec.bias_dtype, &summed.buffers[2]),
     ];
     (grads, layout)
 }
@@ -2206,7 +2252,10 @@ mod tests {
             panic!("a conv's programs are its spans' channel blocks");
         };
         let mut params: Vec<(String, ParamVal)> = Vec::new();
-        let mut buffers = vec![bf16_bytes(x), f32_bytes(w), f32_bytes(bias), bf16_bytes(state)];
+        let held = |dtype: ReductionIoDType, values: &[f32]| {
+            if dtype == ReductionIoDType::F32 { f32_bytes(values) } else { bf16_bytes(values) }
+        };
+        let mut buffers = vec![bf16_bytes(x), held(spec.taps_dtype, w), held(spec.bias_dtype, bias), bf16_bytes(state)];
         for (index, name) in ["p_x", "p_w", "p_bias", "p_state_in"].into_iter().enumerate() {
             params.push((name.into(), ParamVal::Buf(index)));
         }
@@ -2279,7 +2328,11 @@ mod tests {
         // their heads (a butterfly's two threads, and a shared sum's three), its values in fp32, packed
         // documents, invalid tokens, and the state carried in and out.
         // A filter of 80 taps, past a thread's registers, streams its taps and inputs (`ConvLayout::streamed`).
-        for (head, rows, length, taps) in [(4u32, 2usize, 80usize, 4usize), (6, 1, 40, 4), (4, 1, 24, 80)] {
+        // Two hold their taps and bias in bf16, held and streamed, each read widened.
+        use ReductionIoDType::{Bf16, F32};
+        for (head, rows, length, taps, params) in
+            [(4u32, 2usize, 80usize, 4usize, F32), (6, 1, 40, 4, Bf16), (4, 1, 24, 80, Bf16), (4, 1, 24, 80, F32)]
+        {
             let widths = [2 * head, 2 * head, 8];
             let channels: usize = widths.iter().sum::<u32>() as usize;
             let mut spec = DepthwiseConv1dSpec::whole(
@@ -2294,12 +2347,14 @@ mod tests {
             ];
             spec.has_valid = true;
             spec.has_documents = true;
+            (spec.taps_dtype, spec.bias_dtype) = (params, params);
             let layout = derive_conv1d_layout(&spec, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), false).unwrap();
             assert_eq!(layout.streamed, taps == 80, "{layout:?}");
             assert!(layout.spans > 1 || layout.streamed, "the walk crosses spans: {layout:?}");
+            let held = |value: f32| if params == Bf16 { bf16(value) } else { value };
             let x: Vec<f32> = (0..rows * length * channels).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.09)).collect();
-            let w: Vec<f32> = (0..channels * taps).map(|i| (((i * 5 + 1) % 11) as f32 - 5.0) * 0.12).collect();
-            let bias: Vec<f32> = (0..channels).map(|i| ((i % 5) as f32 - 2.0) * 0.05).collect();
+            let w: Vec<f32> = (0..channels * taps).map(|i| held((((i * 5 + 1) % 11) as f32 - 5.0) * 0.12)).collect();
+            let bias: Vec<f32> = (0..channels).map(|i| held(((i % 5) as f32 - 2.0) * 0.05)).collect();
             let state: Vec<f32> = (0..rows * (taps - 1) * channels).map(|i| bf16((((i * 3 + 2) % 13) as f32 - 6.0) * 0.1)).collect();
             let valid: Vec<i32> = (0..rows * length).map(|i| i32::from(i % 9 != 4)).collect();
             let docs: Vec<i32> = (0..rows * length).map(|i| ((i % length) / 13 + i / length * 100) as i32).collect();
@@ -2437,13 +2492,15 @@ mod tests {
         dsout: &[f32],
     ) -> ([Vec<f32>; 4], ConvLayout) {
         let names: Vec<String> = (0..dys.len()).map(|index| format!("p_dy{index}")).collect();
-        let mut operands: Vec<(&str, Vec<u8>)> = vec![("p_x", bf16_bytes(x)), ("p_w", f32_bytes(w))];
+        let held = |dtype: ReductionIoDType, values: &[f32]| {
+            if dtype == ReductionIoDType::F32 { f32_bytes(values) } else { bf16_bytes(values) }
+        };
+        let mut operands: Vec<(&str, Vec<u8>)> = vec![("p_x", bf16_bytes(x)), ("p_w", held(spec.taps_dtype, w))];
         for ((name, piece), dy) in names.iter().zip(&spec.pieces).zip(dys) {
-            let bytes = if piece.out_dtype == ReductionIoDType::F32 { f32_bytes(dy) } else { bf16_bytes(dy) };
-            operands.push((name.as_str(), bytes));
+            operands.push((name.as_str(), held(piece.out_dtype, dy)));
         }
         operands.extend([
-            ("p_bias", f32_bytes(bias)),
+            ("p_bias", held(spec.bias_dtype, bias)),
             ("p_state_in", bf16_bytes(state)),
             ("p_dstate_out", bf16_bytes(dsout)),
             ("p_valid", s32_bytes(valid)),
@@ -2464,10 +2521,13 @@ mod tests {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut compared = 0;
         // The last, a row of one token in a span of two under a zero eps and no bias: its padded token's
-        // activation zero, its head's norm zero.
-        for (head, rows, length, taps, accurate, eps) in
-            [(4u32, 2usize, 80usize, 4usize, false, 1e-6f32), (6, 1, 40, 4, true, 1e-6), (4, 1, 24, 48, false, 1e-6),
-             (4, 2, 30, 3, true, 1e-6), (4, 1, 2, 4, false, 1e-6), (2, 1, 1, 2, false, 0.0)]
+        // activation zero, its head's norm zero. Two hold their taps and bias in bf16, streamed and held: read
+        // widened, their gradients rounded once to bf16.
+        use ReductionIoDType::{Bf16, F32};
+        for (head, rows, length, taps, accurate, eps, params) in
+            [(4u32, 2usize, 80usize, 4usize, false, 1e-6f32, F32), (6, 1, 40, 4, true, 1e-6, F32),
+             (4, 1, 24, 48, false, 1e-6, Bf16), (4, 2, 30, 3, true, 1e-6, Bf16), (4, 1, 2, 4, false, 1e-6, F32),
+             (2, 1, 1, 2, false, 0.0, F32)]
         {
             let widths = [2 * head, 2 * head, 8];
             let channels: usize = widths.iter().sum::<u32>() as usize;
@@ -2483,11 +2543,13 @@ mod tests {
             spec.has_valid = true;
             spec.has_documents = true;
             spec.norm_eps_bits = eps.to_bits();
+            (spec.taps_dtype, spec.bias_dtype) = (params, params);
             let hist = taps - 1;
+            let held = |value: f32| if params == Bf16 { bf16(value) } else { value };
             let x: Vec<f32> = (0..rows * length * channels).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.09)).collect();
-            let w: Vec<f32> = (0..channels * taps).map(|i| (((i * 5 + 1) % 11) as f32 - 5.0) * 0.12).collect();
+            let w: Vec<f32> = (0..channels * taps).map(|i| held((((i * 5 + 1) % 11) as f32 - 5.0) * 0.12)).collect();
             let bias: Vec<f32> =
-                (0..channels).map(|i| if eps == 0.0 { 0.0 } else { ((i % 5) as f32 - 2.0) * 0.05 }).collect();
+                (0..channels).map(|i| if eps == 0.0 { 0.0 } else { held(((i % 5) as f32 - 2.0) * 0.05) }).collect();
             let state: Vec<f32> = (0..rows * hist * channels).map(|i| bf16((((i * 3 + 2) % 13) as f32 - 6.0) * 0.1)).collect();
             let valid: Vec<i32> = (0..rows * length).map(|i| i32::from(i % 9 != 4)).collect();
             let docs: Vec<i32> = (0..rows * length).map(|i| ((i % length) / 13 + i / length * 100) as i32).collect();
@@ -2506,10 +2568,11 @@ mod tests {
             let (got, layout) = run_backward(&spec, b300, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
             assert_eq!(layout.streamed, taps == 48, "{layout:?}");
             assert!(layout.spans > 1 || layout.streamed || length < taps, "the walk crosses spans: {layout:?}");
-            // The input's and `state_in`'s gradients each rounded once to bf16, half its unit of its value.
+            // The input's and `state_in`'s gradients each rounded once to bf16, and bf16 parameters' theirs: half a
+            // unit of its value.
             for (index, (name, (got, want))) in ["dx", "dstate_in", "dw", "db"].iter().zip(got.iter().zip(&want)).enumerate() {
                 let scale = want.iter().fold(1.0f64, |most, v| most.max(v.abs()));
-                let rounded = if index < 2 { 2f64.powi(-8) } else { 0.0 };
+                let rounded = if index < 2 || params == Bf16 { 2f64.powi(-8) } else { 0.0 };
                 for (i, (g, r)) in got.iter().zip(want).enumerate() {
                     let bound = 1e-4 * scale + rounded * r.abs();
                     assert!((f64::from(*g) - r).abs() <= bound, "taps {taps}: {name}[{i}] {g} != {r}");
@@ -2530,9 +2593,12 @@ mod tests {
                 compared += 1;
                 assert_eq!(streamed[0], got[0], "taps {taps}: dx streamed");
                 assert_eq!(streamed[1], got[1], "taps {taps}: dstate_in streamed");
+                // bf16 parameters' gradients a unit of bf16 apart where their sums straddle a rounding.
+                let unit = if params == Bf16 { 2f32.powi(-7) } else { 0.0 };
                 for (name, (s, g)) in ["dw", "db"].iter().zip(streamed[2..].iter().zip(&got[2..])) {
                     for (i, (a, b)) in s.iter().zip(g).enumerate() {
-                        assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "taps {taps}: {name}[{i}] {a} != {b}");
+                        let bound = 1e-5 * b.abs().max(1.0) + unit * b.abs();
+                        assert!((a - b).abs() <= bound, "taps {taps}: {name}[{i}] {a} != {b}");
                     }
                 }
             }

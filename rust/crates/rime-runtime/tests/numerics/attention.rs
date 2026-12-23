@@ -3,7 +3,9 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, Rounds, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
+    AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, Gate, GateAct, KeyCache, KeySpans, Pages,
+    QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
+    emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -127,6 +129,8 @@ fn attention(
         gqa_ratio: 1,
         swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, HEAD_DIM as u32),
         surface: Default::default(),
+        kv_splits: 1,
+        packed_heads: 1,
     })
     .unwrap()
 }
@@ -274,7 +278,19 @@ fn decoding_is_attention_whole_and_in_parts() {
     let whole = run(whole, &args, (BufferDType::Bf16, &[1, 1, heads, HEAD_DIM]), &[1, heads, 1], &scalars);
     let parts = emit_flash_decode_split_kv_ptx(spec(AttentionScheduleKind::DecodeSplitKv, 3)).unwrap();
     let parts = run(parts, &args, (BufferDType::F32, &[heads, 1, 3, HEAD_DIM]), &[heads, 1, 3], &scalars);
-    let merge = emit_flash_decode_merge_ptx(spec(AttentionScheduleKind::DecodeMerge, 3)).unwrap();
+    let merge = emit_decode_merge_ptx(DecodeMergeSpec {
+        target_sm,
+        io_dtype: ReductionIoDType::Bf16,
+        splits: 3,
+        value_dim: HEAD_DIM as u32,
+        heads: heads as u32,
+        sinks: None,
+        carried: None,
+        gate: None,
+        accurate: false,
+        uses_pdl: false,
+    })
+    .unwrap();
     let merged = run(merge, &parts.each_ref(), (BufferDType::Bf16, &[heads, 1, HEAD_DIM]), &[heads, 1], &[]);
     for (what, [output, sums]) in [("whole", whole), ("in parts", merged)] {
         assert_near(what, &values(&mut stream, &output), &expected, 0.01);
@@ -625,13 +641,24 @@ fn surface_kernel(
     (surface, softcap): (AttentionSurface, bool),
     pair: bool,
 ) -> GeneratedKernel {
+    emit_attention_ptx(&surface_spec(target_sm, direction, call, (surface, softcap), pair)).unwrap()
+}
+
+/// The spec of `surface_kernel`.
+fn surface_spec(
+    target_sm: TargetSm,
+    direction: AttentionDirection,
+    call: Call,
+    (surface, softcap): (AttentionSurface, bool),
+    pair: bool,
+) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
         _ => [64, 64, 1, 2],
     };
-    emit_attention_ptx(&AttentionCodegenSpec {
+    AttentionCodegenSpec {
         symbol: "surface".into(),
         target_sm,
         direction,
@@ -650,8 +677,9 @@ fn surface_kernel(
         gqa_ratio: (call.heads / call.kv_heads) as u32,
         swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, call.width as u32),
         surface: AttentionSurface { heads: call.heads as u32, ..surface },
-    })
-    .unwrap()
+        kv_splits: 1,
+        packed_heads: 1,
+    }
 }
 
 /// Uploads the spans' operands that `spans` states.
@@ -908,7 +936,8 @@ fn attention_takes_its_whole_surface() {
         let surface = AttentionSurface {
             layout,
             spans: Some(spans_form),
-            initial: if bshd { sinks_here.then_some(InitialState::Sinks { per_query: false }) } else { Some(InitialState::Carried { values: true }) },
+            sinks: (bshd && sinks_here).then_some(Sinks::Head),
+            carried: (!bshd).then_some(Carried { values: true }),
             values_in_key,
             accurate: !bshd,
             bias: Some(bias.bias),
@@ -980,8 +1009,25 @@ fn attention_takes_its_whole_surface() {
         };
         let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
-        let along: Vec<f32> = along.iter().map(|x| *x as f32).collect();
-        let along = f32s(&mut stream, &call.stats(), &along);
+        // `D` alone by the backward's own products (a delta call on the backward's layout: `O` in `D`'s place and the
+        // other terms, here none, in `dQ`'s zeros', which `D` adds into), against the reference's.
+        let delta_surface = AttentionSurface { delta: true, dq_only: true, bias_grads: false, ..surface };
+        let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
+        let along_got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let mut delta_args = vec![q.clone(), k.clone()];
+        if !values_in_key {
+            delta_args.push(v.clone());
+        }
+        delta_args.extend([d_out.clone(), lse.clone()]);
+        delta_args.extend(fill.map(|_| lse_tail.clone()));
+        delta_args.extend([output.clone(), along_got.clone()]);
+        delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+        delta_args.extend(bias.operands(&gpu, &mut stream));
+        delta_args.extend(drop_operands(&mut stream));
+        let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
+        stream.run(delta.launch(&delta_refs, &[&along_got], &scalars).unwrap()).unwrap();
+        assert_near(&format!("{what} D"), &values(&mut stream, &along_got), &along, 1e-2);
+        let along = along_got;
         let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
         let dq_got = zeros(&mut stream, &call.dims(h, sq, call.width));
         let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| zeros(&mut stream, &sizes(dims))).collect();
@@ -1010,5 +1056,479 @@ fn attention_takes_its_whole_surface() {
         for (name, got, want) in checks {
             assert_near(&format!("{what} backward {name}"), &values(&mut stream, &got), &want, 0.02);
         }
+    }
+}
+
+/// A server's decode on the forward, over each cache it keeps: two batch rows of 16 query heads over 2 of keys (a tile
+/// packs a key head's 8), each row its own number of keys. Its own rows, causal; rows the batch rows choose, three
+/// queries each with sinks of each query and a carried state, split and merged; head-major pages of 64 keys with spans
+/// and sinks of each head; pages of 16 keys split; pages of one key that it gathers, the values the keys' leading half.
+#[test]
+fn decoding_reads_every_cache_on_the_forward() {
+    const B: usize = 2;
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const CAP: usize = 192;
+    #[derive(Clone, Copy)]
+    struct Case {
+        what: &'static str,
+        queries: usize,
+        pages: Option<Pages>,
+        sources: bool,
+        kv_lens: [i32; B],
+        causal: bool,
+        spans: bool,
+        sinks: Option<Sinks>,
+        carried: Option<Carried>,
+        splits: u32,
+        values_in_key: bool,
+    }
+    let base = Case {
+        what: "",
+        queries: 1,
+        pages: None,
+        sources: false,
+        kv_lens: [190, 37],
+        causal: false,
+        spans: false,
+        sinks: None,
+        carried: None,
+        splits: 1,
+        values_in_key: false,
+    };
+    let cases = [
+        Case { what: "own rows", causal: true, ..base },
+        Case {
+            what: "chosen rows, split",
+            queries: 3,
+            sources: true,
+            kv_lens: [150, 100],
+            causal: true,
+            sinks: Some(Sinks::Query),
+            carried: Some(Carried { values: true }),
+            splits: 3,
+            ..base
+        },
+        Case {
+            what: "pages of 64",
+            pages: Some(Pages { size: 64, head_major: true }),
+            kv_lens: [190, 64],
+            spans: true,
+            sinks: Some(Sinks::Head),
+            ..base
+        },
+        Case { what: "pages of 16, split", queries: 2, pages: Some(Pages { size: 16, head_major: false }), kv_lens: [100, 192], causal: true, splits: 2, ..base },
+        Case { what: "pages of 1", pages: Some(Pages { size: 1, head_major: true }), kv_lens: [37, 190], values_in_key: true, ..base },
+    ];
+    let (gpu, mut stream, target_sm) = device();
+    let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
+    let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap();
+    for case in cases {
+        // nvgpu-lean's bundle-9150b615eddc decodes no `cp.async.mbarrier.arrive.noinc`, by which a row gather of pages
+        // under 8 keys completes on Hopper and Blackwell (run 51323106223): those cases run on silicon until it does.
+        let emulated = std::env::var_os("NVGPU_LEAN_GPU").is_some();
+        if emulated && case.pages.is_some_and(|pages| pages.size < 8) && matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
+            continue;
+        }
+        let (t, d) = (case.queries, HEAD_DIM);
+        let dv = if case.values_in_key { d / 2 } else { d };
+        let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
+        let q = filled(B * t * HQ * d, 3);
+        let (k, v) = (filled(B * CAP * HKV * d, 7), filled(B * CAP * HKV * dv, 11));
+        // Each query's keys: its row's, past its spans' start (and to their end), up to its place among them.
+        let kv_lens = case.kv_lens;
+        let starts: Vec<i32> = (0..B * t).map(|at| (at * 5 % 9) as i32).collect();
+        let ends: Vec<i32> = (0..B * t).map(|at| kv_lens[at / t] - (at % 3) as i32).collect();
+        let (first, last) = (starts.clone(), ends.clone());
+        let sees = move |row: usize, query: usize, key: usize| {
+            let len = kv_lens[row] as usize;
+            key < len
+                && (!case.causal || key + t <= len + query)
+                && (!case.spans || (first[row * t + query] as usize..last[row * t + query] as usize).contains(&key))
+        };
+        // Sinks of each head or query and a carried state (natural logits), as one start: a sink joins as one more key.
+        let sink_of = |row: usize, head: usize, query: usize| match case.sinks {
+            Some(Sinks::Head) => Some(head as f64 * 0.25 - 1.5),
+            Some(Sinks::Query) => Some(((row * 7 + query * 3 + head) % 11) as f64 * 0.25 - 1.0),
+            None => None,
+        };
+        let carried_of = |row: usize, head: usize, query: usize| {
+            let m = ((row + head + query) % 5) as f64 * 0.5 - 1.0;
+            let l = 1.0 + ((row * 3 + head + query) % 4) as f64;
+            let acc: Vec<f64> = (0..dv).map(|col| ((row + head * 3 + query + col) % 13) as f64 * 0.125 - 0.75).collect();
+            (m, l, acc)
+        };
+        let initial = |row: usize, head: usize, query: usize| -> Start {
+            let carried = case.carried.map(|_| carried_of(row, head, query));
+            match (carried, sink_of(row, head, query)) {
+                (None, None) => None,
+                (Some(start), None) => Some(start),
+                (None, Some(s)) => Some((s, 1.0, vec![0.0; dv])),
+                (Some((m, l, acc)), Some(s)) => {
+                    let peak = m.max(s);
+                    let alpha = (m - peak).exp();
+                    Some((peak, l * alpha + (s - peak).exp(), acc.iter().map(|a| a * alpha).collect()))
+                }
+            }
+        };
+        let (k_wide, v_wide) = (wide(&k), wide(&v));
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &initial,
+            values: if case.values_in_key { &k_wide } else { &v_wide },
+            value_heads_width: if case.values_in_key { d } else { dv },
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: None,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (_, out, sums) = reference.forward(&wide(&q), &k_wide);
+
+        // The cache as the call lays it: its rows, rows the batch rows choose (row 1 nobody's), or pages, a spare among them.
+        let laid_pool = |logical: &[f32], width: usize| -> (Vec<f32>, Vec<usize>, Option<Vec<i32>>) {
+            let at = |row: usize, key: usize, head: usize| ((row * CAP + key) * HKV + head) * width;
+            match (case.pages, case.sources) {
+                (Some(pages), _) => {
+                    let (size, per_row) = (pages.size as usize, CAP / pages.size as usize);
+                    let pool = B * per_row + 1;
+                    let table: Vec<i32> = (0..B * per_row).map(|j| (B * per_row - j) as i32).collect();
+                    let mut laid = filled(pool * size * HKV * width, 13);
+                    for (row, key, head) in iproduct(B, CAP, HKV) {
+                        let (page, within) = (table[row * per_row + key / size] as usize, key % size);
+                        let to = if pages.head_major { ((head * pool + page) * size + within) * width } else { ((page * size + within) * HKV + head) * width };
+                        laid[to..to + width].copy_from_slice(&logical[at(row, key, head)..at(row, key, head) + width]);
+                    }
+                    let dims = if pages.head_major { vec![HKV, pool, size, width] } else { vec![pool, size, HKV, width] };
+                    (laid, dims, Some(table))
+                }
+                (None, true) => {
+                    // Batch row 0 reads cache row 2, batch row 1 cache row 0.
+                    let mut laid = filled(3 * CAP * HKV * width, 17);
+                    for (row, cache_row) in [(0, 2), (1, 0)] {
+                        let span = CAP * HKV * width;
+                        laid[cache_row * span..(cache_row + 1) * span].copy_from_slice(&logical[row * span..(row + 1) * span]);
+                    }
+                    (laid, vec![3, CAP, HKV, width], None)
+                }
+                (None, false) => (logical.to_vec(), vec![B, CAP, HKV, width], None),
+            }
+        };
+        let (k_laid, k_dims, table) = laid_pool(&k, d);
+        let mut args = vec![upload(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q), upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)];
+        if !case.values_in_key {
+            let (v_laid, v_dims, _) = laid_pool(&v, dv);
+            args.push(upload(&gpu, &mut stream, &sizes(&v_dims), &v_laid));
+        }
+        if case.spans {
+            args.extend([i32s(&mut stream, &[B, t], &starts), i32s(&mut stream, &[B, t], &ends)]);
+        }
+        args.push(i32s(&mut stream, &[B], &kv_lens));
+        match (&table, case.sources) {
+            (Some(table), _) => args.push(i32s(&mut stream, &[B, table.len() / B], table)),
+            (None, true) => args.push(i32s(&mut stream, &[B], &[2, 0])),
+            (None, false) => {}
+        }
+        // A split call's starts join at the merge.
+        let mut starting: Vec<Tensor> = Vec::new();
+        match case.sinks {
+            Some(Sinks::Head) => starting.push(f32s(&mut stream, &[HQ], &(0..HQ).map(|h| sink_of(0, h, 0).unwrap() as f32).collect::<Vec<_>>())),
+            Some(Sinks::Query) => {
+                let sinks: Vec<f32> = iproduct(B, t, HQ).map(|(row, query, head)| sink_of(row, head, query).unwrap() as f32).collect();
+                starting.push(f32s(&mut stream, &[B, t, HQ], &sinks));
+            }
+            None => {}
+        }
+        if case.carried.is_some() {
+            let stats = |pick: fn(&(f64, f64, Vec<f64>)) -> f64| -> Vec<f32> {
+                iproduct(B, HQ, t).map(|(row, head, query)| pick(&carried_of(row, head, query)) as f32).collect()
+            };
+            let acc: Vec<f32> = iproduct(B, t, HQ).flat_map(|(row, query, head)| carried_of(row, head, query).2.into_iter().map(|a| a as f32)).collect();
+            starting.extend([
+                f32s(&mut stream, &[B, HQ, t], &stats(|s| s.0)),
+                f32s(&mut stream, &[B, HQ, t], &stats(|s| s.1)),
+                f32s(&mut stream, &[B, t, HQ, dv], &acc),
+            ]);
+        }
+        let split = case.splits > 1;
+        if !split {
+            args.extend(starting.iter().cloned());
+        }
+
+        // The planner's tile, packing and splits for this call; the forward over the cache.
+        let req = AttentionPlanRequest {
+            kind: if split { AttentionScheduleKind::DecodeSplitKv } else { AttentionScheduleKind::DecodeDirect },
+            seq_q: t as u32,
+            seq_kv: CAP as u32,
+            num_q_heads: HQ as u32,
+            num_kv_heads: HKV as u32,
+            value_dim: dv as u32,
+            page_size: case.pages.map_or(0, |pages| pages.size),
+            mask: if case.causal { AttentionMask::Causal } else { AttentionMask::Full },
+            requested_splits: case.splits,
+            batch: B as u32,
+            ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
+        };
+        let plan = derive_attention_plan(req, facts).unwrap();
+        let surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: HQ as u32,
+            spans: case.spans.then_some(KeySpans { runs: 1, ids: false, bits: false }),
+            sinks: case.sinks.filter(|_| !split),
+            carried: case.carried.filter(|_| !split),
+            cache: Some(KeyCache { pages: case.pages, sources: case.sources, partials: split }),
+            values_in_key: case.values_in_key,
+            ..AttentionSurface::default()
+        };
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
+        .unwrap_or_else(|e| panic!("{}: {e}", case.what));
+        let refs: Vec<&Tensor> = args.iter().collect();
+        let (output, lse) = if split {
+            let splits = plan.kv_splits as usize;
+            let parts = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits, dv])).unwrap();
+            let part_sums = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits])).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &[scale_log2e()]).unwrap()).unwrap();
+            let merge = emit_decode_merge_ptx(DecodeMergeSpec {
+                target_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                splits: plan.kv_splits,
+                value_dim: dv as u32,
+                heads: HQ as u32,
+                sinks: case.sinks,
+                carried: case.carried,
+                gate: None,
+                accurate: false,
+                uses_pdl: false,
+            })
+            .unwrap();
+            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B * HQ, t, dv])).unwrap();
+            let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t])).unwrap();
+            let mut merged = vec![&parts, &part_sums];
+            merged.extend(starting.iter());
+            stream.run(load(&gpu, &merge).launch(&merged, &[&output, &lse], &[]).unwrap()).unwrap();
+            (values(&mut stream, &output), values(&mut stream, &lse))
+        } else {
+            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B, t, HQ, dv])).unwrap();
+            let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B, HQ, t])).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &[scale_log2e()]).unwrap()).unwrap();
+            (values(&mut stream, &output), values(&mut stream, &lse))
+        };
+        let want = if split { out.clone() } else { laid(call, &out, dv) };
+        assert_near(&format!("{} output", case.what), &output, &want, 0.01);
+        assert_near(&format!("{} LSE", case.what), &lse, &sums, 1e-3);
+    }
+}
+
+
+/// `x` rounded to BF16, as a kernel stores it.
+fn bf16(x: f64) -> f64 {
+    let bits = (x as f32).to_bits();
+    f64::from(f32::from_bits(bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000))
+}
+
+/// A gate's activation and its derivative.
+fn act_of(act: GateAct, x: f64) -> (f64, f64) {
+    let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+    match act {
+        GateAct::Sigmoid => (sigmoid(x), sigmoid(x) * (1.0 - sigmoid(x))),
+        GateAct::Silu => (x * sigmoid(x), sigmoid(x) * (1.0 + x * (1.0 - sigmoid(x)))),
+        GateAct::Softplus => (x.max(0.0) + (-x.abs()).exp().ln_1p(), sigmoid(x)),
+        GateAct::Softplus2 => (x.max(0.0) + (-x.abs()).exp2().ln_1p() / std::f64::consts::LN_2, sigmoid(x * std::f64::consts::LN_2)),
+    }
+}
+
+/// The pairs `rope` turns in a head `width` wide: `(a, b)` of pair `p`.
+fn pairs(rope: Rope, width: usize) -> Vec<(usize, usize)> {
+    let start = if rope.trailing { width - rope.rotary_dim as usize } else { 0 };
+    let half = rope.rotary_dim as usize / 2;
+    (0..half).map(|p| if rope.interleaved { (start + 2 * p, start + 2 * p + 1) } else { (start + p, start + p + half) }).collect()
+}
+
+/// A call's edges, forward and back, against 64-bit arithmetic: an output gated by each activation, of each column and
+/// of each head, kept ungated too, over queries normed and turned in either order (half and interleaved pairs, the
+/// trailing or leading channels), kept as they were multiplied; the backward's pullback of the rotations of `dQ` and
+/// `dK`, `dQ`'s partials added in the order of their key tiles, the same bits twice; and a gated delta call's `D`, output
+/// gradient through the gate and the gate's own.
+#[test]
+fn attention_takes_its_edges() {
+    let (gpu, mut stream, target_sm) = device();
+    let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 96, keys: 96, width: 64, value_width: 64 };
+    let (b, h, sq, d, dv) = (call.batch, call.heads, call.queries, call.width, call.value_width);
+    let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
+    let zeros_i32 = |stream: &mut Stream, dims: &[usize]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), &vec![0i32; dims.iter().product()]).unwrap();
+    let q_host = filled(b * sq * h * d, 1);
+    let k_host = filled(b * call.keys * call.kv_heads * d, 2);
+    let v_host = filled(b * call.keys * call.kv_heads * dv, 5);
+    let weight: Vec<f32> = (0..d).map(|i| 0.75 + (i % 7) as f32 * 0.125).collect();
+    let sees = |_: usize, query: usize, key: usize| key <= query;
+    let (q, k, v) = (upload(&gpu, &mut stream, &call.dims(h, sq, d), &q_host), upload(&gpu, &mut stream, &call.dims(call.kv_heads, call.keys, d), &k_host), upload(&gpu, &mut stream, &call.dims(call.kv_heads, call.keys, dv), &v_host));
+    let scale = scale_log2e();
+    for (act, per_head, norm, rope, rope_first) in [
+        (GateAct::Sigmoid, false, true, Rope { rotary_dim: 32, interleaved: false, trailing: true, rows: true }, false),
+        (GateAct::Silu, true, true, Rope { rotary_dim: 64, interleaved: true, trailing: false, rows: true }, true),
+        (GateAct::Softplus, false, false, Rope { rotary_dim: 48, interleaved: false, trailing: false, rows: false }, false),
+        (GateAct::Softplus2, true, true, Rope { rotary_dim: 16, interleaved: true, trailing: true, rows: false }, false),
+    ] {
+        let what = format!("{act:?} gate{} over {rope:?}", if per_head { " a head" } else { "" });
+        let half = rope.rotary_dim as usize / 2;
+        let table_rows = if rope.rows { b } else { 1 };
+        let angle = |row: usize, token: usize, p: usize| (token as f64 + 1.0) * (p as f64 + 1.0) * 0.013 + row as f64 * 0.21;
+        let (cos, sin): (Vec<f32>, Vec<f32>) = iproduct(table_rows, sq, half).map(|(row, token, p)| (angle(row, token, p).cos() as f32, angle(row, token, p).sin() as f32)).unzip();
+        let gate_width = if per_head { 1 } else { dv };
+        let gate_host: Vec<f32> = (0..b * sq * h * gate_width).map(|i| ((i * 13 % 29) as f32 - 14.0) / 6.0).collect();
+        let (eps, scale_out) = (1e-6f64, 0.75f64);
+        // The queries the products take: normed and turned in the stated order, each rounded once.
+        let mut q_prime = vec![0.0; q_host.len()];
+        for (row, token, head) in iproduct(b, sq, h) {
+            let at = |col: usize| call.at((row, head, h), (token, sq), (col, d));
+            let x: Vec<f64> = (0..d).map(|col| f64::from(q_host[at(col)])).collect();
+            let r = if norm { 1.0 / (x.iter().map(|x| x * x).sum::<f64>() / d as f64 + eps).sqrt() } else { 1.0 };
+            let normed = |col: usize, value: f64| if norm { value * r * f64::from(weight[col]) } else { value };
+            let mut y: Vec<f64> = x.clone();
+            if !rope_first {
+                y = y.iter().enumerate().map(|(col, value)| normed(col, *value)).collect();
+            }
+            let trow = if rope.rows { row } else { 0 };
+            let mut turned = y.clone();
+            for (p, (a, c)) in pairs(rope, d).into_iter().enumerate() {
+                let (cs, sn) = (f64::from(cos[(trow * sq + token) * half + p]), f64::from(sin[(trow * sq + token) * half + p]));
+                turned[a] = y[a] * cs - y[c] * sn;
+                turned[c] = y[c] * cs + y[a] * sn;
+            }
+            if rope_first {
+                turned = turned.iter().enumerate().map(|(col, value)| normed(col, *value)).collect();
+            }
+            for col in 0..d {
+                q_prime[at(col)] = bf16(turned[col]);
+            }
+        }
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &|_, _, _| None,
+            values: &wide(&v_host),
+            value_heads_width: dv,
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: None,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (weights_ref, ungated, sums) = reference.forward(&q_prime, &wide(&k_host));
+        let gate_of = |row: usize, token: usize, head: usize, col: usize| f64::from(gate_host[((row * sq + token) * h + head) * gate_width + if per_head { 0 } else { col }]);
+        let mut gated = vec![0.0; ungated.len()];
+        for (at, (row, head, token)) in iproduct(b, h, sq).enumerate() {
+            for col in 0..dv {
+                gated[at * dv + col] = ungated[at * dv + col] * scale_out * act_of(act, gate_of(row, token, head, col)).0;
+            }
+        }
+
+        // The forward: `O`, its LSE, `O_u` and `Q'`.
+        let surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            gate: Some(Gate { act, per_head, scale: (scale_out as f32).to_bits(), keeps_ungated: true }),
+            query_prologue: Some(QueryPrologue { norm_eps: norm.then_some((eps as f32).to_bits()), rope: Some(rope), rope_first, keeps: true }),
+            ..AttentionSurface::default()
+        };
+        let spec = AttentionCodegenSpec { mask: AttentionMask::Causal, ..surface_spec(target_sm, AttentionDirection::Forward, call, (surface, false), false) };
+        let forward = load(&gpu, &emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{what}: {e}")));
+        let gate = upload(&gpu, &mut stream, &sizes(&[b, sq, h, gate_width]), &gate_host);
+        let mut args = vec![q.clone(), k.clone(), v.clone(), gate.clone()];
+        if norm {
+            args.push(f32s(&mut stream, &[d], &weight));
+        }
+        args.extend([f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)]);
+        let out_dims = sizes(&[b, sq, h, dv]);
+        let [o, o_u] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &out_dims).unwrap());
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let q_kept = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(h, sq, d)).unwrap();
+        let refs: Vec<&Tensor> = args.iter().collect();
+        stream.run(forward.launch(&refs, &[&o, &lse, &o_u, &q_kept], &[scale]).unwrap()).unwrap();
+        assert_near(&format!("{what} output"), &values(&mut stream, &o), &laid(call, &gated, dv), 0.01);
+        assert_near(&format!("{what} ungated output"), &values(&mut stream, &o_u), &laid(call, &ungated, dv), 0.01);
+        assert_near(&format!("{what} LSE"), &values(&mut stream, &lse), &sums, 1e-3);
+        assert_near(&format!("{what} queries"), &values(&mut stream, &q_kept), &q_prime, 0.01);
+
+        // The backward over `Q'` and `K'`: `dQ` and `dK` turned back by the rotations (the keys' tables the queries'),
+        // `dQ`'s partials in order, twice the same bits.
+        let cotangent = filled(b * sq * h * dv, 9);
+        let (along, [dq_turned, dk_turned, dv_ref], _) = reference.backward([&q_prime, &wide(&k_host)], (&weights_ref, &ungated), &wide(&cotangent));
+        let turned_back = |grads: &[f64], heads: usize| {
+            let mut out = grads.to_vec();
+            for (row, token, head) in iproduct(b, sq, heads) {
+                let trow = if rope.rows { row } else { 0 };
+                for (p, (a, c)) in pairs(rope, d).into_iter().enumerate() {
+                    let at = |col: usize| call.at((row, head, heads), (token, sq), (col, d));
+                    let (cs, sn) = (f64::from(cos[(trow * sq + token) * half + p]), f64::from(sin[(trow * sq + token) * half + p]));
+                    let (ga, gc) = (grads[at(a)], grads[at(c)]);
+                    out[at(a)] = cs * ga + sn * gc;
+                    out[at(c)] = cs * gc - sn * ga;
+                }
+            }
+            out
+        };
+        let back_surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            rope_pullback: Some(RopePullback { rope, query: true, key: true }),
+            deterministic: true,
+            ..AttentionSurface::default()
+        };
+        let back_spec = AttentionCodegenSpec { mask: AttentionMask::Causal, ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (back_surface, false), false) };
+        let back = load(&gpu, &emit_attention_ptx(&back_spec).unwrap_or_else(|e| panic!("{what} backward: {e}")));
+        let q_prime_t = upload(&gpu, &mut stream, &call.dims(h, sq, d), &q_prime.iter().map(|x| *x as f32).collect::<Vec<_>>());
+        let d_out = upload(&gpu, &mut stream, &call.dims(h, sq, dv), &cotangent);
+        let lse_t = f32s(&mut stream, &[b, h, sq], &sums.iter().map(|x| *x as f32).collect::<Vec<_>>());
+        let along_t = f32s(&mut stream, &[b, h, sq], &along.iter().map(|x| *x as f32).collect::<Vec<_>>());
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let dq = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, d)).unwrap();
+            let dk = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, d)).unwrap();
+            let dvt = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, dv)).unwrap();
+            let (turns, ticket) = (zeros_i32(&mut stream, &[b, h, sq]), zeros_i32(&mut stream, &[1]));
+            let tables = [f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)];
+            let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
+            stream.run(back.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
+            runs.push((values(&mut stream, &dq), values(&mut stream, &dk), values(&mut stream, &dvt)));
+        }
+        let (dq_got, dk_got, dv_got) = &runs[0];
+        assert!(runs[1].0.iter().zip(dq_got).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: a deterministic dQ differs between runs");
+        assert_near(&format!("{what} dQ"), dq_got, &turned_back(&dq_turned, h), 0.02);
+        assert_near(&format!("{what} dK"), dk_got, &turned_back(&dk_turned, call.kv_heads), 0.02);
+        assert_near(&format!("{what} dV"), dv_got, &dv_ref, 0.02);
+
+        // The gated delta call: `D` of the output gradient through the gate, that gradient, and the gate's.
+        let delta_surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            gate: Some(Gate { act, per_head, scale: (scale_out as f32).to_bits(), keeps_ungated: false }),
+            dq_only: true,
+            delta: true,
+            ..AttentionSurface::default()
+        };
+        let delta_spec = AttentionCodegenSpec { mask: AttentionMask::Causal, ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, false), false) };
+        let delta = load(&gpu, &emit_attention_ptx(&delta_spec).unwrap_or_else(|e| panic!("{what} delta: {e}")));
+        let terms = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let d_eff = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(h, sq, dv)).unwrap();
+        let d_gate = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, h, gate_width])).unwrap();
+        let o_u_t = f32s(&mut stream, &[b, sq, h, dv], &laid(call, &ungated, dv).iter().map(|x| *x as f32).collect::<Vec<_>>());
+        stream.run(delta.launch(&[&q_prime_t, &k, &v, &gate, &d_out, &lse_t, &o_u_t, &terms], &[&terms, &d_eff, &d_gate], &[scale]).unwrap()).unwrap();
+        let (mut want_eff, mut want_gate, mut want_d) = (vec![0.0; b * sq * h * dv], vec![0.0; b * sq * h * gate_width], vec![0.0; b * h * sq]);
+        for (row, token, head) in iproduct(b, sq, h) {
+            let at_ou = ((row * h + head) * sq + token) * dv;
+            for col in 0..dv {
+                let at = call.at((row, head, h), (token, sq), (col, dv));
+                let (a, slope) = act_of(act, gate_of(row, token, head, col));
+                let g = f64::from(cotangent[at]) * scale_out;
+                want_eff[at] = bf16(g * a);
+                want_gate[((row * sq + token) * h + head) * gate_width + if per_head { 0 } else { col }] += g * ungated[at_ou + col] * slope;
+                want_d[(row * h + head) * sq + token] += want_eff[at] * bf16(ungated[at_ou + col]);
+            }
+        }
+        assert_near(&format!("{what} delta D"), &values(&mut stream, &terms), &want_d, 0.02);
+        assert_near(&format!("{what} delta dO through the gate"), &values(&mut stream, &d_eff), &want_eff, 0.01);
+        assert_near(&format!("{what} delta gate's gradient"), &values(&mut stream, &d_gate), &want_gate, 0.02);
     }
 }
