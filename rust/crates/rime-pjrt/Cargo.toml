@@ -17,5 +17,8 @@ rime-facts = { path = "../rime-facts" }
 rime-graph = { path = "../rime-graph" }
 rime-xla = { path = "../rime-xla" }
 
+[dev-dependencies]
+rime-ptx = { path = "../rime-ptx" }
+
 [lints]
 workspace = true
