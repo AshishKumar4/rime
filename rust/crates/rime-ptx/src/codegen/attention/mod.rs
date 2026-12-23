@@ -433,10 +433,10 @@ impl AttentionCodegenSpec {
             let v_swz = effective_local_swizzle(self.dtype, local_dv, self.swizzle);
             check_tma_swizzle_row(self.target_sm, self.dtype, local_dv, v_swz)?;
         }
-        // A delta call's walk stages neither `P` nor `dS`, which make no gradient here: where a thread holds two rows,
-        // their tiles close the layout (`bwd`), which it leaves out.
+        // A delta call's walk stages neither `P` nor `dS`, which make no gradient here: its threads keep `P` in registers,
+        // or Blackwell's in tensor memory beside `dP`, and the tiles that close the layout (`bwd`) are left out.
         let smem_bytes =
-            if self.surface.delta && !is_blackwell_dc { res.smem_bytes - 2 * bwd::products_tile_bytes(self) } else { res.smem_bytes };
+            if self.surface.delta { res.smem_bytes - 2 * bwd::products_tile_bytes(self) } else { res.smem_bytes };
         // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
         let tile_m = if is_blackwell_dc && !is_bwd {
             self.block_q / blackwell_prefill_consumers(local_q)

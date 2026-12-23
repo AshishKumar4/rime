@@ -109,10 +109,10 @@ def walksOneTile (is_bwd : Bool) (mask : codegen.attention.AttentionMask) (bq bk
 
 /-- The tensor-memory columns of a Blackwell backward CTA (`backward_columns`): `dK` (`hd`), `dV` (`dv`) and a tail for
 the scores, `dP` and `dQ`; where they pass 512, each tile of keys takes two CTAs, either with its gradient and the tail
-past the wider; the tail alone without the keys' gradients (`keys`), and the scores and `dP` alone without the queries'
+past the wider; the tail alone without the keys' gradients (`keys`), and the probabilities beside `dP` without the queries'
 (`queries`, a delta call). -/
 def prefillBwdCols (bkv hd dv : Nat) (keys queries : Bool) : Nat :=
-  if keys = false then (if queries then max bkv hd else bkv)
+  if keys = false then (if queries then max bkv hd else 2 * bkv)
   else if hd + dv + max bkv hd ≤ 512 then hd + dv + max bkv hd else max hd dv + max bkv hd
 
 /-- Whether each tile of keys of a Blackwell backward takes two CTAs (`splits_key_tile`): the keys' and values' gradients
@@ -1197,7 +1197,21 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
   apply WP.spec_bind htail
   intro tail htv
   cases key_grads
-  · cases query_grads <;> simp [prefillBwdCols, htv, WP.spec_ok]
+  · cases query_grads
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hm : U32.checked_mul block_kv 2#u32 with
+      | none => simp only [WP.spec_ok]
+      | some v =>
+        have hv := attn_u32_checked_mul_some hm
+        have h2 : (2#u32 : U32).val = 2 := by decide
+        rw [h2] at hv
+        dsimp only
+        simp only [WP.spec_ok]
+        show v.val = prefillBwdCols block_kv.val head_dim.val value_dim.val false false
+        unfold prefillBwdCols
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        omega
+    · simp [prefillBwdCols, htv, WP.spec_ok]
   · simp only [↓reduceIte]
     apply WP.spec_bind (splits_key_tile_spec block_kv head_dim value_dim true)
     intro b hb

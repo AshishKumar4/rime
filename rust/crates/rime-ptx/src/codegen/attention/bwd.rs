@@ -823,7 +823,8 @@ fn emit_mbarrier_wait_phase(
 /// TMEM layout (`plan::backward_columns`):
 /// - `[0 .. head_dim)`: stationary `dK[block_kv, head_dim]`
 /// - `[head_dim .. head_dim + value_dim)`: stationary `dV[block_kv, value_dim]`
-/// - past them: scratch reused sequentially for `S`, `dP`, and `dQ_tile`
+/// - past them: scratch reused sequentially for `S`, `dP`, and `dQ_tile`; a delta call's, the probabilities it makes
+///   exact over `S`, and `dP` past them
 ///
 /// Where the columns hold not all three, each tile of keys takes two CTAs (`splits_key_gradients`): the first
 /// (`ctaid.x` even) accumulates `dK` and `dQ`, the second `dV` from `P` alone; either's gradient lies at column 0 and the
@@ -880,7 +881,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let d_col_chunks = (spec.head_dim / 8).max(1);
     // Tensor memory: `dK` (`head_dim` columns), `dV` (`value_dim`), then the scores, `dP` and `dQ` in turn; where each tile
     // of keys takes two CTAs, either's gradient at the start and the scratch past the wider; for the queries' gradient
-    // alone, the scratch only.
+    // alone, the scratch only; for a delta call, the scores that its probabilities overwrite, exact, then `dP` past them
+    // (`dp_tmem_off`, `plan::backward_columns`).
     let (dv_tmem_off, scratch_tmem_off) = if spec.surface.dq_only {
         (0, 0)
     } else if split {
@@ -888,6 +890,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     } else {
         (spec.head_dim, spec.head_dim + spec.value_dim)
     };
+    let dp_tmem_off = if spec.surface.delta { spec.block_kv } else { 0 };
 
     let mut body: Vec<String> = Vec::with_capacity(256);
     if spec.uses_pdl {
@@ -931,6 +934,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"),
         format!("add.u32 %r_tmem_dv, %r_tmem_dk, {dv_tmem_off};"),
         format!("add.u32 %r_tmem_scr, %r_tmem_dk, {scratch_tmem_off};"),
+        format!("add.u32 %r_tmem_dp, %r_tmem_scr, {dp_tmem_off};"),
         "shl.b32 %r_tmem_row, %r_warp, 21;".into(),
         "add.u32 %r_tmem_dk_row, %r_tmem_row, %r_tmem_dk;".into(),
         "add.u32 %r_tmem_dv_row, %r_tmem_row, %r_tmem_dv;".into(),
@@ -1169,6 +1173,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
             "tcgen05.wait::ld.sync.aligned;".into(),
         ]);
+        if spec.surface.delta && chunk > 0 {
+            body.push("tcgen05.wait::st.sync.aligned;".into());
+        }
         for c in 0..8u32 {
             let col = col_base + c;
             body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
@@ -1243,7 +1250,15 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 Some("%p_active_q"),
             );
         }
-        // A delta call keeps `P` itself there, which its sum of `P z dP` takes.
+        if spec.surface.delta {
+            // A delta call keeps `P` itself over its scores, exact, which its sum of `P z dP` takes: a store holds its
+            // registers until `tcgen05.wait::st`, which the next chunk's probabilities wait for.
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {col_base};"),
+                "tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tmem_col], {%f_p0, %f_p1, %f_p2, %f_p3, %f_p4, %f_p5, %f_p6, %f_p7};".into(),
+            ]);
+            continue;
+        }
         emit_store_8_elems_swizzled(
             &mut body,
             spec.dtype,
@@ -1253,9 +1268,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%r_ds_addr",
             "%r_local_q",
             col_base,
-            if spec.surface.delta { "%f_p" } else { "%f_s" },
+            "%f_s",
             Some(ds_rows),
         );
+    }
+    if spec.surface.delta {
+        body.push("tcgen05.wait::st.sync.aligned;".into());
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
@@ -1268,7 +1286,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
 
     // Step 3: dP = dO @ V^T -> TMEM scratch [0..block_kv)
-    emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_scr");
+    emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp");
     emit_mbarrier_wait_phase(&mut body, dp_bar_off, "%r_iter_phase", false, "DP");
     body.push("tcgen05.fence::after_thread_sync;".into());
     if !keys_too && ring.refills {
@@ -1297,18 +1315,25 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     };
     for chunk in 0..s_col_chunks {
         let col_base = chunk * 8;
-        emit_load_8_elems_swizzled(
-            &mut body,
-            spec.dtype,
-            p_swizzle,
-            spec.block_q,
-            spec.block_kv,
-            "%r_ds_addr",
-            "%r_local_q",
-            col_base,
-            "%f_p",
-            Some("%p_active_q"),
-        );
+        if spec.surface.delta {
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {col_base};"),
+                "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_p0, %f_p1, %f_p2, %f_p3, %f_p4, %f_p5, %f_p6, %f_p7}, [%r_tmem_col];".into(),
+            ]);
+        } else {
+            emit_load_8_elems_swizzled(
+                &mut body,
+                spec.dtype,
+                p_swizzle,
+                spec.block_q,
+                spec.block_kv,
+                "%r_ds_addr",
+                "%r_local_q",
+                col_base,
+                "%f_p",
+                Some("%p_active_q"),
+            );
+        }
         if bias_grads {
             emit_load_8_elems_swizzled(
                 &mut body,
@@ -1324,7 +1349,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             );
         }
         body.extend([
-            format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {col_base};"),
+            format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {};", dp_tmem_off + col_base),
             "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
             "tcgen05.wait::ld.sync.aligned;".into(),
         ]);
@@ -1690,7 +1715,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             PtxRegDecl::bank(PtxType::B32, "%r_p", 4),
             PtxRegDecl::named(
                 PtxType::B32,
-                &["%r_tmem_dk", "%r_tmem_dv", "%r_tmem_scr", "%r_idesc"],
+                &["%r_tmem_dk", "%r_tmem_dv", "%r_tmem_scr", "%r_tmem_dp", "%r_idesc"],
             ),
             PtxRegDecl::bank(PtxType::B16, "%h_p", 4),
             PtxRegDecl::named(PtxType::B16, &["%h_u0", "%h_u1"]),
