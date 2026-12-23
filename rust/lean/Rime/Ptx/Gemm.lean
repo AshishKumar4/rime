@@ -292,7 +292,7 @@ private theorem u32_leading_zeros_val (x : Std.U32) (hx : x.val ≠ 0) :
 
 /-- `u32::saturating_mul`: the product, or `u32::MAX` where it does not fit. -/
 @[step]
-private theorem u32_saturating_mul_spec (x y : Std.U32) :
+theorem u32_saturating_mul_spec (x y : Std.U32) :
     core.num.U32.saturating_mul x y ⦃ r => r.val = min U32.max (x.val * y.val) ⦄ := by
   have h : U32.max < 2 ^ 32 := by simp [U32.max_eq]
   simp only [core.num.U32.saturating_mul, WP.spec_ok, UScalar.val, BitVec.toNat_ofNat,
@@ -301,7 +301,7 @@ private theorem u32_saturating_mul_spec (x y : Std.U32) :
 
 /-- `u64::saturating_mul`: the product, or `u64::MAX` where it does not fit. -/
 @[step]
-private theorem u64_saturating_mul_spec (x y : Std.U64) :
+theorem u64_saturating_mul_spec (x y : Std.U64) :
     core.num.U64.saturating_mul x y ⦃ r => r.val = min U64.max (x.val * y.val) ⦄ := by
   have h : U64.max < 2 ^ 64 := by simp [U64.max_eq]
   simp only [core.num.U64.saturating_mul, WP.spec_ok, UScalar.val, BitVec.toNat_ofNat,

@@ -47,6 +47,7 @@
 --start-from=rime_ptx::codegen::attention::plan::validate_paged_kv_alignment
 --start-from=rime_ptx::codegen::attention::plan::derive_decode_kv_splits
 --start-from=rime_ptx::codegen::attention::plan::derive_attention_plan
+--start-from=rime_ptx::codegen::attention::plan::derive_vector_decode_plan
 --start-from=rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles
 --start-from=rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources
 --start-from=rime_ptx::codegen::recurrence::plan::validate_conv1d_spec

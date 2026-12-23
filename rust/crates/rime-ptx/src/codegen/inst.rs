@@ -733,6 +733,22 @@ pub enum Tcgen05A<R = Reg> {
     Tmem(Addr<R>),
 }
 
+/// The order of an atomic read-modify-write of global memory at GPU scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemOrder {
+    Relaxed,
+    AcqRel,
+}
+
+impl MemOrder {
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Relaxed => "relaxed",
+            Self::AcqRel => "acq_rel",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtxInst<R = Reg> {
     // --- values -------------------------------------------------------------------------------
@@ -749,6 +765,12 @@ pub enum PtxInst<R = Reg> {
     AtomGlobalCas { ty: PtxType, dst: R, addr: Addr<R>, old: Operand<R>, new: Operand<R> },
     /// Vectors are only of `AddF32`.
     RedGlobal { op: RedOp, addr: Addr<R>, src: Vec<Operand<R>> },
+    /// `atom.{relaxed,acq_rel}.gpu.global.add.u32`: adds `src` to the word, and what was there is in `dst`.
+    AtomGlobalAddU32 { order: MemOrder, dst: R, addr: Addr<R>, src: Operand<R> },
+    /// `ld.acquire.gpu.global.u32`: a load that what is written before a release of the word happens before.
+    LoadAcquireU32 { dst: R, addr: Addr<R> },
+    /// `st.release.gpu.global.u32`: a store after all that is written before it.
+    StoreReleaseU32 { addr: Addr<R>, src: Operand<R> },
     // --- collectives --------------------------------------------------------------------------
     Shfl { mode: ShflMode, dst: R, src: R, lane: Operand<R>, limit: Operand<R>, mask: Operand<R> },
     VoteBallot { dst: R, pred: R, mask: Operand<R> },
@@ -927,6 +949,15 @@ impl<R> PtxInst<R> {
             Self::RedGlobal { op, addr, src } => {
                 PtxInst::RedGlobal { op: *op, addr: addr.map(f), src: map_operands(src, f) }
             }
+            Self::AtomGlobalAddU32 { order, dst, addr, src } => {
+                let (addr, src) = (addr.map(f), src.map(f));
+                PtxInst::AtomGlobalAddU32 { order: *order, dst: f(Def, dst), addr, src }
+            }
+            Self::LoadAcquireU32 { dst, addr } => {
+                let addr = addr.map(f);
+                PtxInst::LoadAcquireU32 { dst: f(Def, dst), addr }
+            }
+            Self::StoreReleaseU32 { addr, src } => PtxInst::StoreReleaseU32 { addr: addr.map(f), src: src.map(f) },
             Self::Shfl { mode, dst, src, lane, limit, mask } => {
                 let src = f(Use, src);
                 let (lane, limit, mask) = (lane.map(f), limit.map(f), mask.map(f));
@@ -1096,7 +1127,10 @@ impl<R> PtxInst<R> {
             Self::Store { addr, src, .. } | Self::RedGlobal { addr, src, .. } => {
                 once(&mut addr.base).chain(src).collect()
             }
-            Self::AtomSharedAddU32 { addr, src, .. } => vec![&mut addr.base, src],
+            Self::AtomSharedAddU32 { addr, src, .. }
+            | Self::AtomGlobalAddU32 { addr, src, .. }
+            | Self::StoreReleaseU32 { addr, src } => vec![&mut addr.base, src],
+            Self::LoadAcquireU32 { addr, .. } => vec![&mut addr.base],
             Self::AtomGlobalCas { addr, old, new, .. } => vec![&mut addr.base, old, new],
             Self::Shfl { lane, limit, mask, .. } => vec![lane, limit, mask],
             Self::VoteBallot { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
@@ -1170,6 +1204,9 @@ impl<R> PtxInst<R> {
                 | Self::AtomSharedAddU32 { .. }
                 | Self::AtomGlobalCas { .. }
                 | Self::RedGlobal { .. }
+                | Self::AtomGlobalAddU32 { .. }
+                | Self::LoadAcquireU32 { .. }
+                | Self::StoreReleaseU32 { .. }
                 | Self::NoUnroll
         )
     }
@@ -1250,6 +1287,9 @@ impl<R> PtxInst<R> {
                 format!("red.global.add.{}f32", vector_modifier(src.len()))
             }
             Self::RedGlobal { op, .. } => format!("red.global.{}", op.text()),
+            Self::AtomGlobalAddU32 { order, .. } => format!("atom.{}.gpu.global.add.u32", order.text()),
+            Self::LoadAcquireU32 { .. } => "ld.acquire.gpu.global.u32".into(),
+            Self::StoreReleaseU32 { .. } => "st.release.gpu.global.u32".into(),
             Self::Shfl { mode, .. } => format!("shfl.sync.{}.b32", mode.text()),
             Self::VoteBallot { .. } => "vote.sync.ballot.b32".into(),
             Self::BarWarpSync { .. } => "bar.warp.sync".into(),
@@ -1389,6 +1429,9 @@ impl<R: Display> Display for PtxInst<R> {
             Self::AtomSharedAddU32 { dst, addr, src } => write!(f, " {dst}, {addr}, {src}"),
             Self::AtomGlobalCas { dst, addr, old, new, .. } => write!(f, " {dst}, {addr}, {old}, {new}"),
             Self::RedGlobal { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
+            Self::AtomGlobalAddU32 { dst, addr, src, .. } => write!(f, " {dst}, {addr}, {src}"),
+            Self::LoadAcquireU32 { dst, addr } => write!(f, " {dst}, {addr}"),
+            Self::StoreReleaseU32 { addr, src } => write!(f, " {addr}, {src}"),
             Self::Shfl { dst, src, lane, limit, mask, .. } => {
                 write!(f, " {dst}, {src}, {lane}, {limit}, {mask}")
             }
@@ -1885,7 +1928,15 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
     }
     let family = opcode.split(['.', ':']).next()?;
     match (family, opcode) {
+        (_, "ld.acquire.gpu.global.u32") => Some(PtxInst::LoadAcquireU32 { dst: args.reg()?, addr: args.addr()? }),
+        (_, "st.release.gpu.global.u32") => Some(PtxInst::StoreReleaseU32 { addr: args.addr()?, src: args.operand()? }),
         ("ld" | "st", _) => parse_memory(opcode, args),
+        (_, "atom.relaxed.gpu.global.add.u32" | "atom.acq_rel.gpu.global.add.u32") => Some(PtxInst::AtomGlobalAddU32 {
+            order: if opcode.contains(".acq_rel.") { MemOrder::AcqRel } else { MemOrder::Relaxed },
+            dst: args.reg()?,
+            addr: args.addr()?,
+            src: args.operand()?,
+        }),
         ("mma", _) => parse_mma_sync(opcode, args),
         ("wgmma", _) => parse_wgmma(opcode, args),
         ("tcgen05", _) => parse_tcgen05(opcode, args),

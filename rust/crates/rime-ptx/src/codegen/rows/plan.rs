@@ -18,10 +18,8 @@ pub const ROW_UNGATED_TWO_WARP_MAX_COLS: u32 = 2560;
 pub const ROW_CONTROL_REGISTERS: u32 = 48;
 /// Working matrices held per thread in SMEM during Sinkhorn backward beside kept checkpoint states.
 pub const SINKHORN_WORKING_MATRICES: u32 = 5;
-/// Maximum stream/lane count supported for fused in-register mHC / Sinkhorn / LoopRes+ kernels.
-pub const MAX_FUSED_STREAMS: u32 = 16;
-/// Maximum Sinkhorn square matrix dimension (`H <= 8` -> 64 elements/matrix).
-pub const MAX_SINKHORN_DIM: u32 = 8;
+/// Maximum ABI divisor representable in `DimConstraint::DivArgDim` (`u16::MAX`).
+pub const MAX_ABI_STREAM_DIVISOR: u32 = u16::MAX as u32;
 
 /// Single-load row caching tier derived from hardware SMEM budget and row width hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +72,7 @@ pub enum RowSpecError {
     InvalidRouteCount,
     InvalidBlockQuantConfig,
     InvalidChainConfig,
+    MixedPackedSwiglu,
     Legalize(IsaLegalityError),
 }
 
@@ -236,12 +235,35 @@ pub enum SwigluLayout {
 pub struct SwigluSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
+    pub up_dtype: ReductionIoDType,
     pub layout: SwigluLayout,
     pub backward: bool,
     pub accurate: bool,
     pub uses_pdl: bool,
     pub threads_per_block: u32,
     pub row_width_hint: u32,
+}
+
+impl SwigluSpec {
+    /// Whether `gate` (`io_dtype`) and `up` (`up_dtype`) have distinct storage dtypes.
+    pub const fn is_mixed(self) -> bool {
+        !matches!(
+            (self.io_dtype, self.up_dtype),
+            (ReductionIoDType::F32, ReductionIoDType::F32)
+                | (ReductionIoDType::Bf16, ReductionIoDType::Bf16)
+                | (ReductionIoDType::F16, ReductionIoDType::F16)
+        )
+    }
+
+    /// Output (and backward `dy`) storage dtype: `F32` when `gate` and `up` dtypes differ
+    /// (matching JAX promotion across `f32`/`bf16`/`f16`), otherwise `io_dtype`.
+    pub const fn out_dtype(self) -> ReductionIoDType {
+        if self.is_mixed() {
+            ReductionIoDType::F32
+        } else {
+            self.io_dtype
+        }
+    }
 }
 
 /// Complete specification for LoopRes+/mHC collapsed-stream RMSNorm (forward or backward).
@@ -275,6 +297,7 @@ pub enum StreamMixKind {
 pub struct MhcStreamMixSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
+    pub branch_dtype: ReductionIoDType,
     pub kind: StreamMixKind,
     pub streams: u32,
     pub backward: bool,
@@ -549,16 +572,20 @@ pub const fn derive_persistent_ctas(
     }
 }
 
-/// Certified SMEM-backed launch and checkpoint plan for Sinkhorn forward/backward.
+/// Certified launch, residency, and checkpoint plan for Sinkhorn forward/backward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SinkhornPlan {
     pub threads_per_block: u32,
     pub warps_per_block: u32,
+    /// `true` when per-thread working matrices fit in `per_thread_regs - ROW_CONTROL_REGISTERS`
+    /// and live in registers (0 SMEM for working state; SMEM used only for backward checkpoints).
+    pub working_in_regs: bool,
     /// Number of checkpoint matrices kept per thread in SMEM (`0` on forward / `iters == 1` / tight SMEM).
     pub kept_checkpoints: u32,
     /// Rounds between saved checkpoints (`1` on forward or full checkpointing).
     pub checkpoint_every: u32,
-    /// Total f32 workspace elements per thread in SMEM (`hh` forward; `5*hh + 2*h + kept*hh` backward).
+    /// Total f32 workspace elements per thread in SMEM (`0` when forward is register-resident;
+    /// `kept*hh` when backward working state is in registers; `hh` / `5*hh + 2*h + kept*hh` in SMEM).
     pub per_thread_floats: u32,
     /// Exact 128B-aligned dynamic SMEM bytes (`threads_per_block * per_thread_floats * 4 <= max_smem_bytes`).
     pub smem_bytes: u32,
@@ -566,11 +593,12 @@ pub struct SinkhornPlan {
     pub min_cta_per_sm: u32,
 }
 
-/// Pure Aeneas-extractable SMEM workspace and checkpoint planner for Sinkhorn forward/backward.
+/// Pure Aeneas-extractable register/SMEM workspace and checkpoint planner for Sinkhorn forward/backward.
 ///
-/// Certifies exact per-thread SMEM workspace (`5*h*h + 2*h + kept*h*h` floats backward, `h*h` forward),
-/// exact 128B-aligned CTA SMEM `<= facts.max_smem_bytes`, constant scalar register feasibility, and
-/// complete checkpoint coverage across all `iters - 1` backward rounds.
+/// Derives residency from `per_thread_regs - ROW_CONTROL_REGISTERS`: keeps working state in registers
+/// whenever `hh` (forward) or `5*hh + 2*h` (backward) fits, placing in SMEM only what exceeds the
+/// register budget plus backward checkpoints, while certifying 128B-aligned SMEM `<= max_smem_bytes`
+/// and complete checkpoint coverage across all `iters - 1` backward rounds.
 pub const fn derive_sinkhorn_plan(
     dim: u32,
     iters: u32,
@@ -578,7 +606,7 @@ pub const fn derive_sinkhorn_plan(
     warps: u32,
     facts: NvidiaTargetFacts,
 ) -> Result<SinkhornPlan, RowSpecError> {
-    if dim == 0 || dim > MAX_SINKHORN_DIM {
+    if dim == 0 {
         return Err(RowSpecError::InvalidSinkhornDim);
     }
     if iters == 0 {
@@ -600,13 +628,37 @@ pub const fn derive_sinkhorn_plan(
     if per_thread_regs < ROW_CONTROL_REGISTERS {
         return Err(RowSpecError::SinkhornRegistersExceeded);
     }
-    let hh = dim * dim;
-    let base_floats = if backward {
-        SINKHORN_WORKING_MATRICES * hh + 2 * dim
+    let avail_work_regs = per_thread_regs - ROW_CONTROL_REGISTERS;
+    let hh = match dim.checked_mul(dim) {
+        Some(v) => v,
+        None => return Err(RowSpecError::SmemBudgetInsufficient),
+    };
+    let work_floats = if backward {
+        let work = match SINKHORN_WORKING_MATRICES.checked_mul(hh) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let lines = match dim.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        match work.checked_add(lines) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        }
     } else {
         hh
     };
-    let base_smem = threads * base_floats * 4;
+    let working_in_regs = work_floats <= avail_work_regs;
+    let base_floats = if working_in_regs { 0u32 } else { work_floats };
+    let thread_floats = match threads.checked_mul(base_floats) {
+        Some(v) => v,
+        None => return Err(RowSpecError::SmemBudgetInsufficient),
+    };
+    let base_smem = match thread_floats.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(RowSpecError::SmemBudgetInsufficient),
+    };
     if base_smem > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
@@ -614,7 +666,14 @@ pub const fn derive_sinkhorn_plan(
         (0u32, 1u32)
     } else {
         let rounds = iters - 1;
-        let per_ckpt_smem = threads * hh * 4;
+        let ckpt_floats = match threads.checked_mul(hh) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let per_ckpt_smem = match ckpt_floats.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
         let avail_ckpt_smem = facts.max_smem_bytes - base_smem;
         let max_kept = avail_ckpt_smem / per_ckpt_smem;
         let used_kept = if max_kept < rounds { max_kept } else { rounds };
@@ -635,6 +694,7 @@ pub const fn derive_sinkhorn_plan(
     Ok(SinkhornPlan {
         threads_per_block: threads,
         warps_per_block: warps,
+        working_in_regs,
         kept_checkpoints,
         checkpoint_every,
         per_thread_floats,
@@ -690,46 +750,89 @@ pub const fn validate_swiglu_spec(
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if matches!(spec.layout, SwigluLayout::Packed) && spec.is_mixed() {
+        Err(RowSpecError::MixedPackedSwiglu)
     } else {
         let requested = if spec.threads_per_block == 0 {
             128
         } else {
             spec.threads_per_block
         };
-        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+        derive_row_launch_plan(spec.out_dtype(), spec.row_width_hint, 0, false, requested, facts)
     }
 }
 
 /// Certifies `MhcCollapsedNormSpec` against `facts` and derives its launch plan (Aeneas-clean).
+/// Stream capacity is bounded by checked SMEM and the ABI divisor budget (`u16::MAX`).
 pub const fn validate_mhc_collapsed_spec(
     spec: MhcCollapsedNormSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
-    } else if spec.streams == 0 || spec.streams > MAX_FUSED_STREAMS {
+    } else if spec.streams == 0 || spec.streams > MAX_ABI_STREAM_DIVISOR {
         Err(RowSpecError::InvalidStreamCount)
     } else {
-        // Stage the collapsed row (1 row width) in SMEM so Pass 2 avoids recomputing the collapse.
-        derive_row_launch_plan(
+        let plan = match derive_row_launch_plan(
             spec.io_dtype,
             spec.row_width_hint,
             1,
             false,
             spec.threads_per_block,
             facts,
-        )
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let raw_pre = match spec.streams.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let pre_bytes = match checked_align_up(raw_pre, 128) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let min_total = match plan.reduce_scratch_bytes.checked_add(pre_bytes) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        if min_total > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        let with_stage = match plan.total_smem_bytes.checked_add(pre_bytes) {
+            Some(v) if v <= facts.max_smem_bytes => Some(v),
+            _ => None,
+        };
+        let (stage_smem_bytes, total_smem_bytes, cache_tier) = match with_stage {
+            Some(total) => (
+                pre_bytes + plan.stage_smem_bytes,
+                total,
+                plan.cache_tier,
+            ),
+            None => (pre_bytes, min_total, RowCacheTier::Streaming),
+        };
+        let fits_two = total_smem_bytes <= facts.max_smem_bytes / 2
+            && plan.threads_per_block <= 512
+            && plan.threads_per_block * 2 <= facts.resident_threads;
+        Ok(RowLaunchPlan {
+            stage_smem_bytes,
+            total_smem_bytes,
+            min_cta_per_sm: if fits_two { 2 } else { 1 },
+            cache_tier,
+            ..plan
+        })
     }
 }
 
 /// Certifies `MhcStreamMixSpec` against `facts` and derives its launch plan (Aeneas-clean).
+/// Stream capacity is bounded by checked SMEM for `[S, S]` + `[S]` and the ABI divisor budget.
 pub const fn validate_mhc_stream_mix_spec(
     spec: MhcStreamMixSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
-    } else if spec.streams == 0 || spec.streams > MAX_FUSED_STREAMS {
+    } else if spec.streams == 0 || spec.streams > MAX_ABI_STREAM_DIVISOR {
         Err(RowSpecError::InvalidStreamCount)
     } else {
         let requested = if spec.threads_per_block == 0 {
@@ -737,7 +840,50 @@ pub const fn validate_mhc_stream_mix_spec(
         } else {
             spec.threads_per_block
         };
-        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+        let plan = match derive_row_launch_plan(
+            spec.io_dtype,
+            spec.row_width_hint,
+            0,
+            false,
+            requested,
+            facts,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let ss = match spec.streams.checked_mul(spec.streams) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let floats = match ss.checked_add(spec.streams) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let raw_bytes = match floats.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let mix_smem = match checked_align_up(raw_bytes, 128) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let total = match plan.reduce_scratch_bytes.checked_add(mix_smem) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        if total > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else {
+            let fits_two = total <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads;
+            Ok(RowLaunchPlan {
+                stage_smem_bytes: mix_smem,
+                total_smem_bytes: total,
+                min_cta_per_sm: if fits_two { 2 } else { 1 },
+                ..plan
+            })
+        }
     }
 }
 
@@ -748,7 +894,7 @@ pub const fn validate_sinkhorn_spec(
 ) -> Result<SinkhornPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
-    } else if spec.dim == 0 || spec.dim > MAX_SINKHORN_DIM {
+    } else if spec.dim == 0 {
         Err(RowSpecError::InvalidSinkhornDim)
     } else if spec.iters == 0 {
         Err(RowSpecError::InvalidSinkhornIters)
@@ -771,13 +917,14 @@ pub const fn validate_sinkhorn_spec(
 }
 
 /// Certifies `MixedSourcesSpec` against `facts` and derives its launch plan (Aeneas-clean).
+/// Source capacity is bounded by checked SMEM (`2 * sources * 4`) and the ABI divisor budget.
 pub const fn validate_mixed_sources_spec(
     spec: MixedSourcesSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
-    } else if spec.sources == 0 || spec.sources > MAX_FUSED_STREAMS {
+    } else if spec.sources == 0 || spec.sources > MAX_ABI_STREAM_DIVISOR {
         Err(RowSpecError::InvalidStreamCount)
     } else {
         // Reserve 2 * sources * 4 bytes (squares + dots) in addition to warp scratch via base plan.
@@ -792,14 +939,28 @@ pub const fn validate_mixed_sources_spec(
             Ok(p) => p,
             Err(e) => return Err(e),
         };
-        let extra = align_up(spec.sources * 2 * 4, 128);
-        let total = plan.reduce_scratch_bytes + extra;
+        let raw_extra = match spec.sources.checked_mul(8) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let extra = match checked_align_up(raw_extra, 128) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let total = match plan.reduce_scratch_bytes.checked_add(extra) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
         if total > facts.max_smem_bytes {
             Err(RowSpecError::SmemBudgetInsufficient)
         } else {
+            let fits_two = total <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads;
             Ok(RowLaunchPlan {
                 stage_smem_bytes: extra,
                 total_smem_bytes: total,
+                min_cta_per_sm: if fits_two { 2 } else { 1 },
                 ..plan
             })
         }

@@ -2291,6 +2291,7 @@ def codegen_emit_attention_ptx(
     spans: int | None = None,
     span_ids: bool = False,
     span_bits: bool = False,
+    sinks: str | None = None,
     initial: str | None = None,
     values_in_key: bool = False,
     accurate: bool = False,
@@ -2309,6 +2310,27 @@ def codegen_emit_attention_ptx(
     query_scales: bool = False,
     key_scales: bool = False,
     rounds: float | None = None,
+    page_size: int = 0,
+    head_major_pages: bool = False,
+    sources: bool = False,
+    cache: bool = False,
+    partials: bool = False,
+    kv_splits: int = 1,
+    packed_heads: int = 1,
+    gate: Literal["sigmoid", "silu", "softplus", "softplus2"] | None = None,
+    gate_per_head: bool = False,
+    output_scale: float = 1.0,
+    keeps_ungated: bool = False,
+    query_norm_eps: float | None = None,
+    rope: Literal["interleaved", "half"] | None = None,
+    rotary_dim: int = 0,
+    rope_span: Literal["leading", "trailing"] = "leading",
+    rope_rows: bool = False,
+    prologue_order: Literal["norm_rope", "rope_norm"] = "norm_rope",
+    query_rope: bool = False,
+    key_rope: bool = False,
+    keeps_prologued: bool = False,
+    deterministic: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2390,6 +2412,7 @@ def codegen_emit_swiglu_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 4096,
+    up_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mhc_collapsed_norm_ptx(
     target_sm: str,
@@ -2414,6 +2437,7 @@ def codegen_emit_mhc_stream_mix_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    branch_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,
@@ -2687,6 +2711,24 @@ def codegen_emit_linear_ce_ptx(
     requested_tile_n: int = 0,
     requested_tile_k: int = 0,
 ) -> GeneratedKernelDict: ...
+class AttentionLaunchPlanDict(TypedDict):
+    family: str
+    block_q: int
+    block_kv: int
+    head_dim: int
+    value_dim: int
+    gqa_ratio: int
+    gqa_packed_q: bool
+    gqa_group_tile: int
+    uses_tensor_core: bool
+    stages: int
+    threads_per_block: int
+    smem_bytes: int
+    tmem_columns: int
+    kv_splits: int
+    page_size: int
+    swizzle: str
+
 def codegen_plan_attention_launch(
     target_sm: str,
     batch: int,
@@ -2712,7 +2754,7 @@ def codegen_plan_attention_launch(
     requested_stages: int = 0,
     requested_splits: int = 0,
     keeps_probabilities: bool = False,
-) -> dict[str, object]: ...
+) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
     batch: int,
@@ -2846,6 +2888,7 @@ def codegen_emit_recurrence_step_staged_ptx(
     gate_limit_lo: float | None = None,
     gate_limit_hi: float | None = None,
     write_step: bool = False,
+    gate_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
     target_sm: str,

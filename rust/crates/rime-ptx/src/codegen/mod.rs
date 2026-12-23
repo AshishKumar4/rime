@@ -2,6 +2,7 @@
 //! `sm_120a`, `sm_80`/`sm_86`/`sm_89`).
 
 pub mod abi;
+mod audit_dump;
 pub mod attention;
 pub mod certify;
 pub mod cost;
