@@ -5,8 +5,8 @@ Provides the single source of truth for:
   `rust/target` and `rust/lean` before descent).
 - `sync-except`: top-level subdirectories under `rust/` excluded when syncing sources into the
   build cache via `tools/sync_tree.py`.
-- `crate-digest`: SHA-256 digest over every file of one crate's own build, which its Lean extraction
-  (`tools/aeneas_lean.sh`) is kept by.
+- `crate-digest`: SHA-256 digest over every file of one crate's own build and the settings Cargo builds it
+  under here, which its Lean extraction (`tools/aeneas_lean.sh`) is kept by.
 """
 
 from __future__ import annotations
@@ -68,30 +68,50 @@ def iter_files(root: Path, paths: tuple[str, ...], *, exclude_rust_subdirs: bool
 
 def crate_build(root: Path, crate: str) -> tuple[str, ...]:
     """What the library of workspace crate `crate` is built of: its files and those of every workspace crate it
-    depends on (`UNBUILT` aside), any file elsewhere one of them takes as a module (`#[path]`), the workspace's
-    manifest and lock, and the toolchain."""
+    depends on or names a file of (`UNBUILT` aside), any other file one of them names outside itself (`#[path]`,
+    `include!`), the workspace's manifest and lock, and the toolchain."""
     held = {tomllib.loads(path.read_text())["package"]["name"]: path.parent
             for path in sorted((root / RUST_ROOT / "crates").glob("*/Cargo.toml"))}
-    built, left = set(), [crate]
+    parts: dict[str, list[str]] = {}
+    named, left = set(), [crate]
     while left:
-        if (name := left.pop()) in built:
+        if (name := left.pop()) in parts:
             continue
-        built.add(name)
+        parts[name] = [path.relative_to(root).as_posix() for path in sorted(held[name].iterdir())
+                       if path.name not in UNBUILT]
         manifest = tomllib.loads((held[name] / "Cargo.toml").read_text())
         for table in (manifest, *manifest.get("target", {}).values()):
             for kind in ("dependencies", "build-dependencies"):
                 left += [each.get("package", key) if isinstance(each, dict) else key
                          for key, each in table.get(kind, {}).items()
                          if (each.get("package", key) if isinstance(each, dict) else key) in held]
-    parts = [path.relative_to(root).as_posix() for name in sorted(built) for path in sorted(held[name].iterdir())
-             if path.name not in UNBUILT]
-    taken = {os.path.relpath(path.parent / module, root) for part in parts for path in iter_files(root, (part,))
-             if path.suffix == ".rs" for module in re.findall(r'#\[path\s*=\s*"([^"]+)"\]', path.read_text())}
-    return (*parts, *sorted(taken), f"{RUST_ROOT}/Cargo.toml", f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
+        for path in iter_files(root, tuple(parts[name])):
+            for there in re.findall(r'"([^"\n]*\.\./[^"\n]*)"', path.read_text()) if path.suffix == ".rs" else ():
+                for base in (path.parent, held[name]):
+                    file = Path(os.path.normpath(base / there.lstrip("/")))
+                    if file.is_file():
+                        owners = [other for other, place in held.items() if file.is_relative_to(place)]
+                        left += owners
+                        named |= set() if owners else {os.path.relpath(file, root)}
+    return (*(part for name in sorted(parts) for part in parts[name]), *sorted(named), f"{RUST_ROOT}/Cargo.toml",
+            f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
 
 
 UNBUILT = ("tests", "benches", "examples", "target")
 """A crate's directories that no build of its library reads."""
+
+
+def cargo_settings(directory: Path) -> Iterator[tuple[str, bytes]]:
+    """What Cargo builds the crate at `directory` under beside its files: the variables it and rustc read, but where
+    they keep things, and each configuration file it merges, from that directory up and its home."""
+    for name, value in sorted(os.environ.items()):
+        if re.fullmatch(r"RUSTFLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
+            yield name, value.encode()
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for held in dict.fromkeys((*(up / ".cargo" for up in (directory, *directory.parents)), home)):
+        for name in ("config", "config.toml"):
+            if (held / name).is_file():
+                yield name, (held / name).read_bytes()
 
 
 def digest_of(root: Path, paths: tuple[str, ...]) -> bytes:
@@ -118,6 +138,9 @@ if __name__ == "__main__":
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
     elif cmd == "crate-digest" and len(sys.argv) > 2:
-        print(digest_of(Path("."), (*crate_build(Path("."), sys.argv[2]), *sys.argv[3:])).hex())
+        built = hashlib.sha256(digest_of(Path("."), (*crate_build(Path("."), sys.argv[2]), *sys.argv[3:])))
+        for setting, value in cargo_settings(Path(RUST_ROOT, "crates", sys.argv[2]).resolve()):
+            built.update(f"{setting}\0{len(value)}\0".encode() + value)
+        print(built.hexdigest())
     else:
         raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...>")

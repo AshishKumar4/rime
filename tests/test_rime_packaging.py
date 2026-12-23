@@ -1212,20 +1212,21 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
 
 def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothing_else(tmp_path: Path) -> None:
     """The digest an extraction is kept by (`tools/rust_inputs.py crate-digest`) moves with the crate, a workspace crate
-    it depends on, a module it takes from another's file, the lock and a file named beside them; not with the rest of
-    that other crate, nor with tests no library reads."""
+    it depends on or takes a file of, the lock, a file named beside them, the caller's compiler flags and Cargo's
+    configuration; not with any other crate, nor with tests no library reads."""
     def written(name: str, text: str) -> None:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
 
-    def digest() -> str:
+    def digest(**flags: str) -> str:
         return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "crate-digest", "top", "args"], cwd=tmp_path,
-                              check=True, stdout=subprocess.PIPE, text=True).stdout
+                              check=True, stdout=subprocess.PIPE, text=True, env={**os.environ, **flags}).stdout
 
-    for name, needs in (("top", 'base = { path = "../base" }\nserde = "1"'), ("base", ""), ("other", "")):
+    for name, needs in (("top", 'base = { path = "../base" }\nserde = "1"'), ("base", ""), ("other", ""), ("apart", "")):
         written(f"rust/crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n[dependencies]\n{needs}\n')
     moved = {"rust/crates/top/src/lib.rs": True, "rust/crates/base/src/lib.rs": True, "rust/Cargo.lock": True, "args": True,
-             "rust/crates/other/src/shared.rs": True, "rust/crates/other/src/lib.rs": False, "rust/crates/top/tests/t.rs": False}
+             "rust/crates/other/src/shared.rs": True, "rust/crates/other/src/lib.rs": True, "rust/.cargo/config.toml": True,
+             "rust/crates/apart/src/lib.rs": False, "rust/crates/top/tests/t.rs": False}
     for name in moved:
         written(name, "first")
     written("rust/crates/top/src/taken.rs", '#[path = "../../other/src/shared.rs"]\nmod shared;\n')
@@ -1233,3 +1234,4 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
         before = digest()
         written(name, "second")
         assert (digest() != before) == moves, name
+    assert digest(RUSTFLAGS="-Copt-level=1") != digest() == digest(CARGO_TERM_COLOR="never")

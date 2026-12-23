@@ -229,11 +229,19 @@ for chain in "$lean"/Generated/*/charon-args; do
   module=$(basename "$dir")
   crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
   name=$(echo "$crate" | tr - _)
-  # All the extraction is made of: the crate's build, its chain, the float patch, this script, which names each
-  # revision's release and the arguments, and the revision, which lakefile.toml pins.
-  digest=$(cd "$root" && python3 tools/rust_inputs.py crate-digest "$crate" "rust/lean/Generated/$module/charon-args" \
-    rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
-  if [ ! -d "$extracted/$arch-$aeneas_rev-$digest" ]; then
+  # All the extraction is made of: the crate's build and the settings Cargo has here, its chain, the float patch, this
+  # script, which names each revision's release and the arguments, and the revision, which lakefile.toml pins.
+  made_of() {
+    (cd "$root" && python3 tools/rust_inputs.py crate-digest "$crate" "rust/lean/Generated/$module/charon-args" \
+      rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
+  }
+  digest=$(made_of)
+  kept_as=$extracted/$arch-$aeneas_rev-$digest
+  # One that is not whole, as a cache cut short restores it, is made again: a template it lacked would have its models
+  # retired.
+  from=$kept_as
+  if ! (cd "$kept_as" && sha256sum --quiet -c SHA256SUMS) > /dev/null 2>&1; then
+    from=$staged/$module
     # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
     # `--cfg charon` turns on the crates' `#[cfg_attr(charon, charon::...)]` extraction attributes; Charon hands
     # it to rustc beside whatever flags the caller's Cargo takes (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, config).
@@ -248,13 +256,18 @@ for chain in "$lean"/Generated/*/charon-args; do
       echo "$said" >&2
       exit 1
     fi
-    # Whole under its name at once, whoever else makes it.
-    whole=$(mktemp -d "$extracted/.making.XXXXXX")
-    cp "$staged/$module"/* "$whole/"
-    chmod 755 "$whole" && mv -T "$whole" "$extracted/$arch-$aeneas_rev-$digest" 2>/dev/null || rm -rf "$whole"
+    # Kept where nothing it is made of changed while it was read, and whole under its name at once, whoever else makes
+    # it.
+    if [ "$(made_of)" = "$digest" ]; then
+      whole=$(mktemp -d "$extracted/.making.XXXXXX")
+      cp "$from"/*.lean "$whole/"
+      (cd "$whole" && sha256sum ./*.lean > SHA256SUMS)
+      rm -rf "$kept_as"
+      chmod 755 "$whole" && mv -T "$whole" "$kept_as" 2>/dev/null || rm -rf "$whole"
+    fi
   fi
   accounted="charon-args"
-  for made in "$extracted/$arch-$aeneas_rev-$digest"/*.lean; do
+  for made in "$from"/*.lean; do
     kept=$(basename "$made")
     case "$kept" in
       *_Template.lean)
