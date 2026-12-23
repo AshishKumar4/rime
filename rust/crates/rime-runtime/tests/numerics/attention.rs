@@ -1061,6 +1061,8 @@ fn attention_takes_its_whole_surface() {
         }
         let rets: Vec<&Tensor> = wants.iter().map(|(_, got, _)| got).chain(&dbias).collect();
         stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+        // A band's gradient of each query's keys (`[1, Hq, Sq, BAND]`), whose keys a row's logits took gradients at.
+        let band_grads = matches!(bias.bias, Bias::Band { .. }).then(|| values(&mut stream, &dbias[0]));
         let mut checks: Vec<(String, Tensor, Vec<f64>)> = wants.into_iter().map(|(name, got, want)| (name.into(), got, want)).collect();
         let grads = bias.grads(call, &dlogit).into_iter().zip(dbias).enumerate();
         checks.extend(grads.map(|(i, (want, got))| (format!("dbias{i}"), got, want)));
@@ -1077,9 +1079,13 @@ fn attention_takes_its_whole_surface() {
                     if one_hot(row, query) {
                         let at = call.at((row, head, h), (query, sq), (col, call.width));
                         let stat = (row * h + head) * sq + query;
+                        let band_keys: Vec<(i64, f32)> = band_grads.as_ref().map_or(Vec::new(), |grads| {
+                            (0..BAND).map(|c| (i64::from(band_origin(query)) + c as i64, grads[(head * sq + query) * BAND + c])).filter(|(_, g)| *g != 0.0).collect()
+                        });
                         assert!(
                             got[at] == 0.0,
-                            "{what}: dQ of a row of one key, row {row} query {query} head {head} column {col}: {} (LSE {} of {}, tail {}, D {})",
+                            "{what}: dQ of a row of one key, row {row} query {query} head {head} column {col}: {} (LSE {} of {}, tail {}, D {}; \
+                             the band's keys with gradients {band_keys:?})",
                             got[at],
                             got_sums[stat],
                             sums[stat],
