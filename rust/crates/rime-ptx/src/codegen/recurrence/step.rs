@@ -2186,29 +2186,101 @@ impl StepGates {
                 if let Some(bound) = law.bound_bits {
                     tag.push_str(&format!("b{bound:08x}"));
                 }
-                if let Some((lo, hi)) = law.limit_bits {
-                    tag.push_str(&format!("l{lo:08x}{hi:08x}"));
+                if let Some(lower) = law.lower_bits {
+                    tag.push_str(&format!("lo{lower:08x}"));
+                }
+                if let Some(upper) = law.upper_bits {
+                    tag.push_str(&format!("hi{upper:08x}"));
                 }
                 if law.write_step {
                     tag.push_str("ws");
                 }
+                tag.push_str(&format!("d{}", law.dtype.tag()));
                 tag
             }
         }
     }
 }
 
-/// The gate law (Dew's `gate_law`): the log decay `-exp(log_a) softplus(gate + gbias)`, the softplus step clipped
-/// to `limit` where given (Mamba-2's), or `bound sigmoid(exp(log_a) (gate + gbias))` where bounded (Kimi's); the
-/// write gate `sigmoid(beta)`, or the step itself (Mamba-2's `dt`). The softplus is torch's, `x` past 20.
+/// The gate law (Dew's `gate_law`): the log decay `-exp(log_a) softplus(gate + gbias)`, the softplus step held
+/// within its limits where given (Mamba-2's `dt_limit`, either end open), or `bound sigmoid(exp(log_a) (gate +
+/// gbias))` where bounded (Kimi's, a negative bound, its step unclipped); the write gate `sigmoid(beta)`, or the
+/// step itself (Mamba-2's `dt`). The softplus is `max(x, 0) + log1p(exp(-|x|))`, exact to its working precision
+/// over the whole range (torch's `x` past 20, which it rounds to). The pre-activations are read in `dtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateLaw {
     /// The bound's bits, a bounded decay's.
     pub bound_bits: Option<u32>,
-    /// The step's limits' bits.
-    pub limit_bits: Option<(u32, u32)>,
+    /// The step's lower limit's bits, where it has one.
+    pub lower_bits: Option<u32>,
+    /// The step's upper limit's bits, where it has one.
+    pub upper_bits: Option<u32>,
     /// Whether the write gate is the step.
     pub write_step: bool,
+    /// The pre-activations' dtype (`gate`, a sigmoid write gate's `beta`): the tokens' or another (a projection
+    /// kept in fp32).
+    pub dtype: ReductionIoDType,
+}
+
+impl GateLaw {
+    /// Whether its options state a law: a bound negative, its step unclipped and its write gate a sigmoid's; a
+    /// limit finite, the lower no greater than the upper.
+    pub fn check(&self) -> Result<(), String> {
+        let (bound, lower, upper) = (
+            self.bound_bits.map(f32::from_bits),
+            self.lower_bits.map(f32::from_bits),
+            self.upper_bits.map(f32::from_bits),
+        );
+        if let Some(bound) = bound
+            && (!(bound < 0.0 && bound.is_finite()) || lower.is_some() || upper.is_some() || self.write_step)
+        {
+            return Err(format!(
+                "a bounded decay's bound is negative, its step unclipped and its write gate a sigmoid's, not bound \
+                 {bound}, limits {lower:?} to {upper:?}, write_step {}",
+                self.write_step
+            ));
+        }
+        let finite = |limit: Option<f32>| limit.is_none_or(f32::is_finite);
+        if !finite(lower) || !finite(upper) || lower.zip(upper).is_some_and(|(lo, hi)| lo > hi) {
+            return Err(format!("a step's limits are finite, the lower no greater, not {lower:?} to {upper:?}"));
+        }
+        Ok(())
+    }
+}
+
+impl StepGates {
+    /// The gates a call's options state (its form `given`, `law` or `rated`, and a law's options: its `bound`,
+    /// the `lower` and `upper` limits of its step, `write_step` and its pre-activations' `dtype`, the `tokens'`
+    /// where none), the one reading of them every entry takes (the XLA plan's attributes, the Python emitter's
+    /// arguments); or why they state none: a given or rated decay takes none of a law's options; a bound is
+    /// negative, its step unclipped and its write gate a sigmoid's; a limit is finite, the lower no greater.
+    pub fn from_options(
+        form: &str,
+        bound: Option<f32>,
+        lower: Option<f32>,
+        upper: Option<f32>,
+        write_step: bool,
+        dtype: Option<ReductionIoDType>,
+        tokens: ReductionIoDType,
+    ) -> Result<Self, String> {
+        let lawful = bound.is_some() || lower.is_some() || upper.is_some() || write_step || dtype.is_some();
+        match form {
+            "given" | "rated" if lawful => Err(format!("{form} gates take none of a law's options")),
+            "given" => Ok(StepGates::Given),
+            "rated" => Ok(StepGates::Rated),
+            "law" => {
+                let law = GateLaw {
+                    bound_bits: bound.map(f32::to_bits),
+                    lower_bits: lower.map(f32::to_bits),
+                    upper_bits: upper.map(f32::to_bits),
+                    write_step,
+                    dtype: dtype.unwrap_or(tokens),
+                };
+                law.check().map(|()| StepGates::Law(law))
+            }
+            other => Err(format!("gates {other:?}: given, law or rated")),
+        }
+    }
 }
 
 /// `log2(e)`, a natural exponent's `2^(x log2 e)`.
@@ -2216,9 +2288,6 @@ const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
 
 /// `ln(2)`, a base-2 logarithm's natural one.
 const LN_2_BITS: u32 = 0x3f31_7218;
-
-/// `x` past which torch's softplus is `x` itself.
-const SOFTPLUS_THRESHOLD_BITS: u32 = 0x41a0_0000;
 
 /// `value = sigmoid(value)`, `1 / (1 + exp(-value))`, through one `ex2` and one reciprocal.
 fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
@@ -2238,17 +2307,26 @@ fn emit_gate_law(body: &mut Vec<String>, law: GateLaw, pre: &str, decay: &str, e
             body.push(format!("mul.f32 %f_gl, %f_step, 0f{bound:08x};"));
         }
         None => {
-            // torch's softplus, `log(1 + exp(x))`, `x` itself past its threshold.
-            body.push(format!("mul.f32 %f_gl, {pre}, 0f{LOG2_E_BITS:08x};"));
+            // The softplus `max(x, 0) + log1p(y)`, `y = exp(-|x|)` in (0, 1]: `log1p(y)` is `y` where `1 + y` rounds
+            // to one, else `log(1 + y) y / ((1 + y) - 1)`, the rounding of `1 + y` cancelled (Goldberg), so a step
+            // `exp(x)` far below one (Mamba-2's `dt` at `x = -17`) is held to its precision, never zero.
+            body.push(format!("abs.f32 %f_gl, {pre};"));
+            body.push(format!("mul.f32 %f_gl, %f_gl, 0f{:08x};", (-std::f32::consts::LOG2_E).to_bits()));
             body.push(format!("{ex2} %f_gl, %f_gl;"));
-            body.push("add.f32 %f_gl, %f_gl, 0f3f800000;".into());
-            body.push("lg2.approx.f32 %f_gl, %f_gl;".into());
-            body.push(format!("mul.f32 %f_step, %f_gl, 0f{LN_2_BITS:08x};"));
-            body.push(format!("setp.gt.f32 %p_gl, {pre}, 0f{SOFTPLUS_THRESHOLD_BITS:08x};"));
-            body.push(format!("selp.f32 %f_step, {pre}, %f_step, %p_gl;"));
-            if let Some((lo, hi)) = law.limit_bits {
-                body.push(format!("max.f32 %f_step, %f_step, 0f{lo:08x};"));
-                body.push(format!("min.f32 %f_step, %f_step, 0f{hi:08x};"));
+            body.push("add.f32 %f_lu, %f_gl, 0f3f800000;".into());
+            body.push("sub.f32 %f_du, %f_lu, 0f3f800000;".into());
+            body.push("lg2.approx.f32 %f_lu, %f_lu;".into());
+            body.push(format!("mul.f32 %f_lu, %f_lu, 0f{LN_2_BITS:08x};"));
+            body.push("setp.eq.f32 %p_gl, %f_du, 0f00000000;".into());
+            body.push("@!%p_gl div.approx.f32 %f_du, %f_gl, %f_du;".into());
+            body.push("@!%p_gl mul.f32 %f_gl, %f_lu, %f_du;".into());
+            body.push(format!("max.f32 %f_step, {pre}, 0f00000000;"));
+            body.push("add.f32 %f_step, %f_step, %f_gl;".into());
+            if let Some(lower) = law.lower_bits {
+                body.push(format!("max.f32 %f_step, %f_step, 0f{lower:08x};"));
+            }
+            if let Some(upper) = law.upper_bits {
+                body.push(format!("min.f32 %f_step, %f_step, 0f{upper:08x};"));
             }
             body.push("mul.f32 %f_gl, %f_rate, %f_step;".into());
             body.push("neg.f32 %f_gl, %f_gl;".into());
@@ -2749,7 +2827,7 @@ fn plan_recurrence_step_staged_internal(
     let contradicts = match spec.gates {
         StepGates::Given => false,
         StepGates::Law(law) => {
-            law.write_step && (!reads_beta || law.bound_bits.is_some() || !matches!(req.decay, DecayKind::PerHead))
+            law.check().is_err() || (law.write_step && (!reads_beta || !matches!(req.decay, DecayKind::PerHead)))
         }
         StepGates::Rated => !reads_beta || !matches!(req.decay, DecayKind::PerHead),
     };
@@ -2759,16 +2837,19 @@ fn plan_recurrence_step_staged_internal(
     match (spec.gates, req.decay) {
         (_, DecayKind::None) => {}
         (StepGates::Given, _) => gate_arg(&mut params, "p_g", tokened(f32_mask, vector)),
-        (StepGates::Law(_), _) => {
-            gate_arg(&mut params, "p_gate", tokened(io_mask, vector));
+        (StepGates::Law(law), _) => {
+            gate_arg(&mut params, "p_gate", tokened(dtype_bit(io_to_buffer_dtype(law.dtype)), vector));
             gate_arg(&mut params, "p_log_a", headed(false));
             gate_arg(&mut params, "p_gbias", headed(vector));
         }
         (StepGates::Rated, _) => gate_arg(&mut params, "p_rate", headed(false)),
     }
     if reads_beta && spec.gates.reads_beta() {
-        // A law's sigmoid write gate reads its pre-activation in the tokens' dtype; a given or rated one, fp32.
-        let mask = if matches!(spec.gates, StepGates::Law(_)) { io_mask } else { f32_mask };
+        // A law's sigmoid write gate reads its pre-activation in the law's dtype; a given or rated one, fp32.
+        let mask = match spec.gates {
+            StepGates::Law(law) => dtype_bit(io_to_buffer_dtype(law.dtype)),
+            StepGates::Given | StepGates::Rated => f32_mask,
+        };
         gate_arg(&mut params, "p_beta", tokened(mask, false));
     }
     if req.has_skip {
@@ -3478,9 +3559,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.push(format!("{ex2} %f_g_head, %f_tmp;"));
             }
             StepGates::Law(law) => {
-                body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {io_eb};"));
+                body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {};", law.dtype.element_bytes()));
                 body.push("add.u64 %rd_ptr, %rd_g, %rd_off;".into());
-                emit_scalar_load_to_f32(&mut body, "%f_pre", "%rd_ptr", spec.io_dtype);
+                emit_scalar_load_to_f32(&mut body, "%f_pre", "%rd_ptr", law.dtype);
                 body.push("add.f32 %f_pre, %f_pre, %f_gbias;".into());
                 emit_gate_law(&mut body, law, "%f_pre", "%f_g_head", ex2);
             }
@@ -3495,7 +3576,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             }
         }
     } else if matches!(req.decay, DecayKind::PerKeyDim) {
-        let g_eb = if law.is_some() { io_eb } else { 4 };
+        let g_eb = law.map_or(4, |law| law.dtype.element_bytes());
         body.push(format!("mul.lo.u64 %rd_grow, %rd_rth, {};", dk * g_eb));
         body.push("add.u64 %rd_grow, %rd_g, %rd_grow;".into());
         body.push("mov.u32 %r_i, %r_tid;".into());
@@ -3510,7 +3591,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.push(format!("{ex2} %f_tmp, %f_tmp;"));
             }
             Some(law) => {
-                emit_scalar_load_to_f32(&mut body, "%f_pre", "%rd_ptr", spec.io_dtype);
+                emit_scalar_load_to_f32(&mut body, "%f_pre", "%rd_ptr", law.dtype);
                 // The key dimension's bias, `gbias [Hv, Dk]`.
                 body.push(format!("mul.wide.u32 %rd_off, %r_h, {};", dk * 4));
                 body.push("add.u64 %rd_ptr, %rd_gbias, %rd_off;".into());
@@ -3534,10 +3615,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         match law {
             // The law's step itself, Mamba-2's `dt`.
             Some(GateLaw { write_step: true, .. }) => body.push("mov.f32 %f_beta, %f_step;".into()),
-            Some(_) => {
-                body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {io_eb};"));
+            Some(law) => {
+                body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {};", law.dtype.element_bytes()));
                 body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
-                emit_scalar_load_to_f32(&mut body, "%f_beta", "%rd_ptr", spec.io_dtype);
+                emit_scalar_load_to_f32(&mut body, "%f_beta", "%rd_ptr", law.dtype);
                 emit_sigmoid(&mut body, "%f_beta", ex2);
             }
             None => {
@@ -3859,7 +3940,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 "%f_g_head", "%f_beta", "%f_skip", "%f_tmp", "%f_tok", "%f_acc", "%f_hv", "%f_tw",
                 "%f_nh", "%f_qv", "%f_kv", "%f_vv", "%f_dec", "%f_h", "%f_y0", "%f_y1", "%f_vh",
                 "%f_corr", "%f_wr", "%f_sq", "%f_inv", "%f_zv", "%f_ow", "%f_sig_tmp",
-                "%f_one_m_sig", "%f_shfl", "%f_wacc", "%f_own", "%f_pre", "%f_gl", "%f_step", "%f_rate",
+                "%f_one_m_sig", "%f_shfl", "%f_wacc", "%f_own", "%f_pre", "%f_gl", "%f_lu", "%f_du", "%f_step", "%f_rate",
                 "%f_gbias",
             ],
         ),
@@ -4283,9 +4364,13 @@ mod staged_tests {
         let (log_decay, step) = match law.bound_bits {
             Some(bound) => (f32::from_bits(bound) * sigmoid(rate * pre), 0.0),
             None => {
-                let mut step = if pre > 20.0 { pre } else { pre.exp().ln_1p() };
-                if let Some((lo, hi)) = law.limit_bits {
-                    step = step.clamp(f32::from_bits(lo), f32::from_bits(hi));
+                // In float64, to the kernel's working precision on every side of zero.
+                let mut step = (f64::from(pre).max(0.0) + (-f64::from(pre).abs()).exp().ln_1p()) as f32;
+                if let Some(lower) = law.lower_bits {
+                    step = step.max(f32::from_bits(lower));
+                }
+                if let Some(upper) = law.upper_bits {
+                    step = step.min(f32::from_bits(upper));
                 }
                 (-rate * step, step)
             }
@@ -4340,7 +4425,12 @@ mod staged_tests {
                 ]
             };
             let decay_width = if matches!(req.decay, DecayKind::PerKeyDim) { dk } else { 1 };
-            let gated = |v: Vec<f32>| v.into_iter().map(|x| held_in(spec.io_dtype, x)).collect::<Vec<_>>();
+            // The gates' pre-activations in the law's dtype (the tokens' where none).
+            let preact = match spec.gates {
+                StepGates::Law(law) => law.dtype,
+                StepGates::Given | StepGates::Rated => spec.io_dtype,
+            };
+            let gated = |v: Vec<f32>| v.into_iter().map(|x| held_in(preact, x)).collect::<Vec<_>>();
             let gate = gated(pattern(rows * steps * hv * decay_width, 3, 7, 0.4));
             let log_a: Vec<f32> = (0..hv).map(|h| -0.5 + 0.3 * h as f32).collect();
             let gbias: Vec<f32> = (0..hv * decay_width).map(|i| 0.1 * ((i % 4) as f32) - 0.15).collect();
@@ -4579,8 +4669,8 @@ mod staged_tests {
                     StepGates::Given => {
                         operand("p_g", f32_bytes(&self.log_g));
                     }
-                    StepGates::Law(_) => {
-                        operand("p_gate", bytes_of(spec.io_dtype, &self.gate));
+                    StepGates::Law(law) => {
+                        operand("p_gate", bytes_of(law.dtype, &self.gate));
                         operand("p_log_a", f32_bytes(&self.log_a));
                         operand("p_gbias", f32_bytes(&self.gbias));
                     }
@@ -4591,7 +4681,7 @@ mod staged_tests {
             }
             if (req.delta_rule || spec.has_write_gate) && spec.gates.reads_beta() {
                 match spec.gates {
-                    StepGates::Law(_) => operand("p_beta", bytes_of(spec.io_dtype, &self.beta_raw)),
+                    StepGates::Law(law) => operand("p_beta", bytes_of(law.dtype, &self.beta_raw)),
                     StepGates::Given | StepGates::Rated => operand("p_beta", f32_bytes(&self.beta)),
                 };
             }
@@ -4692,11 +4782,8 @@ mod staged_tests {
             spec.norm_rounded = true;
             spec.norm_eps_bits = 1e-5f32.to_bits();
             // Its gates formed in the launch: the softplus step clipped to its limit, the step its write gate.
-            spec.gates = StepGates::Law(GateLaw {
-                bound_bits: None,
-                limit_bits: Some((0.3f32.to_bits(), 1.2f32.to_bits())),
-                write_step: true,
-            });
+            // Its `dt` projection in fp32 beside bf16 tokens, its upper limit open.
+            spec.gates = StepGates::from_options("law", None, Some(0.3), None, true, Some(F32), Bf16).unwrap();
             spec
         };
         let gdn = {
@@ -4706,7 +4793,7 @@ mod staged_tests {
             spec.req.has_silu = true;
             spec.qk_l2norm = true;
             spec.has_gated_rmsnorm = true;
-            spec.gates = StepGates::Law(GateLaw { bound_bits: None, limit_bits: None, write_step: false });
+            spec.gates = StepGates::from_options("law", None, None, Some(1.2), false, None, Bf16).unwrap();
             spec
         };
         let rwkv6 = {
@@ -4728,7 +4815,7 @@ mod staged_tests {
             spec.gate_activation = GateActivation::Sigmoid;
             spec.has_active = true;
             // Its bounded decay a key dimension's, formed in the launch.
-            spec.gates = StepGates::Law(GateLaw { bound_bits: Some((-5.0f32).to_bits()), limit_bits: None, write_step: false });
+            spec.gates = StepGates::from_options("law", Some(-5.0), None, None, false, None, Bf16).unwrap();
             spec
         };
         let mamba3 = {
@@ -4755,6 +4842,22 @@ mod staged_tests {
                 let bound = tolerance(spec.state_dtype) * want.abs().max(1.0);
                 assert!((got - want).abs() <= bound, "{name}: states[{i}] {got} != {want}");
             }
+        }
+        // A quiet Mamba-2 head: `dt`'s pre-activation -17, `A = 128`, nothing written, the state one: its decay
+        // `exp(-128 softplus(-17))`, 5.3e-6 below one, where a softplus of `log(1 + exp(x))` rounds `1 + exp(-17)`
+        // to one and the decay with it.
+        let mut quiet = staged_spec(Bf16, F32, DecayKind::PerHead, false, (4, 2, 8, 8, 0));
+        quiet.has_write_gate = true;
+        quiet.gates = StepGates::from_options("law", None, None, None, true, Some(F32), Bf16).unwrap();
+        let mut staged = Staged::new(quiet, 1, 1);
+        staged.gate = vec![-17.0; 4];
+        staged.gbias = vec![0.0; 4];
+        staged.log_a = vec![128f32.ln(); 4];
+        staged.stream = vec![vec![0.0; 2 * 8], vec![0.0; 2 * 8], vec![0.0; 4 * 8]];
+        staged.state = vec![1.0; 4 * 8 * 8];
+        let want = (-128.0 * (-17f64).exp().ln_1p()).exp();
+        for (i, got) in staged.run().1.iter().enumerate() {
+            assert!((f64::from(*got) - want).abs() <= 1e-6, "quiet: states[{i}] {got} != {want}");
         }
     }
 

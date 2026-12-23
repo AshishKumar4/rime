@@ -1464,6 +1464,7 @@ fn resolve_ret_dim_provenance(
         | DimConstraint::LogicalDivArgDim { arg, dim, .. }
         | DimConstraint::SubMulArgDim { arg, dim, .. }
         | DimConstraint::CeilDivArgDim { arg, dim, .. }
+        | DimConstraint::CeilDivMulArgDim { arg, dim, .. }
         | DimConstraint::MultipleOfArgDim { arg, dim }
         | DimConstraint::LogicalCeilDivArgDim { arg, dim, .. } => {
             let comp_op = *operand_indices.get(usize::from(arg))? as usize;
@@ -1650,6 +1651,15 @@ fn check_arg_dim_constraint(
                 Ok(())
             } else {
                 Err(format!("expected ceil({s}/{div}), got {val}"))
+            }
+        }
+        DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
+            let (s, _) = src_dim(arg, dim)?;
+            let expected = (div > 0).then(|| s.div_ceil(u64::from(div))).and_then(|c| c.checked_mul(u64::from(mul)));
+            if expected == Some(val) {
+                Ok(())
+            } else {
+                Err(format!("expected ceil({s}/{div})*{mul}, got {val}"))
             }
         }
         DimConstraint::MultipleOfArgDim { arg, dim } => {
