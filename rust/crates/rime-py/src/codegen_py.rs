@@ -481,6 +481,9 @@ fn codegen_emit_attention_ptx<'py>(
     if !forward && (query_norm_eps.is_some() || keeps_prologued) {
         return Err(val_err("a backward takes the prologued queries; the norm's pullback is the caller's"));
     }
+    if forward && keeps_prologued && query_norm_eps.is_none() && !query_rope {
+        return Err(val_err("keeps_prologued keeps the queries' prologue: set query_norm_eps or a rope that turns the queries"));
+    }
     if gate.is_none() && (output_scale != 1.0 || keeps_ungated) {
         return Err(val_err("output_scale and keeps_ungated describe a gate: set gate"));
     }
