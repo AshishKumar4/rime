@@ -2162,6 +2162,20 @@ impl StepGates {
         !matches!(self, StepGates::Law(GateLaw { write_step: true, .. }))
     }
 
+    /// How many operands the launch forms its decay and write gate from: a law's pre-activation, `log_a` and
+    /// bias, or a given decay or rate, where it decays (`decayed`); a write gate where it writes through one
+    /// (`writes`) and reads it (`reads_beta`).
+    pub const fn operands(self, decayed: bool, writes: bool) -> usize {
+        let decay = if !decayed {
+            0
+        } else if matches!(self, StepGates::Law(_)) {
+            3
+        } else {
+            1
+        };
+        decay + (writes && self.reads_beta()) as usize
+    }
+
     /// The kernel name's tag of the gates' form.
     fn tag(self) -> String {
         match self {

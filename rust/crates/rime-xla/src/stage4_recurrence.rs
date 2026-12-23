@@ -1094,8 +1094,7 @@ fn build_recurrence_plan(
             };
             let ow_idx = state_idx
                 + 1
-                + usize::from(!matches!(decay, DecayKind::None))
-                + usize::from(delta_rule || has_write_gate)
+                + gates.operands(!matches!(decay, DecayKind::None), delta_rule || has_write_gate)
                 + usize::from(has_skip)
                 + usize::from(has_own)
                 + usize::from(has_active)
