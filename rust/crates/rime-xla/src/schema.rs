@@ -248,6 +248,29 @@ const ROW_NORM_ATTRS: &[AttrSpec] = &[
     opt_u32("row_width_hint", 0),
 ];
 
+const ROW_NORM_BWD_ATTRS: &[AttrSpec] = &[
+    req_str("kind", &["rmsnorm", "layernorm"]),
+    opt_str("residual", "none", &["none", "add", "stream", "injected"]),
+    opt_str("gate_form", "none", &["none", "gate_after", "gate_after_rounded", "gate_first", "gate_first_rounded"]),
+    opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
+    opt_str("epilogue", "plain", &["plain", "fp8_e4m3", "row_quantize_fp8_e4m3"]),
+    opt_bool("has_weight", true),
+    opt_bool("has_bias", false),
+    opt_bool("weight_offset", false),
+    opt_bool("after_cast", false),
+    opt_bool("inverse_rounded", false),
+    opt_bool("weight_first", false),
+    opt_u32("weight_period", 1),
+    opt_u32("inject_group_size", 1),
+    opt_bool("has_stream_cotangent", false),
+    opt_str_none("hook", &[]),
+    opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
 const SWIGLU_ATTRS: &[AttrSpec] = &[
     req_str("layout", &["apart", "packed"]),
     req_bool("backward"),
@@ -264,6 +287,10 @@ const MHC_COLLAPSED_ATTRS: &[AttrSpec] = &[
     opt_bool("weight_offset", false),
     opt_bool("after_cast", false),
     opt_bool("has_read_cotangent", false),
+    opt_str_none("formed", &[]),
+    opt_str_none("hook", &[]),
+    opt_str_none("hook_outs", &[]),
+    opt_str_none("io_dtype", IO_DTYPE_NAMES),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -841,7 +868,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_ROW_NORM_BWD,
         family: CompositeFamily::Rows,
         version: COMPOSITE_VERSION,
-        attrs: ROW_NORM_ATTRS,
+        attrs: ROW_NORM_BWD_ATTRS,
         operands: &[
             req_slot("x"),
             req_slot("dy"),
@@ -851,6 +878,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("gate", "gate_form != none"),
             opt_slot("d_stream", "has_stream_cotangent"),
             opt_slot("branch", "residual == injected"),
+            opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
             req_slot("dx"),
@@ -858,6 +886,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dinject", "residual == injected"),
             opt_slot("dw_partials", "has_weight"),
             opt_slot("db_partials", "has_bias"),
+            opt_slot("hook_outs", "hook != none"),
         ],
     },
     CompositeSchema {
@@ -881,17 +910,20 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         version: COMPOSITE_VERSION,
         attrs: MHC_COLLAPSED_ATTRS,
         operands: &[
-            req_slot("streams"),
+            opt_slot("streams", "formed == none"),
             req_slot("pre"),
             opt_slot("dy", "backward"),
             opt_slot("msq", "backward"),
             opt_slot("weight", "has_weight"),
             opt_slot("dread", "backward && has_read_cotangent"),
+            opt_slot("formed_sides", "formed != none"),
+            opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
-            req_slot("y_or_dstreams"),
+            opt_slot("y_or_dstreams", "!backward || hook == none"),
             req_slot("read_or_dpre"),
             opt_slot("msq_or_dw_partials", "!backward || has_weight"),
+            opt_slot("hook_outs", "backward && hook != none"),
         ],
     },
     CompositeSchema {
