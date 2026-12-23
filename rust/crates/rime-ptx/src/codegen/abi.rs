@@ -120,6 +120,20 @@ pub fn derive_expected_tma_spec(
     })
 }
 
+/// The map of a head's rows of `[B, S, H, D]` (rank 4): `rows` tokens of one head, `inner_box` wide, which lands in shared
+/// memory as the box of `[BH, S, D]` does (`derive_expected_tma_spec`).
+pub fn derive_expected_head_tma_spec(
+    param_index: u8,
+    rows: u32,
+    inner_box: u32,
+    mma_dtype: MmaDType,
+    swizzle: SwizzleMode,
+) -> Result<FormalTmaExpectation, String> {
+    let rows_of_heads = derive_expected_tma_spec(param_index, 3, rows, inner_box, mma_dtype, swizzle)?;
+    let [inner, rows, ..] = rows_of_heads.box_dim;
+    Ok(FormalTmaExpectation { rank: 4, box_dim: [inner, 1, rows, 1, 1], ..rows_of_heads })
+}
+
 #[inline]
 pub const fn dtype_bit(dt: BufferDType) -> u16 {
     1u16 << (dt as u8)
@@ -160,6 +174,7 @@ pub enum FormalParamRole {
     ScalarU64,
     ScalarF32,
     ScalarF64,
+    Scratch(u8),
 }
 
 impl FormalParamRole {
@@ -173,6 +188,7 @@ impl FormalParamRole {
             Self::ScalarU64 => "u64".into(),
             Self::ScalarF32 => "f32".into(),
             Self::ScalarF64 => "f64".into(),
+            Self::Scratch(i) => format!("scratch:{i}"),
         }
     }
 
@@ -188,8 +204,140 @@ impl FormalParamRole {
             (Self::ScalarU64, KernelParamBinding::ScalarU64(_)) => true,
             (Self::ScalarF32, KernelParamBinding::ScalarF32Bits(_)) => true,
             (Self::ScalarF64, KernelParamBinding::ScalarF64Bits(_)) => true,
+            (Self::Scratch(e), KernelParamBinding::Scratch(g)) => e == *g,
             _ => false,
         }
+    }
+}
+
+/// Multiplicative factor contributing to a scratch view's exact required byte span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScratchFactor {
+    One,
+    Fixed(u64),
+    ArgDim { arg: u8, dim: u8 },
+    CeilDivArgDim { arg: u8, dim: u8, div: u32 },
+    RetDim { ret: u8, dim: u8 },
+    GridDim(u8),
+}
+
+/// Formal contract on one kernel-declared scratch buffer view (`FormalParamRole::Scratch(idx)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormalScratchSpec {
+    /// Minimum required base-address alignment in bytes (a power of two).
+    pub min_align: u32,
+    /// Exact required byte span (`size_factors[0] * size_factors[1] * size_factors[2] * size_factors[3]`).
+    pub size_factors: [ScratchFactor; 4],
+    /// Whether this launch reads or performs read-modify-write atomics on this scratch view
+    /// before writing it (requires prior producer coverage or `ScratchZeroRegion` in multi-launch).
+    pub needs_initialized: bool,
+    /// Whether this launch writes this scratch view. When `writes_output && !needs_initialized`,
+    /// `protocol.rs` proves every byte in `[0, span)` is written.
+    pub writes_output: bool,
+}
+
+impl FormalScratchSpec {
+    /// Convenience constructor for a fixed-byte-span scratch contract.
+    pub const fn fixed(
+        min_align: u32,
+        size_bytes: u64,
+        needs_initialized: bool,
+        writes_output: bool,
+    ) -> Self {
+        Self {
+            min_align,
+            size_factors: [
+                ScratchFactor::Fixed(size_bytes),
+                ScratchFactor::One,
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            needs_initialized,
+            writes_output,
+        }
+    }
+
+    /// Evaluates the exact required byte span of this scratch view for concrete launch operands,
+    /// results, and grid dimensions.
+    pub fn eval_size_bytes(
+        &self,
+        args: &[BufferContract],
+        rets: &[BufferContract],
+        grid: [u32; 3],
+    ) -> Result<u64, String> {
+        let mut total: u64 = 1;
+        for factor in self.size_factors {
+            let v: u64 = match factor {
+                ScratchFactor::One => 1,
+                ScratchFactor::Fixed(n) => {
+                    if n == 0 {
+                        return Err("FormalScratchSpec Fixed(0) factor".into());
+                    }
+                    n
+                }
+                ScratchFactor::ArgDim { arg, dim } => {
+                    let b = args.get(usize::from(arg)).ok_or_else(|| {
+                        format!(
+                            "FormalScratchSpec ArgDim arg {arg} out of range ({})",
+                            args.len()
+                        )
+                    })?;
+                    if dim >= b.rank {
+                        return Err(format!(
+                            "FormalScratchSpec ArgDim dim {dim} >= arg {arg} rank {}",
+                            b.rank
+                        ));
+                    }
+                    b.dims[usize::from(dim)]
+                }
+                ScratchFactor::CeilDivArgDim { arg, dim, div } => {
+                    if div == 0 {
+                        return Err("FormalScratchSpec CeilDivArgDim div == 0".into());
+                    }
+                    let b = args.get(usize::from(arg)).ok_or_else(|| {
+                        format!(
+                            "FormalScratchSpec CeilDivArgDim arg {arg} out of range ({})",
+                            args.len()
+                        )
+                    })?;
+                    if dim >= b.rank {
+                        return Err(format!(
+                            "FormalScratchSpec CeilDivArgDim dim {dim} >= arg {arg} rank {}",
+                            b.rank
+                        ));
+                    }
+                    b.dims[usize::from(dim)].div_ceil(u64::from(div))
+                }
+                ScratchFactor::RetDim { ret, dim } => {
+                    let b = rets.get(usize::from(ret)).ok_or_else(|| {
+                        format!(
+                            "FormalScratchSpec RetDim ret {ret} out of range ({})",
+                            rets.len()
+                        )
+                    })?;
+                    if dim >= b.rank {
+                        return Err(format!(
+                            "FormalScratchSpec RetDim dim {dim} >= ret {ret} rank {}",
+                            b.rank
+                        ));
+                    }
+                    b.dims[usize::from(dim)]
+                }
+                ScratchFactor::GridDim(axis) => {
+                    let g = grid.get(usize::from(axis)).copied().ok_or_else(|| {
+                        format!("FormalScratchSpec GridDim axis {axis} >= 3")
+                    })?;
+                    u64::from(g)
+                }
+            };
+            if v == 0 {
+                return Err("FormalScratchSpec factor evaluated to 0".into());
+            }
+            total = total
+                .checked_mul(v)
+                .ok_or_else(|| "FormalScratchSpec byte span overflow".to_string())?;
+        }
+        Ok(total)
     }
 }
 
@@ -268,12 +416,13 @@ pub struct AliasRule {
     pub required: bool,
 }
 
-/// Bytes that the address of each buffer has to be a multiple of, for each argument and each result: what a kernel moves
-/// there at once without looking at the address first, and at least one element. `certify_kernel` finds them.
+/// Bytes that the address of each buffer has to be a multiple of, for each argument, result, and scratch buffer:
+/// what a kernel moves there at once without looking at the address first, and at least one element. `certify_kernel` finds them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BufferStarts {
     pub args: Vec<u8>,
     pub rets: Vec<u8>,
+    pub scratches: Vec<u8>,
 }
 
 /// Complete formal ABI bound to a compiled Stage 4 kernel image and persisted in `KernelBundle` v4.
@@ -284,6 +433,7 @@ pub struct FormalKernelAbi {
     pub tma_expectations: Vec<FormalTmaExpectation>,
     pub arg_specs: Vec<FormalBufferSpec>,
     pub ret_specs: Vec<FormalBufferSpec>,
+    pub scratch_specs: Vec<FormalScratchSpec>,
     pub allowed_aliases: Vec<AliasRule>,
     /// Output buffer indices that MUST be zero-initialized before every launch (e.g. Split-K
     /// `red.global.add.f32` accumulators).
@@ -317,6 +467,7 @@ impl FormalKernelAbi {
             || self.tma_expectations.len() > u8::MAX as usize
             || self.arg_specs.len() > u8::MAX as usize
             || self.ret_specs.len() > u8::MAX as usize
+            || self.scratch_specs.len() > u8::MAX as usize
             || self.allowed_aliases.len() > u8::MAX as usize
             || self.zeroed_ret_indices.len() > u8::MAX as usize
         {
@@ -329,6 +480,58 @@ impl FormalKernelAbi {
     /// outputs written, valid block/cluster dims).
     pub fn validate_self(&self) -> Result<(), String> {
         self.validate_wire_counts()?;
+        for (i, s) in self.scratch_specs.iter().enumerate() {
+            if !s.min_align.is_power_of_two() {
+                return Err(format!(
+                    "FormalKernelAbi scratch_specs[{i}].min_align={} must be a power of two",
+                    s.min_align
+                ));
+            }
+            if !s.needs_initialized && !s.writes_output {
+                return Err(format!(
+                    "FormalKernelAbi scratch_specs[{i}] neither reads nor writes"
+                ));
+            }
+            for factor in s.size_factors {
+                match factor {
+                    ScratchFactor::One => {}
+                    ScratchFactor::Fixed(0) => {
+                        return Err(format!(
+                            "FormalKernelAbi scratch_specs[{i}] has Fixed(0) factor"
+                        ));
+                    }
+                    ScratchFactor::Fixed(_) => {}
+                    ScratchFactor::ArgDim { arg, dim } => {
+                        if usize::from(arg) >= self.arg_specs.len() || dim >= 5 {
+                            return Err(format!(
+                                "FormalKernelAbi scratch_specs[{i}] ArgDim({arg}, {dim}) out of range"
+                            ));
+                        }
+                    }
+                    ScratchFactor::CeilDivArgDim { arg, dim, div } => {
+                        if usize::from(arg) >= self.arg_specs.len() || dim >= 5 || div == 0 {
+                            return Err(format!(
+                                "FormalKernelAbi scratch_specs[{i}] CeilDivArgDim({arg}, {dim}, {div}) invalid"
+                            ));
+                        }
+                    }
+                    ScratchFactor::RetDim { ret, dim } => {
+                        if usize::from(ret) >= self.ret_specs.len() || dim >= 5 {
+                            return Err(format!(
+                                "FormalKernelAbi scratch_specs[{i}] RetDim({ret}, {dim}) out of range"
+                            ));
+                        }
+                    }
+                    ScratchFactor::GridDim(axis) => {
+                        if axis >= 3 {
+                            return Err(format!(
+                                "FormalKernelAbi scratch_specs[{i}] GridDim({axis}) out of range"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         for (i, &ret_idx) in self.zeroed_ret_indices.iter().enumerate() {
             if usize::from(ret_idx) >= self.ret_specs.len() {
                 return Err(format!(
@@ -341,10 +544,19 @@ impl FormalKernelAbi {
             }
         }
         let starts = &self.starts;
-        if starts.args.len() != self.arg_specs.len() || starts.rets.len() != self.ret_specs.len() {
+        if starts.args.len() != self.arg_specs.len()
+            || starts.rets.len() != self.ret_specs.len()
+            || starts.scratches.len() != self.scratch_specs.len()
+        {
             return Err("FormalKernelAbi starts must cover every buffer".into());
         }
-        if !starts.args.iter().chain(&starts.rets).all(|bytes| bytes.is_power_of_two()) {
+        if !starts
+            .args
+            .iter()
+            .chain(&starts.rets)
+            .chain(&starts.scratches)
+            .all(|bytes| bytes.is_power_of_two())
+        {
             return Err("FormalKernelAbi starts must be powers of two".into());
         }
         if self.ptx_blake3 == [0u8; 32] {
@@ -355,6 +567,7 @@ impl FormalKernelAbi {
         }
         let n_args = self.arg_specs.len() as u8;
         let n_rets = self.ret_specs.len() as u8;
+        let n_scratches = self.scratch_specs.len() as u8;
         let mut ret_written = vec![false; n_rets as usize];
         for (idx, role) in self.param_roles.iter().enumerate() {
             match *role {
@@ -371,6 +584,14 @@ impl FormalKernelAbi {
                         return Err(format!("param #{idx} ret index {r} >= {n_rets}"));
                     }
                     ret_written[r as usize] = true;
+                    if !matches!(self.scalar_rules[idx], ScalarParamRule::Any) {
+                        return Err(format!("non-scalar param #{idx} has scalar rule"));
+                    }
+                }
+                FormalParamRole::Scratch(s) => {
+                    if s >= n_scratches {
+                        return Err(format!("param #{idx} scratch index {s} >= {n_scratches}"));
+                    }
                     if !matches!(self.scalar_rules[idx], ScalarParamRule::Any) {
                         return Err(format!("non-scalar param #{idx} has scalar rule"));
                     }
@@ -751,6 +972,10 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             FormalParamRole::ScalarU64 => out.push(5),
             FormalParamRole::ScalarF32 => out.push(6),
             FormalParamRole::ScalarF64 => out.push(7),
+            FormalParamRole::Scratch(i) => {
+                out.push(8);
+                out.push(i);
+            }
         }
         match rule {
             ScalarParamRule::Any => out.push(0),
@@ -819,6 +1044,45 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
         out.push(abi.zeroed_ret_indices.len() as u8);
         out.extend_from_slice(&abi.zeroed_ret_indices);
     }
+    if !abi.scratch_specs.is_empty() {
+        out.push(2);
+        out.push(abi.scratch_specs.len() as u8);
+        for s in &abi.scratch_specs {
+            out.extend_from_slice(&s.min_align.to_le_bytes());
+            let flags = u8::from(s.needs_initialized) | (u8::from(s.writes_output) << 1);
+            out.push(flags);
+            for factor in s.size_factors {
+                match factor {
+                    ScratchFactor::One => out.push(0),
+                    ScratchFactor::Fixed(n) => {
+                        out.push(1);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    ScratchFactor::ArgDim { arg, dim } => {
+                        out.push(2);
+                        out.push(arg);
+                        out.push(dim);
+                    }
+                    ScratchFactor::CeilDivArgDim { arg, dim, div } => {
+                        out.push(3);
+                        out.push(arg);
+                        out.push(dim);
+                        out.extend_from_slice(&div.to_le_bytes());
+                    }
+                    ScratchFactor::RetDim { ret, dim } => {
+                        out.push(4);
+                        out.push(ret);
+                        out.push(dim);
+                    }
+                    ScratchFactor::GridDim(axis) => {
+                        out.push(5);
+                        out.push(axis);
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&abi.starts.scratches);
+    }
     Ok(out)
 }
 
@@ -855,6 +1119,40 @@ impl<'a> AbiCursor<'a> {
             .ok_or_else(|| "FormalKernelAbi truncated".to_string())?;
         self.pos = end;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let end = self.pos.checked_add(8).ok_or("FormalKernelAbi cursor overflow")?;
+        let s = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| "FormalKernelAbi truncated".to_string())?;
+        self.pos = end;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_scratch_factor(&mut self) -> Result<ScratchFactor, String> {
+        match self.read_u8()? {
+            0 => Ok(ScratchFactor::One),
+            1 => Ok(ScratchFactor::Fixed(self.read_u64()?)),
+            2 => Ok(ScratchFactor::ArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+            }),
+            3 => Ok(ScratchFactor::CeilDivArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                div: self.read_u32()?,
+            }),
+            4 => Ok(ScratchFactor::RetDim {
+                ret: self.read_u8()?,
+                dim: self.read_u8()?,
+            }),
+            5 => Ok(ScratchFactor::GridDim(self.read_u8()?)),
+            tag => Err(format!("unknown ScratchFactor tag {tag}")),
+        }
     }
 
     fn read_dim_constraint(&mut self) -> Result<DimConstraint, String> {
@@ -1013,6 +1311,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             5 => FormalParamRole::ScalarU64,
             6 => FormalParamRole::ScalarF32,
             7 => FormalParamRole::ScalarF64,
+            8 => FormalParamRole::Scratch(cur.read_u8()?),
             tag => return Err(format!("unknown FormalParamRole tag {tag}")),
         };
         let rule = match cur.read_u8()? {
@@ -1137,31 +1436,74 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
     }
     let args = arg_specs.iter().map(|_| cur.read_u8()).collect::<Result<_, _>>()?;
     let rets = ret_specs.iter().map(|_| cur.read_u8()).collect::<Result<_, _>>()?;
-    let starts = BufferStarts { args, rets };
+    let mut scratches_starts = Vec::new();
     let mut zeroed_ret_indices = Vec::new();
-    if cur.pos < bytes.len() {
+    let mut scratch_specs = Vec::new();
+    let mut last_ext_tag = 0u8;
+    while cur.pos < bytes.len() {
         let ext_tag = cur.read_u8()?;
-        if ext_tag != 1 {
-            return Err(format!("unknown FormalKernelAbi extension tag {ext_tag}"));
+        if ext_tag <= last_ext_tag {
+            return Err(format!(
+                "non-canonical FormalKernelAbi extension tag order ({ext_tag} after {last_ext_tag})"
+            ));
         }
-        let n_zero = usize::from(cur.read_u8()?);
-        if n_zero == 0 {
-            return Err("non-canonical empty zeroed_ret_indices extension in FormalKernelAbi".into());
-        }
-        zeroed_ret_indices.reserve(n_zero);
-        for _ in 0..n_zero {
-            zeroed_ret_indices.push(cur.read_u8()?);
+        last_ext_tag = ext_tag;
+        match ext_tag {
+            1 => {
+                let n_zero = usize::from(cur.read_u8()?);
+                if n_zero == 0 {
+                    return Err("non-canonical empty zeroed_ret_indices extension in FormalKernelAbi".into());
+                }
+                zeroed_ret_indices.reserve(n_zero);
+                for _ in 0..n_zero {
+                    zeroed_ret_indices.push(cur.read_u8()?);
+                }
+            }
+            2 => {
+                let n_scratch = usize::from(cur.read_u8()?);
+                if n_scratch == 0 {
+                    return Err("non-canonical empty scratch_specs extension in FormalKernelAbi".into());
+                }
+                scratch_specs.reserve(n_scratch);
+                for _ in 0..n_scratch {
+                    let min_align = cur.read_u32()?;
+                    let flags = cur.read_u8()?;
+                    if (flags >> 2) != 0 {
+                        return Err(format!("unknown FormalScratchSpec flags {flags:#x}"));
+                    }
+                    let size_factors = [
+                        cur.read_scratch_factor()?,
+                        cur.read_scratch_factor()?,
+                        cur.read_scratch_factor()?,
+                        cur.read_scratch_factor()?,
+                    ];
+                    scratch_specs.push(FormalScratchSpec {
+                        min_align,
+                        size_factors,
+                        needs_initialized: (flags & 1) != 0,
+                        writes_output: (flags & 2) != 0,
+                    });
+                }
+                scratches_starts.reserve(n_scratch);
+                for _ in 0..n_scratch {
+                    scratches_starts.push(cur.read_u8()?);
+                }
+            }
+            _ => return Err(format!("unknown FormalKernelAbi extension tag {ext_tag}")),
         }
     }
-    if cur.pos != bytes.len() {
-        return Err("trailing bytes in FormalKernelAbi".into());
-    }
+    let starts = BufferStarts {
+        args,
+        rets,
+        scratches: scratches_starts,
+    };
     let abi = FormalKernelAbi {
         param_roles,
         scalar_rules,
         tma_expectations,
         arg_specs,
         ret_specs,
+        scratch_specs,
         allowed_aliases,
         zeroed_ret_indices,
         required_block,
@@ -1288,6 +1630,7 @@ pub fn verify_ptx_header_matches_abi(
             }
             FormalParamRole::DeviceArg(_)
             | FormalParamRole::DeviceRet(_)
+            | FormalParamRole::Scratch(_)
             | FormalParamRole::ScalarU64 => ParsedPtxParamKind::U64,
             FormalParamRole::ScalarU32 => ParsedPtxParamKind::U32,
             FormalParamRole::ScalarF32 => ParsedPtxParamKind::F32,
@@ -1819,10 +2162,14 @@ fn eval_param(
             let spec = eval_tma_param(abi, param, rets[r as usize], target)?;
             Ok(KernelParamBinding::TmaOutput { ret_index: r, spec })
         }
+        FormalParamRole::Scratch(s) if (s as usize) < abi.scratch_specs.len() => {
+            Ok(KernelParamBinding::Scratch(s))
+        }
         FormalParamRole::DeviceArg(_)
         | FormalParamRole::DeviceRet(_)
         | FormalParamRole::TmaInput(_)
-        | FormalParamRole::TmaOutput(_) => Err(missing),
+        | FormalParamRole::TmaOutput(_)
+        | FormalParamRole::Scratch(_) => Err(missing),
         FormalParamRole::ScalarU32
         | FormalParamRole::ScalarU64
         | FormalParamRole::ScalarF32
@@ -2175,6 +2522,7 @@ mod tests {
                 requested_block_kv: 32,
                 requested_stages: 0,
                 requested_splits: 2,
+                keeps_probabilities: false,
             },
             kv_head_major_pages: false,
         };

@@ -500,7 +500,7 @@ fn plan_flash_decode_core(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim {
@@ -2270,6 +2270,7 @@ pub fn plan_flash_decode_merge_with_facts(
                 same_dtype_as_arg: None,
             },
         ],
+        scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
         required_block: [threads, 1, 1],
@@ -2615,6 +2616,7 @@ mod plan_only_tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 2,
+            keeps_probabilities: false,
         };
         let split_spec = FlashDecodeSpec {
             target_sm: sm,

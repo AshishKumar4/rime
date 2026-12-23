@@ -66,6 +66,8 @@ same(lambda x, y: jnp.dot(x, y), normal(1, 33, 17, dtype=jnp.bfloat16), normal(2
 same(lambda x: jnp.einsum("abc,dbc->bad", x, x[:2]), normal(3, 4, 5, 6))
 same(lambda x: jnp.pad(x, ((1, 2), (0, 3)), constant_values=2), x)
 same(lambda z: (z * z, jnp.abs(z), z.real, jnp.conj(z) + 1), normal(4, 6) + 1j * normal(5, 6))
+# A type of complex numbers may be written before the type of its parts, as where JAX makes them of truths one by one.
+np.testing.assert_array_equal(np.asarray(jnp.eye(3, dtype=jnp.complex64)), np.eye(3))
 same(lambda key: (jax.random.normal(key, (11,)), jax.random.randint(jax.random.split(key)[0], (5,), -9, 9)), jax.random.key_data(jax.random.key(3)))
 same(lambda x, n: lax.while_loop(lambda s: s[0] < n, lambda s: (s[0] + 1, jnp.sin(s[1]) + x), (0, x)), x, 9)
 same(lambda x: lax.scan(lambda c, row: (c + row, c * row), jnp.zeros(7), x), x)
@@ -79,6 +81,13 @@ same(jax.vmap(lambda x, i: (x[i], lax.dynamic_slice(x, (i,), (2,)))), x, np.arra
 
 for function, *args in PROGRAMS:
     same(function, *args)
+
+# Transforms of a prime length too long for its matrix, whose errors are of the size of their largest elements.
+rng = np.random.default_rng(83)
+z = (rng.standard_normal((5, 7, 6)) + 1j * rng.standard_normal((5, 7, 6))).astype(np.complex64)
+for transform in lambda z: jnp.fft.fft(jnp.resize(z, (2, 1031))), lambda z: jnp.fft.irfft(jnp.resize(z, (516,)), n=1031):
+    found, wanted = (np.asarray(jax.jit(transform)(jax.device_put(z, device))) for device in (RIME, CPU))
+    np.testing.assert_allclose(found, wanted, rtol=0, atol=64 * float(jnp.finfo(np.float32).eps) * np.abs(wanted).max())
 
 shapes = [(16, 8), (16, 8), (16, 16), (16, 32), (32, 16)]
 weights = [normal(10 + i, *shape) / 4 for i, shape in enumerate(shapes)]

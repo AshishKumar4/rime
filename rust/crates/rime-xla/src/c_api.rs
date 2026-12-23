@@ -8,6 +8,7 @@
 pub use crate::c_api_abi::{RimeXlaBuf, RimeXlaStatus};
 use crate::c_api_abi::{DispatchOutcome, RimeXlaErrorStatus, dispatch_c_api, free_buf_core};
 use crate::compile::compile_kernel;
+use crate::cubin_cache::{self, CubinCacheError};
 use crate::plan::{PlanOutcome, plan_region};
 use crate::wire::{CompileKernelRequest, MAX_WIRE_BYTES, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -120,7 +121,87 @@ pub unsafe extern "C" fn rime_xla_compile_kernel(
     }
 }
 
-/// Releases an owned buffer returned by [`rime_xla_plan_region`] or [`rime_xla_compile_kernel`].
+fn cubin_cache_err_outcome(err: CubinCacheError) -> DispatchOutcome {
+    match err {
+        CubinCacheError::InvalidInput(msg) => {
+            DispatchOutcome::Error(RimeXlaErrorStatus::InvalidInput, msg)
+        }
+        CubinCacheError::Corrupt(_) | CubinCacheError::Io(_) => {
+            DispatchOutcome::Error(RimeXlaErrorStatus::CompileFailed, err.to_string())
+        }
+    }
+}
+
+/// Looks up a compiled CUBIN in Rime's persistent on-disk cache by opaque key bytes.
+///
+/// Returns `RIME_XLA_STATUS_OK` with CUBIN bytes in `out_cubin` on a verified hit,
+/// `RIME_XLA_STATUS_DECLINED` on a clean miss or disabled cache, or an error status on malformed
+/// input / corrupt entry / I/O refusal.
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rime_xla_cubin_cache_get(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_cubin: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe {
+        dispatch_c_api(
+            req_ptr,
+            req_len,
+            MAX_WIRE_BYTES,
+            out_cubin,
+            out_err,
+            "out_cubin is null",
+            "internal panic inside rime_xla_cubin_cache_get",
+            |key_bytes| match cubin_cache::get(key_bytes) {
+                Ok(Some(cubin)) => DispatchOutcome::Ok(cubin),
+                Ok(None) => DispatchOutcome::Declined(String::new()),
+                Err(err) => cubin_cache_err_outcome(err),
+            },
+        )
+    }
+}
+
+/// Persists a compiled CUBIN into Rime's on-disk cache. Request bytes are framed as
+/// `[u32_le key_len][key][cubin]`.
+///
+/// Returns `RIME_XLA_STATUS_OK` on durable store, `RIME_XLA_STATUS_DECLINED` if the cache is
+/// disabled, or an error status on malformed input or I/O refusal.
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rime_xla_cubin_cache_put(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_unused: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe {
+        dispatch_c_api(
+            req_ptr,
+            req_len,
+            MAX_WIRE_BYTES,
+            out_unused,
+            out_err,
+            "out_unused is null",
+            "internal panic inside rime_xla_cubin_cache_put",
+            |req_bytes| match cubin_cache::put_request(req_bytes) {
+                Ok(true) => DispatchOutcome::Ok(Vec::new()),
+                Ok(false) => DispatchOutcome::Declined(String::new()),
+                Err(err) => cubin_cache_err_outcome(err),
+            },
+        )
+    }
+}
+
+/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_compile_kernel`],
+/// [`rime_xla_cubin_cache_get`], or [`rime_xla_cubin_cache_put`].
 ///
 /// # Safety
 /// `buf` must either be empty (`ptr == null` or `cap == 0`) or be the exact untouched
@@ -258,9 +339,11 @@ mod tests {
         assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(cerr).is_empty());
         let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
-        assert!(kresp.entry_symbol.starts_with("rime_rows_swiglu_"));
-        assert_eq!(kresp.metrics, None);
-        let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {
+        assert_eq!(kresp.launches.len(), 1);
+        let launch = &kresp.launches[0];
+        assert!(launch.entry_symbol.starts_with("rime_rows_swiglu_"));
+        assert_eq!(launch.metrics, None);
+        let CompiledKernelPayload::Ptx(ptx) = &launch.payload else {
             panic!("expected PTX payload when ptxas_path is None");
         };
         assert!(ptx.contains(".entry "));
@@ -280,7 +363,8 @@ mod tests {
         assert_eq!(cstatus2, RimeXlaStatus::Ok as i32);
         let kresp2 = CompileKernelResponse::decode(&take_buf_bytes(out_kernel2)).unwrap();
         assert_eq!(kresp2.kernel_digest, kresp.kernel_digest);
-        assert_eq!(kresp2.entry_symbol, kresp.entry_symbol);
+        assert_eq!(kresp2.launches.len(), 1);
+        assert_eq!(kresp2.launches[0].entry_symbol, launch.entry_symbol);
     }
 
     #[cfg(not(miri))]
@@ -391,10 +475,12 @@ mod tests {
         assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(cerr).is_empty());
         let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
-        assert!(kresp.entry_symbol.starts_with("rime_gemm_s4_"));
-        assert_eq!(kresp.block_dims, [256, 1, 1]);
+        assert_eq!(kresp.launches.len(), 1);
+        let launch = &kresp.launches[0];
+        assert!(launch.entry_symbol.starts_with("rime_gemm_s4_"));
+        assert_eq!(launch.block_dims, [256, 1, 1]);
         assert_eq!(
-            kresp.arg_bindings,
+            launch.arg_bindings,
             vec![
                 KernelArgBinding::Operand(0),
                 KernelArgBinding::Operand(1),
@@ -405,7 +491,7 @@ mod tests {
                 KernelArgBinding::ScalarU32(128),
             ]
         );
-        let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {
+        let CompiledKernelPayload::Ptx(ptx) = &launch.payload else {
             panic!("expected PTX payload when ptxas_path is None");
         };
         assert!(ptx.contains("tcgen05.mma"));
@@ -595,5 +681,24 @@ mod tests {
         assert_eq!(st_bomb, RimeXlaStatus::InternalPanic as i32);
         assert!(take_buf_bytes(bomb_res).is_empty());
         assert_eq!(take_buf_bytes(bomb_err), b"caught chained drop panic");
+
+        // C ABI boundary checks for cubin cache hooks (Miri-checked without touching host FS/env).
+        let mut cache_out = RimeXlaBuf::empty();
+        let mut cache_err = RimeXlaBuf::empty();
+        let st_get_empty =
+            unsafe { rime_xla_cubin_cache_get(dangling, 0, &mut cache_out, &mut cache_err) };
+        assert_eq!(st_get_empty, RimeXlaStatus::InvalidInput as i32);
+        assert!(take_buf_bytes(cache_out).is_empty());
+        assert!(!take_buf_bytes(cache_err).is_empty());
+
+        let st_put_trunc =
+            unsafe { rime_xla_cubin_cache_put([1u8, 2].as_ptr(), 2, &mut cache_out, &mut cache_err) };
+        assert_eq!(st_put_trunc, RimeXlaStatus::InvalidInput as i32);
+        assert!(take_buf_bytes(cache_out).is_empty());
+        assert!(!take_buf_bytes(cache_err).is_empty());
+
+        let st_put_null =
+            unsafe { rime_xla_cubin_cache_put(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()) };
+        assert_eq!(st_put_null, RimeXlaStatus::InvalidInput as i32);
     }
 }
