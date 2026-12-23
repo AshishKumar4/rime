@@ -46,6 +46,8 @@ _REQUIRED_C_ABI_SYMBOLS = frozenset(
         "rime_xla_abi_version",
         "rime_xla_plan_region",
         "rime_xla_compile_kernel",
+        "rime_xla_cubin_cache_get",
+        "rime_xla_cubin_cache_put",
         "rime_xla_free_buf",
     )
 )
@@ -83,6 +85,8 @@ int main(int argc, char** argv) {
   api.free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(dlsym(handle, "rime_xla_free_buf"));
   assert(api.valid());
   assert(api.abi_version() == RIME_XLA_ABI_VERSION);
+  assert(dlsym(handle, "rime_xla_cubin_cache_get") != nullptr);
+  assert(dlsym(handle, "rime_xla_cubin_cache_put") != nullptr);
 
   // Verify RTLD_NOLOAD locates the already-loaded library by its unversioned SONAME.
   void* noload = dlopen("librime_xla.so", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
