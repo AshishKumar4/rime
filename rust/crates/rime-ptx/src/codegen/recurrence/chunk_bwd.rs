@@ -153,18 +153,16 @@ fn emit_stage_gmem_2d_16(
     body.push(format!("@%p_done bra L_SGE_{tag};"));
     body.push(format!("div.u32 %r_lr, %r_i, {smem_cols};"));
     body.push(format!("rem.u32 %r_lc, %r_i, {smem_cols};"));
-    if cols < smem_cols {
-        body.push(format!("setp.lt.u32 %p_in, %r_lc, {cols};"));
-        body.push("mov.b16 %h0, 0;".into());
-        body.push(format!("@!%p_in bra L_SG_ST_{tag};"));
-    }
+    // Zeros past the columns read and past the chunk's tokens (`%r_valid`: a tail's).
+    body.push(format!("setp.lt.u32 %p_in, %r_lc, {cols};"));
+    body.push("setp.lt.and.u32 %p_in, %r_lr, %r_valid, %p_in;".into());
+    body.push("mov.b16 %h0, 0;".into());
+    body.push(format!("@!%p_in bra L_SG_ST_{tag};"));
     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {g_stride_elems}, %r_lc;"));
     body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
     body.push(format!("add.u64 %rd_ptr, {gmem_base_reg}, %rd_off;"));
     body.push("ld.global.b16 %h0, [%rd_ptr];".into());
-    if cols < smem_cols {
-        body.push(format!("L_SG_ST_{tag}:"));
-    }
+    body.push(format!("L_SG_ST_{tag}:"));
     body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
     if core_matrix {
         emit_core_matrix_addr(body, "%r_saddr", smem_dst_reg, "%r_lr", "%r_lcb", smem_row_bytes);
@@ -178,8 +176,17 @@ fn emit_stage_gmem_2d_16(
     body.push(format!("L_SGE_{tag}:"));
 }
 
+/// What a chunk's rows past a sequence's last token hold (`%r_valid_ld` its tokens, `%r_last_ld` its last):
+/// zeros (its queries, keys and values), or its last token's row (its exponents, so no decay runs past it).
+#[derive(Clone, Copy)]
+enum Tail {
+    Zeros,
+    Last,
+}
+
 /// Copies `rows` rows of `row_bytes`, `stride_bytes` apart in global memory at `src`, into rows of
-/// `smem_row_bytes` at `dst` with 16-byte `cp.async`, filling the columns past `row_bytes` with zeros.
+/// `smem_row_bytes` at `dst` with 16-byte `cp.async`, filling the columns past `row_bytes` with zeros and the
+/// rows past a tail's tokens as `tail` says.
 #[allow(clippy::too_many_arguments)]
 fn emit_copy_rows(
     body: &mut Vec<String>,
@@ -190,6 +197,7 @@ fn emit_copy_rows(
     smem_row_bytes: u32,
     stride_bytes: u32,
     core_matrix: bool,
+    tail: Tail,
     tag: &str,
 ) {
     let vectors = smem_row_bytes / 16;
@@ -201,9 +209,20 @@ fn emit_copy_rows(
     body.push(format!("rem.u32 %r_lcb, %r_cp, {vectors};"));
     body.push("shl.b32 %r_lcb, %r_lcb, 4;".into());
     body.push(format!("setp.lt.u32 %p_in, %r_lcb, {row_bytes};"));
+    // A tail's rows past its tokens: zeros, or its last token's row where they hold its value on.
+    let read_row = match tail {
+        Tail::Zeros => {
+            body.push("setp.lt.and.u32 %p_in, %r_lr, %r_valid_ld, %p_in;".into());
+            "%r_lr"
+        }
+        Tail::Last => {
+            body.push("min.u32 %r_lr_src, %r_lr, %r_last_ld;".into());
+            "%r_lr_src"
+        }
+    };
     body.push("selp.u32 %r_src_sz, 16, 0, %p_in;".into());
     body.push("selp.u32 %r_idx, %r_lcb, 0, %p_in;".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {stride_bytes}, %r_idx;"));
+    body.push(format!("mad.lo.u32 %r_idx, {read_row}, {stride_bytes}, %r_idx;"));
     body.push("cvt.u64.u32 %rd_off, %r_idx;".into());
     body.push(format!("add.u64 %rd_ptr, {src}, %rd_off;"));
     if core_matrix {
@@ -628,7 +647,8 @@ fn plan_chunk_bwd_dq_dh_internal(
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let eq_dk = DimConstraint::EqArgDim { arg: 0, dim: 2 };
     let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 2 };
-    let eq_nc = DimConstraint::DivArgDim { arg: 0, dim: 1, div: c as u16 };
+    // A chunk a `C` tokens of the sequence, its last a tail of the rest.
+    let eq_nc = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: c as u16 };
 
     let mut params = vec![
         PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -837,7 +857,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
     body.push("ld.param.u32 %r_BH, [p_bh];".into());
     body.push("ld.param.u32 %r_T, [p_seq];".into());
-    body.push(format!("div.u32 %r_NC, %r_T, {c};"));
+    // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
+    body.push(format!("add.u32 %r_NC, %r_T, {};", c - 1));
+    body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
@@ -933,28 +955,46 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     // Copies the operands of a chunk: `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         first_row(body, step, "load");
-        let mut copy = |src: &str, slot: usize, rows: u32, row: [u32; 3], core_matrix: bool, tag: &str| {
+        // The chunk's tokens (`%r_valid_ld`, fewer than `C` in a tail) and its last.
+        body.push(format!("mul.lo.u32 %r_valid_ld, %r_load, {c};"));
+        body.push("sub.u32 %r_valid_ld, %r_T, %r_valid_ld;".into());
+        body.push(format!("min.u32 %r_valid_ld, %r_valid_ld, {c};"));
+        body.push("sub.u32 %r_last_ld, %r_valid_ld, 1;".into());
+        if matches!(req.decay, DecayKind::PerHead) {
+            // One exponent per token, which make one row of shared memory, a tail's past its last token its
+            // last one's.
+            body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", slots[0].1 - layout.g_off));
+            body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+            body.push(format!("@!%p_in bra L_GPH_{suffix};"));
+            body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
+            body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
+            body.push("shl.b64 %rd_load_src, %rd_load_src, 2;".into());
+            body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
+            body.push("shl.b32 %r_idx, %r_tid, 2;".into());
+            body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
+            body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
+            body.push(format!("L_GPH_{suffix}:"));
+        }
+        let mut copy = |src: &str, slot: usize, row: [u32; 3], core_matrix: bool, tail: Tail, tag: &str| {
             let [row_bytes, smem_row_bytes, stride_bytes] = row;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", slots[slot].1 - layout.g_off));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", rows, row_bytes, smem_row_bytes, stride_bytes,
-                core_matrix, &format!("{tag}_{suffix}"),
+                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes,
+                core_matrix, tail, &format!("{tag}_{suffix}"),
             );
         };
-        match req.decay {
-            DecayKind::None => {}
-            // One exponent per row, which make one row of shared memory.
-            DecayKind::PerHead => copy("%rd_g", 0, 1, [c * 4, c * 4, 4], false, "G"),
-            DecayKind::PerKeyDim => copy("%rd_g", 0, c, [dk * 4; 3], false, "G"),
+        if matches!(req.decay, DecayKind::PerKeyDim) {
+            copy("%rd_g", 0, [dk * 4; 3], false, Tail::Last, "G");
         }
         let keys = [dk * 2, dk_pad * 2, dk * 2];
-        copy("%rd_q", 1, c, keys, core_matrix, "Q");
-        copy("%rd_k", 2, c, keys, core_matrix, "K");
-        copy("%rd_do_v", 3, c, [bv * 2, bv * 2, dv * 2], core_matrix, "DO");
+        copy("%rd_q", 1, keys, core_matrix, Tail::Zeros, "Q");
+        copy("%rd_k", 2, keys, core_matrix, Tail::Zeros, "K");
+        copy("%rd_do_v", 3, [bv * 2, bv * 2, dv * 2], core_matrix, Tail::Zeros, "DO");
         if req.delta_rule {
-            copy("%rd_w", 4, c, keys, core_matrix, "W");
+            copy("%rd_w", 4, keys, core_matrix, Tail::Zeros, "W");
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -962,6 +1002,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push(format!("add.u32 {slot}, %r_sbase, {};", off - layout.g_off));
         }
         first_row(body, "%r_kidx", "cidx");
+        // The chunk's tokens: a tail's rows past them store nothing.
+        body.push(format!("mul.lo.u32 %r_valid, %r_cidx, {c};"));
+        body.push("sub.u32 %r_valid, %r_T, %r_valid;".into());
+        body.push(format!("min.u32 %r_valid, %r_valid, {c};"));
         body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", dv * 2));
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
         body.push("mul.wide.u32 %rd_tmp, %r_voff, 2;".into());
@@ -1340,7 +1384,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                     body.push(format!("mad.lo.u32 %r_idx, %r_lrow, {dv}, {};", bv_off + col0));
                     body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
                     body.push("add.u64 %rd_ptr, %rd_dvn_c, %rd_off;".into());
-                    body.push("st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+                    body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
+                    body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
                     if req.delta_rule {
                         body.push(format!("mov.u32 %r_lcb, {};", (bv_off + col0) * 2));
                         emit_core_matrix_addr(body, "%r_saddr", "%r_do_addr", "%r_lrow", "%r_lcb", bv * 2);
@@ -1358,7 +1403,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                         body.push(format!("mad.lo.u32 %r_idx, {row_r}, {dv}, %r_dc;"));
                         body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
                         body.push("add.u64 %rd_ptr, %rd_dvn_c, %rd_off;".into());
-                        body.push("st.global.b32 [%rd_ptr], %r_pk0;".into());
+                        body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
+                        body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                         if req.delta_rule {
                             body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
                             if core_matrix {
@@ -1464,7 +1510,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_oob_s", "%p_ddone",
-                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_cp_done",
+                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_cp_done", "%p_rowok",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
@@ -1479,7 +1525,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff",
+                "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_last",
+                "%r_valid_ld", "%r_last_ld", "%r_lr_src",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
                 "%r_dhf_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
                 "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
@@ -1579,7 +1626,8 @@ fn plan_chunk_bwd_wy_key_internal(
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let eq_dk = DimConstraint::EqArgDim { arg: 0, dim: 2 };
     let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 2 };
-    let eq_nc = DimConstraint::DivArgDim { arg: 0, dim: 1, div: c as u16 };
+    // A chunk a `C` tokens of the sequence, its last a tail of the rest.
+    let eq_nc = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: c as u16 };
 
     let mut params = vec![
         PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -1784,7 +1832,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     emit_load_global_ptr(&mut body, "%rd_dk", "p_dk");
     body.push("ld.param.u32 %r_BH, [p_bh];".into());
     body.push("ld.param.u32 %r_T, [p_seq];".into());
-    body.push(format!("div.u32 %r_NC, %r_T, {c};"));
+    // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
+    body.push(format!("add.u32 %r_NC, %r_T, {};", c - 1));
+    body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
@@ -1839,9 +1889,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         emit_non_bw_lane_setup(&mut body);
     }
 
-    // Compute per-chunk global pointers.
+    // Compute per-chunk global pointers, and the chunk's tokens (`%r_valid`, fewer than `C` in a tail).
     body.push("mul.wide.u32 %rd_bht, %r_bh, %r_T;".into());
     body.push(format!("mul.lo.u32 %r_t0, %r_cidx, {c};"));
+    body.push("sub.u32 %r_valid, %r_T, %r_t0;".into());
+    body.push(format!("min.u32 %r_valid, %r_valid, {c};"));
+    body.push("sub.u32 %r_last, %r_valid, 1;".into());
     body.push("cvt.u64.u32 %rd_tmp, %r_t0;".into());
     body.push("add.u64 %rd_bht, %rd_bht, %rd_tmp;".into());
     body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", dk * 2));
@@ -1898,7 +1951,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
             body.push("@!%p_in bra L_G_DONE;".into());
-            body.push("mul.wide.u32 %rd_off, %r_tid, 4;".into());
+            // A tail's tokens past its last hold the last one's exponent: no decay past it.
+            body.push("min.u32 %r_tmp, %r_tid, %r_last;".into());
+            body.push("mul.wide.u32 %rd_off, %r_tmp, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
             body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("shl.b32 %r_soff, %r_tid, 2;".into());
@@ -1913,7 +1968,11 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("L_GPKD:".into());
             body.push(format!("setp.ge.u32 %p_done, %r_i, {};", c * dk));
             body.push("@%p_done bra L_G_DONE;".into());
-            body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
+            body.push(format!("div.u32 %r_lr, %r_i, {dk};"));
+            body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
+            body.push("min.u32 %r_lr, %r_lr, %r_last;".into());
+            body.push(format!("mad.lo.u32 %r_tmp, %r_lr, {dk}, %r_lc;"));
+            body.push("mul.wide.u32 %rd_off, %r_tmp, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
             body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
@@ -2380,6 +2439,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("L_ST_GRADS:".into());
     body.push(format!("setp.ge.u32 %p_done, %r_i, {};", c * dk));
     body.push("@%p_done bra L_ST_GRADSE;".into());
+    // A tail's rows past its tokens are none of the sequence's.
+    body.push(format!("div.u32 %r_lr, %r_i, {dk};"));
+    body.push("setp.ge.u32 %p_oob, %r_lr, %r_valid;".into());
+    body.push("@%p_oob bra L_ST_GRADS_NEXT;".into());
     body.push("shl.b32 %r_soff, %r_i, 2;".into());
     body.push("mul.wide.u32 %rd_off, %r_i, 2;".into());
 
@@ -2423,7 +2486,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("mul.f32 %f_tmp, %f_qv, %f_v0;".into());
         body.push("neg.f32 %f_kv, %f_kv;".into());
         body.push("fma.rn.f32 %f_tmp, %f_kv, %f_v1, %f_tmp;".into());
-        body.push(format!("setp.eq.u32 %p_end, %r_lr, {};", c - 1));
+        body.push("setp.eq.u32 %p_end, %r_lr, %r_last;".into());
         body.push("@!%p_end bra L_PKD_DG_ST;".into());
         body.push("shl.b32 %r_soff2, %r_lc, 2;".into());
         body.push("add.u32 %r_saddr, %r_dgs_addr, %r_soff2;".into());
@@ -2435,6 +2498,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("add.u64 %rd_ptr, %rd_dg_c, %rd_off4;".into());
         body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
     }
+    body.push("L_ST_GRADS_NEXT:".into());
     body.push("add.u32 %r_i, %r_i, 128;".into());
     body.push("bra L_ST_GRADS;".into());
     body.push("L_ST_GRADSE:".into());
@@ -2442,7 +2506,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     // For `PerHead`, sum `ln(2) * (Q[r, d]*dQ[r, d] - K[r, d]*dK[r, d] + (r==C-1 ? dG_end[d] : 0))`
     // across `d = 0..dk` for each row `r = 0..c - 1` (1 thread per row, 64 active threads!).
     if matches!(req.decay, DecayKind::PerHead) {
-        body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+        body.push("setp.lt.u32 %p_in, %r_tid, %r_valid;".into());
         body.push("@!%p_in bra L_PHD_DGE;".into());
         body.push("mov.u32 %r_lr, %r_tid;".into());
         body.push("mov.f32 %f_sum, 0f00000000;".into());
@@ -2477,7 +2541,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("fma.rn.f32 %f_sum, %f_qv, %f_v0, %f_sum;".into());
         body.push("neg.f32 %f_kv, %f_kv;".into());
         body.push("fma.rn.f32 %f_sum, %f_kv, %f_v1, %f_sum;".into());
-        body.push(format!("setp.eq.u32 %p_end, %r_lr, {};", c - 1));
+        body.push("setp.eq.u32 %p_end, %r_lr, %r_last;".into());
         body.push("@!%p_end bra L_PHD_DN;".into());
         body.push("shl.b32 %r_soff2, %r_d, 2;".into());
         body.push("add.u32 %r_saddr, %r_dgs_addr, %r_soff2;".into());
@@ -2553,7 +2617,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx",
+                "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx", "%r_valid", "%r_last",
                 "%r_prev_c", "%r_t0", "%r_voff", "%r_vi", "%r_smem_base", "%r_g_addr",
                 "%r_ds_addr", "%r_dq_addr", "%r_dk_addr", "%r_dw_addr", "%r_sa_addr", "%r_sb_addr",
                 "%r_dgs_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol",

@@ -1348,10 +1348,11 @@ fn plan_chunk_bwd(
     } else {
         64
     };
-    if chunk_size != 64 || !req.seq_len.is_multiple_of(chunk_size) {
+    // The trained geometry: chunks of 64 tokens, a sequence's last a tail of the rest, which the kernels mask.
+    if chunk_size != 64 {
         return Err(RecurrencePlanError::InvalidChunkSize);
     }
-    let num_chunks = req.seq_len / chunk_size;
+    let num_chunks = req.seq_len.div_ceil(chunk_size);
     let bh = (req.batch as u64) * (req.num_heads as u64);
     if is_wy_key {
         if num_chunks > CUDA_MAX_GRID_X || bh > (CUDA_MAX_GRID_YZ as u64) {
