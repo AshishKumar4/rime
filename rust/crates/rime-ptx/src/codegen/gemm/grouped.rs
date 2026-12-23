@@ -3139,10 +3139,14 @@ pub fn plan_grouped_gmm_called(
     // A packed operand pins K, and the mma.sync ring drains at each of a CTA's tiles before it fills for the next:
     // the protocol audit, which sees every such launch at the pinned depth, rejects that bubble (row 19773) until
     // the ring carries the next tile's first steps.
-    if matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
-        && hooks.packed_depth(req).is_some()
-    {
-        return Err(GemmPlanError::ProgramUnfit.into());
+    if matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+        if hooks.packed_depth(req).is_some() {
+            return Err(GemmPlanError::ProgramUnfit.into());
+        }
+        // Blockwise FP8's 128-deep steps give the audit the same deep multi-tile launches.
+        if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+        }
     }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
