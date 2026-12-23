@@ -17,22 +17,25 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcFormedStatisticsSpec,
+    MhcMixesReverseSpec, MhcStreamMixSpec, MixedSourcesKind,
     MixedSourcesSpec, PlannedRowKernel, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
     RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError,
     SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx_with_facts, emit_chunked_prefix_scan_ptx_with_facts,
-    emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_facts,
-    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_facts,
-    emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts,
-    emit_row_norm_fwd_ptx_with_facts, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
-    emit_top_k_mask_ptx_with_facts, plan_block_quantize_with_facts,
-    plan_chunked_prefix_scan_with_facts, plan_gather_row_with_facts,
-    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
-    plan_mixed_sources_with_facts, plan_router_with_facts, plan_row_chain_with_facts,
-    plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts, plan_sinkhorn_with_facts,
-    plan_swiglu_with_facts, plan_top_k_mask_with_facts, validate_row_chain_ops,
-    validate_row_chain_spec,
+    emit_gated_read_ptx_with_facts, emit_gather_row_ptx_with_facts,
+    emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_formed_statistics_ptx_with_facts,
+    emit_mhc_mixes_reverse_ptx_with_facts, emit_mhc_stream_mix_ptx_with_facts,
+    emit_mixed_sources_ptx_with_facts, emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts,
+    emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_facts,
+    emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts, emit_top_k_mask_ptx_with_facts,
+    plan_block_quantize_with_facts, plan_chunked_prefix_scan_with_facts,
+    plan_gated_read_with_facts, plan_gather_row_with_facts, plan_mhc_collapsed_norm_with_facts,
+    plan_mhc_formed_statistics_with_facts, plan_mhc_mixes_reverse_with_facts,
+    plan_mhc_stream_mix_with_facts, plan_mixed_sources_with_facts, plan_router_with_facts,
+    plan_row_chain_with_facts, plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
+    plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_facts,
+    validate_row_chain_ops, validate_row_chain_spec,
 };
 
 use crate::plan::PlanOutcome;
@@ -53,6 +56,9 @@ pub const COMPOSITE_ROW_NORM_BWD: &str = "rime.row_norm_bwd";
 pub const COMPOSITE_SWIGLU: &str = "rime.swiglu";
 pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
 pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
+pub const COMPOSITE_MHC_FORMED_STATISTICS: &str = "rime.mhc_formed_statistics";
+pub const COMPOSITE_MHC_MIXES_REVERSE: &str = "rime.mhc_mixes_reverse";
+pub const COMPOSITE_GATED_READ: &str = "rime.gated_read";
 pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
 pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
 pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
@@ -71,6 +77,9 @@ pub fn is_rows_composite(composite_name: &str) -> bool {
             | COMPOSITE_SWIGLU
             | COMPOSITE_MHC_COLLAPSED_NORM
             | COMPOSITE_MHC_STREAM_MIX
+            | COMPOSITE_MHC_FORMED_STATISTICS
+            | COMPOSITE_MHC_MIXES_REVERSE
+            | COMPOSITE_GATED_READ
             | COMPOSITE_SINKHORN
             | COMPOSITE_MIXED_SOURCES
             | COMPOSITE_BLOCK_QUANTIZE
@@ -289,6 +298,15 @@ pub enum Stage4RowsPlan {
     MhcStreamMix {
         spec: MhcStreamMixSpec,
     },
+    MhcFormedStatistics {
+        spec: MhcFormedStatisticsSpec,
+    },
+    MhcMixesReverse {
+        spec: MhcMixesReverseSpec,
+    },
+    GatedRead {
+        spec: GatedReadSpec,
+    },
     Sinkhorn {
         spec: SinkhornSpec,
         eps_bits: u32,
@@ -328,6 +346,9 @@ impl Stage4RowsPlan {
             Self::Swiglu { .. } => COMPOSITE_SWIGLU,
             Self::MhcCollapsedNorm { .. } => COMPOSITE_MHC_COLLAPSED_NORM,
             Self::MhcStreamMix { .. } => COMPOSITE_MHC_STREAM_MIX,
+            Self::MhcFormedStatistics { .. } => COMPOSITE_MHC_FORMED_STATISTICS,
+            Self::MhcMixesReverse { .. } => COMPOSITE_MHC_MIXES_REVERSE,
+            Self::GatedRead { .. } => COMPOSITE_GATED_READ,
             Self::Sinkhorn { .. } => COMPOSITE_SINKHORN,
             Self::MixedSources { .. } => COMPOSITE_MIXED_SOURCES,
             Self::BlockQuantize { .. } => COMPOSITE_BLOCK_QUANTIZE,
@@ -345,6 +366,9 @@ impl Stage4RowsPlan {
             Self::Swiglu { spec } => spec.target_sm,
             Self::MhcCollapsedNorm { spec, .. } => spec.target_sm,
             Self::MhcStreamMix { spec } => spec.target_sm,
+            Self::MhcFormedStatistics { spec } => spec.target_sm,
+            Self::MhcMixesReverse { spec } => spec.target_sm,
+            Self::GatedRead { spec } => spec.target_sm,
             Self::Sinkhorn { spec, .. } => spec.target_sm,
             Self::MixedSources { spec, .. } => spec.target_sm,
             Self::BlockQuantize { spec, .. } => spec.target_sm,
@@ -362,6 +386,9 @@ impl Stage4RowsPlan {
             Self::Swiglu { spec } => spec.uses_pdl,
             Self::MhcCollapsedNorm { spec, .. } => spec.uses_pdl,
             Self::MhcStreamMix { spec } => spec.uses_pdl,
+            Self::MhcFormedStatistics { spec } => spec.uses_pdl,
+            Self::MhcMixesReverse { spec } => spec.uses_pdl,
+            Self::GatedRead { spec } => spec.uses_pdl,
             Self::Sinkhorn { spec, .. } => spec.uses_pdl,
             Self::MixedSources { spec, .. } => spec.uses_pdl,
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
@@ -411,6 +438,11 @@ impl Stage4RowsPlan {
             Self::Swiglu { spec } => plan_swiglu_with_facts(*spec, facts),
             Self::MhcCollapsedNorm { spec, .. } => plan_mhc_collapsed_norm_with_facts(*spec, facts),
             Self::MhcStreamMix { spec } => plan_mhc_stream_mix_with_facts(*spec, facts),
+            Self::MhcFormedStatistics { spec } => {
+                plan_mhc_formed_statistics_with_facts(*spec, facts)
+            }
+            Self::MhcMixesReverse { spec } => plan_mhc_mixes_reverse_with_facts(*spec, facts),
+            Self::GatedRead { spec } => plan_gated_read_with_facts(*spec, facts),
             Self::Sinkhorn { spec, .. } => plan_sinkhorn_with_facts(*spec, facts),
             Self::MixedSources { spec, .. } => plan_mixed_sources_with_facts(*spec, facts),
             Self::BlockQuantize { spec, .. } => plan_block_quantize_with_facts(*spec, facts),
@@ -446,6 +478,11 @@ impl Stage4RowsPlan {
                 emit_mhc_collapsed_norm_ptx_with_facts(*spec, facts)
             }
             Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(*spec, facts),
+            Self::MhcFormedStatistics { spec } => {
+                emit_mhc_formed_statistics_ptx_with_facts(*spec, facts)
+            }
+            Self::MhcMixesReverse { spec } => emit_mhc_mixes_reverse_ptx_with_facts(*spec, facts),
+            Self::GatedRead { spec } => emit_gated_read_ptx_with_facts(*spec, facts),
             Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(*spec, facts),
             Self::MixedSources { spec, .. } => emit_mixed_sources_ptx_with_facts(*spec, facts),
             Self::BlockQuantize { spec, .. } => emit_block_quantize_ptx_with_facts(*spec, facts),
@@ -537,6 +574,9 @@ impl Stage4RowsPlan {
             }
             Self::Swiglu { .. }
             | Self::MhcStreamMix { .. }
+            | Self::MhcFormedStatistics { .. }
+            | Self::MhcMixesReverse { .. }
+            | Self::GatedRead { .. }
             | Self::ChunkedPrefixScan { .. } => {}
         }
         Ok(())
@@ -592,7 +632,8 @@ impl Stage4RowsPlan {
                     | (u16::from(spec.weight_first) << 5)
                     | (u16::from(spec.has_stream_cotangent) << 6)
                     | (u16::from(spec.accurate) << 7)
-                    | (u16::from(spec.uses_pdl) << 8);
+                    | (u16::from(spec.uses_pdl) << 8)
+                    | (u16::from(spec.weight_f32) << 9);
                 out.extend_from_slice(&flags.to_le_bytes());
                 push_u32(&mut out, spec.weight_period);
                 push_u32(&mut out, spec.inject_group_size);
@@ -637,9 +678,51 @@ impl Stage4RowsPlan {
                     StreamMixKind::MemoryBlend => 0,
                     StreamMixKind::MhcResidualMix => 1,
                 });
-                let flags: u8 = u8::from(spec.backward) | (u8::from(spec.uses_pdl) << 1);
+                let has_branch_dtype = spec.branch_dtype != spec.io_dtype;
+                let flags: u8 = u8::from(spec.backward)
+                    | (u8::from(spec.uses_pdl) << 1)
+                    | (u8::from(spec.comb_transposed) << 2)
+                    | (u8::from(has_branch_dtype) << 3);
                 out.push(flags);
                 push_u32(&mut out, spec.streams);
+                push_u32(&mut out, spec.threads_per_block);
+                push_u32(&mut out, spec.row_width_hint);
+                if has_branch_dtype {
+                    out.push(io_dtype_to_u8(spec.branch_dtype));
+                }
+            }
+            Self::MhcFormedStatistics { spec } => {
+                out.push(13);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(match spec.kind {
+                    StreamMixKind::MemoryBlend => 0,
+                    StreamMixKind::MhcResidualMix => 1,
+                });
+                let flags: u8 = u8::from(spec.comb_transposed)
+                    | (u8::from(spec.has_table) << 1)
+                    | (u8::from(spec.uses_pdl) << 2);
+                out.push(flags);
+                push_u32(&mut out, spec.streams);
+                push_u32(&mut out, spec.threads_per_block);
+                push_u32(&mut out, spec.row_width_hint);
+            }
+            Self::MhcMixesReverse { spec } => {
+                out.push(14);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                let flags: u8 = u8::from(spec.compute_dtable) | (u8::from(spec.uses_pdl) << 1);
+                out.push(flags);
+                push_u32(&mut out, spec.threads_per_block);
+            }
+            Self::GatedRead { spec } => {
+                out.push(15);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                let flags: u8 = u8::from(spec.backward)
+                    | (u8::from(spec.has_other) << 1)
+                    | (u8::from(spec.accurate) << 2)
+                    | (u8::from(spec.uses_pdl) << 3);
+                out.push(flags);
+                push_u32(&mut out, spec.ways);
+                push_u32(&mut out, spec.run_cols);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
             }
@@ -857,7 +940,7 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown RowNormEpilogue {v}"))),
                 };
                 let flags = cur.read_u16()?;
-                if (flags >> 9) != 0 {
+                if (flags >> 10) != 0 {
                     return Err(XlaError::Wire(format!("unknown RowNorm flags {flags:#x}")));
                 }
                 let weight_period = cur.read_u32()?;
@@ -876,6 +959,7 @@ impl Stage4RowsPlan {
                         epilogue,
                         has_weight: (flags & 1) != 0,
                         has_bias: (flags & (1 << 1)) != 0,
+                        weight_f32: (flags & (1 << 9)) != 0,
                         weight_offset: (flags & (1 << 2)) != 0,
                         after_cast: (flags & (1 << 3)) != 0,
                         inverse_rounded: (flags & (1 << 4)) != 0,
@@ -954,18 +1038,31 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown StreamMixKind {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 2) != 0 {
+                if (flags >> 4) != 0 {
                     return Err(XlaError::Wire(format!("unknown MhcStreamMix flags {flags:#x}")));
                 }
                 let streams = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
+                let branch_dtype = if (flags & (1 << 3)) != 0 {
+                    let dt = io_dtype_from_u8(cur.read_u8()?)?;
+                    if dt == io_dtype {
+                        return Err(XlaError::Wire(
+                            "non-canonical MhcStreamMix explicit branch_dtype == io_dtype".into(),
+                        ));
+                    }
+                    dt
+                } else {
+                    io_dtype
+                };
                 Self::MhcStreamMix {
                     spec: MhcStreamMixSpec {
                         target_sm,
                         io_dtype,
+                        branch_dtype,
                         kind,
                         streams,
+                        comb_transposed: (flags & (1 << 2)) != 0,
                         backward: (flags & 1) != 0,
                         uses_pdl: (flags & (1 << 1)) != 0,
                         threads_per_block,
@@ -1314,6 +1411,80 @@ impl Stage4RowsPlan {
                     post_ops,
                 }
             }
+            13 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let kind = match cur.read_u8()? {
+                    0 => StreamMixKind::MemoryBlend,
+                    1 => StreamMixKind::MhcResidualMix,
+                    v => return Err(XlaError::Wire(format!("unknown StreamMixKind {v}"))),
+                };
+                let flags = cur.read_u8()?;
+                if (flags >> 3) != 0 {
+                    return Err(XlaError::Wire(format!(
+                        "unknown MhcFormedStatistics flags {flags:#x}"
+                    )));
+                }
+                let streams = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                Self::MhcFormedStatistics {
+                    spec: MhcFormedStatisticsSpec {
+                        target_sm,
+                        io_dtype,
+                        kind,
+                        streams,
+                        comb_transposed: (flags & 1) != 0,
+                        has_table: (flags & (1 << 1)) != 0,
+                        uses_pdl: (flags & (1 << 2)) != 0,
+                        threads_per_block,
+                        row_width_hint,
+                    },
+                }
+            }
+            14 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let flags = cur.read_u8()?;
+                if (flags >> 2) != 0 {
+                    return Err(XlaError::Wire(format!(
+                        "unknown MhcMixesReverse flags {flags:#x}"
+                    )));
+                }
+                let threads_per_block = cur.read_u32()?;
+                Self::MhcMixesReverse {
+                    spec: MhcMixesReverseSpec {
+                        target_sm,
+                        io_dtype,
+                        compute_dtable: (flags & 1) != 0,
+                        uses_pdl: (flags & (1 << 1)) != 0,
+                        threads_per_block,
+                    },
+                }
+            }
+            15 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let flags = cur.read_u8()?;
+                if (flags >> 4) != 0 {
+                    return Err(XlaError::Wire(format!("unknown GatedRead flags {flags:#x}")));
+                }
+                let ways = cur.read_u32()?;
+                let run_cols = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                Self::GatedRead {
+                    spec: GatedReadSpec {
+                        target_sm,
+                        io_dtype,
+                        ways,
+                        run_cols,
+                        backward: (flags & 1) != 0,
+                        has_other: (flags & (1 << 1)) != 0,
+                        accurate: (flags & (1 << 2)) != 0,
+                        uses_pdl: (flags & (1 << 3)) != 0,
+                        threads_per_block,
+                        row_width_hint,
+                    },
+                }
+            }
             v => return Err(XlaError::Wire(format!("unknown Stage4RowsPlan tag {v}"))),
         };
         cur.finish()?;
@@ -1382,6 +1553,20 @@ fn build_rows_plan(
                 other => return Ok(Err(format!("unsupported epilogue {other:?}"))),
             };
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
+            let has_weight = attrs.take_bool("has_weight", true)?;
+            let has_bias = attrs.take_bool("has_bias", false)?;
+            let wb_op_idx = if backward {
+                3 + usize::from(matches!(kind, RowNormKind::LayerNorm))
+            } else {
+                1
+            };
+            let inferred_weight_f32 = (has_weight || (!backward && has_bias))
+                && !matches!(io_dtype, ReductionIoDType::F32)
+                && req
+                    .operands
+                    .get(wb_op_idx)
+                    .is_some_and(|t| t.dtype == crate::wire::Dtype::F32);
+            let weight_f32 = attrs.take_bool("weight_f32", inferred_weight_f32)?;
             let spec = RowNormSpec {
                 target_sm,
                 kind,
@@ -1390,8 +1575,9 @@ fn build_rows_plan(
                 gate_form,
                 gate_activation,
                 epilogue,
-                has_weight: attrs.take_bool("has_weight", true)?,
-                has_bias: attrs.take_bool("has_bias", false)?,
+                has_weight,
+                has_bias,
+                weight_f32,
                 weight_offset: attrs.take_bool("weight_offset", false)?,
                 after_cast: attrs.take_bool("after_cast", false)?,
                 inverse_rounded: attrs.take_bool("inverse_rounded", false)?,
@@ -1478,6 +1664,17 @@ fn build_rows_plan(
             };
             let streams = attrs.take_req_u32("streams")?;
             let backward = attrs.take_req_bool("backward")?;
+            let branch_dtype = if backward {
+                req.results
+                    .get(1)
+                    .and_then(|t| wire_dtype_to_io_dtype(t.dtype))
+                    .unwrap_or(io_dtype)
+            } else {
+                req.operands
+                    .get(3)
+                    .and_then(|t| wire_dtype_to_io_dtype(t.dtype))
+                    .unwrap_or(io_dtype)
+            };
             let hint = width_hint_from(
                 &req.operands,
                 u64::from(streams.max(1)),
@@ -1487,9 +1684,85 @@ fn build_rows_plan(
                 spec: MhcStreamMixSpec {
                     target_sm,
                     io_dtype,
+                    branch_dtype,
                     kind,
                     streams,
+                    comb_transposed: attrs.take_bool("comb_transposed", false)?,
                     backward,
+                    uses_pdl,
+                    threads_per_block: threads,
+                    row_width_hint: hint,
+                },
+            }
+        }
+        COMPOSITE_MHC_FORMED_STATISTICS => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for mhc_formed_statistics".into()));
+            };
+            let kind = match attrs.take_str("kind")?.unwrap_or("mhc_residual_mix") {
+                "memory_blend" => StreamMixKind::MemoryBlend,
+                "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
+                other => return Ok(Err(format!("unsupported mhc_formed_statistics kind {other:?}"))),
+            };
+            let streams = attrs.take_req_u32("streams")?;
+            let has_table = attrs.take_bool("has_table", req.operands.len() == 5)?;
+            let hint = width_hint_from(
+                &req.operands,
+                u64::from(streams.max(1)),
+                attrs.take_u32("row_width_hint", 0)?,
+            );
+            Stage4RowsPlan::MhcFormedStatistics {
+                spec: MhcFormedStatisticsSpec {
+                    target_sm,
+                    io_dtype,
+                    kind,
+                    streams,
+                    comb_transposed: attrs.take_bool("comb_transposed", false)?,
+                    has_table,
+                    uses_pdl,
+                    threads_per_block: threads,
+                    row_width_hint: hint,
+                },
+            }
+        }
+        COMPOSITE_MHC_MIXES_REVERSE => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for mhc_mixes_reverse".into()));
+            };
+            let compute_dtable = attrs.take_bool("compute_dtable", req.results.len() == 2)?;
+            Stage4RowsPlan::MhcMixesReverse {
+                spec: MhcMixesReverseSpec {
+                    target_sm,
+                    io_dtype,
+                    compute_dtable,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+            }
+        }
+        COMPOSITE_GATED_READ => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for gated_read".into()));
+            };
+            let ways = attrs.take_req_u32("ways")?;
+            let run_cols = attrs.take_u32("run_cols", 0)?;
+            let backward = attrs.take_bool("backward", req.results.len() == 2)?;
+            let has_other = attrs.take_bool("has_other", backward && req.operands.len() == 4)?;
+            let accurate = attrs.take_bool("accurate", false)?;
+            let hint = width_hint_from(
+                &req.operands,
+                u64::from(ways.max(1)),
+                attrs.take_u32("row_width_hint", 0)?,
+            );
+            Stage4RowsPlan::GatedRead {
+                spec: GatedReadSpec {
+                    target_sm,
+                    io_dtype,
+                    ways,
+                    run_cols,
+                    backward,
+                    has_other,
+                    accurate,
                     uses_pdl,
                     threads_per_block: threads,
                     row_width_hint: hint,
@@ -3090,6 +3363,7 @@ mod tests {
             epilogue: RowNormEpilogue::Plain,
             has_weight: true,
             has_bias: false,
+            weight_f32: false,
             weight_offset: false,
             after_cast: false,
             inverse_rounded: false,
@@ -3178,8 +3452,10 @@ mod tests {
                 spec: MhcStreamMixSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::F32,
                     kind: StreamMixKind::MemoryBlend,
                     streams: 4,
+                    comb_transposed: false,
                     backward: false,
                     uses_pdl: false,
                     threads_per_block: 0,
@@ -3190,12 +3466,50 @@ mod tests {
                 spec: MhcStreamMixSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype: ReductionIoDType::Bf16,
                     kind: StreamMixKind::MhcResidualMix,
                     streams: 4,
+                    comb_transposed: true,
                     backward: true,
                     uses_pdl: false,
                     threads_per_block: 0,
                     row_width_hint: 1024,
+                },
+            },
+            Stage4RowsPlan::MhcFormedStatistics {
+                spec: MhcFormedStatisticsSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kind: StreamMixKind::MhcResidualMix,
+                    streams: 4,
+                    comb_transposed: true,
+                    has_table: true,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+            },
+            Stage4RowsPlan::MhcMixesReverse {
+                spec: MhcMixesReverseSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    compute_dtable: true,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+            },
+            Stage4RowsPlan::GatedRead {
+                spec: GatedReadSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    ways: 4,
+                    run_cols: 16,
+                    backward: true,
+                    has_other: true,
+                    accurate: true,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
                 },
             },
             Stage4RowsPlan::Sinkhorn {
@@ -3398,5 +3712,120 @@ mod tests {
             assert_eq!(planned.formal_abi.subbyte_fp4, emitted.formal_abi.subbyte_fp4);
             assert_eq!(planned.formal_abi.tma_expectations, emitted.formal_abi.tma_expectations);
         }
+    }
+
+    #[test]
+    fn stage4_mhc_transposed_formed_stats_mixes_reverse_and_gated_read_roundtrip() {
+        // (1) rime.mhc_stream_mix with comb_transposed=true
+        let mix = plan_and_compile(
+            COMPOSITE_MHC_STREAM_MIX,
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::F32, &[8, 16], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::Bf16, &[8, 128], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[8, 512], false)],
+            vec![
+                ("kind", AttrValue::Str("mhc_residual_mix".into())),
+                ("streams", AttrValue::I64(4)),
+                ("comb_transposed", AttrValue::Bool(true)),
+                ("backward", AttrValue::Bool(false)),
+            ],
+        );
+        assert!(mix.entry_symbol.contains("_ct_"));
+
+        // (2) rime.mhc_formed_statistics with table (has_table inferred from 5 operands)
+        let fs = plan_and_compile(
+            COMPOSITE_MHC_FORMED_STATISTICS,
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::F32, &[8, 16], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::Bf16, &[8, 128], false),
+                tensor(Dtype::F32, &[24, 512], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::F32, &[8], false),
+                tensor(Dtype::F32, &[8, 24], false),
+            ],
+            vec![
+                ("streams", AttrValue::I64(4)),
+                ("comb_transposed", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(fs.entry_symbol.contains("_stats_"));
+        assert!(fs.entry_symbol.contains("_tbl"));
+
+        // (3) rime.mhc_mixes_reverse with dtable
+        let mr = plan_and_compile(
+            COMPOSITE_MHC_MIXES_REVERSE,
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::F32, &[8, 24], false),
+                tensor(Dtype::F32, &[8], false),
+                tensor(Dtype::F32, &[24, 512], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::F32, &[24, 512], false),
+            ],
+            vec![],
+        );
+        assert!(mr.entry_symbol.contains("mixes_rev"));
+        assert!(mr.entry_symbol.contains("_dtbl"));
+
+        // (4) rime.gated_read forward (contiguous) and backward (interleaved run_cols=16 + other)
+        let gr_fwd = plan_and_compile(
+            COMPOSITE_GATED_READ,
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::Bf16, &[8, 512], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[8, 128], false)],
+            vec![("ways", AttrValue::I64(4)), ("backward", AttrValue::Bool(false))],
+        );
+        assert!(gr_fwd.entry_symbol.contains("gated_read_fwd_bf16_w4_r0"));
+
+        let gr_bwd = plan_and_compile(
+            COMPOSITE_GATED_READ,
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::Bf16, &[8, 128], false),
+                tensor(Dtype::Bf16, &[8, 512], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 512], false),
+                tensor(Dtype::Bf16, &[8, 512], false),
+            ],
+            vec![
+                ("ways", AttrValue::I64(4)),
+                ("run_cols", AttrValue::I64(16)),
+                ("backward", AttrValue::Bool(true)),
+                ("has_other", AttrValue::Bool(true)),
+                ("accurate", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(gr_bwd.entry_symbol.contains("gated_read_bwd_bf16_w4_r16_oth_acc"));
+
+        // (5) rime.row_norm_fwd / bwd inferring weight_f32=true from F32 master weight on BF16 rows
+        let wf_fwd = plan_and_compile(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 2048], false),
+                tensor(Dtype::F32, &[2048], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 2048], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("weight_offset", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(wf_fwd.entry_symbol.contains("_wf32_"));
     }
 }

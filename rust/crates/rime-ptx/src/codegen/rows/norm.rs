@@ -44,8 +44,13 @@ fn norm_kernel_name(spec: RowNormSpec, backward: bool) -> String {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let dir = if backward { "bwd" } else { "fwd" };
     let prec = if spec.accurate { "acc" } else { "fast" };
+    let wf32 = if spec.weight_f32 && !matches!(spec.io_dtype, ReductionIoDType::F32) {
+        "_wf32"
+    } else {
+        ""
+    };
     format!(
-        "rime_rows_{}_{}_{}_{}_{}_{}_{}_{}_w{}_b{}_p{}_ig{}_off{}_ac{}_ir{}_wf{}_ds{}{}_{}",
+        "rime_rows_{}_{}_{}_{}_{}_{}_{}_{}_w{}_b{}_p{}_ig{}_off{}_ac{}_ir{}_wf{}_ds{}{}{}_{}",
         spec.kind.tag(),
         dir,
         spec.io_dtype.tag(),
@@ -63,6 +68,7 @@ fn norm_kernel_name(spec: RowNormSpec, backward: bool) -> String {
         u8::from(spec.inverse_rounded),
         u8::from(spec.weight_first),
         u8::from(backward && spec.has_stream_cotangent),
+        wf32,
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     )
@@ -125,10 +131,19 @@ fn common_norm_reg_decls() -> Vec<PtxRegDecl> {
     ]
 }
 
+fn norm_weight_dtype(spec: RowNormSpec) -> ReductionIoDType {
+    if spec.weight_f32 {
+        ReductionIoDType::F32
+    } else {
+        spec.io_dtype
+    }
+}
+
 fn emit_weight_transform(body: &mut Vec<String>, w_reg: &str, spec: RowNormSpec) {
+    let w_dtype = norm_weight_dtype(spec);
     if spec.weight_offset {
         body.push(format!("add.f32 {w_reg}, {w_reg}, 0f3f800000;"));
-        emit_round_to_io_f32(body, w_reg, spec.io_dtype);
+        emit_round_to_io_f32(body, w_reg, w_dtype);
     }
     if spec.gate_form.is_rounded() {
         emit_round_to_io_f32(body, w_reg, spec.io_dtype);
@@ -343,6 +358,7 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
         body.push("add.u64 %rd_gate_row, %rd_gate, %rd_row_off;".into());
     }
     if spec.has_weight || spec.has_bias {
+        let w_elem_bytes = norm_weight_dtype(spec).element_bytes();
         if spec.weight_period == 1 {
             if spec.has_weight {
                 body.push("mov.u64 %rd_w_row, %rd_w;".into());
@@ -353,7 +369,7 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
         } else {
             body.push(format!("rem.u32 %r_res_id, %r_row, {};", spec.weight_period));
             body.push("mul.wide.u32 %rd_ptr, %r_res_id, %r_cols;".into());
-            body.push(format!("mul.lo.u64 %rd_ptr, %rd_ptr, {elem_bytes};"));
+            body.push(format!("mul.lo.u64 %rd_ptr, %rd_ptr, {w_elem_bytes};"));
             if spec.has_weight {
                 body.push("add.u64 %rd_w_row, %rd_w, %rd_ptr;".into());
             }
@@ -594,14 +610,24 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
         if stage_cap > 0 {
             body.push(format!("L_{tag}_loaded:"));
         }
+        let w_dtype = norm_weight_dtype(spec);
+        let wide_w = w_dtype.element_bytes() != elem_bytes;
         if spec.has_weight {
-            body.push("add.u64 %rd_ptr2, %rd_w_row, %rd_coff;".into());
-            emit_scalar_load_to_f32(body, "%f_w", "%rd_ptr2", spec.io_dtype);
+            if wide_w {
+                body.push("shl.b64 %rd_ptr2, %rd_coff, 1; add.u64 %rd_ptr2, %rd_w_row, %rd_ptr2;".into());
+            } else {
+                body.push("add.u64 %rd_ptr2, %rd_w_row, %rd_coff;".into());
+            }
+            emit_scalar_load_to_f32(body, "%f_w", "%rd_ptr2", w_dtype);
             emit_weight_transform(body, "%f_w", spec);
         }
         if spec.has_bias {
-            body.push("add.u64 %rd_ptr2, %rd_b_row, %rd_coff;".into());
-            emit_scalar_load_to_f32(body, "%f_b", "%rd_ptr2", spec.io_dtype);
+            if wide_w {
+                body.push("shl.b64 %rd_ptr2, %rd_coff, 1; add.u64 %rd_ptr2, %rd_b_row, %rd_ptr2;".into());
+            } else {
+                body.push("add.u64 %rd_ptr2, %rd_b_row, %rd_coff;".into());
+            }
+            emit_scalar_load_to_f32(body, "%f_b", "%rd_ptr2", w_dtype);
         }
         if is_gated && !spec.gate_form.is_gate_first() {
             body.push("add.u64 %rd_ptr2, %rd_gate_row, %rd_coff;".into());
@@ -690,16 +716,32 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
         if stage_cap > 0 {
             body.push("L_p2v_loaded:".into());
         }
+        let w_dtype = norm_weight_dtype(spec);
+        let wide_w = w_dtype.element_bytes() != elem_bytes;
         if spec.has_weight {
-            body.push("add.u64 %rd_ptr2, %rd_w_row, %rd_coff;".into());
-            emit_v4_global_load_to_f32(&mut body, &W_VEC_REGS[..vlen], "%rd_ptr2", spec.io_dtype);
+            if wide_w {
+                body.push("shl.b64 %rd_ptr2, %rd_coff, 1; add.u64 %rd_ptr2, %rd_w_row, %rd_ptr2;".into());
+                emit_v4_global_load_to_f32(&mut body, &W_VEC_REGS[0..4], "%rd_ptr2", ReductionIoDType::F32);
+                body.push("add.u64 %rd_ptr2, %rd_ptr2, 16;".into());
+                emit_v4_global_load_to_f32(&mut body, &W_VEC_REGS[4..8], "%rd_ptr2", ReductionIoDType::F32);
+            } else {
+                body.push("add.u64 %rd_ptr2, %rd_w_row, %rd_coff;".into());
+                emit_v4_global_load_to_f32(&mut body, &W_VEC_REGS[..vlen], "%rd_ptr2", w_dtype);
+            }
             for &wr in &W_VEC_REGS[..vlen] {
                 emit_weight_transform(&mut body, wr, spec);
             }
         }
         if spec.has_bias {
-            body.push("add.u64 %rd_ptr2, %rd_b_row, %rd_coff;".into());
-            emit_v4_global_load_to_f32(&mut body, &B_VEC_REGS[..vlen], "%rd_ptr2", spec.io_dtype);
+            if wide_w {
+                body.push("shl.b64 %rd_ptr2, %rd_coff, 1; add.u64 %rd_ptr2, %rd_b_row, %rd_ptr2;".into());
+                emit_v4_global_load_to_f32(&mut body, &B_VEC_REGS[0..4], "%rd_ptr2", ReductionIoDType::F32);
+                body.push("add.u64 %rd_ptr2, %rd_ptr2, 16;".into());
+                emit_v4_global_load_to_f32(&mut body, &B_VEC_REGS[4..8], "%rd_ptr2", ReductionIoDType::F32);
+            } else {
+                body.push("add.u64 %rd_ptr2, %rd_b_row, %rd_coff;".into());
+                emit_v4_global_load_to_f32(&mut body, &B_VEC_REGS[..vlen], "%rd_ptr2", w_dtype);
+            }
         }
         if is_gated && !spec.gate_form.is_gate_first() {
             body.push("add.u64 %rd_ptr2, %rd_gate_row, %rd_coff;".into());
@@ -795,10 +837,13 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
+    let w_dtype = norm_weight_dtype(spec);
+    let w_mask = dtype_bit(io_to_buffer_dtype(w_dtype));
+    let w_same = if w_dtype == spec.io_dtype { Some(0) } else { None };
     let wb_spec = if spec.weight_period == 1 {
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
+        FormalBufferSpec { dtype_mask: w_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
     } else {
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
+        FormalBufferSpec { dtype_mask: w_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
     };
     if spec.has_weight {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
@@ -1021,13 +1066,15 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
     }
 
     // Weight row for this CTA's residue (`cta % period`).
+    let w_dtype = norm_weight_dtype(spec);
+    let w_elem_bytes = w_dtype.element_bytes();
     if spec.has_weight {
         if spec.weight_period == 1 {
             body.push("mov.u64 %rd_w_row, %rd_w;".into());
         } else {
             body.push(format!("rem.u32 %r_res_id, %r_cta, {};", spec.weight_period));
             body.push("mul.wide.u32 %rd_ptr, %r_res_id, %r_cols;".into());
-            body.push(format!("mul.lo.u64 %rd_ptr, %rd_ptr, {elem_bytes};"));
+            body.push(format!("mul.lo.u64 %rd_ptr, %rd_ptr, {w_elem_bytes};"));
             body.push("add.u64 %rd_w_row, %rd_w, %rd_ptr;".into());
         }
     }
@@ -1141,8 +1188,12 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
         body.push("add.u64 %rd_ptr, %rd_dy_row, %rd_coff;".into());
         emit_scalar_load_to_f32(body, "%f_dy", "%rd_ptr", spec.io_dtype);
         if spec.has_weight {
-            body.push("add.u64 %rd_ptr, %rd_w_row, %rd_coff;".into());
-            emit_scalar_load_to_f32(body, "%f_w", "%rd_ptr", spec.io_dtype);
+            if w_elem_bytes != elem_bytes {
+                body.push("shl.b64 %rd_ptr, %rd_coff, 1; add.u64 %rd_ptr, %rd_w_row, %rd_ptr;".into());
+            } else {
+                body.push("add.u64 %rd_ptr, %rd_w_row, %rd_coff;".into());
+            }
+            emit_scalar_load_to_f32(body, "%f_w", "%rd_ptr", w_dtype);
             emit_weight_transform(body, "%f_w", spec);
         } else {
             body.push("mov.f32 %f_w, 0f3f800000;".into());
@@ -1431,12 +1482,15 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     if spec.has_weight {
+        let w_dtype = norm_weight_dtype(spec);
+        let w_mask = dtype_bit(io_to_buffer_dtype(w_dtype));
+        let w_same = if w_dtype == spec.io_dtype { Some(0) } else { None };
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(if spec.weight_period == 1 {
-            FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
+            FormalBufferSpec { dtype_mask: w_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
         } else {
-            FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
+            FormalBufferSpec { dtype_mask: w_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
         });
     }
     if is_gated {

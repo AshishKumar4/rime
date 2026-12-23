@@ -192,6 +192,8 @@ pub struct RowNormSpec {
     pub epilogue: RowNormEpilogue,
     pub has_weight: bool,
     pub has_bias: bool,
+    /// `true` stores weight/bias in FP32 even when `io_dtype` is BF16/FP16 (master weights, zero cast).
+    pub weight_f32: bool,
     /// `true` adds `+1.0` to stored weight (Gemma/Qwen offset RMSNorm).
     pub weight_offset: bool,
     /// `true` rounds normalized activations to `io_dtype` before multiplying by weight.
@@ -266,9 +268,59 @@ pub enum StreamMixKind {
 pub struct MhcStreamMixSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
+    /// Element dtype of the branch/total operand (forward) and its cotangent `dbranch`/`dtotal`
+    /// (backward); may differ from `io_dtype` (e.g., `F32` cross-pass total with `Bf16` lanes).
+    pub branch_dtype: ReductionIoDType,
     pub kind: StreamMixKind,
     pub streams: u32,
+    /// When `false`, `mix[r, i, j]` is `[to, from]` (`out_i = sum_j mix[i,j] * lane_j`).
+    /// When `true`, `mix[r, j, i]` is `[from, to]` (`out_i = sum_j mix[j,i] * lane_j`,
+    /// transposed comb reading without materializing a transpose).
+    pub comb_transposed: bool,
     pub backward: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Complete specification for fused mHC formed-stream write + row sum of squares + optional
+/// learned map projection (`streams_out, squares[, sums]` in one pass).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MhcFormedStatisticsSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub kind: StreamMixKind,
+    pub streams: u32,
+    pub comb_transposed: bool,
+    pub has_table: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Complete specification for fused mHC stream-map reverse (`dstreams[, dtable]` in one
+/// column-walk kernel with single-rounded output and deterministic row-summed `dtable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MhcMixesReverseSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub compute_dtable: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+}
+
+/// Complete specification for fused hyper-connection gated read (`out = mean_w(sigmoid(up) * streams)`)
+/// and its reverse (`d_up, d_streams [+ other]`), supporting both contiguous (`run_cols = 0`) and
+/// power-of-two interleaved wide-run (`run_cols > 0`) layouts for `up` / `d_up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GatedReadSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub ways: u32,
+    pub run_cols: u32,
+    pub backward: bool,
+    pub has_other: bool,
+    pub accurate: bool,
     pub uses_pdl: bool,
     pub threads_per_block: u32,
     pub row_width_hint: u32,
@@ -725,6 +777,65 @@ pub const fn validate_mhc_stream_mix_spec(
     } else {
         let requested = if spec.threads_per_block == 0 {
             128
+        } else {
+            spec.threads_per_block
+        };
+        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+    }
+}
+
+/// Certifies `MhcFormedStatisticsSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_mhc_formed_statistics_spec(
+    spec: MhcFormedStatisticsSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.streams == 0 || spec.streams > MAX_FUSED_STREAMS {
+        Err(RowSpecError::InvalidStreamCount)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            128
+        } else {
+            spec.threads_per_block
+        };
+        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+    }
+}
+
+/// Certifies `MhcMixesReverseSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_mhc_mixes_reverse_spec(
+    spec: MhcMixesReverseSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            64
+        } else {
+            spec.threads_per_block
+        };
+        derive_row_launch_plan(spec.io_dtype, 0, 0, false, requested, facts)
+    }
+}
+
+/// Certifies `GatedReadSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_gated_read_spec(
+    spec: GatedReadSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.ways == 0 || spec.ways > MAX_FUSED_STREAMS {
+        Err(RowSpecError::InvalidStreamCount)
+    } else if (spec.has_other && !spec.backward)
+        || (spec.run_cols != 0 && (spec.run_cols & (spec.run_cols - 1)) != 0)
+    {
+        Err(RowSpecError::InvalidChainConfig)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            256
         } else {
             spec.threads_per_block
         };

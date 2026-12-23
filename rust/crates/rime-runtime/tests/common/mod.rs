@@ -35,6 +35,7 @@ pub fn rmsnorm(target_sm: TargetSm, io_dtype: ReductionIoDType, cols: u32) -> Ge
         epilogue: RowNormEpilogue::Plain,
         has_weight: false,
         has_bias: false,
+        weight_f32: false,
         weight_offset: false,
         after_cast: false,
         inverse_rounded: false,

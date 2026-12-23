@@ -1291,7 +1291,7 @@ fn plan_gather_row_inner(
             params.push(PtxParam { name: "p_init".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             scalar_rules.push(ScalarParamRule::Any);
-            arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
+            arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         }
         vec![FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any, d_any], same_dtype_as_arg: None }]
     };
@@ -1434,14 +1434,15 @@ pub fn emit_gather_row_ptx_with_facts(
         body.push(format!("mul.lo.u64 %rd_out_row_off, %rd_out_row_off, {out_elem_bytes};"));
         body.push("add.u64 %rd_out_row, %rd_out, %rd_out_row_off;".into());
         if spec.has_initial {
-            body.push("add.u64 %rd_init_row, %rd_init, %rd_row_off;".into());
+            body.push("add.u64 %rd_init_row, %rd_init, %rd_out_row_off;".into());
         }
         body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("L_gc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
         body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
+        body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
         if spec.has_initial {
-            body.push("add.u64 %rd_ptr, %rd_init_row, %rd_coff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_acc", "%rd_ptr", spec.io_dtype);
+            body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_acc", "%rd_ptr", spec.out_dtype);
         } else {
             body.push("mov.f32 %f_acc, 0f00000000;".into());
         }
@@ -1461,7 +1462,6 @@ pub fn emit_gather_row_ptx_with_facts(
             body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
         }
         body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
-        body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));

@@ -58,12 +58,14 @@ use rime_ptx::codegen::reduction::{
 };
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcFormedStatisticsSpec,
+    MhcMixesReverseSpec, MhcStreamMixSpec, MixedSourcesKind,
     MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowCacheTier, RowChainOp,
     RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec,
     SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
     derive_row_launch_plan, emit_block_quantize_ptx, emit_chunked_prefix_scan_ptx,
-    emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx,
+    emit_gated_read_ptx, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
+    emit_mhc_formed_statistics_ptx, emit_mhc_mixes_reverse_ptx, emit_mhc_stream_mix_ptx,
     emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
     emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
@@ -952,6 +954,7 @@ fn codegen_plan_row_launch<'py>(
     epilogue="plain",
     has_weight=true,
     has_bias=false,
+    weight_f32=false,
     weight_offset=false,
     after_cast=false,
     inverse_rounded=false,
@@ -977,6 +980,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     epilogue: &str,
     has_weight: bool,
     has_bias: bool,
+    weight_f32: bool,
     weight_offset: bool,
     after_cast: bool,
     inverse_rounded: bool,
@@ -1028,6 +1032,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         epilogue: epi,
         has_weight,
         has_bias,
+        weight_f32,
         weight_offset,
         after_cast,
         inverse_rounded,
@@ -1147,10 +1152,12 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     io_dtype="bf16",
     kind="memory_blend",
     streams=4,
+    comb_transposed=false,
     backward=false,
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    branch_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1159,7 +1166,61 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     io_dtype: &str,
     kind: &str,
     streams: u32,
+    comb_transposed: bool,
     backward: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+    branch_dtype: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mk = match kind {
+        "memory_blend" => StreamMixKind::MemoryBlend,
+        "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
+        other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
+    };
+    let parsed_io = parse_io_dtype(io_dtype)?;
+    let parsed_br = match branch_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => parsed_io,
+    };
+    let spec = MhcStreamMixSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parsed_io,
+        branch_dtype: parsed_br,
+        kind: mk,
+        streams,
+        comb_transposed,
+        backward,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_mhc_stream_mix_ptx(spec)
+        .map_err(|err| emit_err("mhc stream mix", err))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    kind="mhc_residual_mix",
+    streams=4,
+    comb_transposed=false,
+    has_table=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2560,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_mhc_formed_statistics_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    kind: &str,
+    streams: u32,
+    comb_transposed: bool,
+    has_table: bool,
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
@@ -1169,18 +1230,91 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
         "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
         other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
     };
-    let spec = MhcStreamMixSpec {
+    let spec = MhcFormedStatisticsSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: parse_io_dtype(io_dtype)?,
         kind: mk,
         streams,
-        backward,
+        comb_transposed,
+        has_table,
         uses_pdl,
         threads_per_block,
         row_width_hint,
     };
-    let generated = emit_mhc_stream_mix_ptx(spec)
-        .map_err(|err| emit_err("mhc stream mix", err))?;
+    let generated = emit_mhc_formed_statistics_ptx(spec)
+        .map_err(|err| emit_err("mhc formed statistics", err))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    compute_dtable=true,
+    uses_pdl=false,
+    threads_per_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_mhc_mixes_reverse_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    compute_dtable: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = MhcMixesReverseSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        compute_dtable,
+        uses_pdl,
+        threads_per_block,
+    };
+    let generated = emit_mhc_mixes_reverse_ptx(spec)
+        .map_err(|err| emit_err("mhc mixes reverse", err))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    ways=4,
+    run_cols=0,
+    backward=false,
+    has_other=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2048,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_gated_read_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    ways: u32,
+    run_cols: u32,
+    backward: bool,
+    has_other: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = GatedReadSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        ways,
+        run_cols,
+        backward,
+        has_other,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_gated_read_ptx(spec).map_err(|err| emit_err("gated read", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -3671,6 +3805,9 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_swiglu_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_mhc_collapsed_norm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_mhc_stream_mix_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_mhc_formed_statistics_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_mhc_mixes_reverse_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_gated_read_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_sinkhorn_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_mixed_sources_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_block_quantize_ptx, m)?)?;

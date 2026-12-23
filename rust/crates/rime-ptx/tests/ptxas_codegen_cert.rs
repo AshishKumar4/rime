@@ -44,11 +44,13 @@ use rime_ptx::codegen::reduction::{
 };
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcFormedStatisticsSpec,
+    MhcMixesReverseSpec, MhcStreamMixSpec, MixedSourcesKind,
     MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
     RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind,
     SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
-    emit_chunked_prefix_scan_ptx, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
+    emit_chunked_prefix_scan_ptx, emit_gated_read_ptx, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_formed_statistics_ptx, emit_mhc_mixes_reverse_ptx,
     emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
     emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
@@ -802,6 +804,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             epilogue: RowNormEpilogue::Plain,
             has_weight: true,
             has_bias: false,
+            weight_f32: false,
             weight_offset: true,
             after_cast: false,
             inverse_rounded: false,
@@ -900,19 +903,80 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        for (tag, backward) in [
-            ("rows_memblend_fwd", false),
-            ("rows_memblend_bwd", true),
+        for (tag, kind, br_dt, comb_transposed, backward) in [
+            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false),
+            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, true),
+            ("rows_mhcmix_ct_fwd", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, true, false),
+            ("rows_mhcmix_ct_bwd", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, true, true),
         ] {
             let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
-                kind: StreamMixKind::MemoryBlend,
+                branch_dtype: br_dt,
+                kind,
                 streams: 4,
+                comb_transposed,
                 backward,
                 uses_pdl: pdl,
                 threads_per_block: 0,
                 row_width_hint: 2560,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+
+        for (tag, has_table) in [
+            ("rows_mhc_formed_stats", false),
+            ("rows_mhc_formed_stats_tbl", true),
+        ] {
+            let g = emit_mhc_formed_statistics_ptx(MhcFormedStatisticsSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MhcResidualMix,
+                streams: 4,
+                comb_transposed: true,
+                has_table,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2560,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+
+        for (tag, compute_dtable) in [
+            ("rows_mhc_mixes_rev", false),
+            ("rows_mhc_mixes_rev_dtbl", true),
+        ] {
+            let g = emit_mhc_mixes_reverse_ptx(MhcMixesReverseSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                compute_dtable,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+
+        for (tag, backward, has_other, run_cols) in [
+            ("rows_gated_read_fwd", false, false, 0u32),
+            ("rows_gated_read_bwd_int", true, true, 16u32),
+        ] {
+            let g = emit_gated_read_ptx(GatedReadSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                ways: 4,
+                run_cols,
+                backward,
+                has_other,
+                accurate: true,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2048,
             })
             .unwrap();
             let sym = &g.module.kernels[0].name;
@@ -950,6 +1014,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             epilogue: RowNormEpilogue::Plain,
             has_weight: true,
             has_bias: true,
+            weight_f32: false,
             weight_offset: false,
             after_cast: true,
             inverse_rounded: false,
@@ -975,6 +1040,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             epilogue: RowNormEpilogue::Plain,
             has_weight: true,
             has_bias: false,
+            weight_f32: false,
             weight_offset: false,
             after_cast: false,
             inverse_rounded: false,
