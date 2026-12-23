@@ -868,9 +868,9 @@ impl<'a> Program<'a> {
                 return Err(format!("{}: (c) it compares the word with the CTA's rank", place()));
             };
             let word = reg_of(&addr.base);
-            // (b) Of the rank, every definition back to the start: none reads the CTA's place.
+            // (b) Of the rank and the turn's word, every definition back to the start: none reads the CTA's place.
             let mut slice = vec![false; self.n_regs];
-            let mut todo = vec![rank];
+            let mut todo = vec![rank, word];
             while let Some(reg) = todo.pop() {
                 if std::mem::replace(&mut slice[reg as usize], true) {
                     continue;
@@ -883,7 +883,7 @@ impl<'a> Program<'a> {
                 slice[reg as usize] && constant(reg, &|c| matches!(c, Constant::Special(SpecialReg::Ctaid(_))))
             });
             if at_place || tickets == 0 {
-                return Err(format!("{}: (b) the rank comes of a drawn ticket, not of %ctaid", place()));
+                return Err(format!("{}: (b) the rank and the turn's word come of a drawn ticket, not of %ctaid", place()));
             }
             // (a) What writes the word: releases of the rank plus 1 alone.
             let mut release = None;
