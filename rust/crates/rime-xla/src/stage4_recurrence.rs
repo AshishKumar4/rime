@@ -14,7 +14,10 @@ use rime_ptx::codegen::recurrence::step::{
     emit_recurrence_step_staged_ptx_with_facts,
     plan_recurrence_step_staged_with_facts,
 };
-use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
+use rime_ptx::codegen::recurrence::conv1d::{
+    ConvPiece, ConvScratch, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
+    plan_depthwise_conv1d_bwd_sums_with_facts,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
@@ -33,12 +36,13 @@ use rime_ptx::codegen::rows::plan::GateActivation;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, check_compile_target, check_plan_target,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
     decay_kind_from_u8, decay_kind_to_u8, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8,
-    parse_recurrence_decay_attr, positive_u32_dim, wire_dtype_to_io_dtype,
+    finalize_stage4_compile, finalize_stage4_compile_launches, finalize_stage4_plan_abi,
+    finalize_stage4_plan_launches, io_dtype_from_u8, io_dtype_to_u8, parse_recurrence_decay_attr,
+    positive_u32_dim, wire_dtype_to_io_dtype,
 };
-use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest};
+use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest, ScratchBufferSpec};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 recurrence step/backward/conv1d plans (`"RXR4"`).
@@ -272,17 +276,20 @@ pub struct Stage4RecurrencePlan {
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
-    /// A conv forward's pieces, masks and norm, None for one plain piece of every channel.
+    /// A conv's pieces, masks and norm, None for one plain piece of every channel.
     pub conv: Option<ConvExtra>,
 }
 
-/// A conv forward's options past one plain piece of every channel (`DepthwiseConv1dSpec`).
+/// A conv's options past one plain piece of every channel (`DepthwiseConv1dSpec`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvExtra {
     pub pieces: Vec<ConvPiece>,
     pub has_valid: bool,
     pub has_documents: bool,
     pub norm_eps_bits: u32,
+    /// The taps' and bias's dtypes as they are held (`DepthwiseConv1dSpec::taps_dtype`, `bias_dtype`).
+    pub taps_dtype: ReductionIoDType,
+    pub bias_dtype: ReductionIoDType,
 }
 
 impl ConvExtra {
@@ -293,8 +300,54 @@ impl ConvExtra {
             has_valid: spec.has_valid,
             has_documents: spec.has_documents,
             norm_eps_bits: spec.norm_eps_bits,
+            taps_dtype: spec.taps_dtype,
+            bias_dtype: spec.bias_dtype,
         }
     }
+
+    /// Whether its taps or bias are held in another dtype than fp32: the plan's options trailer then states both.
+    fn typed_params(&self) -> bool {
+        self.taps_dtype != ReductionIoDType::F32 || self.bias_dtype != ReductionIoDType::F32
+    }
+}
+
+/// A conv backward's launches (`rime.depthwise_conv1d_bwd`), planned or emitted: its walk of every operand to `dx`
+/// and `dstate_in` (`emit_depthwise_conv1d_bwd_ptx`), then the sum of its programs' tap and bias sums to `dw` and
+/// `db` (`emit_depthwise_conv1d_bwd_sums_ptx_with_facts`), through one scratch buffer (`ConvScratch`).
+struct ConvBackward<K> {
+    walk: K,
+    sums: K,
+    scratch: ConvScratch,
+}
+
+/// A conv backward launch's composite operands and results, its scratch views (buffer, byte offset), and
+/// whether it waits on its predecessor (PDL).
+struct ConvLaunch {
+    operands: Vec<u32>,
+    results: Vec<u32>,
+    scratch: Vec<(u32, u64)>,
+    pdl: bool,
+}
+
+/// A conv backward's scratch buffers: its sums, and a streamed walk's slab apart.
+fn conv_scratch_buffers(scratch: ConvScratch) -> Vec<ScratchBufferSpec> {
+    [scratch.sums_bytes, scratch.slab_bytes]
+        .into_iter()
+        .filter(|bytes| *bytes != 0)
+        .map(|size_bytes| ScratchBufferSpec { size_bytes, align_bytes: 16 })
+        .collect()
+}
+
+/// That a conv backward's walk reads every operand of the call (`operands`), its `arguments` the call's own:
+/// a call of more would leave its last unread.
+fn walked_whole(plan: &Stage4RecurrencePlan, arguments: usize, operands: usize) -> Result<(), XlaError> {
+    if arguments == operands {
+        return Ok(());
+    }
+    Err(XlaError::Verification(format!(
+        "{}: the backward's walk reads {arguments} operands of the call's {operands}",
+        plan.composite_name()
+    )))
 }
 
 impl Stage4RecurrencePlan {
@@ -398,8 +451,7 @@ impl Stage4RecurrencePlan {
             | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
                 if let Some(conv) = &self.conv {
                     let total = conv.pieces.iter().try_fold(0u32, |sum, piece| sum.checked_add(piece.width));
-                    if matches!(self.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd)
-                        || total != Some(self.value_dim)
+                    if total != Some(self.value_dim)
                         || conv == &ConvExtra::of(&DepthwiseConv1dSpec::whole(
                             self.target_sm,
                             self.io_dtype,
@@ -450,6 +502,97 @@ impl Stage4RecurrencePlan {
             requested_chunk_size: self.requested_chunk_size,
             requested_value_block: self.requested_value_block,
         }
+    }
+
+    /// The conv's spec (`DepthwiseConv1dSpec`): one plain piece of every channel, or its options'.
+    fn conv_spec(&self) -> DepthwiseConv1dSpec {
+        let mut spec = DepthwiseConv1dSpec::whole(self.target_sm, self.io_dtype, self.to_plan_request());
+        if let Some(conv) = &self.conv {
+            spec.pieces.clone_from(&conv.pieces);
+            spec.has_valid = conv.has_valid;
+            spec.has_documents = conv.has_documents;
+            spec.norm_eps_bits = conv.norm_eps_bits;
+            spec.taps_dtype = conv.taps_dtype;
+            spec.bias_dtype = conv.bias_dtype;
+        }
+        spec
+    }
+
+    /// A conv backward's spec, the target's facts and its launches' scratch (`ConvScratch`).
+    fn conv_backward_parts(&self) -> Result<(DepthwiseConv1dSpec, NvidiaTargetFacts, ConvScratch), EmitError<String>> {
+        let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+        let spec = self.conv_spec();
+        let planned = |err| emit_reason(EmitError::Plan(err));
+        let layout = derive_conv1d_layout(&spec, facts, true).map_err(planned)?;
+        let scratch = conv1d_scratch(spec.req, &layout).map_err(planned)?;
+        Ok((spec, facts, scratch))
+    }
+
+    /// A conv backward's two launches planned, no PTX emitted (`ConvBackward`).
+    fn plan_conv_backward(&self) -> Result<ConvBackward<PlannedRecurrenceKernel>, EmitError<String>> {
+        let (spec, facts, scratch) = self.conv_backward_parts()?;
+        let planned = |err| emit_reason(EmitError::Plan(err));
+        let walk = plan_depthwise_conv1d_bwd_with_facts(spec.clone(), facts).map_err(planned)?;
+        let sums = plan_depthwise_conv1d_bwd_sums_with_facts(spec, facts).map_err(planned)?;
+        Ok(ConvBackward { walk, sums, scratch })
+    }
+
+    /// A conv backward's two launches emitted (`ConvBackward`).
+    fn emit_conv_backward(&self) -> Result<ConvBackward<GeneratedKernel>, EmitError<String>> {
+        let (spec, facts, scratch) = self.conv_backward_parts()?;
+        let walk = emit_depthwise_conv1d_bwd_ptx_with_facts(spec.clone(), facts).map_err(emit_reason)?;
+        let sums = emit_depthwise_conv1d_bwd_sums_ptx_with_facts(spec, facts).map_err(emit_reason)?;
+        Ok(ConvBackward { walk, sums, scratch })
+    }
+
+    /// A conv backward's launches in order (`ConvLaunch`): its walk of every operand (`operands` of them, each its
+    /// walk's argument) to `dx` (result 0) and `dstate_in` (its last), writing the sums (scratch 0) and a
+    /// streamed walk's slab (scratch 1); then its sums of none, reading the sums, to `dw` (result 1) and `db`
+    /// (result 2).
+    fn conv_backward_bindings(&self, operands: usize, scratch: ConvScratch) -> [ConvLaunch; 2] {
+        let mut walked = vec![0];
+        if self.has_state_in {
+            walked.push(2 + u32::from(self.has_bias));
+        }
+        let mut summed = vec![1];
+        if self.has_bias {
+            summed.push(2);
+        }
+        let mut views = vec![(0, 0)];
+        if scratch.slab_bytes != 0 {
+            views.push((1, 0));
+        }
+        [
+            ConvLaunch {
+                operands: (0..operands as u32).collect(),
+                results: walked,
+                scratch: views,
+                pdl: self.uses_pdl,
+            },
+            ConvLaunch { operands: Vec::new(), results: summed, scratch: vec![(0, 0)], pdl: false },
+        ]
+    }
+
+    /// A conv backward's emitted launches (`conv_backward_bindings`) over a call of `operands`.
+    fn conv_backward_launches(
+        &self,
+        operands: usize,
+        emitted: ConvBackward<GeneratedKernel>,
+    ) -> Result<Vec<Stage4LaunchInput>, XlaError> {
+        walked_whole(self, emitted.walk.formal_abi.arg_specs.len(), operands)?;
+        let [walk, sums] = self.conv_backward_bindings(operands, emitted.scratch);
+        Ok([(emitted.walk, walk), (emitted.sums, sums)]
+            .into_iter()
+            .map(|(emitted, launch)| Stage4LaunchInput {
+                emitted,
+                operand_indices: launch.operands,
+                result_indices: launch.results,
+                scratch_bindings: launch.scratch,
+                free_scalars: Vec::new(),
+                zeroed_scratch_regions: Vec::new(),
+                use_pdl: launch.pdl,
+            })
+            .collect())
     }
 
     fn to_spec_and_facts(&self) -> Result<(Stage4RecurrenceSpec, NvidiaTargetFacts), EmitError<String>> {
@@ -526,18 +669,9 @@ impl Stage4RecurrencePlan {
                     req,
                 })
             }
-            Stage4RecurrenceKind::DepthwiseConv1dFwd => {
-                let mut spec = DepthwiseConv1dSpec::whole(self.target_sm, self.io_dtype, req);
-                if let Some(conv) = &self.conv {
-                    spec.pieces.clone_from(&conv.pieces);
-                    spec.has_valid = conv.has_valid;
-                    spec.has_documents = conv.has_documents;
-                    spec.norm_eps_bits = conv.norm_eps_bits;
-                }
-                Stage4RecurrenceSpec::Conv1dFwd(spec)
-            }
+            Stage4RecurrenceKind::DepthwiseConv1dFwd => Stage4RecurrenceSpec::Conv1dFwd(self.conv_spec()),
             Stage4RecurrenceKind::DepthwiseConv1dBwd => {
-                Stage4RecurrenceSpec::Conv1dBwd(DepthwiseConv1dSpec::whole(self.target_sm, self.io_dtype, req))
+                return Err(EmitError::Internal("a conv backward is two launches (`plan_conv_backward`)".into()));
             }
         };
         Ok((spec, facts))
@@ -557,7 +691,6 @@ impl Stage4RecurrencePlan {
                 plan_recurrence_chunk_bwd_wy_key_with_facts(s, facts)
             }
             Stage4RecurrenceSpec::Conv1dFwd(s) => plan_depthwise_conv1d_fwd_with_facts(s, facts),
-            Stage4RecurrenceSpec::Conv1dBwd(s) => plan_depthwise_conv1d_bwd_with_facts(s, facts),
         };
         res.map_err(|reason| EmitError::Plan(format!("{reason:?}")))
     }
@@ -578,7 +711,6 @@ impl Stage4RecurrencePlan {
                 emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(s, facts)
             }
             Stage4RecurrenceSpec::Conv1dFwd(s) => emit_depthwise_conv1d_fwd_ptx_with_facts(s, facts),
-            Stage4RecurrenceSpec::Conv1dBwd(s) => emit_depthwise_conv1d_bwd_ptx_with_facts(s, facts),
         };
         res.map_err(emit_reason)
     }
@@ -650,9 +782,16 @@ impl Stage4RecurrencePlan {
                 st.encode_gates(&mut out);
             }
         } else if let Some(conv) = &self.conv {
-            // A conv forward's options, a trailer where it has any (a plain conv's plan ends as before).
-            out.push(u8::from(conv.has_valid) | (u8::from(conv.has_documents) << 1));
+            // A conv's options, a trailer where it has any (a plain conv's plan ends as before): its taps' and
+            // bias's dtypes after its eps where either is not fp32 (bit 2).
+            out.push(
+                u8::from(conv.has_valid) | (u8::from(conv.has_documents) << 1) | (u8::from(conv.typed_params()) << 2),
+            );
             out.extend_from_slice(&conv.norm_eps_bits.to_le_bytes());
+            if conv.typed_params() {
+                out.push(io_dtype_to_u8(conv.taps_dtype));
+                out.push(io_dtype_to_u8(conv.bias_dtype));
+            }
             let count = u32::try_from(conv.pieces.len())
                 .map_err(|_| XlaError::Wire("DepthwiseConv1d piece count exceeds u32".into()))?;
             out.extend_from_slice(&count.to_le_bytes());
@@ -785,12 +924,19 @@ impl Stage4RecurrencePlan {
         } else {
             (false, 0, 0, None)
         };
-        let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd) && cur.remaining() > 0 {
+        let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
+            && cur.remaining() > 0
+        {
             let flags = cur.read_u8()?;
-            if flags & !3 != 0 {
+            if flags & !7 != 0 {
                 return Err(XlaError::Wire(format!("unknown DepthwiseConv1d option bits {flags:#x}")));
             }
             let norm_eps_bits = cur.read_u32()?;
+            let (taps_dtype, bias_dtype) = if flags & 4 != 0 {
+                (io_dtype_from_u8(cur.read_u8()?)?, io_dtype_from_u8(cur.read_u8()?)?)
+            } else {
+                (ReductionIoDType::F32, ReductionIoDType::F32)
+            };
             let count = cur.read_u32()?;
             // Each piece is nine bytes of the plan's own: a count past them is no plan's.
             if count as usize > cur.remaining() / 9 {
@@ -802,7 +948,18 @@ impl Stage4RecurrencePlan {
                 let head = cur.read_u32()?;
                 pieces.push(ConvPiece { width, head, out_dtype: io_dtype_from_u8(cur.read_u8()?)? });
             }
-            Some(ConvExtra { pieces, has_valid: flags & 1 != 0, has_documents: flags & 2 != 0, norm_eps_bits })
+            let conv = ConvExtra {
+                pieces,
+                has_valid: flags & 1 != 0,
+                has_documents: flags & 2 != 0,
+                norm_eps_bits,
+                taps_dtype,
+                bias_dtype,
+            };
+            if flags & 4 != 0 && !conv.typed_params() {
+                return Err(XlaError::Wire("non-canonical DepthwiseConv1d parameter dtypes, both fp32".into()));
+            }
+            Some(conv)
         } else {
             None
         };
@@ -1368,42 +1525,24 @@ fn build_recurrence_plan(
             }
         }
         Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
-            let min_ops = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dBwd) {
-                3
-            } else {
-                2
-            };
-            if req.operands.len() < min_ops
-                || req.operands[0].dims.len() != 3
-                || req.operands[1].dims.len() != 2
-                || (min_ops == 3 && req.operands[2].dims.len() != 3)
-            {
+            if req.operands.len() < 2 || req.operands[0].dims.len() != 3 || req.operands[1].dims.len() != 2 {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: format!(
-                        "{} requires rank-3 x[B,T,C] and rank-2 weight[C,W]{}",
-                        req.composite_name,
-                        if min_ops == 3 { " and rank-3 dy[B,T,C]" } else { "" }
-                    ),
+                    detail: format!("{} requires rank-3 x[B,T,C] and rank-2 weight[C,W]", req.composite_name),
                 });
             }
             let has_bias = attrs.take_bool("has_bias", false)?;
             let has_silu = attrs.take_bool("has_silu", false)?;
             let has_state_in = attrs.take_bool("has_state_in", false)?;
             let has_state_out = attrs.take_bool("has_state_out", false)?;
-            // A forward's pieces are its results before `state_out`, each its width and dtype, normalized
-            // over `piece_heads` (zero: not); `valid` and `documents` its operands after `state_in`.
+            // A conv's pieces are its forward's results before `state_out`, or its backward's output gradients
+            // after the taps, each its width and dtype, normalized over `piece_heads` (zero: not; one plain
+            // piece of every channel where it names none); `valid` and `documents` its operands last.
             let forward = matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd);
-            let (has_valid, has_documents, norm_eps_bits, heads) = if forward {
-                (
-                    attrs.take_bool("has_valid", false)?,
-                    attrs.take_bool("has_documents", false)?,
-                    attrs.take_f32("norm_eps", 1e-6)?.to_bits(),
-                    attrs.take_u32_list("piece_heads")?,
-                )
-            } else {
-                (false, false, 1e-6f32.to_bits(), None)
-            };
+            let has_valid = attrs.take_bool("has_valid", false)?;
+            let has_documents = attrs.take_bool("has_documents", false)?;
+            let norm_eps_bits = attrs.take_f32("norm_eps", 1e-6)?.to_bits();
+            let heads = attrs.take_u32_list("piece_heads")?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1418,47 +1557,60 @@ fn build_recurrence_plan(
                     req.composite_name
                 )));
             };
-            let pieces = if forward {
-                if results_optional && req.results.is_empty() {
-                    match heads {
-                        None => vec![ConvPiece { width: channels, head: 0, out_dtype: io_dtype }],
-                        Some(hs) if hs.len() == 1 => {
-                            vec![ConvPiece { width: channels, head: hs[0], out_dtype: io_dtype }]
-                        }
-                        Some(hs) => {
-                            return Ok(Err(format!(
-                                "rime.depthwise_conv1d_fwd with {} piece_heads requires explicit results",
-                                hs.len()
-                            )));
-                        }
+            // A forward stating no results (their dims inferred, `results_optional`) is one piece of every channel,
+            // normalized over its one `piece_heads` where it names one. Else a conv's pieces are its forward's
+            // results before `state_out`, or its backward's output gradients after the taps (every operand between
+            // the taps and its options: bias, `state_in`, the `state_out` cotangent, `valid`, `documents`), each
+            // its width and dtype, however many it names.
+            let pieces = if forward && results_optional && req.results.is_empty() {
+                match heads.as_deref() {
+                    None => vec![ConvPiece { width: channels, head: 0, out_dtype: io_dtype }],
+                    Some(&[head]) => vec![ConvPiece { width: channels, head, out_dtype: io_dtype }],
+                    Some(heads) => {
+                        return Ok(Err(format!(
+                            "rime.depthwise_conv1d_fwd with {} piece_heads requires explicit results",
+                            heads.len()
+                        )));
                     }
-                } else {
-                    let count = req.results.len().saturating_sub(usize::from(has_state_out));
-                    let heads = heads.unwrap_or_else(|| vec![0; count]);
-                    if count == 0 || heads.len() != count {
-                        return Err(XlaError::InvalidContract {
-                            composite: req.composite_name.clone(),
-                            detail: format!("{count} pieces of {} piece_heads", heads.len()),
-                        });
-                    }
-                    let mut pieces = Vec::with_capacity(count);
-                    for (result, head) in req.results.iter().zip(heads) {
-                        let (Some(&width), Some(out_dtype)) =
-                            (result.dims.get(2), wire_dtype_to_io_dtype(result.dtype))
-                        else {
-                            return Ok(Err(format!("{} piece {result:?} is no [B, T, width] output", req.composite_name)));
-                        };
-                        let Ok(width) = positive_u32_dim(width, "piece width") else {
-                            return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
-                        };
-                        pieces.push(ConvPiece { width, head, out_dtype });
-                    }
-                    pieces
                 }
             } else {
-                Vec::new()
+                let options = [has_bias, has_state_in, has_state_out, has_valid, has_documents];
+                let options = options.into_iter().filter(|on| *on).count();
+                let outputs = if forward {
+                    req.results.get(..req.results.len().saturating_sub(usize::from(has_state_out)))
+                } else {
+                    req.operands.len().checked_sub(2 + options).and_then(|count| req.operands.get(2..2 + count))
+                };
+                let outputs = outputs.unwrap_or_default();
+                let heads = heads.unwrap_or_else(|| vec![0; outputs.len()]);
+                if outputs.is_empty() || heads.len() != outputs.len() {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: format!("{} pieces of {} piece_heads", outputs.len(), heads.len()),
+                    });
+                }
+                let mut pieces = Vec::with_capacity(outputs.len());
+                for (output, head) in outputs.iter().zip(heads) {
+                    let (3, Some(out_dtype)) = (output.dims.len(), wire_dtype_to_io_dtype(output.dtype)) else {
+                        return Ok(Err(format!("{} piece {output:?} is no [B, T, width] tensor", req.composite_name)));
+                    };
+                    let Ok(width) = positive_u32_dim(output.dims[2], "piece width") else {
+                        return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
+                    };
+                    pieces.push(ConvPiece { width, head, out_dtype });
+                }
+                pieces
             };
-            let conv = forward.then_some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits });
+            // The taps and bias as they are held, widened in the launch: the taps the second operand, the bias the
+            // first after a backward's output gradients.
+            let dtype_at = |at: usize| req.operands.get(at).and_then(|tensor| wire_dtype_to_io_dtype(tensor.dtype));
+            let bias_at = 2 + if forward { 0 } else { pieces.len() };
+            let (Some(taps_dtype), Some(bias_dtype)) =
+                (dtype_at(1), if has_bias { dtype_at(bias_at) } else { Some(ReductionIoDType::F32) })
+            else {
+                return Ok(Err(format!("{} taps or bias of no float dtype", req.composite_name)));
+            };
+            let conv = Some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits, taps_dtype, bias_dtype });
             let mut plan = Stage4RecurrencePlan {
                 target_sm,
                 kind,
@@ -1508,7 +1660,6 @@ enum Stage4RecurrenceSpec {
     ChunkBwdDqDh(ChunkRecurrenceBwdSpec),
     ChunkBwdWyKey(ChunkRecurrenceBwdSpec),
     Conv1dFwd(DepthwiseConv1dSpec),
-    Conv1dBwd(DepthwiseConv1dSpec),
 }
 
 /// Plans one Stage 4 recurrence step, reverse backward, or causal depthwise conv1d composite
@@ -1529,6 +1680,44 @@ pub(crate) fn plan_stage4_recurrence_composite_detailed(
         Ok(planned) => planned,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
+    if matches!(plan.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd) {
+        let planned = match plan.plan_conv_backward() {
+            Ok(planned) => planned,
+            Err(EmitError::Plan(reason)) => {
+                return Ok(PlanResult::declined(format!(
+                    "Stage 4 {} kernel rejected: {reason}",
+                    plan.composite_name()
+                )));
+            }
+            Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
+        };
+        walked_whole(&plan, planned.walk.formal_abi.arg_specs.len(), req.operands.len())?;
+        let bindings = plan.conv_backward_bindings(req.operands.len(), planned.scratch);
+        let launch_plans: Vec<Stage4LaunchPlan<'_>> = [&planned.walk, &planned.sums]
+            .into_iter()
+            .zip(&bindings)
+            .map(|(kernel, launch)| Stage4LaunchPlan {
+                formal_abi: &kernel.formal_abi,
+                ptx_version: kernel.isa_plan.ptx_version,
+                operand_indices: &launch.operands,
+                result_indices: &launch.results,
+                scratch_bindings: &launch.scratch,
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            })
+            .collect();
+        return finalize_stage4_plan_launches(
+            req,
+            target_sm,
+            Vec::new(),
+            conv_scratch_buffers(planned.scratch),
+            &launch_plans,
+            plan.encode()?,
+            b"rime.xla.plan.stage4_recurrence.v1",
+            plan.composite_name(),
+            results_optional,
+        );
+    }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
@@ -1576,6 +1765,12 @@ pub fn compile_stage4_recurrence_kernel(
 ) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4RecurrencePlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
+    if matches!(plan.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd) {
+        let emitted = plan.emit_conv_backward().map_err(|err| emission_failure(plan.composite_name(), err))?;
+        let scratch = conv_scratch_buffers(emitted.scratch);
+        let launches = plan.conv_backward_launches(req.operands.len(), emitted)?;
+        return finalize_stage4_compile_launches(req, target_sm, scratch, launches, plan.composite_name());
+    }
     let emitted = plan
         .emit_kernel()
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
@@ -1625,6 +1820,15 @@ mod tests {
         plan_req: &RegionPlanRequest,
         plan: &crate::wire::RegionPlanResponse,
     ) -> crate::wire::KernelLaunchSpec {
+        let mut launches = compile_planned_launches(plan_req, plan);
+        assert_eq!(launches.len(), 1);
+        launches.remove(0)
+    }
+
+    fn compile_planned_launches(
+        plan_req: &RegionPlanRequest,
+        plan: &crate::wire::RegionPlanResponse,
+    ) -> Vec<crate::wire::KernelLaunchSpec> {
         let fin_ops = plan_req
             .operands
             .iter()
@@ -1645,7 +1849,7 @@ mod tests {
                 minor_to_major: l.clone(),
             })
             .collect();
-        let mut resp = compile_kernel(&CompileKernelRequest {
+        let resp = compile_kernel(&CompileKernelRequest {
             backend_config: plan.backend_config.clone(),
             target: plan_req.target,
             operands: fin_ops,
@@ -1655,8 +1859,8 @@ mod tests {
             scratch_dir: None,
         })
         .expect("compile_kernel should succeed");
-        assert_eq!(resp.launches.len(), 1);
-        resp.launches.remove(0)
+        assert_eq!(resp.scratch_buffers, plan.scratch_buffers);
+        resp.launches
     }
 
     #[test]
@@ -1872,7 +2076,8 @@ mod tests {
         misheaded.attrs[3] = ("piece_heads".into(), AttrValue::I64List(vec![128, 0]));
         assert!(matches!(plan_region(&misheaded), Err(XlaError::InvalidContract { .. })));
 
-        // 3. Causal depthwise conv1d backward (W=24 streaming loop + bias + SiLU + state_in + dstate_out).
+        // 3. Causal depthwise conv1d backward (W=24 + bias + SiLU + state_in + dstate_out): its walk to `dx` and
+        // `dstate_in`, then its sums to `dw` and `db`, through one scratch the plan declares.
         let c_bwd_req = RegionPlanRequest {
             composite_name: COMPOSITE_DEPTHWISE_CONV1D_BWD.into(),
             composite_version: 1,
@@ -1886,10 +2091,10 @@ mod tests {
                 tensor(Dtype::Bf16, &[2, 23, 256]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[2, 64, 256]),
+                tensor(Dtype::Bf16, &[2, 64, 256]),     // dx, the input's dtype
                 tensor(Dtype::F32, &[256, 24]),
                 tensor(Dtype::F32, &[256]),
-                tensor(Dtype::F32, &[2, 23, 256]),
+                tensor(Dtype::Bf16, &[2, 23, 256]),     // dstate_in
             ],
             attrs: vec![
                 ("has_bias".into(), AttrValue::Bool(true)),
@@ -1902,8 +2107,36 @@ mod tests {
         let PlanOutcome::Accepted(c_bwd_plan) = plan_region(&c_bwd_req).unwrap() else {
             panic!("expected depthwise_conv1d_bwd accepted");
         };
-        let c_bwd_compiled = compile_planned(&c_bwd_req, &c_bwd_plan);
-        assert_eq!(c_bwd_compiled.grid_dims, [1, 1, 1]);
+        assert_eq!(c_bwd_plan.scratch_buffers.len(), 1);
+        let c_bwd_launches = compile_planned_launches(&c_bwd_req, &c_bwd_plan);
+        assert_eq!(c_bwd_launches.len(), 2);
+        let scratch = KernelArgBinding::Scratch { index: 0, byte_offset: 0 };
+        assert!(c_bwd_launches[0].arg_bindings.contains(&scratch) && c_bwd_launches[1].arg_bindings.contains(&scratch));
+        assert_eq!(c_bwd_launches[0].grid_dims[0], 2, "the walk's rows lie along x");
+        assert_eq!(c_bwd_launches[1].grid_dims[1..], [25, 1], "the sums: a channel block's each tap and the bias");
+        assert!(c_bwd_launches[1].arg_bindings.ends_with(&[KernelArgBinding::Result(1), KernelArgBinding::Result(2)]));
+        // Its taps and bias held in bf16: read widened, their gradients written in bf16, each stated in the plan.
+        let mut typed_req = c_bwd_req.clone();
+        for at in [1, 3] {
+            typed_req.operands[at].dtype = Dtype::Bf16;
+        }
+        for at in [1, 2] {
+            typed_req.results[at].dtype = Dtype::Bf16;
+        }
+        let PlanOutcome::Accepted(typed_plan) = plan_region(&typed_req).unwrap() else {
+            panic!("expected depthwise_conv1d_bwd of bf16 taps accepted");
+        };
+        let typed = Stage4RecurrencePlan::decode(&typed_plan.backend_config).unwrap();
+        let envelope = crate::stage4_bridge::decode_scratch_envelope(&typed_plan.backend_config).unwrap();
+        assert_eq!(typed.encode().unwrap(), envelope.map_or(&typed_plan.backend_config[..], |e| e.inner_config));
+        let conv = typed.conv.as_ref().unwrap();
+        assert_eq!((conv.taps_dtype, conv.bias_dtype), (ReductionIoDType::Bf16, ReductionIoDType::Bf16));
+        let typed_launches = compile_planned_launches(&typed_req, &typed_plan);
+        assert!(typed_launches.iter().all(|launch| launch.entry_symbol.contains("_wbf16_bbbf16")),
+                "{:?}", typed_launches.iter().map(|launch| &launch.entry_symbol).collect::<Vec<_>>());
+        let mut mistyped = typed_req.clone();
+        mistyped.results[1].dtype = Dtype::F32;
+        assert!(!matches!(plan_region(&mistyped), Ok(PlanOutcome::Accepted(_))));
 
         // Mismatched `facts.target_sm != spec.target_sm` is rejected across all 4 `*_with_facts` entry points.
         let h100_facts = device_facts(TargetSm::Sm90a, 0, 0).unwrap();
