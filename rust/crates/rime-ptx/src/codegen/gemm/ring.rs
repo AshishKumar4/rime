@@ -30,8 +30,8 @@ use crate::codegen::gemm::epilogue::{
     epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_tgmm_tile_header,
-    emit_tgmm_transpose_stage, first_registers,
+    GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_load_scatter,
+    emit_scattered_row, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
@@ -468,8 +468,8 @@ pub(crate) fn emit_coalesced_row_stores(
 }
 
 /// A program's further outputs kept over a row of `width` of a thread's elements, stored as the row's own
-/// (`emit_coalesced_row_stores`) from `%r_gcol` on, `tag` the row's.
-fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, width: u32, tag: &str) {
+/// (`emit_coalesced_row_stores`) at `row` from `%r_gcol` on, `tag` the row's.
+fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, row: &str, width: u32, tag: &str) {
     if let Some(hooked) = hooked {
         hooked.store_kept(body, width, |body, row, dtype, base| {
             emit_coalesced_row_stores(
@@ -479,7 +479,7 @@ fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, width: u32, t
                 false,
                 false,
                 base,
-                "%r_grow",
+                row,
                 "%r_gcol",
                 "%r_ldo",
                 &format!("{tag}_{}", base.trim_start_matches('%')),
@@ -606,9 +606,9 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             let regs: Vec<String> = (0..32u32).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
                 body, &regs, GemmOutputDType::MxFp8, req.tiled_scales,
-                "%rd_out", "%rd_os", None, "%r_grow", "%r_gcol", "%r_ldo",
+                "%rd_out", "%rd_os", None, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, 32, &format!("Q{cc}"));
+            store_kept(body, hooked, element.stored, 32, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !is_swiglu {
@@ -640,9 +640,9 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             let regs: Vec<String> = (0..16u32).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
                 body, &regs, GemmOutputDType::NvFp4, req.tiled_scales,
-                "%rd_out", "%rd_os", out_tscale, "%r_grow", "%r_gcol", "%r_ldo",
+                "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, 16, &format!("Q{cc}"));
+            store_kept(body, hooked, element.stored, 16, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if is_swiglu && req.output_dtype.is_block_quant() {
@@ -688,9 +688,9 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 let regs: Vec<String> = (0..blk_elems).map(|c| format!("%f{c}")).collect();
                 emit_thread_block_quantize_store(
                     body, &regs, req.output_dtype, req.tiled_scales,
-                    "%rd_out", "%rd_os", out_tscale, "%r_grow", "%r_gcol", "%r_ldo",
+                    "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
                 );
-                store_kept(body, hooked, blk_elems, &format!("SWQ_{p}_{b}"));
+                store_kept(body, hooked, element.stored, blk_elems, &format!("SWQ_{p}_{b}"));
                 body.push(format!("L_EPSWQ_{p}_{b}:"));
             }
         }
@@ -757,12 +757,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     dense_split_k,
                     vec_red,
                     "%rd_out",
-                    "%r_grow",
+                    element.stored,
                     "%r_gcol",
                     "%r_ldo",
                     &format!("SW_{p}_{seg_off}"),
                 );
-                store_kept(body, hooked, w, &format!("SW_{p}_{seg_off}"));
+                store_kept(body, hooked, element.stored, w, &format!("SW_{p}_{seg_off}"));
                 seg_off += w;
             }
         }
@@ -849,12 +849,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             dense_split_k,
             vec_red,
             "%rd_out",
-            "%r_grow",
+            element.stored,
             "%r_gcol",
             "%r_ldo",
             "EL",
         );
-        store_kept(body, hooked, chunk, "EL");
+        store_kept(body, hooked, element.stored, chunk, "EL");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
             body.push("add.u32 %r_ch, %r_ch, 1;".into());
@@ -913,12 +913,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 dense_split_k,
                 vec_red,
                 "%rd_out",
-                "%r_grow",
+                element.stored,
                 "%r_gcol",
                 "%r_ldo",
                 &format!("EL_{ch}"),
             );
-            store_kept(body, hooked, chunk, &format!("EL_{ch}"));
+            store_kept(body, hooked, element.stored, chunk, &format!("EL_{ch}"));
         }
     }
 }
@@ -1064,10 +1064,12 @@ fn build_ws_tcgen05_kernel(
     let hooked = hooks.epilogue();
     // The bank's matrix a group multiplies, where the call's matrices are a bank's (`GroupedCall::first`).
     let gw = bank_group(first);
-    // An element of the output: its row, column and group, the extents the program's sides are laid over.
+    // An element of the output: its row, column and group, the row it lies at (where a grouped call
+    // scatters its rows, loaded at each tile's rows), the extents the program's sides are laid over.
     let element = Element {
         row: "%r_grow",
         col: "%r_c1",
+        stored: if call.scatter { "%r_srow" } else { "%r_grow" },
         group: is_gmm.then_some("%r_g"),
         rows: if is_gmm { "%r_M_out" } else { "%r_M" },
         cols: "%r_ldo",
@@ -1247,6 +1249,7 @@ fn build_ws_tcgen05_kernel(
         body.push("ld.param.u64 %rd_off, [p_offsets];".into());
         body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
         emit_load_first(&mut body, first);
+        emit_load_scatter(&mut body, call.scatter);
     } else if b_uses_tma {
         body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
         body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
@@ -2303,6 +2306,7 @@ fn build_ws_tcgen05_kernel(
     body.push("add.u32 %r_grow, %r_arow, %r_lrow;".into());
     body.push(format!("setp.lt.u32 %p_m_ok, %r_grow, {a_lim_reg};"));
     body.push("and.pred %p_row_ok, %p_row_base, %p_m_ok;".into());
+    emit_scattered_row(&mut body, call.scatter, "%r_grow", Some("%p_row_ok"), element.stored);
 
     let emit_ep_tmem_release = |body: &mut Vec<String>, done_lbl: &str| {
         body.push("tcgen05.fence::before_thread_sync;".into());
@@ -2530,6 +2534,8 @@ fn build_ws_tcgen05_kernel(
             plan.threads_per_block,
             res_ptr,
             acc_in_ptr,
+            hooked.as_ref(),
+            call.scatter,
         );
     }
     if req.uses_pdl {
@@ -2613,6 +2619,9 @@ fn build_ws_tcgen05_kernel(
     if first {
         reg_decls.extend(first_registers());
     }
+    if call.scatter {
+        reg_decls.extend(scatter_registers());
+    }
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
     }
@@ -2657,7 +2666,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
         plan,
         kernel_name,
         params,
-        GroupedCall { hooks, first: false },
+        GroupedCall { hooks, ..GroupedCall::default() },
     )
 }
 

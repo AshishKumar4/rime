@@ -2014,22 +2014,23 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             )
             .unwrap();
             check_clean_cubin("gemm_s4_hooked_dense", &dense, sm, &dense.module.kernels[0].name, ptxas, &scratch, &mut report);
-            let grouped = emit_grouped_gmm_ptx_called(
-                GroupedGemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..hooked_req },
-                    b_kn: false,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                facts,
-                GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, first: false },
-            )
-            .unwrap();
-            check_clean_cubin(
-                "gemm_s4_hooked_grouped", &grouped, sm, &grouped.module.kernels[0].name, ptxas, &scratch, &mut report,
-            );
+            // Its rows where they lie and scattered (`GroupedCall::scatter`), the further output alike.
+            for (scatter, label) in [(false, "gemm_s4_hooked_grouped"), (true, "gemm_s4_hooked_grouped_scattered")] {
+                let grouped = emit_grouped_gmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..hooked_req },
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, scatter, ..GroupedCall::default() },
+                )
+                .unwrap();
+                check_clean_cubin(label, &grouped, sm, &grouped.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
         }
 
         // A 256-expert MoE's grouped products at a 35B lab model's widths (hidden 2048, expert width 512): the

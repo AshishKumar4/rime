@@ -417,8 +417,22 @@ impl StagedRows<'_> {
         body.push("mov.b32 %r_sg_rw0, %r_sg_w0;".into());
         self.emit_row_place(body, coords.step, k);
         let element_row = match self.along {
-            Along::K => Element { row: "%r_sg_rrow", col: "%r_sg_kc", group: read.group, rows: read.rows, cols: k },
-            Along::N { .. } => Element { row: "%r_sg_kc", col: "%r_sg_rrow", group: read.group, rows: read.rows, cols: k },
+            Along::K => Element {
+                row: "%r_sg_rrow",
+                col: "%r_sg_kc",
+                stored: "%r_sg_rrow",
+                group: read.group,
+                rows: read.rows,
+                cols: k,
+            },
+            Along::N { .. } => Element {
+                row: "%r_sg_kc",
+                col: "%r_sg_rrow",
+                stored: "%r_sg_kc",
+                group: read.group,
+                rows: read.rows,
+                cols: k,
+            },
         };
         let last = match self.along {
             Along::K => "%r_sg_klast",

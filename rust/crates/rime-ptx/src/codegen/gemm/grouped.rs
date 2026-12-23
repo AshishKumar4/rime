@@ -75,14 +75,18 @@ pub struct GroupedGemmSpec {
     pub round_pre_act: bool,
 }
 
-/// What a grouped GEMM call takes beyond its spec: its element programs (`Hooks`), and whether its matrices
-/// are a bank's from the device scalar `first` on (an `int32[1]` operand after every other): group `g`
-/// multiplies the bank's matrix `first + g`, with that matrix's own block scales, bias and column scales (a
-/// layer's experts in a stack of layers' banks), each other operand the call's own groups'.
+/// What a grouped GEMM call takes beyond its spec: its element programs (`Hooks`); whether its matrices
+/// are a bank's from the device scalar `first` on (an `int32[1]` operand after every other but `scatter`):
+/// group `g` multiplies the bank's matrix `first + g`, with that matrix's own block scales, bias and column
+/// scales (a layer's experts in a stack of layers' banks), each other operand the call's own groups'; and
+/// whether it scatters its rows (`scatter`, an `int32[M_out]` permutation after every other operand): the
+/// product's row `r` lies at the output's row `scatter[r]`, every output of its epilogue's alike, its sides
+/// read at `r`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GroupedCall<'a> {
     pub hooks: Hooks<'a>,
     pub first: bool,
+    pub scatter: bool,
 }
 
 /// The register holding the bank's matrix group `%r_g` multiplies: `%r_gw` (`%r_g + %r_first`, set at each
@@ -110,6 +114,43 @@ pub(crate) fn emit_load_first(body: &mut Vec<String>, first: bool) {
         body.push("cvta.to.global.u64 %rd_first, %rd_first;".into());
         body.push("ld.global.u32 %r_first, [%rd_first];".into());
     }
+}
+
+/// The registers a call scattering its rows holds them in (`emit_scattered_row`).
+pub(crate) fn scatter_registers() -> [PtxRegDecl; 2] {
+    [
+        PtxRegDecl::named(PtxType::U32, &["%r_sr0", "%r_sr1", "%r_srow"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_sct", "%rd_sct_at"]),
+    ]
+}
+
+/// Loads the scatter's address `%rd_sct` from `p_scatter` where the call scatters its rows
+/// (`GroupedCall::scatter`).
+pub(crate) fn emit_load_scatter(body: &mut Vec<String>, scatter: bool) {
+    if scatter {
+        body.push("ld.param.u64 %rd_sct, [p_scatter];".into());
+        body.push("cvta.to.global.u64 %rd_sct, %rd_sct;".into());
+    }
+}
+
+/// The register holding the output row the product's `row` lies at: `scatter[row]`, loaded into `stored`
+/// (where `ok` holds, when given), where the call scatters its rows; else `row` itself.
+pub(crate) fn emit_scattered_row<'r>(
+    body: &mut Vec<String>,
+    scatter: bool,
+    row: &'r str,
+    ok: Option<&str>,
+    stored: &'r str,
+) -> &'r str {
+    if !scatter {
+        return row;
+    }
+    let guard = ok.map_or_else(String::new, |ok| format!("@{ok} "));
+    body.push(format!("mov.u32 {stored}, {row};"));
+    body.push(format!("{guard}mul.wide.u32 %rd_sct_at, {row}, 4;"));
+    body.push(format!("{guard}add.u64 %rd_sct_at, %rd_sct, %rd_sct_at;"));
+    body.push(format!("{guard}ld.global.u32 {stored}, [%rd_sct_at];"));
+    stored
 }
 
 fn grouped_output_mask(out: GemmOutputDType) -> u16 {
@@ -613,6 +654,18 @@ fn build_gmm_abi_and_params(
         });
         declared.scalar_rules.push(ScalarParamRule::Any);
     }
+    if call.scatter {
+        // The output row each of the product's rows lies at, the last operand (`GroupedCall::scatter`).
+        declared.params.push(PtxParam { name: "p_scatter".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        declared.param_roles.push(FormalParamRole::DeviceArg(declared.arg_specs.len() as u8));
+        declared.arg_specs.push(FormalBufferSpec {
+            dtype_mask: s32_mask,
+            rank: Some(1),
+            dims: [out_m, d_any, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        declared.scalar_rules.push(ScalarParamRule::Any);
+    }
 
 
     let abi = FormalKernelAbi {
@@ -755,6 +808,7 @@ fn build_gmm_hopper(
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     emit_load_first(&mut body, first);
+    emit_load_scatter(&mut body, call.scatter);
     if has_gather {
         body.push("ld.param.u64 %rd_gath, [p_gather];".into());
         body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
@@ -1162,6 +1216,8 @@ fn build_gmm_hopper(
     body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
     body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_gend;".into());
     body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_gend;".into());
+    let s0 = emit_scattered_row(&mut body, call.scatter, "%r_gr0", Some("%p_r0_ok"), "%r_sr0");
+    let s1 = emit_scattered_row(&mut body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
     body.push("add.u32 %r_gc0, %r_bcol, %r_pr;".into());
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
@@ -1172,11 +1228,11 @@ fn build_gmm_hopper(
         let br = g * 4;
         if is_gated {
             let ub = (g + eff_groups) * 4;
-            for (rreg, rok, gi, ui, coff, tag) in [
-                ("%r_gr0", "%p_r0_ok", br, ub, g * 8, format!("L_HSW0_{g}")),
-                ("%r_gr0", "%p_r0_ok", br + 1, ub + 1, g * 8 + 1, format!("L_HSW1_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 2, ub + 2, g * 8, format!("L_HSW2_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 3, ub + 3, g * 8 + 1, format!("L_HSW3_{g}")),
+            for (rreg, sreg, rok, gi, ui, coff, tag) in [
+                ("%r_gr0", s0, "%p_r0_ok", br, ub, g * 8, format!("L_HSW0_{g}")),
+                ("%r_gr0", s0, "%p_r0_ok", br + 1, ub + 1, g * 8 + 1, format!("L_HSW1_{g}")),
+                ("%r_gr1", s1, "%p_r1_ok", br + 2, ub + 2, g * 8, format!("L_HSW2_{g}")),
+                ("%r_gr1", s1, "%p_r1_ok", br + 3, ub + 3, g * 8 + 1, format!("L_HSW3_{g}")),
             ] {
                 body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
@@ -1187,19 +1243,19 @@ fn build_gmm_hopper(
                     "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
                 );
                 let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
-                let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                let element = Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                 let out = epilogue_element(
                     &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None, None,
                 );
-                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
             }
         } else {
-            for (rreg, rok, ri, coff, tag) in [
-                ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HE0_{g}")),
-                ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HE1_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HE2_{g}")),
-                ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HE3_{g}")),
+            for (rreg, sreg, rok, ri, coff, tag) in [
+                ("%r_gr0", s0, "%p_r0_ok", br, g * 8, format!("L_HE0_{g}")),
+                ("%r_gr0", s0, "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HE1_{g}")),
+                ("%r_gr1", s1, "%p_r1_ok", br + 2, g * 8, format!("L_HE2_{g}")),
+                ("%r_gr1", s1, "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HE3_{g}")),
             ] {
                 let reg = format!("%f{ri}");
                 body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
@@ -1209,11 +1265,11 @@ fn build_gmm_hopper(
                 emit_apply_epilogue_input_scales_f32(
                     &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                 );
-                let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                let element = Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                 let out = epilogue_element(
                     &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr, acc_in_ptr,
                 );
-                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
             }
         }
@@ -1236,6 +1292,8 @@ fn build_gmm_hopper(
         consumer_threads,
         res_ptr,
         acc_in_ptr,
+        hooked.as_ref(),
+        call.scatter,
     );
     if req.uses_pdl {
         body.push(format!("bar.sync 1, {consumer_threads};"));
@@ -1294,6 +1352,9 @@ fn build_gmm_hopper(
     }
     if first {
         reg_decls.extend(first_registers());
+    }
+    if call.scatter {
+        reg_decls.extend(scatter_registers());
     }
     let reg_decls = staging.with_registers(reg_decls);
 
@@ -1400,6 +1461,7 @@ fn build_gmm_mma_sync(
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     emit_load_first(&mut body, first);
+    emit_load_scatter(&mut body, call.scatter);
     if is_block_scaled_in {
         body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
         body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
@@ -1858,15 +1920,17 @@ fn build_gmm_mma_sync(
         body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
         body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_gend;".into());
         body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_gend;".into());
+        let s0 = emit_scattered_row(&mut body, call.scatter, "%r_gr0", Some("%p_r0_ok"), "%r_sr0");
+        let s1 = emit_scattered_row(&mut body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
         for ni in 0..eff_atoms {
             let fb = (mi * n_atoms + ni) * 4;
             if is_gated {
                 let ub = (mi * n_atoms + ni + eff_atoms) * 4;
-                for (rreg, rok, gi, ui, coff, tag) in [
-                    ("%r_gr0", "%p_r0_ok", fb, ub, ni * 8, format!("L_GSW0_{mi}_{ni}")),
-                    ("%r_gr0", "%p_r0_ok", fb + 1, ub + 1, ni * 8 + 1, format!("L_GSW1_{mi}_{ni}")),
-                    ("%r_gr1", "%p_r1_ok", fb + 2, ub + 2, ni * 8, format!("L_GSW2_{mi}_{ni}")),
-                    ("%r_gr1", "%p_r1_ok", fb + 3, ub + 3, ni * 8 + 1, format!("L_GSW3_{mi}_{ni}")),
+                for (rreg, sreg, rok, gi, ui, coff, tag) in [
+                    ("%r_gr0", s0, "%p_r0_ok", fb, ub, ni * 8, format!("L_GSW0_{mi}_{ni}")),
+                    ("%r_gr0", s0, "%p_r0_ok", fb + 1, ub + 1, ni * 8 + 1, format!("L_GSW1_{mi}_{ni}")),
+                    ("%r_gr1", s1, "%p_r1_ok", fb + 2, ub + 2, ni * 8, format!("L_GSW2_{mi}_{ni}")),
+                    ("%r_gr1", s1, "%p_r1_ok", fb + 3, ub + 3, ni * 8 + 1, format!("L_GSW3_{mi}_{ni}")),
                 ] {
                     body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
@@ -1883,19 +1947,19 @@ fn build_gmm_mma_sync(
                     );
                     let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
                     let element =
-                        Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                        Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                     let out = epilogue_element(
                         &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None, None,
                     );
-                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
                 }
             } else {
-                for (rreg, rok, ri, coff, tag) in [
-                    ("%r_gr0", "%p_r0_ok", fb, ni * 8, format!("L_GE0_{mi}_{ni}")),
-                    ("%r_gr0", "%p_r0_ok", fb + 1, ni * 8 + 1, format!("L_GE1_{mi}_{ni}")),
-                    ("%r_gr1", "%p_r1_ok", fb + 2, ni * 8, format!("L_GE2_{mi}_{ni}")),
-                    ("%r_gr1", "%p_r1_ok", fb + 3, ni * 8 + 1, format!("L_GE3_{mi}_{ni}")),
+                for (rreg, sreg, rok, ri, coff, tag) in [
+                    ("%r_gr0", s0, "%p_r0_ok", fb, ni * 8, format!("L_GE0_{mi}_{ni}")),
+                    ("%r_gr0", s0, "%p_r0_ok", fb + 1, ni * 8 + 1, format!("L_GE1_{mi}_{ni}")),
+                    ("%r_gr1", s1, "%p_r1_ok", fb + 2, ni * 8, format!("L_GE2_{mi}_{ni}")),
+                    ("%r_gr1", s1, "%p_r1_ok", fb + 3, ni * 8 + 1, format!("L_GE3_{mi}_{ni}")),
                 ] {
                     let reg = format!("%f{ri}");
                     body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
@@ -1910,11 +1974,11 @@ fn build_gmm_mma_sync(
                         b_col_ptr,
                     );
                     let element =
-                        Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                        Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                     let out = epilogue_element(
                         &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr, acc_in_ptr,
                     );
-                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
                 }
             }
@@ -1938,6 +2002,8 @@ fn build_gmm_mma_sync(
         128,
         res_ptr,
         acc_in_ptr,
+        hooked.as_ref(),
+        call.scatter,
     );
     if w_uses_tma {
         body.push("bra L_EXIT;".into());
@@ -2199,6 +2265,9 @@ fn build_gmm_mma_sync(
     if first {
         reg_decls.extend(first_registers());
     }
+    if call.scatter {
+        reg_decls.extend(scatter_registers());
+    }
 
     PtxKernel {
         name: kernel_name,
@@ -2269,6 +2338,7 @@ fn build_gmm_weight_only_mxfp8(
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     emit_load_first(&mut body, first);
+    emit_load_scatter(&mut body, call.scatter);
     body.push("ld.param.u64 %rd_sfb_all, [p_sfb];".into());
     body.push("cvta.to.global.u64 %rd_sfb_all, %rd_sfb_all;".into());
     if has_gather {
@@ -2550,6 +2620,8 @@ fn build_gmm_weight_only_mxfp8(
     body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
     body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_gend;".into());
     body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_gend;".into());
+    let s0 = emit_scattered_row(&mut body, call.scatter, "%r_gr0", Some("%p_r0_ok"), "%r_sr0");
+    let s1 = emit_scattered_row(&mut body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
     let warp_out_n = if is_gated { warp_n / 2 } else { warp_n };
     body.push(format!("mad.lo.u32 %r_cbase, %r_w, {warp_out_n}, %r_pr;"));
     body.push("add.u32 %r_cbase, %r_bcol, %r_cbase;".into());
@@ -2561,7 +2633,7 @@ fn build_gmm_weight_only_mxfp8(
         for sub in 0..4u32 {
             let gr = format!("%f{sub}");
             let ur = format!("%f{}", 4 + sub);
-            let r_reg = if sub < 2 { "%r_gr0" } else { "%r_gr1" };
+            let (r_reg, s_reg) = if sub < 2 { ("%r_gr0", s0) } else { ("%r_gr1", s1) };
             let r_ok = if sub < 2 { "%p_r0_ok" } else { "%p_r1_ok" };
             let coff = sub & 1;
             body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
@@ -2571,11 +2643,11 @@ fn build_gmm_weight_only_mxfp8(
             emit_apply_gated_input_scales_f32(
                 &mut body, &gr, &ur, "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
             );
-            let element = Element { row: r_reg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+            let element = Element { row: r_reg, col: "%r_gcol", stored: s_reg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
             let out = epilogue_element(
                 &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gr.as_str(), ur.as_str()], element, None, None, None, None,
             );
-            emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo");
+            emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", s_reg, "%r_gcol", "%r_ldo");
             body.push(format!("L_WME_G_{sub}:"));
         }
     } else {
@@ -2583,7 +2655,7 @@ fn build_gmm_weight_only_mxfp8(
             let fb = ni * 4;
             for sub in 0..4u32 {
                 let reg = format!("%f{}", fb + sub);
-                let r_reg = if sub < 2 { "%r_gr0" } else { "%r_gr1" };
+                let (r_reg, s_reg) = if sub < 2 { ("%r_gr0", s0) } else { ("%r_gr1", s1) };
                 let r_ok = if sub < 2 { "%p_r0_ok" } else { "%p_r1_ok" };
                 let coff = ni * 8 + (sub & 1);
                 body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
@@ -2594,12 +2666,12 @@ fn build_gmm_weight_only_mxfp8(
                     &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                 );
                 let element =
-                    Element { row: r_reg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                    Element { row: r_reg, col: "%r_gcol", stored: s_reg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
                 let out = epilogue_element(
                     &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr,
                     acc_in_ptr,
                 );
-                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", r_reg, "%r_gcol", "%r_ldo");
+                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", s_reg, "%r_gcol", "%r_ldo");
                 body.push(format!("L_WME_{ni}_{sub}:"));
             }
         }
@@ -2615,7 +2687,7 @@ fn build_gmm_weight_only_mxfp8(
 
     body.push("L_EXIT:".into());
     emit_gmm_unrouted_tail_fill(
-        &mut body, req, plan.active_ctas, 0, threads_per_block, res_ptr, acc_in_ptr,
+        &mut body, req, plan.active_ctas, 0, threads_per_block, res_ptr, acc_in_ptr, hooked.as_ref(), call.scatter,
     );
     if req.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -2674,6 +2746,9 @@ fn build_gmm_weight_only_mxfp8(
     ];
     if first {
         reg_decls.extend(first_registers());
+    }
+    if call.scatter {
+        reg_decls.extend(scatter_registers());
     }
 
     PtxKernel {
@@ -2759,7 +2834,12 @@ pub fn emit_grouped_gmm_ptx_called(
     } else {
         String::new()
     };
-    let hook_tag = format!("{}{}", hooks.tag(), if call.first { "_bank" } else { "" });
+    let hook_tag = format!(
+        "{}{}{}",
+        hooks.tag(),
+        if call.first { "_bank" } else { "" },
+        if call.scatter { "_sct" } else { "" }
+    );
     let kernel_name = format!(
         "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),

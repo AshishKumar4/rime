@@ -7105,7 +7105,7 @@ mod tests {
                 round_pre_act: false,
             },
             sm80_2cta,
-            GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, first: false },
+            GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, ..GroupedCall::default() },
         )
         .unwrap();
         let grid_x = match kernel.formal_abi.grid_rules[0] {
@@ -7281,28 +7281,25 @@ mod tests {
         let n = 16u32;
         let k = 32u32;
         let groups = 3u32;
-        let k_bias = emit_grouped_gmm_ptx_with_facts(
-            GroupedGemmSpec {
-                target_sm: TargetSm::Sm80,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Bias,
-                    m: m_out,
-                    n,
-                    k,
-                    groups,
-                    uses_pdl: false,
-                    ..base
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+        let bias_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm80,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Bias,
+                m: m_out,
+                n,
+                k,
+                groups,
+                uses_pdl: false,
+                ..base
             },
-            sm80_2cta,
-        )
-        .unwrap();
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let k_bias = emit_grouped_gmm_ptx_with_facts(bias_spec, sm80_2cta).unwrap();
         let a: Vec<f32> = (0..(m_out * k) as usize)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
             .collect();
@@ -7339,8 +7336,9 @@ mod tests {
                 f32_bytes(&poison),
             ],
         );
-        let out = read_f32s(&res.buffers[4]);
-        for r in 0..m_out as usize {
+        // The product's row `r`, `stored` at the output's row `at`: routed rows `A @ W[g]^T + bias[g]`,
+        // unrouted rows 0.0 with no bias added.
+        let check_row = |stored: &[f32], r: usize, at: usize| {
             let group_opt = if (4..12).contains(&r) {
                 Some(0usize)
             } else if (12..20).contains(&r) {
@@ -7349,7 +7347,7 @@ mod tests {
                 None
             };
             for c in 0..n as usize {
-                let got = out[r * n as usize + c] as f64;
+                let got = stored[at * n as usize + c] as f64;
                 match group_opt {
                     None => assert_eq!(got, 0.0, "unrouted row {r} col {c} must be 0.0, got {got}"),
                     Some(g) => {
@@ -7366,6 +7364,51 @@ mod tests {
                     }
                 }
             }
+        };
+        let out = read_f32s(&res.buffers[4]);
+        for r in 0..m_out as usize {
+            check_row(&out, r, r);
+        }
+
+        // 1b. The same call scattering its rows (`GroupedCall::scatter`): row `r`, routed or not, lies at
+        //     `scatter[r]` of a permutation, which overwrites every poisoned row.
+        let k_scatter = emit_grouped_gmm_ptx_called(
+            bias_spec,
+            sm80_2cta,
+            GroupedCall { scatter: true, ..GroupedCall::default() },
+        )
+        .unwrap();
+        let scatter: Vec<u32> = (0..m_out).map(|r| (r * 11 + 5) % m_out).collect();
+        let scattered = run_ptx_grid(
+            &k_scatter.ptx_text,
+            [fixed_grid_x(&k_scatter), 1],
+            k_scatter.threads_per_block,
+            k_scatter.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_bias", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_scatter", ParamVal::Buf(5)),
+            ],
+            vec![
+                bf16_bytes(&a),
+                bf16_bytes(&w),
+                to_u32_bytes(&offsets),
+                f32_bytes(&bias),
+                f32_bytes(&poison),
+                to_u32_bytes(&scatter),
+            ],
+        );
+        let out = read_f32s(&scattered.buffers[4]);
+        for r in 0..m_out as usize {
+            check_row(&out, r, scatter[r] as usize);
         }
 
         // 2. `BiasResidualAdd` with all-empty groups (`offsets = [0, 0, 0]`): every row equals

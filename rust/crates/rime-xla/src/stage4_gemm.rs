@@ -292,9 +292,12 @@ pub struct Stage4GemmPlan {
     pub input_tiled_scales: bool,
     /// The element programs a dense or grouped GEMM runs (`PlanHooks`).
     pub hooks: PlanHooks,
-    /// Whether a grouped GEMM's matrices are a bank's from its last operand `first` on (`GroupedCall::first`),
-    /// its composite's `first` attribute.
+    /// Whether a grouped GEMM's matrices are a bank's from its operand `first` on (`GroupedCall::first`), its
+    /// composite's `first` attribute.
     pub first: bool,
+    /// Whether a grouped GEMM's rows lie where its last operand `scatter` says (`GroupedCall::scatter`), its
+    /// composite's `scatter` attribute.
+    pub scatter: bool,
 }
 
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
@@ -364,6 +367,9 @@ impl Stage4GemmPlan {
     fn validate_kind_fields(&self) -> Result<(), String> {
         if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
+        }
+        if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
+            return Err("rows are scattered by rime.grouped_gmm alone".into());
         }
         if !self.hooks.is_empty() && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
             return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm".into());
@@ -634,7 +640,7 @@ impl Stage4GemmPlan {
                     round_pre_act: self.round_pre_act,
                 },
                 facts,
-                GroupedCall { hooks: self.hooks.hooks(), first: self.first },
+                GroupedCall { hooks: self.hooks.hooks(), first: self.first, scatter: self.scatter },
             ),
             GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
@@ -745,7 +751,7 @@ impl Stage4GemmPlan {
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
         ) && self.req.requested_splits != 0;
         let has_v016_ext =
-            self.input_tiled_scales || gemm_rpa || gemm_splits || !self.hooks.is_empty() || self.first;
+            self.input_tiled_scales || gemm_rpa || gemm_splits || !self.hooks.is_empty() || self.first || self.scatter;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
             out.push(self.epilogue_scales.to_mask());
@@ -757,7 +763,8 @@ impl Stage4GemmPlan {
                     | (u8::from(self.hooks.epilogue.is_some()) << 3)
                     | (u8::from(self.hooks.a.is_some()) << 4)
                     | (u8::from(self.hooks.b.is_some()) << 5)
-                    | (u8::from(self.first) << 6);
+                    | (u8::from(self.first) << 6)
+                    | (u8::from(self.scatter) << 7);
                 out.push(flags);
                 if gemm_splits {
                     out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
@@ -828,6 +835,7 @@ impl Stage4GemmPlan {
         };
         let mut hooks = PlanHooks::default();
         let mut first = false;
+        let mut scatter = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -879,6 +887,7 @@ impl Stage4GemmPlan {
                     hooks.epilogue = Some(decode_program(&mut cur)?);
                 }
                 first = (flags & 0x40) != 0;
+                scatter = (flags & 0x80) != 0;
                 for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
                     if (flags & bit) != 0 {
                         let stored = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -937,6 +946,7 @@ impl Stage4GemmPlan {
             input_tiled_scales,
             hooks,
             first,
+            scatter,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -1035,6 +1045,11 @@ fn build_gemm_plan(
             let first = attrs.take_bool("first", false)?;
             if first && !matches!(kind, GemmKernelKind::GroupedGmm) {
                 return Ok(Err("a bank's first matrix is read by rime.grouped_gmm alone".into()));
+            }
+            // A grouped GEMM's rows where its last operand `scatter` says.
+            let scatter = attrs.take_bool("scatter", false)?;
+            if scatter && !matches!(kind, GemmKernelKind::GroupedGmm) {
+                return Ok(Err("rows are scattered by rime.grouped_gmm alone".into()));
             }
             let scale_mode = match attrs.take_str("scale_mode")? {
                 Some(s) => match GemmScaleMode::from_str_name(s) {
@@ -1425,6 +1440,7 @@ fn build_gemm_plan(
                 input_tiled_scales,
                 hooks,
                 first,
+                scatter,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1605,6 +1621,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
                 first: false,
+                scatter: false,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1748,6 +1765,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
                 first: false,
+                scatter: false,
             }
         }
         GemmKernelKind::LinearCe => {
@@ -1823,6 +1841,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
                 first: false,
+                scatter: false,
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -1881,6 +1900,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
                 first: false,
+                scatter: false,
             }
         }
     };
@@ -2137,22 +2157,34 @@ mod tests {
             assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(2)));
             assert!(compiled.arg_bindings.contains(&KernelArgBinding::Result(1)));
 
-            let (_, grouped) = plan_and_compile(
-                COMPOSITE_GROUPED_GMM,
-                tgt,
-                vec![
+            // Its rows where they lie, and scattered by its last operand.
+            for scatter in [false, true] {
+                let mut operands = vec![
                     tensor(Dtype::Bf16, &[256, 128], false),
                     tensor(Dtype::Bf16, &[4, 512, 128], false),
                     tensor(Dtype::S32, &[5], false),
                     tensor(Dtype::F32, &[512], false),
-                ],
-                vec![tensor(Dtype::Bf16, &[256, 512], false), tensor(Dtype::F32, &[256, 512], false)],
-                hook.clone(),
-                false,
-            );
-            assert!(grouped.entry_symbol.contains("_hk"), "{}", grouped.entry_symbol);
-            assert!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(3)));
-            assert!(grouped.arg_bindings.contains(&KernelArgBinding::Result(1)));
+                ];
+                let mut attrs = hook.clone();
+                if scatter {
+                    operands.push(tensor(Dtype::S32, &[256], false));
+                    attrs.push(("scatter".into(), AttrValue::Bool(true)));
+                }
+                let (plan, grouped) = plan_and_compile(
+                    COMPOSITE_GROUPED_GMM,
+                    tgt,
+                    operands,
+                    vec![tensor(Dtype::Bf16, &[256, 512], false), tensor(Dtype::F32, &[256, 512], false)],
+                    attrs,
+                    false,
+                );
+                assert_eq!(Stage4GemmPlan::decode(&plan.backend_config).unwrap().scatter, scatter);
+                assert!(grouped.entry_symbol.contains("_hk"), "{}", grouped.entry_symbol);
+                assert_eq!(grouped.entry_symbol.contains("_sct"), scatter, "{}", grouped.entry_symbol);
+                assert!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(3)));
+                assert_eq!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(4)), scatter);
+                assert!(grouped.arg_bindings.contains(&KernelArgBinding::Result(1)));
+            }
         }
     }
 

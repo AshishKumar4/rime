@@ -12,6 +12,8 @@ use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, U
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
 };
+use crate::codegen::gemm::grouped::emit_scattered_row;
+use crate::codegen::gemm::hooked::{Element, Hooked};
 use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{
@@ -1334,17 +1336,30 @@ pub fn emit_epilogue_elem_f32(
         Err(error) => defect(body, &error.to_string()),
     }
     if let Some(aptr) = acc_in_ptr {
-        let eb = epilogue_side_elem_bytes(out_dtype);
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if eb > 1 {
-            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-        }
-        body.push(format!("add.u64 %rd_ep_ptr, {aptr}, %rd_ep_off;"));
-        emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", out_dtype);
-        body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
+        emit_accumulated(body, val_f32, out_dtype, aptr, row_u32, col_u32, ld_out_u32);
     }
+}
+
+/// `val_f32` plus the output it accumulates into (`acc_in_ptr`, of `out_dtype`) at `[row_u32, col_u32]`.
+pub fn emit_accumulated(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    out_dtype: GemmOutputDType,
+    acc_in_ptr: &str,
+    row_u32: &str,
+    col_u32: &str,
+    ld_out_u32: &str,
+) {
+    let eb = epilogue_side_elem_bytes(out_dtype);
+    body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
+    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_u32};"));
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    if eb > 1 {
+        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
+    }
+    body.push(format!("add.u64 %rd_ep_ptr, {acc_in_ptr}, %rd_ep_off;"));
+    emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", out_dtype);
+    body.push(format!("add.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
 }
 
 /// Stores one FP32 epilogue value to `out_ptr[row_u32, col_u32]` (`F32`, `Bf16`, `F16`, or `F8E4M3`).
@@ -1613,7 +1628,10 @@ pub fn emit_quadlane_block_quantize_store(
 }
 
 /// Emits coalesced in-kernel zero-fill (or zero-accumulator epilogue when `residual`/`accumulate`
-/// is active) for unrouted `GroupedGmm` rows `[0, offsets[0]) ∪ [offsets[G], M_out)`.
+/// is active) for unrouted `GroupedGmm` rows `[0, offsets[0]) ∪ [offsets[G], M_out)`. Each lies at the
+/// row the call scatters it to where it scatters its rows (`grouped::GroupedCall::scatter`); where an epilogue
+/// program runs (`hooked`), no program runs there: the output is zero, or the output it accumulates into,
+/// and each further output zero (`Hooked::store_zeros`).
 ///
 /// Zero-cost early exit (`unrouted == 0`) when every output row belongs to a group.
 /// Uses scratch registers `%r_ps0..%r_ps5`, `%r_gcol`, `%p_ps0`, `%f0`, plus
@@ -1627,6 +1645,8 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     local_threads: u32,
     res_ptr: Option<&str>,
     acc_in_ptr: Option<&str>,
+    hooked: Option<&Hooked<'_>>,
+    scatter: bool,
 ) {
     let apply_epilogue =
         !req.epilogue.is_gated_packed() && (req.epilogue.has_residual() || req.accumulate);
@@ -1660,32 +1680,53 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     body.push("sub.u32 %r_ps4, %r_ps3, %r_ps0;".into());
     body.push("add.u32 %r_ps4, %r_ps4, %r_ps1;".into());
     body.push("selp.u32 %r_ps4, %r_ps3, %r_ps4, %p_ps0;".into());
+    let stored = emit_scattered_row(body, scatter, "%r_ps4", None, "%r_srow");
     body.push("mov.u32 %r_gcol, %r_ps5;".into());
     body.push("L_TAIL_COL:".into());
     body.push("setp.ge.u32 %p_ps0, %r_gcol, %r_ldo;".into());
     body.push("@%p_ps0 bra L_TAIL_ROW_NEXT;".into());
     body.push("mov.f32 %f0, 0f00000000;".into());
-    if apply_epilogue {
-        emit_epilogue_elem_f32(
-            body,
-            "%f0",
-            req.epilogue,
-            req.output_dtype,
-            req.accurate,
-            None,
-            res_ptr,
-            acc_in_ptr,
-            "%r_ps4",
-            "%r_gcol",
-            "%r_ldo",
-        );
+    match hooked {
+        None if apply_epilogue => {
+            emit_epilogue_elem_f32(
+                body,
+                "%f0",
+                req.epilogue,
+                req.output_dtype,
+                req.accurate,
+                None,
+                res_ptr,
+                None,
+                "%r_ps4",
+                "%r_gcol",
+                "%r_ldo",
+            );
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, "%f0", req.output_dtype, acc_in, stored, "%r_gcol", "%r_ldo");
+            }
+        }
+        None => {}
+        Some(hooked) => {
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, "%f0", req.output_dtype, acc_in, stored, "%r_gcol", "%r_ldo");
+            }
+            let element = Element {
+                row: "%r_ps4",
+                col: "%r_gcol",
+                stored,
+                group: None,
+                rows: "%r_M_out",
+                cols: "%r_ldo",
+            };
+            hooked.store_zeros(body, element);
+        }
     }
     emit_epilogue_store_f32(
         body,
         "%f0",
         req.output_dtype,
         "%rd_out",
-        "%r_ps4",
+        stored,
         "%r_gcol",
         "%r_ldo",
     );

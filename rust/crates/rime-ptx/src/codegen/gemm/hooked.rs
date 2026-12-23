@@ -8,7 +8,7 @@
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
-use crate::codegen::gemm::epilogue::{emit_epilogue_elem_f32, emit_gated_pair_f32};
+use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
@@ -35,12 +35,14 @@ pub struct Extents {
     pub groups: DimConstraint,
 }
 
-/// The registers a GEMM epilogue holds at an element: its row and column, its group's where grouped, and
-/// the extents the program's sides are laid over (`.u32` registers or immediates).
+/// The registers a GEMM epilogue holds at an element: its row and column, the row its outputs lie at
+/// (`stored`: the row itself, or where a grouped call scatters it, `GroupedCall::scatter`), its group's where
+/// grouped, and the extents the program's sides are laid over (`.u32` registers or immediates).
 #[derive(Debug, Clone, Copy)]
 pub struct Element<'a> {
     pub row: &'a str,
     pub col: &'a str,
+    pub stored: &'a str,
     pub group: Option<&'a str>,
     pub rows: &'a str,
     pub cols: &'a str,
@@ -412,6 +414,21 @@ impl<'a> Hooked<'a> {
             }
         }
     }
+
+    /// Zero stored at `element` in each further output: a grouped product's rows past its groups
+    /// (`epilogue::emit_gmm_unrouted_tail_fill`), which no program runs at.
+    pub fn store_zeros(&self, body: &mut Vec<String>, element: Element<'_>) {
+        body.push("mov.u32 %hkr3, 0;".into());
+        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
+            emit_stored_address(body, made.dtype, &format!("{}{output}", OUTPUT.1), element);
+            let width = match made.dtype.bytes() {
+                1 => "u8",
+                2 => "u16",
+                _ => "u32",
+            };
+            body.push(format!("st.global.{width} [%hkd0], %hkr3;"));
+        }
+    }
 }
 
 /// The kept register of further output `output` (from 1) at `column` of a row of `width`.
@@ -421,13 +438,7 @@ const fn kept_index(output: usize, width: u32, column: u32) -> u32 {
 
 /// `value` stored as `dtype` at `element`'s place in a `[rows, cols]` buffer at `base`.
 fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element: Element<'_>) {
-    body.push(format!("mov.u32 %hkr0, {};", element.cols));
-    body.push(format!(
-        "mad.lo.u32 %hkr0, {}, %hkr0, {};",
-        element.row, element.col
-    ));
-    body.push(format!("mul.wide.u32 %hkd0, %hkr0, {};", dtype.bytes()));
-    body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
+    emit_stored_address(body, dtype, base, element);
     match dtype {
         Dtype::F32 => body.push(format!("st.global.f32 [%hkd0], {value};")),
         Dtype::Pred => {
@@ -457,6 +468,17 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
     }
 }
 
+/// `%hkd0`, the address of `element`'s place (its stored row's) in a `[rows, cols]` buffer of `dtype` at `base`.
+fn emit_stored_address(body: &mut Vec<String>, dtype: Dtype, base: &str, element: Element<'_>) {
+    body.push(format!("mov.u32 %hkr0, {};", element.cols));
+    body.push(format!(
+        "mad.lo.u32 %hkr0, {}, %hkr0, {};",
+        element.stored, element.col
+    ));
+    body.push(format!("mul.wide.u32 %hkd0, %hkr0, {};", dtype.bytes()));
+    body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
+}
+
 /// One element of a GEMM's epilogue: the element program where the call gives one (`hook`, its lanes the
 /// accumulator or a gated pair's two, then the element's initial accumulator where accumulating; its further
 /// outputs kept where the kernel stores rows, `Kept`), else the fused epilogue the request names; the FP32
@@ -477,20 +499,8 @@ pub fn epilogue_element(
     match (hook, lanes) {
         (Some(hooked), _) => {
             let out = hooked.element_kept(body, lanes, element, req.accurate, kept);
-            if acc_in_ptr.is_some() {
-                emit_epilogue_elem_f32(
-                    body,
-                    &out,
-                    GemmEpilogue::Plain,
-                    req.output_dtype,
-                    req.accurate,
-                    None,
-                    None,
-                    acc_in_ptr,
-                    element.row,
-                    element.col,
-                    element.cols,
-                );
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, &out, req.output_dtype, acc_in, element.stored, element.col, element.cols);
             }
             out
         }
@@ -508,6 +518,7 @@ pub fn epilogue_element(
             "%f_ep_tmp".into()
         }
         (None, _) => {
+            // Its sides at the product's row, the output it accumulates into at the row it lies at.
             let reg = lanes.first().copied().unwrap_or("%f_ep_tmp");
             emit_epilogue_elem_f32(
                 body,
@@ -517,11 +528,14 @@ pub fn epilogue_element(
                 req.accurate,
                 bias_ptr,
                 res_ptr,
-                acc_in_ptr,
+                None,
                 element.row,
                 element.col,
                 element.cols,
             );
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, reg, req.output_dtype, acc_in, element.stored, element.col, element.cols);
+            }
             reg.to_string()
         }
     }
