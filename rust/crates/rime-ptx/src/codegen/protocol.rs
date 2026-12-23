@@ -64,6 +64,15 @@ const SWEPT_CLUSTERS_PER_AXIS: u32 = 2;
 /// Larger grids must pass the sound CTA-affine per-cluster tiling proof.
 const FULL_SCRATCH_CLUSTERS: u32 = 64;
 
+/// The clusters of a launch the audit runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clusters {
+    /// Along each axis its first `.0 - 1` and its last (all of them where a grid with scratch is small).
+    Sampled(u32),
+    /// Every cluster along axis `.0`, the other axes' first.
+    Along(usize),
+}
+
 /// What an audit finds in a kernel it accepts.
 #[derive(Debug, Clone)]
 pub struct Audited {
@@ -1082,8 +1091,8 @@ struct Audit<'a> {
     launches: usize,
     /// Clusters in them that were to be run.
     clusters: usize,
-    /// Launches tried so far: buffer extents, integer contents and scalar bits.
-    seen: HashSet<(Vec<[u64; 5]>, Integers, u32)>,
+    /// Launches tried so far: buffer extents, integer contents, scalar bits and the axis whose every cluster ran.
+    seen: HashSet<(Vec<[u64; 5]>, Integers, u32, Option<usize>)>,
     /// For each buffer, whether the kernel does anything with its address but read and write there.
     looks: Vec<bool>,
     /// Those that ran, in the order of [`Coverage::moves`], if the kernel looks at an address: some run again.
@@ -1170,6 +1179,9 @@ impl Audit<'_> {
             }
             growing = still;
         }
+        if self.missed().is_some() {
+            self.run_along(&shapes)?;
+        }
         if self.launches == 0 {
             return Err("no launch satisfies the kernel's own ABI".into());
         }
@@ -1243,7 +1255,37 @@ impl Audit<'_> {
     /// Audits the launches of `shapes`, which do not depend on what any of them shows.
     fn run_shapes(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
         let mut planned = Vec::new();
-        let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
+        let plans =
+            shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, None, &mut planned));
+        self.run_planned(planned)?;
+        plans
+    }
+
+    /// A synchronizing instruction a program reaches by its place along an axis the sampled clusters pass over (a
+    /// conv piece's head sums, its piece its channel block's): the launches of `shapes` with every cluster along one
+    /// axis and the other axes' first, an axis at a time, the one of fewest clusters first, until each has run.
+    fn run_along(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
+        let mut sweeps = Vec::new();
+        for axis in 0..3 {
+            let mut planned = Vec::new();
+            for (shape, _) in shapes {
+                self.plan_shape(shape, Values::Ordinary, Some(axis), &mut planned)?;
+            }
+            sweeps.push(planned);
+        }
+        sweeps.sort_by_key(|planned| planned.iter().map(|plan| plan.origins.len()).sum::<usize>());
+        for planned in sweeps {
+            if self.missed().is_none() {
+                break;
+            }
+            self.run_planned(planned)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `planned` and keeps what its launches proved.
+    fn run_planned(&mut self, planned: Vec<Planned>) -> Result<(), String> {
+        self.launches += planned.len();
         self.clusters += Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage)?;
         for plan in &planned {
             for (target, _) in &plan.owes {
@@ -1260,7 +1302,7 @@ impl Audit<'_> {
         if self.looks.contains(&true) {
             self.audited.extend(planned);
         }
-        plans
+        Ok(())
     }
 
     /// Runs the clusters of `planned`, before which there were `before`: those that do the same as one, and those that
@@ -1443,11 +1485,13 @@ impl Audit<'_> {
         Ok(raised)
     }
 
-    /// Adds the launches of one shape to `planned`.
+    /// Adds the launches of one shape to `planned`: its sampled clusters, or with `along` its ordinary contents'
+    /// launch of every cluster along that axis (`Clusters::Along`).
     fn plan_shape(
         &mut self,
         shape: &[Extent],
         values: Values,
+        along: Option<usize>,
         planned: &mut Vec<Planned>,
     ) -> Result<(), String> {
         let sizes: Vec<(DimRef, u64)> = self
@@ -1503,6 +1547,10 @@ impl Audit<'_> {
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
+        if let Some(axis) = along {
+            planned.extend(self.plan_launch(&args, &rets, contents[0], 1.0, Clusters::Along(axis))?);
+            return Ok(());
+        }
         let scalars: &[f32] = match values {
             Values::All if self.free_scalars(0.0).next().is_some() => &[1.0, 0.0],
             _ => &[1.0],
@@ -1522,10 +1570,10 @@ impl Audit<'_> {
             SWEPT_CLUSTERS_PER_AXIS
         };
         for &scalar in scalars {
-            planned.extend(self.plan_launch(&args, &rets, contents[0], scalar, clusters)?);
+            planned.extend(self.plan_launch(&args, &rets, contents[0], scalar, Clusters::Sampled(clusters))?);
         }
         for &integers in &contents[1..] {
-            planned.extend(self.plan_launch(&args, &rets, integers, 1.0, swept_clusters)?);
+            planned.extend(self.plan_launch(&args, &rets, integers, 1.0, Clusters::Sampled(swept_clusters))?);
         }
         Ok(())
     }
@@ -1554,18 +1602,23 @@ impl Audit<'_> {
             })
     }
 
-    /// The launch with these operands, unless the ABI rejects it or it was planned before.
+    /// The launch with these operands running `clusters`, unless the ABI rejects it, it was planned before, or its
+    /// sampled launch already ran every cluster along its axis.
     fn plan_launch(
         &mut self,
         args: &[BufferContract],
         rets: &[BufferContract],
         integers: Integers,
         scalar: f32,
-        clusters_per_axis: u32,
+        clusters: Clusters,
     ) -> Result<Option<Planned>, String> {
         let abi = self.abi;
         let shape = args.iter().chain(rets).map(|buffer| buffer.dims).collect();
-        if !self.seen.insert((shape, integers, scalar.to_bits())) {
+        let swept = match clusters {
+            Clusters::Sampled(_) => None,
+            Clusters::Along(axis) => Some(axis),
+        };
+        if !self.seen.insert((shape, integers, scalar.to_bits(), swept)) {
             return Ok(None);
         }
         let free: Vec<KernelParamBinding> = self.free_scalars(scalar).collect();
@@ -1590,10 +1643,18 @@ impl Audit<'_> {
             * u64::from(grid[2] / cluster[2]);
         let run_all_clusters =
             !abi.scratch_specs.is_empty() && total_clusters <= u64::from(FULL_SCRATCH_CLUSTERS);
+        if let Clusters::Along(axis) = clusters
+            && (run_all_clusters || grid[axis] / cluster[axis] <= CLUSTERS_PER_AXIS)
+        {
+            return Ok(None);
+        }
         let along = |axis: usize| -> Vec<u32> {
-            let clusters = grid[axis] / cluster[axis];
-            (0..clusters)
-                .filter(|i| run_all_clusters || *i + 1 < clusters_per_axis || *i + 1 == clusters)
+            let count = grid[axis] / cluster[axis];
+            (0..count)
+                .filter(|i| match clusters {
+                    Clusters::Sampled(per_axis) => run_all_clusters || *i + 1 < per_axis || *i + 1 == count,
+                    Clusters::Along(whole) => axis == whole || *i == 0,
+                })
                 .map(|i| i * cluster[axis])
                 .collect()
         };
@@ -1607,7 +1668,6 @@ impl Audit<'_> {
             .flat_map(|&z| ys.iter().map(move |&y| (y, z)))
             .flat_map(|(y, z)| xs.iter().map(move |&x| [x, y, z]))
             .collect();
-        self.launches += 1;
         let mut owes = Vec::new();
         let mut affine_scratches = Vec::new();
         if every && !steered {
@@ -1624,7 +1684,8 @@ impl Audit<'_> {
             AffineScope::AbiWide { fixed_axes, fixed_params, .. }
                 if fixed_axes.contains(&false) || fixed_params.contains(&false)
         );
-        let run_affine = !every || has_open_abi;
+        // A sweep along an axis runs a sampled launch's clusters again: its scratch's affine proof is the sampled one's.
+        let run_affine = (!every || has_open_abi) && swept.is_none();
         for target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
