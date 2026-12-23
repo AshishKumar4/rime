@@ -2932,7 +2932,7 @@ pub(super) fn build_attention_delta_kernel(
     let smem = o_off + tile(bkv);
     let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     // The diagonal of a warp's rows lies within 32 columns past its first, which tensor memory holds past `dP`'s.
-    let tmem = if blackwell { (bkv + 32).next_power_of_two().max(32) } else { 0 };
+    let tmem = if blackwell { bkv.next_power_of_two().max(32) } else { 0 };
     let dp_family = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0 },
         NvidiaIsaFamily::HopperWgmmaTma => DpFamily::Wgmma,
