@@ -39,6 +39,9 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parts import runtime_names, table_bytes  # noqa: E402  (beside this script, which runs as a file)
+
 _FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 _PYTHON_ABI_TAG = "cp312-abi3"
 _REQUIRED_C_ABI_SYMBOLS = frozenset(
@@ -818,31 +821,11 @@ def _find_highs_license(repo_root: Path) -> bytes:
     return path.read_bytes()
 
 
-def _is_type_only_class(node: ast.ClassDef) -> bool:
-    for base in node.bases:
-        if isinstance(base, ast.Name) and base.id in ("TypedDict", "Protocol"):
-            return True
-        if isinstance(base, ast.Attribute) and base.attr in ("TypedDict", "Protocol"):
-            return True
-    return False
-
-
 def _render_package_init_pyi(stub_text: str) -> bytes:
     """Generates package-relative `rime/__init__.pyi` re-exporting every runtime symbol from
     `._rime` while keeping type-only declarations (`TypedDict`, `Protocol`, type aliases) in
     private `rime/_rime.pyi`."""
-    tree = ast.parse(stub_text)
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            if not node.name.startswith("_") and not _is_type_only_class(node):
-                names.add(node.name)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if not node.name.startswith("_"):
-                names.add(node.name)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if not node.target.id.startswith("_"):
-                names.add(node.target.id)
+    names = runtime_names(stub_text)
     lines = [
         '"""Public type stubs for the standalone `rime` package."""',
         "",
@@ -1142,6 +1125,12 @@ def package_wheel(
         (f"rime/{extension_filename_for_platform(plat_tag)}", ext_bytes, True),
         ("rime/__init__.py", init_text.encode("utf-8"), False),
         ("rime/py.typed", (pkg_dir / "py.typed").read_bytes(), False),
+        # What sources each exported name, and librime_xla.so, rests on.
+        (
+            "rime/parts.json",
+            table_bytes(repo_root, library=xla_lib_bytes, prebuilt_library=prebuilt_xla_lib is not None, extension=raw_ext if prebuilt_ext else None),
+            False,
+        ),
         (f"{dist_info}/METADATA", metadata_bytes, False),
         (f"{dist_info}/WHEEL", wheel_info_bytes, False),
         (f"{dist_info}/licenses/LICENSE", _find_apache_license(repo_root), False),

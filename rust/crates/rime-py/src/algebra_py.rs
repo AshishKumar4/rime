@@ -30,13 +30,10 @@ use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 
 use crate::facts_py::{PyWork, extract_target};
 use crate::native_algebra_py::PyCompiledRuleset;
+use crate::errors::val_err;
 
 pyo3::create_exception!(_rime, GreedyDearerError, PyValueError);
 pyo3::create_exception!(_rime, StoreTornError, PyValueError);
-
-pub(crate) fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
 
 fn store_err(err: StoreError) -> PyErr {
     match err {

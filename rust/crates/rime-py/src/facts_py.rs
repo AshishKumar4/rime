@@ -32,6 +32,7 @@ use rime_facts::work::{
     self, Chain, FusedSchedule, KernelFormsKind, PricedTarget, Rate, Rates, Serial, UnitSeconds,
     WalkSchedule, Work,
 };
+use crate::errors::val_err;
 
 struct ArgReader<'a, 'py> {
     cls_name: &'static str,
@@ -305,10 +306,6 @@ define_named_py_codec!(
     ],
     optional: [tmem_load]
 );
-
-fn val_err(msg: impl ToString) -> PyErr {
-    PyValueError::new_err(msg.to_string())
-}
 
 /// A supplied rate: positive (`inf` where unlimited), or a `ValueError` naming it.
 fn rate_of(name: &str, value: f64) -> PyResult<Rate> {
