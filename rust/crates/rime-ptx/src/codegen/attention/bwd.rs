@@ -1088,39 +1088,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
 
-    // A delta call adds the row's part of `D` into it (`ptr_dq`) and leaves the products of gradients out.
-    if spec.surface.delta {
-        body.extend([
-            "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_q_tok;".into(),
-            "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-            "shl.b64 %rd_off, %rd_off, 2;".into(),
-            "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
-            "@%p_load_q red.global.add.f32 [%rd_ptr], %f_dsum0;".into(),
-            // A tile has been walked: the next one toggles the phases of the products it waits for.
-            "setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into(),
-            "bra L_DELTA_STEPPED;".into(),
-        ]);
-    }
-    // Steps 5–7 write disjoint TMEM slices (`tmem_scr`, `tmem_dv`, `tmem_dk`) from read-only SMEM
-    // (`dS`, `K`, `P`, `dO`, `Q`) and commit to dedicated mbarriers (`dq_bar`, `dv_bar`, `dk_bar`)
-    // so that `dQ`, issued first, is added to memory while `tcgen05` still runs `dV` and `dK`.
-    emit_tcgen05_gemm_issue(
-        &mut body,
-        spec.dtype,
-        spec.block_q,
-        spec.head_dim,
-        spec.block_kv,
-        false,
-        true,
-        p_swizzle,
-        d_swizzle,
-        "%r_ds_addr",
-        "%r_k_addr",
-        "%r_tmem_scr",
-        "%p_acc_zero",
-        dq_bar_off,
-    );
     // `dV += P^T @ dO`.
     let accumulate_values = |body: &mut Vec<String>| {
         emit_tcgen05_gemm_issue(
@@ -1140,67 +1107,97 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             dv_bar_off,
         );
     };
-    if keys_too {
-        if !split {
-            accumulate_values(&mut body);
-        }
+    // A delta call adds the row's part of `D` into it (`ptr_dq`) and leaves the products of gradients out.
+    if spec.surface.delta {
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_q_tok;".into(),
+            "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
+            "shl.b64 %rd_off, %rd_off, 2;".into(),
+            "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
+            "@%p_load_q red.global.add.f32 [%rd_ptr], %f_dsum0;".into(),
+            // A tile has been walked: the next one toggles the phases of the products it waits for.
+            "setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into(),
+        ]);
+    } else {
+        // Steps 5–7 write disjoint TMEM slices (`tmem_scr`, `tmem_dv`, `tmem_dk`) from read-only SMEM
+        // (`dS`, `K`, `P`, `dO`, `Q`) and commit to dedicated mbarriers (`dq_bar`, `dv_bar`, `dk_bar`)
+        // so that `dQ`, issued first, is added to memory while `tcgen05` still runs `dV` and `dK`.
         emit_tcgen05_gemm_issue(
             &mut body,
             spec.dtype,
-            spec.block_kv,
-            spec.head_dim,
             spec.block_q,
-            true,
+            spec.head_dim,
+            spec.block_kv,
+            false,
             true,
             p_swizzle,
             d_swizzle,
             "%r_ds_addr",
-            "%r_q_addr",
-            "%r_tmem_dk",
-            "%p_acc_kv",
-            dk_bar_off,
+            "%r_k_addr",
+            "%r_tmem_scr",
+            "%p_acc_zero",
+            dq_bar_off,
         );
-    }
-    body.push("setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into());
-    if bias_grads {
-        add_bias_grads(&mut body, (s_col_chunks - 1) * 8);
-        if surface::bias_sums_rows(spec) {
-            surface::emit_bias_grad_row(&mut body, "0", "%r_q_tok", "%f_grow0", "%p_load_q");
+        if keys_too {
+            if !split {
+                accumulate_values(&mut body);
+            }
+            emit_tcgen05_gemm_issue(
+                &mut body,
+                spec.dtype,
+                spec.block_kv,
+                spec.head_dim,
+                spec.block_q,
+                true,
+                true,
+                p_swizzle,
+                d_swizzle,
+                "%r_ds_addr",
+                "%r_q_addr",
+                "%r_tmem_dk",
+                "%p_acc_kv",
+                dk_bar_off,
+            );
         }
-    }
-    emit_mbarrier_wait_phase(&mut body, dq_bar_off, "%r_iter_phase", false, "DQ");
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    surface::emit_row_address(
-        &mut body,
-        spec,
-        Side::Query,
-        "%rd_ptr",
-        "%rd_dq_base",
-        ("%r_q_tok", "%r_seq_q"),
-        ("%r_bid_bh", "%r_q_head"),
-        4 * spec.head_dim,
-    );
-    for chunk in 0..d_col_chunks {
-        let col_base = chunk * 8;
-        body.extend([
-            format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {col_base};"),
-            "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
-            "tcgen05.wait::ld.sync.aligned;".into(),
-        ]);
-        if chunk + 1 == d_col_chunks {
-            // The scratch columns are read, so the next tile's scores may start.
-            emit_tmem_barrier(&mut body, 1);
+        body.push("setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into());
+        if bias_grads {
+            add_bias_grads(&mut body, (s_col_chunks - 1) * 8);
+            if surface::bias_sums_rows(spec) {
+                surface::emit_bias_grad_row(&mut body, "0", "%r_q_tok", "%f_grow0", "%p_load_q");
+            }
         }
-        for c in [0u32, 4] {
-            let byte_off = (col_base + c) * 4;
-            body.push(format!(
-                "@%p_load_q red.global.add.v4.f32 [%rd_ptr + {byte_off}], {};",
-                lanes_of_four("%f_s", c)
-            ));
+        emit_mbarrier_wait_phase(&mut body, dq_bar_off, "%r_iter_phase", false, "DQ");
+        body.push("tcgen05.fence::after_thread_sync;".into());
+        surface::emit_row_address(
+            &mut body,
+            spec,
+            Side::Query,
+            "%rd_ptr",
+            "%rd_dq_base",
+            ("%r_q_tok", "%r_seq_q"),
+            ("%r_bid_bh", "%r_q_head"),
+            4 * spec.head_dim,
+        );
+        for chunk in 0..d_col_chunks {
+            let col_base = chunk * 8;
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_scr_row, {col_base};"),
+                "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
+                "tcgen05.wait::ld.sync.aligned;".into(),
+            ]);
+            if chunk + 1 == d_col_chunks {
+                // The scratch columns are read, so the next tile's scores may start.
+                emit_tmem_barrier(&mut body, 1);
+            }
+            for c in [0u32, 4] {
+                let byte_off = (col_base + c) * 4;
+                body.push(format!(
+                    "@%p_load_q red.global.add.v4.f32 [%rd_ptr + {byte_off}], {};",
+                    lanes_of_four("%f_s", c)
+                ));
+            }
         }
-    }
-    if spec.surface.delta {
-        body.push("L_DELTA_STEPPED:".into());
     }
     if split {
         body.extend(["bra L_STEP_DONE;".into(), "L_VALUES_STEP:".into()]);
