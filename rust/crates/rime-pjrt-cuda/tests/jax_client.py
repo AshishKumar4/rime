@@ -55,14 +55,15 @@ def near(found, wanted, by=0.02):
 # the times before have ended.
 columns = jax.jit(jnp.dot)
 rows = jax.jit(lambda a, b: lax.dot_general(a, b, (((1,), (1,)), ((), ()))))
+right = integers(0, N, K)
 for dtype in BF16, np.float16:
-    right = integers(0, N, K).astype(dtype)
-    for run, given in (columns, right.T.copy()), (rows, right):
+    other = right.astype(dtype)
+    for run, given in (columns, other.T.copy()), (rows, other):
         lefts = [integers(seed, M, K).astype(dtype) for seed in range(1, 5)]
         found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
         for left, result in zip(lefts, found, strict=True):
             assert result.dtype == dtype and result.shape == (M, N)
-            np.testing.assert_array_equal(np.asarray(result), product(left, right.T))
+            np.testing.assert_array_equal(np.asarray(result), product(left, other.T))
 
 
 # What one operation makes, the next one reads.
@@ -148,7 +149,8 @@ def same(function, *args, by=1e-5):
             np.testing.assert_array_equal(one, other, f"result {nth}")
         else:
             scale = by if other.dtype != BF16 and other.dtype != np.float16 else 0.01
-            np.testing.assert_allclose(one.astype(np.float64), other.astype(np.float64), rtol=scale, atol=scale, err_msg=f"result {nth}")
+            wide = np.complex128 if np.iscomplexobj(other) else np.float64
+            np.testing.assert_allclose(one.astype(wide), other.astype(wide), rtol=scale, atol=scale, err_msg=f"result {nth}")
     return found
 
 
