@@ -175,17 +175,19 @@ fn plan_chunk_fwd_wu_internal(
     let ret_specs = vec![
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, fixed(dk), any, any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, fixed(dv), any, any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, fixed(c), any, any], same_dtype_as_arg: Some(0) },
     ];
-    params.extend([pointer("p_w"), pointer("p_u")]);
+    params.extend([pointer("p_w"), pointer("p_u"), pointer("p_a")]);
     params.extend(["p_bh", "p_seq"].map(|name| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) }));
     let mut param_roles: Vec<FormalParamRole> = (0..args).map(FormalParamRole::DeviceArg).collect();
     param_roles.extend([
         FormalParamRole::DeviceRet(0),
         FormalParamRole::DeviceRet(1),
+        FormalParamRole::DeviceRet(2),
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
     ]);
-    let mut scalar_rules = vec![ScalarParamRule::Any; usize::from(args) + 2];
+    let mut scalar_rules = vec![ScalarParamRule::Any; usize::from(args) + 3];
     scalar_rules.extend([ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDim { arg: 0, dim: 1 }]);
     let formal_abi = FormalKernelAbi {
         param_roles,
@@ -343,7 +345,8 @@ fn emit_store_product(
 /// Emits a chunk's WY launch (`ChunkIntra` of the delta rule) under explicit [`NvidiaTargetFacts`]: a CTA a chunk of a
 /// head (`ctaid.x` the chunk, `ctaid.y` the head), its keys `[BH, T, Dk]`, values `[BH, T, Dv]`, write gates
 /// `F32 [BH, T]` and, with a decay, each chunk's cumulative base-2 log decays (`F32 [BH, T]`, a key dimension's
-/// `[BH, T, Dk]`); its results `W [BH, T, Dk]` and `U [BH, T, Dv]` in the tokens' dtype.
+/// `[BH, T, Dk]`); its results `W [BH, T, Dk]`, `U [BH, T, Dv]` and each chunk's inverse `T = (I + A)^-1`, its rows
+/// the chunk's tokens' (`[BH, T, C]`, which the backward reads), in the tokens' dtype.
 pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
@@ -366,7 +369,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    for (reg, param) in [("%rd_k", "p_k"), ("%rd_v", "p_v"), ("%rd_beta", "p_beta"), ("%rd_w", "p_w"), ("%rd_u", "p_u")] {
+    for (reg, param) in [("%rd_k", "p_k"), ("%rd_v", "p_v"), ("%rd_beta", "p_beta"), ("%rd_w", "p_w"), ("%rd_u", "p_u"), ("%rd_a", "p_a")] {
         emit_load_global_ptr(&mut body, reg, param);
     }
     if decays {
@@ -614,8 +617,11 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     body.push(format!("setp.lt.u32 %p_in, %r_row, {c};"));
     body.push("@%p_in bra L_SOLVE;".into());
 
-    // 4. `T` in the tokens' dtype, its diagonal ones and above it zeros; the keys scaled in place to
-    //    `beta_i K[i, d] 2^g[i(, d)]` and the values to `beta_i V[i, e]`.
+    // 4. `T` in the tokens' dtype, its diagonal ones and above it zeros, to the tensor cores and the chunk's rows of
+    //    `p_a` (a tail's rows none); the keys scaled in place to `beta_i K[i, d] 2^g[i(, d)]` and the values to
+    //    `beta_i V[i, e]`.
+    body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", c * 2));
+    body.push("add.u64 %rd_dst, %rd_dst, %rd_a;".into());
     emit_each_element(&mut body, c, c, "TP", |body| {
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
@@ -628,6 +634,10 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
         emit_tile_addr(body, core_matrix, "%r_t_addr", "%r_lr", "%r_lcb", c * 2);
         body.push("st.shared.b16 [%r_saddr], %h0;".into());
+        body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
+        body.push("mul.wide.u32 %rd_off, %r_i, 2;".into());
+        body.push("add.u64 %rd_ptr, %rd_dst, %rd_off;".into());
+        body.push("@%p_rowok st.global.b16 [%rd_ptr], %h0;".into());
     });
     for (base, width, padded, scaled, tag) in [("%r_k_addr", dk, dk_pad, decays, "KS"), ("%r_v_addr", dv, dv, false, "VS")] {
         emit_each_element(&mut body, c, width, tag, |body| {
@@ -722,7 +732,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_k", "%rd_v", "%rd_beta", "%rd_g", "%rd_w", "%rd_u", "%rd_smem", "%rd_row", "%rd_tok", "%rd_tmp",
+                "%rd_k", "%rd_v", "%rd_beta", "%rd_g", "%rd_w", "%rd_u", "%rd_a", "%rd_smem", "%rd_row", "%rd_tok", "%rd_tmp",
                 "%rd_off", "%rd_ptr", "%rd_src", "%rd_dst", "%rd_wc", "%rd_uc",
             ],
         ),
@@ -2012,9 +2022,9 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn reference(
         k: &[f32], v: &[f32], beta: &[f32], g: &[f32], decay: DecayKind, heads: usize, t: usize, dk: usize, dv: usize,
-    ) -> (Vec<f64>, Vec<f64>) {
-        let (mut w, mut u) = (vec![0.0; heads * t * dk], vec![0.0; heads * t * dv]);
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         let c = CHUNK as usize;
+        let (mut w, mut u, mut inverse) = (vec![0.0; heads * t * dk], vec![0.0; heads * t * dv], vec![0.0; heads * t * c]);
         for h in 0..heads {
             for start in (0..t).step_by(c) {
                 let n = c.min(t - start);
@@ -2044,6 +2054,9 @@ mod tests {
                     }
                 }
                 for i in 0..n {
+                    for j in 0..=i {
+                        inverse[row(i) * c + j] = bf16(inv[i][j]);
+                    }
                     for d in 0..dk {
                         w[row(i) * dk + d] = (0..=i)
                             .map(|j| {
@@ -2060,7 +2073,7 @@ mod tests {
                 }
             }
         }
-        (w, u)
+        (w, u, inverse)
     }
 
     /// A chunk's WY launch on every family's tensor cores against float64: two heads over 100 tokens, a whole chunk
@@ -2098,7 +2111,7 @@ mod tests {
                     }
                 }
             }
-            let (want_w, want_u) = reference(&k, &v, &beta, &g, decay, heads, t, dk, dv);
+            let (want_w, want_u, want_a) = reference(&k, &v, &beta, &g, decay, heads, t, dk, dv);
             for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
                 let kernel = emit_recurrence_chunk_fwd_wu_ptx(wu_spec(sm, decay, heads as u32, t as u32, dk as u32, dv as u32))
                     .unwrap_or_else(|e| panic!("{sm:?} {decay:?}: {e:?}"));
@@ -2112,10 +2125,11 @@ mod tests {
                 params.extend([
                     ("p_w", ParamVal::Buf(at)),
                     ("p_u", ParamVal::Buf(at + 1)),
+                    ("p_a", ParamVal::Buf(at + 2)),
                     ("p_bh", ParamVal::U32(heads as u32)),
                     ("p_seq", ParamVal::U32(t as u32)),
                 ]);
-                buffers.extend([vec![0u8; heads * t * dk * 2], vec![0u8; heads * t * dv * 2]]);
+                buffers.extend([vec![0u8; heads * t * dk * 2], vec![0u8; heads * t * dv * 2], vec![0u8; heads * t * CHUNK as usize * 2]]);
                 let ran = run_ptx_grid(
                     &kernel.ptx_text,
                     [(t as u32).div_ceil(CHUNK), heads as u32],
@@ -2124,7 +2138,11 @@ mod tests {
                     &params,
                     buffers,
                 );
-                for (name, got, want) in [("W", read_bf16s(&ran.buffers[at]), &want_w), ("U", read_bf16s(&ran.buffers[at + 1]), &want_u)] {
+                for (name, got, want) in [
+                    ("W", read_bf16s(&ran.buffers[at]), &want_w),
+                    ("U", read_bf16s(&ran.buffers[at + 1]), &want_u),
+                    ("T", read_bf16s(&ran.buffers[at + 2]), &want_a),
+                ] {
                     for (index, (&got, &want)) in got.iter().zip(want.iter()).enumerate() {
                         assert!(
                             (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
@@ -2191,8 +2209,14 @@ mod tests {
                 buffers.push(f32_bytes(&g));
             }
             let at = buffers.len();
-            params.extend([("p_w", ParamVal::Buf(at)), ("p_u", ParamVal::Buf(at + 1)), ("p_bh", ParamVal::U32(heads as u32)), ("p_seq", ParamVal::U32(t as u32))]);
-            buffers.extend([vec![0u8; heads * t * dk * 2], vec![0u8; heads * t * dv * 2]]);
+            params.extend([
+                ("p_w", ParamVal::Buf(at)),
+                ("p_u", ParamVal::Buf(at + 1)),
+                ("p_a", ParamVal::Buf(at + 2)),
+                ("p_bh", ParamVal::U32(heads as u32)),
+                ("p_seq", ParamVal::U32(t as u32)),
+            ]);
+            buffers.extend([vec![0u8; heads * t * dk * 2], vec![0u8; heads * t * dv * 2], vec![0u8; heads * t * c * 2]]);
             let ran = run_ptx_grid(&wu.ptx_text, [nc as u32, heads as u32], wu.threads_per_block, wu.smem_bytes, &params, buffers);
             let (w, u) = (read_bf16s(&ran.buffers[at]), read_bf16s(&ran.buffers[at + 1]));
 
@@ -2334,11 +2358,11 @@ mod tests {
             let wu = emit_recurrence_chunk_fwd_wu_ptx(spec(RecurrenceKernelKind::ChunkIntra)).unwrap();
             let mut buffers = vec![bf16_bytes(&k), bf16_bytes(&v), f32_bytes(&beta)];
             buffers.extend(gates.clone());
-            buffers.extend([vec![0u8; heads * t * dk * 2], vec![0u8; heads * t * dv * 2]]);
+            buffers.extend([vec![0u8; heads * t * dk * 2], vec![0u8; heads * t * dv * 2], vec![0u8; heads * t * c * 2]]);
             let mut names = named(&["p_k", "p_v", "p_beta"]);
-            names.extend(["p_w", "p_u"]);
+            names.extend(["p_w", "p_u", "p_a"]);
             let ran = launch(&wu, [nc as u32, heads as u32, 1], &names, buffers, heads, t);
-            let (w, u) = (ran[ran.len() - 2].clone(), ran[ran.len() - 1].clone());
+            let (w, u) = (ran[ran.len() - 3].clone(), ran[ran.len() - 2].clone());
             let states = emit_recurrence_chunk_fwd_h_ptx(spec(RecurrenceKernelKind::ChunkState)).unwrap();
             let GridDimRule::Fixed(blocks) = states.formal_abi.grid_rules[1] else { panic!("a head's value blocks") };
             let mut buffers = vec![bf16_bytes(&k), w, u];
