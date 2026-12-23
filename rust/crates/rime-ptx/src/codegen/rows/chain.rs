@@ -351,6 +351,7 @@ fn plan_row_chain_inner(
         scalar_rules,
         arg_specs,
         ret_specs,
+        scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
         required_block: [threads, 1, 1],

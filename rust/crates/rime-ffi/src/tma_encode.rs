@@ -255,7 +255,9 @@ impl EncodedKernelArgs {
                 KernelParamBinding::ScalarU64(_) | KernelParamBinding::ScalarF64Bits(_) => {
                     u64_count += 1;
                 }
-                KernelParamBinding::DeviceArg(_) | KernelParamBinding::DeviceRet(_) => {}
+                KernelParamBinding::DeviceArg(_)
+                | KernelParamBinding::DeviceRet(_)
+                | KernelParamBinding::Scratch(_) => {}
             }
         }
 
@@ -315,6 +317,11 @@ impl EncodedKernelArgs {
                     let slot = scalars_u64.len();
                     scalars_u64.push(v);
                     slots.push(EncodedSlot::ScalarU64(slot));
+                }
+                KernelParamBinding::Scratch(idx) => {
+                    return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                        "Scratch({idx}) requires XLA/runtime scratch allocation and is unsupported on rime-ffi single-launch handler"
+                    ))));
                 }
             }
         }
