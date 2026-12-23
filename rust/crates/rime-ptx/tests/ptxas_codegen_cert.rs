@@ -843,12 +843,14 @@ ptxas: &Path, version: Version) -> Report {
     // Heads 256 wide over packed documents, as Qwen-class models train (16 query heads to 2 of keys): each tile of keys
     // takes two CTAs, `dV` in one and `dK` with `dQ` in the other, as tensor memory holds them on Blackwell and registers
     // elsewhere.
-    for (label, sm, block_kv, stages, swizzle) in [
-        ("attn_bwd_wide_sm100a", TargetSm::Sm100a, 128, 1, SwizzleMode::B128),
-        ("attn_bwd_wide_sm103a", TargetSm::Sm103a, 128, 1, SwizzleMode::B128),
-        ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 2, SwizzleMode::B128),
-        ("attn_bwd_wide_sm80", TargetSm::Sm80, 64, 1, SwizzleMode::None),
-        ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 64, 1, SwizzleMode::B128),
+    for (label, sm, block_kv, stages, swizzle, width) in [
+        ("attn_bwd_wide_sm100a", TargetSm::Sm100a, 128, 1, SwizzleMode::B128, 256),
+        ("attn_bwd_wide_sm103a", TargetSm::Sm103a, 128, 1, SwizzleMode::B128, 256),
+        ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 2, SwizzleMode::B128, 256),
+        ("attn_bwd_wide_sm80", TargetSm::Sm80, 64, 1, SwizzleMode::None, 256),
+        ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 64, 1, SwizzleMode::B128, 256),
+        ("attn_bwd_d128_sm90a", TargetSm::Sm90a, 64, 2, SwizzleMode::B128, 128),
+        ("attn_bwd_d128_sm80", TargetSm::Sm80, 64, 2, SwizzleMode::None, 128),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
@@ -860,13 +862,13 @@ ptxas: &Path, version: Version) -> Report {
             dtype: MmaDType::Bf16,
             block_q: 64,
             block_kv,
-            head_dim: 256,
-            value_dim: 256,
+            head_dim: width,
+            value_dim: width,
             stages,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_cta_group_2: false,
-            uses_pdl: true,
+            uses_pdl: sm != TargetSm::Sm80,
             mask: AttentionMask::Full,
             softcap: false,
             gqa_ratio: 8,

@@ -1601,7 +1601,7 @@ private theorem validate_prefill_tiles_spec
         · simp only [↓reduceIte]
           have hq_ok := hholds rfl
           cases is_bwd
-          · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+          · simp only [Bool.false_eq_true, ↓reduceIte]
             by_cases hkv16 : block_kv < 16#u32
             · simp only [hkv16, ↓reduceIte, WP.spec_ok]
             · simp only [hkv16, ↓reduceIte]
@@ -1626,7 +1626,7 @@ private theorem validate_prefill_tiles_spec
                       · first | exact absurd hh (by decide) | exact Or.inr ⟨h, rfl, hb⟩
                     intro hnhop
                     first | (exact absurd rfl hnhop) | scalar_tac
-          · simp only [↓reduceIte, bind_ok]
+          · simp only [↓reduceIte]
             cases hkv64 : (block_kv != 64#u32)
             · simp only [Bool.false_eq_true, ↓reduceIte]
               have hkv_eq : block_kv.val = 64 := by
