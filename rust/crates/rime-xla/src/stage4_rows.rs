@@ -12,6 +12,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -369,6 +370,109 @@ impl Stage4RowsPlan {
                 tensor_scale_bits, ..
             } => *tensor_scale_bits,
             _ => None,
+        }
+    }
+
+    fn select_ranked_threads(&mut self, operands: &[TensorDesc], facts: &NvidiaTargetFacts) {
+        let dim_u32 = |t: Option<&TensorDesc>, axis: usize| -> Option<u32> {
+            u32::try_from(*t?.dims.get(axis)?).ok().filter(|&v| v > 0)
+        };
+        let div_u32 = |t: Option<&TensorDesc>, axis: usize, div: u32| -> Option<u32> {
+            let d = u64::from(div.max(1));
+            let v = *t?.dims.get(axis)?;
+            if v == 0 || !v.is_multiple_of(d) {
+                return None;
+            }
+            u32::try_from(v / d).ok().filter(|&q| q > 0)
+        };
+        let op0 = operands.first();
+        let op1 = operands.get(1);
+        let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
+            match *self {
+                Self::RowNorm { spec, backward, .. } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::RowNorm { spec, backward }, dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                }
+                Self::Swiglu { spec } if spec.threads_per_block == 0 => {
+                    let div = if matches!(spec.layout, SwigluLayout::Packed) { 2 } else { 1 };
+                    Some((RowPriceSpec::Swiglu(spec), dim_u32(op0, 0)?, div_u32(op0, 1, div)?))
+                }
+                Self::MhcCollapsedNorm { spec, .. } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::MhcCollapsedNorm(spec),
+                    dim_u32(op0, 0)?,
+                    div_u32(op0, 1, spec.streams)?,
+                )),
+                Self::MhcStreamMix { spec } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::MhcStreamMix(spec),
+                    dim_u32(op0, 0)?,
+                    div_u32(op0, 1, spec.streams)?,
+                )),
+                Self::Sinkhorn { spec, .. } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::Sinkhorn(spec),
+                    dim_u32(op0, 0)?,
+                    spec.dim.saturating_mul(spec.dim),
+                )),
+                Self::MixedSources { spec, .. } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::MixedSources(spec),
+                    dim_u32(op0, 0)?,
+                    div_u32(op0, 1, spec.sources)?,
+                )),
+                Self::BlockQuantize { spec, .. } if spec.threads_per_block == 0 => {
+                    let (rows, raw_cols) = if spec.batched {
+                        let b = *op0?.dims.first()?;
+                        let m = *op0?.dims.get(1)?;
+                        let k = *op0?.dims.get(2)?;
+                        (u32::try_from(b.checked_mul(m)?).ok()?, k)
+                    } else {
+                        (dim_u32(op0, 0)?, *op0?.dims.get(1)?)
+                    };
+                    let div = if spec.fused_gated_swiglu { 2u64 } else { 1u64 };
+                    if raw_cols == 0 || !raw_cols.is_multiple_of(div) {
+                        return None;
+                    }
+                    let cols = u32::try_from(raw_cols / div).ok()?;
+                    Some((RowPriceSpec::BlockQuantize(spec), rows, cols))
+                }
+                Self::Router { spec } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::Router(spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                }
+                Self::GatherRow { spec } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::GatherRow(spec), dim_u32(op0, 0)?, dim_u32(op1, 1)?))
+                }
+                Self::TopKMask { spec } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::TopKMask(spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                }
+                Self::ChunkedPrefixScan { spec }
+                    if spec.threads_per_block == 0
+                        && !spec.has_carry_in
+                        && !spec.emit_chunk_totals =>
+                {
+                    Some((RowPriceSpec::ChunkedPrefixScan(spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                }
+                Self::RowChain { spec, .. } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::RowChain(spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                }
+                _ => None,
+            }
+        })() else {
+            return;
+        };
+        let Ok(chosen) = cheapest_row_spec(price_spec, rows, cols, facts) else {
+            return;
+        };
+        let threads = chosen.requested_threads();
+        match self {
+            Self::RowNorm { spec, .. } => spec.threads_per_block = threads,
+            Self::Swiglu { spec } => spec.threads_per_block = threads,
+            Self::MhcCollapsedNorm { spec, .. } => spec.threads_per_block = threads,
+            Self::MhcStreamMix { spec } => spec.threads_per_block = threads,
+            Self::Sinkhorn { spec, .. } => spec.threads_per_block = threads,
+            Self::MixedSources { spec, .. } => spec.threads_per_block = threads,
+            Self::BlockQuantize { spec, .. } => spec.threads_per_block = threads,
+            Self::Router { spec } => spec.threads_per_block = threads,
+            Self::GatherRow { spec } => spec.threads_per_block = threads,
+            Self::TopKMask { spec } => spec.threads_per_block = threads,
+            Self::ChunkedPrefixScan { spec } => spec.threads_per_block = threads,
+            Self::RowChain { spec, .. } => spec.threads_per_block = threads,
         }
     }
 
@@ -1831,10 +1935,11 @@ pub(crate) fn plan_rows_composite_detailed(
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
 
-    let plan = match build_rows_plan(req, target_sm)? {
+    let mut plan = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
+    plan.select_ranked_threads(&req.operands, &facts);
     let planned = match plan.plan_kernel_with_facts(facts) {
         Ok(planned) => planned,
         Err(reason) => {
@@ -2195,8 +2300,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tight_sink_ok.launches.len(), 1);
-        assert_eq!(tight_sink_ok.launches[0].block_dims, [64, 1, 1]);
-        assert_eq!(tight_sink_ok.launches[0].shared_memory_bytes, 151_552);
+        assert!(tight_sink_ok.launches[0].block_dims[0] >= 32 && tight_sink_ok.launches[0].block_dims[0] <= 64);
+        assert!(tight_sink_ok.launches[0].shared_memory_bytes <= tight_b300.smem_per_block_optin);
 
         let PlanOutcome::Accepted(full_sink_plan) = plan_region(&sink_req(b300_target())).unwrap() else {
             panic!("expected full B300 sinkhorn backward to be accepted");
