@@ -1611,6 +1611,7 @@ fn build_family_plan(
                                     cta_div,
                                     one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
                                     key_grads: !surface.dq_only,
+                                    query_grads: !surface.delta,
                                     keeps_probabilities: surface.keeps_probabilities(),
                                 }) else {
                                     continue;

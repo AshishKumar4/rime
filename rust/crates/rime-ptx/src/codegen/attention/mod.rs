@@ -409,6 +409,7 @@ impl AttentionCodegenSpec {
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
             key_grads: !self.surface.dq_only,
+            query_grads: !self.surface.delta,
             keeps_probabilities: self.surface.keeps_probabilities(),
         })
         .map_err(|err| self.plan_error(err))?;
@@ -662,7 +663,7 @@ fn emit_attention_delta_ptx(
         target_sm: spec.target_sm,
         mma_dtype: spec.dtype,
         tile_m: spec.block_q,
-        tile_n: spec.block_kv,
+        tile_n: spec.block_kv.min(spec.block_q),
         tile_k: spec.value_dim,
         stages: 1,
         smem_bytes,

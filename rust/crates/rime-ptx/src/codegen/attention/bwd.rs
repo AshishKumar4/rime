@@ -2537,9 +2537,10 @@ pub(super) enum DpFamily {
 
 /// The product that forms `dP = dO · Vᵀ` of a tile in every backward (`[block_q, block_kv]` over the values' columns),
 /// from `dO` at `a` and `V`'s rows at `b` into `dst` (the registers `%f_dp`, or the tensor memory at `dst`).
-/// `rime.attention_delta` forms `D` by this same product (instruction, shape, operand roles and order of accumulation
-/// over the columns) with the rows of `O` in those of `V`: an element is a function of its row of `dO`, its row of `V`
-/// and that order alone, so a row of `O` that is bitwise one key's values gives that key's `dP` bitwise.
+/// `rime.attention_delta` forms `D` by this same product (instruction, operand roles and order of accumulation over the
+/// columns, no wider than its queries) with the rows of `O` in those of `V`: an element is a function of its row of `dO`,
+/// its row of `V` and that order alone, whatever the product's width, so a row of `O` that is bitwise one key's values
+/// gives that key's `dP` bitwise.
 fn emit_dp_product(body: &mut Vec<String>, spec: &AttentionCodegenSpec, family: DpFamily, (a, b): (&str, &str), dst: &str) {
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_dim, spec.swizzle);
     let (m, n, k) = (spec.block_q, spec.block_kv, spec.value_dim);
@@ -3227,6 +3228,8 @@ pub(super) fn build_attention_delta_kernel(
     family: NvidiaIsaFamily,
     params: Vec<PtxParam>,
 ) -> (PtxKernel, u32, u32) {
+    // A tile's diagonal lies in the rows of `O` of its own queries: its products are no wider than its queries.
+    let spec = &AttentionCodegenSpec { block_kv: spec.block_kv.min(spec.block_q), ..spec.clone() };
     let threads = 128u32;
     let (bq, bkv, dv) = (spec.block_q, spec.block_kv, spec.value_dim);
     let v_swz = effective_local_swizzle(spec.dtype, dv, spec.swizzle);
@@ -3234,8 +3237,8 @@ pub(super) fn build_attention_delta_kernel(
     let (do_off, o_off) = (1024u32, 1024 + tile(bq));
     let smem = o_off + tile(bkv);
     let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    // The diagonal of a warp's rows lies within 32 columns past its first, which tensor memory holds past `dP`'s.
-    let tmem = if blackwell { (bkv + 32).next_power_of_two().max(32) } else { 0 };
+    // `dP`'s columns, a warp reading its rows' diagonal within them.
+    let tmem = if blackwell { bkv.next_power_of_two().max(32) } else { 0 };
     let dp_family = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0 },
         NvidiaIsaFamily::HopperWgmmaTma => DpFamily::Wgmma,
@@ -3362,27 +3365,36 @@ pub(super) fn build_attention_delta_kernel(
                 emit_mbarrier_wait_phase(&mut body, 0, &(j % 2).to_string(), false, &format!("DELTA{j}"));
                 body.push("tcgen05.fence::after_thread_sync;".into());
                 emit_tcgen05_local_row_map(&mut body, bq, "%r_tid", "%r_warp", "%r_local_q", "%p_active_q", "%r_lane");
-                // The warp's first row is its columns' first; a thread's column is its row's less that.
+                // A warp holds `bq / 4` rows from its first one on; those of this tile of columns lie in a window of
+                // `width` of the product's columns, from the first row's column, kept within the columns it wrote.
+                let width = (bq / 4).min(bkv);
                 body.extend([
                     "shfl.sync.idx.b32 %r_first, %r_local_q, 0, 31, 0xffffffff;".into(),
                     format!("sub.u32 %r_dcol, %r_first, {};", j * bkv),
-                    "setp.lt.u32 %p_diag, %r_dcol, 0x80000000;".into(),
-                    "selp.u32 %r_dcol, %r_dcol, 0, %p_diag;".into(),
+                    "max.s32 %r_dcol, %r_dcol, 0;".into(),
+                    format!("min.s32 %r_dcol, %r_dcol, {};", bkv - width),
                     "shl.b32 %r_trow, %r_warp, 21;".into(),
                     "add.u32 %r_trow, %r_trow, %r_tmem;".into(),
                     "add.u32 %r_trow, %r_trow, %r_dcol;".into(),
-                    format!("tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{}}}, [%r_trow];", (0..32).map(|i| format!("%f_x{i}")).collect::<Vec<_>>().join(", ")),
+                    format!(
+                        "tcgen05.ld.sync.aligned.32x32b.x{width}.b32 {{{}}}, [%r_trow];",
+                        (0..width).map(|i| format!("%f_x{i}")).collect::<Vec<_>>().join(", ")
+                    ),
                     "tcgen05.wait::ld.sync.aligned;".into(),
-                    "sub.u32 %r_at, %r_local_q, %r_first;".into(),
-                    format!("sub.u32 %r_dcol, %r_local_q, {};", j * bkv),
-                    "setp.lt.u32 %p_diag, %r_dcol, 0x80000000;".into(),
-                    format!("setp.lt.u32 %p_stage, %r_dcol, {bkv};"),
+                    // The row's column of this tile, and its place in the window.
+                    format!("sub.u32 %r_at, %r_local_q, {};", j * bkv),
+                    "setp.lt.u32 %p_diag, %r_at, 0x80000000;".into(),
+                    format!("setp.lt.u32 %p_stage, %r_at, {bkv};"),
                     "and.pred %p_diag, %p_diag, %p_stage;".into(),
                     "and.pred %p_diag, %p_diag, %p_active_q;".into(),
+                    "sub.u32 %r_at, %r_at, %r_dcol;".into(),
                 ]);
-                for i in 0..32 {
+                for i in 0..width {
                     body.extend([format!("setp.eq.u32 %p_stage, %r_at, {i};"), format!("@%p_stage mov.f32 %f_d0, %f_x{i};")]);
                 }
+                // Every warp's reads of the diagonal come before the next tile's product, and the last before the free:
+                // tensor memory goes back before the store.
+                emit_tmem_barrier(&mut body, 1);
                 emit_delta_store(&mut body, "%r_local_q", "%f_d0", "%p_diag");
             }
             DpFamily::Wgmma | DpFamily::MmaSync { .. } => {
@@ -3407,10 +3419,8 @@ pub(super) fn build_attention_delta_kernel(
                 }
             }
         }
-        // Every warp's reads of the diagonal come before the next tile's product, and the last before the free.
-        if blackwell {
-            emit_tmem_barrier(&mut body, 1);
-        } else {
+        // Every warp's reads of the diagonal come before the next tile's stores into shared memory.
+        if !blackwell {
             body.push("bar.sync 0;".into());
         }
     }
@@ -3435,14 +3445,17 @@ pub(super) fn build_attention_delta_kernel(
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",
-                "%r_seq_q", "%r_smem32", "%r_do_addr", "%r_o_addr", "%r_tok", "%r_tmem", "%r_local_q", "%r_local_q1", "%r_first",
-                "%r_dcol", "%r_trow", "%r_at", "%r_idesc", "%r_step_a", "%r_step_b", "%r_p_off", "%r_swz", "%r_cvt",
+                "%r_seq_q", "%r_smem32", "%r_do_addr", "%r_o_addr", "%r_tok", "%r_local_q", "%r_local_q1", "%r_first",
+                "%r_dcol", "%r_trow", "%r_at", "%r_step_a", "%r_step_b", "%r_p_off", "%r_swz", "%r_cvt",
                 "%r_lm_arow", "%r_warp_arow", "%r_lm_acol", "%r_lm_n_row", "%r_lm_bcol", "%r_lm_b_row", "%r_lm_hi", "%r_lm_col8_b",
                 "%r_lm_b_krow", "%r_ld_a", "%r_ld_b", "%r_zero", "%r_row_ld", "%r_col_ld", "%r_atom",
             ]),
             PtxRegDecl::named(PtxType::B32, &["%r_v0", "%r_v1", "%r_v2", "%r_v3", "%r_p0", "%r_p1", "%r_p2", "%r_p3", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1"]),
             PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi", "%h_p0", "%h_p1", "%h_p2", "%h_p3"]),
-            PtxRegDecl::named(PtxType::U64, &["%rd_smem", "%rd_base", "%rd_row", "%rd_desc_a", "%rd_desc_b", "%rd_tmp", "%rd_off", "%rd_ptr"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_smem", "%rd_base", "%rd_row", "%rd_tmp", "%rd_off", "%rd_ptr"]),
+            // `tcgen05.mma` takes its descriptors, tensor memory address and instruction descriptor untyped.
+            PtxRegDecl::named(PtxType::B64, &["%rd_desc_a", "%rd_desc_b"]),
+            PtxRegDecl::named(PtxType::B32, &["%r_tmem", "%r_idesc"]),
             PtxRegDecl::bank(PtxType::F32, "%f_p", 8),
             PtxRegDecl::bank(PtxType::F32, "%f_dp", s_regs),
             PtxRegDecl::bank(PtxType::F32, "%f_x", 32),
