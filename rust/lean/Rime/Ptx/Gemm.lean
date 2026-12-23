@@ -1751,7 +1751,7 @@ private theorem check_gemm_grouped_caps_spec (req : codegen.gemm.plan.GemmPlanRe
             · step as ⟨bfp4, _⟩
               cases bfp4
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                exact fun _ => ⟨trivial, trivial, fun _ => trivial⟩
+                exact fun _ _ => trivial
               · simp only [↓reduceIte, WP.spec_ok]
             all_goals
               cases req.gather_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -6091,7 +6091,7 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
   intro rows hrows
   obtain ⟨hrows_minor, -, -, -, -, -, -, hrows_a, hrows_both⟩ := hrows
   apply WP.spec_mono (plan_gemm_rows_spec req facts rows hm hn hk hpdl hclc
-    (fun h => ⟨(hgrp h).2.1, (hgrp h).2.2.1⟩) hnot_gemv hnot_merge hnot_wo
+    (fun h => ⟨(hgrp h).1, (hgrp h).2.1⟩) hnot_gemv hnot_merge hnot_wo
     (fun ht hmx hnv => hrows_a (htgmm ht hmx hnv))
     (fun h => by
       have : cores = false := by

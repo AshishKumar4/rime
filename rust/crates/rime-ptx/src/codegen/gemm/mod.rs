@@ -8194,24 +8194,32 @@ mod tests {
             let sfa: Vec<f32> = (0..steps * m_out as usize).map(|i| 0.25 + (i % 7) as f32 * 0.125).collect();
             let sfb: Vec<f32> = (0..groups as usize * steps * n as usize).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
             let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut params = vec![
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_sfa", ParamVal::Buf(4)),
+                ("p_sfb", ParamVal::Buf(5)),
+            ];
+            // Blackwell loads A's rows and each matrix's by TMA, A `[M, K]` and the matrices `[G * N, K]`.
+            for (name, (buf, rows), tma) in [("tmap_a", (0, m_out), 0), ("tmap_b", (1, groups * n), 1)] {
+                if let Some(expected) = kernel.formal_abi.tma_expectations.get(tma) {
+                    let (box_cols, box_rows) = (expected.box_dim[0], expected.box_dim[1]);
+                    params.push((name, ParamVal::Tma2d { buf, rows, cols: k, box_rows, box_cols, elem_bytes: 1 }));
+                }
+            }
             let res = run_ptx_grid(
                 &kernel.ptx_text,
                 [grid_x, 1],
                 kernel.threads_per_block,
                 kernel.smem_bytes,
-                &[
-                    ("p_a", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_offsets", ParamVal::Buf(2)),
-                    ("p_out", ParamVal::Buf(3)),
-                    ("p_groups", ParamVal::U32(groups)),
-                    ("p_n", ParamVal::U32(n)),
-                    ("p_k", ParamVal::U32(k)),
-                    ("p_m_src", ParamVal::U32(m_out)),
-                    ("p_m_out", ParamVal::U32(m_out)),
-                    ("p_sfa", ParamVal::Buf(4)),
-                    ("p_sfb", ParamVal::Buf(5)),
-                ],
+                &params,
                 vec![a.clone(), w.clone(), offsets, f32_bytes(&vec![999.0; (m_out * n) as usize]), f32_bytes(&sfa), f32_bytes(&sfb)],
             );
             let out = read_f32s(&res.buffers[3]);
