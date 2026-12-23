@@ -3273,8 +3273,8 @@ private theorem plan_attention_decode_spec
           unfold AttentionPlanOk
           exact ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hsq_pos, hbkv_pos,
             hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hgt1,
-            (by decide), by scalar_tac, by scalar_tac, htp_le,
-            hsm_hw, Nat.zero_le _, (by decide), hsp1, hsp_hi,
+            (show 1 ≤ (1#u32 : Std.U32).val by decide), by scalar_tac, by scalar_tac, htp_le,
+            hsm_hw, Nat.zero_le _, (show (0#u32 : Std.U32).val ≤ 512 by decide), hsp1, hsp_hi,
             fun h => hsp_asked (by rcases h with h | h <;> simp [h]),
             fun hp => ⟨rfl, fun _ => hpg_ok hp⟩, hpdl_ok,
             fun hds _ => ⟨hdoc_f, rfl, hsq_le, hbh_le,
@@ -3539,11 +3539,11 @@ private theorem decode_runs_on_forward_spec (family : codegen.legalize.NvidiaIsa
     codegen.attention.plan.decode_runs_on_forward family dtype head_dim value_dim ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.decode_runs_on_forward
   cases dtype
-  all_goals dsimp only
-  all_goals first
-    | (simp only [WP.spec_ok]; done)
-    | (step as ⟨r, _⟩
-       cases r <;> simp only [WP.spec_ok])
+  · step as ⟨r, _⟩
+    cases r <;> simp only [WP.spec_ok]
+  · step as ⟨r, _⟩
+    cases r <;> simp only [WP.spec_ok]
+  all_goals simp only [WP.spec_ok]
 
 /-- Whether pages line up with a tile of keys (`decode_pages_line_up`) is decided without failing. -/
 @[step]
@@ -3577,9 +3577,7 @@ private theorem decode_packed_heads_spec (gqa_ratio rows : Std.U32) (hrows : 1 �
       split
       · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
       · step as ⟨p1, hp1⟩
-        try simp only [WP.spec_ok]
-        try simp only [and_assoc]
-        exact ⟨by omega, by omega, by omega⟩
+        exact ⟨⟨by omega, by omega⟩, by omega⟩
     · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
   · exact ⟨hrows, le_refl _⟩
 
@@ -3631,7 +3629,7 @@ private theorem pick_decode_key_tile_spec
         dsimp only at hinv ⊢
         split
         · rename_i hge
-          step as ⟨b6, _⟩
+          step as ⟨b6⟩
           apply WP.spec_bind (Pₘ := fun (f : core.result.Result (Std.U32 × Std.U32 × Std.U32 ×
               codegen.attention.plan.PrefillResources) codegen.attention.plan.AttentionPlanError) =>
             match f with
@@ -3652,8 +3650,8 @@ private theorem pick_decode_key_tile_spec
               dsimp only
               have h16 : 16 ≤ bkv.val := by scalar_tac
               step as ⟨bkv1, hbkv1⟩
-              try simp only [WP.spec_ok]
-              refine ⟨?_, ?_⟩ <;> first | trivial | omega
+              simp only [WP.spec_ok]
+              omega
         · exact (WP.spec_ok _).mpr hinv
       · trivial
     · intro found hfound
@@ -3801,8 +3799,9 @@ private theorem plan_decode_forward_spec
           step as ⟨i13, hi13⟩
           have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
           step as ⟨tiles, _⟩
-          step as ⟨i14, _⟩
-          apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ i14)
+          clear hi13_le
+          simp only [core.num.U32.saturating_mul, bind_ok]
+          apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ _)
           intro k hk
           exact ⟨hk.1, fun hd => absurd (hdirect.mpr hd) hnd, fun _ hpos => absurd hpos (by scalar_tac)⟩
     intro kv_splits ⟨hk1, hk_dir, hk_req⟩
@@ -3833,9 +3832,9 @@ private theorem plan_decode_forward_spec
       hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hp1, hst1, htp128, htp384, htp_hw,
       hsm_max, htm_hw, htm512, hk1, hk_le,
       fun hk hpos => hk_req (hk.resolve_right hnot_dm) hpos,
-      fun _ => ⟨rfl, fun h => by cases h⟩, hpdl_ok,
-      fun _ h => by cases h, fun h => False.elim (hnot_dm h),
-      fun hd => ⟨hk_dir hd, fun h => by cases h⟩,
+      fun _ => ⟨rfl, fun h => (by cases h)⟩, hpdl_ok,
+      fun _ h => (by cases h), fun h => False.elim (hnot_dm h),
+      fun hd => ⟨hk_dir hd, fun h => (by cases h)⟩,
       fun _ _ => ⟨hdoc_f, hp1, hbatch_le, ⟨res, hcand, rfl, rfl, rfl⟩, by rw [← hheads]; exact hhk⟩,
       fun h => False.elim (hnot_qf h), fun h => False.elim (hnot_qb h),
       fun h => False.elim (hnot_pf h), fun h => False.elim (hnot_pb h)⟩
@@ -3961,7 +3960,7 @@ theorem derive_attention_plan_sound
   | Ok gqa =>
     simp only [attn_try_branch_ok, bind_ok]
     obtain ⟨hsq_pos, hhd_pos, hvd_pos, hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hpdl_ok, hskv_pos, _⟩ := hrc
-    step as ⟨on_forward, _⟩
+    step as ⟨on_forward⟩
     cases hkind : req.kind
     · exact plan_attention_prefill_spec req facts gqa (Or.inl hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
     · exact plan_attention_prefill_spec req facts gqa (Or.inr hkind) hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
@@ -3972,9 +3971,9 @@ theorem derive_attention_plan_sound
       · exact plan_attention_decode_spec req facts gqa (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
       · -- The merge of the parts its split takes: the vector merge's plan, asking for those.
         try simp only [↓reduceIte]
-        apply WP.spec_bind (plan_decode_forward_spec { req with kind := .DecodeSplitKv } facts gqa (Or.inl rfl)
-          hsq_pos hskv_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok)
-        intro r1 hr1
+        have hfwd := plan_decode_forward_spec { req with kind := .DecodeSplitKv } facts gqa (Or.inl rfl)
+          hsq_pos hskv_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+        refine WP.spec_bind hfwd (fun r1 hr1 => ?_)
         cases r1 with
         | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
         | Ok parts =>
@@ -3985,12 +3984,13 @@ theorem derive_attention_plan_sound
           have hparts1 : 1 ≤ parts.kv_splits.val := by
             unfold AttentionPlanOk at hr1
             exact hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-          apply WP.spec_mono (plan_attention_decode_spec { req with requested_splits := parts.kv_splits } facts gqa
-            (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok)
-          intro r hr
+          have hvec := plan_attention_decode_spec { req with requested_splits := parts.kv_splits } facts gqa
+            (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+          refine WP.spec_mono hvec (fun r hr => ?_)
           cases r with
           | Err _ => trivial
           | Ok p =>
+            show AttentionPlanOk p req facts
             refine attention_plan_ok_of_requested_splits p req facts parts.kv_splits hr (fun hpos => ?_)
             have hp := hr
             unfold AttentionPlanOk at hp
