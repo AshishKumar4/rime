@@ -1004,6 +1004,7 @@ theorem validate_swiglu_spec_sound
   apply WP.spec_bind hlay
   rintro ⟨sl, is_packed⟩ ⟨hsl, hpk⟩
   dsimp only at hsl hpk
+  show (if is_packed = true then _ else _) ⦃ _ ⦄
   cases is_packed
   · simp only [Bool.false_eq_true, ↓reduceIte]
     cases hio : spec.io_dtype <;> cases hup : spec.up_dtype <;>
