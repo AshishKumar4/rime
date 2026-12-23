@@ -31,16 +31,26 @@ use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
 
 /// What one device does, and which part it has of each argument and result, where that is not all.
+#[derive(Clone)]
 pub(crate) struct Local {
     pub(crate) program: Program,
     pub(crate) inputs: Vec<Option<Split>>,
     pub(crate) outputs: Vec<Option<Split>>,
     /// Loops and branches whose condition is the same on all devices because the program says so, by their first body.
     pub(crate) shared: BTreeSet<usize>,
+    /// Whether something made before a loop is exchanged once for all of its turns, where it could be in each instead.
+    pub(crate) hoists: bool,
 }
 
-/// What each device does of `program`, for which `device` says how fast devices are.
-pub(crate) fn partition(program: &Program, options: &Options, device: Option<&DeviceTarget>) -> Result<Local, Error> {
+/// What each device does of `program`, for which `device` says how fast devices are. What a turn of a loop computes of its
+/// count alone is exchanged ahead, in the turn before, behind as much of that turn's other work as there is. Where it may
+/// `hoist`, what is made before a loop and used in its turns may also be exchanged once before it, where that is less.
+pub(crate) fn partition(
+    program: &Program,
+    options: &Options,
+    device: Option<&DeviceTarget>,
+    hoist: bool,
+) -> Result<Local, Error> {
     let mut program = flat(program)?;
     // One may be in another's definition.
     loop {
@@ -56,7 +66,7 @@ pub(crate) fn partition(program: &Program, options: &Options, device: Option<&De
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
     let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
-        match layout.settle(&grid, &speeds) {
+        match layout.settle(&grid, &speeds, hoist) {
             Ok(()) => break layout,
             Err(Again::Axis(axis, size)) => grid.divide(axis, size),
             Err(Again::Composites(places)) => take_apart(&mut program, &places),
@@ -65,8 +75,9 @@ pub(crate) fn partition(program: &Program, options: &Options, device: Option<&De
     let split = |class: &usize| grid.split(&layout.classes[*class].held.dims);
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
     let (inputs, outputs) = (args.map(|class| split(&class)).collect(), layout.results.iter().map(split).collect());
+    let hoists = layout.hoists();
     let (program, shared) = lower::lower(&program, &layout, &grid)?;
-    Ok(Local { program, inputs, outputs, shared })
+    Ok(Local { program, inputs, outputs, shared, hoists })
 }
 
 /// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices.
