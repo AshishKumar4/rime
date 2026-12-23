@@ -847,6 +847,31 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
+            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk with a dropout.
+            (
+                "delta",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                    fill: true,
+                    dq_only: true,
+                    delta: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "delta_dropped",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    bias: Some(Bias::Separable),
+                    dropout: Some(Dropout::of_rate(0.1, true, true)),
+                    dq_only: true,
+                    delta: true,
+                    ..AttentionSurface::default()
+                },
+            ),
         ] {
             let label = format!("{label}_{form}");
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
