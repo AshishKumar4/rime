@@ -630,9 +630,9 @@ mod tests {
                 .map(|c| (dy[r * cols + c] * w[c]) * (x[r * cols + c] * inv))
                 .sum();
             let corr = dot * (-0.5 / msq[r]) / (cols as f32);
-            for c in 0..cols {
+            for (c, &wc) in w.iter().enumerate() {
                 let idx = r * cols + c;
-                let dx_f = dy[idx] * w[c] * inv + (2.0 * x[idx]) * corr + ds[idx];
+                let dx_f = dy[idx] * wc * inv + (2.0 * x[idx]) * corr + ds[idx];
                 let dx_r = round_bf16(dx_f);
                 assert!((got_dx[idx] - dx_r).abs() <= 1e-3, "dx[{r},{c}]: {} vs {dx_r}", got_dx[idx]);
                 let exp_o0 = round_bf16(dx_r * s_row[r] + s_el[idx]);
@@ -709,8 +709,8 @@ mod tests {
         let s012 = cb.binary(Binary::Add, s01, lanes[2]).unwrap();
         cb.output(s012, Dtype::Bf16).unwrap();
         // Output 2: RowSums(F32) — sum_col (lane(s) * branch[r, c])
-        for s in 0..streams {
-            let term = cb.binary(Binary::Mul, lanes[s], c_branch).unwrap();
+        for &lane in &lanes {
+            let term = cb.binary(Binary::Mul, lane, c_branch).unwrap();
             cb.output(term, Dtype::F32).unwrap();
         }
         let cot = cb.finish().unwrap();
@@ -844,9 +844,9 @@ mod tests {
             let corr = dot * (-0.5 / msq[r]) / (cols as f32);
             let mut exp_dpre = [0.0f32; 3];
             let mut exp_rs = [0.0f32; 3];
-            for c in 0..cols {
+            for (c, &wc) in w.iter().enumerate() {
                 let rc = r * cols + c;
-                let dx_read = dy[rc] * w[c] * inv + (2.0 * read_ref[rc]) * corr + dread[rc];
+                let dx_read = dy[rc] * wc * inv + (2.0 * read_ref[rc]) * corr + dread[rc];
                 let mut lane_sum = 0.0f32;
                 for s in 0..streams {
                     let sc = r * streams * cols + s * cols + c;
