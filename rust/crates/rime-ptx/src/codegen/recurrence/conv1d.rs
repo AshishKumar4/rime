@@ -1150,6 +1150,12 @@ fn emit_token_gradient(
         } else {
             body.push(format!("mov.f32 {d}, {g};"));
         }
+        // A token past the row (a padded span's) or invalid has no gradient, selected after the head's sums:
+        // its activation's norm may be zero, whose 0 x inf the selection keeps out of the carry.
+        body.push(format!("selp.f32 {d}, {d}, 0f00000000, %p_tok;"));
+        if spec.has_valid {
+            body.push(format!("selp.f32 {d}, {d}, 0f00000000, %p_val;"));
+        }
     }
 }
 
@@ -2611,9 +2617,11 @@ mod tests {
         // apart by its spans alone).
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut compared = 0;
-        for (head, rows, length, taps, accurate) in
-            [(4u32, 2usize, 80usize, 4usize, false), (6, 1, 40, 4, true), (4, 1, 24, 48, false), (4, 2, 30, 3, true),
-             (4, 1, 2, 4, false)]
+        // The last, a row of one token in a span of two under a zero eps and no bias: its padded token's
+        // activation zero, its head's norm zero.
+        for (head, rows, length, taps, accurate, eps) in
+            [(4u32, 2usize, 80usize, 4usize, false, 1e-6f32), (6, 1, 40, 4, true, 1e-6), (4, 1, 24, 48, false, 1e-6),
+             (4, 2, 30, 3, true, 1e-6), (4, 1, 2, 4, false, 1e-6), (2, 1, 1, 2, false, 0.0)]
         {
             let widths = [2 * head, 2 * head, 8];
             let channels: usize = widths.iter().sum::<u32>() as usize;
@@ -2628,10 +2636,12 @@ mod tests {
             ];
             spec.has_valid = true;
             spec.has_documents = true;
+            spec.norm_eps_bits = eps.to_bits();
             let hist = taps - 1;
             let x: Vec<f32> = (0..rows * length * channels).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.09)).collect();
             let w: Vec<f32> = (0..channels * taps).map(|i| (((i * 5 + 1) % 11) as f32 - 5.0) * 0.12).collect();
-            let bias: Vec<f32> = (0..channels).map(|i| ((i % 5) as f32 - 2.0) * 0.05).collect();
+            let bias: Vec<f32> =
+                (0..channels).map(|i| if eps == 0.0 { 0.0 } else { ((i % 5) as f32 - 2.0) * 0.05 }).collect();
             let state: Vec<f32> = (0..rows * hist * channels).map(|i| bf16((((i * 3 + 2) % 13) as f32 - 6.0) * 0.1)).collect();
             let valid: Vec<i32> = (0..rows * length).map(|i| i32::from(i % 9 != 4)).collect();
             let docs: Vec<i32> = (0..rows * length).map(|i| ((i % length) / 13 + i / length * 100) as i32).collect();
@@ -2723,5 +2733,13 @@ mod tests {
                 assert!(programs > 64, "{}: {programs} programs", kernel.symbol);
             }
         }
+        // A streamed filter of 48 taps over enough spans that a program's walk passes the verifier's unrolled
+        // steps: its constant-trip token and tap loops each proven once by their affine form.
+        let mut req = conv_req(1, 24960, 512, 48);
+        req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+        let spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+        let layout = derive_conv1d_layout(&spec, b300, true).unwrap();
+        assert!(layout.streamed && layout.spans * layout.blocks > 64, "{layout:?}");
+        emit_depthwise_conv1d_bwd_ptx_with_facts(spec, b300).unwrap();
     }
 }
