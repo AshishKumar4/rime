@@ -2145,11 +2145,11 @@ pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     let Some(gate) = spec.surface.gate else { return };
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let width = if gate.per_head { 1 } else { spec.value_dim };
-    body.extend(["ld.param.u64 %rd_gate_row, [ptr_gate];".into(), "cvta.to.global.u64 %rd_gate_row, %rd_gate_row;".into()]);
-    emit_row_address(body, spec, Side::Query, "%rd_gate_row", "%rd_gate_row", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * width);
+    body.extend(["ld.param.u64 %rd_gate_at, [ptr_gate];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
+    emit_row_address(body, spec, Side::Query, "%rd_gate_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * width);
     if gate.keeps_ungated {
-        body.extend(["ld.param.u64 %rd_ou_row, [ptr_o_ungated];".into(), "cvta.to.global.u64 %rd_ou_row, %rd_ou_row;".into()]);
-        emit_row_address(body, spec, Side::Query, "%rd_ou_row", "%rd_ou_row", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), out_row_bytes);
+        body.extend(["ld.param.u64 %rd_gate_at, [ptr_o_ungated];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
+        emit_row_address(body, spec, Side::Query, "%rd_ou_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), out_row_bytes);
     }
 }
 
@@ -2269,8 +2269,8 @@ pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodege
     let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), (local, col), dst);
     if prologue.keeps {
         let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-        body.extend(["ld.param.u64 %rd_pl_row, [ptr_q_prologued];".into(), "cvta.to.global.u64 %rd_pl_row, %rd_pl_row;".into()]);
-        emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_row", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
+        body.extend(["ld.param.u64 %rd_pl_ptr, [ptr_q_prologued];".into(), "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into()]);
+        emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
     }
     // The norm's factor `1 / sqrt(mean(x^2) + eps)`, which the weight multiplies element by element.
     if let Some(eps) = prologue.norm_eps {

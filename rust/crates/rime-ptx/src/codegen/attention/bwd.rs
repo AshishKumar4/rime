@@ -3433,8 +3433,8 @@ fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gat
     let row = surface::QueryRow { tok: "%r_tok".into(), pos: "%r_tok".into(), head: "%r_q_head".into(), bh: "%r_bid_bh".into() };
     surface::emit_gate_rows(body, spec, &row, 0);
     for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", elem * width), ("%rd_de_row", "ptr_do_eff", elem * dv), ("%rd_ou_row", "ptr_d_row", 4 * dv)] {
-        body.extend([format!("ld.param.u64 {reg}, [{param}];"), format!("cvta.to.global.u64 {reg}, {reg};")]);
-        surface::emit_row_address(body, spec, Side::Query, reg, reg, ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), bytes);
+        body.extend([format!("ld.param.u64 %rd_gate_at, [{param}];"), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
+        surface::emit_row_address(body, spec, Side::Query, reg, "%rd_gate_at", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), bytes);
     }
     if gate.per_head {
         body.extend(["mov.b32 %r_gw, 0;".into(), "@%p_in_q ld.global.b16 %h_glo, [%rd_gate_row];".into(), "mov.b32 %r_gw, {%h_glo, %h_glo};".into()]);
