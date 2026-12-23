@@ -160,6 +160,7 @@ pub enum FormalParamRole {
     ScalarU64,
     ScalarF32,
     ScalarF64,
+    Scratch(u8),
 }
 
 impl FormalParamRole {
@@ -173,6 +174,7 @@ impl FormalParamRole {
             Self::ScalarU64 => "u64".into(),
             Self::ScalarF32 => "f32".into(),
             Self::ScalarF64 => "f64".into(),
+            Self::Scratch(i) => format!("scratch:{i}"),
         }
     }
 
@@ -188,9 +190,17 @@ impl FormalParamRole {
             (Self::ScalarU64, KernelParamBinding::ScalarU64(_)) => true,
             (Self::ScalarF32, KernelParamBinding::ScalarF32Bits(_)) => true,
             (Self::ScalarF64, KernelParamBinding::ScalarF64Bits(_)) => true,
+            (Self::Scratch(e), KernelParamBinding::Scratch(g)) => e == *g,
             _ => false,
         }
     }
+}
+
+/// Formal contract on one kernel-declared scratch buffer (`FormalParamRole::Scratch(idx)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormalScratchSpec {
+    /// Minimum required base-address alignment in bytes (a power of two).
+    pub min_align: u32,
 }
 
 /// Per-dimension shape constraint on a formal operand or result buffer.
@@ -268,12 +278,13 @@ pub struct AliasRule {
     pub required: bool,
 }
 
-/// Bytes that the address of each buffer has to be a multiple of, for each argument and each result: what a kernel moves
-/// there at once without looking at the address first, and at least one element. `certify_kernel` finds them.
+/// Bytes that the address of each buffer has to be a multiple of, for each argument, result, and scratch buffer:
+/// what a kernel moves there at once without looking at the address first, and at least one element. `certify_kernel` finds them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BufferStarts {
     pub args: Vec<u8>,
     pub rets: Vec<u8>,
+    pub scratches: Vec<u8>,
 }
 
 /// Complete formal ABI bound to a compiled Stage 4 kernel image and persisted in `KernelBundle` v4.
@@ -284,6 +295,7 @@ pub struct FormalKernelAbi {
     pub tma_expectations: Vec<FormalTmaExpectation>,
     pub arg_specs: Vec<FormalBufferSpec>,
     pub ret_specs: Vec<FormalBufferSpec>,
+    pub scratch_specs: Vec<FormalScratchSpec>,
     pub allowed_aliases: Vec<AliasRule>,
     /// Output buffer indices that MUST be zero-initialized before every launch (e.g. Split-K
     /// `red.global.add.f32` accumulators).
@@ -317,6 +329,7 @@ impl FormalKernelAbi {
             || self.tma_expectations.len() > u8::MAX as usize
             || self.arg_specs.len() > u8::MAX as usize
             || self.ret_specs.len() > u8::MAX as usize
+            || self.scratch_specs.len() > u8::MAX as usize
             || self.allowed_aliases.len() > u8::MAX as usize
             || self.zeroed_ret_indices.len() > u8::MAX as usize
         {
@@ -329,6 +342,14 @@ impl FormalKernelAbi {
     /// outputs written, valid block/cluster dims).
     pub fn validate_self(&self) -> Result<(), String> {
         self.validate_wire_counts()?;
+        for (i, s) in self.scratch_specs.iter().enumerate() {
+            if !s.min_align.is_power_of_two() {
+                return Err(format!(
+                    "FormalKernelAbi scratch_specs[{i}].min_align={} must be a power of two",
+                    s.min_align
+                ));
+            }
+        }
         for (i, &ret_idx) in self.zeroed_ret_indices.iter().enumerate() {
             if usize::from(ret_idx) >= self.ret_specs.len() {
                 return Err(format!(
@@ -341,10 +362,19 @@ impl FormalKernelAbi {
             }
         }
         let starts = &self.starts;
-        if starts.args.len() != self.arg_specs.len() || starts.rets.len() != self.ret_specs.len() {
+        if starts.args.len() != self.arg_specs.len()
+            || starts.rets.len() != self.ret_specs.len()
+            || starts.scratches.len() != self.scratch_specs.len()
+        {
             return Err("FormalKernelAbi starts must cover every buffer".into());
         }
-        if !starts.args.iter().chain(&starts.rets).all(|bytes| bytes.is_power_of_two()) {
+        if !starts
+            .args
+            .iter()
+            .chain(&starts.rets)
+            .chain(&starts.scratches)
+            .all(|bytes| bytes.is_power_of_two())
+        {
             return Err("FormalKernelAbi starts must be powers of two".into());
         }
         if self.ptx_blake3 == [0u8; 32] {
@@ -355,6 +385,7 @@ impl FormalKernelAbi {
         }
         let n_args = self.arg_specs.len() as u8;
         let n_rets = self.ret_specs.len() as u8;
+        let n_scratches = self.scratch_specs.len() as u8;
         let mut ret_written = vec![false; n_rets as usize];
         for (idx, role) in self.param_roles.iter().enumerate() {
             match *role {
@@ -371,6 +402,14 @@ impl FormalKernelAbi {
                         return Err(format!("param #{idx} ret index {r} >= {n_rets}"));
                     }
                     ret_written[r as usize] = true;
+                    if !matches!(self.scalar_rules[idx], ScalarParamRule::Any) {
+                        return Err(format!("non-scalar param #{idx} has scalar rule"));
+                    }
+                }
+                FormalParamRole::Scratch(s) => {
+                    if s >= n_scratches {
+                        return Err(format!("param #{idx} scratch index {s} >= {n_scratches}"));
+                    }
                     if !matches!(self.scalar_rules[idx], ScalarParamRule::Any) {
                         return Err(format!("non-scalar param #{idx} has scalar rule"));
                     }
@@ -751,6 +790,10 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             FormalParamRole::ScalarU64 => out.push(5),
             FormalParamRole::ScalarF32 => out.push(6),
             FormalParamRole::ScalarF64 => out.push(7),
+            FormalParamRole::Scratch(i) => {
+                out.push(8);
+                out.push(i);
+            }
         }
         match rule {
             ScalarParamRule::Any => out.push(0),
@@ -818,6 +861,14 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
         out.push(1);
         out.push(abi.zeroed_ret_indices.len() as u8);
         out.extend_from_slice(&abi.zeroed_ret_indices);
+    }
+    if !abi.scratch_specs.is_empty() {
+        out.push(2);
+        out.push(abi.scratch_specs.len() as u8);
+        for s in &abi.scratch_specs {
+            out.extend_from_slice(&s.min_align.to_le_bytes());
+        }
+        out.extend_from_slice(&abi.starts.scratches);
     }
     Ok(out)
 }
@@ -1013,6 +1064,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             5 => FormalParamRole::ScalarU64,
             6 => FormalParamRole::ScalarF32,
             7 => FormalParamRole::ScalarF64,
+            8 => FormalParamRole::Scratch(cur.read_u8()?),
             tag => return Err(format!("unknown FormalParamRole tag {tag}")),
         };
         let rule = match cur.read_u8()? {
@@ -1137,31 +1189,60 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
     }
     let args = arg_specs.iter().map(|_| cur.read_u8()).collect::<Result<_, _>>()?;
     let rets = ret_specs.iter().map(|_| cur.read_u8()).collect::<Result<_, _>>()?;
-    let starts = BufferStarts { args, rets };
+    let mut scratches_starts = Vec::new();
     let mut zeroed_ret_indices = Vec::new();
-    if cur.pos < bytes.len() {
+    let mut scratch_specs = Vec::new();
+    let mut last_ext_tag = 0u8;
+    while cur.pos < bytes.len() {
         let ext_tag = cur.read_u8()?;
-        if ext_tag != 1 {
-            return Err(format!("unknown FormalKernelAbi extension tag {ext_tag}"));
+        if ext_tag <= last_ext_tag {
+            return Err(format!(
+                "non-canonical FormalKernelAbi extension tag order ({ext_tag} after {last_ext_tag})"
+            ));
         }
-        let n_zero = usize::from(cur.read_u8()?);
-        if n_zero == 0 {
-            return Err("non-canonical empty zeroed_ret_indices extension in FormalKernelAbi".into());
-        }
-        zeroed_ret_indices.reserve(n_zero);
-        for _ in 0..n_zero {
-            zeroed_ret_indices.push(cur.read_u8()?);
+        last_ext_tag = ext_tag;
+        match ext_tag {
+            1 => {
+                let n_zero = usize::from(cur.read_u8()?);
+                if n_zero == 0 {
+                    return Err("non-canonical empty zeroed_ret_indices extension in FormalKernelAbi".into());
+                }
+                zeroed_ret_indices.reserve(n_zero);
+                for _ in 0..n_zero {
+                    zeroed_ret_indices.push(cur.read_u8()?);
+                }
+            }
+            2 => {
+                let n_scratch = usize::from(cur.read_u8()?);
+                if n_scratch == 0 {
+                    return Err("non-canonical empty scratch_specs extension in FormalKernelAbi".into());
+                }
+                scratch_specs.reserve(n_scratch);
+                for _ in 0..n_scratch {
+                    scratch_specs.push(FormalScratchSpec {
+                        min_align: cur.read_u32()?,
+                    });
+                }
+                scratches_starts.reserve(n_scratch);
+                for _ in 0..n_scratch {
+                    scratches_starts.push(cur.read_u8()?);
+                }
+            }
+            _ => return Err(format!("unknown FormalKernelAbi extension tag {ext_tag}")),
         }
     }
-    if cur.pos != bytes.len() {
-        return Err("trailing bytes in FormalKernelAbi".into());
-    }
+    let starts = BufferStarts {
+        args,
+        rets,
+        scratches: scratches_starts,
+    };
     let abi = FormalKernelAbi {
         param_roles,
         scalar_rules,
         tma_expectations,
         arg_specs,
         ret_specs,
+        scratch_specs,
         allowed_aliases,
         zeroed_ret_indices,
         required_block,
@@ -1288,6 +1369,7 @@ pub fn verify_ptx_header_matches_abi(
             }
             FormalParamRole::DeviceArg(_)
             | FormalParamRole::DeviceRet(_)
+            | FormalParamRole::Scratch(_)
             | FormalParamRole::ScalarU64 => ParsedPtxParamKind::U64,
             FormalParamRole::ScalarU32 => ParsedPtxParamKind::U32,
             FormalParamRole::ScalarF32 => ParsedPtxParamKind::F32,
@@ -1819,10 +1901,14 @@ fn eval_param(
             let spec = eval_tma_param(abi, param, rets[r as usize], target)?;
             Ok(KernelParamBinding::TmaOutput { ret_index: r, spec })
         }
+        FormalParamRole::Scratch(s) if (s as usize) < abi.scratch_specs.len() => {
+            Ok(KernelParamBinding::Scratch(s))
+        }
         FormalParamRole::DeviceArg(_)
         | FormalParamRole::DeviceRet(_)
         | FormalParamRole::TmaInput(_)
-        | FormalParamRole::TmaOutput(_) => Err(missing),
+        | FormalParamRole::TmaOutput(_)
+        | FormalParamRole::Scratch(_) => Err(missing),
         FormalParamRole::ScalarU32
         | FormalParamRole::ScalarU64
         | FormalParamRole::ScalarF32

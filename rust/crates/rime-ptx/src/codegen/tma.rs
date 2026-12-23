@@ -904,6 +904,7 @@ pub enum KernelParamBinding {
     ScalarU64(u64),
     ScalarF32Bits(u32),
     ScalarF64Bits(u64),
+    Scratch(u8),
 }
 
 const BIND_TAG_DEVICE_ARG: u8 = 0;
@@ -914,6 +915,7 @@ const BIND_TAG_SCALAR_U32: u8 = 4;
 const BIND_TAG_SCALAR_U64: u8 = 5;
 const BIND_TAG_SCALAR_F32: u8 = 6;
 const BIND_TAG_SCALAR_F64: u8 = 7;
+const BIND_TAG_SCRATCH: u8 = 8;
 
 fn encode_one_param_binding(binding: &KernelParamBinding, out: &mut Vec<u8>) {
     match *binding {
@@ -978,6 +980,10 @@ fn encode_one_param_binding(binding: &KernelParamBinding, out: &mut Vec<u8>) {
                 out.push(b[k]);
                 k += 1;
             }
+        }
+        KernelParamBinding::Scratch(idx) => {
+            out.push(BIND_TAG_SCRATCH);
+            out.push(idx);
         }
     }
 }
@@ -1074,6 +1080,12 @@ fn decode_one_param_binding(
                 KernelParamBinding::ScalarF64Bits(v)
             };
             Ok((b, end))
+        }
+        BIND_TAG_SCRATCH => {
+            if p >= bytes.len() {
+                return Err(TmaWireError::UnexpectedEof);
+            }
+            Ok((KernelParamBinding::Scratch(bytes[p]), p + 1))
         }
         other => Err(TmaWireError::UnknownBindingTag(other)),
     }

@@ -24,6 +24,10 @@ constexpr size_t kMaxAttrs = 256u;
 constexpr size_t kMaxAttrListLen = 256u;
 constexpr size_t kMaxStringBytes = 65536u;
 constexpr size_t kMaxBackendConfigBytes = 1024u * 1024u;
+constexpr size_t kMaxScratchBuffers = 64u;
+constexpr size_t kMaxLaunches = 64u;
+constexpr size_t kMaxZeroedRegions = 256u;
+constexpr uint32_t kMaxScratchAlignBytes = 256u;
 
 enum class ArchSuffix : uint8_t {
   kBase = 0,
@@ -86,12 +90,24 @@ struct OutputAlias {
   uint32_t operand_index = 0;
 };
 
+struct ScratchBufferSpec {
+  uint64_t size_bytes = 0;
+  uint32_t align_bytes = 0;
+};
+
+struct ScratchZeroRegion {
+  uint32_t scratch_index = 0;
+  uint64_t offset_bytes = 0;
+  uint64_t size_bytes = 0;
+};
+
 struct RegionPlanResponse {
   std::array<uint8_t, 32> plan_digest{};
   std::string custom_call_target;
   std::vector<std::vector<uint32_t>> operand_layouts;
   std::vector<std::vector<uint32_t>> result_layouts;
   std::vector<OutputAlias> output_aliases;
+  std::vector<ScratchBufferSpec> scratch_buffers;
   std::vector<uint8_t> backend_config;
 };
 
@@ -112,16 +128,27 @@ enum class KernelArgBindingKind : uint8_t {
   kScalarU64 = 3,
   kScalarF32Bits = 4,
   kScalarF64Bits = 5,
+  kScratch = 6,
 };
 
 struct KernelArgBinding {
   KernelArgBindingKind kind = KernelArgBindingKind::kOperand;
+  // For kOperand/kResult/kScratch: buffer index; for scalars: scalar bits/value.
   uint64_t value = 0;
+  // For kScratch: byte offset inside the scratch buffer; 0 otherwise.
+  uint64_t byte_offset = 0;
+};
+
+enum class TmaBufferKind : uint8_t {
+  kOperand = 0,
+  kResult = 1,
+  kScratch = 2,
 };
 
 struct TmaDescriptorBinding {
-  bool is_result = false;
+  TmaBufferKind buffer_kind = TmaBufferKind::kOperand;
   uint32_t buffer_index = 0;
+  uint64_t byte_offset = 0;
   uint8_t rank = 0;
   uint8_t element_byte_width = 0;
   std::vector<uint64_t> global_dims;
@@ -144,8 +171,7 @@ struct KernelMetrics {
   uint32_t frame_bytes = 0;
 };
 
-struct CompileKernelResponse {
-  std::array<uint8_t, 32> kernel_digest{};
+struct KernelLaunchSpec {
   std::string entry_symbol;
   PayloadKind payload_kind = PayloadKind::kPtx;
   std::vector<uint8_t> payload_bytes;
@@ -156,8 +182,15 @@ struct CompileKernelResponse {
   std::vector<KernelArgBinding> arg_bindings;
   std::vector<TmaDescriptorBinding> tma_descriptors;
   std::vector<uint32_t> zeroed_output_indices;
+  std::vector<ScratchZeroRegion> zeroed_scratch_regions;
   bool use_pdl = false;
   std::optional<KernelMetrics> metrics;
+};
+
+struct CompileKernelResponse {
+  std::array<uint8_t, 32> kernel_digest{};
+  std::vector<ScratchBufferSpec> scratch_buffers;
+  std::vector<KernelLaunchSpec> launches;
 };
 
 inline bool IsValidMinorToMajor(const std::vector<uint32_t>& layout) {
@@ -611,6 +644,20 @@ inline bool EncodeRegionPlanRequest(const RegionPlanRequest& req,
   return w.Finish(err);
 }
 
+inline bool ValidateScratchSpec(const ScratchBufferSpec& spec,
+                                std::string& err) {
+  if (spec.size_bytes == 0) {
+    err = "ScratchBufferSpec size_bytes must be positive";
+    return false;
+  }
+  if (spec.align_bytes == 0 || (spec.align_bytes & (spec.align_bytes - 1u)) != 0 ||
+      spec.align_bytes > kMaxScratchAlignBytes) {
+    err = "ScratchBufferSpec align_bytes must be a power of two in [1, 256]";
+    return false;
+  }
+  return true;
+}
+
 inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
                                      RegionPlanResponse& out,
                                      std::string& err) {
@@ -634,6 +681,19 @@ inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
   if (!read_layouts(out.operand_layouts)) return false;
   if (!read_layouts(out.result_layouts)) return false;
   if (!r.ReadAliases(out.output_aliases, err)) return false;
+  size_t scratch_count = 0;
+  if (!r.ReadBoundedCount(kMaxScratchBuffers, 12, scratch_count, err)) {
+    return false;
+  }
+  out.scratch_buffers.clear();
+  out.scratch_buffers.reserve(scratch_count);
+  for (size_t i = 0; i < scratch_count; ++i) {
+    ScratchBufferSpec spec;
+    if (!r.ReadU64(spec.size_bytes, err)) return false;
+    if (!r.ReadU32(spec.align_bytes, err)) return false;
+    if (!ValidateScratchSpec(spec, err)) return false;
+    out.scratch_buffers.push_back(spec);
+  }
   if (!r.ReadBytes(kMaxBackendConfigBytes, out.backend_config, err)) {
     return false;
   }
@@ -663,193 +723,283 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
   detail::Reader r(ptr, len);
   if (!r.Init("RXKR", err)) return false;
   if (!r.ReadFixed32(out.kernel_digest, err)) return false;
-  if (!r.ReadStr(out.entry_symbol, err)) return false;
-  uint8_t payload_tag = 0;
-  if (!r.ReadU8(payload_tag, err)) return false;
-  if (payload_tag == 0) {
-    out.payload_kind = PayloadKind::kPtx;
-  } else if (payload_tag == 1) {
-    out.payload_kind = PayloadKind::kCubin;
-  } else {
-    err = "unknown compiled kernel payload tag";
+
+  size_t scratch_count = 0;
+  if (!r.ReadBoundedCount(kMaxScratchBuffers, 12, scratch_count, err)) {
     return false;
   }
-  if (!r.ReadBytes(kMaxWireBytes, out.payload_bytes, err)) return false;
-  for (uint32_t& d : out.grid_dims) {
-    if (!r.ReadU32(d, err)) return false;
+  out.scratch_buffers.clear();
+  out.scratch_buffers.reserve(scratch_count);
+  for (size_t i = 0; i < scratch_count; ++i) {
+    ScratchBufferSpec spec;
+    if (!r.ReadU64(spec.size_bytes, err)) return false;
+    if (!r.ReadU32(spec.align_bytes, err)) return false;
+    if (!ValidateScratchSpec(spec, err)) return false;
+    out.scratch_buffers.push_back(spec);
   }
-  for (uint32_t& d : out.block_dims) {
-    if (!r.ReadU32(d, err)) return false;
-  }
-  for (uint32_t& d : out.cluster_dims) {
-    if (!r.ReadU32(d, err)) return false;
-  }
-  if (!r.ReadU32(out.shared_memory_bytes, err)) return false;
 
-  size_t bind_count = 0;
-  if (!r.ReadBoundedCount(kMaxTensors, 5, bind_count, err)) return false;
-  out.arg_bindings.clear();
-  out.arg_bindings.reserve(bind_count);
-  for (size_t i = 0; i < bind_count; ++i) {
-    uint8_t kind = 0;
-    if (!r.ReadU8(kind, err)) return false;
-    if (kind == 0 || kind == 1 || kind == 2 || kind == 4) {
-      uint32_t v32 = 0;
-      if (!r.ReadU32(v32, err)) return false;
-      out.arg_bindings.push_back(
-          {static_cast<KernelArgBindingKind>(kind), static_cast<uint64_t>(v32)});
-    } else if (kind == 3 || kind == 5) {
-      uint64_t v64 = 0;
-      if (!r.ReadU64(v64, err)) return false;
-      out.arg_bindings.push_back({static_cast<KernelArgBindingKind>(kind), v64});
+  size_t launch_count = 0;
+  if (!r.ReadBoundedCount(kMaxLaunches, 64, launch_count, err)) return false;
+  if (launch_count == 0) {
+    err = "CompileKernelResponse launches must be non-empty";
+    return false;
+  }
+  out.launches.clear();
+  out.launches.reserve(launch_count);
+  for (size_t li = 0; li < launch_count; ++li) {
+    KernelLaunchSpec launch;
+    if (!r.ReadStr(launch.entry_symbol, err)) return false;
+    uint8_t payload_tag = 0;
+    if (!r.ReadU8(payload_tag, err)) return false;
+    if (payload_tag == 0) {
+      launch.payload_kind = PayloadKind::kPtx;
+    } else if (payload_tag == 1) {
+      launch.payload_kind = PayloadKind::kCubin;
     } else {
-      err = "unknown KernelArgBinding tag";
+      err = "unknown compiled kernel payload tag";
       return false;
     }
-  }
+    if (!r.ReadBytes(kMaxWireBytes, launch.payload_bytes, err)) return false;
+    for (uint32_t& d : launch.grid_dims) {
+      if (!r.ReadU32(d, err)) return false;
+    }
+    for (uint32_t& d : launch.block_dims) {
+      if (!r.ReadU32(d, err)) return false;
+    }
+    for (uint32_t& d : launch.cluster_dims) {
+      if (!r.ReadU32(d, err)) return false;
+    }
+    if (!r.ReadU32(launch.shared_memory_bytes, err)) return false;
 
-  size_t tma_count = 0;
-  if (!r.ReadBoundedCount(kMaxTensors, 27, tma_count, err)) return false;
-  out.tma_descriptors.clear();
-  out.tma_descriptors.reserve(tma_count);
-  for (size_t i = 0; i < tma_count; ++i) {
-    TmaDescriptorBinding desc;
-    if (!r.ReadBool(desc.is_result, err)) return false;
-    if (!r.ReadU32(desc.buffer_index, err)) return false;
-    if (!r.ReadU8(desc.rank, err)) return false;
-    if (!r.ReadU8(desc.element_byte_width, err)) return false;
-    if (desc.rank < 1 || desc.rank > 5) {
-      err = "TMA rank outside [1, 5]";
-      return false;
-    }
-    if (desc.element_byte_width != 1 && desc.element_byte_width != 2 &&
-        desc.element_byte_width != 4 && desc.element_byte_width != 8) {
-      err = "TMA element_byte_width not in {1, 2, 4, 8}";
-      return false;
-    }
-    desc.global_dims.resize(desc.rank);
-    for (uint8_t d = 0; d < desc.rank; ++d) {
-      if (!r.ReadU64(desc.global_dims[d], err)) return false;
-      if (desc.global_dims[d] == 0 || desc.global_dims[d] > (uint64_t{1} << 32)) {
-        err = "TMA global_dim outside [1, 2^32]";
+    size_t bind_count = 0;
+    if (!r.ReadBoundedCount(kMaxTensors, 5, bind_count, err)) return false;
+    launch.arg_bindings.reserve(bind_count);
+    for (size_t i = 0; i < bind_count; ++i) {
+      uint8_t kind = 0;
+      if (!r.ReadU8(kind, err)) return false;
+      if (kind == 0 || kind == 1 || kind == 2 || kind == 4) {
+        uint32_t v32 = 0;
+        if (!r.ReadU32(v32, err)) return false;
+        launch.arg_bindings.push_back(
+            {static_cast<KernelArgBindingKind>(kind), static_cast<uint64_t>(v32), 0});
+      } else if (kind == 3 || kind == 5) {
+        uint64_t v64 = 0;
+        if (!r.ReadU64(v64, err)) return false;
+        launch.arg_bindings.push_back(
+            {static_cast<KernelArgBindingKind>(kind), v64, 0});
+      } else if (kind == 6) {
+        uint32_t sidx = 0;
+        uint64_t boff = 0;
+        if (!r.ReadU32(sidx, err)) return false;
+        if (!r.ReadU64(boff, err)) return false;
+        if (sidx >= out.scratch_buffers.size() ||
+            boff >= out.scratch_buffers[sidx].size_bytes) {
+          err = "KernelArgBinding::kScratch out of range";
+          return false;
+        }
+        launch.arg_bindings.push_back(
+            {KernelArgBindingKind::kScratch, static_cast<uint64_t>(sidx), boff});
+      } else {
+        err = "unknown KernelArgBinding tag";
         return false;
       }
     }
-    desc.global_strides.resize(desc.rank - 1);
-    for (uint8_t d = 0; d + 1 < desc.rank; ++d) {
-      if (!r.ReadU64(desc.global_strides[d], err)) return false;
-      if (desc.global_strides[d] == 0 || (desc.global_strides[d] % 16) != 0 ||
-          desc.global_strides[d] >= (uint64_t{1} << 40)) {
-        err = "TMA global_stride must be nonzero 16B-aligned < 2^40";
+
+    size_t tma_count = 0;
+    if (!r.ReadBoundedCount(kMaxTensors, 35, tma_count, err)) return false;
+    launch.tma_descriptors.reserve(tma_count);
+    for (size_t i = 0; i < tma_count; ++i) {
+      TmaDescriptorBinding desc;
+      uint8_t bk = 0;
+      if (!r.ReadU8(bk, err)) return false;
+      if (bk > 2) {
+        err = "unknown TmaBufferKind tag";
         return false;
       }
-      if (d > 0 && (desc.global_strides[d] % desc.global_strides[d - 1]) != 0) {
-        err = "TMA global_stride must be a multiple of previous stride";
-        return false;
-      }
-      if (desc.global_strides[d] < desc.global_dims[d]) {
-        err = "TMA global_stride must be >= global_dim";
-        return false;
-      }
-    }
-    desc.box_dims.resize(desc.rank);
-    for (uint8_t d = 0; d < desc.rank; ++d) {
-      if (!r.ReadU32(desc.box_dims[d], err)) return false;
-      if (desc.box_dims[d] == 0 || desc.box_dims[d] > 256) {
-        err = "TMA box_dim outside [1, 256]";
-        return false;
-      }
-    }
-    desc.element_strides.resize(desc.rank);
-    for (uint8_t d = 0; d < desc.rank; ++d) {
-      if (!r.ReadU32(desc.element_strides[d], err)) return false;
-      if (desc.element_strides[d] == 0 || desc.element_strides[d] > 8) {
-        err = "TMA element_stride outside [1, 8]";
-        return false;
-      }
-    }
-    if (desc.element_strides[0] != 1) {
-      err = "TMA element_strides[0] must be 1";
-      return false;
-    }
-    if (!r.ReadU8(desc.interleave, err)) return false;
-    if (!r.ReadU8(desc.swizzle, err)) return false;
-    if (!r.ReadU8(desc.l2_promotion, err)) return false;
-    if (!r.ReadU8(desc.float_oob_fill, err)) return false;
-    if (desc.interleave > 2 || (desc.interleave != 0 && desc.rank < 3) ||
-        desc.swizzle > 3 || desc.l2_promotion > 3 || desc.float_oob_fill > 1) {
-      err = "invalid TMA descriptor enum field";
-      return false;
-    }
-    if (desc.interleave == 2) {
-      for (uint64_t s : desc.global_strides) {
-        if ((s % 32) != 0) {
-          err = "TMA 32B interleave requires 32B-aligned global_strides";
+      desc.buffer_kind = static_cast<TmaBufferKind>(bk);
+      if (!r.ReadU32(desc.buffer_index, err)) return false;
+      if (!r.ReadU64(desc.byte_offset, err)) return false;
+      if (desc.buffer_kind != TmaBufferKind::kScratch) {
+        if (desc.byte_offset != 0) {
+          err = "TMA byte_offset must be 0 for operand/result";
+          return false;
+        }
+      } else {
+        if ((desc.byte_offset % 16) != 0 ||
+            desc.buffer_index >= out.scratch_buffers.size() ||
+            desc.byte_offset >= out.scratch_buffers[desc.buffer_index].size_bytes) {
+          err = "TMA scratch buffer_index/byte_offset invalid";
           return false;
         }
       }
-      if (desc.swizzle != 1) {
-        err = "TMA 32B interleave requires 32B swizzle";
+      if (!r.ReadU8(desc.rank, err)) return false;
+      if (!r.ReadU8(desc.element_byte_width, err)) return false;
+      if (desc.rank < 1 || desc.rank > 5) {
+        err = "TMA rank outside [1, 5]";
         return false;
       }
-    } else if (desc.interleave == 0) {
-      const uint32_t inner_box_bytes =
-          desc.box_dims[0] * static_cast<uint32_t>(desc.element_byte_width);
-      if ((inner_box_bytes % 16) != 0) {
-        err = "TMA box_dims[0]*element_byte_width must be 16B-aligned";
+      if (desc.element_byte_width != 1 && desc.element_byte_width != 2 &&
+          desc.element_byte_width != 4 && desc.element_byte_width != 8) {
+        err = "TMA element_byte_width not in {1, 2, 4, 8}";
         return false;
       }
-      if ((desc.swizzle == 1 && inner_box_bytes > 32) ||
-          (desc.swizzle == 2 && inner_box_bytes > 64) ||
-          (desc.swizzle == 3 && inner_box_bytes > 128)) {
-        err = "TMA inner box bytes exceed swizzle cap";
+      desc.global_dims.resize(desc.rank);
+      for (uint8_t d = 0; d < desc.rank; ++d) {
+        if (!r.ReadU64(desc.global_dims[d], err)) return false;
+        if (desc.global_dims[d] == 0 || desc.global_dims[d] > (uint64_t{1} << 32)) {
+          err = "TMA global_dim outside [1, 2^32]";
+          return false;
+        }
+      }
+      desc.global_strides.resize(desc.rank - 1);
+      for (uint8_t d = 0; d + 1 < desc.rank; ++d) {
+        if (!r.ReadU64(desc.global_strides[d], err)) return false;
+        if (desc.global_strides[d] == 0 || (desc.global_strides[d] % 16) != 0 ||
+            desc.global_strides[d] >= (uint64_t{1} << 40)) {
+          err = "TMA global_stride must be nonzero 16B-aligned < 2^40";
+          return false;
+        }
+        if (d > 0 && (desc.global_strides[d] % desc.global_strides[d - 1]) != 0) {
+          err = "TMA global_stride must be a multiple of previous stride";
+          return false;
+        }
+        if (desc.global_strides[d] < desc.global_dims[d]) {
+          err = "TMA global_stride must be >= global_dim";
+          return false;
+        }
+      }
+      desc.box_dims.resize(desc.rank);
+      for (uint8_t d = 0; d < desc.rank; ++d) {
+        if (!r.ReadU32(desc.box_dims[d], err)) return false;
+        if (desc.box_dims[d] == 0 || desc.box_dims[d] > 256) {
+          err = "TMA box_dim outside [1, 256]";
+          return false;
+        }
+      }
+      desc.element_strides.resize(desc.rank);
+      for (uint8_t d = 0; d < desc.rank; ++d) {
+        if (!r.ReadU32(desc.element_strides[d], err)) return false;
+        if (desc.element_strides[d] == 0 || desc.element_strides[d] > 8) {
+          err = "TMA element_stride outside [1, 8]";
+          return false;
+        }
+      }
+      if (desc.element_strides[0] != 1) {
+        err = "TMA element_strides[0] must be 1";
         return false;
       }
+      if (!r.ReadU8(desc.interleave, err)) return false;
+      if (!r.ReadU8(desc.swizzle, err)) return false;
+      if (!r.ReadU8(desc.l2_promotion, err)) return false;
+      if (!r.ReadU8(desc.float_oob_fill, err)) return false;
+      if (desc.interleave > 2 || (desc.interleave != 0 && desc.rank < 3) ||
+          desc.swizzle > 3 || desc.l2_promotion > 3 || desc.float_oob_fill > 1) {
+        err = "invalid TMA descriptor enum field";
+        return false;
+      }
+      if (desc.interleave == 2) {
+        for (uint64_t s : desc.global_strides) {
+          if ((s % 32) != 0) {
+            err = "TMA 32B interleave requires 32B-aligned global_strides";
+            return false;
+          }
+        }
+        if (desc.swizzle != 1) {
+          err = "TMA 32B interleave requires 32B swizzle";
+          return false;
+        }
+      } else if (desc.interleave == 0) {
+        const uint32_t inner_box_bytes =
+            desc.box_dims[0] * static_cast<uint32_t>(desc.element_byte_width);
+        if ((inner_box_bytes % 16) != 0) {
+          err = "TMA box_dims[0]*element_byte_width must be 16B-aligned";
+          return false;
+        }
+        if ((desc.swizzle == 1 && inner_box_bytes > 32) ||
+            (desc.swizzle == 2 && inner_box_bytes > 64) ||
+            (desc.swizzle == 3 && inner_box_bytes > 128)) {
+          err = "TMA inner box bytes exceed swizzle cap";
+          return false;
+        }
+      }
+      bool bound = false;
+      for (const auto& b : launch.arg_bindings) {
+        if ((desc.buffer_kind == TmaBufferKind::kOperand &&
+             b.kind == KernelArgBindingKind::kOperand &&
+             b.value == desc.buffer_index) ||
+            (desc.buffer_kind == TmaBufferKind::kResult &&
+             b.kind == KernelArgBindingKind::kResult &&
+             b.value == desc.buffer_index) ||
+            (desc.buffer_kind == TmaBufferKind::kScratch &&
+             b.kind == KernelArgBindingKind::kScratch &&
+             b.value == desc.buffer_index &&
+             b.byte_offset == desc.byte_offset)) {
+          bound = true;
+          break;
+        }
+      }
+      if (!bound) {
+        err = "TMA descriptor does not match any arg_binding";
+        return false;
+      }
+      for (const auto& prev : launch.tma_descriptors) {
+        if (prev.buffer_kind == desc.buffer_kind &&
+            prev.buffer_index == desc.buffer_index &&
+            prev.byte_offset == desc.byte_offset) {
+          err = "duplicate TMA descriptor for same buffer";
+          return false;
+        }
+      }
+      launch.tma_descriptors.push_back(std::move(desc));
     }
-    bool bound = false;
-    for (const auto& b : out.arg_bindings) {
-      if ((!desc.is_result && b.kind == KernelArgBindingKind::kOperand &&
-           b.value == desc.buffer_index) ||
-          (desc.is_result && b.kind == KernelArgBindingKind::kResult &&
-           b.value == desc.buffer_index)) {
-        bound = true;
-        break;
+
+    size_t zero_count = 0;
+    if (!r.ReadBoundedCount(kMaxTensors, 4, zero_count, err)) return false;
+    launch.zeroed_output_indices.reserve(zero_count);
+    for (size_t i = 0; i < zero_count; ++i) {
+      uint32_t idx = 0;
+      if (!r.ReadU32(idx, err)) return false;
+      for (uint32_t prev : launch.zeroed_output_indices) {
+        if (prev == idx) {
+          err = "duplicate zeroed_output_index in launch";
+          return false;
+        }
       }
+      launch.zeroed_output_indices.push_back(idx);
     }
-    if (!bound) {
-      err = "TMA descriptor does not match any arg_binding";
+
+    size_t zero_scratch_count = 0;
+    if (!r.ReadBoundedCount(kMaxZeroedRegions, 20, zero_scratch_count, err)) {
       return false;
     }
-    for (const auto& prev : out.tma_descriptors) {
-      if (prev.is_result == desc.is_result &&
-          prev.buffer_index == desc.buffer_index) {
-        err = "duplicate TMA descriptor for same buffer";
+    launch.zeroed_scratch_regions.reserve(zero_scratch_count);
+    for (size_t i = 0; i < zero_scratch_count; ++i) {
+      ScratchZeroRegion zr;
+      if (!r.ReadU32(zr.scratch_index, err)) return false;
+      if (!r.ReadU64(zr.offset_bytes, err)) return false;
+      if (!r.ReadU64(zr.size_bytes, err)) return false;
+      if (zr.scratch_index >= out.scratch_buffers.size() || zr.size_bytes == 0 ||
+          zr.offset_bytes > out.scratch_buffers[zr.scratch_index].size_bytes ||
+          zr.size_bytes >
+              out.scratch_buffers[zr.scratch_index].size_bytes - zr.offset_bytes) {
+        err = "ScratchZeroRegion out of bounds";
         return false;
       }
+      launch.zeroed_scratch_regions.push_back(zr);
     }
-    out.tma_descriptors.push_back(std::move(desc));
-  }
 
-  size_t zero_count = 0;
-  if (!r.ReadBoundedCount(kMaxTensors, 4, zero_count, err)) return false;
-  out.zeroed_output_indices.clear();
-  out.zeroed_output_indices.reserve(zero_count);
-  for (size_t i = 0; i < zero_count; ++i) {
-    uint32_t idx = 0;
-    if (!r.ReadU32(idx, err)) return false;
-    out.zeroed_output_indices.push_back(idx);
-  }
-
-  if (!r.ReadBool(out.use_pdl, err)) return false;
-  bool has_metrics = false;
-  if (!r.ReadBool(has_metrics, err)) return false;
-  if (has_metrics) {
-    KernelMetrics m;
-    if (!r.ReadU32(m.registers, err)) return false;
-    if (!r.ReadU32(m.frame_bytes, err)) return false;
-    out.metrics = m;
-  } else {
-    out.metrics = std::nullopt;
+    if (!r.ReadBool(launch.use_pdl, err)) return false;
+    bool has_metrics = false;
+    if (!r.ReadBool(has_metrics, err)) return false;
+    if (has_metrics) {
+      KernelMetrics m;
+      if (!r.ReadU32(m.registers, err)) return false;
+      if (!r.ReadU32(m.frame_bytes, err)) return false;
+      launch.metrics = m;
+    } else {
+      launch.metrics = std::nullopt;
+    }
+    out.launches.push_back(std::move(launch));
   }
   return r.Finish(err);
 }

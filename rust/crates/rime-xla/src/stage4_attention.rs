@@ -952,6 +952,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
+        assert_eq!(compiled.launches.len(), 1);
+        let compiled = &compiled.launches[0];
         assert_eq!(compiled.grid_dims, [4, 4, 1]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
         assert_eq!(compiled.arg_bindings[9], KernelArgBinding::ScalarU32(0));
@@ -991,8 +993,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(mcompiled.grid_dims, [16, 1, 1]);
-        assert!(mcompiled.use_pdl);
+        assert_eq!(mcompiled.launches.len(), 1);
+        assert_eq!(mcompiled.launches[0].grid_dims, [16, 1, 1]);
+        assert!(mcompiled.launches[0].use_pdl);
     }
 
     #[test]
@@ -1057,8 +1060,9 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(compiled.grid_dims, [32, 2, 8]);
-        assert!(compiled.entry_symbol.contains("rime_attn_qsa_bwd"));
+        assert_eq!(compiled.launches.len(), 1);
+        assert_eq!(compiled.launches[0].grid_dims, [32, 2, 8]);
+        assert!(compiled.launches[0].entry_symbol.contains("rime_attn_qsa_bwd"));
 
         // Dropping any required alias at compile time must be rejected.
         assert!(
@@ -1196,9 +1200,10 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(tc_compiled.shared_memory_bytes, 123_904);
-        assert_eq!(tc_compiled.grid_dims, [4, 1, 1]);
-        assert!(tc_compiled.use_pdl);
+        assert_eq!(tc_compiled.launches.len(), 1);
+        assert_eq!(tc_compiled.launches[0].shared_memory_bytes, 123_904);
+        assert_eq!(tc_compiled.launches[0].grid_dims, [4, 1, 1]);
+        assert!(tc_compiled.launches[0].use_pdl);
 
         // 2. Reject dead `requested_splits` and `seq_kv` attributes on `rime.attention_decode_direct`,
         //    and enforce per-kind wire invariants on mutated `RXA4` blobs.
@@ -1285,7 +1290,8 @@ mod tests {
                 scratch_dir: None,
             })
             .unwrap();
-            assert_eq!(qsa_compiled.grid_dims, expect_grid);
+            assert_eq!(qsa_compiled.launches.len(), 1);
+            assert_eq!(qsa_compiled.launches[0].grid_dims, expect_grid);
         }
 
         // 4. DecodeMerge canonical placeholder checks.
