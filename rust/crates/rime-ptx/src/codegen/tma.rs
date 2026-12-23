@@ -1506,6 +1506,9 @@ pub(crate) enum TileRows<'a> {
     Heads { row: &'a str, bh: &'a str },
     /// `[B, S, H, D]`: rows from token `row` on of head `head` of batch row `batch` (coordinates `{col, head, row, batch}`).
     Tokens { head: &'a str, row: &'a str, batch: &'a str },
+    /// `[H, P, S, D]`, a pool of pages head-major: rows from key `row` on of page `page` of head `head` (coordinates
+    /// `{col, row, page, head}`).
+    Pages { row: &'a str, page: &'a str, head: &'a str },
 }
 
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor` loads covering `inner_elems` elements across `rows` rows at `at`,
@@ -1535,7 +1538,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
     let outer_subtiles = rows.checked_div(outer_box).unwrap_or(1).max(1);
     let outer_tile_bytes = outer_box * atom_bytes;
     let row_reg = match at {
-        TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } => row,
+        TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } | TileRows::Pages { row, .. } => row,
     };
     for atom in 0..num_atoms {
         let col_off = atom * atom_elems;
@@ -1566,6 +1569,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
             let (rank, coords) = match at {
                 TileRows::Heads { bh, .. } => (3, format!("{col_expr}, {row_expr}, {bh}")),
                 TileRows::Tokens { head, batch, .. } => (4, format!("{col_expr}, {head}, {row_expr}, {batch}")),
+                TileRows::Pages { page, head, .. } => (4, format!("{col_expr}, {row_expr}, {page}, {head}")),
             };
             body.push(format!(
                 "@%p_w0 cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar_expr}];"

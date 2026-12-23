@@ -2076,6 +2076,44 @@ mod tests {
         assert_eq!(wy_compiled.grid_dims, [4, 4, 1]);
         assert!(wy_compiled.use_pdl);
 
+        // Both phases over 101 tokens, a chunk of 64 and a tail of 37: two chunks of states and of their
+        // adjoints, planned and compiled through the ABI (row 19716).
+        let tailed = |tensors: &[TensorDesc]| -> Vec<TensorDesc> {
+            tensors
+                .iter()
+                .map(|each| {
+                    let dims = match each.dims.as_slice() {
+                        [bh, 256, rest @ ..] => [&[*bh, 101][..], rest].concat(),
+                        [bh, 4, rest @ ..] => [&[*bh, 2][..], rest].concat(),
+                        dims => dims.to_vec(),
+                    };
+                    tensor(each.dtype, &dims)
+                })
+                .collect()
+        };
+        let dqdh_tail = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
+            composite_version: 1,
+            target: b300,
+            operands: tailed(&dqdh_vb64_req.operands),
+            results: tailed(&dqdh_vb64_req.results),
+            attrs: dqdh_vb64_req.attrs[..4].to_vec(),
+            has_inplace_accumulator: true,
+        };
+        let wy_tail = RegionPlanRequest {
+            operands: tailed(&wy_req.operands),
+            results: tailed(&wy_req.results),
+            ..wy_req.clone()
+        };
+        // The dq/dh walk a program a sequence (its chunks in turn); the WY/key backward a program a chunk (x) of a
+        // sequence (y): 101 tokens two chunks.
+        for (req, grid) in [(&dqdh_tail, [4, 1, 1]), (&wy_tail, [2, 4, 1])] {
+            let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+                panic!("expected {} over a tail accepted", req.composite_name);
+            };
+            assert_eq!(compile_planned(req, &plan).grid_dims, grid, "{}", req.composite_name);
+        }
+
         // 3. Reject dead attrs (`has_state_in` on step_pool, `has_state_out` on chunk_bwd_wy_key),
         //    invalid typed encodes (including non-zero chunk/value_block on non-chunk kinds),
         //    and malformed raw RXR4 wire bytes independently.

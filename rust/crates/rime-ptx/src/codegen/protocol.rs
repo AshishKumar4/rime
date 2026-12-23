@@ -223,7 +223,8 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         | DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
             Some((arg_dim(arg, dim), div.into()))
         }
-        DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
+        DimConstraint::MulDivArgDim { arg, dim, mul, div }
+        | DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
             Some((arg_dim(arg, dim), u64::from(div).div_ceil(mul.into())))
         }
         DimConstraint::EqRetDim { ret, dim } => Some((
@@ -401,6 +402,9 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
                 }
                 (DimConstraint::MulDivArgDim { mul, div, .. }, Some(Some(v))) => {
                     v * u64::from(mul) / u64::from(div)
+                }
+                (DimConstraint::CeilDivMulArgDim { div, mul, .. }, Some(Some(v))) => {
+                    v.div_ceil(div.into()) * u64::from(mul)
                 }
                 (DimConstraint::LogicalDivArgDim { arg, dim, div }, Some(Some(v))) => {
                     v * pack_of(abi, arg_dim(arg, dim)) / u64::from(div)

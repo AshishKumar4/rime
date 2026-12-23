@@ -362,6 +362,30 @@ impl Numbers {
                 })?;
                 results.registers.push((w, *dst, mask, vals));
             }
+            PtxInst::AtomGlobalAddU32 { dst, addr, src, .. } => {
+                let vals = row(&mut |lane| {
+                    let add = known(lane, src)?;
+                    let Some(at) = self.global(machine, (c, w, lane), addr, 4)? else { return Ok(0) };
+                    let was = little(at);
+                    at.copy_from_slice(&semantics::int_add(32, was, add).to_le_bytes()[..4]);
+                    Ok(was)
+                })?;
+                results.registers.push((w, *dst, mask, vals));
+            }
+            PtxInst::LoadAcquireU32 { dst, addr } => {
+                let vals = row(&mut |lane| {
+                    let Some(from) = self.global(machine, (c, w, lane), addr, 4)? else { return Ok(0) };
+                    Ok(little(from))
+                })?;
+                results.registers.push((w, *dst, mask, vals));
+            }
+            PtxInst::StoreReleaseU32 { addr, src } => {
+                for lane in lanes(mask) {
+                    let val = known(lane, src)?;
+                    let Some(to) = self.global(machine, (c, w, lane), addr, 4)? else { continue };
+                    to.copy_from_slice(&val.to_le_bytes()[..4]);
+                }
+            }
             PtxInst::AtomSharedAddU32 { dst, addr, src } => {
                 let mut sums = BTreeMap::new();
                 let vals = row(&mut |lane| {
