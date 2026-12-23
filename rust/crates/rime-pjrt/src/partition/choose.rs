@@ -19,7 +19,7 @@ use rime_facts::catalog::{TargetSpec, target_for_sm};
 use rime_xla::wire::DeviceTarget;
 
 use super::pbqp::Choices;
-use super::rules::{Dims, Role, Rule, rule};
+use super::rules::{Dims, Floats, Role, Rule, rule, shares};
 use crate::Error;
 use crate::exchange::reduced_as;
 use crate::flat::{constants, turns};
@@ -213,7 +213,7 @@ impl Layout {
                 None => {}
             }
         }
-        let reader = Reader { program, grid, fixed: constants(program) };
+        let reader = Reader { program, grid, fixed: constants(program), floats: Floats::of(program) };
         reader.body(&mut layout, main.body, &BTreeSet::new(), 1.0)?;
         for (nth, (sharding, value)) in main.results.iter().zip(&body.results).enumerate() {
             let to = layout.another(program.values[*value].clone(), &BTreeSet::new(), 1.0);
@@ -615,6 +615,7 @@ struct Reader<'p> {
     program: &'p Program,
     grid: &'p Grid,
     fixed: HashMap<Value, i128>,
+    floats: Floats,
 }
 
 impl Reader<'_> {
@@ -697,7 +698,8 @@ impl Reader<'_> {
         let program = self.program;
         let values = node.operands.iter().chain(&node.results);
         let tensors = values.map(|value| layout.class(program, *value, barred, times)).collect();
-        let rule = rule(program, node);
+        let mut rule = rule(program, node);
+        rule.shares = shares(program, node, &rule.by, &self.floats);
         let products = match &node.op {
             Op::Dot(dot) => products(dot, &program.values[node.operands[0]], &program.values[node.results[0]]),
             _ => 0.0,
