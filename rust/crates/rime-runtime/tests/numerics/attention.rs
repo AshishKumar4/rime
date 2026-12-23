@@ -3,7 +3,8 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, Rounds, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
+    AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages, QsaAttentionSpec,
+    Rounds, Sinks, derive_decode_forward_plan, emit_attention_ptx, emit_decode_merge_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -127,6 +128,8 @@ fn attention(
         gqa_ratio: 1,
         swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, HEAD_DIM as u32),
         surface: Default::default(),
+        kv_splits: 1,
+        packed_heads: 1,
     })
     .unwrap()
 }
@@ -274,7 +277,18 @@ fn decoding_is_attention_whole_and_in_parts() {
     let whole = run(whole, &args, (BufferDType::Bf16, &[1, 1, heads, HEAD_DIM]), &[1, heads, 1], &scalars);
     let parts = emit_flash_decode_split_kv_ptx(spec(AttentionScheduleKind::DecodeSplitKv, 3)).unwrap();
     let parts = run(parts, &args, (BufferDType::F32, &[heads, 1, 3, HEAD_DIM]), &[heads, 1, 3], &scalars);
-    let merge = emit_flash_decode_merge_ptx(spec(AttentionScheduleKind::DecodeMerge, 3)).unwrap();
+    let merge = emit_decode_merge_ptx(DecodeMergeSpec {
+        target_sm,
+        io_dtype: ReductionIoDType::Bf16,
+        splits: 3,
+        value_dim: HEAD_DIM as u32,
+        heads: heads as u32,
+        sinks: None,
+        carried: None,
+        accurate: false,
+        uses_pdl: false,
+    })
+    .unwrap();
     let merged = run(merge, &parts.each_ref(), (BufferDType::Bf16, &[heads, 1, HEAD_DIM]), &[heads, 1], &[]);
     for (what, [output, sums]) in [("whole", whole), ("in parts", merged)] {
         assert_near(what, &values(&mut stream, &output), &expected, 0.01);
@@ -650,6 +664,8 @@ fn surface_kernel(
         gqa_ratio: (call.heads / call.kv_heads) as u32,
         swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, call.width as u32),
         surface: AttentionSurface { heads: call.heads as u32, ..surface },
+        kv_splits: 1,
+        packed_heads: 1,
     })
     .unwrap()
 }
@@ -908,7 +924,8 @@ fn attention_takes_its_whole_surface() {
         let surface = AttentionSurface {
             layout,
             spans: Some(spans_form),
-            initial: if bshd { sinks_here.then_some(InitialState::Sinks { per_query: false }) } else { Some(InitialState::Carried { values: true }) },
+            sinks: (bshd && sinks_here).then_some(Sinks::Head),
+            carried: (!bshd).then_some(Carried { values: true }),
             values_in_key,
             accurate: !bshd,
             bias: Some(bias.bias),
@@ -1012,3 +1029,281 @@ fn attention_takes_its_whole_surface() {
         }
     }
 }
+
+/// A server's decode on the forward, over each cache it keeps: two batch rows of 16 query heads over 2 of keys (a tile
+/// packs a key head's 8), each row its own number of keys. Its own rows, causal; rows the batch rows choose, three
+/// queries each with sinks of each query and a carried state, split and merged; head-major pages of 64 keys with spans
+/// and sinks of each head; pages of 16 keys split; pages of one key that it gathers, the values the keys' leading half.
+#[test]
+fn decoding_reads_every_cache_on_the_forward() {
+    const B: usize = 2;
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const CAP: usize = 192;
+    #[derive(Clone, Copy)]
+    struct Case {
+        what: &'static str,
+        queries: usize,
+        pages: Option<Pages>,
+        sources: bool,
+        kv_lens: [i32; B],
+        causal: bool,
+        spans: bool,
+        sinks: Option<Sinks>,
+        carried: Option<Carried>,
+        splits: u32,
+        values_in_key: bool,
+    }
+    let base = Case {
+        what: "",
+        queries: 1,
+        pages: None,
+        sources: false,
+        kv_lens: [190, 37],
+        causal: false,
+        spans: false,
+        sinks: None,
+        carried: None,
+        splits: 1,
+        values_in_key: false,
+    };
+    let cases = [
+        Case { what: "own rows", causal: true, ..base },
+        Case {
+            what: "chosen rows, split",
+            queries: 3,
+            sources: true,
+            kv_lens: [150, 100],
+            causal: true,
+            sinks: Some(Sinks::Query),
+            carried: Some(Carried { values: true }),
+            splits: 3,
+            ..base
+        },
+        Case {
+            what: "pages of 64",
+            pages: Some(Pages { size: 64, head_major: true }),
+            kv_lens: [190, 64],
+            spans: true,
+            sinks: Some(Sinks::Head),
+            ..base
+        },
+        Case { what: "pages of 16, split", queries: 2, pages: Some(Pages { size: 16, head_major: false }), kv_lens: [100, 192], causal: true, splits: 2, ..base },
+        Case { what: "pages of 1", pages: Some(Pages { size: 1, head_major: true }), kv_lens: [37, 190], values_in_key: true, ..base },
+    ];
+    let (gpu, mut stream, target_sm) = device();
+    let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
+    let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap();
+    for case in cases {
+        let (t, d) = (case.queries, HEAD_DIM);
+        let dv = if case.values_in_key { d / 2 } else { d };
+        let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
+        let q = filled(B * t * HQ * d, 3);
+        let (k, v) = (filled(B * CAP * HKV * d, 7), filled(B * CAP * HKV * dv, 11));
+        // Each query's keys: its row's, past its spans' start (and to their end), up to its place among them.
+        let kv_lens = case.kv_lens;
+        let starts: Vec<i32> = (0..B * t).map(|at| (at * 5 % 9) as i32).collect();
+        let ends: Vec<i32> = (0..B * t).map(|at| kv_lens[at / t] - (at % 3) as i32).collect();
+        let (first, last) = (starts.clone(), ends.clone());
+        let sees = move |row: usize, query: usize, key: usize| {
+            let len = kv_lens[row] as usize;
+            key < len
+                && (!case.causal || key + t <= len + query)
+                && (!case.spans || (first[row * t + query] as usize..last[row * t + query] as usize).contains(&key))
+        };
+        // Sinks of each head or query and a carried state (natural logits), as one start: a sink joins as one more key.
+        let sink_of = |row: usize, head: usize, query: usize| match case.sinks {
+            Some(Sinks::Head) => Some(head as f64 * 0.25 - 1.5),
+            Some(Sinks::Query) => Some(((row * 7 + query * 3 + head) % 11) as f64 * 0.25 - 1.0),
+            None => None,
+        };
+        let carried_of = |row: usize, head: usize, query: usize| {
+            let m = ((row + head + query) % 5) as f64 * 0.5 - 1.0;
+            let l = 1.0 + ((row * 3 + head + query) % 4) as f64;
+            let acc: Vec<f64> = (0..dv).map(|col| ((row + head * 3 + query + col) % 13) as f64 * 0.125 - 0.75).collect();
+            (m, l, acc)
+        };
+        let initial = |row: usize, head: usize, query: usize| -> Start {
+            let carried = case.carried.map(|_| carried_of(row, head, query));
+            match (carried, sink_of(row, head, query)) {
+                (None, None) => None,
+                (Some(start), None) => Some(start),
+                (None, Some(s)) => Some((s, 1.0, vec![0.0; dv])),
+                (Some((m, l, acc)), Some(s)) => {
+                    let peak = m.max(s);
+                    let alpha = (m - peak).exp();
+                    Some((peak, l * alpha + (s - peak).exp(), acc.iter().map(|a| a * alpha).collect()))
+                }
+            }
+        };
+        let (k_wide, v_wide) = (wide(&k), wide(&v));
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &initial,
+            values: if case.values_in_key { &k_wide } else { &v_wide },
+            value_heads_width: if case.values_in_key { d } else { dv },
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: None,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (_, out, sums) = reference.forward(&wide(&q), &k_wide);
+
+        // The cache as the call lays it: its rows, rows the batch rows choose (row 1 nobody's), or pages, a spare among them.
+        let laid_pool = |logical: &[f32], width: usize| -> (Vec<f32>, Vec<usize>, Option<Vec<i32>>) {
+            let at = |row: usize, key: usize, head: usize| ((row * CAP + key) * HKV + head) * width;
+            match (case.pages, case.sources) {
+                (Some(pages), _) => {
+                    let (size, per_row) = (pages.size as usize, CAP / pages.size as usize);
+                    let pool = B * per_row + 1;
+                    let table: Vec<i32> = (0..B * per_row).map(|j| ((j * 7 + 3) % pool) as i32).collect();
+                    let mut laid = filled(pool * size * HKV * width, 13);
+                    for (row, key, head) in iproduct(B, CAP, HKV) {
+                        let (page, within) = (table[row * per_row + key / size] as usize, key % size);
+                        let to = if pages.head_major { ((head * pool + page) * size + within) * width } else { ((page * size + within) * HKV + head) * width };
+                        laid[to..to + width].copy_from_slice(&logical[at(row, key, head)..at(row, key, head) + width]);
+                    }
+                    let dims = if pages.head_major { vec![HKV, pool, size, width] } else { vec![pool, size, HKV, width] };
+                    (laid, dims, Some(table))
+                }
+                (None, true) => {
+                    // Batch row 0 reads cache row 2, batch row 1 cache row 0.
+                    let mut laid = filled(3 * CAP * HKV * width, 17);
+                    for (row, cache_row) in [(0, 2), (1, 0)] {
+                        let span = CAP * HKV * width;
+                        laid[cache_row * span..(cache_row + 1) * span].copy_from_slice(&logical[row * span..(row + 1) * span]);
+                    }
+                    (laid, vec![3, CAP, HKV, width], None)
+                }
+                (None, false) => (logical.to_vec(), vec![B, CAP, HKV, width], None),
+            }
+        };
+        let (k_laid, k_dims, table) = laid_pool(&k, d);
+        let mut args = vec![upload(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q), upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)];
+        if !case.values_in_key {
+            let (v_laid, v_dims, _) = laid_pool(&v, dv);
+            args.push(upload(&gpu, &mut stream, &sizes(&v_dims), &v_laid));
+        }
+        args.push(i32s(&mut stream, &[B], &kv_lens));
+        if case.spans {
+            args.extend([i32s(&mut stream, &[B, t], &starts), i32s(&mut stream, &[B, t], &ends)]);
+        }
+        match (&table, case.sources) {
+            (Some(table), _) => args.push(i32s(&mut stream, &[B, table.len() / B], table)),
+            (None, true) => args.push(i32s(&mut stream, &[B], &[2, 0])),
+            (None, false) => {}
+        }
+        // A split call's starts join at the merge.
+        let mut starting: Vec<Tensor> = Vec::new();
+        match case.sinks {
+            Some(Sinks::Head) => starting.push(f32s(&mut stream, &[HQ], &(0..HQ).map(|h| sink_of(0, h, 0).unwrap() as f32).collect::<Vec<_>>())),
+            Some(Sinks::Query) => {
+                let sinks: Vec<f32> = iproduct(B, t, HQ).map(|(row, query, head)| sink_of(row, head, query).unwrap() as f32).collect();
+                starting.push(f32s(&mut stream, &[B, t, HQ], &sinks));
+            }
+            None => {}
+        }
+        if case.carried.is_some() {
+            let stats = |pick: fn(&(f64, f64, Vec<f64>)) -> f64| -> Vec<f32> {
+                iproduct(B, HQ, t).map(|(row, head, query)| pick(&carried_of(row, head, query)) as f32).collect()
+            };
+            let acc: Vec<f32> = iproduct(B, t, HQ).flat_map(|(row, query, head)| carried_of(row, head, query).2.into_iter().map(|a| a as f32)).collect();
+            starting.extend([
+                f32s(&mut stream, &[B, HQ, t], &stats(|s| s.0)),
+                f32s(&mut stream, &[B, HQ, t], &stats(|s| s.1)),
+                f32s(&mut stream, &[B, t, HQ, dv], &acc),
+            ]);
+        }
+        let split = case.splits > 1;
+        if !split {
+            args.extend(starting.iter().cloned());
+        }
+
+        // The planner's tile, packing and splits for this call; the forward over the cache.
+        let req = AttentionPlanRequest {
+            kind: if split { AttentionScheduleKind::DecodeSplitKv } else { AttentionScheduleKind::DecodeDirect },
+            seq_q: t as u32,
+            seq_kv: CAP as u32,
+            num_q_heads: HQ as u32,
+            num_kv_heads: HKV as u32,
+            value_dim: dv as u32,
+            page_size: case.pages.map_or(0, |pages| pages.size),
+            mask: if case.causal { AttentionMask::Causal } else { AttentionMask::Full },
+            requested_splits: case.splits,
+            batch: B as u32,
+            ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
+        };
+        let plan = derive_decode_forward_plan(req, facts).unwrap();
+        let surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: HQ as u32,
+            spans: case.spans.then_some(KeySpans { runs: 1, ids: false, bits: false }),
+            sinks: case.sinks.filter(|_| !split),
+            carried: case.carried.filter(|_| !split),
+            cache: Some(KeyCache { pages: case.pages, sources: case.sources }),
+            values_in_key: case.values_in_key,
+            ..AttentionSurface::default()
+        };
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "decode".into(),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: d as u32,
+            value_dim: dv as u32,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: req.mask,
+            softcap: false,
+            gqa_ratio: (HQ / HKV) as u32,
+            swizzle: plan.swizzle,
+            surface,
+            kv_splits: plan.kv_splits,
+            packed_heads: plan.gqa_group_tile,
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", case.what));
+        let refs: Vec<&Tensor> = args.iter().collect();
+        let (output, lse) = if split {
+            let splits = plan.kv_splits as usize;
+            let parts = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits, dv])).unwrap();
+            let part_sums = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits])).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &[scale_log2e()]).unwrap()).unwrap();
+            let merge = emit_decode_merge_ptx(DecodeMergeSpec {
+                target_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                splits: plan.kv_splits,
+                value_dim: dv as u32,
+                heads: HQ as u32,
+                sinks: case.sinks,
+                carried: case.carried,
+                accurate: false,
+                uses_pdl: false,
+            })
+            .unwrap();
+            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B * HQ, t, dv])).unwrap();
+            let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t])).unwrap();
+            let mut merged = vec![&parts, &part_sums];
+            merged.extend(starting.iter());
+            stream.run(load(&gpu, &merge).launch(&merged, &[&output, &lse], &[]).unwrap()).unwrap();
+            (values(&mut stream, &output), values(&mut stream, &lse))
+        } else {
+            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B, t, HQ, dv])).unwrap();
+            let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B, HQ, t])).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &[scale_log2e()]).unwrap()).unwrap();
+            (values(&mut stream, &output), values(&mut stream, &lse))
+        };
+        let want = if split { out.clone() } else { laid(call, &out, dv) };
+        assert_near(&format!("{} output", case.what), &output, &want, 0.01);
+        assert_near(&format!("{} LSE", case.what), &lse, &sums, 1e-3);
+    }
+}
+

@@ -21,9 +21,9 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    InitialState, KeySpans, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
+    Carried, KeyCache, KeySpans, Pages, Sinks, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
-    emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
+    DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -234,6 +234,7 @@ fn codegen_emit_gemm_ptx<'py>(
     spans=None,
     span_ids=false,
     span_bits=false,
+    sinks=None,
     initial=None,
     values_in_key=false,
     accurate=false,
@@ -252,6 +253,12 @@ fn codegen_emit_gemm_ptx<'py>(
     query_scales=false,
     key_scales=false,
     rounds=None,
+    page_size=0,
+    head_major_pages=false,
+    sources=false,
+    cache=false,
+    kv_splits=1,
+    packed_heads=1,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -279,6 +286,7 @@ fn codegen_emit_attention_ptx<'py>(
     spans: Option<u32>,
     span_ids: bool,
     span_bits: bool,
+    sinks: Option<&str>,
     initial: Option<&str>,
     values_in_key: bool,
     accurate: bool,
@@ -297,7 +305,16 @@ fn codegen_emit_attention_ptx<'py>(
     query_scales: bool,
     key_scales: bool,
     rounds: Option<f64>,
+    page_size: u32,
+    head_major_pages: bool,
+    sources: bool,
+    cache: bool,
+    kv_splits: u32,
+    packed_heads: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if !cache && (page_size > 0 || head_major_pages || sources) {
+        return Err(val_err("page_size, head_major_pages and sources describe a cache: set cache"));
+    }
     if spans.is_none() && (span_ids || span_bits) {
         return Err(val_err("span_ids and span_bits describe spans: set spans"));
     }
@@ -324,14 +341,22 @@ fn codegen_emit_attention_ptx<'py>(
         },
         heads,
         spans: spans.map(|runs| KeySpans { runs, ids: span_ids, bits: span_bits }),
-        initial: match initial {
+        sinks: match sinks {
             None => None,
-            Some("sinks_head") => Some(InitialState::Sinks { per_query: false }),
-            Some("sinks_query") => Some(InitialState::Sinks { per_query: true }),
-            Some("carried") => Some(InitialState::Carried { values: false }),
-            Some("carried_values") => Some(InitialState::Carried { values: true }),
+            Some("head") => Some(Sinks::Head),
+            Some("query") => Some(Sinks::Query),
+            Some(other) => return Err(val_err(format!("unknown attention sinks {other:?}"))),
+        },
+        carried: match initial {
+            None => None,
+            Some("carried") => Some(Carried { values: false }),
+            Some("carried_values") => Some(Carried { values: true }),
             Some(other) => return Err(val_err(format!("unknown attention initial state {other:?}"))),
         },
+        cache: cache.then_some(KeyCache {
+            pages: (page_size > 0).then_some(Pages { size: page_size, head_major: head_major_pages }),
+            sources,
+        }),
         values_in_key,
         accurate,
         dq_only,
@@ -384,6 +409,8 @@ fn codegen_emit_attention_ptx<'py>(
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
         surface,
+        kv_splits,
+        packed_heads,
     };
     let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
     kernel_to_py(py, &generated)
@@ -2600,7 +2627,21 @@ fn codegen_emit_flash_decode_ptx<'py>(
         kv_head_major_pages,
     };
     let generated = if merge {
-        emit_flash_decode_merge_ptx(spec)
+        // The merge of the split this request plans: its splits, no sinks nor carried state.
+        let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..spec.req };
+        let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+        let splits = derive_attention_plan(split, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
+        emit_decode_merge_ptx(DecodeMergeSpec {
+            target_sm: spec.target_sm,
+            io_dtype: io,
+            splits,
+            value_dim: spec.req.value_dim,
+            heads: num_q_heads,
+            sinks: None,
+            carried: None,
+            accurate,
+            uses_pdl,
+        })
     } else if direct {
         emit_flash_decode_direct_ptx(spec)
     } else {

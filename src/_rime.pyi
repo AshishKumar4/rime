@@ -2270,6 +2270,7 @@ def codegen_emit_attention_ptx(
     spans: int | None = None,
     span_ids: bool = False,
     span_bits: bool = False,
+    sinks: str | None = None,
     initial: str | None = None,
     values_in_key: bool = False,
     accurate: bool = False,
@@ -2288,6 +2289,12 @@ def codegen_emit_attention_ptx(
     query_scales: bool = False,
     key_scales: bool = False,
     rounds: float | None = None,
+    page_size: int = 0,
+    head_major_pages: bool = False,
+    sources: bool = False,
+    cache: bool = False,
+    kv_splits: int = 1,
+    packed_heads: int = 1,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,

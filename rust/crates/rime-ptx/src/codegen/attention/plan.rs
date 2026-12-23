@@ -319,81 +319,6 @@ pub fn derive_decode_gqa_group_tile(
     }
 }
 
-/// Computes exact SMEM and TMEM resources for tensor-core GQA-packed KV-once FlashDecoding
-/// (`gqa_ratio >= 8`, `head_dim == value_dim`, `Bf16`/`F16`, `seq_q == 1`, `tile_m = 64`).
-#[allow(clippy::question_mark, clippy::manual_range_contains)] fn try_decode_tensor_core(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    block_kv: u32,
-    stages: u32,
-) -> Option<(u32, u32, u32)> {
-    if gqa_ratio < 8
-        || req.seq_q != 1
-        || req.head_dim != req.value_dim
-        || !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
-        || req.head_dim < 16
-        || req.head_dim > 256
-        || !req.head_dim.is_multiple_of(16)
-        || block_kv < 16
-        || block_kv > 128
-        || !block_kv.is_multiple_of(16)
-    {
-        return None;
-    }
-    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let q_bytes = match checked_aligned_tile_bytes(req.dtype, 64 * req.head_dim) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2 * stages) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let p_bytes = if is_blackwell_dc {
-        match checked_aligned_tile_bytes(req.dtype, 64 * block_kv) {
-            Ok(v) => v,
-            Err(_) => return None,
-        }
-    } else {
-        0
-    };
-    let s1 = match 1024u32.checked_add(q_bytes) {
-        Some(v) => v,
-        None => return None,
-    };
-    let s2 = match s1.checked_add(kv_bytes) {
-        Some(v) => v,
-        None => return None,
-    };
-    let smem_bytes = match s2.checked_add(p_bytes) {
-        Some(v) => v,
-        None => return None,
-    };
-    if smem_bytes > facts.max_smem_bytes {
-        return None;
-    }
-    // Decode has one warpgroup of 64 rows, and the scores of one tile at a time.
-    let tmem_columns = match derive_prefill_tmem(
-        facts.family,
-        false,
-        false,
-        64,
-        block_kv,
-        req.head_dim,
-        req.head_dim,
-        true,
-        0,
-        1,
-        facts.max_tmem_columns,
-    ) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let g_tile = if gqa_ratio > 64 { 64 } else { gqa_ratio };
-    Some((g_tile, smem_bytes, tmem_columns))
-}
-
 fn compute_scalar_scratch_smem(
     dqk_mult: u32,
     head_dim: u32,
@@ -453,88 +378,6 @@ fn decode_default_block_kv(page_size: u32, prefer_64: bool) -> u32 {
     }
 }
 
-fn try_decode_tc_aligned(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    block_kv: u32,
-    stages: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    match validate_paged_kv_alignment(req.page_size, block_kv) {
-        Ok(()) => {}
-        Err(_) => return None,
-    }
-    if let Some((g_tile, smem_bytes, tmem_columns)) =
-        try_decode_tensor_core(req, facts, gqa_ratio, block_kv, stages)
-    {
-        return Some((block_kv, g_tile, smem_bytes, tmem_columns));
-    }
-    None
-}
-
-fn pick_decode_tc_candidate(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    default_block_kv: u32,
-    prefer_64: bool,
-    stages: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if req.requested_block_kv > 0 {
-        return try_decode_tc_aligned(req, facts, gqa_ratio, req.requested_block_kv, stages);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, default_block_kv, stages) {
-        return Some(found);
-    }
-    let pref = if prefer_64 { 64 } else { 32 };
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, pref, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 32, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 48, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 16, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 64, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 96, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 80, stages) {
-        return Some(found);
-    }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 112, stages) {
-        return Some(found);
-    }
-    try_decode_tc_aligned(req, facts, gqa_ratio, 128, stages)
-}
-
-/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`, with as many stages
-/// as overlap its loads, or the most that some tile leaves room for.
-fn pick_decode_tc(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    default_block_kv: u32,
-    prefer_64: bool,
-) -> Option<(u32, u32, u32, u32, u32)> {
-    let mut stages = overlapped_stages(facts.family, false);
-    while stages > 0 {
-        if let Some((bkv, g_tile, smem, tmem)) =
-            pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, stages)
-        {
-            return Some((stages, bkv, g_tile, smem, tmem));
-        }
-        stages -= 1;
-    }
-    None
-}
-
 /// The splits of a decode kernel, and the shared memory of its blocks: `tile_bytes`, or for a merge the FP32 weight of
 /// each split.
 fn decode_splits(
@@ -582,45 +425,17 @@ fn plan_attention_decode(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_decode_caps(req)?;
     let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
-    let is_bw_or_hop = matches!(
-        facts.family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    );
-    let prefer_64 = is_bw_or_hop
-        && gqa_ratio >= 8
-        && req.seq_q == 1
-        && req.head_dim == req.value_dim
-        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16);
-    let default_block_kv = if req.requested_block_kv > 0 {
-        req.requested_block_kv
-    } else {
-        decode_default_block_kv(req.page_size, prefer_64)
-    };
+    // Tensor cores decode on the prefill forward (`derive_decode_forward_plan`); this is the vector kernel's plan.
+    let block_kv = if req.requested_block_kv > 0 { req.requested_block_kv } else { decode_default_block_kv(req.page_size, false) };
     let threads_per_block: u32 = 128;
     if threads_per_block > facts.max_threads_per_block {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    let tc_choice = pick_decode_tc(req, facts, gqa_ratio, default_block_kv, prefer_64);
-    let (stages, block_kv, uses_tensor_core, gqa_group_tile, tile_bytes, tmem_columns) = if is_merge {
-        let merge_bkv = match tc_choice {
-            Some((_, tc_bkv, _, _, _)) => tc_bkv,
-            None => {
-                validate_paged_kv_alignment(req.page_size, default_block_kv)?;
-                default_block_kv
-            }
-        };
-        (1u32, merge_bkv, false, 1u32, 0u32, 0u32)
-    } else if let Some((tc_stages, tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
-        (tc_stages, tc_bkv, true, g_tile, tc_smem, tc_tmem)
+    validate_paged_kv_alignment(req.page_size, block_kv)?;
+    let (gqa_group_tile, tile_bytes) = if is_merge {
+        (1, 0)
     } else {
-        validate_paged_kv_alignment(req.page_size, default_block_kv)?;
-        let (g_blk, sc_smem) = derive_decode_gqa_group_tile(
-            gqa_ratio,
-            req.head_dim,
-            req.value_dim,
-            facts.max_smem_bytes,
-        )?;
-        (1u32, default_block_kv, false, g_blk, sc_smem, 0u32)
+        derive_decode_gqa_group_tile(gqa_ratio, req.head_dim, req.value_dim, facts.max_smem_bytes)?
     };
     let (kv_splits, smem_bytes) = decode_splits(req, facts, block_kv, tile_bytes)?;
     Ok(AttentionLaunchPlan {
@@ -632,16 +447,107 @@ fn plan_attention_decode(
         gqa_ratio,
         gqa_packed_q: gqa_ratio > 1,
         gqa_group_tile,
-        uses_tensor_core,
-        stages,
+        uses_tensor_core: false,
+        stages: 1,
         cluster_ctas: 1,
         uses_cta_group_2: false,
         threads_per_block,
         smem_bytes,
-        tmem_columns,
+        tmem_columns: 0,
         kv_splits,
         page_size: req.page_size,
         swizzle: SwizzleMode::None,
+    })
+}
+
+/// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
+/// (`AttentionSurface::cache`): a tile packs a key head's query heads, `gqa_group_tile` of them (the most that divide the
+/// group and fit the tile), over `block_q / gqa_group_tile` queries, so that its keys stream once for all of them; keys
+/// come in tiles that a pool's pages line up with where its pages allow; and a split call takes the parts of its keys
+/// that fill the multiprocessors (`derive_decode_kv_splits`) unless some are asked for. `seq_kv` is the keys a batch
+/// row's walk can reach.
+pub fn derive_decode_forward_plan(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let gqa_ratio = check_attention_request(req, facts)?;
+    if !matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    // One warpgroup's rows: Blackwell's product of 128, else 64, or two warpgroups of Hopper where the packed queries
+    // need them.
+    let block_q = match facts.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
+        NvidiaIsaFamily::HopperWgmmaTma if gqa_ratio.saturating_mul(req.seq_q) > 64 => 128,
+        _ => 64,
+    };
+    let packed = (1..=gqa_ratio.min(block_q)).rev().find(|p| gqa_ratio.is_multiple_of(*p) && block_q.is_multiple_of(*p)).unwrap_or(1);
+    // Pages of 8 keys or more line up with tiles of keys that divide them or that they divide; the keys of smaller ones
+    // gather a row at a time, in tiles of any size.
+    let aligned = |block_kv: u32| {
+        req.page_size == 0
+            || req.page_size.is_multiple_of(block_kv)
+            || block_kv.is_multiple_of(req.page_size) && req.page_size.is_multiple_of(8)
+    };
+    let tile_req = AttentionPlanRequest {
+        kind: AttentionScheduleKind::PrefillForward,
+        seq_q: req.seq_q.saturating_mul(packed),
+        page_size: 0,
+        requested_block_q: block_q,
+        requested_splits: 1,
+        ..req
+    };
+    let candidates: Vec<u32> = if req.requested_block_kv > 0 {
+        vec![req.requested_block_kv]
+    } else if req.page_size >= 8 && req.page_size.is_multiple_of(8) {
+        [128, 64, 32, 16].into_iter().filter(|block_kv| aligned(*block_kv)).collect()
+    } else {
+        vec![0]
+    };
+    let mut found = Err(AttentionPlanError::TileUnsupportedOnFamily);
+    for block_kv in candidates {
+        found = pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false);
+        if found.is_ok() {
+            break;
+        }
+    }
+    let (stages, block_q, block_kv, res) = found?;
+    // The CTAs one split has: each batch row's key heads, their groups and tiles of queries.
+    let tokens = block_q / packed;
+    let ctas = u64::from(req.batch)
+        * u64::from(req.num_kv_heads)
+        * u64::from(gqa_ratio / packed)
+        * u64::from(req.seq_q.div_ceil(tokens));
+    let kv_splits = if matches!(req.kind, AttentionScheduleKind::DecodeDirect) {
+        1
+    } else if req.requested_splits > 0 {
+        req.requested_splits
+    } else {
+        let tiles = req.seq_kv.div_ceil(block_kv);
+        split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
+    };
+    if u64::from(req.num_kv_heads) * u64::from(kv_splits) > u64::from(CUDA_MAX_GRID_YZ) {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q,
+        block_kv,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: packed > 1,
+        gqa_group_tile: packed,
+        uses_tensor_core: true,
+        stages,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block: res.threads_per_block,
+        smem_bytes: res.smem_bytes,
+        tmem_columns: res.tmem_columns,
+        kv_splits,
+        page_size: req.page_size,
+        swizzle: derive_gemm_swizzle(facts.family, req.dtype, req.head_dim),
     })
 }
 
