@@ -7,16 +7,15 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::decode::{
-    PlannedAttentionKernel, plan_flash_decode_direct_with_facts,
-    plan_flash_decode_merge_with_facts, plan_flash_decode_split_kv_with_facts,
+    PlannedAttentionKernel, plan_flash_decode_direct_with_facts, plan_flash_decode_split_kv_with_facts,
 };
 use rime_ptx::codegen::attention::qsa::{
     plan_qsa_attention_bwd_with_facts, plan_qsa_attention_fwd_with_facts,
 };
 use rime_ptx::codegen::attention::{
-    AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    FlashDecodeSpec, QsaAttentionSpec, emit_flash_decode_direct_ptx_with_facts,
-    emit_flash_decode_merge_ptx_with_facts, emit_flash_decode_split_kv_ptx_with_facts,
+    AttentionMask, AttentionPlanRequest, AttentionScheduleKind, Carried, DecodeMergeSpec,
+    FlashDecodeSpec, QsaAttentionSpec, Sinks, emit_decode_merge_ptx_with_facts, emit_flash_decode_direct_ptx_with_facts,
+    emit_flash_decode_split_kv_ptx_with_facts, plan_decode_merge_with_facts,
     emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -125,6 +124,9 @@ pub struct Stage4AttentionPlan {
     pub softcap_val_bits: Option<u32>,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
+    /// A merge's: the rows' sinks and carried state it folds (`DecodeMergeSpec`).
+    pub merge_sinks: Option<Sinks>,
+    pub merge_carried: Option<Carried>,
 }
 
 impl Stage4AttentionPlan {
@@ -178,14 +180,17 @@ impl Stage4AttentionPlan {
                     kv_head_major_pages: self.kv_head_major_pages,
                 })
             }
-            Stage4AttentionKind::DecodeMerge => {
-                Stage4AttentionSpec::DecodeMerge(FlashDecodeSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: plan_req,
-                    kv_head_major_pages: false,
-                })
-            }
+            Stage4AttentionKind::DecodeMerge => Stage4AttentionSpec::DecodeMerge(DecodeMergeSpec {
+                target_sm: self.target_sm,
+                io_dtype: self.io_dtype,
+                splits: self.requested_splits,
+                value_dim: self.value_dim,
+                heads: self.num_q_heads,
+                sinks: self.merge_sinks,
+                carried: self.merge_carried,
+                accurate: self.accurate,
+                uses_pdl: self.uses_pdl,
+            }),
             Stage4AttentionKind::DecodeDirect => {
                 Stage4AttentionSpec::DecodeDirect(FlashDecodeSpec {
                     target_sm: self.target_sm,
@@ -212,7 +217,7 @@ impl Stage4AttentionPlan {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
             Stage4AttentionSpec::DecodeSplitKv(s) => plan_flash_decode_split_kv_with_facts(s, facts),
-            Stage4AttentionSpec::DecodeMerge(s) => plan_flash_decode_merge_with_facts(s, facts),
+            Stage4AttentionSpec::DecodeMerge(s) => plan_decode_merge_with_facts(s, facts),
             Stage4AttentionSpec::DecodeDirect(s) => plan_flash_decode_direct_with_facts(s, facts),
             Stage4AttentionSpec::QsaForward(s) => plan_qsa_attention_fwd_with_facts(s, facts),
             Stage4AttentionSpec::QsaBackward(s) => plan_qsa_attention_bwd_with_facts(s, facts),
@@ -226,7 +231,7 @@ impl Stage4AttentionPlan {
             Stage4AttentionSpec::DecodeSplitKv(s) => {
                 emit_flash_decode_split_kv_ptx_with_facts(s, facts)
             }
-            Stage4AttentionSpec::DecodeMerge(s) => emit_flash_decode_merge_ptx_with_facts(s, facts),
+            Stage4AttentionSpec::DecodeMerge(s) => emit_decode_merge_ptx_with_facts(s, facts),
             Stage4AttentionSpec::DecodeDirect(s) => {
                 emit_flash_decode_direct_ptx_with_facts(s, facts)
             }
@@ -257,7 +262,6 @@ impl Stage4AttentionPlan {
         match self.kind {
             Stage4AttentionKind::DecodeMerge => {
                 if self.seq_kv != 1
-                    || self.num_q_heads != 1
                     || self.num_kv_heads != 1
                     || self.head_dim != self.value_dim
                     || self.page_size != 0
@@ -270,12 +274,19 @@ impl Stage4AttentionPlan {
                     || self.requested_splits == 0
                     || self.scale_log2e_bits != 0
                     || self.softcap_val_bits.is_some()
+                    // Heads lay out the states it folds, whole groups of the rows; without any, one stands for all.
+                    || self.num_q_heads == 0
+                    || !self.batch.is_multiple_of(self.num_q_heads)
+                    || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none()
                 {
                     return Err(XlaError::Wire(
                         "DecodeMerge plan carries unsupported decode/QSA-only fields".into(),
                     ));
                 }
                 Ok(())
+            }
+            _ if self.merge_sinks.is_some() || self.merge_carried.is_some() => {
+                Err(XlaError::Wire("only a DecodeMerge plan folds sinks and a carried state".into()))
             }
             Stage4AttentionKind::DecodeSplitKv => {
                 if self.has_doc_ids
@@ -357,8 +368,21 @@ impl Stage4AttentionPlan {
         }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
-        if self.kv_head_major_pages {
-            out.push(1);
+        // A trailer of flags where any is set: bit 0 head-major pages (the one a v4 plan had), bits 1-2 the merge's sinks
+        // and bits 3-4 its carried state.
+        let sinks: u8 = match self.merge_sinks {
+            None => 0,
+            Some(Sinks::Head) => 1,
+            Some(Sinks::Query) => 2,
+        };
+        let carried: u8 = match self.merge_carried {
+            None => 0,
+            Some(Carried { values: false }) => 1,
+            Some(Carried { values: true }) => 2,
+        };
+        let trailer = u8::from(self.kv_head_major_pages) | (sinks << 1) | (carried << 3);
+        if trailer != 0 {
+            out.push(trailer);
         }
         Ok(out)
     }
@@ -396,17 +420,30 @@ impl Stage4AttentionPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let kv_head_major_pages = if cur.remaining() > 0 {
-            let v = cur.read_bool()?;
-            if !v {
-                return Err(XlaError::Wire(
-                    "non-canonical Stage4AttentionPlan kv_head_major_pages=false trailer".into(),
-                ));
-            }
-            true
-        } else {
-            false
+        // The trailer of flags, present where any is set (`encode`).
+        let trailer = match cur.remaining() {
+            0 => 0,
+            _ => match cur.read_u8()? {
+                0 => return Err(XlaError::Wire("non-canonical Stage4AttentionPlan empty trailer".into())),
+                v => v,
+            },
         };
+        let kv_head_major_pages = trailer & 1 != 0;
+        let merge_sinks = match (trailer >> 1) & 3 {
+            0 => None,
+            1 => Some(Sinks::Head),
+            2 => Some(Sinks::Query),
+            v => return Err(XlaError::Wire(format!("unknown merge sinks {v}"))),
+        };
+        let merge_carried = match (trailer >> 3) & 3 {
+            0 => None,
+            1 => Some(Carried { values: false }),
+            2 => Some(Carried { values: true }),
+            v => return Err(XlaError::Wire(format!("unknown merge carried state {v}"))),
+        };
+        if trailer >> 5 != 0 {
+            return Err(XlaError::Wire(format!("unknown Stage4AttentionPlan trailer flags {trailer}")));
+        }
         cur.finish()?;
         let plan = Self {
             target_sm,
@@ -433,6 +470,8 @@ impl Stage4AttentionPlan {
             softcap_val_bits,
             max_smem_bytes,
             sm_count,
+            merge_sinks,
+            merge_carried,
         };
         plan.validate_kind_fields()?;
         Ok(plan)
@@ -584,15 +623,42 @@ fn build_attention_plan(
                 softcap_val_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                merge_sinks: None,
+                merge_carried: None,
             }
         }
         COMPOSITE_ATTENTION_DECODE_MERGE => {
-            if req.operands.len() != 2 || (!results_optional && req.results.len() != 2) {
+            // The partials, then the rows' sinks (`sinks`: "head" `[Hq]`, "query" `[B, Sq, Hq]`) and carried state
+            // (`initial`: "carried" its peak and total `[B, Hq, Sq]`, "carried_values" its values `[B, Sq, Hq, Dv]` too).
+            let merge_sinks = match attrs.take_str("sinks")? {
+                None => None,
+                Some("head") => Some(Sinks::Head),
+                Some("query") => Some(Sinks::Query),
+                Some(other) => return Ok(Err(format!("unsupported merge sinks {other:?}"))),
+            };
+            let merge_carried = match attrs.take_str("initial")? {
+                None => None,
+                Some("carried") => Some(Carried { values: false }),
+                Some("carried_values") => Some(Carried { values: true }),
+                Some(other) => return Ok(Err(format!("unsupported merge initial state {other:?}"))),
+            };
+            let count = 2 + usize::from(merge_sinks.is_some()) + merge_carried.map_or(0, |carried| 2 + usize::from(carried.values));
+            if req.operands.len() != count || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.attention_decode_merge requires 2 operands (partial_o, partial_lse) and 2 results (out, lse)".into(),
+                    detail: format!("rime.attention_decode_merge takes {count} operands (partial_o, partial_lse, then its sinks and carried state) and 2 results (out, lse)"),
                 });
             }
+            // The query heads of a batch row, which the sinks and carried state lay out.
+            let heads_raw = match (merge_sinks, merge_carried) {
+                (Some(Sinks::Head), _) => req.operands[2].dims.first().copied(),
+                (Some(Sinks::Query), _) => req.operands[2].dims.get(2).copied(),
+                (None, Some(_)) => req.operands[2].dims.get(1).copied(),
+                (None, None) => Some(1),
+            };
+            let Some(heads) = heads_raw.and_then(|h| u32::try_from(h).ok()).filter(|&h| h > 0) else {
+                return Ok(Err("decode merge sinks or carried state hold no heads".into()));
+            };
             if req.operands[0].dims.len() != 4 || req.operands[1].dims.len() != 3 {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
@@ -629,7 +695,7 @@ fn build_attention_plan(
                 batch: bh,
                 seq_q,
                 seq_kv: 1,
-                num_q_heads: 1,
+                num_q_heads: heads,
                 num_kv_heads: 1,
                 head_dim: dv,
                 value_dim: dv,
@@ -647,6 +713,8 @@ fn build_attention_plan(
                 softcap_val_bits: None,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                merge_sinks,
+                merge_carried,
             }
         }
         COMPOSITE_QSA_ATTENTION_FWD | COMPOSITE_QSA_ATTENTION_BWD => {
@@ -742,6 +810,8 @@ fn build_attention_plan(
                 softcap_val_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                merge_sinks: None,
+                merge_carried: None,
             }
         }
         other => {
@@ -755,7 +825,7 @@ fn build_attention_plan(
 
 enum Stage4AttentionSpec {
     DecodeSplitKv(FlashDecodeSpec),
-    DecodeMerge(FlashDecodeSpec),
+    DecodeMerge(DecodeMergeSpec),
     DecodeDirect(FlashDecodeSpec),
     QsaForward(QsaAttentionSpec),
     QsaBackward(QsaAttentionSpec),
@@ -843,7 +913,7 @@ mod tests {
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
-        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
+        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype,
         OutputAlias, TensorDesc,
     };
 
@@ -877,24 +947,53 @@ mod tests {
         }
     }
 
+    /// The splits that a decode on the forward derives for `heads` query heads over `kv_heads` of keys `skv` long and `d`
+    /// wide, on `dev`.
+    fn forward_splits(dev: DeviceTarget, (heads, kv_heads, skv, d): (u32, u32, u32, u32)) -> u32 {
+        let facts = crate::stage4_bridge::device_facts(TargetSm::Sm103a, dev.smem_per_block_optin, dev.sm_count).unwrap();
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: rime_ptx::codegen::ir::MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1,
+            seq_kv: skv,
+            num_q_heads: heads,
+            num_kv_heads: kv_heads,
+            head_dim: d,
+            value_dim: d,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+        };
+        rime_ptx::codegen::attention::derive_attention_plan(req, facts).unwrap().kv_splits
+    }
+
     #[test]
     fn stage4_decode_split_kv_merge_and_sm_count_auto_splits() {
         let b300_small = target(10, 3, true, 232_448, 8);
         let b300_full = target(10, 3, true, 232_448, 148);
-        // Splits follow `sm_count`. Of B=1, Hkv=4, Skv=1024 (32 tiles), 4 splits fill the 16 places of 8 multiprocessors.
-        // On 148, 16 splits take least: 2 tiles, one to write and two to merge.
+        // A split decode of bf16 runs on the prefill forward; its splits follow `sm_count`.
         let make_req = |dev: DeviceTarget, splits: u64, scale: f64| RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV.into(),
             composite_version: 1,
             target: dev,
             operands: vec![
-                tensor(Dtype::Bf16, &[1, 1, 16, 576], false),
-                tensor(Dtype::Bf16, &[1, 1024, 4, 576], false),
-                tensor(Dtype::Bf16, &[1, 1024, 4, 512], false),
+                tensor(Dtype::Bf16, &[1, 1, 16, 128], false),
+                tensor(Dtype::Bf16, &[1, 1024, 4, 128], false),
+                tensor(Dtype::Bf16, &[1, 1024, 4, 128], false),
                 tensor(Dtype::S32, &[1], false),
             ],
             results: vec![
-                tensor(Dtype::F32, &[16, 1, splits, 512], false),
+                tensor(Dtype::F32, &[16, 1, splits, 128], false),
                 tensor(Dtype::F32, &[16, 1, splits], false),
             ],
             attrs: vec![
@@ -903,47 +1002,35 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(small_plan) =
-            plan_region(&make_req(b300_small, 4, 0.125)).unwrap()
-        else {
-            panic!("expected sm_count=8 auto-derived 4-split decode accepted");
+        let (small, full) = (forward_splits(b300_small, (16, 4, 1024, 128)), forward_splits(b300_full, (16, 4, 1024, 128)));
+        assert!(full > small, "more multiprocessors take more splits: {small} then {full}");
+        let PlanOutcome::Accepted(small_plan) = plan_region(&make_req(b300_small, small.into(), 0.125)).unwrap() else {
+            panic!("expected sm_count=8 auto-derived {small}-split decode accepted");
         };
         // Zero and negative finite scales are valid (matching prefill attention).
-        assert!(matches!(
-            plan_region(&make_req(b300_small, 4, 0.0)).unwrap(),
-            PlanOutcome::Accepted(_)
-        ));
-        assert!(matches!(
-            plan_region(&make_req(b300_small, 4, -0.25)).unwrap(),
-            PlanOutcome::Accepted(_)
-        ));
-        assert!(matches!(
-            plan_region(&make_req(b300_full, 4, 0.125)).unwrap(),
-            PlanOutcome::Declined(_)
-        ));
-        let PlanOutcome::Accepted(full_plan) =
-            plan_region(&make_req(b300_full, 16, 0.125)).unwrap()
-        else {
-            panic!("expected sm_count=148 auto-derived 16-split decode accepted");
+        for scale in [0.0, -0.25] {
+            assert!(matches!(plan_region(&make_req(b300_small, small.into(), scale)).unwrap(), PlanOutcome::Accepted(_)));
+        }
+        assert!(matches!(plan_region(&make_req(b300_full, small.into(), 0.125)).unwrap(), PlanOutcome::Declined(_)));
+        let PlanOutcome::Accepted(full_plan) = plan_region(&make_req(b300_full, full.into(), 0.125)).unwrap() else {
+            panic!("expected sm_count=148 auto-derived {full}-split decode accepted");
         };
         assert_ne!(small_plan.plan_digest, full_plan.plan_digest);
-
-        // Lossless RXA4 canonical round-trip.
-        let decoded_plan = Stage4AttentionPlan::decode(&small_plan.backend_config).unwrap();
-        assert_eq!(decoded_plan.encode().unwrap(), small_plan.backend_config);
+        let decoded = crate::stage4_families::Stage4FamilyPlan::decode(&small_plan.backend_config).unwrap();
+        assert_eq!(decoded.encode(), small_plan.backend_config);
 
         let compiled = compile_kernel(&CompileKernelRequest {
             backend_config: small_plan.backend_config,
             target: b300_small,
             operands: vec![
-                tensor(Dtype::Bf16, &[1, 1, 16, 576], true),
-                tensor(Dtype::Bf16, &[1, 1024, 4, 576], true),
-                tensor(Dtype::Bf16, &[1, 1024, 4, 512], true),
+                tensor(Dtype::Bf16, &[1, 1, 16, 128], true),
+                tensor(Dtype::Bf16, &[1, 1024, 4, 128], true),
+                tensor(Dtype::Bf16, &[1, 1024, 4, 128], true),
                 tensor(Dtype::S32, &[1], true),
             ],
             results: vec![
-                tensor(Dtype::F32, &[16, 1, 4, 512], true),
-                tensor(Dtype::F32, &[16, 1, 4], true),
+                tensor(Dtype::F32, &[16, 1, small.into(), 128], true),
+                tensor(Dtype::F32, &[16, 1, small.into()], true),
             ],
             output_aliases: Vec::new(),
             ptxas_path: None,
@@ -952,40 +1039,43 @@ mod tests {
         .unwrap();
         assert_eq!(compiled.launches.len(), 1);
         let compiled = &compiled.launches[0];
-        assert_eq!(compiled.grid_dims, [4, 4, 1]);
+        // One tile packs a key head's 4 query heads: a CTA a key head, batch row and split.
+        assert_eq!(compiled.grid_dims, [1, 1, 4 * small]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
-        assert_eq!(compiled.arg_bindings[9], KernelArgBinding::ScalarU32(0));
 
-        // Paired deterministic FlashDecoding merge.
+        // The merge folds the partials with the rows' sinks and carried values.
+        let sp = u64::from(small);
         let merge_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
             composite_version: 1,
             target: b300_small,
             operands: vec![
-                tensor(Dtype::F32, &[16, 1, 4, 512], false),
-                tensor(Dtype::F32, &[16, 1, 4], false),
+                tensor(Dtype::F32, &[16, 1, sp, 128], false),
+                tensor(Dtype::F32, &[16, 1, sp], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[1, 16, 1], false),
+                tensor(Dtype::F32, &[1, 16, 1], false),
+                tensor(Dtype::F32, &[1, 1, 16, 128], false),
             ],
-            results: vec![
-                tensor(Dtype::Bf16, &[16, 1, 512], false),
-                tensor(Dtype::F32, &[16, 1], false),
+            results: vec![tensor(Dtype::Bf16, &[16, 1, 128], false), tensor(Dtype::F32, &[16, 1], false)],
+            attrs: vec![
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+                ("sinks".into(), AttrValue::Str("head".into())),
+                ("initial".into(), AttrValue::Str("carried_values".into())),
             ],
-            attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(mplan) = plan_region(&merge_req).unwrap() else {
             panic!("expected decode merge accepted");
         };
+        let decoded_merge = Stage4AttentionPlan::decode(&mplan.backend_config).unwrap();
+        assert_eq!(decoded_merge.encode().unwrap(), mplan.backend_config);
+        let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
         let mcompiled = compile_kernel(&CompileKernelRequest {
             backend_config: mplan.backend_config,
             target: b300_small,
-            operands: vec![
-                tensor(Dtype::F32, &[16, 1, 4, 512], true),
-                tensor(Dtype::F32, &[16, 1, 4], true),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[16, 1, 512], true),
-                tensor(Dtype::F32, &[16, 1], true),
-            ],
+            operands: merge_req.operands.iter().map(laid).collect(),
+            results: merge_req.results.iter().map(laid).collect(),
             output_aliases: Vec::new(),
             ptxas_path: None,
             scratch_dir: None,
@@ -1140,6 +1230,8 @@ mod tests {
                 softcap_val_bits: None,
                 max_smem_bytes: 0,
                 sm_count: 0,
+                merge_sinks: None,
+                merge_carried: None,
             }
             .to_plan_request(),
             kv_head_major_pages: false,
@@ -1151,8 +1243,9 @@ mod tests {
     fn stage4_decode_direct_tensor_core_paged_and_wire_field_validation() {
         let b300 = target(10, 3, true, 232_448, 148);
 
-        // 1. Tensor-core GQA-8 single-launch direct FlashDecode (`B=2, Sq=1, Hq=16, Hkv=2, D=128`).
-        let direct_tc_req = RegionPlanRequest {
+        // 1. A direct decode of bf16 on the prefill forward (`B=2, Sq=1, Hq=16, Hkv=2, D=128`): a tile packs a key
+        //    head's 8 query heads, its output in the queries' type.
+        let direct_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
             composite_version: 1,
             target: b300,
@@ -1162,10 +1255,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[2, 1024, 2, 128], false),
                 tensor(Dtype::S32, &[2], false),
             ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
-                tensor(Dtype::F32, &[2, 16, 1], false),
-            ],
+            results: vec![tensor(Dtype::Bf16, &[2, 1, 16, 128], false), tensor(Dtype::F32, &[2, 16, 1], false)],
             attrs: vec![
                 ("mask".into(), AttrValue::Str("causal".into())),
                 ("scale".into(), AttrValue::F64(0.08838834764831845)),
@@ -1173,70 +1263,62 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(tc_plan) = plan_region(&direct_tc_req).unwrap() else {
-            panic!("expected B300 tensor-core direct decode accepted");
+        let PlanOutcome::Accepted(tc_plan) = plan_region(&direct_req).unwrap() else {
+            panic!("expected B300 direct decode on the forward accepted");
         };
-        let decoded_tc = Stage4AttentionPlan::decode(&tc_plan.backend_config).unwrap();
-        assert_eq!(decoded_tc.kind, Stage4AttentionKind::DecodeDirect);
-        assert_eq!(decoded_tc.encode().unwrap(), tc_plan.backend_config);
-
+        let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
         let tc_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: tc_plan.backend_config.clone(),
             target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 1, 16, 128], true),
-                tensor(Dtype::Bf16, &[2, 1024, 2, 128], true),
-                tensor(Dtype::Bf16, &[2, 1024, 2, 128], true),
-                tensor(Dtype::S32, &[2], true),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 1, 16, 128], true),
-                tensor(Dtype::F32, &[2, 16, 1], true),
-            ],
+            operands: direct_req.operands.iter().map(laid).collect(),
+            results: direct_req.results.iter().map(laid).collect(),
             output_aliases: Vec::new(),
             ptxas_path: None,
             scratch_dir: None,
         })
         .unwrap();
         assert_eq!(tc_compiled.launches.len(), 1);
-        assert_eq!(tc_compiled.launches[0].shared_memory_bytes, 123_904);
-        assert_eq!(tc_compiled.launches[0].grid_dims, [4, 1, 1]);
+        assert_eq!(tc_compiled.launches[0].grid_dims, [1, 2, 2]);
         assert!(tc_compiled.launches[0].use_pdl);
 
-        // 2. Reject dead `requested_splits` and `seq_kv` attributes on `rime.attention_decode_direct`,
-        //    and enforce per-kind wire invariants on mutated `RXA4` blobs.
-        let mut bad_splits = direct_tc_req.clone();
-        bad_splits
-            .attrs
-            .push(("requested_splits".into(), AttrValue::I64(4)));
-        assert!(matches!(plan_region(&bad_splits).unwrap(), PlanOutcome::Declined(_)));
-
-        let mut bad_seq_kv = direct_tc_req;
-        bad_seq_kv
-            .attrs
-            .push(("seq_kv".into(), AttrValue::I64(1)));
-        assert!(matches!(plan_region(&bad_seq_kv).unwrap(), PlanOutcome::Declined(_)));
-
-        let mut bad_direct_wire = decoded_tc.clone();
-        bad_direct_wire.requested_splits = 2;
-        assert!(bad_direct_wire.encode().is_err());
-
-        let mut bad_zero_wire = decoded_tc.clone();
-        bad_zero_wire.requested_splits = 0;
-        assert!(bad_zero_wire.encode().is_err());
-
-        let mut bad_doc_wire = decoded_tc.clone();
-        bad_doc_wire.has_doc_ids = true;
-        assert!(bad_doc_wire.encode().is_err());
-
-        let mut bad_win_wire = decoded_tc;
-        bad_win_wire.mask = AttentionMask::SlidingWindow { window_size: 0 };
-        assert!(bad_win_wire.encode().is_err());
-
+        // 2. A direct decode takes no `requested_splits` nor `seq_kv`; the vector kernels' `RXA4` blobs (of `f32`)
+        //    keep their per-kind invariants.
+        for (attr, value) in [("requested_splits", 4), ("seq_kv", 1)] {
+            let mut bad = direct_req.clone();
+            bad.attrs.push((attr.into(), AttrValue::I64(value)));
+            assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)), "{attr} on a direct decode");
+        }
+        let f32_req = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1024, 2, 128], false),
+                tensor(Dtype::F32, &[2, 1024, 2, 128], false),
+                tensor(Dtype::S32, &[2], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[2, 1, 16, 128], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            ..direct_req
+        };
+        let PlanOutcome::Accepted(vec_plan) = plan_region(&f32_req).unwrap() else {
+            panic!("expected the f32 vector direct decode accepted");
+        };
+        let decoded_tc = Stage4AttentionPlan::decode(&vec_plan.backend_config).unwrap();
+        assert_eq!(decoded_tc.kind, Stage4AttentionKind::DecodeDirect);
+        assert_eq!(decoded_tc.encode().unwrap(), vec_plan.backend_config);
+        for mutate in [
+            (|plan: &mut Stage4AttentionPlan| plan.requested_splits = 2) as fn(&mut Stage4AttentionPlan),
+            |plan| plan.requested_splits = 0,
+            |plan| plan.has_doc_ids = true,
+            |plan| plan.mask = AttentionMask::SlidingWindow { window_size: 0 },
+            |plan| plan.merge_sinks = Some(Sinks::Head),
+        ] {
+            let mut bad = decoded_tc.clone();
+            mutate(&mut bad);
+            assert!(bad.encode().is_err());
+        }
         // Raw-byte wire mutation: corrupting `requested_splits` (`1 -> 2`) on `DecodeDirect`
         // must be rejected by `Stage4AttentionPlan::decode`.
         // Layout: magic(4)+abi(4)+sm(2)+kind(1)+io(1)+8*u32(32)+mask(1)+win(4)+5*bool(5)+bk(4)=58.
-        let mut raw = tc_plan.backend_config.clone();
+        let mut raw = vec_plan.backend_config.clone();
         raw[58..62].copy_from_slice(&2u32.to_le_bytes());
         assert!(Stage4AttentionPlan::decode(&raw).is_err());
 
@@ -1332,20 +1414,21 @@ mod tests {
             assert!(bad_merge.encode().is_err());
         }
 
-        // 5. Head-major paged decode `[Hkv, num_pages, page_size, D]` round-trip & contiguous rejection.
+        // 5. Head-major paged decode `[Hkv, num_pages, page_size, D]` round-trip & contiguous rejection, on the vector
+        // kernel an f32 decode keeps.
         let hm_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
             composite_version: 1,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
-                tensor(Dtype::Bf16, &[2, 32, 16, 128], false),
-                tensor(Dtype::Bf16, &[2, 32, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 32, 16, 128], false),
+                tensor(Dtype::F32, &[2, 32, 16, 128], false),
                 tensor(Dtype::S32, &[2], false),
                 tensor(Dtype::S32, &[2, 16], false),
             ],
             results: vec![
-                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 128], false),
                 tensor(Dtype::F32, &[2, 16, 1], false),
             ],
             attrs: vec![

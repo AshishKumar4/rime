@@ -552,8 +552,8 @@ impl<'a> AttrMap<'a> {
         }
     }
 
-    pub(crate) fn ensure_empty(self) -> Result<(), String> {
-        if let Some((unknown, _)) = self.entries.into_iter().next() {
+    pub(crate) fn ensure_empty(&self) -> Result<(), String> {
+        if let Some(unknown) = self.entries.keys().next() {
             return Err(format!("unrecognized attribute {unknown:?}"));
         }
         Ok(())
@@ -1451,6 +1451,7 @@ fn resolve_ret_dim_provenance(
         | DimConstraint::LogicalDivArgDim { arg, dim, .. }
         | DimConstraint::SubMulArgDim { arg, dim, .. }
         | DimConstraint::CeilDivArgDim { arg, dim, .. }
+        | DimConstraint::CeilDivMulArgDim { arg, dim, .. }
         | DimConstraint::MultipleOfArgDim { arg, dim }
         | DimConstraint::LogicalCeilDivArgDim { arg, dim, .. } => {
             let comp_op = *operand_indices.get(usize::from(arg))? as usize;

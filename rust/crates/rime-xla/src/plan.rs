@@ -64,6 +64,10 @@ fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<Plan
         | CompositeFamily::RecurrenceChunked => {
             plan_stage4_family_composite_detailed(req, results_optional)
         }
+        // A decode that runs on the forward's kernel (`decodes_on_forward`) is planned as the attention family's.
+        CompositeFamily::AttentionDecodeQsa if crate::stage4_families::decodes_on_forward(req) => {
+            plan_stage4_family_composite_detailed(req, results_optional)
+        }
         CompositeFamily::AttentionDecodeQsa => {
             plan_stage4_attention_composite_detailed(req, results_optional)
         }
