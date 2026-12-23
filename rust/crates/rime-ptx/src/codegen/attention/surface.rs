@@ -2255,15 +2255,10 @@ fn emit_load_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
     }
 }
 
-/// Emits the store of `f32` `src`, rounded once to the queries' type, at shared address `at` and, where the forward keeps
-/// what it multiplied, at element `col` of its row of `Q'` (`%rd_pl_row`).
-fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (at, col): (&str, &str), src: &str, keeps: bool) {
+/// Emits the store of `f32` `src`, rounded once to the queries' type, at shared address `at`.
+fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, src: &str) {
     let cvt = if spec.dtype == crate::codegen::ir::MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
     body.extend([format!("{cvt} %h_pl, {src};"), format!("st.shared.b16 [{at}], %h_pl;")]);
-    if keeps {
-        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-        body.extend([format!("mul.wide.u32 %rd_pl_ptr, {col}, {elem};"), "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(), "st.global.b16 [%rd_pl_ptr], %h_pl;".into()]);
-    }
 }
 
 /// Emits the query prologue (`AttentionSurface::query_prologue`) of row `local` of the tile of queries at `tile` laid out
@@ -2379,8 +2374,8 @@ pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodege
                 normed(body, "%f_pl_ya", "%r_pl_ca");
                 normed(body, "%f_pl_yb", "%r_pl_cb");
             }
-            emit_store_query_element(body, spec, ("%r_pl_a", "%r_pl_ca"), "%f_pl_ya", prologue.keeps);
-            emit_store_query_element(body, spec, ("%r_pl_bb", "%r_pl_cb"), "%f_pl_yb", prologue.keeps);
+            emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
+            emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
             body.extend([
                 "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
                 format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {half};"),
@@ -2390,8 +2385,8 @@ pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodege
         }
         None => (0, 0),
     };
-    // The columns no rotation takes: normed, and where the forward keeps them, written to `Q'` as they are otherwise.
-    if prologue.norm_eps.is_some() || prologue.keeps {
+    // The columns no rotation takes, normed.
+    if prologue.norm_eps.is_some() {
         body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_REST_{tag}:")]);
         if last > first {
             body.extend([
@@ -2404,12 +2399,28 @@ pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodege
         element(body, "%r_pl_c", "%r_pl_a");
         emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         normed(body, "%f_pl_xa", "%r_pl_c");
-        emit_store_query_element(body, spec, ("%r_pl_a", "%r_pl_c"), "%f_pl_xa", prologue.keeps);
+        emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         body.extend([
             format!("L_PL_NEXT_{tag}:"),
             "add.u32 %r_pl_c, %r_pl_c, 1;".into(),
             format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
             format!("@%p_pl_loop bra L_PL_REST_{tag};"),
+        ]);
+    }
+    // Where the forward keeps `Q'`, the row as it now lies in the tile, 16 bytes at a time (eight elements lie together
+    // in any of the tile's layouts).
+    if prologue.keeps {
+        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_KEEP_{tag}:")]);
+        element(body, "%r_pl_c", "%r_pl_a");
+        body.extend([
+            "ld.shared.v4.b32 {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}, [%r_pl_a];".into(),
+            format!("mul.wide.u32 %rd_pl_ptr, %r_pl_c, {elem};"),
+            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(),
+            "st.global.v4.b32 [%rd_pl_ptr], {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3};".into(),
+            format!("add.u32 %r_pl_c, %r_pl_c, {};", 16 / elem),
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
+            format!("@%p_pl_loop bra L_PL_KEEP_{tag};"),
         ]);
     }
     body.push(format!("L_PL_DONE_{tag}:"));
@@ -2421,7 +2432,7 @@ pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl>
         return Vec::new();
     }
     let row = query_row(spec, "p");
-    let mut u32s: Vec<String> = ["%r_pl_bytes", "%r_pl_atom", "%r_pl_a", "%r_pl_bb", "%r_pl_c", "%r_pl_p", "%r_pl_ca", "%r_pl_cb", "%r_pl_b", "%r_pl_t", "%r_pl_local", "%r_pl_tile"]
+    let mut u32s: Vec<String> = ["%r_pl_bytes", "%r_pl_atom", "%r_pl_a", "%r_pl_bb", "%r_pl_c", "%r_pl_p", "%r_pl_ca", "%r_pl_cb", "%r_pl_b", "%r_pl_t", "%r_pl_local", "%r_pl_tile", "%r_pl_k0", "%r_pl_k1", "%r_pl_k2", "%r_pl_k3"]
         .map(String::from)
         .to_vec();
     for name in [row.tok, row.pos, row.head, row.bh] {
