@@ -10,12 +10,12 @@ use crate::codegen::abi::{
 };
 use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
+    GemmEpilogue, GemmKernelKind, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
 use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
 pub struct Declared<'a> {
@@ -153,20 +153,35 @@ impl<'a> Hooks<'a> {
         }
     }
 
-    /// Whether the kernels of `family` run its operands' programs: those that stage operands as the tensor
-    /// cores read them (`gemm::staging`). An `mma.sync` kernel's fragments do not yet.
-    pub fn read_on(&self, family: NvidiaIsaFamily) -> Result<(), String> {
+    /// Whether the kernels of `family` run its operands' programs, B laid as the plan stages it: those that stage
+    /// operands as the tensor cores read them (`gemm::staging`), B as it lies (`b_staged_as_it_lies`: K-minor, or
+    /// N-minor where the tensor cores read its type so), not transposed into its stage. An `mma.sync` kernel's
+    /// fragments do not yet.
+    pub fn read_on(&self, family: NvidiaIsaFamily, b_staged_as_it_lies: bool) -> Result<(), GemmPlanError> {
         let staged = matches!(
             family,
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
         );
-        if staged || (self.a.is_none() && self.b.is_none()) {
+        let reads = self.a.is_some() || self.b.is_some();
+        if (staged || !reads) && (b_staged_as_it_lies || self.b.is_none()) {
             Ok(())
         } else {
-            Err(format!(
-                "a GEMM operand read through a program on {family:?}, whose mma.sync fragments do not yet run one"
-            ))
+            Err(GemmPlanError::ProgramUnfit)
         }
+    }
+
+    /// Whether the kernel takes its programs on a target of `facts` at the sites the product `req` names: an
+    /// element's group read where the kernel is grouped alone, FP8 made where the target converts to it, and each
+    /// fitting the product (`Hooked::fits`, `Read::fits`).
+    pub fn admitted(&self, req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(), GemmPlanError> {
+        let grouped = matches!(req.kind, GemmKernelKind::GroupedGmm);
+        let programs = self.epilogue.into_iter().chain([self.a, self.b].into_iter().flatten().map(|read| read.program));
+        for program in programs {
+            if (program.reads_group() && !grouped) || (program.makes_fp8() && !facts.supports_fp8) {
+                return Err(GemmPlanError::ProgramUnfit);
+            }
+        }
+        self.fits(req).map_err(|_| GemmPlanError::ProgramUnfit)
     }
 
     /// Whether its programs fit the product `req` names (`Hooked::fits`, `Read::fits`).
@@ -182,7 +197,7 @@ impl<'a> Hooks<'a> {
 }
 
 /// The hooks type an operand element of `dtype` is.
-const fn element_type(dtype: MmaDType) -> Option<Dtype> {
+pub(crate) const fn element_type(dtype: MmaDType) -> Option<Dtype> {
     match dtype {
         MmaDType::Bf16 => Some(Dtype::Bf16),
         MmaDType::F16 => Some(Dtype::F16),
@@ -194,6 +209,13 @@ const fn element_type(dtype: MmaDType) -> Option<Dtype> {
 }
 
 impl Read<'_> {
+    /// `dst` (a `.u32`), the bytes of a row of the depths in `k` as the operand lies: the stride between a
+    /// grouped B's matrices is its rows' (a bank's too), whatever type the product multiplies.
+    pub(crate) fn emit_row_bytes(&self, body: &mut Vec<String>, k: &str, dst: &str) {
+        let bytes = self.stored.checked_tile_bytes(1).unwrap_or(1);
+        body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
+    }
+
     /// Whether the read fits the product `req` names: an operand that lies as a whole element type, a program
     /// of one lane and one output of the product's type, on a product its own elements scale none of.
     pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
@@ -241,15 +263,15 @@ impl<'a> Hooked<'a> {
 
     /// The program's sides as the kernel's next arguments (`p_hook_s{i}`, `p_hook_a{i}`, `p_hook_b{i}` by
     /// role) and an epilogue's outputs past the first as its next results (`p_hook_o{j}`), each over `extents`
-    /// (`Program::side_specs`; an output the product's shape, of its own type).
-    pub fn declare(&self, declared: &mut Declared<'_>, extents: Extents) {
+    /// (`Program::side_specs`; an output the product's shape, of its own type): none where a side's runs are
+    /// ones the ABI states no divisor for.
+    pub fn declare(&self, declared: &mut Declared<'_>, extents: Extents) -> Result<(), GemmPlanError> {
         let (param, _) = self.role.sides();
-        for (side, spec) in self
+        let specs = self
             .program
             .side_specs(extents.rows, extents.cols, extents.groups)
-            .into_iter()
-            .enumerate()
-        {
+            .ok_or(GemmPlanError::ProgramUnfit)?;
+        for (side, spec) in specs.into_iter().enumerate() {
             declared.params.push(PtxParam {
                 name: format!("{param}{side}"),
                 kind: PtxParamKind::Scalar(PtxType::U64),
@@ -280,6 +302,7 @@ impl<'a> Hooked<'a> {
             });
             declared.scalar_rules.push(ScalarParamRule::Any);
         }
+        Ok(())
     }
 
     /// Whether the program fits the product `req` names, as the kernel hands it its lanes and stores its first
@@ -463,19 +486,20 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
                 "cvt.rn.satfinite.{pair}.f32 %hkh0, {value}, {value};"
             ));
             body.push("mov.b32 %hkw0, {%hkh0, %hkh0};".into());
-            body.push("st.global.u8 [%hkd0], %hkw0;".into());
+            body.push("and.b32 %hkr3, %hkw0, 255;".into());
+            body.push("st.global.u8 [%hkd0], %hkr3;".into());
         }
     }
 }
 
 /// `%hkd0`, the address of `element`'s place (its stored row's) in a `[rows, cols]` buffer of `dtype` at `base`.
 fn emit_stored_address(body: &mut Vec<String>, dtype: Dtype, base: &str, element: Element<'_>) {
+    // In 64 bits: an output spans any extent.
     body.push(format!("mov.u32 %hkr0, {};", element.cols));
-    body.push(format!(
-        "mad.lo.u32 %hkr0, {}, %hkr0, {};",
-        element.stored, element.col
-    ));
-    body.push(format!("mul.wide.u32 %hkd0, %hkr0, {};", dtype.bytes()));
+    body.push(format!("mul.wide.u32 %hkd0, {}, %hkr0;", element.stored));
+    body.push(format!("cvt.u64.u32 %hkd1, {};", element.col));
+    body.push("add.u64 %hkd0, %hkd0, %hkd1;".into());
+    body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
     body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
 }
 

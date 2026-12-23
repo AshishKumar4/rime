@@ -509,16 +509,16 @@ fn build_stage4_gemm_abi_and_params(
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
         let cols = Extent { arg: 1, dim: b_n_dim, div: if is_swiglu { 2 } else { 1 } };
-        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups });
+        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`).
     if let Some(read) = hooks.a {
         let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
-        Hooked::of(read.program, Role::A).declare(&mut declared, extents);
+        Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
         let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(1, 1 - b_n_dim), groups };
-        Hooked::of(read.program, Role::B).declare(&mut declared, extents);
+        Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
 
 
@@ -626,7 +626,7 @@ fn build_stage4_hopper_wgmma(
         a_bytes + b_bytes + scale_bytes,
     );
     // Operands read through programs (`hooked::Read`): A's rows span M, B's its N.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None);
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, spec.req.accurate);
     if !a_uses_tma {
         let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
         staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A", a_read);
@@ -2300,7 +2300,7 @@ pub fn plan_stage4_gemm_hooked(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
-    hooks.fits(spec.req).map_err(EmitError::Internal)?;
+    hooks.admitted(spec.req, facts)?;
     let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
@@ -2331,7 +2331,7 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    hooks.read_on(exec_family).map_err(EmitError::Internal)?;
+    hooks.read_on(exec_family, !spec.b_kn || b_kn_swz.is_some())?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())

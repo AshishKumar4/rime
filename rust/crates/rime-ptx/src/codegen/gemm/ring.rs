@@ -1132,7 +1132,7 @@ fn build_ws_tcgen05_kernel(
     );
     // Operands read through programs (`hooked::Read`): A's rows span `M_src` (M where dense), B's its N.
     let a_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
-    let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some("%r_g"));
+    let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some("%r_g"), req.accurate);
     if !a_uses_tma && !a_copied {
         let row_lim = if is_gmm { "%r_gend" } else { "%r_M" };
         let rows = if has_gather {
@@ -1324,7 +1324,15 @@ fn build_ws_tcgen05_kernel(
             body.push("mov.u32 %r_kbytes, %r_K;".into());
         }
         if !b_uses_tma && is_gmm {
-            body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_kbytes;".into());
+            // Its matrices a W's rows apart as they lie, read through a program or not (a bank's alike).
+            let w_row = match hooks.b {
+                Some(read) => {
+                    read.emit_row_bytes(&mut body, "%r_K", "%r_sg_tmp");
+                    "%r_sg_tmp"
+                }
+                None => "%r_kbytes",
+            };
+            body.push(format!("mul.wide.u32 %rd_w_stride, %r_N, {w_row};"));
         }
     }
     staging.emit_setup(&mut body);

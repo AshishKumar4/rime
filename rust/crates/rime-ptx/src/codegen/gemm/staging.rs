@@ -93,6 +93,8 @@ pub(crate) struct StagedRead<'a> {
     pub(crate) hooked: Hooked<'a>,
     pub(crate) rows: &'a str,
     pub(crate) group: Option<&'a str>,
+    /// Whether the program computes as the request's `accurate` asks (`hooks::emit::Site::accurate`).
+    pub(crate) accurate: bool,
 }
 
 /// Along which coordinate a staged row's elements go: K, the row being one of the operand's own; or a B's N
@@ -462,7 +464,7 @@ impl StagedRows<'_> {
                     body.push(format!("min.u32 %r_sg_kc, %r_sg_kc, {last};"));
                     let lane = format!("%f_sg_e{e}");
                     emit_widen(body, read.stored, e * stored_bytes, &lane);
-                    let made = read.hooked.element(body, &[lane.as_str()], element_row, false);
+                    let made = read.hooked.element(body, &[lane.as_str()], element_row, read.accurate);
                     body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
                 }
                 emit_narrow(body, placed, elements);
@@ -554,14 +556,21 @@ impl StagedRows<'_> {
 }
 
 /// A GEMM's operands read through programs (`hooked::Hooks`), as staging reads them: A's sides spanning the rows
-/// in `rows.0`, B's those in `rows.1`, each by the group in `group` where grouped.
+/// in `rows.0`, B's those in `rows.1`, each by the group in `group` where grouped, computing as `accurate` asks.
 pub(crate) fn staged_reads<'a>(
     hooks: Hooks<'a>,
     rows: (&'a str, &'a str),
     group: Option<&'a str>,
+    accurate: bool,
 ) -> (Option<StagedRead<'a>>, Option<StagedRead<'a>>) {
     let staged = |read: Option<Read<'a>>, role: Role, rows: &'a str| {
-        read.map(|read| StagedRead { stored: read.stored, hooked: Hooked::of(read.program, role), rows, group })
+        read.map(|read| StagedRead {
+            stored: read.stored,
+            hooked: Hooked::of(read.program, role),
+            rows,
+            group,
+            accurate,
+        })
     };
     (staged(hooks.a, Role::A, rows.0), staged(hooks.b, Role::B, rows.1))
 }
@@ -585,14 +594,21 @@ fn emit_widen(body: &mut Vec<String>, stored: MmaDType, offset: u32, dst: &str) 
             body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
             body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
         }
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => {
+        MmaDType::F8E4M3 => {
             // The byte as the low half of a pair, widened to F16 and then to F32.
-            let pair = if stored == MmaDType::F8E4M3 { "e4m3x2" } else { "e5m2x2" };
             body.push(format!("shr.u32 %r_sg_tmp, {word}, {shift};"));
             body.push("and.b32 %r_sg_tmp, %r_sg_tmp, 255;".into());
             body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
-            body.push(format!("cvt.rn.f16x2.{pair} %b_sg_pair, %rs_sg_h0;"));
+            body.push("cvt.rn.f16x2.e4m3x2 %b_sg_pair, %rs_sg_h0;".into());
             body.push("mov.b32 {%rs_sg_h0, %rs_sg_h1}, %b_sg_pair;".into());
+            body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
+        }
+        MmaDType::F8E5M2 => {
+            // An E5M2 code is an F16's upper byte.
+            body.push(format!("shr.u32 %r_sg_tmp, {word}, {shift};"));
+            body.push("and.b32 %r_sg_tmp, %r_sg_tmp, 255;".into());
+            body.push("shl.b32 %r_sg_tmp, %r_sg_tmp, 8;".into());
+            body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
             body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
         }
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
@@ -605,9 +621,10 @@ fn emit_widen(body: &mut Vec<String>, stored: MmaDType, offset: u32, dst: &str) 
 fn emit_narrow(body: &mut Vec<String>, placed: MmaDType, elements: u32) {
     let e = |i: u32| format!("%f_sg_e{i}");
     match placed {
+        // The FP32 value whole: the tensor cores read a TF32 operand's leading bits of it, as they read one TMA loads.
         MmaDType::Tf32 => {
             for j in 0..elements {
-                body.push(format!("cvt.rna.tf32.f32 %r_sg_o{j}, {};", e(j)));
+                body.push(format!("mov.b32 %r_sg_o{j}, {};", e(j)));
             }
         }
         MmaDType::Bf16 | MmaDType::F16 => {
@@ -1228,7 +1245,13 @@ mod tests {
                     let at = 1024;
                     let size = at + rows * row_bytes;
                     let mut staging = Staging::new(placed, tile_k, "%r_K", None, 1, false, size);
-                    let read = StagedRead { stored, hooked: Hooked::of(&made, Role::A), rows: "%r_M", group: None };
+                    let read = StagedRead {
+                        stored,
+                        hooked: Hooked::of(&made, Role::A),
+                        rows: "%r_M",
+                        group: None,
+                        accurate: false,
+                    };
                     staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A", Some(read));
                     let got = stage(&staging, step, 0, size, &bytes, &gathered);
                     let atom_bytes = stage_atom_bytes(placed, swizzle, tile_k);

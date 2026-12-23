@@ -5906,13 +5906,22 @@ private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRe
       · exact absurd h h2
 
 set_option maxHeartbeats 800000 in
-/-- `read_rows` never panics, and stages an operand read through a program (`GemmReads`) as `GemmRows` says: B lies as it
-did, an operand TMA did not load stays unloaded, and where B lies K-minor TMA still loads both operands or neither. -/
+/-- `read_rows` never panics, and stages an operand read through a program (`GemmReads`) exactly as `GemmRows` says: B
+lies as it did; an operand read through a program lies as it asks and TMA does not load it, nor, where B lies K-minor,
+the other operand; with no operand read so, the rows are as they were; an operand TMA did not load stays unloaded,
+and where B lies K-minor TMA still loads both operands or neither. -/
 @[step]
 private theorem read_rows_spec (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
     (hboth : rows.b_n_minor = false → rows.b_tma = rows.a_tma) :
     codegen.gemm.plan.read_rows rows reads ⦃ r =>
-      r.b_n_minor = rows.b_n_minor ∧ (rows.a_tma = false → r.a_tma = false) ∧
+      r.b_n_minor = rows.b_n_minor ∧
+        (∀ x, reads.a = some x → r.a_raw = x ∧ r.a_tma = false) ∧
+        (∀ x, reads.b = some x → r.b_raw = x ∧ r.b_tma = false) ∧
+        (reads.a = none → r.a_raw = rows.a_raw) ∧
+        (reads.b = none → r.b_raw = rows.b_raw) ∧
+        (rows.b_n_minor = false → (reads.a ≠ none ∨ reads.b ≠ none) → r.a_tma = false ∧ r.b_tma = false) ∧
+        (reads.a = none → reads.b = none → r.a_tma = rows.a_tma ∧ r.b_tma = rows.b_tma) ∧
+        (rows.a_tma = false → r.a_tma = false) ∧
         (r.b_n_minor = false → r.b_tma = r.a_tma) ⦄ := by
   unfold codegen.gemm.plan.read_rows
   cases ha : reads.a <;> cases hb : reads.b <;> cases hn : rows.b_n_minor <;> cases hat : rows.a_tma <;>
@@ -6027,7 +6036,7 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
   apply WP.spec_bind (read_rows_spec
     { a_tma, b_tma, b_n_minor := minor, a_raw := req.dtype, b_raw := req.dtype } reads hboth)
   intro rows hrows
-  obtain ⟨hrows_minor, hrows_a, hrows_both⟩ := hrows
+  obtain ⟨hrows_minor, -, -, -, -, -, -, hrows_a, hrows_both⟩ := hrows
   apply WP.spec_mono (plan_gemm_rows_spec req facts rows hm hn hk hpdl hclc
     (fun h => ⟨(hgrp h).2.1, (hgrp h).2.2.1⟩) hnot_gemv hnot_merge hnot_wo
     (fun ht hmx hnv => hrows_a (htgmm ht hmx hnv))
