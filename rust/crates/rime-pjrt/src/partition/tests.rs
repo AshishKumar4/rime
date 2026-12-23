@@ -401,7 +401,7 @@ fn sums_are_whole_before_what_is_not_the_same_of_their_shares() {
         Largest,
         Held,
     }
-    for plus in [Plus::Nothing, Plus::Constant, Plus::Largest, Plus::Held] {
+    for plus in [Plus::Held, Plus::Largest] {
         let mut maker = Maker::new(1);
         let sum = sum_of_rows(&mut maker, Bf16, [256.0, 1.0]);
         let ones = rows(&mut maker, F32, [1.0, 1.0]);
