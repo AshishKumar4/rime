@@ -6,11 +6,12 @@
 
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
+use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Dropout, InitialState, KeySpans, PrefillTileConfig,
-    Rounds, derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
-    validate_prefill_tiles,
+    Rounds, derive_attention_plan, derive_prefill_resources, emit_attention_ptx_with_facts,
+    output_over_scores, plan_attention_with_facts, validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -32,10 +33,10 @@ use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
     finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
-    parse_swizzle_str, planned_emission, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
+    parse_swizzle_str, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
@@ -597,6 +598,39 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
+    fn plan_abi(
+        &self,
+        encoded_plan: &[u8],
+        device: &DeviceTarget,
+    ) -> Result<(FormalKernelAbi, (u32, u32)), EmitError<String>> {
+        let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
+            .map_err(EmitError::Plan)?;
+        match *self {
+            Self::Reduction { .. } => {
+                let spec = self.reduction_spec().ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
+                })?;
+                let planned = plan_reduction_kernel_with_facts(spec, facts)
+                    .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+            }
+            Self::Attention { .. } => {
+                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
+                })?;
+                let planned = plan_attention_with_facts(&spec, facts).map_err(emit_reason)?;
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+            }
+            Self::Recurrence { .. } => {
+                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
+                })?;
+                let planned = plan_recurrence_with_facts(&spec, facts).map_err(emit_reason)?;
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+            }
+        }
+    }
+
     fn emit_kernel(
         &self,
         encoded_plan: &[u8],
@@ -612,46 +646,10 @@ impl Stage4FamilyPlan {
                 emit_reduction_kernel_with_facts(spec, facts)
                     .map_err(emit_reason)
             }
-            Self::Attention {
-                target_sm,
-                direction,
-                dtype,
-                block_q,
-                block_kv,
-                head_dim,
-                value_dim,
-                surface,
-                stages,
-                cluster_ctas,
-                allow_nonportable_cluster,
-                uses_cta_group_2,
-                uses_pdl,
-                mask,
-                softcap,
-                gqa_ratio,
-                swizzle,
-                ..
-            } => {
-                let spec = AttentionCodegenSpec {
-                    symbol: self.canonical_symbol(encoded_plan),
-                    target_sm,
-                    direction,
-                    dtype,
-                    block_q,
-                    block_kv,
-                    head_dim,
-                    value_dim,
-                    stages,
-                    cluster_ctas,
-                    allow_nonportable_cluster,
-                    uses_cta_group_2,
-                    uses_pdl,
-                    mask,
-                    softcap,
-                    gqa_ratio,
-                    swizzle,
-                    surface,
-                };
+            Self::Attention { .. } => {
+                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
+                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
+                })?;
                 emit_attention_ptx_with_facts(&spec, facts)
                     .map_err(emit_reason)
             }
@@ -663,6 +661,52 @@ impl Stage4FamilyPlan {
                     .map_err(emit_reason)
             }
         }
+    }
+
+    fn attention_spec(&self, encoded_plan: &[u8]) -> Option<AttentionCodegenSpec> {
+        let Self::Attention {
+            target_sm,
+            direction,
+            dtype,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            surface,
+            stages,
+            cluster_ctas,
+            allow_nonportable_cluster,
+            uses_cta_group_2,
+            uses_pdl,
+            mask,
+            softcap,
+            gqa_ratio,
+            swizzle,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        Some(AttentionCodegenSpec {
+            symbol: self.canonical_symbol(encoded_plan),
+            target_sm,
+            direction,
+            dtype,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            stages,
+            cluster_ctas,
+            allow_nonportable_cluster,
+            uses_cta_group_2,
+            uses_pdl,
+            mask,
+            softcap,
+            gqa_ratio,
+            swizzle,
+            surface,
+        })
     }
 
     fn reduction_spec(&self) -> Option<ReductionSpec> {
@@ -1443,6 +1487,14 @@ fn build_family_plan(
                         }
                     }
                 }
+            } else if !matches!(decay, DecayKind::None)
+                && let Some(g) = req.operands.get(2).filter(|t| t.dims.len() >= 3)
+            {
+                u32::try_from(g.dims[2]).unwrap_or(0)
+            } else if delta_rule
+                && let Some(beta) = req.operands.get(3).filter(|t| t.dims.len() == 3)
+            {
+                u32::try_from(beta.dims[2]).unwrap_or(0)
             } else {
                 0
             };
@@ -1593,79 +1645,22 @@ pub(crate) fn plan_stage4_family_composite_detailed(
     };
     let backend_config = plan.encode();
     let scalar_f32_bits = plan.scalar_f32_bits();
-    if let Some(spec) = plan.reduction_spec() {
-        let facts = match device_facts(
-            plan.target_sm(),
-            req.target.smem_per_block_optin,
-            req.target.sm_count,
-        ) {
-            Ok(f) => f,
-            Err(reason) => return Ok(PlanResult::declined(reason)),
-        };
-        let planned = match plan_reduction_kernel_with_facts(spec, facts) {
-            Ok(p) => p,
-            Err(reason) => {
-                return Ok(PlanResult::declined(format!(
-                    "Stage 4 {} kernel rejected: {reason:?}",
-                    plan.composite_name()
-                )));
-            }
-        };
-        return finalize_stage4_plan_abi(
-            req,
-            target_sm,
-            &planned.formal_abi,
-            planned.isa_plan.ptx_version,
-            required_output_aliases(&planned.formal_abi),
-            &scalar_f32_bits,
-            backend_config,
-            b"rime.xla.plan.stage4_families.v1",
-            plan.composite_name(),
-            results_optional,
-        );
-    }
-    if let Some(spec) = plan.recurrence_spec(&backend_config) {
-        let facts = match device_facts(
-            plan.target_sm(),
-            req.target.smem_per_block_optin,
-            req.target.sm_count,
-        ) {
-            Ok(f) => f,
-            Err(reason) => return Ok(PlanResult::declined(reason)),
-        };
-        let planned = match plan_recurrence_with_facts(&spec, facts).map_err(emit_reason) {
-            Ok(p) => p,
-            Err(EmitError::Plan(reason)) => {
-                return Ok(PlanResult::declined(format!(
-                    "Stage 4 {} kernel rejected: {reason}",
-                    plan.composite_name()
-                )));
-            }
-            Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
-        };
-        return finalize_stage4_plan_abi(
-            req,
-            target_sm,
-            &planned.formal_abi,
-            planned.isa_plan.ptx_version,
-            required_output_aliases(&planned.formal_abi),
-            &scalar_f32_bits,
-            backend_config,
-            b"rime.xla.plan.stage4_families.v1",
-            plan.composite_name(),
-            results_optional,
-        );
-    }
-    let emitted = match planned_emission(plan.emit_kernel(&backend_config, &req.target), plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanResult::declined(reason)),
+    let (formal_abi, ptx_version) = match plan.plan_abi(&backend_config, &req.target) {
+        Ok(planned) => planned,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = required_output_aliases(&emitted.formal_abi);
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
-        output_aliases,
+        &formal_abi,
+        ptx_version,
+        required_output_aliases(&formal_abi),
         &scalar_f32_bits,
         backend_config,
         b"rime.xla.plan.stage4_families.v1",
@@ -2635,5 +2630,107 @@ mod tests {
         assert_eq!(tight_st, 1);
         tight_req.attrs.push(("stages".into(), AttrValue::I64(2)));
         assert!(matches!(plan_region(&tight_req).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    #[test]
+    fn attention_plan_abi_matches_emitted_and_omitted_results_enforce_grid_and_c96() {
+        let b300 = target(10, 3, true, 232_448, 160);
+        let h100 = target(9, 0, true, 232_448, 132);
+        let facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+
+        // 1. Emission-free prefill attention planner matches emitted FormalKernelAbi (fwd + bwd).
+        for direction in [AttentionDirection::Forward, AttentionDirection::BackwardDkvDq] {
+            let spec = AttentionCodegenSpec {
+                symbol: "rime_test_attn_abi_parity".into(),
+                target_sm: TargetSm::Sm103a,
+                direction,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    heads: 4,
+                    ..AttentionSurface::default()
+                },
+            };
+            let planned = plan_attention_with_facts(&spec, facts).unwrap();
+            let emitted = emit_attention_ptx_with_facts(&spec, facts).unwrap();
+            let mut norm_emitted = emitted.formal_abi.clone();
+            norm_emitted.starts = Default::default();
+            norm_emitted.ptx_blake3 = [0u8; 32];
+            assert_eq!(planned.formal_abi, norm_emitted);
+            assert_eq!(planned.isa_plan.ptx_version, emitted.module.ptx_version);
+        }
+
+        // 2. SM103a chunked recurrence C=96 with omitted chunk_size and omitted results infers
+        // C=96 from g[4, 2, 96] when decay != none.
+        let c96_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::F32, &[4, 2, 96], false),
+            ],
+            results: Vec::new(),
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let c96_dims = crate::plan::plan_composite_output_dims(&c96_req)
+            .unwrap()
+            .expect("C=96 omitted-results recurrence should infer chunk_size=96 from g");
+        assert_eq!(
+            c96_dims,
+            vec![Some(vec![
+                Some(vec![(0, 0)]),
+                Some(vec![(0, 1)]),
+                Some(vec![]),
+                Some(vec![]),
+            ])]
+        );
+
+        // 3. H100 cluster_ctas=2 with Sq=192 and explicit block_q=64 produces grid.x=3 which
+        // splits the 2-CTA cluster; omitted-results planning must decline via abi.rs grid check.
+        let split_cluster_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+                tensor(Dtype::Bf16, &[4, 192, 64], false),
+            ],
+            results: Vec::new(),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("none".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("block_q".into(), AttrValue::I64(64)),
+                ("block_kv".into(), AttrValue::I64(64)),
+                ("stages".into(), AttrValue::I64(2)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert_eq!(
+            crate::plan::plan_composite_output_dims(&split_cluster_req).unwrap(),
+            None,
+            "omitted-results plan must reject split cluster grid.x=3 for cluster_ctas=2"
+        );
     }
 }

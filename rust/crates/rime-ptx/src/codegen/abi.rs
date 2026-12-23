@@ -2486,6 +2486,64 @@ pub fn validate_runtime_buffers(
     Ok(())
 }
 
+/// Validates operand buffer contracts and operand-determined grid/cluster rules against `abi` when
+/// results are omitted at trace time, reusing [`buffer_violation`] and [`eval_grid_rule`] and
+/// deferring only result-dependent constraints (`DimConstraint::EqRetDim`, `GridDimRule::EqRetDim`).
+pub fn check_operands_and_grid_against_abi(
+    abi: &FormalKernelAbi,
+    args: &[BufferContract],
+) -> Result<(), AbiError> {
+    if args.len() != abi.arg_specs.len() {
+        return Err(AbiError::Arity {
+            args: args.len() as u32,
+            rets: 0,
+            expected_args: abi.arg_specs.len() as u32,
+            expected_rets: abi.ret_specs.len() as u32,
+        });
+    }
+    for (a, (&buf, &spec)) in args.iter().zip(&abi.arg_specs).enumerate() {
+        let mut deferred_spec = spec;
+        for d in &mut deferred_spec.dims {
+            if matches!(d, DimConstraint::EqRetDim { .. }) {
+                *d = DimConstraint::AnyPos;
+            }
+        }
+        if let Some(violation) =
+            buffer_violation(BufferRef::Arg(a as u8), buf, deferred_spec, args, &[], abi.subbyte_fp4)
+        {
+            return Err(violation);
+        }
+    }
+    let limits = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
+    for axis in 0..3 {
+        let rule = abi.grid_rules[axis];
+        if matches!(rule, GridDimRule::EqRetDim { .. }) {
+            continue;
+        }
+        let cluster = abi.required_cluster[axis];
+        match eval_grid_rule(rule, args, &[]) {
+            None => return Err(AbiError::GridUndefined { axis: axis as u8, rule }),
+            Some(extent) => {
+                if extent == 0 || extent > limits[axis] as u64 {
+                    return Err(AbiError::GridOutOfRange {
+                        axis: axis as u8,
+                        extent,
+                        max: limits[axis],
+                    });
+                }
+                if !positive_multiple(Some(extent), cluster as u64) {
+                    return Err(AbiError::GridSplitsCluster {
+                        axis: axis as u8,
+                        extent,
+                        cluster,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
