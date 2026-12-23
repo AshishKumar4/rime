@@ -29,7 +29,7 @@ def integers(seed, *shape):
 
 
 def product(a, b):
-    return (a.astype(np.float32) @ b.astype(np.float32)).astype(BF16)
+    return (a.astype(np.float32) @ b.astype(np.float32)).astype(a.dtype)
 
 
 def rmsnorm(x):
@@ -55,13 +55,14 @@ def near(found, wanted, by=0.02):
 # the times before have ended.
 columns = jax.jit(jnp.dot)
 rows = jax.jit(lambda a, b: lax.dot_general(a, b, (((1,), (1,)), ((), ()))))
-right = integers(0, N, K)
-for run, given in (columns, right.T.copy()), (rows, right):
-    lefts = [integers(seed, M, K) for seed in range(1, 5)]
-    found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
-    for left, result in zip(lefts, found, strict=True):
-        assert result.dtype == BF16 and result.shape == (M, N)
-        np.testing.assert_array_equal(np.asarray(result), product(left, right.T))
+for dtype in BF16, np.float16:
+    right = integers(0, N, K).astype(dtype)
+    for run, given in (columns, right.T.copy()), (rows, right):
+        lefts = [integers(seed, M, K).astype(dtype) for seed in range(1, 5)]
+        found = [run(jax.device_put(left), jax.device_put(given)) for left in lefts]
+        for left, result in zip(lefts, found, strict=True):
+            assert result.dtype == dtype and result.shape == (M, N)
+            np.testing.assert_array_equal(np.asarray(result), product(left, right.T))
 
 
 # What one operation makes, the next one reads.
