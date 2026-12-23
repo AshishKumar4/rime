@@ -2572,10 +2572,6 @@ def maxInnerBoxBytes : codegen.tma.TmaSwizzle → Option ℕ
   cases a <;> cases b <;> simp [codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq,
     codegen.tma.TmaInterleave.read_discriminant, WP.spec_ok]
 
-@[step] private theorem swz_eq_spec (a b : codegen.tma.TmaSwizzle) :
-    codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq a b ⦃ _ => True ⦄ := by
-  cases a <;> cases b <;> simp [codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq, WP.spec_ok]
-
 @[step] private theorem il_ne_spec (a b : codegen.tma.TmaInterleave) :
     core.cmp.PartialEq.ne.trait_default codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave a b ⦃ _ => True ⦄ := by
   cases a <;> cases b <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
