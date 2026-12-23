@@ -2037,17 +2037,32 @@ fn emit_key_gather(
     ]);
 }
 
-/// Emits the end of a stage of codes whose copies the loading warp has waited for (`cp.async.wait_group`): its lanes
-/// meet, take the stage the `%r_cc_pend_*` registers name (its area, tiles and barrier) into its tiles (`codes::emit_code_convert`, `rows` keys), hand
+/// Emits the end of a stage of codes whose copies the loading warp has waited for (`cp.async.wait_group`): once the
+/// products of the tile `stages` before have read its tiles (where the ring `refills`, `%p_cc_pend_refill` of its
+/// empty barrier `%r_cc_pend_ebar` at parity `%r_cc_pend_epar`), its lanes meet, take the stage the `%r_cc_pend_*`
+/// registers name (its area, tiles and barrier) into its tiles (`codes::emit_code_convert`, `rows` keys), hand
 /// what they wrote to the async proxy the products read through, and each arrives at the stage's barrier.
+#[allow(clippy::too_many_arguments)]
 fn emit_code_stage_end(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     codes: &codes::CodeStage,
     (keys, values): (TileLayout, TileLayout),
     rows: u32,
+    refills: bool,
     tag: &str,
 ) {
+    // The products read the tiles through the async proxy; the lanes write them through the generic one.
+    if refills {
+        body.extend([
+            format!("@!%p_cc_pend_refill bra L_CC_FREE_{tag};"),
+            format!("L_CC_EMPTY_{tag}:"),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_cc, [%r_cc_pend_ebar], %r_cc_pend_epar;".into(),
+            format!("@!%p_cc bra L_CC_EMPTY_{tag};"),
+            "fence.proxy.async.shared::cta;".into(),
+            format!("L_CC_FREE_{tag}:"),
+        ]);
+    }
     body.push("bar.warp.sync 0xffffffff;".into());
     codes::emit_code_convert(body, spec, codes, "%r_cc_pend_area", ("%r_cc_pend_k", keys), ("%r_cc_pend_v", values), rows, ("%r_lane", 32), tag);
     body.extend(["fence.proxy.async.shared::cta;".into(), "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_cc_pend_bar];".into()]);
@@ -2614,8 +2629,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     if rounds {
         surface::emit_walk_position(&mut body, "%r_walk", "%r_load_kv");
     }
-    if refills {
-        // A stage is filled again once the products of the tile `stages` before have read it.
+    // A stage is filled again once the products of the tile `stages` before have read it; a stage of codes lands in its
+    // own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
+    if refills && codes.is_none() {
         body.extend([
             format!("setp.lt.u32 %p_first_round, %r_loads, {};", spec.stages),
             "@%p_first_round bra L_LOAD_ISSUE;".into(),
@@ -2652,7 +2668,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         codes.emit_area(&mut body, "%r_cc_area", "%r_stage", "%r_smem32");
         codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_k_kv_row", local_kv), ("%r_lane", 32), "LOAD");
         body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_LOAD_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
-        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, "LOAD");
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, refills, "LOAD");
         body.extend([
             "L_LOAD_CONVERTED:".into(),
             "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
@@ -2660,6 +2676,10 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.u32 %r_cc_pend_k, %r_load_k;".into(),
             "mov.u32 %r_cc_pend_v, %r_load_v;".into(),
             "mov.u32 %r_cc_pend_bar, %r_load_bar;".into(),
+            format!("setp.ge.u32 %p_cc_pend_refill, %r_loads, {};", spec.stages),
+            "mad.lo.u32 %r_cc_pend_ebar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_cc_pend_ebar, %r_cc_pend_ebar, {kv_empty_off};"),
+            "xor.b32 %r_cc_pend_epar, %r_phase, 1;".into(),
         ]);
     } else if gathers {
         emit_key_gather(
@@ -2747,7 +2767,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     // The last stage of codes, once its copies land.
     if let Some(codes) = &codes {
         body.extend(["L_LOAD_DRAIN:".into(), format!("@!%p_cc_pending bra {role_exit};"), "cp.async.wait_group 0;".into()]);
-        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, "DRAIN");
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, refills, "DRAIN");
         body.push(format!("bra {role_exit};"));
     }
     if registers.is_some() {
@@ -3475,7 +3495,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
         "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
     ]);
-    if spec.walked_tiles() > spec.stages {
+    // A stage of codes lands in its own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
+    let refills = spec.walked_tiles() > spec.stages;
+    if refills && codes.is_none() {
         body.extend([
             format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
             "@%p_prefill bra L_H_PROD_ISSUE;".into(),
@@ -3507,7 +3529,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         codes.emit_area(&mut body, "%r_cc_area", "%r_stage", "%r_smem32");
         codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_kv", spec.block_kv), ("%r_lane", 32), "H");
         body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_H_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
-        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, "H");
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, refills, "H");
         body.extend([
             "L_H_CONVERTED:".into(),
             "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
@@ -3515,6 +3537,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "mov.u32 %r_cc_pend_k, %r_k_addr;".into(),
             "mov.u32 %r_cc_pend_v, %r_v_addr;".into(),
             "mov.u32 %r_cc_pend_bar, %r_kv_bar;".into(),
+            format!("setp.ge.u32 %p_cc_pend_refill, %r_iter, {};", spec.stages),
+            "mov.u32 %r_cc_pend_ebar, %r_empty_bar;".into(),
+            "mov.u32 %r_cc_pend_epar, %r_phase;".into(),
         ]);
     } else if gathers {
         emit_key_gather(
@@ -3584,7 +3609,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // The last stage of codes, once its copies land.
     if let Some(codes) = &codes {
         body.extend(["L_H_PROD_DRAIN:".into(), "@!%p_cc_pending bra L_H_PROD_EXIT;".into(), "cp.async.wait_group 0;".into()]);
-        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, "H_DRAIN");
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, refills, "H_DRAIN");
     }
     body.extend([
         "L_H_PROD_EXIT:".into(),

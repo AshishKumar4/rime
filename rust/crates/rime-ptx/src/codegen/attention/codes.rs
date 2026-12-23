@@ -53,12 +53,12 @@ impl CodeStage {
 /// The registers the gather and the conversion of a cache of codes take beyond a forward's.
 pub(super) fn code_registers() -> Vec<PtxRegDecl> {
     vec![
-        PtxRegDecl::named(PtxType::Pred, &["%p_cc", "%p_cc_in", "%p_cc_lo", "%p_cc_hi", "%p_cc_pending"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_cc", "%p_cc_in", "%p_cc_lo", "%p_cc_hi", "%p_cc_pending", "%p_cc_pend_refill"]),
         PtxRegDecl::named(
             PtxType::U32,
             &["%r_cc", "%r_cc_row", "%r_cc_col", "%r_cc_tmp", "%r_cc_dst", "%r_cc_e", "%r_cc_b", "%r_cc_x", "%r_cc_stage"],
         ),
-        PtxRegDecl::named(PtxType::U32, &["%r_cc_smem", "%r_cc_area", "%r_cc_pend_area", "%r_cc_pend_k", "%r_cc_pend_v", "%r_cc_pend_bar"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_cc_smem", "%r_cc_area", "%r_cc_pend_area", "%r_cc_pend_k", "%r_cc_pend_v", "%r_cc_pend_bar", "%r_cc_pend_ebar", "%r_cc_pend_epar"]),
         PtxRegDecl::bank(PtxType::B32, "%r_cv", 4),
         PtxRegDecl::bank(PtxType::B32, "%r_co", 8),
         PtxRegDecl::named(PtxType::B16, &["%h_cc0", "%h_cc1", "%h_cc2", "%h_cc3"]),
