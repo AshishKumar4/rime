@@ -2752,6 +2752,14 @@ def codegen_emit_recurrence_step_staged_ptx(
     stochastic_bf16_state: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    last_only: bool = False,
+    has_output: bool = True,
+    out_dtype: str | None = None,
+    has_write_gate: bool = False,
+    readout: str = "after",
+    has_own: bool = False,
+    gate_activation: str = "silu",
+    norm_rounded: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_step_pool_ptx(
     target_sm: str,

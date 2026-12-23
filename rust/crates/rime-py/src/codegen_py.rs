@@ -43,7 +43,7 @@ use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
@@ -1001,11 +1001,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         "gate_first_rounded" | "gate first, rounded" => GateForm::GateFirstRounded,
         other => return Err(val_err(format!("unknown GateForm {other:?}"))),
     };
-    let ga = match gate_activation {
-        "silu" => GateActivation::Silu,
-        "sigmoid" => GateActivation::Sigmoid,
-        other => return Err(val_err(format!("unknown GateActivation {other:?}"))),
-    };
+    let ga = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
     let epi = match epilogue {
         "plain" => RowNormEpilogue::Plain,
         "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
@@ -2835,6 +2831,14 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     stochastic_bf16_state=false,
     accurate=false,
     uses_pdl=false,
+    last_only=false,
+    has_output=true,
+    out_dtype=None,
+    has_write_gate=false,
+    readout="after",
+    has_own=false,
+    gate_activation="silu",
+    norm_rounded=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_step_staged_ptx<'py>(
@@ -2869,9 +2873,22 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     stochastic_bf16_state: bool,
     accurate: bool,
     uses_pdl: bool,
+    last_only: bool,
+    has_output: bool,
+    out_dtype: Option<&str>,
+    has_write_gate: bool,
+    readout: &str,
+    has_own: bool,
+    gate_activation: &str,
+    norm_rounded: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
+    let out = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let gate_activation = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
     let hd = parse_io_dtype(hist_dtype)?;
     let td = match taps_dtype {
         Some(s) => parse_io_dtype(s)?,
@@ -2925,6 +2942,14 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         norm_eps_bits: norm_eps.to_bits(),
         norm_round_in,
         stochastic_bf16_state,
+        last_only,
+        has_output,
+        out_dtype: out,
+        has_write_gate,
+        readout: StagedReadout::from_str_name(readout).map_err(val_err)?,
+        has_own,
+        gate_activation,
+        norm_rounded,
     };
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;

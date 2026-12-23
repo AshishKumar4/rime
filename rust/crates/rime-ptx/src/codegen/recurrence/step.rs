@@ -1934,24 +1934,75 @@ pub enum ConvChannelOrder {
     Qkv,
     Vqk,
     Kqv,
+    Qvk,
+    Kvq,
+    /// Mamba-2's `x, B, C`.
+    Vkq,
 }
 
 impl ConvChannelOrder {
+    pub const ALL: [Self; 6] = [Self::Qkv, Self::Vqk, Self::Kqv, Self::Qvk, Self::Kvq, Self::Vkq];
+
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Qkv => "qkv",
             Self::Vqk => "vqk",
             Self::Kqv => "kqv",
+            Self::Qvk => "qvk",
+            Self::Kvq => "kvq",
+            Self::Vkq => "vkq",
         }
     }
 
     pub fn from_str_name(s: &str) -> Result<Self, String> {
-        match s {
-            "qkv" => Ok(Self::Qkv),
-            "vqk" => Ok(Self::Vqk),
-            "kqv" => Ok(Self::Kqv),
-            other => Err(format!("unknown ConvChannelOrder {other:?} (expected 'qkv', 'vqk', or 'kqv')")),
+        Self::ALL
+            .into_iter()
+            .find(|order| order.tag() == s)
+            .ok_or_else(|| format!("unknown ConvChannelOrder {s:?} (expected a permutation of 'qkv')"))
+    }
+
+    /// The queries', keys' and values' first channels in a token laid in this order, the queries and keys
+    /// `key_width` channels each and the values `value_width` (whose sum the caller has found to fit).
+    pub const fn offsets(self, key_width: u32, value_width: u32) -> (u32, u32, u32) {
+        let (k, v) = (key_width, value_width);
+        match self {
+            Self::Qkv => (0, k, 2 * k),
+            Self::Vqk => (v, v + k, 0),
+            Self::Kqv => (k, 0, 2 * k),
+            Self::Qvk => (0, k + v, k),
+            Self::Kvq => (k + v, 0, k),
+            Self::Vkq => (v + k, v, 0),
         }
+    }
+}
+
+/// The state a staged step's readout reads, each token's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedReadout {
+    /// The state after the token's update, `q^T S'` (the gated delta rule's, Mamba-2's).
+    After,
+    /// The state entering the token, `q^T S` (RWKV6's).
+    Before,
+    /// The state after the update less the token's own write, `(g q)^T S` (Mamba-3's).
+    Apart,
+}
+
+impl StagedReadout {
+    pub const ALL: [Self; 3] = [Self::After, Self::Before, Self::Apart];
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::After => "after",
+            Self::Before => "before",
+            Self::Apart => "apart",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|readout| readout.tag() == s)
+            .ok_or_else(|| format!("unknown StagedReadout {s:?} (expected 'after', 'before' or 'apart')"))
     }
 }
 
@@ -1989,6 +2040,29 @@ pub struct RecurrenceStagedStepSpec {
     pub norm_round_in: bool,
     /// When `true` and `state_dtype == Bf16`, applies Dew's deterministic salted stochastic BF16 rounding.
     pub stochastic_bf16_state: bool,
+    /// When `true`, writes the state and the conv history once, after the call's last token
+    /// (`state_out: [rows, Hv, Dk, Dv]`, `held_out: [rows, K-1, C]`): what a speculative verify or its commit
+    /// keeps, where `false` writes them after every token (`[S, rows, ...]`).
+    pub last_only: bool,
+    /// When `false`, writes no `out` and runs no output norm: a fold of a row's accepted tokens, which keeps
+    /// their state (and history) alone. `has_gated_rmsnorm` needs an output.
+    pub has_output: bool,
+    /// The output's dtype: `io_dtype`'s, or another (an fp32 output of bf16 tokens, which a norm after the
+    /// launch reads unrounded: a norm over several heads).
+    pub out_dtype: ReductionIoDType,
+    /// When `true`, reads a write gate `beta: F32[rows, S, Hv]` without the delta rule, `S' = D S + beta k v^T`
+    /// (Mamba-2's step `dt`); the delta rule reads one always.
+    pub has_write_gate: bool,
+    /// The state the readout reads.
+    pub readout: StagedReadout,
+    /// When `true`, reads `own: F32[Hv, Dk]` and adds the token's own write weighted a key dimension to the
+    /// output, `(q * own)^T ((beta k) c^T)`, which is `(sum_k q own beta k) c` (RWKV6's bonus `u`).
+    pub has_own: bool,
+    /// The gated norm's gate activation (the gated delta rule's silu, Kimi delta attention's sigmoid).
+    pub gate_activation: GateActivation,
+    /// When `true`, the gated norm rounds its normalized rows to `out_dtype` before the weight, taken in
+    /// that dtype, multiplies them, the product rounded again (Mamba-2's `MambaRMSNormGated`).
+    pub norm_rounded: bool,
 }
 
 fn emit_shared_load_to_f32(
@@ -2068,6 +2142,89 @@ fn emit_salted_bf16_to_uh0(body: &mut Vec<String>, state_f32: &str, key_f32: &st
     body.push("cvt.u16.u32 %uh0, %r_cvt;".into());
 }
 
+/// A staged step's conv streams as its history holds them, each `(tag, width, channel offset register, shared
+/// history base register, whether it is a query or key stream)`: a query or key stream's history is its key
+/// head's, which the first value head of each group writes (`%p_wqk`).
+type StagedStream = (&'static str, u32, &'static str, &'static str, bool);
+
+/// Copies a staged step's shared-memory state (`state_elems` elements of `state_eb` bytes, `dtype`) to global
+/// memory at `dst_reg`, the program's `threads` striding its elements, its labels prefixed `tag`.
+fn emit_staged_state_copy(
+    body: &mut Vec<String>,
+    tag: &str,
+    dst_reg: &str,
+    state_elems: u32,
+    state_eb: u32,
+    threads: u32,
+    dtype: ReductionIoDType,
+) {
+    body.push("mov.u32 %r_i, %r_tid;".into());
+    body.push(format!("L_{tag}_ST:"));
+    body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
+    body.push(format!("@%p_done bra L_{tag}_STE;"));
+    body.push(format!("mul.lo.u32 %r_soff, %r_i, {state_eb};"));
+    body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
+    body.push(format!("mul.wide.u32 %rd_off, %r_i, {state_eb};"));
+    body.push(format!("add.u64 %rd_ptr, {dst_reg}, %rd_off;"));
+    if matches!(dtype, ReductionIoDType::Bf16) {
+        body.push("ld.shared.u16 %uh0, [%r_saddr];".into());
+        body.push("st.global.u16 [%rd_ptr], %uh0;".into());
+    } else {
+        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+        body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+    }
+    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+    body.push(format!("bra L_{tag}_ST;"));
+    body.push(format!("L_{tag}_STE:"));
+}
+
+/// Copies a staged step's shared-memory conv history (`hist_len` rows of each of its `streams`, `[K-1, C]` of
+/// `total_conv_c` channels in `hist_eb`-byte entries, `shape`) to global memory at `dst_reg`, the program's
+/// `threads` striding each stream's channels, its labels prefixed `tag`.
+fn emit_staged_history_copy(
+    body: &mut Vec<String>,
+    tag: &str,
+    dst_reg: &str,
+    streams: &[StagedStream],
+    shape: (u32, u32, u32),
+    threads: u32,
+) {
+    let (hist_len, total_conv_c, hist_eb) = shape;
+    for &(stream, width, cbase_reg, held_smem_reg, is_qk) in streams {
+        if is_qk {
+            body.push(format!("@!%p_wqk bra L_{tag}H_SKIP_{stream};"));
+        }
+        for j in 0..hist_len {
+            body.push("mov.u32 %r_i, %r_tid;".into());
+            body.push(format!("L_{tag}H_{stream}_{j}:"));
+            body.push(format!("setp.ge.u32 %p_done, %r_i, {width};"));
+            body.push(format!("@%p_done bra L_{tag}HE_{stream}_{j};"));
+            body.push(format!("add.u32 %r_soff, %r_i, {};", j * width));
+            body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
+            body.push(format!("add.u32 %r_saddr, {held_smem_reg}, %r_soff;"));
+            body.push(format!("add.u32 %r_hc, {cbase_reg}, %r_i;"));
+            if j > 0 {
+                body.push(format!("add.u32 %r_hc, %r_hc, {};", j * total_conv_c));
+            }
+            body.push(format!("mul.wide.u32 %rd_off, %r_hc, {hist_eb};"));
+            body.push(format!("add.u64 %rd_ptr, {dst_reg}, %rd_off;"));
+            if hist_eb == 2 {
+                body.push("ld.shared.u16 %uh0, [%r_saddr];".into());
+                body.push("st.global.u16 [%rd_ptr], %uh0;".into());
+            } else {
+                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+            }
+            body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+            body.push(format!("bra L_{tag}H_{stream}_{j};"));
+            body.push(format!("L_{tag}HE_{stream}_{j}:"));
+        }
+        if is_qk {
+            body.push(format!("L_{tag}H_SKIP_{stream}:"));
+        }
+    }
+}
+
 /// Emits a single-launch multi-token SMEM-resident speculative verify kernel (`19341`):
 /// loads `state [rows, Hv, Dk, Dv]` and optional `held [rows, K_conv - 1, C]` ONCE from HBM
 /// into SMEM and steps all `S` tokens in a rolled loop, emitting `(out, state_out[, held_out])`
@@ -2096,6 +2253,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
     if !matches!(spec.state_dtype, ReductionIoDType::Bf16 | ReductionIoDType::F32) {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
+    }
+    if spec.has_gated_rmsnorm && !spec.has_output {
+        return Err(EmitError::Internal("a staged step's output norm needs its output (`has_output`)".into()));
+    }
+    if !spec.has_gated_rmsnorm && (spec.gate_activation != GateActivation::Silu || spec.norm_rounded) {
+        return Err(EmitError::Internal("a gate activation or a rounded norm is a staged step's gated norm's".into()));
     }
     let req = spec.req;
     let hv = req.num_heads;
@@ -2149,61 +2312,88 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     } else {
         0u32
     };
-    let (q_cbase_off, k_cbase_off, v_cbase_off) = match spec.conv_order {
-        ConvChannelOrder::Qkv => (0u32, hk_dk, two_hk_dk),
-        ConvChannelOrder::Vqk => (hv_dv, hv_dv + hk_dk, 0u32),
-        ConvChannelOrder::Kqv => (hk_dk, 0u32, two_hk_dk),
-    };
+    let (q_cbase_off, k_cbase_off, v_cbase_off) = spec.conv_order.offsets(hk_dk, hv_dv);
+    let reads_beta = req.delta_rule || spec.has_write_gate;
+    let out_eb = spec.out_dtype.element_bytes();
+    let dv_out_bytes = dv.checked_mul(out_eb).ok_or(RecurrencePlanError::InvalidDimensions)?;
 
-    let kernel_name = format!(
-        "rime_rec_staged_{}_st{}_{}_{}_hv{}_hk{}_dk{}_dv{}{}{}{}{}{}{}{}{}{}_{}",
+    // Every option the kernel's text depends on names it.
+    let mut kernel_name = format!(
+        "rime_rec_staged_{}_st{}_{}_{}_hv{hv}_hk{hk}_dk{dk}_dv{dv}",
         spec.io_dtype.tag(),
         spec.state_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
-        hv,
-        hk,
-        dk,
-        dv,
-        if has_conv { format!("_c{}_{}", req.conv_width, spec.conv_order.tag()) } else { String::new() },
-        if has_conv && spec.taps_dtype != spec.io_dtype {
-            format!("_tw{}", spec.taps_dtype.tag())
-        } else {
-            String::new()
-        },
-        if has_conv && req.has_bias && spec.cbias_dtype != spec.io_dtype {
-            format!("_cb{}", spec.cbias_dtype.tag())
-        } else {
-            String::new()
-        },
-        if spec.has_active { "_act" } else { "" },
-        if spec.qk_l2norm { "_l2" } else { "" },
-        if apply_q_scale { format!("_qs{q_scale_bits:08x}") } else { String::new() },
-        if spec.has_gated_rmsnorm {
-            format!(
-                "{}{}",
-                if spec.gate_first { "_gfn" } else { "_gan" },
-                if spec.out_weight_dtype != spec.io_dtype {
-                    format!("_ow{}", spec.out_weight_dtype.tag())
-                } else {
-                    String::new()
-                }
-            )
-        } else {
-            String::new()
-        },
-        if spec.has_gated_rmsnorm && norm_eps_bits != 1e-6f32.to_bits() {
-            format!("_e{norm_eps_bits:08x}")
-        } else {
-            String::new()
-        },
-        if spec.stochastic_bf16_state && matches!(spec.state_dtype, ReductionIoDType::Bf16) {
-            "_sr"
-        } else {
-            ""
-        },
-        arch,
     );
+    let mut tags: Vec<String> = Vec::new();
+    if has_conv {
+        tags.push(format!("c{}_{}", req.conv_width, spec.conv_order.tag()));
+        if spec.taps_dtype != spec.io_dtype {
+            tags.push(format!("tw{}", spec.taps_dtype.tag()));
+        }
+        if req.has_bias {
+            tags.push(format!("cb{}", spec.cbias_dtype.tag()));
+        }
+        if req.has_silu {
+            tags.push("silu".into());
+        }
+    }
+    if req.has_skip {
+        tags.push("skip".into());
+    }
+    if spec.has_write_gate && !req.delta_rule {
+        tags.push("wg".into());
+    }
+    if spec.readout != StagedReadout::After {
+        tags.push(spec.readout.tag().into());
+    }
+    if spec.has_own {
+        tags.push("own".into());
+    }
+    if spec.has_active {
+        tags.push("act".into());
+    }
+    if spec.qk_l2norm {
+        tags.push("l2".into());
+    }
+    if apply_q_scale {
+        tags.push(format!("qs{q_scale_bits:08x}"));
+    }
+    if spec.has_gated_rmsnorm {
+        tags.push(if spec.gate_first { "gfn" } else { "gan" }.into());
+        if spec.out_weight_dtype != spec.io_dtype {
+            tags.push(format!("ow{}", spec.out_weight_dtype.tag()));
+        }
+        if spec.gate_activation != GateActivation::Silu {
+            tags.push(spec.gate_activation.tag().into());
+        }
+        if norm_eps_bits != 1e-6f32.to_bits() {
+            tags.push(format!("e{norm_eps_bits:08x}"));
+        }
+        if spec.norm_round_in {
+            tags.push("ri".into());
+        }
+        if spec.norm_rounded {
+            tags.push("rnd".into());
+        }
+    }
+    if spec.stochastic_bf16_state && matches!(spec.state_dtype, ReductionIoDType::Bf16) {
+        tags.push("sr".into());
+    }
+    if spec.last_only {
+        tags.push("last".into());
+    }
+    if !spec.has_output {
+        tags.push("so".into());
+    } else if spec.out_dtype != spec.io_dtype {
+        tags.push(format!("o{}", spec.out_dtype.tag()));
+    }
+    for tag in tags {
+        kernel_name.push('_');
+        kernel_name.push_str(&tag);
+    }
+    kernel_name.push('_');
+    kernel_name.push_str(arch);
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let st_mask = dtype_bit(io_to_buffer_dtype(spec.state_dtype));
@@ -2334,7 +2524,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             scalar_rules.push(ScalarParamRule::Any);
         }
     }
-    if req.delta_rule {
+    if reads_beta {
         params.push(PtxParam { name: "p_beta".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
@@ -2352,6 +2542,17 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             dtype_mask: f32_mask,
             rank: Some(1),
             dims: [DimConstraint::Fixed(hv), d_any, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if spec.has_own {
+        params.push(PtxParam { name: "p_own".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(2),
+            dims: [DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2389,39 +2590,58 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         scalar_rules.push(ScalarParamRule::Any);
     }
 
-    // Outputs: 0: out [B, S, Hv, Dv], 1: state_out [S, B, Hv, Dk, Dv], (opt) 2: held_out [S, B, K-1, C]
-    let mut ret_specs = vec![
-        FormalBufferSpec {
-            dtype_mask: io_mask,
+    // Outputs in turn: `out [B, S, Hv, Dv]` (with `has_output`), `state_out` (`[S, B, Hv, Dk, Dv]`, or
+    // `[B, Hv, Dk, Dv]` with `last_only`) and, with a conv, `held_out` (`[S, B, K-1, C]`, or `[B, K-1, C]`).
+    let mut rets = Vec::with_capacity(3);
+    if spec.has_output {
+        let out_spec = FormalBufferSpec {
+            dtype_mask: dtype_bit(io_to_buffer_dtype(spec.out_dtype)),
             rank: Some(4),
             dims: [eq_b, eq_s, DimConstraint::Fixed(hv), DimConstraint::Fixed(dv), d_any],
-            same_dtype_as_arg: Some(0),
-        },
+            same_dtype_as_arg: None,
+        };
+        rets.push(("p_out", out_spec));
+    }
+    let state_spec = if spec.last_only {
+        FormalBufferSpec {
+            dtype_mask: st_mask,
+            rank: Some(4),
+            dims: [eq_b, DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), DimConstraint::Fixed(dv), d_any],
+            same_dtype_as_arg: None,
+        }
+    } else {
         FormalBufferSpec {
             dtype_mask: st_mask,
             rank: Some(5),
             dims: [eq_s, eq_b, DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), DimConstraint::Fixed(dv)],
             same_dtype_as_arg: None,
-        },
-    ];
-    params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceRet(0));
-    scalar_rules.push(ScalarParamRule::Any);
-
-    params.push(PtxParam { name: "p_state_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceRet(1));
-    scalar_rules.push(ScalarParamRule::Any);
-
+        }
+    };
+    rets.push(("p_state_out", state_spec));
     if has_conv {
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: hist_mask,
-            rank: Some(4),
-            dims: [eq_s, eq_b, DimConstraint::Fixed(hist_len), DimConstraint::Fixed(total_conv_c), d_any],
-            same_dtype_as_arg: None,
-        });
-        params.push(PtxParam { name: "p_held_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(2));
+        let held_spec = if spec.last_only {
+            FormalBufferSpec {
+                dtype_mask: hist_mask,
+                rank: Some(3),
+                dims: [eq_b, DimConstraint::Fixed(hist_len), DimConstraint::Fixed(total_conv_c), d_any, d_any],
+                same_dtype_as_arg: None,
+            }
+        } else {
+            FormalBufferSpec {
+                dtype_mask: hist_mask,
+                rank: Some(4),
+                dims: [eq_s, eq_b, DimConstraint::Fixed(hist_len), DimConstraint::Fixed(total_conv_c), d_any],
+                same_dtype_as_arg: None,
+            }
+        };
+        rets.push(("p_held_out", held_spec));
+    }
+    let mut ret_specs = Vec::with_capacity(rets.len());
+    for (index, (name, ret_spec)) in rets.into_iter().enumerate() {
+        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceRet(index as u8));
         scalar_rules.push(ScalarParamRule::Any);
+        ret_specs.push(ret_spec);
     }
 
     params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
@@ -2485,13 +2705,17 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("ld.param.u64 %rd_g, [p_g];".into());
         body.push("cvta.to.global.u64 %rd_g, %rd_g;".into());
     }
-    if req.delta_rule {
+    if reads_beta {
         body.push("ld.param.u64 %rd_beta, [p_beta];".into());
         body.push("cvta.to.global.u64 %rd_beta, %rd_beta;".into());
     }
     if req.has_skip {
         body.push("ld.param.u64 %rd_skip, [p_skip];".into());
         body.push("cvta.to.global.u64 %rd_skip, %rd_skip;".into());
+    }
+    if spec.has_own {
+        body.push("ld.param.u64 %rd_own, [p_own];".into());
+        body.push("cvta.to.global.u64 %rd_own, %rd_own;".into());
     }
     if spec.has_active {
         body.push("ld.param.u64 %rd_act, [p_active];".into());
@@ -2503,8 +2727,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("ld.param.u64 %rd_ow, [p_ow];".into());
         body.push("cvta.to.global.u64 %rd_ow, %rd_ow;".into());
     }
-    body.push("ld.param.u64 %rd_out, [p_out];".into());
-    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    if spec.has_output {
+        body.push("ld.param.u64 %rd_out, [p_out];".into());
+        body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    }
     body.push("ld.param.u64 %rd_sout, [p_state_out];".into());
     body.push("cvta.to.global.u64 %rd_sout, %rd_sout;".into());
     body.push("ld.param.u32 %r_B, [p_batch];".into());
@@ -2542,6 +2768,11 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push(format!("mad.lo.u32 %r_qc_off, %r_kh, {dk}, {q_cbase_off};"));
         body.push(format!("mad.lo.u32 %r_kc_off, %r_kh, {dk}, {k_cbase_off};"));
     }
+    let streams: [StagedStream; 3] = [
+        ("V", dv, "%r_vc_off", "%r_hv_base", false),
+        ("Q", dk, "%r_qc_off", "%r_hq_base", true),
+        ("K", dk, "%r_kc_off", "%r_hk_base", true),
+    ];
 
     body.push("mov.f32 %f_skip, 0f00000000;".into());
     if req.has_skip {
@@ -2616,13 +2847,15 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("mov.u32 %r_t, 0;".into());
     body.push("L_STEP_LOOP:".into());
     body.push("setp.ge.u32 %p_sdone, %r_t, %r_S;".into());
-    body.push("@%p_sdone bra L_EXIT;".into());
+    body.push("@%p_sdone bra L_DONE;".into());
 
     // Precompute `[t, row, h]` state_out and `[row, t, h]` out base pointers for step `t` in u64.
     body.push("cvt.u64.u32 %rd_t, %r_t;".into());
-    body.push("mul.lo.u64 %rd_off, %rd_t, %rd_s_step;".into());
-    body.push("add.u64 %rd_sout_t, %rd_sout, %rd_off;".into());
-    body.push("add.u64 %rd_sout_t, %rd_sout_t, %rd_s_off;".into());
+    if !spec.last_only {
+        body.push("mul.lo.u64 %rd_off, %rd_t, %rd_s_step;".into());
+        body.push("add.u64 %rd_sout_t, %rd_sout, %rd_off;".into());
+        body.push("add.u64 %rd_sout_t, %rd_sout_t, %rd_s_off;".into());
+    }
 
     body.push("mul.wide.u32 %rd_rt, %r_row, %r_S;".into());
     body.push("add.u64 %rd_rt, %rd_rt, %rd_t;".into());
@@ -2630,8 +2863,11 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_off, %r_h;".into());
     body.push("add.u64 %rd_rth, %rd_rth, %rd_off;".into());
     body.push(format!("mul.lo.u64 %rd_v_off, %rd_rth, {dv_io_bytes};"));
-    body.push("add.u64 %rd_orow, %rd_out, %rd_v_off;".into());
-    if has_conv {
+    if spec.has_output {
+        body.push(format!("mul.lo.u64 %rd_off, %rd_rth, {dv_out_bytes};"));
+        body.push("add.u64 %rd_orow, %rd_out, %rd_off;".into());
+    }
+    if has_conv && !spec.last_only {
         body.push("mul.lo.u64 %rd_off, %rd_t, %rd_h_step;".into());
         body.push("add.u64 %rd_hout_t, %rd_hout, %rd_off;".into());
         body.push("add.u64 %rd_hout_t, %rd_hout_t, %rd_h_row;".into());
@@ -2714,6 +2950,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
                 body.push(format!("add.u32 %r_saddr, {held_smem_reg}, %r_soff;"));
                 emit_shared_store_from_f32(&mut body, "%f_nh", "%r_saddr", spec.hist_dtype);
+                if spec.last_only {
+                    continue;
+                }
                 if is_qk {
                     body.push(format!("@!%p_wqk bra L_CVH_{tag}_{j};"));
                 }
@@ -2855,10 +3094,36 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("bar.sync 0;".into());
     }
     body.push("mov.f32 %f_beta, 0f3f800000;".into());
-    if req.delta_rule {
+    if reads_beta {
         body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
         body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
         body.push("ld.global.f32 %f_beta, [%rd_ptr];".into());
+    }
+    // The own write's weight `(q * own)^T ((beta k) c^T)` is `s c`, `s = sum_k (q own)_k (beta k)_k` a head's
+    // one sum, the write gate scaling the key before it enters it as the write does.
+    if spec.has_own {
+        body.push(format!("mul.wide.u32 %rd_off, %r_h, {dk_f32_bytes};"));
+        body.push("add.u64 %rd_grow, %rd_own, %rd_off;".into());
+        body.push("mov.f32 %f_sq, 0f00000000;".into());
+        body.push("mov.u32 %r_i, %r_tid;".into());
+        body.push("L_OWN:".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
+        body.push("@%p_done bra L_OWNE;".into());
+        body.push("shl.b32 %r_soff, %r_i, 2;".into());
+        body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
+        body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
+        body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
+        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
+        body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_grow, %rd_off;".into());
+        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+        body.push("mul.f32 %f_qv, %f_qv, %f_tmp;".into());
+        body.push("mul.f32 %f_kv, %f_kv, %f_beta;".into());
+        body.push("fma.rn.f32 %f_sq, %f_qv, %f_kv, %f_sq;".into());
+        body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+        body.push("bra L_OWN;".into());
+        body.push("L_OWNE:".into());
+        emit_block_reduce_f32(&mut body, "%f_sq", "%f_own", ReduceOp::Sum, warps, 0, "own");
     }
 
     // 2c. Two-pass overflow-safe delta-rule over SMEM-resident state (`state_smem[0..Dk, dv]`).
@@ -2891,8 +3156,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push(format!("mul.lo.u32 %r_soff, %r_soff, {state_eb};"));
     body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
     emit_shared_load_to_f32(&mut body, "%f_h", "%r_saddr", spec.state_dtype);
-    body.push("mul.f32 %f_tmp, %f_qv, %f_dec;".into());
-    body.push("fma.rn.f32 %f_y0, %f_tmp, %f_h, %f_y0;".into());
+    if spec.readout == StagedReadout::Before {
+        body.push("fma.rn.f32 %f_y0, %f_qv, %f_h, %f_y0;".into());
+    } else {
+        body.push("mul.f32 %f_tmp, %f_qv, %f_dec;".into());
+        body.push("fma.rn.f32 %f_y0, %f_tmp, %f_h, %f_y0;".into());
+    }
     if req.delta_rule {
         body.push("mul.f32 %f_tmp, %f_kv, %f_dec;".into());
         body.push("fma.rn.f32 %f_vh, %f_tmp, %f_h, %f_vh;".into());
@@ -2913,8 +3182,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {dk};"));
     body.push("@%p_kdone bra L_P2E;".into());
     body.push("shl.b32 %r_k4, %r_k, 2;".into());
-    body.push("add.u32 %r_saddr, %r_q_base, %r_k4;".into());
-    body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
+    if spec.readout == StagedReadout::After {
+        body.push("add.u32 %r_saddr, %r_q_base, %r_k4;".into());
+        body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
+    }
     body.push("add.u32 %r_saddr, %r_k_base, %r_k4;".into());
     body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
     if matches!(req.decay, DecayKind::PerKeyDim) {
@@ -2931,23 +3202,36 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("mul.f32 %f_wr, %f_kv, %f_beta;".into());
     body.push("mul.f32 %f_wr, %f_wr, %f_corr;".into());
     body.push("fma.rn.f32 %f_h, %f_h, %f_dec, %f_wr;".into());
-    body.push("fma.rn.f32 %f_y1, %f_qv, %f_wr, %f_y1;".into());
+    if spec.readout == StagedReadout::After {
+        body.push("fma.rn.f32 %f_y1, %f_qv, %f_wr, %f_y1;".into());
+    }
 
-    body.push(format!("mul.wide.u32 %rd_off, %r_se, {state_eb};"));
-    body.push("add.u64 %rd_ptr, %rd_sout_t, %rd_off;".into());
+    if !spec.last_only {
+        body.push(format!("mul.wide.u32 %rd_off, %r_se, {state_eb};"));
+        body.push("add.u64 %rd_ptr, %rd_sout_t, %rd_off;".into());
+    }
     if matches!(spec.state_dtype, ReductionIoDType::Bf16) && spec.stochastic_bf16_state {
         emit_salted_bf16_to_uh0(&mut body, "%f_h", "%f_kv", "%f_vv");
         body.push("st.shared.u16 [%r_saddr], %uh0;".into());
-        body.push("st.global.u16 [%rd_ptr], %uh0;".into());
+        if !spec.last_only {
+            body.push("st.global.u16 [%rd_ptr], %uh0;".into());
+        }
     } else {
         emit_shared_store_from_f32(&mut body, "%f_h", "%r_saddr", spec.state_dtype);
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_h", spec.state_dtype);
+        if !spec.last_only {
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_h", spec.state_dtype);
+        }
     }
     body.push("add.u32 %r_k, %r_k, 1;".into());
     body.push("bra L_P2;".into());
     body.push("L_P2E:".into());
 
-    body.push("add.f32 %f_y0, %f_y0, %f_y1;".into());
+    if spec.readout == StagedReadout::After {
+        body.push("add.f32 %f_y0, %f_y0, %f_y1;".into());
+    }
+    if spec.has_own {
+        body.push("fma.rn.f32 %f_y0, %f_own, %f_corr, %f_y0;".into());
+    }
     if req.has_skip {
         body.push("fma.rn.f32 %f_y0, %f_skip, %f_vv, %f_y0;".into());
     }
@@ -2955,10 +3239,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("shl.b32 %r_soff, %r_col, 2;".into());
         body.push("add.u32 %r_saddr, %r_o_base, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], %f_y0;".into());
-    } else {
-        body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
+    } else if spec.has_output {
+        body.push(format!("mul.wide.u32 %rd_off, %r_col, {out_eb};"));
         body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.io_dtype);
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.out_dtype);
     }
     body.push(format!("add.u32 %r_col, %r_col, {threads};"));
     body.push("bra L_COL;".into());
@@ -2984,7 +3268,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
             body.push("add.u64 %rd_ptr, %rd_zrow, %rd_off;".into());
             emit_scalar_load_to_f32(&mut body, "%f_zv", "%rd_ptr", spec.io_dtype);
-            emit_gate_act_f32(&mut body, "%f_zv", "%f_zv", None, GateActivation::Silu, req.accurate);
+            emit_gate_act_f32(&mut body, "%f_zv", "%f_zv", None, spec.gate_activation, req.accurate);
             body.push("mul.f32 %f_y0, %f_y0, %f_zv;".into());
             body.push("st.shared.f32 [%r_saddr], %f_y0;".into());
         }
@@ -3014,18 +3298,24 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push(format!("mul.wide.u32 %rd_off, %r_col, {ow_eb};"));
         body.push("add.u64 %rd_ptr, %rd_ow, %rd_off;".into());
         emit_scalar_load_to_f32(&mut body, "%f_ow", "%rd_ptr", spec.out_weight_dtype);
+        if spec.norm_rounded {
+            emit_round_to_io_f32(&mut body, "%f_y0", spec.out_dtype);
+            emit_round_to_io_f32(&mut body, "%f_ow", spec.out_dtype);
+        }
         body.push("mul.f32 %f_y0, %f_y0, %f_ow;".into());
-        if ow_eb != io_eb {
-            body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
+        if spec.norm_rounded {
+            emit_round_to_io_f32(&mut body, "%f_y0", spec.out_dtype);
         }
         if !spec.gate_first {
+            body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
             body.push("add.u64 %rd_ptr, %rd_zrow, %rd_off;".into());
             emit_scalar_load_to_f32(&mut body, "%f_zv", "%rd_ptr", spec.io_dtype);
-            emit_gate_act_f32(&mut body, "%f_zv", "%f_zv", None, GateActivation::Silu, req.accurate);
+            emit_gate_act_f32(&mut body, "%f_zv", "%f_zv", None, spec.gate_activation, req.accurate);
             body.push("mul.f32 %f_y0, %f_y0, %f_zv;".into());
         }
+        body.push(format!("mul.wide.u32 %rd_off, %r_col, {out_eb};"));
         body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.io_dtype);
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.out_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {threads};"));
         body.push("bra L_GN2;".into());
         body.push("L_GN2E:".into());
@@ -3035,75 +3325,24 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("bra L_STEP_NEXT;".into());
         // 2e. INACTIVE TOKEN: preserve SMEM state & history untouched; emit zero output & copy unchanged state/history.
         body.push("L_IDLE:".into());
-        body.push("mov.u32 %r_i, %r_tid;".into());
-        body.push("L_ID_ST:".into());
-        body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
-        body.push("@%p_done bra L_ID_STE;".into());
-        body.push(format!("mul.lo.u32 %r_soff, %r_i, {state_eb};"));
-        body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
-        body.push(format!("mul.wide.u32 %rd_off, %r_i, {state_eb};"));
-        body.push("add.u64 %rd_ptr, %rd_sout_t, %rd_off;".into());
-        if matches!(spec.state_dtype, ReductionIoDType::Bf16) {
-            body.push("ld.shared.u16 %uh0, [%r_saddr];".into());
-            body.push("st.global.u16 [%rd_ptr], %uh0;".into());
-        } else {
-            body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-            body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+        if !spec.last_only {
+            emit_staged_state_copy(&mut body, "ID", "%rd_sout_t", state_elems, state_eb, threads, spec.state_dtype);
         }
-        body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-        body.push("bra L_ID_ST;".into());
-        body.push("L_ID_STE:".into());
-
-        body.push("mov.f32 %f_y0, 0f00000000;".into());
-        body.push("mov.u32 %r_col, %r_tid;".into());
-        body.push("L_ID_O:".into());
-        body.push(format!("setp.ge.u32 %p_done, %r_col, {dv};"));
-        body.push("@%p_done bra L_ID_OE;".into());
-        body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
-        body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.io_dtype);
-        body.push(format!("add.u32 %r_col, %r_col, {threads};"));
-        body.push("bra L_ID_O;".into());
-        body.push("L_ID_OE:".into());
-
-        if has_conv {
-            for (tag, width, cbase_reg, held_smem_reg, is_qk) in [
-                ("V", dv, "%r_vc_off", "%r_hv_base", false),
-                ("Q", dk, "%r_qc_off", "%r_hq_base", true),
-                ("K", dk, "%r_kc_off", "%r_hk_base", true),
-            ] {
-                if is_qk {
-                    body.push(format!("@!%p_wqk bra L_IDH_SKIP_{tag};"));
-                }
-                for j in 0..hist_len {
-                    body.push("mov.u32 %r_i, %r_tid;".into());
-                    body.push(format!("L_IDH_{tag}_{j}:"));
-                    body.push(format!("setp.ge.u32 %p_done, %r_i, {width};"));
-                    body.push(format!("@%p_done bra L_IDHE_{tag}_{j};"));
-                    body.push(format!("add.u32 %r_soff, %r_i, {};", j * width));
-                    body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
-                    body.push(format!("add.u32 %r_saddr, {held_smem_reg}, %r_soff;"));
-                    body.push(format!("add.u32 %r_hc, {cbase_reg}, %r_i;"));
-                    if j > 0 {
-                        body.push(format!("add.u32 %r_hc, %r_hc, {};", j * total_conv_c));
-                    }
-                    body.push(format!("mul.wide.u32 %rd_off, %r_hc, {hist_eb};"));
-                    body.push("add.u64 %rd_ptr, %rd_hout_t, %rd_off;".into());
-                    if hist_eb == 2 {
-                        body.push("ld.shared.u16 %uh0, [%r_saddr];".into());
-                        body.push("st.global.u16 [%rd_ptr], %uh0;".into());
-                    } else {
-                        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-                        body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-                    }
-                    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-                    body.push(format!("bra L_IDH_{tag}_{j};"));
-                    body.push(format!("L_IDHE_{tag}_{j}:"));
-                }
-                if is_qk {
-                    body.push(format!("L_IDH_SKIP_{tag}:"));
-                }
-            }
+        if spec.has_output {
+            body.push("mov.f32 %f_y0, 0f00000000;".into());
+            body.push("mov.u32 %r_col, %r_tid;".into());
+            body.push("L_ID_O:".into());
+            body.push(format!("setp.ge.u32 %p_done, %r_col, {dv};"));
+            body.push("@%p_done bra L_ID_OE;".into());
+            body.push(format!("mul.wide.u32 %rd_off, %r_col, {out_eb};"));
+            body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.out_dtype);
+            body.push(format!("add.u32 %r_col, %r_col, {threads};"));
+            body.push("bra L_ID_O;".into());
+            body.push("L_ID_OE:".into());
+        }
+        if has_conv && !spec.last_only {
+            emit_staged_history_copy(&mut body, "ID", "%rd_hout_t", &streams, (hist_len, total_conv_c, hist_eb), threads);
         }
     }
 
@@ -3111,6 +3350,18 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("bar.sync 0;".into());
     body.push("add.u32 %r_t, %r_t, 1;".into());
     body.push("bra L_STEP_LOOP;".into());
+
+    // 3. With `last_only`, the state and history the last token left, out of shared memory once (the loop's
+    // last `bar.sync` has made every thread's writes visible).
+    body.push("L_DONE:".into());
+    if spec.last_only {
+        body.push("add.u64 %rd_sout_t, %rd_sout, %rd_s_off;".into());
+        emit_staged_state_copy(&mut body, "FIN", "%rd_sout_t", state_elems, state_eb, threads, spec.state_dtype);
+        if has_conv {
+            body.push("add.u64 %rd_hout_t, %rd_hout, %rd_h_row;".into());
+            emit_staged_history_copy(&mut body, "FIN", "%rd_hout_t", &streams, (hist_len, total_conv_c, hist_eb), threads);
+        }
+    }
 
     body.push("L_EXIT:".into());
     if req.uses_pdl {
@@ -3149,7 +3400,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 "%rd_hout_t", "%rd_h_row", "%rd_h_step", "%rd_taps", "%rd_cbias", "%rd_q", "%rd_k",
                 "%rd_v", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_qk_off", "%rd_sin", "%rd_sin_h",
                 "%rd_sout", "%rd_sout_t", "%rd_s_off", "%rd_s_step", "%rd_g", "%rd_grow",
-                "%rd_beta", "%rd_skip", "%rd_act", "%rd_z", "%rd_zrow", "%rd_ow", "%rd_out",
+                "%rd_beta", "%rd_skip", "%rd_own", "%rd_act", "%rd_z", "%rd_zrow", "%rd_ow", "%rd_out",
                 "%rd_orow", "%rd_v_off", "%rd_smem", "%rd_t", "%rd_off", "%rd_ptr",
             ],
         ),
@@ -3159,7 +3410,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 "%f_g_head", "%f_beta", "%f_skip", "%f_tmp", "%f_tok", "%f_acc", "%f_hv", "%f_tw",
                 "%f_nh", "%f_qv", "%f_kv", "%f_vv", "%f_dec", "%f_h", "%f_y0", "%f_y1", "%f_vh",
                 "%f_corr", "%f_wr", "%f_sq", "%f_inv", "%f_zv", "%f_ow", "%f_sig_tmp",
-                "%f_one_m_sig", "%f_shfl", "%f_wacc",
+                "%f_one_m_sig", "%f_shfl", "%f_wacc", "%f_own",
             ],
         ),
     ];
@@ -3204,8 +3455,8 @@ mod staged_tests {
     use super::*;
     use crate::codegen::ir::MmaDType;
     use crate::codegen::rows::ptx_eval::{
-        ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid,
-        s32_bytes,
+        ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16, read_bf16s,
+        read_f32s, run_ptx_grid, s32_bytes,
     };
 
     #[test]
@@ -3260,6 +3511,14 @@ mod staged_tests {
             norm_eps_bits: norm_eps.to_bits(),
             norm_round_in: false,
             stochastic_bf16_state: false,
+            last_only: false,
+            has_output: true,
+            out_dtype: ReductionIoDType::Bf16,
+            has_write_gate: false,
+            readout: StagedReadout::After,
+            has_own: false,
+            gate_activation: GateActivation::Silu,
+            norm_rounded: false,
         };
         let kern = emit_recurrence_step_staged_ptx(spec).unwrap();
 
@@ -3440,6 +3699,528 @@ mod staged_tests {
     }
 
     #[test]
+    fn staged_step_keeping_the_last_state_alone_writes_what_every_token_writing_leaves_last() {
+        // The verify's form (`last_only`: the state and history after the call's last token alone, written
+        // once) and a commit's fold (`last_only` without an output, no norm run) leave exactly what the
+        // form writing every token's state and history writes after its last, an inactive last token's
+        // among them (active=[1, 0, 1, 0] per row: the row's last token idle).
+        let (rows, steps, hv, hk, dk, dv, kw) = (2usize, 4usize, 4usize, 2usize, 16usize, 16usize, 4usize);
+        let hist_len = kw - 1;
+        let total_c = 2 * hk * dk + hv * dv;
+        let req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStepStaged,
+            dtype: MmaDType::Bf16,
+            decay: DecayKind::PerHead,
+            delta_rule: true,
+            batch: rows as u32,
+            seq_len: steps as u32,
+            num_heads: hv as u32,
+            key_dim: dk as u32,
+            value_dim: dv as u32,
+            conv_width: kw as u32,
+            has_skip: false,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: true,
+            has_bias: true,
+            accurate: true,
+            uses_pdl: false,
+            requested_chunk_size: 1,
+            requested_value_block: dv as u32,
+        };
+        let every = RecurrenceStagedStepSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            state_dtype: ReductionIoDType::Bf16,
+            hist_dtype: ReductionIoDType::Bf16,
+            taps_dtype: ReductionIoDType::F32,
+            cbias_dtype: ReductionIoDType::F32,
+            out_weight_dtype: ReductionIoDType::F32,
+            req,
+            key_heads: hk as u32,
+            conv_order: ConvChannelOrder::Vqk,
+            has_active: true,
+            qk_l2norm: true,
+            q_scale_bits: (dk as f32).powf(-0.5).to_bits(),
+            has_gated_rmsnorm: true,
+            gate_first: false,
+            norm_eps_bits: 1e-6f32.to_bits(),
+            norm_round_in: false,
+            stochastic_bf16_state: true,
+            last_only: false,
+            has_output: true,
+            out_dtype: ReductionIoDType::Bf16,
+            has_write_gate: false,
+            readout: StagedReadout::After,
+            has_own: false,
+            gate_activation: GateActivation::Silu,
+            norm_rounded: false,
+        };
+        let verify = RecurrenceStagedStepSpec { last_only: true, ..every };
+        let fold = RecurrenceStagedStepSpec { last_only: true, has_output: false, has_gated_rmsnorm: false, ..every };
+
+        let tok = bf16_bytes(&(0..rows * steps * total_c)
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.1).collect::<Vec<_>>());
+        let held_in = bf16_bytes(&(0..rows * hist_len * total_c)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.1).collect::<Vec<_>>());
+        let taps = f32_bytes(&(0..total_c * kw).map(|i| (((i * 11 + 2) % 9) as f32 - 4.0) * 0.15).collect::<Vec<_>>());
+        let cbias = f32_bytes(&(0..total_c).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect::<Vec<_>>());
+        let state_in = bf16_bytes(&(0..rows * hv * dk * dv)
+            .map(|i| (((i * 13 + 7) % 17) as f32 - 8.0) * 0.05).collect::<Vec<_>>());
+        let log_g = f32_bytes(&(0..rows * steps * hv).map(|i| -0.25 * ((i % 4) as f32 + 1.0)).collect::<Vec<_>>());
+        let beta = f32_bytes(&(0..rows * steps * hv).map(|i| 0.2 + 0.15 * ((i % 4) as f32)).collect::<Vec<_>>());
+        let active = s32_bytes(&[1, 0, 1, 0, 1, 1, 0, 0]);
+        let z_gate = bf16_bytes(&(0..rows * steps * hv * dv)
+            .map(|i| (((i * 3 + 5) % 15) as f32 - 7.0) * 0.125).collect::<Vec<_>>());
+        let out_w = f32_bytes(&(0..dv).map(|i| 0.75 + 0.05 * (i as f32)).collect::<Vec<_>>());
+        let (state_len, held_len) = (rows * hv * dk * dv, rows * hist_len * total_c);
+
+        let run = |spec: RecurrenceStagedStepSpec| {
+            let kern = emit_recurrence_step_staged_ptx(spec).unwrap();
+            let shapes = if spec.last_only { 1 } else { steps };
+            let mut params = vec![
+                ("p_tok", ParamVal::Buf(0)),
+                ("p_held_in", ParamVal::Buf(1)),
+                ("p_taps", ParamVal::Buf(2)),
+                ("p_cbias", ParamVal::Buf(3)),
+                ("p_state_in", ParamVal::Buf(4)),
+                ("p_g", ParamVal::Buf(5)),
+                ("p_beta", ParamVal::Buf(6)),
+                ("p_active", ParamVal::Buf(7)),
+            ];
+            let mut buffers = vec![
+                tok.clone(), held_in.clone(), taps.clone(), cbias.clone(), state_in.clone(), log_g.clone(),
+                beta.clone(), active.clone(),
+            ];
+            if spec.has_gated_rmsnorm {
+                params.extend([("p_z", ParamVal::Buf(buffers.len())), ("p_ow", ParamVal::Buf(buffers.len() + 1))]);
+                buffers.extend([z_gate.clone(), out_w.clone()]);
+            }
+            if spec.has_output {
+                params.push(("p_out", ParamVal::Buf(buffers.len())));
+                buffers.push(vec![0xAAu8; rows * steps * hv * dv * 2]);
+            }
+            let (state_at, held_at) = (buffers.len(), buffers.len() + 1);
+            params.extend([("p_state_out", ParamVal::Buf(state_at)), ("p_held_out", ParamVal::Buf(held_at))]);
+            buffers.extend([vec![0xAAu8; shapes * state_len * 2], vec![0xAAu8; shapes * held_len * 2]]);
+            params.extend([("p_batch", ParamVal::U32(rows as u32)), ("p_steps", ParamVal::U32(steps as u32))]);
+            let res = run_ptx_grid(&kern.ptx_text, [(rows * hv) as u32, 1], kern.threads_per_block,
+                                   kern.smem_bytes, &params, buffers);
+            (read_bf16s(&res.buffers[state_at]), read_bf16s(&res.buffers[held_at]))
+        };
+        let (states, histories) = run(every);
+        let (last_state, last_held) = (&states[(steps - 1) * state_len..], &histories[(steps - 1) * held_len..]);
+        for (name, spec) in [("verify", verify), ("fold", fold)] {
+            let (state, held) = run(spec);
+            assert_eq!(state.len(), state_len, "{name}: one state a row");
+            assert_eq!(held.len(), held_len, "{name}: one history a row");
+            for (i, (got, want)) in state.iter().zip(last_state).enumerate() {
+                assert_eq!(got.to_bits(), want.to_bits(), "{name}: state entry {i}");
+            }
+            for (i, (got, want)) in held.iter().zip(last_held).enumerate() {
+                assert_eq!(got.to_bits(), want.to_bits(), "{name}: history entry {i}");
+            }
+        }
+    }
+
+    /// A staged step's operands, every value already one its dtype holds.
+    struct Staged {
+        spec: RecurrenceStagedStepSpec,
+        rows: usize,
+        steps: usize,
+        stream: Vec<Vec<f32>>,
+        held: Vec<f32>,
+        taps: Vec<f32>,
+        cbias: Vec<f32>,
+        state: Vec<f32>,
+        log_g: Vec<f32>,
+        beta: Vec<f32>,
+        skip: Vec<f32>,
+        own: Vec<f32>,
+        active: Vec<i32>,
+        z: Vec<f32>,
+        weight: Vec<f32>,
+    }
+
+    fn held_in(dtype: ReductionIoDType, x: f32) -> f32 {
+        match dtype {
+            ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(x)),
+            ReductionIoDType::F16 => f16_to_f32(f32_to_f16(x)),
+            ReductionIoDType::F32 => x,
+        }
+    }
+
+    fn bytes_of(dtype: ReductionIoDType, vals: &[f32]) -> Vec<u8> {
+        match dtype {
+            ReductionIoDType::Bf16 => bf16_bytes(vals),
+            ReductionIoDType::F32 => f32_bytes(vals),
+            ReductionIoDType::F16 => vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
+        }
+    }
+
+    fn read_of(dtype: ReductionIoDType, bytes: &[u8]) -> Vec<f32> {
+        match dtype {
+            ReductionIoDType::Bf16 => read_bf16s(bytes),
+            ReductionIoDType::F32 => read_f32s(bytes),
+            ReductionIoDType::F16 => bytes.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes(*b))).collect(),
+        }
+    }
+
+    fn pattern(count: usize, step: usize, modulus: usize, scale: f32) -> Vec<f32> {
+        (0..count).map(|i| (((i * step + 3) % modulus) as f32 - (modulus / 2) as f32) * scale).collect()
+    }
+
+    impl Staged {
+        /// Operands of `spec` over `rows` rows of `steps` tokens, each in the dtype its operand takes.
+        fn new(spec: RecurrenceStagedStepSpec, rows: usize, steps: usize) -> Self {
+            let req = spec.req;
+            let (hv, dk, dv) = (req.num_heads as usize, req.key_dim as usize, req.value_dim as usize);
+            let hk = spec.key_heads as usize;
+            let kw = req.conv_width as usize;
+            let io = |v: Vec<f32>| v.into_iter().map(|x| held_in(spec.io_dtype, x)).collect::<Vec<_>>();
+            let total_c = 2 * hk * dk + hv * dv;
+            let stream = if kw >= 2 {
+                vec![io(pattern(rows * steps * total_c, 7, 19, 0.1))]
+            } else {
+                vec![
+                    io(pattern(rows * steps * hk * dk, 7, 19, 0.1)),
+                    io(pattern(rows * steps * hk * dk, 5, 17, 0.12)),
+                    io(pattern(rows * steps * hv * dv, 11, 13, 0.15)),
+                ]
+            };
+            let decay_width = if matches!(req.decay, DecayKind::PerKeyDim) { dk } else { 1 };
+            Self {
+                spec,
+                rows,
+                steps,
+                stream,
+                held: if kw >= 2 { io(pattern(rows * (kw - 1) * total_c, 5, 13, 0.1)) } else { Vec::new() },
+                taps: pattern(total_c * kw.max(1), 11, 9, 0.15).into_iter().map(|x| held_in(spec.taps_dtype, x)).collect(),
+                cbias: pattern(total_c, 1, 7, 0.05).into_iter().map(|x| held_in(spec.cbias_dtype, x)).collect(),
+                state: pattern(rows * hv * dk * dv, 13, 17, 0.05).into_iter().map(|x| held_in(spec.state_dtype, x)).collect(),
+                log_g: (0..rows * steps * hv * decay_width).map(|i| -0.2 * ((i % 5) as f32 + 1.0)).collect(),
+                beta: (0..rows * steps * hv).map(|i| 0.2 + 0.15 * ((i % 4) as f32)).collect(),
+                skip: (0..hv).map(|h| 0.5 - 0.25 * h as f32).collect(),
+                own: (0..hv * dk).map(|i| 0.3 * ((i % 3) as f32) - 0.2).collect(),
+                active: (0..rows * steps).map(|i| i32::from(i % 3 != 2)).collect(),
+                z: io(pattern(rows * steps * hv * dv, 3, 15, 0.125)),
+                weight: (0..dv).map(|i| held_in(spec.out_weight_dtype, 0.75 + 0.05 * (i as f32))).collect(),
+            }
+        }
+
+        /// `(out [rows, S, Hv, Dv], states [S, rows, Hv, Dk, Dv])`, a token at a time on the CPU, each
+        /// sum in the kernel's order.
+        fn reference(&self) -> (Vec<f32>, Vec<f32>) {
+            let spec = self.spec;
+            let req = spec.req;
+            let (rows, steps) = (self.rows, self.steps);
+            let (hv, dk, dv) = (req.num_heads as usize, req.key_dim as usize, req.value_dim as usize);
+            let hk = spec.key_heads as usize;
+            let kw = req.conv_width as usize;
+            let hist = kw.saturating_sub(1);
+            let total_c = 2 * hk * dk + hv * dv;
+            let (q_at, k_at, v_at) = spec.conv_order.offsets((hk * dk) as u32, (hv * dv) as u32);
+            let silu = |x: f32| x / (1.0 + (-x).exp());
+            let gate = |x: f32| match spec.gate_activation {
+                GateActivation::Silu => silu(x),
+                GateActivation::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+            };
+            let reads_beta = req.delta_rule || spec.has_write_gate;
+            let mut state = self.state.clone();
+            let mut held = self.held.clone();
+            let mut out = vec![0.0f32; rows * steps * hv * dv];
+            let mut states = vec![0.0f32; steps * rows * hv * dk * dv];
+            for r in 0..rows {
+                for t in 0..steps {
+                    let rt = r * steps + t;
+                    let active = !spec.has_active || self.active[rt] != 0;
+                    let mut conv = vec![0.0f32; total_c];
+                    if active && kw >= 2 {
+                        for c in 0..total_c {
+                            let mut acc = if req.has_bias { self.cbias[c] } else { 0.0 };
+                            for j in 0..hist {
+                                acc += held[(r * hist + j) * total_c + c] * self.taps[c * kw + j];
+                            }
+                            let cur = self.stream[0][rt * total_c + c];
+                            acc += cur * self.taps[c * kw + hist];
+                            conv[c] = if req.has_silu { silu(acc) } else { acc };
+                            for j in 0..hist {
+                                let next = if j + 1 < hist { held[(r * hist + j + 1) * total_c + c] } else { cur };
+                                held[(r * hist + j) * total_c + c] = held_in(spec.hist_dtype, next);
+                            }
+                        }
+                    }
+                    for h in 0..hv {
+                        let kh = h / (hv / hk);
+                        let at = |stream: usize, offset: u32, head: usize, width: usize, i: usize| {
+                            if kw >= 2 {
+                                conv[offset as usize + head * width + i]
+                            } else {
+                                let heads = if stream == 2 { hv } else { hk };
+                                self.stream[stream][(rt * heads + head) * width + i]
+                            }
+                        };
+                        let mut q: Vec<f32> = (0..dk).map(|i| at(0, q_at, kh, dk, i)).collect();
+                        let mut k: Vec<f32> = (0..dk).map(|i| at(1, k_at, kh, dk, i)).collect();
+                        let v: Vec<f32> = (0..dv).map(|i| at(2, v_at, h, dv, i)).collect();
+                        let q_scale = f32::from_bits(spec.q_scale_bits);
+                        if spec.qk_l2norm {
+                            let q_inv = (q.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt().recip() * q_scale;
+                            let k_inv = (k.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt().recip();
+                            q.iter_mut().for_each(|x| *x *= q_inv);
+                            k.iter_mut().for_each(|x| *x *= k_inv);
+                        } else {
+                            q.iter_mut().for_each(|x| *x *= q_scale);
+                        }
+                        let decay: Vec<f32> = (0..dk)
+                            .map(|i| match req.decay {
+                                DecayKind::None => 1.0,
+                                DecayKind::PerHead => self.log_g[rt * hv + h].exp2(),
+                                DecayKind::PerKeyDim => self.log_g[(rt * hv + h) * dk + i].exp2(),
+                            })
+                            .collect();
+                        let beta = if reads_beta { self.beta[rt * hv + h] } else { 1.0 };
+                        let own: f32 = if spec.has_own {
+                            (0..dk).map(|i| (q[i] * self.own[h * dk + i]) * (k[i] * beta)).sum()
+                        } else {
+                            0.0
+                        };
+                        let mut y = vec![0.0f32; dv];
+                        for d in 0..dv {
+                            if !active {
+                                continue;
+                            }
+                            let entry = |i: usize| ((r * hv + h) * dk + i) * dv + d;
+                            let (mut read, mut seen) = (0.0f32, 0.0f32);
+                            for i in 0..dk {
+                                let s = state[entry(i)];
+                                read += if spec.readout == StagedReadout::Before { q[i] * s } else { q[i] * decay[i] * s };
+                                seen += k[i] * decay[i] * s;
+                            }
+                            let corr = if req.delta_rule { v[d] - seen } else { v[d] };
+                            let mut written = 0.0f32;
+                            for i in 0..dk {
+                                let wr = k[i] * beta * corr;
+                                state[entry(i)] = held_in(spec.state_dtype, state[entry(i)] * decay[i] + wr);
+                                written += q[i] * wr;
+                            }
+                            let written = if spec.readout == StagedReadout::After { written } else { 0.0 };
+                            y[d] = read + written + own * corr;
+                            if req.has_skip {
+                                y[d] += self.skip[h] * v[d];
+                            }
+                        }
+                        if active && spec.has_gated_rmsnorm {
+                            let z = |d: usize| self.z[(rt * hv + h) * dv + d];
+                            if spec.norm_round_in {
+                                y.iter_mut().for_each(|x| *x = held_in(spec.io_dtype, *x));
+                            }
+                            if spec.gate_first {
+                                (0..dv).for_each(|d| y[d] *= gate(z(d)));
+                            }
+                            let eps = f32::from_bits(spec.norm_eps_bits);
+                            let inv = (y.iter().map(|x| x * x).sum::<f32>() / dv as f32 + eps).sqrt().recip();
+                            for d in 0..dv {
+                                let (mut normed, mut w) = (y[d] * inv, self.weight[d]);
+                                if spec.norm_rounded {
+                                    (normed, w) = (held_in(spec.out_dtype, normed), held_in(spec.out_dtype, w));
+                                }
+                                normed *= w;
+                                if spec.norm_rounded {
+                                    normed = held_in(spec.out_dtype, normed);
+                                }
+                                y[d] = if spec.gate_first { normed } else { normed * gate(z(d)) };
+                            }
+                        }
+                        for d in 0..dv {
+                            out[(rt * hv + h) * dv + d] = held_in(spec.out_dtype, y[d]);
+                        }
+                    }
+                    let lead = (t * rows + r) * hv * dk * dv;
+                    states[lead..lead + hv * dk * dv].copy_from_slice(&state[r * hv * dk * dv..(r + 1) * hv * dk * dv]);
+                }
+            }
+            (out, states)
+        }
+
+        /// The kernel's `(out, states)`, its every token's state written.
+        fn run(&self) -> (Vec<f32>, Vec<f32>) {
+            let spec = self.spec;
+            let req = spec.req;
+            let (hv, dk, dv) = (req.num_heads as usize, req.key_dim as usize, req.value_dim as usize);
+            let hk = spec.key_heads as usize;
+            let kw = req.conv_width as usize;
+            let total_c = 2 * hk * dk + hv * dv;
+            let kern = emit_recurrence_step_staged_ptx(spec).unwrap();
+            let mut params: Vec<(&str, ParamVal)> = Vec::new();
+            let mut buffers: Vec<Vec<u8>> = Vec::new();
+            let mut operand = |name: &'static str, bytes: Vec<u8>| {
+                params.push((name, ParamVal::Buf(buffers.len())));
+                buffers.push(bytes);
+                buffers.len() - 1
+            };
+            if kw >= 2 {
+                operand("p_tok", bytes_of(spec.io_dtype, &self.stream[0]));
+                operand("p_held_in", bytes_of(spec.hist_dtype, &self.held));
+                operand("p_taps", bytes_of(spec.taps_dtype, &self.taps));
+                if req.has_bias {
+                    operand("p_cbias", bytes_of(spec.cbias_dtype, &self.cbias));
+                }
+            } else {
+                for (name, values) in ["p_q", "p_k", "p_v"].into_iter().zip(&self.stream) {
+                    operand(name, bytes_of(spec.io_dtype, values));
+                }
+            }
+            operand("p_state_in", bytes_of(spec.state_dtype, &self.state));
+            if !matches!(req.decay, DecayKind::None) {
+                operand("p_g", f32_bytes(&self.log_g));
+            }
+            if req.delta_rule || spec.has_write_gate {
+                operand("p_beta", f32_bytes(&self.beta));
+            }
+            if req.has_skip {
+                operand("p_skip", f32_bytes(&self.skip));
+            }
+            if spec.has_own {
+                operand("p_own", f32_bytes(&self.own));
+            }
+            if spec.has_active {
+                operand("p_active", s32_bytes(&self.active));
+            }
+            if spec.has_gated_rmsnorm {
+                operand("p_z", bytes_of(spec.io_dtype, &self.z));
+                operand("p_ow", bytes_of(spec.out_weight_dtype, &self.weight));
+            }
+            let (rows, steps) = (self.rows, self.steps);
+            let out_at = operand("p_out", vec![0xAAu8; rows * steps * hv * dv * spec.out_dtype.element_bytes() as usize]);
+            operand("p_state_out", vec![0xAAu8; steps * rows * hv * dk * dv * spec.state_dtype.element_bytes() as usize]);
+            if kw >= 2 {
+                operand("p_held_out", vec![0xAAu8; steps * rows * (kw - 1) * total_c * spec.hist_dtype.element_bytes() as usize]);
+            }
+            params.extend([("p_batch", ParamVal::U32(rows as u32)), ("p_steps", ParamVal::U32(steps as u32))]);
+            let res = run_ptx_grid(&kern.ptx_text, [(rows * hv) as u32, 1], kern.threads_per_block, kern.smem_bytes,
+                                   &params, buffers);
+            (read_of(spec.out_dtype, &res.buffers[out_at]), read_of(spec.state_dtype, &res.buffers[out_at + 1]))
+        }
+    }
+
+    fn staged_spec(io: ReductionIoDType, state: ReductionIoDType, decay: DecayKind, delta_rule: bool,
+                   (hv, hk, dk, dv, kw): (u32, u32, u32, u32, u32)) -> RecurrenceStagedStepSpec {
+        RecurrenceStagedStepSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: io,
+            state_dtype: state,
+            hist_dtype: io,
+            taps_dtype: ReductionIoDType::F32,
+            cbias_dtype: ReductionIoDType::F32,
+            out_weight_dtype: ReductionIoDType::F32,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentStepStaged,
+                dtype: io.to_mma_dtype(),
+                decay,
+                delta_rule,
+                batch: 2,
+                seq_len: 3,
+                num_heads: hv,
+                key_dim: dk,
+                value_dim: dv,
+                conv_width: kw,
+                has_skip: false,
+                has_state_in: true,
+                has_state_out: true,
+                has_silu: false,
+                has_bias: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_chunk_size: 1,
+                requested_value_block: dv,
+            },
+            key_heads: hk,
+            conv_order: ConvChannelOrder::Qkv,
+            has_active: false,
+            qk_l2norm: false,
+            q_scale_bits: 1.0f32.to_bits(),
+            has_gated_rmsnorm: false,
+            gate_first: false,
+            norm_eps_bits: 1e-6f32.to_bits(),
+            norm_round_in: false,
+            stochastic_bf16_state: false,
+            last_only: false,
+            has_output: true,
+            out_dtype: io,
+            has_write_gate: false,
+            readout: StagedReadout::After,
+            has_own: false,
+            gate_activation: GateActivation::Silu,
+            norm_rounded: false,
+        }
+    }
+
+    #[test]
+    fn staged_step_forms_of_each_family_match_a_token_at_a_time() {
+        use ReductionIoDType::{Bf16, F32};
+        let mamba2 = {
+            // Mamba-2: its conv's x, B, C (`vkq`) with a bias and a silu, a head's decay, the step `dt` its
+            // write gate without the delta rule, the skip `D`, and `MambaRMSNormGated`'s rounded norm, its
+            // gate first.
+            let mut spec = staged_spec(Bf16, F32, DecayKind::PerHead, false, (4, 2, 8, 8, 4));
+            spec.conv_order = ConvChannelOrder::Vkq;
+            spec.req.has_bias = true;
+            spec.req.has_silu = true;
+            spec.req.has_skip = true;
+            spec.has_write_gate = true;
+            spec.has_gated_rmsnorm = true;
+            spec.gate_first = true;
+            spec.norm_rounded = true;
+            spec.norm_eps_bits = 1e-5f32.to_bits();
+            spec
+        };
+        let rwkv6 = {
+            // RWKV6: a decay a key dimension, read before the update, its bonus `u` the own write's weight,
+            // the output fp32 of bf16 tokens.
+            let mut spec = staged_spec(Bf16, F32, DecayKind::PerKeyDim, false, (2, 2, 8, 8, 0));
+            spec.readout = StagedReadout::Before;
+            spec.has_own = true;
+            spec.out_dtype = F32;
+            spec
+        };
+        let kimi = {
+            // Kimi delta attention: the delta rule under a decay a key dimension, its l2 norms and scale, its
+            // norm's gate a sigmoid's after it, the state bf16.
+            let mut spec = staged_spec(Bf16, Bf16, DecayKind::PerKeyDim, true, (4, 2, 8, 8, 0));
+            spec.qk_l2norm = true;
+            spec.q_scale_bits = (8.0f32).powf(-0.5).to_bits();
+            spec.has_gated_rmsnorm = true;
+            spec.gate_activation = GateActivation::Sigmoid;
+            spec.has_active = true;
+            spec
+        };
+        let mamba3 = {
+            // Mamba-3: read apart from the token's own write, a head's decay, its write gate, idle tokens.
+            let mut spec = staged_spec(Bf16, F32, DecayKind::PerHead, false, (2, 1, 8, 8, 0));
+            spec.readout = StagedReadout::Apart;
+            spec.has_write_gate = true;
+            spec.has_active = true;
+            spec.out_dtype = F32;
+            spec
+        };
+        for (name, spec) in [("mamba2", mamba2), ("rwkv6", rwkv6), ("kimi", kimi), ("mamba3", mamba3)] {
+            let staged = Staged::new(spec, 2, 3);
+            let (want_out, want_states) = staged.reference();
+            let (got_out, got_states) = staged.run();
+            let tolerance = |dtype: ReductionIoDType| if dtype == Bf16 { 2e-2 } else { 1e-4 };
+            for (i, (got, want)) in got_out.iter().zip(&want_out).enumerate() {
+                let bound = tolerance(spec.out_dtype) * want.abs().max(1.0);
+                assert!((got - want).abs() <= bound, "{name}: out[{i}] {got} != {want}");
+            }
+            for (i, (got, want)) in got_states.iter().zip(&want_states).enumerate() {
+                let bound = tolerance(spec.state_dtype) * want.abs().max(1.0);
+                assert!((got - want).abs() <= bound, "{name}: states[{i}] {got} != {want}");
+            }
+        }
+    }
+
+    #[test]
     fn staged_step_preserves_zero_q_scale_and_norm_eps_and_rejects_u32_channel_overflow() {
         // 1. Exact zero `q_scale=0.0` (0x00000000) must scale readout to 0, NOT default to 1.0.
         let base_req = RecurrencePlanRequest {
@@ -3482,6 +4263,14 @@ mod staged_tests {
             norm_eps_bits: 0.0f32.to_bits(),
             norm_round_in: false,
             stochastic_bf16_state: false,
+            last_only: false,
+            has_output: true,
+            out_dtype: ReductionIoDType::F32,
+            has_write_gate: false,
+            readout: StagedReadout::After,
+            has_own: false,
+            gate_activation: GateActivation::Silu,
+            norm_rounded: false,
         };
         let zkern_no_norm = emit_recurrence_step_staged_ptx(zspec_no_norm).unwrap();
         let res = run_ptx_grid(

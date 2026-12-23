@@ -10,7 +10,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx_with_facts,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
@@ -20,6 +20,7 @@ use rime_ptx::codegen::recurrence::{
     emit_recurrence_step_pool_ptx_with_facts, emit_recurrence_step_ptx_with_facts,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::rows::plan::GateActivation;
 
 use crate::plan::PlanOutcome;
 use crate::compile::CompiledKernel;
@@ -147,6 +148,37 @@ pub struct StagedStepExtra {
     pub norm_eps_bits: u32,
     pub norm_round_in: bool,
     pub stochastic_bf16_state: bool,
+    /// The state and history written once, after the last token (`RecurrenceStagedStepSpec::last_only`).
+    pub last_only: bool,
+    /// The output written and normed (`RecurrenceStagedStepSpec::has_output`); a fold's writes none.
+    pub has_output: bool,
+    /// The output's dtype (`RecurrenceStagedStepSpec::out_dtype`), the plan's `io_dtype` where it writes none.
+    pub out_dtype: ReductionIoDType,
+    /// A write gate read without the delta rule (`RecurrenceStagedStepSpec::has_write_gate`).
+    pub has_write_gate: bool,
+    pub readout: StagedReadout,
+    /// The own write's weight read (`RecurrenceStagedStepSpec::has_own`).
+    pub has_own: bool,
+    pub gate_activation: GateActivation,
+    pub norm_rounded: bool,
+}
+
+impl StagedStepExtra {
+    /// The trailer byte of the options past the flags byte (`encode`'s, zero where every one is its default):
+    /// bit 0 the write gate, bit 1 the own weight, bit 2 a sigmoid gate, bit 3 the rounded norm, bits 4-5 the
+    /// readout.
+    fn options(&self) -> u8 {
+        let readout = match self.readout {
+            StagedReadout::After => 0u8,
+            StagedReadout::Before => 1,
+            StagedReadout::Apart => 2,
+        };
+        u8::from(self.has_write_gate)
+            | (u8::from(self.has_own) << 1)
+            | (u8::from(self.gate_activation == GateActivation::Sigmoid) << 2)
+            | (u8::from(self.norm_rounded) << 3)
+            | (readout << 4)
+    }
 }
 
 fn conv_order_to_u8(order: ConvChannelOrder) -> u8 {
@@ -154,6 +186,9 @@ fn conv_order_to_u8(order: ConvChannelOrder) -> u8 {
         ConvChannelOrder::Qkv => 0,
         ConvChannelOrder::Vqk => 1,
         ConvChannelOrder::Kqv => 2,
+        ConvChannelOrder::Qvk => 3,
+        ConvChannelOrder::Kvq => 4,
+        ConvChannelOrder::Vkq => 5,
     }
 }
 
@@ -162,6 +197,9 @@ fn conv_order_from_u8(tag: u8) -> Result<ConvChannelOrder, XlaError> {
         0 => Ok(ConvChannelOrder::Qkv),
         1 => Ok(ConvChannelOrder::Vqk),
         2 => Ok(ConvChannelOrder::Kqv),
+        3 => Ok(ConvChannelOrder::Qvk),
+        4 => Ok(ConvChannelOrder::Kvq),
+        5 => Ok(ConvChannelOrder::Vkq),
         other => Err(XlaError::Wire(format!("unknown ConvChannelOrder tag {other}"))),
     }
 }
@@ -284,6 +322,11 @@ impl Stage4RecurrencePlan {
                     || !self.has_state_out
                     || self.conv_width == 1
                     || (self.conv_width == 0 && (self.has_silu || self.has_bias))
+                    || (st.has_gated_rmsnorm && !st.has_output)
+                    || (!st.has_gated_rmsnorm
+                        && (st.gate_activation != GateActivation::Silu || st.norm_rounded))
+                    || (!st.has_output && st.out_dtype != self.io_dtype)
+                    || (st.has_write_gate && self.delta_rule)
                 {
                     return Err("invalid RecurrentStepStaged plan invariants".into());
                 }
@@ -380,6 +423,14 @@ impl Stage4RecurrencePlan {
                         norm_eps_bits: st.norm_eps_bits,
                         norm_round_in: st.norm_round_in,
                         stochastic_bf16_state: st.stochastic_bf16_state,
+                        last_only: st.last_only,
+                        has_output: st.has_output,
+                        out_dtype: st.out_dtype,
+                        has_write_gate: st.has_write_gate,
+                        readout: st.readout,
+                        has_own: st.has_own,
+                        gate_activation: st.gate_activation,
+                        norm_rounded: st.norm_rounded,
                     },
                     facts,
                 )
@@ -482,10 +533,18 @@ impl Stage4RecurrencePlan {
                 | (u8::from(st.has_gated_rmsnorm) << 2)
                 | (u8::from(st.gate_first) << 3)
                 | (u8::from(st.norm_round_in) << 4)
-                | (u8::from(st.stochastic_bf16_state) << 5);
+                | (u8::from(st.stochastic_bf16_state) << 5)
+                | (u8::from(st.last_only) << 6)
+                | (u8::from(!st.has_output) << 7);
             out.push(flags);
             out.extend_from_slice(&st.q_scale_bits.to_le_bytes());
             out.extend_from_slice(&st.norm_eps_bits.to_le_bytes());
+            // The options past the flags byte, a trailer of their own where any is not its default (a plan
+            // of none ends as one before them did).
+            if st.options() != 0 || st.out_dtype != self.io_dtype {
+                out.push(st.options());
+                out.push(io_dtype_to_u8(st.out_dtype));
+            }
         }
         Ok(out)
     }
@@ -544,13 +603,33 @@ impl Stage4RecurrencePlan {
             let key_heads = cur.read_u32()?;
             let conv_order = conv_order_from_u8(cur.read_u8()?)?;
             let flags = cur.read_u8()?;
-            if (flags & !0x3F) != 0 {
-                return Err(XlaError::Wire(format!(
-                    "unknown RecurrentStepStaged flag bits {flags:#x}"
-                )));
-            }
             let q_scale_bits = cur.read_u32()?;
             let norm_eps_bits = cur.read_u32()?;
+            let (options, out_dtype) = if cur.remaining() > 0 {
+                let options = cur.read_u8()?;
+                let out_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                if options == 0 && out_dtype == io_dtype {
+                    return Err(XlaError::Wire(
+                        "non-canonical default options trailer in RecurrentStepStaged plan".into(),
+                    ));
+                }
+                (options, out_dtype)
+            } else {
+                (0, io_dtype)
+            };
+            if options & 0xC0 != 0 {
+                return Err(XlaError::Wire(format!(
+                    "unknown RecurrentStepStaged option bits {options:#x}"
+                )));
+            }
+            let readout = match (options >> 4) & 3 {
+                0 => StagedReadout::After,
+                1 => StagedReadout::Before,
+                2 => StagedReadout::Apart,
+                other => {
+                    return Err(XlaError::Wire(format!("unknown RecurrentStepStaged readout {other}")));
+                }
+            };
             (
                 false,
                 0,
@@ -571,6 +650,18 @@ impl Stage4RecurrencePlan {
                     norm_eps_bits,
                     norm_round_in: (flags & 16) != 0,
                     stochastic_bf16_state: (flags & 32) != 0,
+                    last_only: (flags & 64) != 0,
+                    has_output: (flags & 128) == 0,
+                    out_dtype,
+                    has_write_gate: (options & 1) != 0,
+                    readout,
+                    has_own: (options & 2) != 0,
+                    gate_activation: if (options & 4) != 0 {
+                        GateActivation::Sigmoid
+                    } else {
+                        GateActivation::Silu
+                    },
+                    norm_rounded: (options & 8) != 0,
                 }),
             )
         } else {
@@ -740,6 +831,26 @@ fn build_recurrence_plan(
             let norm_eps_bits = attrs.take_f32("norm_eps", 1e-6)?.to_bits();
             let norm_round_in = attrs.take_bool("norm_round_in", false)?;
             let stochastic_bf16_state = attrs.take_bool("stochastic_bf16_state", false)?;
+            let last_only = attrs.take_bool("last_only", false)?;
+            let has_output = attrs.take_bool("has_output", true)?;
+            let has_write_gate = attrs.take_bool("has_write_gate", false)?;
+            let has_own = attrs.take_bool("has_own", false)?;
+            let norm_rounded = attrs.take_bool("norm_rounded", false)?;
+            let readout = match StagedReadout::from_str_name(attrs.take_str("readout")?.unwrap_or("after")) {
+                Ok(readout) => readout,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let gate_activation =
+                match GateActivation::from_str_name(attrs.take_str("gate_activation")?.unwrap_or("silu")) {
+                    Ok(activation) => activation,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+            if has_gated_rmsnorm && !has_output {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "rime.recurrence_step_staged has_gated_rmsnorm needs has_output".into(),
+                });
+            }
             let conv_order = match attrs.take_str("conv_order")? {
                 Some(s) => match ConvChannelOrder::from_str_name(s) {
                     Ok(o) => o,
@@ -813,8 +924,9 @@ fn build_recurrence_plan(
             let ow_idx = state_idx
                 + 1
                 + usize::from(!matches!(decay, DecayKind::None))
-                + usize::from(delta_rule)
+                + usize::from(delta_rule || has_write_gate)
                 + usize::from(has_skip)
+                + usize::from(has_own)
                 + usize::from(has_active)
                 + 1;
             let out_weight_dtype = if has_gated_rmsnorm {
@@ -822,6 +934,22 @@ fn build_recurrence_plan(
                     Ok(dt) => dt,
                     Err(reason) => return Ok(Err(reason)),
                 }
+            } else {
+                io_dtype
+            };
+            if !has_gated_rmsnorm && (gate_activation != GateActivation::Silu || norm_rounded) {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "rime.recurrence_step_staged gate_activation and norm_rounded are its gated \
+                             norm's"
+                        .into(),
+                });
+            }
+            let out_dtype = if has_output {
+                let Some(dt) = req.results.first().and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
+                    return Ok(Err("unsupported out dtype for rime.recurrence_step_staged".into()));
+                };
+                dt
             } else {
                 io_dtype
             };
@@ -887,6 +1015,14 @@ fn build_recurrence_plan(
                     norm_eps_bits,
                     norm_round_in,
                     stochastic_bf16_state,
+                    last_only,
+                    has_output,
+                    out_dtype,
+                    has_write_gate: has_write_gate && !delta_rule,
+                    readout,
+                    has_own,
+                    gate_activation,
+                    norm_rounded,
                 }),
             }
         }
@@ -1721,6 +1857,89 @@ mod tests {
         let staged_compiled = compile_planned(&staged_req, &staged_plan);
         assert!(staged_compiled.entry_symbol.contains("rime_rec_staged_bf16_stbf16"));
         assert_eq!(staged_compiled.grid_dims, [8, 1, 1]);
+
+        // The verify's form keeps the last token's state and history alone (`last_only`), and a commit's
+        // fold writes no output: each round-trips its flag bits and lowers to its own kernel.
+        let mut verify_req = staged_req.clone();
+        verify_req.results[1] = tensor(Dtype::Bf16, &[2, 4, 128, 128]); // state_out [B, Hv, Dk, Dv]
+        verify_req.results[2] = tensor(Dtype::Bf16, &[2, 3, staged_c]); // held_out [B, K-1, C]
+        verify_req.attrs.push(("last_only".into(), AttrValue::Bool(true)));
+        let mut fold_req = verify_req.clone();
+        fold_req.operands.truncate(8); // no z, no out_weight
+        fold_req.results.remove(0);
+        fold_req.attrs.retain(|(name, _)| name != "has_gated_rmsnorm");
+        fold_req.attrs.push(("has_output".into(), AttrValue::Bool(false)));
+        for (req, suffix, outputs) in [(&verify_req, "_last_", true), (&fold_req, "_last_so_", false)] {
+            let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+                panic!("rime.recurrence_step_staged {suffix} must be accepted");
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            let extra = decoded.staged.unwrap();
+            assert!(extra.last_only);
+            assert_eq!(extra.has_output, outputs);
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            let compiled = compile_planned(req, &plan);
+            assert!(compiled.entry_symbol.contains(suffix), "{}", compiled.entry_symbol);
+        }
+        let mut normed_fold = fold_req.clone();
+        normed_fold.attrs.push(("has_gated_rmsnorm".into(), AttrValue::Bool(true)));
+        assert!(matches!(plan_region(&normed_fold), Err(XlaError::InvalidContract { .. })));
+
+        // Mamba-2's step (its conv `vkq`, a write gate without the delta rule, a rounded norm, gate first,
+        // read out in fp32) and RWKV6's (read before the update, its own write's weight `u`), each option in
+        // the trailer past the flags byte.
+        let mut mamba2_req = staged_req.clone();
+        mamba2_req.attrs.retain(|(name, _)| !matches!(name.as_str(), "delta_rule" | "conv_order" | "qk_l2norm"));
+        mamba2_req.attrs.extend([
+            ("delta_rule".into(), AttrValue::Bool(false)),
+            ("conv_order".into(), AttrValue::Str("vkq".into())),
+            ("has_write_gate".into(), AttrValue::Bool(true)),
+            ("gate_first".into(), AttrValue::Bool(true)),
+            ("norm_rounded".into(), AttrValue::Bool(true)),
+        ]);
+        mamba2_req.results[0] = tensor(Dtype::F32, &[2, 4, 4, 128]);
+        let rwkv6_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_STEP_STAGED.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),    // q [B, S, Hk, Dk]
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),    // k
+                tensor(Dtype::Bf16, &[2, 4, 4, 64]),    // v [B, S, Hv, Dv]
+                tensor(Dtype::F32, &[2, 4, 64, 64]),    // state_in
+                tensor(Dtype::F32, &[2, 4, 4, 64]),     // log_g [B, S, Hv, Dk]
+                tensor(Dtype::F32, &[4, 64]),           // own [Hv, Dk]
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[2, 4, 4, 64]),     // out, fp32 of bf16 tokens
+                tensor(Dtype::F32, &[2, 4, 64, 64]),    // state_out, the last token's
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_key_dim".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+                ("readout".into(), AttrValue::Str("before".into())),
+                ("has_own".into(), AttrValue::Bool(true)),
+                ("last_only".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        for (req, tags) in [(&mamba2_req, &["_c4_vkq", "_wg", "_gfn", "_rnd", "_of32"][..]),
+                            (&rwkv6_req, &["_before", "_own", "_last", "_of32"][..])] {
+            let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+                panic!("rime.recurrence_step_staged {tags:?} must be accepted");
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            let compiled = compile_planned(req, &plan);
+            for tag in tags {
+                assert!(compiled.entry_symbol.contains(tag), "{tag} not in {}", compiled.entry_symbol);
+            }
+        }
+        // A plan whose options are all their defaults ends at the flags' trailer, as one before them did.
+        assert_eq!(decoded_staged.staged.unwrap().out_dtype, decoded_staged.io_dtype);
+        let mut defaulted = staged_plan.backend_config.clone();
+        defaulted.extend([0u8, io_dtype_to_u8(decoded_staged.io_dtype)]);
+        assert!(Stage4RecurrencePlan::decode(&defaulted).is_err());
 
         // Single-step `rime.recurrence_step` with `has_active=true` (`Pred` [B] mask) roundtrips
         // cleanly and preserves optional in-place state aliasing (`ret 1 -> op 3`).
