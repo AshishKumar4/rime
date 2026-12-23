@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use super::{Speeds, partition};
 use crate::ahead::exposed;
-use crate::compile::{Action, Compiled, Step, Target, compile};
+use crate::Error;
+use crate::compile::{Action, Compiled, Step, Target, Until, compile, finish};
 use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
@@ -99,6 +100,20 @@ fn part(bytes: &[u8], shape: &Shape, split: Option<&Split>, device: usize) -> Ve
 /// Checks that as many devices as `options` say compute what one does of `program`, by its definition and as compiled for a device, which is
 /// returned.
 fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) -> Compiled {
+    // No program fits into nothing.
+    check_by(program, options, maker, name, (|maker| (maker.random.below(2) == 0).then_some(0), compile))
+}
+
+type Compiler = fn(Program, &Options, &Target) -> Result<Compiled, Error>;
+
+/// [`check`] where a device has as many bytes of memory as `memory` says, if it says so, and `by` compiles.
+fn check_by(
+    program: &Program,
+    options: &Options,
+    maker: &mut Maker,
+    name: &str,
+    (memory, by): (fn(&mut Maker) -> Option<u64>, Compiler),
+) -> Compiled {
     let whole = alone(program);
     let one = compile(whole.clone(), &Options::default(), &Target::default()).expect("a program for one device");
     let shape = |value: &Value| whole.values[*value].clone();
@@ -106,11 +121,10 @@ fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) ->
     let inputs: Vec<Vec<u8>> = body.args.iter().map(|arg| maker.random.tensor(&shape(arg))).collect();
     let want = run(&one, &vec![inputs.clone()]).remove(0);
     let count = options.partitions as usize;
-    // No program fits into nothing.
-    let memory = (maker.random.below(2) == 0).then_some(0);
+    let memory = memory(maker);
     let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory };
     let [defined, compiled] = [&Target::default(), &on].map(|target| {
-        compile(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
+        by(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
     });
     for compiled in [&defined, &compiled] {
         let own = |device: usize| -> Vec<Vec<u8>> {
@@ -501,6 +515,97 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     assert!(few < less && less < all, "{less} bytes of {all}, and {few} on the way there");
 }
 
+/// A loop of `layers` layers, each of which uses its weights of all that devices hold in parts, as JAX's scan of a model's
+/// layers does where they are split as FSDP splits them, and where they and the rows of the batch are `kept` so in the
+/// loop, says so. A layer keeps
+/// what it makes between -1 and 1, so that every sum of its products is exact, however it is added up.
+fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool) -> Program {
+    use Element::{F32, S32};
+    let x = maker.param(F32, &[batch, width]);
+    let weights = maker.param(F32, &[layers, width, width]);
+    let state = [maker.splat(0, S32, &[], 0), x];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let counter = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, S32, &[], layers as i64);
+    let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![more];
+    let [counter, x] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let zero = maker.splat(turn, S32, &[], 0);
+    let layer = maker.op(turn, Op::DynamicSlice, &[weights, counter, zero, zero], (F32, &[1, width, width]));
+    let split = over(vec![along(&[]), along(&[DATA]), along(&[])]);
+    let layer = if kept { maker.op(turn, Op::Constrain(split), &[layer], (F32, &[1, width, width])) } else { layer };
+    let layer = maker.op(turn, Op::Reshape, &[layer], (F32, &[width, width]));
+    let y = maker.op(turn, dot(&[], &[(1, 0)]), &[x, layer], (F32, &[batch, width]));
+    let [low, high] = [-1, 1].map(|end| maker.splat(turn, F32, &[], end));
+    let y = maker.op(turn, Op::Clamp, &[low, y, high], (F32, &[batch, width]));
+    let rows = over(vec![along(&[DATA]), along(&[])]);
+    let y = if kept { maker.op(turn, Op::Constrain(rows), &[y], (F32, &[batch, width])) } else { y };
+    let one = maker.splat(turn, S32, &[], 1);
+    let next = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (S32, &[]));
+    maker.program.bodies[turn].results = vec![next, y];
+    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let mut program = maker.returns(&results[1..]);
+    program.partitions = 8;
+    program.functions[0].params[0].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+    program.functions[0].params[1].sharding = Some(over(vec![along(&[]), along(&[DATA]), along(&[])]));
+    program
+}
+
+/// How often `steps` gather, counting each turn of their loops; and how often before any loop.
+fn gathers(steps: &[Step]) -> (u32, u32) {
+    let is_gather = |step: &Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+    let mut all = 0;
+    for step in steps {
+        all += match &step.action {
+            Action::Loop { until: Until::Count(count), steps, .. } => count * gathers(steps).0,
+            _ => u32::from(is_gather(step)),
+        };
+    }
+    let first_loop = steps.iter().position(|step| matches!(step.action, Action::Loop { .. })).unwrap_or(steps.len());
+    (all, steps[..first_loop].iter().filter(|step| is_gather(step)).count() as u32)
+}
+
+/// Layers in a loop gather each layer's weights during the turn before, behind its work, and none twice or in vain, with
+/// any number of layers. They do so also where nothing says to keep the weights split in the loop and all of them would
+/// fit, as gathering all of them before the loop would be waited for. Where two layers' weights do not fit the device,
+/// the loop stays as it was.
+#[test]
+fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
+    for layers in 2..=5 {
+        let mut maker = Maker::new(layers);
+        let program = scanned(&mut maker, layers, [64, 8], true);
+        // So small a turn hides no exchange: its loop gathers ahead where nothing is gathered before it.
+        let ahead: Compiler = |program, options, target| {
+            let mut local = partition(&program, options, target.device.as_ref(), false)?;
+            if target.device.is_some() {
+                assert!(crate::next::ahead(&mut local)?, "a loop that gathers ahead");
+            }
+            finish(local, target, String::new())
+        };
+        let compiled = check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
+        // Two layers are both written out, one gathered before the other's work.
+        assert_eq!(gathers(&compiled.steps), (layers as u32, if layers == 2 { 2 } else { 1 }), "{layers} layers");
+    }
+    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory };
+    let shape = [1 << 16, 4096];
+    for layers in [6, 7] {
+        let compiled = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(None)).expect("a program");
+        assert_eq!(gathers(&compiled.steps), (layers as u32, 1), "{layers}: {:#?}", compiled.steps);
+        let turn = compiled.steps.iter().find_map(|step| match &step.action {
+            Action::Loop { steps, .. } => Some(steps),
+            _ => None,
+        });
+        let turn = turn.expect("a loop of pairs of turns");
+        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(Some(&B200)));
+        assert!(waits < 0.5 * one, "{layers}: {waits} s of waiting in a turn, where an exchange takes {one}");
+        // One layer's weights less than the loop that gathers ahead has: it gathers in each turn, after nothing.
+        let tight = compiled.bytes() - 1;
+        let kept = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(Some(tight))).expect("a program");
+        assert_eq!(gathers(&kept.steps), (layers as u32, 0), "{layers} in {tight} bytes");
+    }
+}
+
 /// Weights that only the second of two kernels needs come while the first one runs, though no memory is of use to both.
 #[test]
 fn an_exchange_goes_behind_a_kernel_where_nothing_is_shared() {
@@ -566,7 +671,7 @@ fn composites_stay_whole_where_devices_have_whole_rows() {
         let mut dims = vec![along(&[]), along(&[])];
         dims[dim] = along(&[DATA]);
         program.functions[0].params[0].sharding = Some(over(dims));
-        let local = partition(&program, &anywhere(), None).expect("what a device does");
+        let local = partition(&program, &anywhere(), None, true).expect("what a device does");
         let nodes = local.program.bodies.iter().flat_map(|body| &body.nodes);
         assert_eq!(nodes.filter(|node| matches!(node.op, Op::Composite(_))).count(), usize::from(stays));
         check(&program, &anywhere(), &mut maker, "sums");

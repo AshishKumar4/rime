@@ -30,6 +30,7 @@ mod fixtures;
 mod flat;
 mod frames;
 mod fuse;
+mod next;
 pub mod host;
 pub mod kernel;
 mod number;
