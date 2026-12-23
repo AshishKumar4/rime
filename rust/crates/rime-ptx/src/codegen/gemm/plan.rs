@@ -1958,10 +1958,11 @@ impl RawOperand {
                 // The words a step of `inner` depths reads from wherever it starts: its own whole groups' where it
                 // holds whole groups, one group's where it lies within one, else as many groups' as its depths reach
                 // from a start as late as a group's last depth, `ceil((group - 1 + inner) / group)`.
-                if inner % group == 0 {
+                let (past_whole, past_one) = (inner % group, group % inner);
+                if past_whole == 0 {
                     return packed_bytes(inner / group, words);
                 }
-                if group % inner == 0 {
+                if past_one == 0 {
                     return packed_bytes(1, words);
                 }
                 match (group - 1).checked_mul(2) {
