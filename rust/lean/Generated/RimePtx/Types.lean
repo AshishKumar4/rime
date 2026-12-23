@@ -772,21 +772,29 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
   active_ctas : Std.U32
 
+/-- [rime_ptx::codegen::gemm::plan::RawOperand]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1940:0-1943:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.gemm.plan.RawOperand where
+| Elements : codegen.ir.MmaDType → codegen.gemm.plan.RawOperand
+| Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
+
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1960:0-1963:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1993:0-1996:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
-  a : Option codegen.ir.MmaDType
-  b : Option codegen.ir.MmaDType
+  a : Option codegen.gemm.plan.RawOperand
+  b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1973:0-1979:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2006:0-2012:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool
   b_n_minor : Bool
-  a_raw : codegen.ir.MmaDType
-  b_raw : codegen.ir.MmaDType
+  a_raw : codegen.gemm.plan.RawOperand
+  b_raw : codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::ir::SmemMatrixDesc]
     Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 488:0-495:1
