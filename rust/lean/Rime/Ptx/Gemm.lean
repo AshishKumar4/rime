@@ -4981,20 +4981,6 @@ private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
         · simp only [↓reduceIte]; exact hkeep
       · simp only [↓reduceIte]; exact hkeep
 
-/-- A stage budget is of tiles with at least one step. -/
-private theorem stage_budget_of_no_steps (dtype : codegen.ir.MmaDType) (tile_m tile_n cta_group : Std.U32)
-    (has_step_scales : Bool) (extra max_smem_bytes requested : Std.U32) :
-    codegen.gemm.plan.derive_gemm_stage_budget_with_extra dtype tile_m tile_n 0#u32 cta_group
-      has_step_scales extra max_smem_bytes requested ⦃ r => ∃ e, r = .Err e ⦄ := by
-  unfold codegen.gemm.plan.derive_gemm_stage_budget_with_extra
-  by_cases h1 : cta_group = 0#u32
-  · simp [h1]
-  · by_cases h2 : cta_group > 2#u32
-    · simp [h1, h2]
-    · by_cases h3 : tile_m = 0#u32
-      · simp [h1, h2, h3]
-      · by_cases h4 : tile_n = 0#u32 <;> simp [h1, h2, h3, h4]
-
 /-- What holds of a ring of `stages` of `stage_bytes` in `smem_bytes` of shared memory. -/
 def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily)
     (facts : codegen.legalize.NvidiaTargetFacts) (tile_m : ℕ) (stages stage_bytes smem_bytes : ℕ) : Prop :=
@@ -5004,18 +4990,39 @@ def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize
   (req.kind = .LinearCe → ¬ TensorCores f → tile_m * 40 ≤ smem_bytes) ∧
   smem_bytes ≤ facts.max_smem_bytes.val
 
+/-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, 6]` (`≥ 2` when auto-derived), a
+1024-byte-aligned positive stride, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
+@[step]
+private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
+    (tile_m tile_n tile_k cta_group : Std.U32) (loaded : codegen.gemm.plan.GemmRows)
+    (extra requested_stages : Std.U32) :
+    codegen.gemm.plan.gemm_ring req f facts (tile_m, tile_n, tile_k, cta_group) loaded (extra, requested_stages) ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok res =>
+        1 ≤ res.1.val ∧ res.1.val ≤ 6 ∧ res.2.1.val > 0 ∧ res.2.1.val % 1024 = 0 ∧
+        res.2.2.val = res.2.1.val * res.1.val + 1024 ∧ res.2.2.val ≤ facts.max_smem_bytes.val ∧
+        (requested_stages.val = 0 → 2 ≤ res.1.val) ∧ (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
+  unfold codegen.gemm.plan.gemm_ring
+  step*
+
 /-- The ring fits the block's shared memory, with room for the summary of a cross-entropy that `mma.sync` computes, and
 its tiles have steps. -/
 @[step]
 private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
-    (tile_m tile_n tile_k cta_group : Std.U32) (uses_tma : Bool) (raw_bytes : Std.U32) :
-    codegen.gemm.plan.gemm_stages req f facts (tile_m, tile_n, tile_k, cta_group) uses_tma raw_bytes ⦃ r =>
+    (tile_m tile_n tile_k cta_group : Std.U32) (loaded : codegen.gemm.plan.GemmRows) (raw_bytes : Std.U32) :
+    codegen.gemm.plan.gemm_stages req f facts (tile_m, tile_n, tile_k, cta_group) loaded raw_bytes ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok res =>
         GemmStagesOk req f facts tile_m.val res.1.val res.2.1.val res.2.2.val ∧ 1 ≤ tile_k.val ⦄ := by
   unfold codegen.gemm.plan.gemm_stages
+  by_cases hk : tile_k = 0#u32
+  · simp only [hk, ↓reduceIte, WP.spec_ok]
+  simp only [hk, ↓reduceIte]
+  have hk1 : 1 ≤ tile_k.val := by scalar_tac
   step as ⟨scale_bytes⟩
   simp only [lift, bind_ok]
   split
@@ -5026,7 +5033,7 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   · cases is_tgmm
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
-      cases uses_tma
+      cases loaded.a_tma
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         all_goals split_ifs <;> simp only [bind_ok, WP.spec_ok]
@@ -5034,20 +5041,13 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   rintro ⟨f1, requested⟩ hf1
   dsimp only [uncurry] at hf1 ⊢
   subst f1
-  step as ⟨per_step, _⟩
-  by_cases hk : tile_k = 0#u32
-  · subst hk
-    apply WP.spec_bind (stage_budget_of_no_steps _ _ _ _ _ _ _ _)
-    rintro r ⟨e, rfl⟩
-    simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-  have hk1 : 1 ≤ tile_k.val := by scalar_tac
   step as ⟨r, hr⟩
   cases r with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
   | Ok val =>
     obtain ⟨stages, stage_bytes, smem_bytes⟩ := val
     simp only [try_branch_ok, bind_ok]
-    obtain ⟨hst1, hst6, _, _, hpos, hmod, heq, hle, _, _⟩ := hr
+    obtain ⟨hst1, hst6, hpos, hmod, heq, hle, _, _⟩ := hr
     dsimp only at hst1 hst6 hpos hmod heq hle ⊢
     step as ⟨r1, hr1⟩
     cases r1 with
