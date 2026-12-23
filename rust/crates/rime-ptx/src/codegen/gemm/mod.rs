@@ -8208,7 +8208,7 @@ mod tests {
                 ("p_sfb", ParamVal::Buf(5)),
             ];
             // Blackwell loads A's rows and each matrix's by TMA, A `[M, K]` and the matrices `[G * N, K]`.
-            for (name, (buf, rows), tma) in [("tmap_a", (0, m_out), 0), ("tmap_b", (1, groups * n), 1)] {
+            for (name, (buf, rows), tma) in [("tmap_a", (0, m_out), 0), ("tmap_w", (1, groups * n), 1)] {
                 if let Some(expected) = kernel.formal_abi.tma_expectations.get(tma) {
                     let (box_cols, box_rows) = (expected.box_dim[0], expected.box_dim[1]);
                     params.push((name, ParamVal::Tma2d { buf, rows, cols: k, box_rows, box_cols, elem_bytes: 1 }));
