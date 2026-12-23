@@ -405,13 +405,18 @@ fn build_gmm_abi_and_params(
         };
         [d_any, eq_k, n_rule, d_any, d_any]
     } else {
-        [d_any, d_any, eq_k, d_any, d_any]
+        // W read through a program spans K as it lies (`hooked::Stored::depth_rule`).
+        let w_k = match hooks.b {
+            Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
+            None => eq_k,
+        };
+        [d_any, d_any, w_k, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
-    let a_mask = hooks.a.map_or(in_mask, |read| mma_dtype_mask(read.stored));
+    let a_mask = hooks.a.map_or(in_mask, |read| read.stored.buffer_mask());
     let (w_dtype_mask, w_same_as_arg) = match (is_weight_only_mxfp8, hooks.b, hooks.a) {
         (true, _, _) => (u8_mask, None),
-        (false, Some(read), _) => (mma_dtype_mask(read.stored), None),
+        (false, Some(read), _) => (read.stored.buffer_mask(), None),
         (false, None, Some(_)) => (in_mask, None),
         (false, None, None) => (in_mask, Some(0)),
     };
@@ -2830,6 +2835,7 @@ pub fn plan_grouped_gmm_called(
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let hooks = call.hooks;
     hooks.admitted(spec.req, facts)?;
+    hooks.lies(spec.b_kn)?;
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || facts.target_sm != spec.target_sm

@@ -292,10 +292,15 @@ fn build_stage4_gemm_abi_and_params(
         };
         [DimConstraint::EqArgDim { arg: 0, dim: 1 }, n_rule, d_any, d_any, d_any]
     } else {
-        [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, d_any]
+        // B read through a program spans K as it lies (`hooked::Stored::depth_rule`).
+        let b_k = match hooks.b {
+            Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
+            None => DimConstraint::EqArgDim { arg: 0, dim: 1 },
+        };
+        [d_any, b_k, d_any, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
-    let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| mma_dtype_mask(read.stored));
+    let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| read.stored.buffer_mask());
     let b_same_as_a = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
     let mut arg_specs = vec![
         FormalBufferSpec {
@@ -2301,6 +2306,7 @@ pub fn plan_stage4_gemm_hooked(
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     hooks.admitted(spec.req, facts)?;
+    hooks.lies(spec.b_kn)?;
     let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
