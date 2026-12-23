@@ -1945,22 +1945,26 @@ pub enum RawOperand {
 impl RawOperand {
     /// Bytes of a row's `inner` depths as they lie: its elements', or its whole groups' words, the one group a
     /// tile's depths lie in where they are fewer than a group's.
-    pub fn row_bytes(self, inner: u32) -> Option<u32> {
-        match self {
+    pub fn row_bytes(self, inner: u32) -> Result<u32, GemmPlanError> {
+        let bytes = match self {
             RawOperand::Elements(dtype) => dtype.checked_tile_bytes(inner),
             RawOperand::Packed { group, words } => {
                 if group == 0 {
-                    return None;
+                    return Err(GemmPlanError::InvalidDimensions);
                 }
                 let groups = match inner.checked_add(group - 1) {
                     Some(v) => v / group,
-                    None => return None,
+                    None => return Err(GemmPlanError::SmemBudgetExceeded),
                 };
                 match groups.checked_mul(words) {
                     Some(v) => v.checked_mul(4),
                     None => None,
                 }
             }
+        };
+        match bytes {
+            Some(v) => Ok(v),
+            None => Err(GemmPlanError::SmemBudgetExceeded),
         }
     }
 }
@@ -1968,10 +1972,7 @@ impl RawOperand {
 /// Bytes a stage keeps for `rows` rows of `inner` depths that TMA cannot load, as they lie in global memory
 /// (`gemm::staging`): each may start anywhere in its first 16 bytes, and four more say where.
 pub fn raw_operand_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, GemmPlanError> {
-    let row_bytes = match raw.row_bytes(inner) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
+    let row_bytes = raw.row_bytes(inner)?;
     let kept = match checked_align_up(row_bytes, 16) {
         Some(v) => match v.checked_add(20) {
             Some(v) => v,
