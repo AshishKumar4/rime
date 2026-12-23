@@ -394,8 +394,8 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
   have hcode : d.val / 2 ^ 62 % 2 ^ 2 = code.val := by rw [hc]; omega
   refine ⟨?_, ?_, ?_, ?_⟩
   · simp only [Nat.shiftLeft_eq]; rw [hi4v, hi3, hi2, hi1', h16]; omega
-  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1', h16]
-  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1', h16]
+  · simp only [Nat.shiftLeft_eq]; rw [hi9v, hi8, hi7, hi6, hi5', hi1', h16]; omega
+  · simp only [Nat.shiftLeft_eq]; rw [hi14v, hi13, hi12, hi11, hi10', hi1', h16]; omega
   · rw [hcode, hswv]
     rcases (show code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 by omega) with h | h | h | h <;>
       rw [h] <;> rfl
