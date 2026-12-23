@@ -10,11 +10,19 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, Py
 
 use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
-use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::plan::{
+    OutputDims as XlaOutputDims, PlanOutcome, plan_composite_output_dims,
+    plan_region_with_output_dims,
+};
+use rime_xla::schema::{
+    AttrDefault as XlaAttrDefault, COMPOSITE_SCHEMAS, COMPOSITE_VERSION, IO_DTYPE_TAGS,
+    WIRE_DTYPE_TAGS,
+};
 use rime_xla::wire::{
     ArchSuffix as XlaArchSuffix, AttrValue as XlaAttrValue, DeviceTarget as XlaDeviceTarget,
     Dtype as XlaDtype, RegionPlanRequest as XlaRegionPlanRequest, TensorDesc as XlaTensorDesc,
 };
+use rime_xla::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET};
 use rime_ptx::codegen::abi::{
     compute_ptx_blake3, decode_formal_abi, encode_formal_abi, validate_stage4_launch_against_abi,
     verify_ptx_header_matches_abi,
@@ -3450,21 +3458,87 @@ fn codegen_emit_chunked_prefix_scan_ptx<'py>(
 }
 
 fn parse_xla_dtype(tag: &str) -> PyResult<XlaDtype> {
-    match tag.trim().to_ascii_lowercase().as_str() {
-        "bf16" | "bfloat16" => Ok(XlaDtype::Bf16),
-        "f16" | "float16" => Ok(XlaDtype::F16),
-        "f32" | "float32" => Ok(XlaDtype::F32),
-        "f64" | "float64" => Ok(XlaDtype::F64),
-        "f8e4m3" | "f8e4m3fn" | "float8_e4m3fn" => Ok(XlaDtype::F8E4M3Fn),
-        "f8e5m2" | "float8_e5m2" => Ok(XlaDtype::F8E5M2),
-        "s32" | "i32" | "int32" => Ok(XlaDtype::S32),
-        "u32" | "uint32" => Ok(XlaDtype::U32),
-        "s64" | "i64" | "int64" => Ok(XlaDtype::S64),
-        "u64" | "uint64" => Ok(XlaDtype::U64),
-        "pred" | "bool" => Ok(XlaDtype::Pred),
-        "u8" | "uint8" | "f8e8m0fnu" | "float8_e8m0fnu" => Ok(XlaDtype::U8),
-        other => Err(val_err(format!("unknown XLA composite dtype {other:?}"))),
+    XlaDtype::from_tag(tag)
+        .ok_or_else(|| val_err(format!("unknown XLA composite dtype {tag:?}")))
+}
+
+fn parse_xla_tensor_desc(item: &Bound<'_, PyAny>) -> PyResult<XlaTensorDesc> {
+    if let Ok((dt, dims)) = item.extract::<(String, Vec<u64>)>() {
+        return Ok(XlaTensorDesc {
+            dtype: parse_xla_dtype(&dt)?,
+            dims,
+            minor_to_major: Vec::new(),
+        });
     }
+    if item.hasattr("dtype")? && item.hasattr("shape")? {
+        let dt_str = item.getattr("dtype")?.str()?.to_string_lossy().into_owned();
+        let dims = item.getattr("shape")?.extract::<Vec<u64>>()?;
+        return Ok(XlaTensorDesc {
+            dtype: parse_xla_dtype(&dt_str)?,
+            dims,
+            minor_to_major: Vec::new(),
+        });
+    }
+    Err(val_err(
+        "XLA composite tensor descriptor must be a (dtype, shape) tuple or an object with .dtype and .shape",
+    ))
+}
+
+/// Returns the single Rust-owned typed schema of every `stablehlo.composite` lowered by `rime-xla`
+/// (composite names, version, owning family, typed attribute defaults/enums, dtype tags, and
+/// operand/result slot metadata).
+#[pyfunction]
+fn xla_composite_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let root = PyDict::new(py);
+    root.set_item("version", COMPOSITE_VERSION)?;
+    root.set_item("abi_version", RIME_XLA_ABI_VERSION)?;
+    root.set_item("custom_call_target", RIME_XLA_CUSTOM_CALL_TARGET)?;
+    let dtype_tags: Vec<&str> = WIRE_DTYPE_TAGS.iter().map(|&(t, _)| t).collect();
+    root.set_item("dtype_tags", dtype_tags)?;
+    root.set_item("io_dtype_tags", IO_DTYPE_TAGS)?;
+    let composites = PyDict::new(py);
+    for schema in COMPOSITE_SCHEMAS {
+        let entry = PyDict::new(py);
+        entry.set_item("name", schema.name)?;
+        entry.set_item("family", schema.family.as_str())?;
+        entry.set_item("version", schema.version)?;
+        let attrs = PyList::empty(py);
+        for attr in schema.attrs {
+            let ad = PyDict::new(py);
+            ad.set_item("name", attr.name)?;
+            ad.set_item("kind", attr.kind.as_str())?;
+            ad.set_item("required", attr.required)?;
+            match attr.default {
+                None => ad.set_item("default", py.None())?,
+                Some(XlaAttrDefault::Bool(v)) => ad.set_item("default", v)?,
+                Some(XlaAttrDefault::I64(v)) => ad.set_item("default", v)?,
+                Some(XlaAttrDefault::F64(v)) => ad.set_item("default", v)?,
+                Some(XlaAttrDefault::Str(v)) => ad.set_item("default", v)?,
+            }
+            ad.set_item("allowed_values", attr.allowed_values)?;
+            attrs.append(ad)?;
+        }
+        entry.set_item("attrs", attrs)?;
+        let to_slots = |slots: &[rime_xla::schema::SlotSpec]| -> PyResult<Bound<'py, PyList>> {
+            let list = PyList::empty(py);
+            for slot in slots {
+                let sd = PyDict::new(py);
+                sd.set_item("name", slot.name)?;
+                sd.set_item("optional", slot.optional)?;
+                match slot.guard {
+                    Some(g) => sd.set_item("guard", g)?,
+                    None => sd.set_item("guard", py.None())?,
+                }
+                list.append(sd)?;
+            }
+            Ok(list)
+        };
+        entry.set_item("operands", to_slots(schema.operands)?)?;
+        entry.set_item("results", to_slots(schema.results)?)?;
+        composites.set_item(schema.name, entry)?;
+    }
+    root.set_item("composites", composites)?;
+    Ok(root)
 }
 
 fn parse_xla_attr_value(key: &str, val: &Bound<'_, PyAny>) -> PyResult<XlaAttrValue> {
@@ -3504,43 +3578,20 @@ fn parse_xla_attr_value(key: &str, val: &Bound<'_, PyAny>) -> PyResult<XlaAttrVa
     )))
 }
 
-/// XLA composite admission query backed directly by `rime_xla::plan::plan_region` (the exact
-/// single source of truth called by XLA's `RimeCompositeRewriter`, including kernel emission,
-/// ABI launch validation, and protocol audit).
-///
-/// Returns `admitted=True` on `PlanOutcome::Accepted`, `admitted=False` strictly on
-/// `PlanOutcome::Declined`, and raises `ValueError`/`RuntimeError` on contract or internal
-/// emission/verification failures so internal defects never disguise themselves as declines.
-#[pyfunction]
-#[pyo3(signature = (
-    target_sm,
-    composite_name,
-    operands,
-    results,
-    attrs=None,
-    *,
-    composite_version=1,
-    has_inplace_accumulator=false,
-    sm_count=0,
-    smem_per_block_optin=0,
-    driver_ptx_major=0,
-    driver_ptx_minor=0,
-))]
 #[allow(clippy::too_many_arguments)]
-fn codegen_plan_xla_composite<'py>(
-    py: Python<'py>,
+fn build_xla_plan_request(
     target_sm: &str,
     composite_name: &str,
-    operands: Vec<(String, Vec<u64>)>,
-    results: Vec<(String, Vec<u64>)>,
-    attrs: Option<&Bound<'py, PyDict>>,
+    operands: &[Bound<'_, PyAny>],
+    results: &[Bound<'_, PyAny>],
+    attrs: Option<&Bound<'_, PyDict>>,
     composite_version: u32,
     has_inplace_accumulator: bool,
     sm_count: u32,
     smem_per_block_optin: u32,
     driver_ptx_major: u16,
     driver_ptx_minor: u16,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<XlaRegionPlanRequest> {
     let sm = parse_target_sm(target_sm)?;
     let (sm_major, sm_minor) = sm
         .compute_capability()
@@ -3570,20 +3621,12 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     };
     let mut parsed_operands = Vec::with_capacity(operands.len());
-    for (dt, dims) in operands {
-        parsed_operands.push(XlaTensorDesc {
-            dtype: parse_xla_dtype(&dt)?,
-            dims,
-            minor_to_major: Vec::new(),
-        });
+    for item in operands {
+        parsed_operands.push(parse_xla_tensor_desc(item)?);
     }
     let mut parsed_results = Vec::with_capacity(results.len());
-    for (dt, dims) in results {
-        parsed_results.push(XlaTensorDesc {
-            dtype: parse_xla_dtype(&dt)?,
-            dims,
-            minor_to_major: Vec::new(),
-        });
+    for item in results {
+        parsed_results.push(parse_xla_tensor_desc(item)?);
     }
     let mut parsed_attrs = Vec::new();
     if let Some(dict) = attrs {
@@ -3596,7 +3639,7 @@ fn codegen_plan_xla_composite<'py>(
             parsed_attrs.push((key, val));
         }
     }
-    let req = XlaRegionPlanRequest {
+    Ok(XlaRegionPlanRequest {
         composite_name: composite_name.to_string(),
         composite_version,
         target,
@@ -3604,51 +3647,195 @@ fn codegen_plan_xla_composite<'py>(
         results: parsed_results,
         attrs: parsed_attrs,
         has_inplace_accumulator,
-    };
-    let out = PyDict::new(py);
-    match plan_region(&req) {
-        Ok(PlanOutcome::Accepted(resp)) => {
-            out.set_item("admitted", true)?;
-            out.set_item("reason", py.None())?;
-            out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
-            out.set_item("custom_call_target", resp.custom_call_target)?;
-            out.set_item("operand_layouts", resp.operand_layouts)?;
-            out.set_item("result_layouts", resp.result_layouts)?;
-            let aliases: Vec<(u32, u32)> = resp
-                .output_aliases
-                .iter()
-                .map(|a| (a.result_index, a.operand_index))
-                .collect();
-            out.set_item("output_aliases", aliases)?;
+    })
+}
+
+fn map_xla_plan_error(err: rime_xla::XlaError) -> PyErr {
+    match err {
+        rime_xla::XlaError::InvalidContract { .. }
+        | rime_xla::XlaError::Wire(_)
+        | rime_xla::XlaError::UnsupportedLayout(_) => val_err(err.to_string()),
+        rime_xla::XlaError::Verification(_)
+        | rime_xla::XlaError::Ptx(_)
+        | rime_xla::XlaError::UnsupportedLoops(_) => {
+            pyo3::exceptions::PyRuntimeError::new_err(err.to_string())
         }
-        Ok(PlanOutcome::Declined(reason)) => {
-            out.set_item("admitted", false)?;
-            out.set_item("reason", reason)?;
-            out.set_item("plan_digest", py.None())?;
-            out.set_item("custom_call_target", py.None())?;
-            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
-            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
-            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
-        }
-        Err(
-            err @ (rime_xla::XlaError::InvalidContract { .. }
-            | rime_xla::XlaError::Wire(_)
-            | rime_xla::XlaError::UnsupportedLayout(_)),
-        ) => {
-            return Err(val_err(err.to_string()));
-        }
-        Err(
-            err @ (rime_xla::XlaError::Verification(_)
-            | rime_xla::XlaError::Ptx(_)
-            | rime_xla::XlaError::UnsupportedLoops(_)),
-        ) => {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(err.to_string()));
+    }
+}
+
+fn output_dims_to_py<'py>(py: Python<'py>, dims: &XlaOutputDims) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for entry in dims {
+        match entry {
+            None => out.append(py.None())?,
+            Some(axes) => {
+                let ax_list = PyList::empty(py);
+                for dim in axes {
+                    match dim {
+                        None => ax_list.append(py.None())?,
+                        Some(pairs) => {
+                            let pair_list = PyList::empty(py);
+                            for &(op, ax) in pairs {
+                                pair_list.append(PyList::new(py, [op, ax])?)?;
+                            }
+                            ax_list.append(pair_list)?;
+                        }
+                    }
+                }
+                out.append(ax_list)?;
+            }
         }
     }
     Ok(out)
 }
 
+/// Emission-free trace-time query deriving Dew's `OUTPUT_DIMS` provenance directly from each
+/// composite's planned `FormalKernelAbi::ret_specs` (local kernel arg/ret indices mapped back to
+/// composite operand/result indices). Returns `None` if the composite declines on `target_sm` and
+/// raises `ValueError` on malformed contracts.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    composite_name,
+    operands,
+    attrs=None,
+    *,
+    results=None,
+    composite_version=1,
+    has_inplace_accumulator=false,
+    sm_count=0,
+    smem_per_block_optin=0,
+    driver_ptx_major=0,
+    driver_ptx_minor=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn xla_composite_output_dims<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    composite_name: &str,
+    operands: Vec<Bound<'py, PyAny>>,
+    attrs: Option<&Bound<'py, PyDict>>,
+    results: Option<Vec<Bound<'py, PyAny>>>,
+    composite_version: u32,
+    has_inplace_accumulator: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
+    driver_ptx_major: u16,
+    driver_ptx_minor: u16,
+) -> PyResult<Py<PyAny>> {
+    let results_slice = results.unwrap_or_default();
+    let req = build_xla_plan_request(
+        target_sm,
+        composite_name,
+        &operands,
+        &results_slice,
+        attrs,
+        composite_version,
+        has_inplace_accumulator,
+        sm_count,
+        smem_per_block_optin,
+        driver_ptx_major,
+        driver_ptx_minor,
+    )?;
+    match plan_composite_output_dims(&req) {
+        Ok(Some(dims)) => Ok(output_dims_to_py(py, &dims)?.into_any().unbind()),
+        Ok(None) => Ok(py.None()),
+        Err(err) => Err(map_xla_plan_error(err)),
+    }
+}
+
+/// Emission-free XLA composite admission query backed directly by `rime_xla::plan::plan_region`
+/// (the exact single source of truth called by XLA's `RimeCompositeRewriter`, validating target
+/// hardware, composite contract, and launch ABI without emitting PTX on Stage 4 families).
+///
+/// Accepts concrete shape descriptors either as `(dtype, dims)` tuples or objects with `.dtype`
+/// and `.shape` attributes (such as `jax.ShapeDtypeStruct` or array values). Returns
+/// `admitted=True` on `PlanOutcome::Accepted`, `admitted=False` strictly on
+/// `PlanOutcome::Declined`, and raises `ValueError`/`RuntimeError` on contract or internal
+/// failures so defects never disguise themselves as declines.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    composite_name,
+    operands,
+    results,
+    attrs=None,
+    *,
+    composite_version=1,
+    has_inplace_accumulator=false,
+    sm_count=0,
+    smem_per_block_optin=0,
+    driver_ptx_major=0,
+    driver_ptx_minor=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_xla_composite<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    composite_name: &str,
+    operands: Vec<Bound<'py, PyAny>>,
+    results: Vec<Bound<'py, PyAny>>,
+    attrs: Option<&Bound<'py, PyDict>>,
+    composite_version: u32,
+    has_inplace_accumulator: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
+    driver_ptx_major: u16,
+    driver_ptx_minor: u16,
+) -> PyResult<Bound<'py, PyDict>> {
+    let req = build_xla_plan_request(
+        target_sm,
+        composite_name,
+        &operands,
+        &results,
+        attrs,
+        composite_version,
+        has_inplace_accumulator,
+        sm_count,
+        smem_per_block_optin,
+        driver_ptx_major,
+        driver_ptx_minor,
+    )?;
+    let out = PyDict::new(py);
+    match plan_region_with_output_dims(&req) {
+        Ok(res) => match res.outcome {
+            PlanOutcome::Accepted(resp) => {
+                out.set_item("admitted", true)?;
+                out.set_item("reason", py.None())?;
+                out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
+                out.set_item("custom_call_target", resp.custom_call_target)?;
+                out.set_item("operand_layouts", resp.operand_layouts)?;
+                out.set_item("result_layouts", resp.result_layouts)?;
+                let aliases: Vec<(u32, u32)> = resp
+                    .output_aliases
+                    .iter()
+                    .map(|a| (a.result_index, a.operand_index))
+                    .collect();
+                out.set_item("output_aliases", aliases)?;
+                match res.output_dims {
+                    Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
+                    None => out.set_item("output_dims", py.None())?,
+                }
+            }
+            PlanOutcome::Declined(reason) => {
+                out.set_item("admitted", false)?;
+                out.set_item("reason", reason)?;
+                out.set_item("plan_digest", py.None())?;
+                out.set_item("custom_call_target", py.None())?;
+                out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
+                out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
+                out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+                out.set_item("output_dims", py.None())?;
+            }
+        },
+        Err(err) => return Err(map_xla_plan_error(err)),
+    }
+    Ok(out)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(xla_composite_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(xla_composite_output_dims, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_xla_composite, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
