@@ -3075,6 +3075,9 @@ pub(super) fn build_attention_delta_kernel(
                 for i in 0..width {
                     body.extend([format!("setp.eq.u32 %p_stage, %r_at, {i};"), format!("@%p_stage mov.f32 %f_d0, %f_x{i};")]);
                 }
+                // Every warp's reads of the diagonal come before the next tile's product, and the last before the free:
+                // tensor memory goes back before the store.
+                emit_tmem_barrier(&mut body, 1);
                 emit_delta_store(&mut body, "%r_local_q", "%f_d0", "%p_diag");
             }
             DpFamily::Wgmma | DpFamily::MmaSync { .. } => {
@@ -3099,10 +3102,8 @@ pub(super) fn build_attention_delta_kernel(
                 }
             }
         }
-        // Every warp's reads of the diagonal come before the next tile's product, and the last before the free.
-        if blackwell {
-            emit_tmem_barrier(&mut body, 1);
-        } else {
+        // Every warp's reads of the diagonal come before the next tile's stores into shared memory.
+        if !blackwell {
             body.push("bar.sync 0;".into());
         }
     }
