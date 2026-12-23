@@ -937,7 +937,12 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
     let emit_round_hook_out = |body: &mut Vec<String>, reg: &str, dtype: HookDtype| match dtype {
         HookDtype::Bf16 => emit_round_to_io_f32(body, reg, ReductionIoDType::Bf16),
         HookDtype::F16 => emit_round_to_io_f32(body, reg, ReductionIoDType::F16),
-        HookDtype::F32 | HookDtype::F8E4M3 | HookDtype::F8E5M2 | HookDtype::Pred => {}
+        HookDtype::F32
+        | HookDtype::F8E4M3
+        | HookDtype::F8E5M2
+        | HookDtype::Pred
+        | HookDtype::U8
+        | HookDtype::U32 => {}
     };
 
     let emit_collapse_col = |body: &mut Vec<String>, tag: &str, save_streams: bool| {

@@ -2210,12 +2210,12 @@ private theorem validate_topk_radix_plan_spec
                 codegen.rows.plan.TOPK_RADIX_REGISTERS facts.block_registers (by omega))
             intro fits_two _
             cases fits_two
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
-            exact ⟨hlo, hex_val,
-              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inl rfl⟩⟩
-          · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
-            exact ⟨hlo, hex_val,
-              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inr rfl⟩⟩
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
+              exact ⟨hlo, hex_val,
+                ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inl rfl⟩⟩
+            · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
+              exact ⟨hlo, hex_val,
+                ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inr rfl⟩⟩
 
 /-- `validate_top_k_mask_spec` never panics and certifies PDL, `top_k >= 1`, 128B-aligned extra
 SMEM holding at least `warps * 8 + 8` bytes (and exact 8,448B SMEM radix workspace when mask-only),

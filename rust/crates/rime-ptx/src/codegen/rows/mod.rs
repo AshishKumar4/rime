@@ -2074,7 +2074,7 @@ mod tests {
             target_sm: TargetSm::Sm89,
             io_dtype: ReductionIoDType::F32,
             top_k: 8,
-            emit_indices: false,
+            emit_indices: true,
             emit_values: false,
             has_keep: false,
             mask_output: false,
@@ -2082,6 +2082,31 @@ mod tests {
             threads_per_block: 1024,
         })
         .unwrap();
+        let tk_radix_512 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 512,
+        })
+        .unwrap();
+        assert_eq!(tk_radix_512.module.kernels[0].directives.minnctapersm, Some(1));
+        assert!(emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 1024,
+        })
+        .is_err());
         let sc_sm89 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
             target_sm: TargetSm::Sm89,
             op: PrefixScanOp::Add,
