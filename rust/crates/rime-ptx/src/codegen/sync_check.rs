@@ -20,8 +20,63 @@
 //! `NV.PTX`; this check establishes that the printed kernel is that template. The trust base is the printer's spelling
 //! of these statements and their semantics as `nvgpu-lean` states them.
 
-use crate::codegen::gemm::ring::{CONSUMERS, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
-use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, parse_ptx_body};
+use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, parse_ptx_body};
+use crate::codegen::ir::PtxKernel;
+
+/// What a Mode B ring printed, which its kernel's body checks its sync ops against (`sync_check`): the labels its
+/// `tag` names, its depth (`stages`, once the launch's steps cap it), its slots' `stride`, the register holding the
+/// launch's K steps (`kt`), and whether its loop refills slots past those its prologue filled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RingSkeleton {
+    pub tag: String,
+    pub stages: u32,
+    pub stride: u32,
+    pub kt: String,
+    pub refills: bool,
+}
+
+/// The consumers of a warp-specialized ring: the multiplying warpgroup's 128 threads, which meet at named barrier 1
+/// before thread 0 (`%p_t0`) frees the slot for them.
+pub(crate) const CONSUMERS: (u32, u32) = (1, 128);
+
+/// One side of a warp-specialized ring as printed, which its kernel's body checks its sync ops against
+/// (`sync_check`): its ring, and what the side does each step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WsSide {
+    pub stages: u32,
+    pub stride: u32,
+    pub full: String,
+    pub empty: String,
+    pub wait: String,
+    pub arrive: String,
+    pub role: WsRole,
+}
+
+/// What a side of a warp-specialized ring does each step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WsRole {
+    /// Waits for its slot's full barrier, multiplies, and frees the slot (after a proxy fence where TMA writes it,
+    /// `async_writes`), its loop `L_WS_CK`.
+    Consumer { async_writes: bool },
+    /// Waits for its slot's empty barrier, writes its stage and completes the full one as `arrival` says (its owned
+    /// spellings), its loop `k_loop` leaving to `done` and its spin `L_<role>_SPIN_E`.
+    Producer { role: String, k_loop: String, done: String, arrival: OwnedArrival },
+}
+
+/// [`Arrival`], owned by the side it describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedArrival {
+    Transactions(u32),
+    Copies(String),
+}
+
+/// Every ring a kernel prints, each as its engine knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ring {
+    Pipelined(RingSkeleton),
+    WarpSpecialized(WsSide),
+}
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, and
 /// the predicates of its branches. Nothing a caller's stage does may write one.
@@ -41,7 +96,75 @@ pub(crate) fn checked(text: Vec<String>, rings: &[Ring]) -> PtxBody {
         Ok(stmts) => check_rings(stmts, rings).err(),
         Err(_) => None,
     };
-    refused.map_or(body, PtxBody::refused)
+    refused.map_or_else(|| body.with_rings(rings), PtxBody::refused)
+}
+
+/// Whether each transaction producer's expected bytes are the bytes its loads move, each the box its tensor map's
+/// parameter has in the kernel's ABI (`FormalKernelAbi::tma_expectations`: the inner box's bytes, packed FP4 counted
+/// as stored, times the box's other extents), or the first producer whose are not. A load's map is the parameter it
+/// was read from (`mov.u64 r, <param>; cvta.param.u64 r, r;`).
+pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> Result<(), String> {
+    let Ok(stmts) = kernel.body.stmts() else { return Ok(()) };
+    let box_bytes = |param: &str| -> Result<u64, String> {
+        let index = kernel.params.iter().position(|p| p.name == param).ok_or_else(|| format!("no parameter {param}"))?;
+        let tma = abi
+            .tma_expectations
+            .iter()
+            .find(|tma| usize::from(tma.param_index) == index)
+            .ok_or_else(|| format!("parameter {param} has no tensor map in the ABI"))?;
+        let inner = tma.data_type.inner_box_bytes(tma.box_dim[0]).map_err(|e| format!("{param}'s inner box: {e:?}"))?;
+        tma.box_dim[1..usize::from(tma.rank)]
+            .iter()
+            .try_fold(inner, |bytes, &extent| bytes.checked_mul(u64::from(extent)))
+            .ok_or_else(|| format!("{param}'s box overflows"))
+    };
+    expected_bytes(stmts, kernel.body.rings(), &box_bytes)
+}
+
+/// Whether each transaction producer among `rings` expects the bytes its loads move, each its map's box
+/// (`box_bytes` of the parameter it was read from).
+fn expected_bytes(stmts: &[PtxStmt], rings: &[Ring], box_bytes: &dyn Fn(&str) -> Result<u64, String>) -> Result<(), String> {
+    for ring in rings {
+        let Ring::WarpSpecialized(side) = ring else { continue };
+        let WsRole::Producer { arrival: OwnedArrival::Transactions(expected), .. } = &side.role else { continue };
+        let template = ws_side(side);
+        let span = matched(stmts, &template)?;
+        let moved = transaction_bytes(stmts, span, box_bytes).map_err(|why| format!("{}: {why}", template.name))?;
+        if moved != u64::from(*expected) {
+            return Err(format!("{}: its loads move {moved} bytes, its producer expects {expected}", template.name));
+        }
+    }
+    Ok(())
+}
+
+/// The bytes the TMA loads within `span` move, each its map's box (`box_bytes` of the parameter it was read from).
+fn transaction_bytes(
+    stmts: &[PtxStmt],
+    (start, end): (usize, usize),
+    box_bytes: &dyn Fn(&str) -> Result<u64, String>,
+) -> Result<u64, String> {
+    stmts[start..=end].iter().enumerate().try_fold(0u64, |moved, (at, stmt)| {
+        let PtxStmt::Op { inst: PtxInst::TmaLoad { map, .. }, .. } = stmt else { return Ok(moved) };
+        let param = map_parameter(stmts, start + at, map.as_str())?;
+        moved.checked_add(box_bytes(&param)?).ok_or_else(|| "its loads' bytes overflow".to_owned())
+    })
+}
+
+/// The parameter the tensor map in `register` at `at` was read from: its last write `cvta.param.u64 r, r`, and the
+/// one before it `mov.u64 r, <param>`.
+fn map_parameter(stmts: &[PtxStmt], at: usize, register: &str) -> Result<String, String> {
+    let write = |before: usize| {
+        (0..before).rev().find(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, register)))
+    };
+    let converted = write(at).filter(|&i| stmts[i] == stmt_of(&format!("cvta.param.u64 {register}, {register};")));
+    let read = converted.and_then(write).and_then(|i| match &stmts[i] {
+        PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op: ScalarOp::MovU64, srcs, .. } } => match srcs.as_slice() {
+            [Operand::Symbol(param)] => Some(param.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    read.ok_or_else(|| format!("its tensor map {register} is read from no parameter"))
 }
 
 /// One element of a ring's template.
@@ -670,6 +793,52 @@ mod tests {
         ];
         for (what, stmts, rings) in &cases {
             refused(stmts, rings, what);
+        }
+    }
+
+    /// A transaction producer whose loads move the bytes it expects, its two maps' boxes, passes; one that deletes or
+    /// doubles one of its loads, or loads through a map read from no parameter, is refused.
+    #[test]
+    fn a_producer_expects_the_bytes_its_loads_move() {
+        let load = |map: &str| format!("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r_psbase], [{map}, {{%r_x, %r_y}}], [%r_pbar];");
+        let ring = WsRing {
+            stages: 2,
+            stride: 4096,
+            full: "%r_bars",
+            empty: "%r_ebars",
+            wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+        };
+        let kernel = |loads: &[&str]| {
+            let mut body: Vec<String> = [
+                "mov.u64 %rd_tmap_a, tmap_a;",
+                "cvta.param.u64 %rd_tmap_a, %rd_tmap_a;",
+                "mov.u64 %rd_tmap_w, tmap_w;",
+                "cvta.param.u64 %rd_tmap_w, %rd_tmap_w;",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            WsRing::start(&mut body);
+            let side = ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(12288), |body, _, _, _| {
+                body.extend(loads.iter().map(|map| load(map)));
+            });
+            body.extend(["L_P_NEXT:".to_owned(), "ret;".to_owned()]);
+            (parsed(&body), vec![side])
+        };
+        let boxes = |param: &str| match param {
+            "tmap_a" => Ok(8192u64),
+            "tmap_w" => Ok(4096),
+            other => Err(format!("no box for {other}")),
+        };
+        let (moved, rings) = kernel(&["%rd_tmap_a", "%rd_tmap_w"]);
+        expected_bytes(&moved, &rings, &boxes).expect("the loads move the expected bytes");
+        for (what, loads) in [
+            ("a deleted load", &["%rd_tmap_a"][..]),
+            ("a doubled load", &["%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w"][..]),
+            ("a map read from no parameter", &["%rd_tmap_a", "%rd_other"][..]),
+        ] {
+            let (stmts, rings) = kernel(loads);
+            assert!(expected_bytes(&stmts, &rings, &boxes).is_err(), "{what} was not refused");
         }
     }
 }

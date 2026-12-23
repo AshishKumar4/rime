@@ -106,6 +106,8 @@ pub fn certify_kernel<P>(
         scratches: anywhere(formal_abi.scratch_specs.len()),
     };
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
+    // Each transaction producer expects the bytes its loads move, as the ABI's tensor maps box them.
+    crate::codegen::sync_check::check_transactions(&kernel, &formal_abi).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version: plan.ptx_version,
