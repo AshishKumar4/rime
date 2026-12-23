@@ -197,15 +197,9 @@ impl<'a> Reader<'a> {
         let types = encoded.split_off(n_attrs as usize);
         self.module.attrs = vec![Attr::Unit; encoded.len()];
         self.module.types = vec![Type::Other("unread".into()); types.len()];
-        // A complex type may come before the type of its parts, so it is named once all of them are read.
-        let mut complex = Vec::new();
         for (at, encoded) in types.into_iter().enumerate() {
-            let (read, parts) = self.ty(encoded)?;
+            let read = self.ty(encoded)?;
             self.module.types[at] = read;
-            complex.extend(parts.map(|parts| (at, parts)));
-        }
-        for (at, parts) in complex {
-            self.module.types[at] = Type::Element(format!("complex<{}>", self.element(parts)?));
         }
         // An attribute says of others only their number, so the order they are read in does not matter.
         for (at, encoded) in encoded.into_iter().enumerate() {
@@ -255,11 +249,10 @@ impl<'a> Reader<'a> {
         present.then(|| self.known_attr(at)).transpose()
     }
 
-    /// The type that is encoded so, or of a complex number, the type of its parts.
-    fn ty(&mut self, Encoded { dialect, custom, mut data }: Encoded<'a>) -> Result<(Type, Option<TypeId>), Malformed> {
+    fn ty(&mut self, Encoded { dialect, custom, mut data }: Encoded<'a>) -> Result<Type, Malformed> {
         if !custom {
             let text = data.terminated()?;
-            return Parser::new(text, &mut self.module)?.lone_type().map(|ty| (ty, None));
+            return Parser::new(text, &mut self.module)?.lone_type();
         }
         let code = data.varint()?;
         let extents = |data: &mut Cursor<'a>| {
@@ -268,8 +261,8 @@ impl<'a> Reader<'a> {
         let ids = |data: &mut Cursor<'a>| data.list(|data| self.type_id(data));
         let ty = match (dialect, code) {
             ("vhlo", 1) | ("builtin", 9) => {
-                let parts = self.type_id(&mut data)?;
-                return self.exhausted(&data, "a type").map(|()| (Type::Other("complex".into()), Some(parts)));
+                let of = self.type_id(&mut data)?;
+                Type::Element(format!("complex<{}>", self.element(of)?))
             }
             ("vhlo", 8) | ("builtin", 2) => Type::Function { inputs: ids(&mut data)?, results: ids(&mut data)? },
             ("vhlo", 20) | ("builtin", 13) => {
@@ -283,7 +276,7 @@ impl<'a> Reader<'a> {
             ("vhlo", 22) => Type::Other("token".into()),
             ("vhlo", code) => match vhlo::element(code) {
                 Some(name) => Type::Element(name.into()),
-                None => return Ok((Type::Other(format!("VHLO type {code}")), None)),
+                None => return Ok(Type::Other(format!("VHLO type {code}"))),
             },
             ("builtin", 0) => {
                 let val = data.varint()?;
@@ -297,9 +290,9 @@ impl<'a> Reader<'a> {
             ("builtin", 5) => Type::Element("f32".into()),
             ("builtin", 6) => Type::Element("f64".into()),
             // Others say no more than that this module cannot be run, which naming them does better.
-            (dialect, code) => return Ok((Type::Other(format!("{dialect} type {code}")), None)),
+            (dialect, code) => return Ok(Type::Other(format!("{dialect} type {code}"))),
         };
-        self.exhausted(&data, "a type").map(|()| (ty, None))
+        self.exhausted(&data, "a type").map(|()| ty)
     }
 
     fn element(&self, ty: TypeId) -> Result<&str, Malformed> {
