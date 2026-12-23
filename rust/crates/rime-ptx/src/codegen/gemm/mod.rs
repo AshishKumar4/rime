@@ -5682,7 +5682,7 @@ mod tests {
         //    dropped route still zero; and on an A100 a dense W lying as E4M3 bytes made twice itself in BF16.
         {
             use crate::codegen::hooks::{Binary, Bits, Builder, Convert, Dtype, Index, Kind};
-            use crate::codegen::rows::ptx_eval::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
+            use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
             let ternary = {
                 let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
                 let code = b.lane(0).unwrap();
@@ -7495,7 +7495,7 @@ mod tests {
         //    And W packed as Dew's NvFp4 (natural order) times each matrix's E4M3 block scales, through Hopper's
         //    wgmma staging and Blackwell's tcgen05 alike: each weight its code's value times its scale, bit for bit.
         {
-            use crate::codegen::rows::ptx_eval::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
+            use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
             let (nvfp4, program) = nvfp4_natural(true);
             let codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| ((i * 5 + 1) % 16) as u8).collect();
             let block_scales: Vec<u8> =
@@ -7585,7 +7585,7 @@ mod tests {
         //    (2-bit codes, word `w` of a 256-deep group holding depth `16c + w`) times each N row's scale, and W
         //    packed as Dew's NvFp4 (natural order) times each matrix's E4M3 block scales, bit for bit.
         use crate::codegen::hooks::{Bits, Convert, Kind};
-        use crate::codegen::rows::ptx_eval::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
+        use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
         let ternary = {
             let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
             let code = b.lane(0).unwrap();
