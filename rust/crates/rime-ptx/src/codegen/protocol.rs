@@ -1246,7 +1246,7 @@ impl Audit<'_> {
         let mut planned = Vec::new();
         let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
         let ran = Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage);
-        audit_dump::batch(self.kernel, planned.iter().map(|plan| (&plan.launch, &plan.origins[..])), &ran)?;
+        audit_dump::verdict(&ran)?;
         self.clusters += ran?;
         for plan in &planned {
             for (target, _) in &plan.owes {
@@ -1290,6 +1290,7 @@ impl Audit<'_> {
             let mut clusters = origins.iter().map(|&origin| Run { launch, index, origin });
             runs.extend(clusters.next().into_iter().chain(steals).chain(clusters));
         }
+        audit_dump::runs(&runs)?;
         let failed = Queue::run(program, &runs, before, coverage);
         // Launches are judged in their order, whichever ended first.
         for (index, plan) in planned.iter().enumerate() {
@@ -1436,7 +1437,7 @@ impl Audit<'_> {
     fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
-        audit_dump::batch(self.kernel, moved.iter().map(|plan| (&plan.launch, &plan.origins[..])), &ran)?;
+        audit_dump::verdict(&ran)?;
         ran?;
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
         let needs = moves.filter(|(buffer, _)| !self.looks[*buffer]).chain(coverage.needs);

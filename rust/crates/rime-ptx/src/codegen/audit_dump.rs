@@ -3,31 +3,29 @@
 //! it certifies, and `DIR/<name>.jsonl`: one record per batch of launches the audit runs (each launch as the machine
 //! received it: grid, block, cluster, shared bytes, parameters, buffers with their placement and integer contents;
 //! the clusters run; the batch's verdict), then the audit's result (its defects, or why it failed). `<name>` is the
-//! kernel's symbol, its text's hash and a count, so certifications of one symbol never share files. A write that
+//! kernel's symbol, its text's hash and the first count whose files do not exist yet (reserved by creating them), so
+//! no two certifications share files, in one process or across processes. A write that
 //! fails fails the certification. Unset, nothing is written and nothing else changes.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::codegen::ir::PtxKernel;
-use crate::codegen::machine::{Launch, ParamValue, buffer_address};
+use crate::codegen::machine::{Launch, ParamValue, Run, buffer_address};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::semantics::Swizzle;
 
 thread_local! {
-    /// The files (without extension) the certification this thread runs writes, while one does.
-    static TARGET: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// The files (without extension) the certification this thread runs writes, while one does, and whether its
+    /// audit ran any launch (none when `audit_once` found it already audited).
+    static TARGET: RefCell<Option<(PathBuf, bool)>> = const { RefCell::new(None) };
 }
 
-/// Certifications so far, numbering their files.
-static COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// The directory `RIME_AUDIT_DUMP` names, if set.
-fn dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("RIME_AUDIT_DUMP").map(Into::into)
+/// The directory `RIME_AUDIT_DUMP` names, if set, read once per process.
+fn dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("RIME_AUDIT_DUMP").map(Into::into)).as_deref()
 }
 
 /// `s` as a JSON string.
@@ -115,7 +113,8 @@ fn launch(l: &Launch) -> String {
     )
 }
 
-/// A certification's dump, open while it lives: its records go to the files `begin` named.
+/// A certification's dump, open while it lives: this thread's records (`runs`, `verdict`, `Open::result`) go to the
+/// files `begin` reserved until it drops.
 pub(crate) struct Open(());
 
 impl Drop for Open {
@@ -124,62 +123,94 @@ impl Drop for Open {
     }
 }
 
-/// Starts the dump of a certification of `symbol` whose text is `text`, hashed `hash`: writes the text, and has this
-/// thread's audit records (`batch`, `result`) go beside it until the returned `Open` drops. `None` when unset.
+fn io(path: &std::path::Path, e: std::io::Error) -> String {
+    format!("RIME_AUDIT_DUMP {}: {e}", path.display())
+}
+
+/// Starts the dump of a certification of `symbol` whose text is `text`, hashed `hash`: reserves its files, writes the
+/// text, and has this thread's records go beside it until the returned `Open` drops. `None` when unset.
 pub(crate) fn begin(symbol: &str, hash: &[u8; 32], text: &str) -> Result<Option<Open>, String> {
     let Some(dir) = dir() else { return Ok(None) };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("RIME_AUDIT_DUMP {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
     let short: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let base = dir.join(format!("{symbol}-{short}-{n}"));
-    let ptx = base.with_extension("ptx");
-    std::fs::write(&ptx, text).map_err(|e| format!("RIME_AUDIT_DUMP {}: {e}", ptx.display()))?;
-    TARGET.with(|t| *t.borrow_mut() = Some(base));
-    Ok(Some(Open(())))
+    for n in 0.. {
+        let base = dir.join(format!("{symbol}-{short}-{n}"));
+        let ptx = base.with_extension("ptx");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&ptx) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes()).map_err(|e| io(&ptx, e))?;
+                TARGET.with(|t| *t.borrow_mut() = Some((base, false)));
+                return Ok(Some(Open(())));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&ptx, e)),
+        }
+    }
+    unreachable!()
 }
 
 /// Appends `line` to this thread's open dump, if any.
 fn append(line: &str) -> Result<(), String> {
-    let Some(base) = TARGET.with(|t| t.borrow().clone()) else { return Ok(()) };
+    let Some((base, _)) = TARGET.with(|t| t.borrow().clone()) else { return Ok(()) };
     let path = base.with_extension("jsonl");
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("RIME_AUDIT_DUMP {}: {e}", path.display()))?;
-    f.write_all(line.as_bytes()).map_err(|e| format!("RIME_AUDIT_DUMP {}: {e}", path.display()))
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io(&path, e))?;
+    f.write_all(line.as_bytes()).map_err(|e| io(&path, e))
 }
 
-/// Records the audit's result: its defects, or why it failed.
-pub(crate) fn result(audited: &Result<Vec<Defect>, String>) -> Result<(), String> {
-    let line = match audited {
-        Ok(defects) => {
-            let ds: Vec<String> = defects
-                .iter()
-                .map(|d| format!("{{\"rule\":{},\"what\":{}}}", string(&format!("{:?}", d.rule)), string(&d.what)))
-                .collect();
-            format!("{{\"result\":{{\"defects\":[{}]}}}}\n", ds.join(","))
-        }
-        Err(why) => format!("{{\"result\":{{\"error\":{}}}}}\n", string(why)),
-    };
-    append(&line)
+fn open() -> bool {
+    TARGET.with(|t| t.borrow().is_some())
 }
 
-/// Records a batch: its launches with the clusters each ran from (`origins`), and the verdict.
-pub(crate) fn batch<'l>(
-    kernel: &PtxKernel,
-    launches: impl Iterator<Item = (&'l Launch, &'l [[u32; 3]])>,
-    verdict: &Result<usize, String>,
-) -> Result<(), String> {
-    if TARGET.with(|t| t.borrow().is_none()) {
+impl Open {
+    /// Records the audit's result: its defects, or why it failed; and whether the records before it are a replayable
+    /// audit (`replayed`: it ran launches) or `audit_once` found it audited already.
+    pub(crate) fn result(&self, audited: Result<&[Defect], &str>) -> Result<(), String> {
+        let replayed = TARGET.with(|t| t.borrow().as_ref().is_some_and(|(_, ran)| *ran));
+        let line = match audited {
+            Ok(defects) => {
+                let ds: Vec<String> = defects
+                    .iter()
+                    .map(|d| format!("{{\"rule\":{},\"what\":{}}}", string(&format!("{:?}", d.rule)), string(&d.what)))
+                    .collect();
+                format!("{{\"result\":{{\"defects\":[{}]}},\"replayed\":{replayed}}}\n", ds.join(","))
+            }
+            Err(why) => format!("{{\"result\":{{\"error\":{}}},\"replayed\":{replayed}}}\n", string(why)),
+        };
+        append(&line)
+    }
+}
+
+/// Records the runs of a batch of launches, as the queue takes them: each run's launch number in the batch (`launch`,
+/// whose record is the first run's that names it), its launch, and the first CTA of its cluster. A launch is written
+/// out at each run whose launch differs from the run before it's (a stealing run's carries its pending tiles).
+pub(crate) fn runs(runs: &[Run<'_>]) -> Result<(), String> {
+    if !open() {
         return Ok(());
     }
-    let launches: Vec<String> = launches
-        .map(|(l, origins)| format!("{{\"launch\":{},\"origins\":{:?}}}", launch(l), origins))
-        .collect();
-    let verdict = match verdict {
+    TARGET.with(|t| {
+        if let Some((_, ran)) = t.borrow_mut().as_mut() {
+            *ran = true;
+        }
+    });
+    let mut out: Vec<String> = Vec::with_capacity(runs.len());
+    let mut last: Option<&Launch> = None;
+    for run in runs {
+        let same = last.is_some_and(|l| std::ptr::eq(l, run.launch));
+        let launch_json = if same { "null".to_string() } else { launch(run.launch) };
+        last = Some(run.launch);
+        out.push(format!("{{\"launch_index\":{},\"origin\":{:?},\"launch\":{launch_json}}}", run.index, run.origin));
+    }
+    append(&format!("{{\"runs\":[{}]}}\n", out.join(",")))
+}
+
+/// Records a batch's verdict: the clusters it ran, or why it failed.
+pub(crate) fn verdict(verdict: &Result<usize, String>) -> Result<(), String> {
+    if !open() {
+        return Ok(());
+    }
+    let v = match verdict {
         Ok(clusters) => format!("{{\"ok\":{clusters}}}"),
         Err(why) => format!("{{\"error\":{}}}", string(why)),
     };
-    append(&format!("{{\"kernel\":{},\"launches\":[{}],\"verdict\":{verdict}}}\n", string(&kernel.name), launches.join(",")))
+    append(&format!("{{\"verdict\":{v}}}\n"))
 }
