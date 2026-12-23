@@ -4,7 +4,7 @@
 //! softmax and everything past them read the tiles as ever.
 
 use super::surface::{self, CodeKind, CodeScales, Codes};
-use super::{AttentionCodegenSpec, TileLayout};
+use super::{AttentionCodegenSpec, AttentionLayout, TileLayout};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
 use rime_facts::TargetSm;
 
@@ -77,7 +77,6 @@ pub(super) fn emit_code_gather(
         body.push(format!("add.u32 %r_cc_stage, {base}, {values};"));
         super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v", dv), TileLayout::rows(dv), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
     }
-    body.push("cp.async.commit_group;".into());
     // The scales of each row: a key's and a value's, each head-major whatever the codes' layout.
     for (param, at, bytes, what) in
         [("ptr_key_code_scales", stage.key_scales, stage.key_scale_bytes, "K"), ("ptr_value_code_scales", stage.value_scales, stage.value_scale_bytes, "V")]
@@ -144,13 +143,17 @@ fn emit_scale_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (dst,
             format!("add.u64 {dst}, {dst}, %rd_sf;"),
         ]),
         None => {
-            // The row of the cache the batch row reads: its own (`%r_bid_kv`, its key head's), or the one `sources` names.
-            if spec.surface.cache.is_some_and(|cache| cache.sources) {
-                body.push(format!("mad.lo.u32 %r_cc_x, %r_kv_batch, {}, %r_kv_head;", spec.kv_heads()));
-                body.push(format!("mul.wide.u32 {dst}, %r_cc_x, %r_kv_capacity;"));
-            } else {
-                body.push(format!("mul.wide.u32 {dst}, %r_bid_kv, %r_kv_capacity;"));
-            }
+            // The key head's row of the cache the batch row reads: its own (`%r_bid_kv`), or of the row `sources` names
+            // (`%r_kv_batch`, which in `[BH, S, D]` is the key head's already).
+            let row = match (spec.surface.cache.is_some_and(|cache| cache.sources), spec.surface.layout) {
+                (false, _) => "%r_bid_kv",
+                (true, AttentionLayout::Bhsd) => "%r_kv_batch",
+                (true, AttentionLayout::Bshd) => {
+                    body.push(format!("mad.lo.u32 %r_cc_x, %r_kv_batch, {}, %r_kv_head;", spec.kv_heads()));
+                    "%r_cc_x"
+                }
+            };
+            body.push(format!("mul.wide.u32 {dst}, {row}, %r_kv_capacity;"));
             body.extend([format!("cvt.u64.u32 %rd_sf, {kv};"), format!("add.u64 {dst}, {dst}, %rd_sf;")]);
         }
     }

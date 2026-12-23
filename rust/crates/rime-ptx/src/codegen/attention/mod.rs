@@ -2602,7 +2602,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         "mov.u32 %r_stage, 0;".into(),
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_loads, 0;".into(),
-        "setp.ne.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
+    ]);
+    if codes.is_some() {
+        // No stage of codes waits for its conversion yet.
+        body.push("setp.ne.u32 %p_cc_pending, %r_lane, %r_lane;".into());
+    }
+    body.extend([
         "L_LOAD_LOOP:".into(),
         format!("setp.ge.u32 %p_kv_end, {load_walk}, %r_kv_end;"),
         format!("@%p_kv_end bra {};", if codes.is_some() { "L_LOAD_DRAIN" } else { role_exit }),
