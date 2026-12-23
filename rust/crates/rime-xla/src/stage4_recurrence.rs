@@ -768,10 +768,12 @@ impl Stage4RecurrencePlan {
     }
 }
 
+/// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
+/// that donates the state: its kernel's allowed aliases then taken, as an in-place accumulator's are).
 fn build_recurrence_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
-) -> Result<Result<Stage4RecurrencePlan, String>, XlaError> {
+) -> Result<Result<(Stage4RecurrencePlan, bool), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_RECURRENCE_STEP => Stage4RecurrenceKind::RecurrentStep,
@@ -796,6 +798,7 @@ fn build_recurrence_plan(
     };
     let accurate = attrs.take_bool("accurate", false)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    let inplace = attrs.take_bool("inplace", false)?;
 
     let plan = match kind {
         Stage4RecurrenceKind::RecurrentStep | Stage4RecurrenceKind::RecurrentStepPool => {
@@ -1379,7 +1382,7 @@ fn build_recurrence_plan(
     if let Err(reason) = plan.validate_self() {
         return Ok(Err(reason));
     }
-    Ok(Ok(plan))
+    Ok(Ok((plan, inplace)))
 }
 
 /// Plans one Stage 4 recurrence step, reverse backward, or causal depthwise conv1d composite
@@ -1389,8 +1392,8 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let plan = match build_recurrence_plan(req, target_sm)? {
-        Ok(p) => p,
+    let (plan, inplace) = match build_recurrence_plan(req, target_sm)? {
+        Ok(planned) => planned,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
@@ -1399,7 +1402,7 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
     };
     let mut output_aliases = Vec::new();
     for rule in &emitted.formal_abi.allowed_aliases {
-        if rule.required || req.has_inplace_accumulator {
+        if rule.required || req.has_inplace_accumulator || inplace {
             output_aliases.push(OutputAlias {
                 result_index: u32::from(rule.ret_index),
                 operand_index: u32::from(rule.arg_index),
@@ -2037,7 +2040,26 @@ mod tests {
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             let compiled = compile_planned(req, &plan);
             assert!(compiled.entry_symbol.contains(suffix), "{}", compiled.entry_symbol);
+            // A caller donating its state (`inplace`) has it written over its input (`state_in`, operand 4),
+            // the history apart; the same kernel, none aliased without it.
+            assert!(plan.output_aliases.is_empty());
+            let mut donated = req.clone();
+            donated.attrs.push(("inplace".into(), AttrValue::Bool(true)));
+            let PlanOutcome::Accepted(aliased) = plan_region(&donated).unwrap() else {
+                panic!("rime.recurrence_step_staged {suffix} in place must be accepted");
+            };
+            assert_eq!(aliased.output_aliases,
+                       vec![OutputAlias { result_index: u32::from(outputs), operand_index: 4 }]);
+            assert_eq!(aliased.backend_config, plan.backend_config);
+            assert_eq!(compile_planned(&donated, &aliased).entry_symbol, compiled.entry_symbol);
         }
+        // Each token's state written apart takes no alias, in place or not.
+        let mut each_donated = staged_req.clone();
+        each_donated.attrs.push(("inplace".into(), AttrValue::Bool(true)));
+        let PlanOutcome::Accepted(each_plan) = plan_region(&each_donated).unwrap() else {
+            panic!("rime.recurrence_step_staged in place must be accepted");
+        };
+        assert!(each_plan.output_aliases.is_empty());
         let mut normed_fold = fold_req.clone();
         normed_fold.attrs.push(("has_gated_rmsnorm".into(), AttrValue::Bool(true)));
         assert!(matches!(plan_region(&normed_fold), Err(XlaError::InvalidContract { .. })));

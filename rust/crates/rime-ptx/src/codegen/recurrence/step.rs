@@ -2489,8 +2489,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
 
     // state_in [B, Hv, Dk, Dv]
+    let state_arg = arg_specs.len() as u8;
     params.push(PtxParam { name: "p_state_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+    param_roles.push(FormalParamRole::DeviceArg(state_arg));
     arg_specs.push(FormalBufferSpec {
         dtype_mask: st_mask,
         rank: Some(4),
@@ -2652,12 +2653,21 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     param_roles.push(FormalParamRole::ScalarU32);
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
 
+    // With `last_only` the state may be written over its own input: each program reads its row's head of it
+    // whole into shared memory before the token loop and writes it back once after it (3. below), and no other
+    // program reads that head. A conv's history is not: the value heads of one key head read its queries' and
+    // keys' channels, which one of them writes.
+    let allowed_aliases = if spec.last_only {
+        vec![AliasRule { arg_index: state_arg, ret_index: u8::from(spec.has_output), required: false }]
+    } else {
+        Vec::new()
+    };
     let formal_abi = FormalKernelAbi {
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        allowed_aliases: Vec::new(),
+        allowed_aliases,
         zeroed_ret_indices: Vec::new(),
         required_block: [threads, 1, 1],
         required_cluster: [1, 1, 1],
