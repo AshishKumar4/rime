@@ -1226,7 +1226,11 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     with pytest.raises(ValueError):
         rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False)
     with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
+        rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra", requested_chunk_size=100
+        )
+    tail_plan = rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
+    assert tail_plan["chunk_size"] == 64
 
     conv31_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True
