@@ -2615,6 +2615,7 @@ mod plan_only_tests {
             requested_block_kv: 0,
             requested_stages: 0,
             requested_splits: 2,
+            keeps_probabilities: false,
         };
         let split_spec = FlashDecodeSpec {
             target_sm: sm,

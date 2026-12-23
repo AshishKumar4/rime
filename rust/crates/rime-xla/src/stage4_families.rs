@@ -8,7 +8,7 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, CUDA_MAX_GRID_YZ, InitialState, KeySpans, PrefillTileConfig,
+    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Dropout, InitialState, KeySpans, PrefillTileConfig,
     derive_attention_plan, derive_prefill_resources, output_over_scores, emit_attention_ptx_with_facts,
     validate_prefill_tiles,
 };
@@ -33,14 +33,13 @@ use crate::stage4_bridge::{
     AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
-    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8,
-    mma_dtype_to_u8, parse_attention_mask_attr, parse_attention_scale_softcap_attrs,
-    parse_recurrence_decay_attr, parse_swizzle_str, planned_emission, positive_u32_dim,
-    swizzle_from_u8, swizzle_to_u8, validate_attention_scale_softcap_bits,
-    wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
+    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
+    parse_swizzle_str, planned_emission, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
+    validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, DeviceTarget, OutputAlias, RegionPlanRequest, TensorDesc,
+    CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -69,6 +68,22 @@ fn validate_reduction_param_bits(kind: ReductionKind, bits: u32) -> Result<(), S
 /// Binary magic header for encoded Stage 4 family kernel plans (`"RXF4"`).
 pub const MAGIC_STAGE4_FAMILIES_PLAN: &[u8; 4] = b"RXF4";
 
+/// The form a `rime.attention` call's `bias` attribute names; its operands' shapes give the rest (`attention_shape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BiasForm {
+    Key,
+    Dense,
+    Separable,
+    Band,
+}
+
+/// What a `rime.attention` call states beyond its tiles, as its attributes give it.
+struct ParsedSurface {
+    surface: AttentionSurface,
+    bias: Option<BiasForm>,
+    fill: Option<f32>,
+}
+
 /// Where a `rime.attention` call's operands and results lie and how wide its heads are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AttentionShape {
@@ -80,15 +95,19 @@ struct AttentionShape {
     value_dim: u32,
     /// Query heads of a batch row.
     heads: u32,
+    /// The bias, with the batch rows, heads and queries its operands have.
+    bias: Option<Bias>,
 }
 
 /// What a `rime.attention` call states beyond its tiles: `layout` (`"bhsd"`, `"bshd"`), `heads`, `spans` with `runs`,
 /// `ids` and `bits`, `sinks` (`"head"`, `"query"`) or `initial` (`"carried"`, `"carried_values"`), `values` (`"key"`: the
-/// keys' leading `value_dim` columns), `accurate` and `grads` (`"dq"`).
+/// keys' leading `value_dim` columns), `accurate`, `grads` (`"dq"`), `bias` (`"key"`, `"dense"`, `"separable"`,
+/// `"band"`) with `bias_grads`, `fill` (the hidden keys' logit), and `dropout` (its rate, in `[0, 1)`) with
+/// `drop_queries` and `drop_keys` (whether the call passes the places of its queries and keys).
 fn parse_attention_surface(
     attrs: &mut AttrMap<'_>,
     direction: AttentionDirection,
-) -> Result<Result<AttentionSurface, String>, XlaError> {
+) -> Result<Result<ParsedSurface, String>, XlaError> {
     let forward = direction == AttentionDirection::Forward;
     let layout = match attrs.take_str("layout")? {
         None | Some("bhsd") => AttentionLayout::Bhsd,
@@ -129,7 +148,28 @@ fn parse_attention_surface(
     if !forward && initial.is_some() {
         return Ok(Err("a backward takes no initial state: its LSE holds it".into()));
     }
-    Ok(Ok(AttentionSurface {
+    let bias = match attrs.take_str("bias")? {
+        None => None,
+        Some("key") => Some(BiasForm::Key),
+        Some("dense") => Some(BiasForm::Dense),
+        Some("separable") => Some(BiasForm::Separable),
+        Some("band") => Some(BiasForm::Band),
+        Some(other) => return Ok(Err(format!("unsupported attention bias {other:?}"))),
+    };
+    let bias_grads = attrs.take_bool("bias_grads", false)?;
+    if bias_grads && (forward || bias.is_none()) {
+        return Ok(Err("rime.attention bias_grads is a backward's of a stated bias".into()));
+    }
+    let fill = attrs.take_opt_f32("fill")?;
+    let rate = attrs.take_opt_f64("dropout")?;
+    let (drop_queries, drop_keys) = (attrs.take_bool("drop_queries", false)?, attrs.take_bool("drop_keys", false)?);
+    if rate.is_some_and(|rate| !(0.0..1.0).contains(&rate)) {
+        return Ok(Err(format!("rime.attention dropout is a rate in [0, 1), got {rate:?}")));
+    }
+    if rate.is_none() && (drop_queries || drop_keys) {
+        return Ok(Err("rime.attention drop_queries and drop_keys describe a dropout: set dropout".into()));
+    }
+    let surface = AttentionSurface {
         layout,
         heads,
         spans: spans.then_some(KeySpans { runs, ids, bits }),
@@ -137,13 +177,19 @@ fn parse_attention_surface(
         values_in_key,
         accurate,
         dq_only,
-    }))
+        bias: None,
+        bias_grads,
+        fill: fill.is_some(),
+        dropout: rate.map(|rate| Dropout::of_rate(rate, drop_queries, drop_keys)),
+    };
+    Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
 
-/// The shape of a `rime.attention` call from its operands, laid out as `surface` states.
+/// The shape of a `rime.attention` call from its operands, laid out as `surface` states, with the bias of form `bias`.
 fn attention_shape(
     operands: &[TensorDesc],
     surface: &AttentionSurface,
+    bias: Option<BiasForm>,
     direction: AttentionDirection,
     value_dim_attr: u32,
 ) -> Result<AttentionShape, String> {
@@ -151,19 +197,12 @@ fn attention_shape(
         AttentionLayout::Bhsd => 3,
         AttentionLayout::Bshd => 4,
     };
-    let forward = direction == AttentionDirection::Forward;
-    let mut count = 2 + usize::from(!surface.values_in_key);
-    if !forward {
-        count += 4;
-    }
-    if let Some(spans) = surface.spans {
-        count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
-    }
-    count += match surface.initial {
+    let terms = match bias {
         None => 0,
-        Some(InitialState::Sinks { .. }) => 1,
-        Some(InitialState::Carried { values }) => 2 + usize::from(values),
+        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
+        Some(BiasForm::Separable) => 2,
     };
+    let (bias_at, count) = operand_layout(surface, direction, (terms, bias == Some(BiasForm::Band)));
     if operands.len() != count {
         return Err(format!("rime.attention takes {count} operands as its attributes state, got {}", operands.len()));
     }
@@ -198,7 +237,100 @@ fn attention_shape(
             (bh(&q)?, bh(&k)?, q[2])
         }
     };
-    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads })
+    let batch = match surface.layout {
+        AttentionLayout::Bhsd => bh_q / heads,
+        AttentionLayout::Bshd => q[0],
+    };
+    let bias = match bias {
+        None => None,
+        Some(form) => Some(bias_of(form, &operands[bias_at..], (batch, heads, q[1], k[1]))?),
+    };
+    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, bias })
+}
+
+/// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
+/// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
+/// them), a backward's output gradient, LSE and a fill's `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
+/// dropout's seed and places, the initial state's, and a backward's zeros for the bias's gradients.
+fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
+    let mut count = 2 + usize::from(!surface.values_in_key);
+    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros.
+    if direction == AttentionDirection::BackwardDkvDq {
+        count += 4 + usize::from(surface.fill);
+    }
+    if let Some(spans) = surface.spans {
+        count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
+    }
+    let bias_at = count;
+    count += terms + usize::from(band);
+    if let Some(dropout) = surface.dropout {
+        count += 3 + usize::from(dropout.queries) + usize::from(dropout.keys);
+    }
+    count += match surface.initial {
+        None => 0,
+        Some(InitialState::Sinks { .. }) => 1,
+        Some(InitialState::Carried { values }) => 2 + usize::from(values),
+    };
+    if surface.bias_grads {
+        count += terms;
+    }
+    (bias_at, count)
+}
+
+/// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
+/// query heads, `seq_q` queries and `seq_kv` keys: an extent of 1 shares its terms over that axis.
+fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv): (u32, u32, u32, u32)) -> Result<Bias, String> {
+    let dims = |at: usize| -> Vec<u64> { operands[at].dims.clone() };
+    let (b, h, q, k) = (u64::from(batch), u64::from(heads), u64::from(seq_q), u64::from(seq_kv));
+    // Whether an extent is the axis's own (`own`) or shared (1); either where the axis is 1.
+    let own = |extent: u64, full: u64, what: &str| -> Result<bool, String> {
+        match extent {
+            e if e == full => Ok(true),
+            1 => Ok(false),
+            e => Err(format!("rime.attention bias {what} extent {e} is neither {full} nor 1")),
+        }
+    };
+    let ranked = |at: usize, rank: usize| -> Result<Vec<u64>, String> {
+        let d = dims(at);
+        if d.len() == rank { Ok(d) } else { Err(format!("rime.attention bias operand {at} is rank {}, not {rank}", d.len())) }
+    };
+    match form {
+        BiasForm::Key => {
+            let d = ranked(0, 3)?;
+            if d[2] != k {
+                return Err(format!("rime.attention key bias holds {} keys, not {k}", d[2]));
+            }
+            Ok(Bias::Key { rows: own(d[0], b, "batch")?, heads: own(d[1], h, "head")? })
+        }
+        BiasForm::Dense => {
+            let d = ranked(0, 4)?;
+            if d[2] != q || d[3] != k {
+                return Err(format!("rime.attention dense bias is {:?}, not [.., {q}, {k}]", d));
+            }
+            Ok(Bias::Dense { rows: own(d[0], b, "batch")?, heads: own(d[1], h, "head")? })
+        }
+        BiasForm::Separable => {
+            let (r, c) = (ranked(0, 3)?, ranked(1, 3)?);
+            if r != [b, h, q] || c != [b, h, k] {
+                return Err(format!("rime.attention separable bias is {r:?} and {c:?}, not [{b}, {h}, {q}] and [{b}, {h}, {k}]"));
+            }
+            Ok(Bias::Separable)
+        }
+        BiasForm::Band => {
+            let (v, o) = (ranked(0, 4)?, ranked(1, 2)?);
+            if o[1] != q {
+                return Err(format!("rime.attention band origins hold {} queries, not {q}", o[1]));
+            }
+            let width = u32::try_from(v[3]).map_err(|_| "rime.attention band too wide".to_string())?;
+            Ok(Bias::Band {
+                width,
+                rows: own(v[0], b, "batch")?,
+                heads: own(v[1], h, "head")?,
+                queries: own(v[2], q, "query")?,
+                origin_rows: own(o[0], b, "origin batch")?,
+            })
+        }
+    }
 }
 
 /// `surface` on the wire, after the plan's fixed fields.
@@ -222,7 +354,34 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface) {
         Some(InitialState::Carried { values: false }) => 3,
         Some(InitialState::Carried { values: true }) => 4,
     });
-    out.push(u8::from(surface.values_in_key) | (u8::from(surface.accurate) << 1) | (u8::from(surface.dq_only) << 2));
+    out.push(
+        u8::from(surface.values_in_key)
+            | (u8::from(surface.accurate) << 1)
+            | (u8::from(surface.dq_only) << 2)
+            | (u8::from(surface.bias_grads) << 3)
+            | (u8::from(surface.fill) << 4)
+            | (u8::from(surface.dropout.is_some()) << 5),
+    );
+    // The bias's form, then which of its axes are its own, then a band's width.
+    let own = |rows: bool, heads: bool, queries: bool, origins: bool| {
+        u8::from(rows) | (u8::from(heads) << 1) | (u8::from(queries) << 2) | (u8::from(origins) << 3)
+    };
+    match surface.bias {
+        None => out.push(0),
+        Some(Bias::Key { rows, heads }) => out.extend([1, own(rows, heads, false, false)]),
+        Some(Bias::Dense { rows, heads }) => out.extend([2, own(rows, heads, false, false)]),
+        Some(Bias::Separable) => out.extend([3, 0]),
+        Some(Bias::Band { width, rows, heads, queries, origin_rows }) => {
+            out.extend([4, own(rows, heads, queries, origin_rows)]);
+            out.extend_from_slice(&width.to_le_bytes());
+        }
+    }
+    // The dropout's places, threshold and weight.
+    if let Some(dropout) = surface.dropout {
+        out.push(u8::from(dropout.queries) | (u8::from(dropout.keys) << 1));
+        out.extend_from_slice(&dropout.keep_above.to_le_bytes());
+        out.extend_from_slice(&dropout.scale.to_le_bytes());
+    }
 }
 
 fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface, XlaError> {
@@ -247,9 +406,36 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         v => return Err(wire("initial state", v)),
     };
     let flags = cur.read_u8()?;
-    if flags >> 3 != 0 {
+    if flags >> 6 != 0 {
         return Err(wire("surface flags", flags));
     }
+    let form = cur.read_u8()?;
+    let axes = if form == 0 { 0 } else { cur.read_u8()? };
+    if axes >> 4 != 0 {
+        return Err(wire("bias axes", axes));
+    }
+    let (rows, heads_own, queries, origin_rows) = (axes & 1 != 0, axes & 2 != 0, axes & 4 != 0, axes & 8 != 0);
+    let bias = match form {
+        0 => None,
+        1 => Some(Bias::Key { rows, heads: heads_own }),
+        2 => Some(Bias::Dense { rows, heads: heads_own }),
+        3 => Some(Bias::Separable),
+        4 => Some(Bias::Band { width: cur.read_u32()?, rows, heads: heads_own, queries, origin_rows }),
+        v => return Err(wire("bias", v)),
+    };
+    let dropout = if flags & 32 != 0 {
+        let places = cur.read_u8()?;
+        if places >> 2 != 0 {
+            return Err(wire("dropout places", places));
+        }
+        let (keep_above, scale) = (cur.read_u32()?, cur.read_u32()?);
+        if !f32::from_bits(scale).is_finite() {
+            return Err(XlaError::Wire("attention dropout weight must be finite f32".into()));
+        }
+        Some(Dropout { keep_above, scale, queries: places & 1 != 0, keys: places & 2 != 0 })
+    } else {
+        None
+    };
     Ok(AttentionSurface {
         layout,
         heads,
@@ -258,6 +444,10 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<AttentionSurface
         values_in_key: flags & 1 != 0,
         accurate: flags & 2 != 0,
         dq_only: flags & 4 != 0,
+        bias,
+        bias_grads: flags & 8 != 0,
+        fill: flags & 16 != 0,
+        dropout,
     })
 }
 
@@ -310,6 +500,8 @@ pub enum Stage4FamilyPlan {
         swizzle: SwizzleMode,
         scale_log2e_bits: u32,
         softcap_val_bits: Option<u32>,
+        /// The hidden keys' logit where `surface.fill`.
+        fill_bits: Option<u32>,
     },
     Recurrence {
         target_sm: TargetSm,
@@ -351,33 +543,18 @@ impl Stage4FamilyPlan {
         }
     }
 
-    fn required_output_aliases(&self) -> Vec<OutputAlias> {
-        match self {
-            Self::Attention {
-                direction: AttentionDirection::BackwardDkvDq,
-                surface,
-                ..
-            } => vec![OutputAlias {
-                result_index: 0,
-                // Queries, keys, values (unless the keys hold them), the output's gradient, its statistics and `D`.
-                operand_index: if surface.values_in_key { 5 } else { 6 },
-            }],
-            _ => Vec::new(),
-        }
-    }
-
     fn scalar_f32_bits(&self) -> Vec<u32> {
         match self {
             Self::Reduction { param_f32_bits, .. } => vec![*param_f32_bits],
             Self::Attention {
                 scale_log2e_bits,
                 softcap_val_bits,
+                fill_bits,
                 ..
             } => {
                 let mut v = vec![*scale_log2e_bits];
-                if let Some(sc) = *softcap_val_bits {
-                    v.push(sc);
-                }
+                v.extend(*softcap_val_bits);
+                v.extend(*fill_bits);
                 v
             }
             Self::Recurrence { .. } => Vec::new(),
@@ -599,6 +776,7 @@ impl Stage4FamilyPlan {
                 swizzle,
                 scale_log2e_bits,
                 softcap_val_bits,
+                fill_bits,
                 value_dim,
                 surface,
                 ..
@@ -630,6 +808,9 @@ impl Stage4FamilyPlan {
                 }
                 push_u32(&mut out, value_dim);
                 encode_attention_surface(&mut out, surface);
+                if let Some(fill) = fill_bits {
+                    push_u32(&mut out, fill);
+                }
             }
             Self::Recurrence {
                 stage,
@@ -742,6 +923,10 @@ impl Stage4FamilyPlan {
                 validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
                 let value_dim = cur.read_u32()?;
                 let surface = decode_attention_surface(&mut cur)?;
+                let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
+                if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
+                    return Err(XlaError::Wire("Attention fill must be finite f32".into()));
+                }
                 Self::Attention {
                     target_sm,
                     direction,
@@ -762,6 +947,7 @@ impl Stage4FamilyPlan {
                     swizzle,
                     scale_log2e_bits,
                     softcap_val_bits,
+                    fill_bits,
                 }
             }
             3 => {
@@ -905,8 +1091,8 @@ fn build_family_plan(
             };
             let (softcap, scale_log2e_bits, softcap_val_bits) =
                 parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
-            let surface = match parse_attention_surface(&mut attrs, direction)? {
-                Ok(surface) => surface,
+            let ParsedSurface { surface, bias: bias_form, fill } = match parse_attention_surface(&mut attrs, direction)? {
+                Ok(parsed) => parsed,
                 Err(reason) => return Ok(Err(reason)),
             };
             let req_value_dim = attrs.take_u32("value_dim", 0)?;
@@ -918,12 +1104,15 @@ fn build_family_plan(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
             }
-            let shape = match attention_shape(&req.operands, &surface, direction, req_value_dim) {
+            let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads } = shape;
-            let surface = AttentionSurface { heads, ..surface };
+            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, bias } = shape;
+            let surface = AttentionSurface { heads, bias, ..surface };
+            // A fill walks every key, whatever the static mask hides.
+            let walk_mask = if surface.fill { AttentionMask::Full } else { mask };
+            let fill_bits = fill.map(f32::to_bits);
             let head_dim = if req_head_dim > 0 {
                 if req_head_dim != q_head_dim {
                     return Ok(Err(format!(
@@ -991,7 +1180,7 @@ fn build_family_plan(
                         head_dim,
                         value_dim,
                         page_size: 0,
-                        mask,
+                        mask: walk_mask,
                         softcap,
                         has_sinks: false,
                         has_doc_ids: false,
@@ -1001,6 +1190,7 @@ fn build_family_plan(
                         requested_block_kv: req_block_kv,
                         requested_stages: req_stages,
                         requested_splits: 1,
+                        keeps_probabilities: surface.keeps_probabilities(),
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
                         Ok(p) => p,
@@ -1108,8 +1298,9 @@ fn build_family_plan(
                                     value_dim,
                                     stages: st,
                                     cta_div,
-                                    one_tile: output_over_scores(is_bwd, mask, (bq, bkv), &surface),
+                                    one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
                                     key_grads: !surface.dq_only,
+                                    keeps_probabilities: surface.keeps_probabilities(),
                                 }) else {
                                     continue;
                                 };
@@ -1152,6 +1343,7 @@ fn build_family_plan(
                 swizzle,
                 scale_log2e_bits,
                 softcap_val_bits,
+                fill_bits,
             }));
         }
         COMPOSITE_RECURRENCE => {
@@ -1370,7 +1562,6 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let backend_config = plan.encode();
-    let output_aliases = plan.required_output_aliases();
     let scalar_f32_bits = plan.scalar_f32_bits();
     if let Some(spec) = plan.reduction_spec() {
         let facts = match device_facts(
@@ -1395,7 +1586,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             target_sm,
             &planned.formal_abi,
             planned.isa_plan.ptx_version,
-            output_aliases,
+            required_output_aliases(&planned.formal_abi),
             &scalar_f32_bits,
             backend_config,
             b"rime.xla.plan.stage4_families.v1",
@@ -1426,7 +1617,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             target_sm,
             &planned.formal_abi,
             planned.isa_plan.ptx_version,
-            output_aliases,
+            required_output_aliases(&planned.formal_abi),
             &scalar_f32_bits,
             backend_config,
             b"rime.xla.plan.stage4_families.v1",
@@ -1437,6 +1628,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
+    let output_aliases = required_output_aliases(&emitted.formal_abi);
     finalize_stage4_plan(
         req,
         target_sm,
@@ -1479,7 +1671,7 @@ mod tests {
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
-    use crate::wire::{ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding, TensorDesc};
+    use crate::wire::{ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding, OutputAlias, TensorDesc};
 
     fn target(sm_major: u16, sm_minor: u16, accel: bool, smem: u32, ptx_min: u16) -> DeviceTarget {
         DeviceTarget {

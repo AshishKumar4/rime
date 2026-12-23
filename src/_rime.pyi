@@ -2274,6 +2274,17 @@ def codegen_emit_attention_ptx(
     values_in_key: bool = False,
     accurate: bool = False,
     dq_only: bool = False,
+    bias: str | None = None,
+    bias_rows: bool = True,
+    bias_heads: bool = True,
+    band_width: int = 0,
+    band_queries: bool = True,
+    band_origin_rows: bool = True,
+    bias_grads: bool = False,
+    fill: bool = False,
+    dropout: float | None = None,
+    drop_queries: bool = False,
+    drop_keys: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2641,6 +2652,7 @@ def codegen_plan_attention_launch(
     requested_block_kv: int = 0,
     requested_stages: int = 0,
     requested_splits: int = 0,
+    keeps_probabilities: bool = False,
 ) -> dict[str, object]: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
