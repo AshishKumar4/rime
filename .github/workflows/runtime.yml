@@ -1,24 +1,25 @@
 name: Runtime
 
+# On main, CI's run calls it once its other jobs have finished, so that the two never take the account's jobs together
+# and a newer commit's CI ends it with the rest of the older run.
 on:
-  push:
+  workflow_call:
+  pull_request:
     branches: ["main"]
-    paths: &paths
+    paths:
       - "rust/**"
       - "rust-toolchain.toml"
       - "tools/rust_toolchain.sh"
       - ".github/workflows/runtime.yml"
-  pull_request:
-    branches: ["main"]
-    paths: *paths
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer run of a branch, main included, ends an older one, as the account's jobs are shared with Dew's trains.
 concurrency:
   group: runtime-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 jobs:
   runtime:
@@ -94,6 +95,8 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # With the build and test job, three of the account's jobs at most.
+      max-parallel: 2
       matrix:
         gpu: [b200, h100, a100-80]
     steps:
