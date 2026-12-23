@@ -211,6 +211,7 @@ const DECAY_NAMES: &[&str] = &["none", "per_head", "per_key_dim"];
 const MASK_NAMES: &[&str] = &["full", "causal", "sliding_window"];
 const CONV_ORDER_NAMES: &[&str] = &["qkv", "vqk", "kqv", "qvk", "kvq", "vkq"];
 const STAGED_READOUT_NAMES: &[&str] = &["after", "before", "apart"];
+const STEP_GATES_NAMES: &[&str] = &["given", "law", "rated"];
 const GEMM_SCALE_MODES: &[&str] = &[
     "none", "unscaled", "step_scales", "step_scales_1x128", "step128",
     "mxfp8", "block_scaled_mxfp8", "nvfp4", "block_scaled_nvfp4", "mxfp8_w", "weight_only_mxfp8",
@@ -432,7 +433,10 @@ const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-const ATTENTION_DECODE_SPLIT_ATTRS: &[AttrSpec] = &[
+/// A decode's, split or direct: the cache (its pages, rows the batch rows choose, values in the keys), and on the
+/// prefill forward the surface `rime.attention` takes (`stage4_families::decode_on_forward`); a direct call takes no
+/// splits nor `seq_kv`, which the bridge leaves unconsumed and refuses.
+const ATTENTION_DECODE_ATTRS: &[AttrSpec] = &[
     req_str("mask", MASK_NAMES),
     opt_u32_inferred("window_size"),
     req_f64("scale"),
@@ -440,29 +444,40 @@ const ATTENTION_DECODE_SPLIT_ATTRS: &[AttrSpec] = &[
     opt_f64_none("softcap_val"),
     opt_u32("page_size", 0),
     opt_bool("kv_head_major_pages", false),
+    opt_bool("sources", false),
     opt_bool("has_sinks", false),
     opt_u32("requested_block_kv", 0),
     opt_u32("requested_splits", 0),
     opt_u32("seq_kv", 0),
+    opt_u32("value_dim", 0),
+    opt_str("values", "value", &["value", "key"]),
+    opt_str_none("kv_scales", &["token", "block32"]),
+    opt_str("layout", "bhsd", &["bhsd", "bshd"]),
+    opt_u32("heads", 0),
+    opt_bool("spans", false),
+    opt_u32("runs", 1),
+    opt_bool("ids", false),
+    opt_bool("bits", false),
+    opt_str_none("sinks", &["head", "query"]),
+    opt_str_none("initial", &["carried", "carried_values"]),
+    opt_str("grads", "all", &["all", "dq"]),
+    opt_str_none("bias", &["key", "dense", "separable", "band"]),
+    opt_bool("bias_grads", false),
+    opt_f64_none("fill"),
+    opt_f64_none("dropout"),
+    opt_bool("drop_queries", false),
+    opt_bool("drop_keys", false),
+    opt_bool("query_scales", false),
+    opt_bool("key_scales", false),
+    opt_f64_none("rounds"),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
-const ATTENTION_DECODE_DIRECT_ATTRS: &[AttrSpec] = &[
-    req_str("mask", MASK_NAMES),
-    opt_u32_inferred("window_size"),
-    req_f64("scale"),
-    opt_bool("softcap", false),
-    opt_f64_none("softcap_val"),
-    opt_u32("page_size", 0),
-    opt_bool("kv_head_major_pages", false),
-    opt_bool("has_sinks", false),
-    opt_u32("requested_block_kv", 0),
-    opt_bool("accurate", false),
-    opt_bool("uses_pdl", false),
-];
-
+/// A merge's: the sinks and carried state it folds in.
 const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
+    opt_str_none("sinks", &["head", "query"]),
+    opt_str_none("initial", &["carried", "carried_values"]),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -697,6 +712,11 @@ const RECURRENCE_STEP_STAGED_ATTRS: &[AttrSpec] = &[
     opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
     opt_str("conv_order", "vqk", CONV_ORDER_NAMES),
     opt_u32("key_heads", 0),
+    opt_str("gates", "given", STEP_GATES_NAMES),
+    opt_f64_none("gate_bound"),
+    opt_f64_none("gate_limit_lo"),
+    opt_f64_none("gate_limit_hi"),
+    opt_bool("write_step", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1019,7 +1039,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
-        attrs: ATTENTION_DECODE_SPLIT_ATTRS,
+        attrs: ATTENTION_DECODE_ATTRS,
         operands: &[
             req_slot("q"),
             req_slot("k"),
@@ -1042,7 +1062,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_ATTENTION_DECODE_DIRECT,
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
-        attrs: ATTENTION_DECODE_DIRECT_ATTRS,
+        attrs: ATTENTION_DECODE_ATTRS,
         operands: &[
             req_slot("q"),
             req_slot("k"),
@@ -1278,8 +1298,12 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("taps_or_v"),
             opt_slot("conv_bias", "conv_width >= 2 && has_bias"),
             req_slot("state_in"),
-            opt_slot("decay", "decay != none"),
-            opt_slot("beta", "delta_rule || has_write_gate"),
+            opt_slot("decay", "decay != none && gates == given"),
+            opt_slot("gate_preact", "decay != none && gates == law"),
+            opt_slot("log_a", "decay != none && gates == law"),
+            opt_slot("gate_bias", "decay != none && gates == law"),
+            opt_slot("rate", "decay != none && gates == rated"),
+            opt_slot("beta", "(delta_rule || has_write_gate) && !write_step"),
             opt_slot("skip", "has_skip"),
             opt_slot("own", "has_own"),
             opt_slot("active", "has_active"),
