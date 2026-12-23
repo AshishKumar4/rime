@@ -12,7 +12,7 @@ use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, e
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
-use crate::codegen::hooks::emit::{KEPT, Site, defect, emit};
+use crate::codegen::hooks::emit::{KEPT, Site, defect, emit, emit_store, emit_stored_address};
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -453,7 +453,7 @@ impl<'a> Hooked<'a> {
     pub fn store_zeros(&self, body: &mut Vec<String>, element: Element<'_>) {
         body.push("mov.u32 %hkr3, 0;".into());
         for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
-            emit_stored_address(body, made.dtype, &format!("{}{output}", OUTPUT.1), element);
+            emit_stored_address(body, made.dtype, &format!("{}{output}", OUTPUT.1), element.stored, element.col, element.cols);
             let width = match made.dtype.bytes() {
                 1 => "u8",
                 2 => "u16",
@@ -471,46 +471,8 @@ const fn kept_index(output: usize, width: u32, column: u32) -> u32 {
 
 /// `value` stored as `dtype` at `element`'s place in a `[rows, cols]` buffer at `base`.
 fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element: Element<'_>) {
-    emit_stored_address(body, dtype, base, element);
-    match dtype {
-        Dtype::F32 => body.push(format!("st.global.f32 [%hkd0], {value};")),
-        Dtype::Pred => {
-            body.push(format!("selp.u32 %hkr3, 1, 0, {value};"));
-            body.push("st.global.u8 [%hkd0], %hkr3;".into());
-        }
-        Dtype::Bf16 => {
-            body.push(format!("cvt.rn.bf16.f32 %hkh0, {value};"));
-            body.push("st.global.b16 [%hkd0], %hkh0;".into());
-        }
-        Dtype::F16 => {
-            body.push(format!("cvt.rn.f16.f32 %hkh0, {value};"));
-            body.push("st.global.b16 [%hkd0], %hkh0;".into());
-        }
-        Dtype::F8E4M3 | Dtype::F8E5M2 => {
-            let pair = if dtype == Dtype::F8E4M3 {
-                "e4m3x2"
-            } else {
-                "e5m2x2"
-            };
-            body.push(format!(
-                "cvt.rn.satfinite.{pair}.f32 %hkh0, {value}, {value};"
-            ));
-            body.push("mov.b32 %hkw0, {%hkh0, %hkh0};".into());
-            body.push("and.b32 %hkr3, %hkw0, 255;".into());
-            body.push("st.global.u8 [%hkd0], %hkr3;".into());
-        }
-    }
-}
-
-/// `%hkd0`, the address of `element`'s place (its stored row's) in a `[rows, cols]` buffer of `dtype` at `base`.
-fn emit_stored_address(body: &mut Vec<String>, dtype: Dtype, base: &str, element: Element<'_>) {
-    // In 64 bits: an output spans any extent.
-    body.push(format!("mov.u32 %hkr0, {};", element.cols));
-    body.push(format!("mul.wide.u32 %hkd0, {}, %hkr0;", element.stored));
-    body.push(format!("cvt.u64.u32 %hkd1, {};", element.col));
-    body.push("add.u64 %hkd0, %hkd0, %hkd1;".into());
-    body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
-    body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
+    emit_stored_address(body, dtype, base, element.stored, element.col, element.cols);
+    emit_store(body, value, dtype, "%hkd0");
 }
 
 /// One element of a GEMM's epilogue: the element program where the call gives one (`hook`, its lanes the

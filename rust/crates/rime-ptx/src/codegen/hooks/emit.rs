@@ -229,6 +229,8 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
             Axis::Block(1) => {
                 body.push(format!("mov.u32 {INDEX}1, {extent};"));
                 body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
             }
             Axis::Block(span) => {
                 body.push(format!("mov.u32 {INDEX}1, {extent};"));
@@ -238,6 +240,8 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
                 body.push(format!("selp.u32 {INDEX}2, 1, 0, {SCRATCH_PREDICATE}0;"));
                 body.push(format!("add.u32 {INDEX}1, {INDEX}1, {INDEX}2;"));
                 body.push(format!("div.u32 {INDEX}2, {coordinate}, {span};"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
             }
             // Its period, and the element's place in it: `coordinate % period`.
             Axis::Periodic(period) => {
@@ -247,10 +251,27 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
                 } else {
                     body.push(format!("rem.u32 {INDEX}2, {coordinate}, {period};"));
                 }
+                body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
+            }
+            // Fixed slot `at` of `count`, independent of the coordinate.
+            Axis::Slot { at: slot, count } => {
+                body.push(format!("mov.u32 {INDEX}1, {count};"));
+                body.push(format!("mov.u32 {INDEX}2, {slot};"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
+            }
+            // Contiguous part `at` of `count` along this axis: `at * extent + coordinate` in 64 bits.
+            Axis::Part { at: part, count } => {
+                body.push(format!("mov.u32 {INDEX}1, {extent};"));
+                body.push(format!("mov.u32 {INDEX}2, {coordinate};"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
+                body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
+                body.push(format!("mul.lo.u64 {ADDRESS}3, {ADDRESS}1, {part};"));
+                body.push(format!("add.u64 {ADDRESS}2, {ADDRESS}2, {ADDRESS}3;"));
+                body.push(format!("mul.lo.u64 {ADDRESS}1, {ADDRESS}1, {count};"));
             }
         }
-        body.push(format!("cvt.u64.u32 {ADDRESS}1, {INDEX}1;"));
-        body.push(format!("cvt.u64.u32 {ADDRESS}2, {INDEX}2;"));
         body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
     }
     body.push(format!("mul.lo.u64 {at}, {at}, {};", laid.dtype.bytes()));
@@ -282,6 +303,55 @@ pub(crate) fn emit_load(body: &mut Vec<String>, dtype: Dtype, address: &str, dst
         Dtype::Pred => {
             body.push(format!("ld.global.u8 {INDEX}3, [{address}];"));
             body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
+        }
+    }
+}
+
+/// `%hkd0`, the 64-bit global byte address of `(row, col)` in a `[_, cols]` buffer of `dtype` at `base`.
+pub(crate) fn emit_stored_address(
+    body: &mut Vec<String>,
+    dtype: Dtype,
+    base: &str,
+    row: &str,
+    col: &str,
+    cols: &str,
+) {
+    body.push(format!("mov.u32 {INDEX}0, {cols};"));
+    body.push(format!("mul.wide.u32 {ADDRESS}0, {row}, {INDEX}0;"));
+    body.push(format!("cvt.u64.u32 {ADDRESS}1, {col};"));
+    body.push(format!("add.u64 {ADDRESS}0, {ADDRESS}0, {ADDRESS}1;"));
+    body.push(format!("mul.lo.u64 {ADDRESS}0, {ADDRESS}0, {};", dtype.bytes()));
+    body.push(format!("add.u64 {ADDRESS}0, {ADDRESS}0, {base};"));
+}
+
+/// Stores `value` (an FP32 register, or a predicate register for `Dtype::Pred`) as `dtype` to `address`.
+pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, address: &str) {
+    match dtype {
+        Dtype::F32 => body.push(format!("st.global.f32 [{address}], {value};")),
+        Dtype::Pred => {
+            body.push(format!("selp.u32 {INDEX}3, 1, 0, {value};"));
+            body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
+        }
+        Dtype::Bf16 => {
+            body.push(format!("cvt.rn.bf16.f32 {HALF}0, {value};"));
+            body.push(format!("st.global.b16 [{address}], {HALF}0;"));
+        }
+        Dtype::F16 => {
+            body.push(format!("cvt.rn.f16.f32 {HALF}0, {value};"));
+            body.push(format!("st.global.b16 [{address}], {HALF}0;"));
+        }
+        Dtype::F8E4M3 | Dtype::F8E5M2 => {
+            let pair = if dtype == Dtype::F8E4M3 {
+                "e4m3x2"
+            } else {
+                "e5m2x2"
+            };
+            body.push(format!(
+                "cvt.rn.satfinite.{pair}.f32 {HALF}0, {value}, {value};"
+            ));
+            body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
+            body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
+            body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
         }
     }
 }
