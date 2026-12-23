@@ -2895,6 +2895,8 @@ def codegen_emit_depthwise_conv1d_ptx(
     has_valid: bool = False,
     has_documents: bool = False,
     norm_eps: float = 1e-6,
+    taps_dtype: str = "f32",
+    bias_dtype: str = "f32",
 ) -> GeneratedKernelDict: ...
 def codegen_emit_depthwise_conv1d_bwd_ptx(
     target_sm: str,
@@ -2914,6 +2916,8 @@ def codegen_emit_depthwise_conv1d_bwd_ptx(
     has_valid: bool = False,
     has_documents: bool = False,
     norm_eps: float = 1e-6,
+    taps_dtype: str = "f32",
+    bias_dtype: str = "f32",
 ) -> ConvBackwardDict: ...
 def codegen_derive_tma_2d(
     rows: int,

@@ -254,6 +254,9 @@ pub struct ConvExtra {
     pub has_valid: bool,
     pub has_documents: bool,
     pub norm_eps_bits: u32,
+    /// The taps' and bias's dtypes as they are held (`DepthwiseConv1dSpec::taps_dtype`, `bias_dtype`).
+    pub taps_dtype: ReductionIoDType,
+    pub bias_dtype: ReductionIoDType,
 }
 
 impl ConvExtra {
@@ -264,7 +267,14 @@ impl ConvExtra {
             has_valid: spec.has_valid,
             has_documents: spec.has_documents,
             norm_eps_bits: spec.norm_eps_bits,
+            taps_dtype: spec.taps_dtype,
+            bias_dtype: spec.bias_dtype,
         }
+    }
+
+    /// Whether its taps or bias are held in another dtype than fp32: the plan's options trailer then states both.
+    fn typed_params(&self) -> bool {
+        self.taps_dtype != ReductionIoDType::F32 || self.bias_dtype != ReductionIoDType::F32
     }
 }
 
@@ -469,6 +479,8 @@ impl Stage4RecurrencePlan {
             spec.has_valid = conv.has_valid;
             spec.has_documents = conv.has_documents;
             spec.norm_eps_bits = conv.norm_eps_bits;
+            spec.taps_dtype = conv.taps_dtype;
+            spec.bias_dtype = conv.bias_dtype;
         }
         spec
     }
@@ -735,9 +747,16 @@ impl Stage4RecurrencePlan {
                 out.push(io_dtype_to_u8(st.out_dtype));
             }
         } else if let Some(conv) = &self.conv {
-            // A conv's options, a trailer where it has any (a plain conv's plan ends as before).
-            out.push(u8::from(conv.has_valid) | (u8::from(conv.has_documents) << 1));
+            // A conv's options, a trailer where it has any (a plain conv's plan ends as before): its taps' and
+            // bias's dtypes after its eps where either is not fp32 (bit 2).
+            out.push(
+                u8::from(conv.has_valid) | (u8::from(conv.has_documents) << 1) | (u8::from(conv.typed_params()) << 2),
+            );
             out.extend_from_slice(&conv.norm_eps_bits.to_le_bytes());
+            if conv.typed_params() {
+                out.push(io_dtype_to_u8(conv.taps_dtype));
+                out.push(io_dtype_to_u8(conv.bias_dtype));
+            }
             let count = u32::try_from(conv.pieces.len())
                 .map_err(|_| XlaError::Wire("DepthwiseConv1d piece count exceeds u32".into()))?;
             out.extend_from_slice(&count.to_le_bytes());
@@ -872,10 +891,15 @@ impl Stage4RecurrencePlan {
             && cur.remaining() > 0
         {
             let flags = cur.read_u8()?;
-            if flags & !3 != 0 {
+            if flags & !7 != 0 {
                 return Err(XlaError::Wire(format!("unknown DepthwiseConv1d option bits {flags:#x}")));
             }
             let norm_eps_bits = cur.read_u32()?;
+            let (taps_dtype, bias_dtype) = if flags & 4 != 0 {
+                (io_dtype_from_u8(cur.read_u8()?)?, io_dtype_from_u8(cur.read_u8()?)?)
+            } else {
+                (ReductionIoDType::F32, ReductionIoDType::F32)
+            };
             let count = cur.read_u32()?;
             // Each piece is nine bytes of the plan's own: a count past them is no plan's.
             if count as usize > cur.remaining() / 9 {
@@ -887,7 +911,18 @@ impl Stage4RecurrencePlan {
                 let head = cur.read_u32()?;
                 pieces.push(ConvPiece { width, head, out_dtype: io_dtype_from_u8(cur.read_u8()?)? });
             }
-            Some(ConvExtra { pieces, has_valid: flags & 1 != 0, has_documents: flags & 2 != 0, norm_eps_bits })
+            let conv = ConvExtra {
+                pieces,
+                has_valid: flags & 1 != 0,
+                has_documents: flags & 2 != 0,
+                norm_eps_bits,
+                taps_dtype,
+                bias_dtype,
+            };
+            if flags & 4 != 0 && !conv.typed_params() {
+                return Err(XlaError::Wire("non-canonical DepthwiseConv1d parameter dtypes, both fp32".into()));
+            }
+            Some(conv)
         } else {
             None
         };
@@ -1483,7 +1518,16 @@ fn build_recurrence_plan(
                 };
                 pieces.push(ConvPiece { width, head, out_dtype });
             }
-            let conv = Some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits });
+            // The taps and bias as they are held, widened in the launch: the taps the second operand, the bias the
+            // first after a backward's output gradients.
+            let dtype_at = |at: usize| req.operands.get(at).and_then(|tensor| wire_dtype_to_io_dtype(tensor.dtype));
+            let bias_at = 2 + if forward { 0 } else { pieces.len() };
+            let (Some(taps_dtype), Some(bias_dtype)) =
+                (dtype_at(1), if has_bias { dtype_at(bias_at) } else { Some(ReductionIoDType::F32) })
+            else {
+                return Ok(Err(format!("{} taps or bias of no float dtype", req.composite_name)));
+            };
+            let conv = Some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits, taps_dtype, bias_dtype });
             let mut plan = Stage4RecurrencePlan {
                 target_sm,
                 kind,
@@ -1979,6 +2023,27 @@ mod tests {
         assert_eq!(c_bwd_launches[0].grid_dims[0], 2, "the walk's rows lie along x");
         assert_eq!(c_bwd_launches[1].grid_dims[1..], [25, 1], "the sums: a channel block's each tap and the bias");
         assert!(c_bwd_launches[1].arg_bindings.ends_with(&[KernelArgBinding::Result(1), KernelArgBinding::Result(2)]));
+        // Its taps and bias held in bf16: read widened, their gradients written in bf16, each stated in the plan.
+        let mut typed_req = c_bwd_req.clone();
+        for at in [1, 3] {
+            typed_req.operands[at].dtype = Dtype::Bf16;
+        }
+        for at in [1, 2] {
+            typed_req.results[at].dtype = Dtype::Bf16;
+        }
+        let PlanOutcome::Accepted(typed_plan) = plan_region(&typed_req).unwrap() else {
+            panic!("expected depthwise_conv1d_bwd of bf16 taps accepted");
+        };
+        let typed = Stage4RecurrencePlan::decode(&typed_plan.backend_config).unwrap();
+        assert_eq!(typed.encode().unwrap(), typed_plan.backend_config);
+        let conv = typed.conv.as_ref().unwrap();
+        assert_eq!((conv.taps_dtype, conv.bias_dtype), (ReductionIoDType::Bf16, ReductionIoDType::Bf16));
+        let typed_launches = compile_planned_launches(&typed_req, &typed_plan);
+        assert!(typed_launches.iter().all(|launch| launch.entry_symbol.contains("_wbf16_bbbf16")),
+                "{:?}", typed_launches.iter().map(|launch| &launch.entry_symbol).collect::<Vec<_>>());
+        let mut mistyped = typed_req.clone();
+        mistyped.results[1].dtype = Dtype::F32;
+        assert!(!matches!(plan_region(&mistyped), Ok(PlanOutcome::Accepted(_))));
 
         // Mismatched `facts.target_sm != spec.target_sm` is rejected across all 4 `*_with_facts` entry points.
         let h100_facts = device_facts(TargetSm::Sm90a, 0, 0).unwrap();

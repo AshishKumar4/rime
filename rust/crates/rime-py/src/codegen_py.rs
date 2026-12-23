@@ -2942,6 +2942,7 @@ fn conv1d_spec(
     flags: [bool; 8],
     pieces: Option<Vec<(u32, u32, String)>>,
     norm_eps: f32,
+    (taps_dtype, bias_dtype): (&str, &str),
 ) -> PyResult<DepthwiseConv1dSpec> {
     let [has_bias, has_silu, has_state_in, has_state_out, accurate, uses_pdl, has_valid, has_documents] = flags;
     let io = parse_io_dtype(io_dtype)?;
@@ -2977,6 +2978,8 @@ fn conv1d_spec(
     spec.has_valid = has_valid;
     spec.has_documents = has_documents;
     spec.norm_eps_bits = norm_eps.to_bits();
+    spec.taps_dtype = parse_io_dtype(taps_dtype)?;
+    spec.bias_dtype = parse_io_dtype(bias_dtype)?;
     Ok(spec)
 }
 
@@ -3001,6 +3004,8 @@ fn conv1d_spec(
     has_valid=false,
     has_documents=false,
     norm_eps=1e-6,
+    taps_dtype="f32",
+    bias_dtype="f32",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_depthwise_conv1d_ptx<'py>(
@@ -3021,10 +3026,12 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     has_valid: bool,
     has_documents: bool,
     norm_eps: f32,
+    taps_dtype: &str,
+    bias_dtype: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let flags = [has_bias, has_silu, has_state_in, has_state_out, accurate, uses_pdl, has_valid, has_documents];
     let spec = conv1d_spec(RecurrenceKernelKind::DepthwiseConv1dFwd, target_sm, batch, seq_len, channels,
-                           conv_width, io_dtype, flags, pieces, norm_eps)?;
+                           conv_width, io_dtype, flags, pieces, norm_eps, (taps_dtype, bias_dtype))?;
     let generated = emit_depthwise_conv1d_fwd_ptx(spec).map_err(|err| emit_err("depthwise conv1d", err))?;
     kernel_to_py(py, &generated)
 }
@@ -3052,6 +3059,8 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     has_valid=false,
     has_documents=false,
     norm_eps=1e-6,
+    taps_dtype="f32",
+    bias_dtype="f32",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
@@ -3072,10 +3081,12 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     has_valid: bool,
     has_documents: bool,
     norm_eps: f32,
+    taps_dtype: &str,
+    bias_dtype: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let flags = [has_bias, has_silu, has_state_in, has_state_out, accurate, uses_pdl, has_valid, has_documents];
     let spec = conv1d_spec(RecurrenceKernelKind::DepthwiseConv1dBwd, target_sm, batch, seq_len, channels,
-                           conv_width, io_dtype, flags, pieces, norm_eps)?;
+                           conv_width, io_dtype, flags, pieces, norm_eps, (taps_dtype, bias_dtype))?;
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let refused = |err| emit_err("depthwise conv1d backward", EmitError::Plan(err));
     let layout = derive_conv1d_layout(&spec, facts, true).map_err(refused)?;
