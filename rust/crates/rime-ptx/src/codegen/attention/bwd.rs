@@ -1139,12 +1139,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "and.pred %p_load_q, %p_active_q, %p_in_q;".into(),
     ]);
     surface::emit_lse_tail_zero(&mut body, spec, "0");
+    body.push("@!%p_load_q bra L_SKIP_LSE_DROW;".into());
+    surface::emit_stats_row_offset(&mut body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
     body.extend([
-        "@!%p_load_q bra L_SKIP_LSE_DROW;".into(),
-        "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-        "cvt.u64.u32 %rd_tmp, %r_q_tok;".into(),
-        "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-        "shl.b64 %rd_off, %rd_off, 2;".into(),
         "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
         "ld.global.f32 %f_lse, [%rd_ptr];".into(),
     ]);
@@ -1400,11 +1397,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     // A delta call adds the row's part of `D` into it (`ptr_dq`) and leaves the products of gradients out.
     if spec.surface.delta {
         emit_turn_wait(&mut body, spec, "BD");
+        surface::emit_stats_row_offset(&mut body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
         body.extend([
-            "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_q_tok;".into(),
-            "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-            "shl.b64 %rd_off, %rd_off, 2;".into(),
             "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
             "@%p_load_q red.global.add.f32 [%rd_ptr], %f_dsum0;".into(),
             // A tile has been walked: the next one toggles the phases of the products it waits for.
@@ -1960,10 +1954,9 @@ fn emit_two_row_bwd_p_and_ds_stage(
             body.extend([
                 format!("setp.lt.u32 %p_dvalid, {q_tok}, %r_seq_q;"),
                 "and.pred %p_dvalid, %p_dvalid, %p_dlead;".into(),
-                "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-                format!("cvt.u64.u32 %rd_tmp, {q_tok};"),
-                "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-                "shl.b64 %rd_off, %rd_off, 2;".into(),
+            ]);
+            surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
+            body.extend([
                 "add.u64 %rd_ptr, %rd_dq_base, %rd_off;".into(),
                 format!("@%p_dvalid red.global.add.f32 [%rd_ptr], {sum};"),
             ]);
@@ -2317,10 +2310,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             body.extend([
                 format!("setp.lt.u32 %p_in_row, {q_tok}, %r_seq_q;"),
                 format!("@!%p_in_row bra {lbl};"),
-                "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-                format!("cvt.u64.u32 %rd_tmp, {q_tok};"),
-                "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-                "shl.b64 %rd_off, %rd_off, 2;".into(),
+            ]);
+            surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
+            body.extend([
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
@@ -3046,10 +3038,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             body.extend([
                 format!("setp.lt.u32 %p_in_row, {q_tok}, %r_seq_q;"),
                 format!("@!%p_in_row bra {lbl};"),
-                "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-                format!("cvt.u64.u32 %rd_tmp, {q_tok};"),
-                "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-                "shl.b64 %rd_off, %rd_off, 2;".into(),
+            ]);
+            surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
+            body.extend([
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
@@ -3685,11 +3676,8 @@ fn emit_delta_store(body: &mut Vec<String>, row: &str, value: &str, held: &str) 
         format!("add.u32 %r_tok, %r_q_row_base, {row};"),
         "setp.lt.u32 %p_in_q, %r_tok, %r_seq_q;".into(),
         format!("and.pred %p_in_q, %p_in_q, {held};"),
-        "mul.wide.u32 %rd_off, %r_bid_bh, %r_seq_q;".into(),
-        "cvt.u64.u32 %rd_ptr, %r_tok;".into(),
-        "add.u64 %rd_off, %rd_off, %rd_ptr;".into(),
-        "shl.b64 %rd_off, %rd_off, 2;".into(),
     ]);
+    surface::emit_stats_row_offset(body, ("%r_bid_bh", "%r_tok"), "%rd_ptr");
     body.extend([
         "ld.param.u64 %rd_ptr, [ptr_dq];".into(),
         "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
