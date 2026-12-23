@@ -9,7 +9,7 @@ use rime_ptx::codegen::hooks::{
     Axis, Binary, Builder, Compare, Coordinate, Dtype, HookError, Index, Logic, Unary, Value,
 };
 
-use crate::val_err;
+use crate::errors::val_err;
 
 fn hook_err(error: HookError) -> PyErr {
     val_err(error.to_string())
