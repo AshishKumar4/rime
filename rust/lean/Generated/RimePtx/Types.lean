@@ -614,7 +614,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 123:0-141:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 123:0-143:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -628,10 +628,11 @@ structure codegen.attention.plan.PrefillTileConfig where
   cta_div : Std.U32
   one_tile : Bool
   key_grads : Bool
+  query_grads : Bool
   keeps_probabilities : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 145:0-150:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 147:0-152:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
