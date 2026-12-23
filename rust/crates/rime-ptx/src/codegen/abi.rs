@@ -371,6 +371,9 @@ pub enum DimConstraint {
     /// Exact `val == ceil(logical(arg[arg].dim[dim]) / div)` (e.g., tiled block-scale K tiles
     /// `ceil((K / blk) / 4)` working uniformly for packed `U8` FP4 and `F8E4M3Fn` inputs).
     LogicalCeilDivArgDim { arg: u8, dim: u8, div: u16 },
+    /// Exact `val == ceil(arg[arg].dim[dim] / div) * mul` (e.g., a chunked recurrence's states
+    /// `[BH, ceil(T / C) * Dk, Bv]`, a state of `Dk` rows each chunk of a sequence ending in a tail).
+    CeilDivMulArgDim { arg: u8, dim: u8, div: u16, mul: u16 },
 }
 
 /// Formal contract on one operand or result buffer.
@@ -750,6 +753,11 @@ impl FormalKernelAbi {
                             return Err("DimConstraint::LogicalCeilDivArgDim out of range".into());
                         }
                     }
+                    DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
+                        if arg >= n_args || dim >= 5 || div == 0 || mul == 0 {
+                            return Err("DimConstraint::CeilDivMulArgDim out of range".into());
+                        }
+                    }
                     DimConstraint::AnyPos => {}
                 }
             }
@@ -879,6 +887,13 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
             out.push(arg);
             out.push(dim);
             out.extend_from_slice(&div.to_le_bytes());
+        }
+        DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
+            out.push(16);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&div.to_le_bytes());
+            out.extend_from_slice(&mul.to_le_bytes());
         }
     }
 }
@@ -1211,6 +1226,12 @@ impl<'a> AbiCursor<'a> {
                 arg: self.read_u8()?,
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
+            }),
+            16 => Ok(DimConstraint::CeilDivMulArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                div: self.read_u16()?,
+                mul: self.read_u16()?,
             }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
@@ -1848,6 +1869,10 @@ fn dim_rule_holds(
         },
         DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => equals(
             ceil_quotient(logical_extent_of(args, arg, dim, subbyte_fp4), div as u64),
+            extent,
+        ),
+        DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => equals(
+            times(ceil_quotient(extent_of(args, arg, dim), div as u64), mul as u64),
             extent,
         ),
     }
