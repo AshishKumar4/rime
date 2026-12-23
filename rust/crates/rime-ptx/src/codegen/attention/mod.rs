@@ -847,18 +847,20 @@ fn build_attention_formal_abi(
                 rows_like(in_mask, q, Dim::Fixed(if gate.per_head { 1 } else { spec.value_dim }), Some(q)),
             ]);
         }
-        // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries; a deterministic
-        // one's ticket.
-        if bwd::takes_turns(spec) {
-            let turns = buffer(i32_mask, &stats.dims[..stats.rank.unwrap_or(0) as usize], None);
-            roles.push(Role::DeviceArg(args.len() as u8));
-            args.push(turns);
+        // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries, and a deterministic
+        // one's ticket, each counted up from an operand of zeros that is its storage and returned, as `dQ` is.
+        let mut aliases = vec![AliasRule { arg_index: dq_init, ret_index: 0, required: true }];
+        let turns = buffer(i32_mask, &stats.dims[..stats.rank.unwrap_or(0) as usize], None);
+        let ticket = buffer(i32_mask, &[Dim::Fixed(1)], None);
+        for (takes, counter) in [(bwd::takes_turns(spec), turns), (surface.deterministic, ticket)] {
+            if takes {
+                aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: rets.len() as u8, required: true });
+                roles.push(Role::DeviceRet(rets.len() as u8));
+                rets.push(counter);
+                args.push(counter);
+            }
         }
-        if surface.deterministic {
-            roles.push(Role::DeviceArg(args.len() as u8));
-            args.push(buffer(i32_mask, &[Dim::Fixed(1)], None));
-        }
-        (rets, vec![AliasRule { arg_index: dq_init, ret_index: 0, required: true }])
+        (rets, aliases)
     };
     // The surface's operands, in the order of its parameters (`surface_params`).
     let batch = if tokens || heads == 1 {

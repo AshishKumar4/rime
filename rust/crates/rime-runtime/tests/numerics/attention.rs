@@ -1491,7 +1491,7 @@ fn attention_takes_its_edges() {
             let (turns, ticket) = (zeros_i32(&mut stream, &[b, h, sq]), zeros_i32(&mut stream, &[1]));
             let tables = [f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)];
             let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
-            stream.run(back.launch(&back_args, &[&dq, &dk, &dvt], &[scale]).unwrap()).unwrap();
+            stream.run(back.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
             runs.push((values(&mut stream, &dq), values(&mut stream, &dk), values(&mut stream, &dvt)));
         }
         let (dq_got, dk_got, dv_got) = &runs[0];

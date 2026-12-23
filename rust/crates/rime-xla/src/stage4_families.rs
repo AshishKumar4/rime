@@ -356,8 +356,9 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     let mut count = 2 + usize::from(!surface.values_in_key);
     // The gate, after the values.
     count += usize::from(surface.gate.is_some());
-    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros, then the turns of one that takes
-    // turns (deterministic, or pulling the queries' rotations back) and a deterministic one's ticket.
+    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros, then the zeros of the turns of one
+    // that takes turns (deterministic, or pulling the queries' rotations back) and of a deterministic one's ticket, which
+    // it returns after `dQ`'s, the keys' and the values' gradients, as it does `dQ`.
     if direction == AttentionDirection::BackwardDkvDq {
         count += 4 + usize::from(surface.fill);
         count += usize::from(surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query));
