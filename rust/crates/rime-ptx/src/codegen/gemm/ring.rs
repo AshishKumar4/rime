@@ -291,6 +291,169 @@ where
     ring
 }
 
+/// Mode C: a warp-specialized mbarrier ring, copying warps beside multiplying ones (`sm_80`'s `cp.async` copiers or
+/// `sm_120a`'s TMA producer and gathered-`A` stagers): `stages` slots `stride` bytes apart from `%r_smem`, each with
+/// its full barrier among the 8-byte mbarriers from `full` (complete once its stage is written) and its empty one from
+/// `empty` (the consumers' arrival frees it). Each side walks the launch's K steps (`%r_kt`) with its own `%r_stage` and
+/// `%r_par`, which start at zero before its walk ([`WsRing::start`]), waiting with `wait` (`try_wait.parity`, or
+/// Ampere's `test_wait`) and arriving with `arrive`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WsRing<'a> {
+    pub stages: u32,
+    pub stride: u32,
+    pub full: &'a str,
+    pub empty: &'a str,
+    pub wait: &'a str,
+    pub arrive: &'a str,
+}
+
+/// How a producer's stage completes its slot's full barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrival<'a> {
+    /// Its TMA loads complete the `u32` bytes of transactions its one producing thread expects of the barrier first.
+    Transactions(u32),
+    /// Its threads' `cp.async` copies each arrive once they land (the spelling given, `.noinc`), then each thread does.
+    Copies(&'a str),
+}
+
+/// The consumers of a warp-specialized ring: the multiplying warpgroup's 128 threads, which meet at named barrier 1
+/// before thread 0 (`%p_t0`) frees the slot for them.
+pub(crate) const CONSUMERS: (u32, u32) = (1, 128);
+
+/// One side of a warp-specialized ring as printed, which its kernel's body checks its sync ops against
+/// (`sync_check::check_side`): the label of its K loop, its ring's depth and barriers, and what the side does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WsSide {
+    pub k_loop: String,
+    pub stages: u32,
+    pub full: String,
+    pub empty: String,
+    pub role: WsRole,
+}
+
+/// What a side of a warp-specialized ring does each step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WsRole {
+    /// Waits for its slot's full barrier, multiplies, and frees the slot (after a proxy fence where TMA writes it,
+    /// `async_writes`).
+    Consumer { async_writes: bool },
+    /// Waits for its slot's empty barrier, writes its stage and completes the full one, by TMA transactions it expects
+    /// (`transactions`) or by its copies' and its own arrivals.
+    Producer { transactions: bool },
+}
+
+/// Every ring a kernel prints, each as its engine knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ring {
+    Pipelined(RingSkeleton),
+    WarpSpecialized(WsSide),
+}
+
+impl WsRing<'_> {
+    /// The side's counters at the start of its walk: slot 0, phase 0.
+    pub(crate) fn start(body: &mut Vec<String>) {
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_par, 0;".into());
+    }
+
+    /// One step along the ring: the next slot, and the next phase where the slots wrap.
+    fn step(&self, body: &mut Vec<String>) {
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", self.stages));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+    }
+
+    /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
+    /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
+    /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
+    /// thread 0's arrival on its empty barrier.
+    pub(crate) fn consume<F: FnOnce(&mut Vec<String>, &str, &str)>(
+        &self,
+        body: &mut Vec<String>,
+        async_writes: bool,
+        compute: F,
+    ) -> Ring {
+        let (id, threads) = CONSUMERS;
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_WS_CK:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_WS_CK_DONE;".into());
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
+        body.push("L_WS_SPIN_F:".into());
+        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
+        body.push("@!%p_wait bra L_WS_SPIN_F;".into());
+        compute(body, "%r_kidx", "%r_sbase");
+        if async_writes {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push(format!("bar.sync {id}, {threads};"));
+        body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.empty));
+        body.push(format!("{} [%r_fbar];", self.arrive));
+        body.push("L_WS_SKIP_E:".into());
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_WS_CK;".into());
+        body.push("L_WS_CK_DONE:".into());
+        self.side("L_WS_CK", WsRole::Consumer { async_writes })
+    }
+
+    fn side(&self, k_loop: &str, role: WsRole) -> Ring {
+        Ring::WarpSpecialized(WsSide {
+            k_loop: k_loop.into(),
+            stages: self.stages,
+            full: self.full.into(),
+            empty: self.empty.into(),
+            role,
+        })
+    }
+
+    /// A producer's walk of the K steps (loop `k_loop`, leaving to `done`): each step waits for its slot's empty
+    /// barrier at the phase before the consumers' (its first lap passes at once), then `issue`s its stage into the slot
+    /// (given the step's index, the slot's base and the barrier register, `%r_kidx`, `%r_psbase`, `%r_pbar`; for
+    /// `Transactions` the slot's full barrier, which the loads complete, for `Copies` still its empty one), and
+    /// completes the slot's full barrier as `arrival` does. `role` names its spin (`L_<role>_SPIN_E`).
+    pub(crate) fn produce<F: FnOnce(&mut Vec<String>, &str, &str, &str)>(
+        &self,
+        body: &mut Vec<String>,
+        (role, k_loop, done): (&str, &str, &str),
+        arrival: Arrival<'_>,
+        issue: F,
+    ) -> Ring {
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push(format!("{k_loop}:"));
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push(format!("@%p_kdone bra {done};"));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.empty));
+        body.push("xor.b32 %r_epar, %r_par, 1;".into());
+        body.push(format!("L_{role}_SPIN_E:"));
+        body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
+        body.push(format!("@!%p_wait bra L_{role}_SPIN_E;"));
+        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {}, %r_smem;", self.stride));
+        match arrival {
+            Arrival::Transactions(bytes) => {
+                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
+                body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
+                issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
+            }
+            Arrival::Copies(copies_arrive) => {
+                issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
+                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
+                body.push(format!("{copies_arrive} [%r_pbar];"));
+                body.push(format!("{} [%r_pbar];", self.arrive));
+            }
+        }
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push(format!("bra {k_loop};"));
+        self.side(k_loop, WsRole::Producer { transactions: matches!(arrival, Arrival::Transactions(_)) })
+    }
+}
+
 /// Emits coalesced 16-byte `st.global.v4` stores (or 8-byte `st.global.v2.b32` for 8-col `F8E4M3`,
 /// or `red.global.add.v4.f32` reductions on `sm_90+` when `dense_split_k && vec_red`) for a
 /// contiguous block of `n_cols` post-epilogue FP32 values in `regs` (`F32`, `Bf16`, `F16`,
