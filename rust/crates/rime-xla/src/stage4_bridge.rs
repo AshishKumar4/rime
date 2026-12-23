@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::{DimConstraint, FormalKernelAbi, dtype_bit, logical_pack_factor};
+use rime_ptx::codegen::abi::{
+    DimConstraint, FormalKernelAbi, check_operands_and_grid_against_abi,
+};
 use rime_ptx::codegen::attention::AttentionMask;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
@@ -1009,21 +1011,6 @@ pub(crate) fn emit_reason<P: std::fmt::Debug>(err: EmitError<P>) -> EmitError<St
     }
 }
 
-/// Splits an emission at plan time: a request the planner rejects declines, so XLA falls back to its
-/// own lowering, while a kernel its own audit rejects fails the compile instead of hiding as one.
-pub(crate) fn planned_emission(
-    emission: Result<GeneratedKernel, EmitError<String>>,
-    composite_name: &str,
-) -> Result<Result<GeneratedKernel, String>, XlaError> {
-    match emission {
-        Ok(kernel) => Ok(Ok(kernel)),
-        Err(EmitError::Plan(reason)) => Ok(Err(format!(
-            "Stage 4 {composite_name} kernel rejected: {reason}"
-        ))),
-        Err(internal) => Err(emission_failure(composite_name, internal)),
-    }
-}
-
 /// Any emission failure after a plan was accepted, or an internal one at plan time, fails the compile.
 pub(crate) fn emission_failure(composite_name: &str, err: EmitError<String>) -> XlaError {
     XlaError::Verification(format!("Stage 4 {composite_name} PTX emission failed: {err}"))
@@ -1538,155 +1525,9 @@ pub(crate) fn derive_output_dims_from_launches(
     out
 }
 
-fn check_arg_dim_constraint(
-    constraint: DimConstraint,
-    val: u64,
-    arg_contracts: &[BufferContract],
-    buf_dtype: BufferDType,
-    subbyte_fp4: bool,
-) -> Result<(), String> {
-    if val == 0 {
-        return Err("operand dimension must be positive".into());
-    }
-    let logical = val
-        .checked_mul(logical_pack_factor(buf_dtype, subbyte_fp4))
-        .ok_or_else(|| "logical operand dimension overflow".to_string())?;
-    let src_dim = |arg: u8, dim: u8| -> Result<(u64, BufferDType), String> {
-        let b = arg_contracts
-            .get(usize::from(arg))
-            .ok_or_else(|| format!("DimConstraint arg {arg} out of range"))?;
-        if dim >= b.rank {
-            return Err(format!("DimConstraint dim {dim} >= arg {arg} rank {}", b.rank));
-        }
-        Ok((b.dims[usize::from(dim)], b.dtype))
-    };
-    match constraint {
-        DimConstraint::AnyPos | DimConstraint::EqRetDim { .. } => Ok(()),
-        DimConstraint::Fixed(n) => {
-            if val == u64::from(n) { Ok(()) } else { Err(format!("expected {n}, got {val}")) }
-        }
-        DimConstraint::MultipleOf(m) => {
-            if m > 0 && val.is_multiple_of(u64::from(m)) {
-                Ok(())
-            } else {
-                Err(format!("expected multiple of {m}, got {val}"))
-            }
-        }
-        DimConstraint::LogicalFixed(n) => {
-            if logical == u64::from(n) {
-                Ok(())
-            } else {
-                Err(format!("expected logical {n}, got {logical}"))
-            }
-        }
-        DimConstraint::LogicalMultipleOf(m) => {
-            if m > 0 && logical.is_multiple_of(u64::from(m)) {
-                Ok(())
-            } else {
-                Err(format!("expected logical multiple of {m}, got {logical}"))
-            }
-        }
-        DimConstraint::AtLeast(n) => {
-            if val >= u64::from(n) { Ok(()) } else { Err(format!("expected >= {n}, got {val}")) }
-        }
-        DimConstraint::EqArgDim { arg, dim } => {
-            let (s, _) = src_dim(arg, dim)?;
-            if val == s { Ok(()) } else { Err(format!("expected {s}, got {val}")) }
-        }
-        DimConstraint::DivArgDim { arg, dim, div } => {
-            let (s, _) = src_dim(arg, dim)?;
-            let d = u64::from(div);
-            if d > 0 && s.is_multiple_of(d) && val == s / d {
-                Ok(())
-            } else {
-                Err(format!("expected {s}/{div}, got {val}"))
-            }
-        }
-        DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
-            let (s, _) = src_dim(arg, dim)?;
-            let d = u64::from(div);
-            let num = s.checked_mul(u64::from(mul)).ok_or_else(|| "MulDivArgDim overflow".to_string())?;
-            if d > 0 && num.is_multiple_of(d) && val == num / d {
-                Ok(())
-            } else {
-                Err(format!("expected {s}*{mul}/{div}, got {val}"))
-            }
-        }
-        DimConstraint::AddArgDim { arg, dim, add } => {
-            let (s, _) = src_dim(arg, dim)?;
-            if s.checked_add(u64::from(add)) == Some(val) {
-                Ok(())
-            } else {
-                Err(format!("expected {s}+{add}, got {val}"))
-            }
-        }
-        DimConstraint::LogicalDivArgDim { arg, dim, div } => {
-            let (s, sdt) = src_dim(arg, dim)?;
-            let sl = s
-                .checked_mul(logical_pack_factor(sdt, subbyte_fp4))
-                .ok_or_else(|| "LogicalDivArgDim overflow".to_string())?;
-            let d = u64::from(div);
-            if d > 0 && sl.is_multiple_of(d) && val == sl / d {
-                Ok(())
-            } else {
-                Err(format!("expected logical {sl}/{div}, got {val}"))
-            }
-        }
-        DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
-            let (s, _) = src_dim(arg, dim)?;
-            let expected = s
-                .checked_sub(u64::from(sub))
-                .filter(|&r| r > 0)
-                .and_then(|r| r.checked_mul(u64::from(mul)));
-            if expected == Some(val) {
-                Ok(())
-            } else {
-                Err(format!("expected ({s}-{sub})*{mul}, got {val}"))
-            }
-        }
-        DimConstraint::CeilDivArgDim { arg, dim, div } => {
-            let (s, _) = src_dim(arg, dim)?;
-            let d = u64::from(div);
-            if d > 0 && val == s.div_ceil(d) {
-                Ok(())
-            } else {
-                Err(format!("expected ceil({s}/{div}), got {val}"))
-            }
-        }
-        DimConstraint::CeilDivMulArgDim { arg, dim, div, mul } => {
-            let (s, _) = src_dim(arg, dim)?;
-            let expected = (div > 0).then(|| s.div_ceil(u64::from(div))).and_then(|c| c.checked_mul(u64::from(mul)));
-            if expected == Some(val) {
-                Ok(())
-            } else {
-                Err(format!("expected ceil({s}/{div})*{mul}, got {val}"))
-            }
-        }
-        DimConstraint::MultipleOfArgDim { arg, dim } => {
-            let (s, _) = src_dim(arg, dim)?;
-            if s > 0 && val.is_multiple_of(s) {
-                Ok(())
-            } else {
-                Err(format!("expected multiple of {s}, got {val}"))
-            }
-        }
-        DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
-            let (s, sdt) = src_dim(arg, dim)?;
-            let sl = s
-                .checked_mul(logical_pack_factor(sdt, subbyte_fp4))
-                .ok_or_else(|| "LogicalCeilDivArgDim overflow".to_string())?;
-            let d = u64::from(div);
-            if d > 0 && val == sl.div_ceil(d) {
-                Ok(())
-            } else {
-                Err(format!("expected ceil(logical {sl}/{div}), got {val}"))
-            }
-        }
-    }
-}
-
-/// Validates target SMEM/PTX ceilings and operand contracts when `results` are omitted at trace
-/// time (for `plan_composite_output_dims`), without fabricating synthetic results.
+/// Validates target SMEM/PTX ceilings, operand contracts, and operand-determined grid/cluster
+/// rules when `results` are omitted at trace time (for `plan_composite_output_dims`), reusing
+/// `abi::check_operands_and_grid_against_abi` without fabricating synthetic results.
 fn validate_stage4_operands_only(
     smem_limit: u32,
     check_driver_ptx: Option<(u16, u16)>,
@@ -1718,13 +1559,6 @@ fn validate_stage4_operands_only(
             }
         }
         abi.validate_wire_counts().map_err(XlaError::Verification)?;
-        if stage.operand_indices.len() != abi.arg_specs.len() {
-            return Err(XlaError::Verification(format!(
-                "Stage 4 {composite_name} launch {li} operand count {} != abi arg_specs {}",
-                stage.operand_indices.len(),
-                abi.arg_specs.len()
-            )));
-        }
         let mut arg_contracts = Vec::with_capacity(stage.operand_indices.len());
         for &op_idx in stage.operand_indices {
             let Some(t) = composite_operands.get(op_idx as usize) else {
@@ -1735,48 +1569,11 @@ fn validate_stage4_operands_only(
             };
             arg_contracts.push(tensor_to_buffer_contract(t, false, composite_name)?);
         }
-        for (ai, (buf, spec)) in arg_contracts.iter().zip(&abi.arg_specs).enumerate() {
-            if (dtype_bit(buf.dtype) & spec.dtype_mask) == 0 {
-                return Err(XlaError::Verification(format!(
-                    "Stage 4 {composite_name} arg {ai} dtype {:?} rejected by ABI mask",
-                    buf.dtype
-                )));
-            }
-            if let Some(expected_rank) = spec.rank
-                && buf.rank != expected_rank
-            {
-                return Err(XlaError::Verification(format!(
-                    "Stage 4 {composite_name} arg {ai} rank {} != expected {expected_rank}",
-                    buf.rank
-                )));
-            }
-            if let Some(same_arg) = spec.same_dtype_as_arg {
-                let ref_dt = arg_contracts
-                    .get(usize::from(same_arg))
-                    .ok_or_else(|| XlaError::Verification("same_dtype_as_arg out of range".into()))?
-                    .dtype;
-                if buf.dtype != ref_dt {
-                    return Err(XlaError::Verification(format!(
-                        "Stage 4 {composite_name} arg {ai} dtype {:?} != arg {same_arg} dtype {:?}",
-                        buf.dtype, ref_dt
-                    )));
-                }
-            }
-            for d in 0..usize::from(buf.rank) {
-                check_arg_dim_constraint(
-                    spec.dims[d],
-                    buf.dims[d],
-                    &arg_contracts,
-                    buf.dtype,
-                    abi.subbyte_fp4,
-                )
-                .map_err(|detail| {
-                    XlaError::Verification(format!(
-                        "Stage 4 {composite_name} arg {ai} dim {d}: {detail}"
-                    ))
-                })?;
-            }
-        }
+        check_operands_and_grid_against_abi(abi, &arg_contracts).map_err(|err| {
+            XlaError::Verification(format!(
+                "Stage 4 {composite_name} launch {li} operand/grid ABI check failed: {err:?}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1961,34 +1758,6 @@ pub(crate) fn required_output_aliases(abi: &FormalKernelAbi) -> Vec<OutputAlias>
         .filter(|alias| alias.required)
         .map(|alias| OutputAlias { result_index: u32::from(alias.ret_index), operand_index: u32::from(alias.arg_index) })
         .collect()
-}
-
-/// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,
-/// FormalKernelAbi + TMA certification, row-major layout assignment, and canonical plan digest.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_stage4_plan(
-    req: &RegionPlanRequest,
-    target_sm: TargetSm,
-    emitted: &GeneratedKernel,
-    output_aliases: Vec<OutputAlias>,
-    scalar_f32_bits: &[u32],
-    backend_config: Vec<u8>,
-    digest_domain: &[u8],
-    composite_name: &str,
-    results_optional: bool,
-) -> Result<PlanResult, XlaError> {
-    finalize_stage4_plan_abi(
-        req,
-        target_sm,
-        &emitted.formal_abi,
-        emitted.module.ptx_version,
-        output_aliases,
-        scalar_f32_bits,
-        backend_config,
-        digest_domain,
-        composite_name,
-        results_optional,
-    )
 }
 
 /// Validates target SM mapping, plan/request SM agreement, and driver minimum PTX ISA at compile time.

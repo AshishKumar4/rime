@@ -664,7 +664,7 @@ def guarantees : List Guarantee := [
     domain := "every MhcStreamMixSpec and NvidiaTargetFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_sinkhorn_spec,
     proof := `Rime.Ptx.validate_sinkhorn_spec_sound
-    domain := "every SinkhornSpec and NvidiaTargetFacts: panic-free certification of PDL, dim in [1,8], iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
+    domain := "every SinkhornSpec and NvidiaTargetFacts: certification of PDL, dim >= 1, iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
   { entry := `rime_ptx.codegen.rows.plan.validate_mixed_sources_spec,
     proof := `Rime.Ptx.validate_mixed_sources_spec_sound
     domain := "every MixedSourcesSpec and NvidiaTargetFacts: panic-free certification of PDL, sources in [1,16], 128B-aligned extra SMEM and RowPlanOk" },
