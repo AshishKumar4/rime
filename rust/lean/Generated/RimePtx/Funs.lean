@@ -26388,7 +26388,7 @@ def codegen.rows.plan.MAX_FUSED_STREAMS : Std.U32 := 16#u32
 def codegen.rows.plan.MAX_SINKHORN_DIM : Std.U32 := 8#u32
 
 /-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::GateForm}::is_gated]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 128:4-130:5
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 129:4-131:5
     Visibility: public -/
 def codegen.rows.plan.GateForm.is_gated
   (self : codegen.rows.plan.GateForm) : Result Bool := do
@@ -26402,7 +26402,7 @@ def codegen.rows.plan.GateForm.is_gated
   ok (¬ b)
 
 /-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::GateForm}::is_gate_first]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 132:4-134:5
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 133:4-135:5
     Visibility: public -/
 def codegen.rows.plan.GateForm.is_gate_first
   (self : codegen.rows.plan.GateForm) : Result Bool := do
@@ -26413,20 +26413,56 @@ def codegen.rows.plan.GateForm.is_gate_first
   | codegen.rows.plan.GateForm.GateFirst => ok true
   | codegen.rows.plan.GateForm.GateFirstRounded => ok true
 
+/-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::SwigluSpec}::is_mixed]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 242:4-249:5
+    Visibility: public -/
+def codegen.rows.plan.SwigluSpec.is_mixed
+  (self : codegen.rows.plan.SwigluSpec) : Result Bool := do
+  let b ←
+    match self.io_dtype with
+    | codegen.reduction.ReductionIoDType.F32 =>
+      match self.up_dtype with
+      | codegen.reduction.ReductionIoDType.F32 => ok true
+      | codegen.reduction.ReductionIoDType.Bf16 => ok false
+      | codegen.reduction.ReductionIoDType.F16 => ok false
+    | codegen.reduction.ReductionIoDType.Bf16 =>
+      match self.up_dtype with
+      | codegen.reduction.ReductionIoDType.F32 => ok false
+      | codegen.reduction.ReductionIoDType.Bf16 => ok true
+      | codegen.reduction.ReductionIoDType.F16 => ok false
+    | codegen.reduction.ReductionIoDType.F16 =>
+      match self.up_dtype with
+      | codegen.reduction.ReductionIoDType.F32 => ok false
+      | codegen.reduction.ReductionIoDType.Bf16 => ok false
+      | codegen.reduction.ReductionIoDType.F16 => ok true
+  ok (¬ b)
+
+/-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::SwigluSpec}::out_dtype]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 253:4-259:5
+    Visibility: public -/
+def codegen.rows.plan.SwigluSpec.out_dtype
+  (self : codegen.rows.plan.SwigluSpec) :
+  Result codegen.reduction.ReductionIoDType
+  := do
+  let b ← codegen.rows.plan.SwigluSpec.is_mixed self
+  if b
+  then ok codegen.reduction.ReductionIoDType.F32
+  else ok self.io_dtype
+
 /-- [rime_ptx::codegen::rows::plan::BLOCK_QUANT_DUAL_SMEM_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 325:0-325:50
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 349:0-349:50
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES : Std.U32 := 4352#u32
 
 /-- [rime_ptx::codegen::rows::plan::TOPK_RADIX_WORKSPACE_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 328:0-328:49
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 352:0-352:49
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 8448#u32
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_warps]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 400:0-439:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 424:0-463:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_warps
   (width_hint : Std.U32) (gated : Bool) (requested_threads : Std.U32)
@@ -26491,7 +26527,7 @@ def codegen.rows.plan.derive_row_warps
       else ok (core.result.Result.Ok max_warps)
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_launch_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 449:0-502:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 473:0-526:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_launch_plan
   (io_dtype : codegen.reduction.ReductionIoDType) (width_hint : Std.U32)
@@ -26605,7 +26641,7 @@ def codegen.rows.plan.derive_row_launch_plan
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::derive_persistent_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 506:0-541:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 530:0-565:1
     Visibility: public -/
 def codegen.rows.plan.derive_persistent_ctas
   (rows : Std.U32) (warps : Std.U32) (period : Std.U32)
@@ -26671,7 +26707,7 @@ def codegen.rows.plan.derive_persistent_ctas
                 codegen.rows.plan.RowSpecError.ZeroRows)
 
 /-- [rime_ptx::codegen::rows::plan::derive_sinkhorn_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 565:0-635:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 589:0-659:1
     Visibility: public -/
 def codegen.rows.plan.derive_sinkhorn_plan
   (dim : Std.U32) (iters : Std.U32) (backward : Bool) (warps : Std.U32)
@@ -26815,7 +26851,7 @@ def codegen.rows.plan.derive_sinkhorn_plan
                         })
 
 /-- [rime_ptx::codegen::rows::plan::norm_stage_rows_count]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 637:0-643:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 661:0-667:1 -/
 def codegen.rows.plan.norm_stage_rows_count
   (gate_form : codegen.rows.plan.GateForm)
   (io_dtype : codegen.reduction.ReductionIoDType) :
@@ -26835,7 +26871,7 @@ def codegen.rows.plan.norm_stage_rows_count
   else ok 1#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_norm_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 646:0-675:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 670:0-699:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_norm_spec
   (spec : codegen.rows.plan.RowNormSpec)
@@ -27442,7 +27478,7 @@ def codegen.rows.plan.validate_row_norm_spec
                 spec.row_width_hint staged_rows b spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_swiglu_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 678:0-692:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 702:0-718:1
     Visibility: public -/
 def codegen.rows.plan.validate_swiglu_spec
   (spec : codegen.rows.plan.SwigluSpec)
@@ -27454,25 +27490,77 @@ def codegen.rows.plan.validate_swiglu_spec
   then
     if facts.supports_pdl
     then
-      let requested ←
-        if spec.threads_per_block = 0#u32
-        then ok 128#u32
-        else ok spec.threads_per_block
-      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-        spec.row_width_hint 0#u32 false requested facts
+      let (sl, b) ←
+        match spec.layout with
+        | codegen.rows.plan.SwigluLayout.Apart =>
+          ok (codegen.rows.plan.SwigluLayout.Apart, false)
+        | codegen.rows.plan.SwigluLayout.Packed =>
+          ok (codegen.rows.plan.SwigluLayout.Packed, true)
+      if b
+      then
+        let b1 ←
+          codegen.rows.plan.SwigluSpec.is_mixed { spec with layout := sl }
+        if b1
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.MixedPackedSwiglu)
+        else
+          let requested ←
+            if spec.threads_per_block = 0#u32
+            then ok 128#u32
+            else ok spec.threads_per_block
+          let rid ←
+            codegen.rows.plan.SwigluSpec.out_dtype { spec with layout := sl }
+          codegen.rows.plan.derive_row_launch_plan rid spec.row_width_hint
+            0#u32 false requested facts
+      else
+        let requested ←
+          if spec.threads_per_block = 0#u32
+          then ok 128#u32
+          else ok spec.threads_per_block
+        let rid ←
+          codegen.rows.plan.SwigluSpec.out_dtype { spec with layout := sl }
+        codegen.rows.plan.derive_row_launch_plan rid spec.row_width_hint 0#u32
+          false requested facts
     else
       ok (core.result.Result.Err
         codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
   else
-    let requested ←
-      if spec.threads_per_block = 0#u32
-      then ok 128#u32
-      else ok spec.threads_per_block
-    codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint
-      0#u32 false requested facts
+    let (sl, b) ←
+      match spec.layout with
+      | codegen.rows.plan.SwigluLayout.Apart =>
+        ok (codegen.rows.plan.SwigluLayout.Apart, false)
+      | codegen.rows.plan.SwigluLayout.Packed =>
+        ok (codegen.rows.plan.SwigluLayout.Packed, true)
+    if b
+    then
+      let b1 ←
+        codegen.rows.plan.SwigluSpec.is_mixed { spec with layout := sl }
+      if b1
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.MixedPackedSwiglu)
+      else
+        let requested ←
+          if spec.threads_per_block = 0#u32
+          then ok 128#u32
+          else ok spec.threads_per_block
+        let rid ←
+          codegen.rows.plan.SwigluSpec.out_dtype { spec with layout := sl }
+        codegen.rows.plan.derive_row_launch_plan rid spec.row_width_hint 0#u32
+          false requested facts
+    else
+      let requested ←
+        if spec.threads_per_block = 0#u32
+        then ok 128#u32
+        else ok spec.threads_per_block
+      let rid ←
+        codegen.rows.plan.SwigluSpec.out_dtype { spec with layout := sl }
+      codegen.rows.plan.derive_row_launch_plan rid spec.row_width_hint 0#u32
+        false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_collapsed_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 695:0-714:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 721:0-740:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_collapsed_spec
   (spec : codegen.rows.plan.MhcCollapsedNormSpec)
@@ -27514,7 +27602,7 @@ def codegen.rows.plan.validate_mhc_collapsed_spec
           spec.row_width_hint 1#u32 false spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_stream_mix_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 717:0-733:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 743:0-759:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_stream_mix_spec
   (spec : codegen.rows.plan.MhcStreamMixSpec)
@@ -27564,7 +27652,7 @@ def codegen.rows.plan.validate_mhc_stream_mix_spec
           spec.row_width_hint 0#u32 false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_sinkhorn_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 736:0-762:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 762:0-788:1
     Visibility: public -/
 def codegen.rows.plan.validate_sinkhorn_spec
   (spec : codegen.rows.plan.SinkhornSpec)
@@ -27662,7 +27750,7 @@ def codegen.rows.plan.validate_sinkhorn_spec
                   spec.backward 1#u32 facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mixed_sources_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 765:0-798:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 791:0-824:1
     Visibility: public -/
 def codegen.rows.plan.validate_mixed_sources_spec
   (spec : codegen.rows.plan.MixedSourcesSpec)
@@ -27734,7 +27822,7 @@ def codegen.rows.plan.validate_mixed_sources_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_hw]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 800:0-821:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 826:0-847:1 -/
 def codegen.rows.plan.check_block_quant_hw
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -27764,7 +27852,7 @@ def codegen.rows.plan.check_block_quant_hw
           codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_config]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 823:0-847:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 849:0-873:1 -/
 def codegen.rows.plan.check_block_quant_config
   (spec : codegen.rows.plan.BlockQuantizeSpec) :
   Result (core.result.Result Unit codegen.rows.plan.RowSpecError)
@@ -27833,7 +27921,7 @@ def codegen.rows.plan.check_block_quant_config
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_threads]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 849:0-876:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 875:0-902:1 -/
 def codegen.rows.plan.validate_block_quant_threads
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -27873,7 +27961,7 @@ def codegen.rows.plan.validate_block_quant_threads
     | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 879:0-890:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 905:0-916:1
     Visibility: public -/
 def codegen.rows.plan.validate_block_quant_spec
   (spec : codegen.rows.plan.BlockQuantizeSpec)
@@ -27891,7 +27979,7 @@ def codegen.rows.plan.validate_block_quant_spec
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_workspace_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 895:0-967:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 921:0-993:1 -/
 def codegen.rows.plan.validate_topk_workspace_plan
   (top_k : Std.U32) (needs_chosen_table : Bool) (uses_pdl : Bool)
   (requested_threads : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28192,7 +28280,7 @@ def codegen.rows.plan.validate_topk_workspace_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_router_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 970:0-975:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 996:0-1001:1
     Visibility: public -/
 def codegen.rows.plan.validate_router_spec
   (spec : codegen.rows.plan.RouterSpec)
@@ -28204,7 +28292,7 @@ def codegen.rows.plan.validate_router_spec
     spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_gather_row_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 979:0-1042:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1005:0-1068:1
     Visibility: public -/
 def codegen.rows.plan.validate_gather_row_spec
   (spec : codegen.rows.plan.GatherRowSpec)
@@ -28581,13 +28669,13 @@ def codegen.rows.plan.validate_gather_row_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::ROW_CHAIN_MAX_ABI_PARAMS]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1045:0-1045:46
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1071:0-1071:46
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS : Std.U32 := 255#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_chain_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1154:0-1210:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1180:0-1236:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_chain_spec
   (spec : codegen.rows.plan.RowChainSpec)
@@ -28796,7 +28884,7 @@ def codegen.rows.plan.validate_row_chain_spec
                 staged_rows false spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_radix_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1213:0-1259:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1239:0-1285:1 -/
 def codegen.rows.plan.validate_topk_radix_plan
   (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28932,7 +29020,7 @@ def codegen.rows.plan.validate_topk_radix_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_top_k_mask_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1264:0-1273:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1290:0-1299:1
     Visibility: public -/
 def codegen.rows.plan.validate_top_k_mask_spec
   (spec : codegen.rows.plan.TopKMaskSpec)
@@ -28954,7 +29042,7 @@ def codegen.rows.plan.validate_top_k_mask_spec
         spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1276:0-1316:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1302:0-1342:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)
