@@ -3752,7 +3752,6 @@ private theorem plan_decode_forward_spec
     apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
     · split
       · step as ⟨g, _⟩
-        all_goals trivial
       · exact (WP.spec_ok _).mpr trivial
     intro groups _
     step as ⟨grid_x, _⟩
