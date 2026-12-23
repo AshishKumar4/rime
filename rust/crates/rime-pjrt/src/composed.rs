@@ -184,6 +184,59 @@ impl Maker<'_> {
     }
 }
 
+impl Maker<'_> {
+    /// Has `result` be the floats `value` with no more bits than so many for the `exponent` and the `mantissa`, as XLA has
+    /// them (`EmitReducePrecisionIR` in its `elemental_ir_emitter.cc`): what is too large for them is infinite, and what is
+    /// too small to be normal is zero. Whether they are floats that have either.
+    pub(crate) fn cut(&mut self, value: Value, (exponent, mantissa): (u32, u32), result: Value) -> bool {
+        let Shape { element, dims } = self.shape(value);
+        let Some((own_exponent, own_mantissa)) = element.fields() else {
+            return false;
+        };
+        if exponent >= own_exponent && mantissa >= own_mantissa {
+            // JAX says so of what is kept for the way back, for compilers that calculate with more bits than a type has.
+            self.becomes(value, result);
+            return true;
+        }
+        // What is cut rounds to infinities, of a type this crate calculates with.
+        let Some(integer) = unsigned(element).filter(|_| exponent > 0 && element.has_infinities()) else {
+            return false;
+        };
+        let bits = self.bits(value, integer);
+        let sign = self.by(Binary::And, bits, 1i64 << (element.width() - 1));
+        let size = self.binary(Binary::Xor, bits, sign);
+        let infinite = ((1i64 << own_exponent) - 1) << own_mantissa;
+        let mut cut = size;
+        if mantissa < own_mantissa {
+            // To the nearest, and of two that are as near to the even one.
+            let left = own_mantissa - mantissa;
+            let last = self.by(Binary::ShiftRightLogical, size, left.into());
+            let last = self.by(Binary::And, last, 1);
+            cut = self.by(Binary::Add, size, (1 << (left - 1)) - 1);
+            cut = self.binary(Binary::Add, cut, last);
+            cut = self.by(Binary::And, cut, infinite | ((1 << own_mantissa) - (1 << left)));
+        }
+        if exponent < own_exponent {
+            let (middle, reach) = ((1i64 << (own_exponent - 1)) - 1, (1i64 << (exponent - 1)) - 1);
+            let least = self.all(integer, &dims, (middle - reach + 1) << own_mantissa);
+            let end = self.all(integer, &dims, (middle + reach + 1) << own_mantissa);
+            let (none, infinite) = (self.all(integer, &dims, 0), self.all(integer, &dims, infinite));
+            let is_small = self.compare(Compare::Lt, cut, least);
+            let is_large = self.compare(Compare::Ge, cut, end);
+            cut = self.select(is_small, none, cut);
+            cut = self.select(is_large, infinite, cut);
+        }
+        // What is no number stays as it is, however few bits are left (`transformation_helpers.h` in XLA's mhlo).
+        let most = self.all(integer, &dims, infinite);
+        let is_none = self.compare(Compare::Gt, size, most);
+        cut = self.select(is_none, size, cut);
+        let cut = self.binary(Binary::Or, cut, sign);
+        let cut = self.bits(cut, element);
+        self.becomes(cut, result);
+        true
+    }
+}
+
 // --- random bits --------------------------------------------------------------------------------
 
 /// How random bits are made of a key and a counter.
@@ -475,6 +528,52 @@ impl Maker<'_> {
         operands.extend(inits);
         let over = (dims.len()..dims.len() + moving.len()).collect();
         self.nodes.push(Node { op: Op::Reduce { dims: over, body }, operands, results: results.to_vec(), captures: Vec::new() });
+    }
+}
+
+impl Maker<'_> {
+    /// Has `result`, a tensor like `x`, be `init` and what is in `source` for each window of `x`, combined by `by` where the
+    /// window's element is that comes before all others: of two that follow each other, the first stays if `keeps` is true.
+    pub(crate) fn select_and_scatter(
+        &mut self,
+        [x, source, init]: [Value; 3],
+        windows: &Windows,
+        (keeps, by): (Compare, Binary),
+        result: Value,
+    ) {
+        let Shape { element, dims } = self.shape(x);
+        let (counts, moving) = (self.shape(source).dims, windows.moving());
+        let count: u64 = dims.iter().product();
+        let places = self.iota(Element::S64, &[count], 0);
+        let places = self.reshape(places, &dims);
+        // What is around the elements is at no place.
+        let [zero, nowhere] = [self.all(element, &[], 0), self.all(Element::S64, &[], -1)];
+        let [x, places] = [(x, zero), (places, nowhere)].map(|(of, with)| {
+            let padded = self.padded(of, with, windows);
+            self.windows(padded, windows, &moving, &counts)
+        });
+        let args = [element, Element::S64, element, Element::S64].map(|element| self.value(element, &[]));
+        let [kept, at, next, next_at] = args;
+        let mut inside = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
+        let none = inside.all(Element::S64, &[], 0);
+        let is_any = inside.compare(Compare::Ge, at, none);
+        let is_last = inside.compare(Compare::Lt, next_at, none);
+        let stays = inside.compare(keeps, kept, next);
+        let stays = inside.binary(Binary::Or, stays, is_last);
+        let stays = inside.binary(Binary::And, stays, is_any);
+        let results = [inside.select(stays, kept, next), inside.select(stays, at, next_at)];
+        let nodes = inside.nodes;
+        self.bodies.push(Body { args: args.to_vec(), nodes, results: results.to_vec() });
+        let found = [self.value(element, &counts), self.value(Element::S64, &counts)];
+        let over = (dims.len()..dims.len() + moving.len()).collect();
+        let op = Op::Reduce { dims: over, body: self.bodies.len() - 1 };
+        self.nodes.push(Node { op, operands: vec![x, places, zero, nowhere], results: found.to_vec(), captures: Vec::new() });
+        let given: u64 = counts.iter().product();
+        let (starts, updates) = (self.reshape(found[1], &[given, 1]), self.reshape(source, &[given]));
+        let into = self.spread(init, &[count]);
+        let to = vec![Along { start: Some(0), at: None, size: 1 }];
+        let sums = self.like(Op::Scatter(Scatter { to, starts: vec![Some(0), None], by: Some(by) }), &[into, starts, updates]);
+        self.becomes(sums, result);
     }
 }
 
