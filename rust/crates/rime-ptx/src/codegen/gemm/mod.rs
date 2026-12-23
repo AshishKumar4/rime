@@ -7607,9 +7607,9 @@ mod tests {
             b.output(scaled, Dtype::Bf16).unwrap();
             b.finish().unwrap()
         };
-        // Two groups deep enough that the ring's loop copies the steps past its first stages. (A packed depth whose
-        // steps the prologue holds whole trips the needed-waits audit at a CTA's next tile: row 19773.)
-        for (groups, k, offsets) in [(2u32, 1024u32, vec![0u32, 10, 24])] {
+        // Two groups at a shallow depth, and one group deep enough that the ring's loop copies the steps past
+        // its first stages.
+        for (groups, k, offsets) in [(2u32, 256u32, vec![0u32, 10, 24]), (1, 1024, vec![0, 24])] {
             let packing = Packing { group: 256, words: 16, planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None] };
             let (m_out, n) = (24u32, 16u32);
             let a: Vec<f32> = (0..(m_out * k) as usize)
@@ -7635,7 +7635,6 @@ mod tests {
             let offsets: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
             let sm80 = sm80_2cta;
             for format in ["e4m3", "ternary", "nvfp4"] {
-                eprintln!("FORMAT {format} k={k} groups={groups}");
                 let (stored, program) = match format {
                     "e4m3" => (Stored::Elements(MmaDType::F8E4M3), &read),
                     "ternary" => (Stored::Packed(packing), &ternary),
@@ -7662,8 +7661,15 @@ mod tests {
                     },
                     sm80,
                     GroupedCall { hooks: Hooks { b: Some(Read { stored, program }), ..Hooks::default() }, ..GroupedCall::default() },
-                )
-                .unwrap();
+                );
+                // A packed W pins K, which the mma.sync ring declines until it carries a CTA's next tile (row 19773).
+                let kernel = match (format, kernel) {
+                    ("e4m3", kernel) => kernel.unwrap(),
+                    (_, declined) => {
+                        assert!(matches!(declined, Err(EmitError::Plan(GemmPlanError::ProgramUnfit))), "sm80 {format}");
+                        continue;
+                    }
+                };
                 let grid_x = match kernel.formal_abi.grid_rules[0] {
                     GridDimRule::Fixed(count) => count,
                     _ => 1,
