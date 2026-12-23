@@ -8207,12 +8207,15 @@ mod tests {
                 ("p_sfa", ParamVal::Buf(4)),
                 ("p_sfb", ParamVal::Buf(5)),
             ];
-            // Blackwell loads A's rows and each matrix's by TMA, A `[M, K]` and the matrices `[G * N, K]`.
-            for (name, (buf, rows), tma) in [("tmap_a", (0, m_out), 0), ("tmap_w", (1, groups * n), 1)] {
-                if let Some(expected) = kernel.formal_abi.tma_expectations.get(tma) {
-                    let (box_cols, box_rows) = (expected.box_dim[0], expected.box_dim[1]);
-                    params.push((name, ParamVal::Tma2d { buf, rows, cols: k, box_rows, box_cols, elem_bytes: 1 }));
-                }
+            // Hopper and Blackwell load A's rows by TMA (`[M, K]`) and each matrix's by its group (`[G, N, K]`).
+            if let [a_map, w_map, ..] = kernel.formal_abi.tma_expectations[..] {
+                let boxed = |expected: crate::codegen::abi::FormalTmaExpectation| (expected.box_dim[0], expected.box_dim[1]);
+                let ((a_cols, a_rows), (w_cols, w_rows)) = (boxed(a_map), boxed(w_map));
+                params.push(("tmap_a", ParamVal::Tma2d { buf: 0, rows: m_out, cols: k, box_rows: a_rows, box_cols: a_cols, elem_bytes: 1 }));
+                params.push((
+                    "tmap_w",
+                    ParamVal::Tma3d { buf: 1, batches: groups, rows: n, cols: k, box_rows: w_rows, box_cols: w_cols, elem_bytes: 1 },
+                ));
             }
             let res = run_ptx_grid(
                 &kernel.ptx_text,
@@ -8223,7 +8226,6 @@ mod tests {
                 vec![a.clone(), w.clone(), offsets, f32_bytes(&vec![999.0; (m_out * n) as usize]), f32_bytes(&sfa), f32_bytes(&sfb)],
             );
             let out = read_f32s(&res.buffers[3]);
-            eprintln!("DBG {target_sm:?} grid {grid_x} threads {} smem {} rules {:?} col0 {:?}", kernel.threads_per_block, kernel.smem_bytes, kernel.formal_abi.grid_rules, (0..m_out as usize).map(|r| out[r * n as usize]).collect::<Vec<_>>());
             for r in 0..m_out as usize {
                 let g = usize::from(r >= 10);
                 for c in 0..n as usize {
