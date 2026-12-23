@@ -2872,7 +2872,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             page_size: 16,
             mask: AttentionMask::SlidingWindow { window_size: 4096 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: pdl,
@@ -2890,7 +2890,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
         })
         .unwrap();
         check_clean_cubin(
-            "attn_s4_decode_split_paged_sink_cap",
+            "attn_s4_decode_split_paged_cap",
             &sp,
             sm,
             &sp.module.kernels[0].name,
@@ -2935,6 +2935,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..base_req
             },
         })
@@ -2986,6 +2987,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..base_req
             },
         })
@@ -3045,7 +3047,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             page_size: 16,
             mask: AttentionMask::Causal,
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: true,
@@ -3080,6 +3082,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 seq_kv: 128,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 ..mla576_req
             },
         })
@@ -3463,21 +3466,28 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
-                    has_state_out: true,
-                    ..conv_base
-                }))
-            .unwrap();
-            check_clean_cubin(
-                &format!("rec_s4_conv1d_bwd_w{w}_silu_dsin_dsout_2560"),
-                &cb,
-                sm,
-                &cb.module.kernels[0].name,
-                ptxas,
-                &scratch,
-                &mut report,
-            );
+            let cb_spec = DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                has_state_out: true,
+                ..conv_base
+            });
+            let cb = emit_depthwise_conv1d_bwd_ptx(cb_spec.clone()).unwrap();
+            let cb_sums = rime_ptx::codegen::recurrence::conv1d::emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
+                cb_spec,
+                rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(sm).unwrap(),
+            )
+                .unwrap();
+            for (label, kernel) in [("walk", &cb), ("sums", &cb_sums)] {
+                check_clean_cubin(
+                    &format!("rec_s4_conv1d_bwd_{label}_w{w}_silu_dsin_dsout_2560"),
+                    kernel,
+                    sm,
+                    &kernel.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
 
         // Theme #8: Forked/checkpointed state-pool decode (`LDG.E.128`), chunked GDN/KDA/SSD

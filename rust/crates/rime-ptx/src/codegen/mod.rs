@@ -21,6 +21,7 @@ pub mod recurrence;
 pub mod reduction;
 pub mod rows;
 pub mod semantics;
+mod sync_check;
 pub mod tma;
 
 /// Emits murmur3's 32-bit finaliser of `word` in place (Dew's `dew._hashing.fmix32`), through `scratch`: every bit of the
