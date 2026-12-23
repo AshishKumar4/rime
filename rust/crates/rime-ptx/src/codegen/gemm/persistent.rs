@@ -1595,11 +1595,11 @@ fn build_stage4_mma_sync(
     // copies, element by element, through their programs (`staging::emit_read_fragment`).
     let a_raw_bytes =
         a_read.map_or(0, |read| raw_slot_bytes(read.stored.raw(), req.dtype, plan.tile_m, plan.tile_k).unwrap_or(0));
-    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (0, a_bytes + b_bytes)));
+    let a_tile = a_read.map(|read| ReadTile::of(read.stored, req.dtype, (plan.tile_m, plan.tile_k), (0, a_bytes + b_bytes)));
     let b_tile = b_read
-        .map(|read| ReadTile::of(read.stored, req.dtype, plan.tile_k, (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
-    let a_read_rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-    let b_read_rows = if is_swiglu {
+        .map(|read| ReadTile::of(read.stored, req.dtype, (plan.tile_n, plan.tile_k), (a_bytes, a_bytes + b_bytes + a_raw_bytes)));
+    let a_row_src = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
+    let b_row_src = if is_swiglu {
         TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
     } else {
         TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
@@ -1640,44 +1640,27 @@ fn build_stage4_mma_sync(
                             let sub_off = inner * k_sub_stride_bytes;
                             let a_blk_off = atom * a_swz_atom_bytes;
                             let b_blk_off = atom * b_swz_atom_bytes;
-                            if let (Some(read), Some(tile)) = (a_read, a_tile) {
-                                body.push(format!("mad.lo.u32 %r_fr_first, %r_wmi, {warp_m}, {};", mi * 16));
-                                emit_read_fragment(
-                                    body, read, tile, req.dtype, Fragment::A, (sbase, "%r_fr_first"), ks * mk,
-                                    ("%r_K", "%r_kcoord"), a_read_rows, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
-                                    &format!("A{ks}_{mi}_{ni}"),
-                                );
-                            } else {
-                                let a_in_atom = mi * 16 * atom_bytes + sub_off;
-                                body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
-                                if a_in_atom > 0 {
-                                    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
-                                }
-                                emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
-                                if a_blk_off > 0 {
-                                    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
-                                }
-                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
-                                body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
+                            let a_in_atom = mi * 16 * atom_bytes + sub_off;
+                            body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
+                            if a_in_atom > 0 {
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
                             }
-                            if let (Some(read), Some(tile)) = (b_read, b_tile) {
-                                body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
-                                emit_read_fragment(
-                                    body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
-                                    ("%r_K", "%r_kcoord"), b_read_rows, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
-                                );
-                            } else {
-                                let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                                body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                                if b_in_atom > 0 {
-                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                                }
-                                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                                let b_base_off = a_bytes + b_blk_off;
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                            emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
+                            if a_blk_off > 0 {
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
                             }
+                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
+                            body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
+                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
+                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                            if b_in_atom > 0 {
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                            }
+                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
+                            let b_base_off = a_bytes + b_blk_off;
+                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             body.push(req.dtype.mma_sync_instruction(
                                 "{%f_p0,%f_p1,%f_p2,%f_p3}",
                                 "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
@@ -1771,17 +1754,26 @@ fn build_stage4_mma_sync(
                                 &format!("sa_{ks}_{mi}"),
                             );
                         }
-                        let a_in_atom = mi * 16 * atom_bytes + sub_off;
-                        body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
-                        if a_in_atom > 0 {
-                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+                        if let (Some(read), Some(tile)) = (a_read, a_tile) {
+                            body.push(format!("mad.lo.u32 %r_fr_first, %r_wmi, {warp_m}, {};", mi * 16));
+                            emit_read_fragment(
+                                body, read, tile, req.dtype, Fragment::A, (sbase, "%r_fr_first"), ks * mk,
+                                ("%r_K", "%r_kcoord"), a_row_src, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
+                                &format!("A{ks}_{mi}"),
+                            );
+                        } else {
+                            let a_in_atom = mi * 16 * atom_bytes + sub_off;
+                            body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
+                            if a_in_atom > 0 {
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+                            }
+                            emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
+                            if a_blk_off > 0 {
+                                body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
+                            }
+                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
+                            body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
                         }
-                        emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
-                        if a_blk_off > 0 {
-                            body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
-                        }
-                        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
-                        body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
                         for ni in 0..n_atoms {
                             if is_block_scaled_in {
                                 // PTX §9.7.16.3 Figure 47 (`threadB = 0`): lane `4 * n` (quad `n`).
@@ -1815,16 +1807,24 @@ fn build_stage4_mma_sync(
                                     &format!("sb_{ks}_{mi}_{ni}"),
                                 );
                             }
-                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in_atom > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                            if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                                body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
+                                emit_read_fragment(
+                                    body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
+                                    ("%r_K", "%r_kcoord"), b_row_src, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
+                                );
+                            } else {
+                                let b_in_atom = ni * 8 * atom_bytes + sub_off;
+                                body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                                if b_in_atom > 0 {
+                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                                }
+                                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
+                                let b_base_off = a_bytes + b_blk_off;
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             }
-                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                            let b_base_off = a_bytes + b_blk_off;
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             let fbase = (mi * n_atoms + ni) * 4;
                             let d_reg = format!("{{%f{fbase},%f{},%f{},%f{}}}", fbase + 1, fbase + 2, fbase + 3);
                             if is_mxfp8 {
@@ -1890,13 +1890,12 @@ fn build_stage4_mma_sync(
             |body, pk, psbase, _pbar, itag| {
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
                 body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
-                let a_rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
                 // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
                 if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
                     emit_issue_read_tile(
                         body, read.stored, tile, (plan.tile_m, plan.tile_k), plan.threads_per_block, psbase,
-                        "%rd_a", ("%r_K", "%r_kcoord"), a_rows, &format!("MA_{itag}"),
+                        "%rd_a", ("%r_K", "%r_kcoord"), a_row_src, &format!("MA_{itag}"),
                     );
                 } else {
                     emit_stage_rowmajor_tile_to_smem(
@@ -1910,23 +1909,11 @@ fn build_stage4_mma_sync(
                         "%rd_a",
                         "%r_kbytes",
                         "%r_koff",
-                        a_rows,
+                        a_row_src,
                         false,
                         &format!("MA_{itag}"),
                     );
                 }
-                let b_row_src = if is_swiglu {
-                    TileRowSource::SwigluHalves {
-                        base_out_col: "%r_bcol",
-                        ldo: "%r_ldo",
-                        warp_n,
-                    }
-                } else {
-                    TileRowSource::Direct {
-                        base_row: "%r_bcol",
-                        row_lim: "%r_N",
-                    }
-                };
                 if spec.b_kn {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
                     emit_stage_kn_b_tile_to_smem(

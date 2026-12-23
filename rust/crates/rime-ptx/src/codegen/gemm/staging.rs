@@ -17,7 +17,7 @@
 use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read, Role, Stored, element_type};
 use crate::codegen::hooks::emit::{defect, emit_load, emit_load_in};
-use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
+use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes, raw_slot_bytes};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
@@ -763,10 +763,15 @@ pub(crate) struct ReadTile {
 impl ReadTile {
     /// Where `read`'s tile of `(rows, tile_k)` lies in a stage whose placed tile starts at `placed` bytes, its raw slot
     /// at `slot`: in its placed tile's place where its rows fit there, else in the slot (`plan::raw_slot_bytes`).
-    pub(crate) fn of(read: Stored, placed_dtype: MmaDType, tile_k: u32, (placed, slot): (u32, u32)) -> Self {
+    pub(crate) fn of(
+        read: Stored,
+        placed_dtype: MmaDType,
+        (rows, tile_k): (u32, u32),
+        (placed, slot): (u32, u32),
+    ) -> Self {
         let row_bytes = read.raw().row_bytes(tile_k).unwrap_or(0);
-        // In its placed tile's place where it fits there, else in its raw slot (`plan::raw_slot_bytes`).
-        let raw = if row_bytes <= tile_k * element_bytes(placed_dtype) { placed } else { slot };
+        // In its placed tile's place where it fits there, else in its raw slot: the planner's one rule.
+        let raw = if matches!(raw_slot_bytes(read.raw(), placed_dtype, rows, tile_k), Ok(0)) { placed } else { slot };
         Self { raw, row_bytes }
     }
 }
@@ -788,36 +793,100 @@ pub(crate) fn emit_issue_read_tile(
     tag: &str,
 ) {
     // The row's bytes as it lies (`%r_sg_rstride`) and the step's first byte within it (`%r_sg_rfirst`).
-    let (dtype, cols) = match stored {
+    match stored {
         Stored::Elements(dtype) => {
             let bytes = element_bytes(dtype);
             body.push(format!("mul.lo.u32 %r_sg_rstride, {k}, {bytes};"));
             body.push(format!("mul.lo.u32 %r_sg_rfirst, {k0}, {bytes};"));
-            (dtype, tile_k)
+            crate::codegen::gemm::epilogue::emit_stage_rowmajor_tile_to_smem(
+                body,
+                dtype,
+                rows,
+                tile_k,
+                threads,
+                sbase,
+                tile.raw,
+                base,
+                "%r_sg_rstride",
+                "%r_sg_rfirst",
+                row_src,
+                false,
+                tag,
+            );
         }
         Stored::Packed(packing) => {
-            body.push(format!("div.u32 %r_sg_rstride, {k}, {};", packing.group));
-            body.push(format!("mul.lo.u32 %r_sg_rstride, %r_sg_rstride, {};", 4 * packing.words));
-            body.push(format!("div.u32 %r_sg_rfirst, {k0}, {};", packing.group));
-            body.push(format!("mul.lo.u32 %r_sg_rfirst, %r_sg_rfirst, {};", 4 * packing.words));
-            (MmaDType::Tf32, tile.row_bytes / 4)
+            packing.emit_bytes_of(body, k, "%r_sg_rstride");
+            packing.emit_bytes_of(body, k0, "%r_sg_rfirst");
+            emit_copy_packed_rows(body, rows, tile.row_bytes, threads, (sbase, tile.raw), base, row_src, tag);
+        }
+    }
+}
+
+/// The copy of `rows` packed rows of `row_bytes` bytes each (a step's words, from its first group's on: the row's
+/// `%r_sg_rfirst` byte on, rows `%r_sg_rstride` bytes apart) from `base` to `raw` bytes past `sbase`: by 16-byte
+/// `cp.async` where every piece starts at a multiple of 16 bytes (rows a whole number of pieces long, and the operand,
+/// its stride and the step's first byte on such a multiple), else word by word; each piece zero past its row's words
+/// or where the operand has no such row (`row_src`), so a piece never spans two rows.
+#[allow(clippy::too_many_arguments)]
+fn emit_copy_packed_rows(
+    body: &mut Vec<String>,
+    rows: u32,
+    row_bytes: u32,
+    threads: u32,
+    (sbase, raw): (&str, u32),
+    base: &str,
+    row_src: TileRowSource<'_>,
+    tag: &str,
+) {
+    let pieces = |body: &mut Vec<String>, piece: u32| {
+        let total = rows * row_bytes;
+        let per = threads * piece;
+        for v in 0..total.div_ceil(per) {
+            body.push(format!("mad.lo.u32 %r_off, %r_tid, {piece}, {};", v * per));
+            body.push(format!("setp.lt.u32 %p_v, %r_off, {total};"));
+            body.push(format!("@!%p_v bra L_PK{piece}_{tag}_{v};"));
+            body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
+            body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
+            body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+            if raw > 0 {
+                body.push(format!("add.u32 %r_dst, %r_dst, {raw};"));
+            }
+            body.push("add.u32 %r_lc, %r_lc, %r_sg_rfirst;".into());
+            body.push("setp.lt.u32 %p_k_in, %r_lc, %r_sg_rstride;".into());
+            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_PK{piece}R_{tag}_{v}"));
+            body.push("sub.u32 %r_remk, %r_sg_rstride, %r_lc;".into());
+            body.push(format!("min.u32 %r_remk, %r_remk, {piece};"));
+            body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
+            body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_sg_rstride;".into());
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            body.push(format!("add.u64 %rd_ep_ptr, {base}, %rd_ep_off;"));
+            if piece == 16 {
+                body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
+            } else {
+                body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+                body.push("mov.u32 %r_sg_tmp, 0;".into());
+                body.push("@%p_v ld.global.u32 %r_sg_tmp, [%rd_ep_ptr];".into());
+                body.push("st.shared.u32 [%r_dst], %r_sg_tmp;".into());
+            }
+            body.push(format!("L_PK{piece}_{tag}_{v}:"));
         }
     };
-    crate::codegen::gemm::epilogue::emit_stage_rowmajor_tile_to_smem(
-        body,
-        dtype,
-        rows,
-        cols,
-        threads,
-        sbase,
-        tile.raw,
-        base,
-        "%r_sg_rstride",
-        "%r_sg_rfirst",
-        row_src,
-        false,
-        tag,
-    );
+    if row_bytes.is_multiple_of(16) {
+        body.push(format!("cvt.u32.u64 %r_remk, {base};"));
+        body.push("or.b32 %r_remk, %r_remk, %r_sg_rstride;".into());
+        body.push("or.b32 %r_remk, %r_remk, %r_sg_rfirst;".into());
+        body.push("and.b32 %r_remk, %r_remk, 15;".into());
+        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+        body.push(format!("@%p_v bra L_PKW_{tag};"));
+        pieces(body, 16);
+        body.push(format!("bra L_PKD_{tag};"));
+        body.push(format!("L_PKW_{tag}:"));
+        pieces(body, 4);
+        body.push(format!("L_PKD_{tag}:"));
+    } else {
+        pieces(body, 4);
+    }
 }
 
 /// Which operand of `mma.sync` a fragment is of (`emit_read_fragment`).
@@ -1272,12 +1341,9 @@ impl<'a> Staging<'a> {
         for (rows, _) in &self.operands {
             if let Some(StagedRead { stored: Stored::Packed(packing), .. }) = rows.read {
                 // A packed operand's rows: each `group` depths `words` words, a step's from its first group's on.
-                let group_bytes = 4 * packing.words;
-                body.push(format!("mul.lo.u32 %r_sg_rstride, {}, {group_bytes};", self.k));
-                body.push(format!("div.u32 %r_sg_rstride, %r_sg_rstride, {};", packing.group));
+                packing.emit_bytes_of(body, self.k, "%r_sg_rstride");
                 body.push(format!("mul.lo.u32 %r_sg_rfirst, {step}, {};", self.tile_k));
-                body.push(format!("div.u32 %r_sg_rfirst, %r_sg_rfirst, {};", packing.group));
-                body.push(format!("mul.lo.u32 %r_sg_rfirst, %r_sg_rfirst, {group_bytes};"));
+                packing.emit_bytes_of(body, "%r_sg_rfirst", "%r_sg_rfirst");
             } else if let Some(StagedRead { stored: Stored::Elements(stored), .. }) = rows.read {
                 // Strides and first bytes of rows lying as their own type, for this operand alone.
                 let bytes = element_bytes(stored);

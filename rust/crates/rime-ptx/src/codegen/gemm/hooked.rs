@@ -123,6 +123,14 @@ pub struct Packing {
 }
 
 impl Packing {
+    /// `dst` (a `.u32`), the bytes of a packed row the depths in `depth` start at or span: their whole groups'
+    /// words, the depths divided by the group first so that no product of K overflows. The one statement of a
+    /// packed row's strides and first bytes every kernel's copies read.
+    pub(crate) fn emit_bytes_of(&self, body: &mut Vec<String>, depth: &str, dst: &str) {
+        body.push(format!("div.u32 {dst}, {depth}, {};", self.group));
+        body.push(format!("mul.lo.u32 {dst}, {dst}, {};", 4 * self.words));
+    }
+
     /// Its streams, in their lanes' order.
     pub fn planes(&self) -> impl Iterator<Item = Plane> + '_ {
         self.planes.iter().flatten().copied()
@@ -347,10 +355,7 @@ impl Read<'_> {
                 body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
             }
             // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
-            Stored::Packed(packing) => {
-                body.push(format!("div.u32 {dst}, {k}, {};", packing.group));
-                body.push(format!("mul.lo.u32 {dst}, {dst}, {};", 4 * packing.words));
-            }
+            Stored::Packed(packing) => packing.emit_bytes_of(body, k, dst),
         }
     }
 
