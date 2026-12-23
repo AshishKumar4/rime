@@ -5632,7 +5632,7 @@ mod tests {
             has_write_gate: false,
             readout: crate::codegen::recurrence::step::StagedReadout::After,
             has_own: false,
-            gate_activation: crate::codegen::recurrence::step::GateActivation::Silu,
+            gate_activation: crate::codegen::rows::plan::GateActivation::Silu,
             norm_rounded: false,
         };
         assert_planned_matches_emitted(
