@@ -3032,7 +3032,11 @@ pub(super) fn build_attention_delta_kernel(
                 emit_store_8_elems_swizzled(&mut body, spec.dtype, v_swz, rows, dv, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
             }
         }
-        body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
+        // The tensor cores of Hopper and Blackwell read shared memory through the async proxy, after these stores.
+        if matches!(dp_family, DpFamily::Tcgen05 { .. } | DpFamily::Wgmma) {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push("bar.sync 0;".into());
         if j == 0 && blackwell {
             body.extend([
                 "tcgen05.fence::after_thread_sync;".into(),
