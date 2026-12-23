@@ -227,55 +227,74 @@ for dir in "$lean"/Generated/*/; do
   dir=${dir%/}
   [ -f "$dir/charon-args" ] || retire "$dir"
 done
+# extraction MODULE CRATE DIGEST: Aeneas's extraction of the crate from the .llbc Charon staged, in the module's staged
+# directory and kept under the digest of all it is made of.
+extraction() {
+  from=$staged/$1
+  mkdir "$from"
+  if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
+      -warnings-as-errors -no-progress-bar -dest "$from" "$staged/$1.llbc" 2>&1); then
+    echo "$said" >&2
+    return 1
+  fi
+  if [ "$(made_of "$1" "$2")" != "$3" ]; then
+    echo "aeneas_lean.sh: $2 changed while it was extracted: run this again" >&2
+    return 1
+  fi
+  (cd "$from" && sha256sum ./*.lean > SHA256SUMS)
+  # Kept whole under its name at once; another run's stays where it is whole too.
+  making=$(mktemp -d "$extracted/.making.XXXXXX")
+  kept_as=$extracted/$arch-$aeneas_rev-$3
+  cp "$from"/*.lean "$from/SHA256SUMS" "$making/"
+  chmod 755 "$making"
+  if ! mv -T "$making" "$kept_as" 2>/dev/null; then
+    whole "$kept_as" || { rm -rf "$kept_as"; mv -T "$making" "$kept_as" 2>/dev/null || true; }
+    rm -rf "$making"
+  fi
+}
+# made_of MODULE CRATE: the digest of all the extraction is made of: the crate's build and the settings Cargo has here,
+# its chain, the float patch, this script, which names each revision's release and the arguments, and the revision, which
+# lakefile.toml pins.
+made_of() {
+  (cd "$root" && python3 tools/rust_inputs.py crate-digest "$2" "rust/lean/Generated/$1/charon-args" \
+    rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
+}
+# Charon builds one crate after another, in the one Cargo target; Aeneas, nearly all of the time, extracts them side by
+# side.
+extracting=
 for chain in "$lean"/Generated/*/charon-args; do
   [ -f "$chain" ] || continue
-  dir=$(dirname "$chain")
-  module=$(basename "$dir")
+  module=$(basename "$(dirname "$chain")")
   crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
-  name=$(echo "$crate" | tr - _)
-  # All the extraction is made of: the crate's build and the settings Cargo has here, its chain, the float patch, this
-  # script, which names each revision's release and the arguments, and the revision, which lakefile.toml pins.
-  made_of() {
-    (cd "$root" && python3 tools/rust_inputs.py crate-digest "$crate" "rust/lean/Generated/$module/charon-args" \
-      rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
-  }
-  digest=$(made_of)
-  kept_as=$extracted/$arch-$aeneas_rev-$digest
+  digest=$(made_of "$module" "$crate")
   # Taken as a copy, which no other run changes, and only if whole: a template missing of a cache cut short would have
   # its models retired.
   from=$staged/$module
   mkdir -p "$from"
-  cp "$kept_as"/* "$from/" 2>/dev/null || true
+  cp "$extracted/$arch-$aeneas_rev-$digest"/* "$from/" 2>/dev/null || true
   if ! whole "$from"; then
     rm -rf "$from"
     # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
     # `--cfg charon` turns on the crates' `#[cfg_attr(charon, charon::...)]` extraction attributes; Charon hands
     # it to rustc beside whatever flags the caller's Cargo takes (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, config).
     if ! said=$(cd "$root/rust/crates/$crate" && CARGO_TARGET_DIR="$home/charon-target" "$release/charon" cargo \
-        --preset=aeneas --rustc-arg=--cfg=charon $(grep -v '^$' "$chain") --dest-file "$staged/$name.llbc" 2>&1); then
+        --preset=aeneas --rustc-arg=--cfg=charon $(grep -v '^$' "$chain") --dest-file "$staged/$module.llbc" 2>&1); then
       echo "$said" >&2
       exit 1
     fi
-    mkdir "$from"
-    if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
-        -warnings-as-errors -no-progress-bar -dest "$from" "$staged/$name.llbc" 2>&1); then
-      echo "$said" >&2
-      exit 1
-    fi
-    if [ "$(made_of)" != "$digest" ]; then
-      echo "aeneas_lean.sh: $crate changed while it was extracted: run this again" >&2
-      exit 1
-    fi
-    (cd "$from" && sha256sum ./*.lean > SHA256SUMS)
-    # Kept whole under its name at once; another run's stays where it is whole too.
-    making=$(mktemp -d "$extracted/.making.XXXXXX")
-    cp "$from"/*.lean "$from/SHA256SUMS" "$making/"
-    chmod 755 "$making"
-    if ! mv -T "$making" "$kept_as" 2>/dev/null; then
-      whole "$kept_as" || { rm -rf "$kept_as"; mv -T "$making" "$kept_as" 2>/dev/null || true; }
-      rm -rf "$making"
-    fi
+    extraction "$module" "$crate" "$digest" &
+    extracting="$extracting $!"
   fi
+done
+failed=false
+for each in $extracting; do
+  wait "$each" || failed=true
+done
+if $failed; then exit 1; fi
+for chain in "$lean"/Generated/*/charon-args; do
+  [ -f "$chain" ] || continue
+  dir=$(dirname "$chain")
+  from=$staged/$(basename "$dir")
   accounted="charon-args"
   for made in "$from"/*.lean; do
     kept=$(basename "$made")
