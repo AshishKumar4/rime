@@ -154,15 +154,19 @@ pub(super) fn emit_turn_end(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
         "setp.ne.u32 %p_tk, %r_tid, 0;".into(),
         format!("@%p_tk bra L_TURNED_{tag};"),
     ]);
+    // What thread 0 hands on tells the CTA's threads (`slot`) before the release, which ends its turn.
     let back = spec.surface.rope_pullback.filter(|back| back.query);
     if spec.surface.deterministic {
-        body.extend(["add.u32 %r_tk_next, %r_rank, 1;".into(), "st.release.gpu.global.u32 [%rd_turn], %r_tk_next;".into()]);
+        body.push("add.u32 %r_tk_next, %r_rank, 1;".into());
+        if back.is_some() {
+            body.push(format!("st.shared.u32 [{slot}], %r_tk_next;"));
+        }
+        body.push("st.release.gpu.global.u32 [%rd_turn], %r_tk_next;".into());
     } else {
         body.extend(["atom.acq_rel.gpu.global.add.u32 %r_tk_s, [%rd_turn], 1;".into(), "add.u32 %r_tk_s, %r_tk_s, 1;".into()]);
-    }
-    if back.is_some() {
-        let handed = if spec.surface.deterministic { "%r_tk_next" } else { "%r_tk_s" };
-        body.push(format!("st.shared.u32 [{slot}], {handed};"));
+        if back.is_some() {
+            body.push(format!("st.shared.u32 [{slot}], %r_tk_s;"));
+        }
     }
     body.push(format!("L_TURNED_{tag}:"));
     let Some(back) = back else { return };
