@@ -5033,7 +5033,7 @@ private theorem ring_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
   step as ⟨b, _⟩
   cases b
   · simp only [Bool.false_eq_true, ↓reduceIte]
-    cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte] <;> step*
+    cases req.scale_mode <;> simp only [bind_ok] <;> step*
   · simp only [↓reduceIte]
     step*
 
