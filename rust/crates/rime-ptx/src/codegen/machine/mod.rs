@@ -877,7 +877,7 @@ impl<'a> Program<'a> {
             let Some(&rank) = compare.srcs.iter().find(|reg| *reg != seen) else {
                 return Err(format!("{}: (c) it compares the word with the CTA's rank", place()));
             };
-            let word = reg_of(&addr.base);
+            let (word, load_offset) = (reg_of(&addr.base), addr.offset);
             // (b) Of the rank and the turn's word, every definition back to the start: none reads the CTA's place.
             let mut slice = vec![false; self.n_regs];
             let mut todo = vec![rank, word];
@@ -912,8 +912,13 @@ impl<'a> Program<'a> {
                         };
                         let base = reg_of(&addr.base);
                         if base == word {
-                            if !defined_by(reg_of(src)).all(next) {
+                            // A value of no statement's (a constant) is no rank plus 1.
+                            let mut defs = defined_by(reg_of(src)).peekable();
+                            if defs.peek().is_none() || !defs.all(next) {
                                 return Err(format!("{}: (a) its release hands on the rank plus 1", place()));
+                            }
+                            if addr.offset != load_offset {
+                                return Err(format!("{}: (a) its release writes the word it waits on", place()));
                             }
                             if at > pc && release.is_none() {
                                 release = Some(at);
@@ -1544,8 +1549,9 @@ struct Warp {
     open: Vec<(u32, u64)>,
     /// The access last made by some statements, with the statement, time and epoch.
     recent: [(u32, u32, u32, Option<Access>); RECENT],
-    /// The lanes that waited for a turn ([`Program::turn_waits`]) and have not handed it on.
+    /// The lanes that waited for a turn ([`Program::turn_waits`]) and have not handed it on, and each one's word.
     turns: u32,
+    turn_at: [u64; 32],
 }
 
 /// Products of one warp that one `tcgen05.commit` will cover.
@@ -1633,6 +1639,7 @@ impl Warp {
             open: vec![(0, 0); pages],
             recent: [(0, 0, 0, None); RECENT],
             turns: 0,
+            turn_at: [0; 32],
         }
     }
 
@@ -4124,18 +4131,36 @@ impl<'a> Machine<'a> {
                     self.check_global_access(base_reg, from, 4, 4, false, false)?;
                 }
                 if self.program.turn_waits.contains(&(pc + 2)) {
-                    let held = &mut self.ctas[c].warps[w].turns;
-                    if *held & mask != 0 {
+                    let words: Vec<(usize, Val)> = lanes(mask).map(|lane| (lane, self.global_addr((c, w, lane), addr))).collect();
+                    let warp = &mut self.ctas[c].warps[w];
+                    if warp.turns & mask != 0 {
                         return Err("waits for a turn before it hands on the last".into());
                     }
-                    *held |= mask;
+                    for (lane, word) in words {
+                        if !word.is_known() {
+                            return Err("waits for a turn at a word it cannot name".into());
+                        }
+                        warp.turn_at[lane] = word.bits;
+                    }
+                    warp.turns |= mask;
                 }
                 self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
                 self.followers.same(warp, *dst, mask);
             }
-            PtxInst::StoreReleaseU32 { .. } => {
+            PtxInst::StoreReleaseU32 { addr, .. } => {
                 self.global_store((c, w), op, mask)?;
-                self.ctas[c].warps[w].turns &= !mask;
+                // A lane that holds a turn hands on that one, at the word it waited on.
+                let words: Vec<(usize, Val)> = lanes(mask).map(|lane| (lane, self.global_addr((c, w, lane), addr))).collect();
+                let warp = &mut self.ctas[c].warps[w];
+                for (lane, word) in words {
+                    if warp.turns & 1 << lane == 0 {
+                        continue;
+                    }
+                    if !word.is_known() || word.bits != warp.turn_at[lane] {
+                        return Err("hands on a turn other than the one it waited for".into());
+                    }
+                    warp.turns &= !(1 << lane);
+                }
             }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
