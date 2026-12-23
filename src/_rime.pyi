@@ -2850,6 +2850,10 @@ def codegen_emit_depthwise_conv1d_ptx(
     has_state_out: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    pieces: list[tuple[int, int, str]] | None = None,
+    has_valid: bool = False,
+    has_documents: bool = False,
+    norm_eps: float = 1e-6,
 ) -> GeneratedKernelDict: ...
 def codegen_derive_tma_2d(
     rows: int,

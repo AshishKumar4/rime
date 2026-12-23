@@ -3067,11 +3067,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 requested_chunk_size: 0,
                 requested_value_block: 0,
             };
-            let cf = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: conv_base,
-            })
+            let cf = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, conv_base))
             .unwrap();
             check_clean_cubin(
                 &format!("rec_s4_conv1d_fwd_w{w}_silu_state_2560"),
@@ -3083,15 +3079,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: RecurrencePlanRequest {
+            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec::whole(sm, ReductionIoDType::Bf16, RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
                     has_state_out: true,
                     ..conv_base
-                },
-            })
+                }))
             .unwrap();
             check_clean_cubin(
                 &format!("rec_s4_conv1d_bwd_w{w}_silu_dsin_dsout_2560"),

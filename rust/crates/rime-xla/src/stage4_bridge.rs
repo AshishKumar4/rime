@@ -437,6 +437,26 @@ impl<'a> AttrMap<'a> {
         }
     }
 
+    pub(crate) fn take_u32_list(&mut self, key: &str) -> Result<Option<Vec<u32>>, XlaError> {
+        match self.entries.remove(key) {
+            None => Ok(None),
+            Some(AttrValue::I64List(values)) => values
+                .iter()
+                .map(|v| {
+                    u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
+                        composite: self.composite.into(),
+                        detail: format!("attribute {key:?} value {v} out of u32 range"),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be an integer list"),
+            }),
+        }
+    }
+
     pub(crate) fn take_str(&mut self, key: &str) -> Result<Option<&'a str>, XlaError> {
         match self.entries.remove(key) {
             None => Ok(None),

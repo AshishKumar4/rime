@@ -12,6 +12,7 @@ use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::recurrence::step::{
     ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx_with_facts,
 };
+use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx_with_facts,
@@ -232,6 +233,29 @@ pub struct Stage4RecurrencePlan {
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
+    /// A conv forward's pieces, masks and norm, None for one plain piece of every channel.
+    pub conv: Option<ConvExtra>,
+}
+
+/// A conv forward's options past one plain piece of every channel (`DepthwiseConv1dSpec`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvExtra {
+    pub pieces: Vec<ConvPiece>,
+    pub has_valid: bool,
+    pub has_documents: bool,
+    pub norm_eps_bits: u32,
+}
+
+impl ConvExtra {
+    /// `spec`'s options.
+    fn of(spec: &DepthwiseConv1dSpec) -> Self {
+        Self {
+            pieces: spec.pieces.clone(),
+            has_valid: spec.has_valid,
+            has_documents: spec.has_documents,
+            norm_eps_bits: spec.norm_eps_bits,
+        }
+    }
 }
 
 impl Stage4RecurrencePlan {
@@ -333,6 +357,19 @@ impl Stage4RecurrencePlan {
             }
             Stage4RecurrenceKind::DepthwiseConv1dFwd
             | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
+                if let Some(conv) = &self.conv {
+                    let total = conv.pieces.iter().try_fold(0u32, |sum, piece| sum.checked_add(piece.width));
+                    if matches!(self.kind, Stage4RecurrenceKind::DepthwiseConv1dBwd)
+                        || total != Some(self.value_dim)
+                        || conv == &ConvExtra::of(&DepthwiseConv1dSpec::whole(
+                            self.target_sm,
+                            self.io_dtype,
+                            self.to_plan_request(),
+                        ))
+                    {
+                        return Err("invalid DepthwiseConv1d options".into());
+                    }
+                }
                 if self.num_heads != 1
                     || self.key_dim != 1
                     || self.conv_width == 0
@@ -460,20 +497,18 @@ impl Stage4RecurrencePlan {
                 },
                 facts,
             ),
-            Stage4RecurrenceKind::DepthwiseConv1dFwd => emit_depthwise_conv1d_fwd_ptx_with_facts(
-                DepthwiseConv1dSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req,
-                },
-                facts,
-            ),
+            Stage4RecurrenceKind::DepthwiseConv1dFwd => {
+                let mut spec = DepthwiseConv1dSpec::whole(self.target_sm, self.io_dtype, req);
+                if let Some(conv) = &self.conv {
+                    spec.pieces.clone_from(&conv.pieces);
+                    spec.has_valid = conv.has_valid;
+                    spec.has_documents = conv.has_documents;
+                    spec.norm_eps_bits = conv.norm_eps_bits;
+                }
+                emit_depthwise_conv1d_fwd_ptx_with_facts(spec, facts)
+            }
             Stage4RecurrenceKind::DepthwiseConv1dBwd => emit_depthwise_conv1d_bwd_ptx_with_facts(
-                DepthwiseConv1dSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req,
-                },
+                DepthwiseConv1dSpec::whole(self.target_sm, self.io_dtype, req),
                 facts,
             ),
         };
@@ -544,6 +579,18 @@ impl Stage4RecurrencePlan {
             if st.options() != 0 || st.out_dtype != self.io_dtype {
                 out.push(st.options());
                 out.push(io_dtype_to_u8(st.out_dtype));
+            }
+        } else if let Some(conv) = &self.conv {
+            // A conv forward's options, a trailer where it has any (a plain conv's plan ends as before).
+            out.push(u8::from(conv.has_valid) | (u8::from(conv.has_documents) << 1));
+            out.extend_from_slice(&conv.norm_eps_bits.to_le_bytes());
+            let count = u32::try_from(conv.pieces.len())
+                .map_err(|_| XlaError::Wire("DepthwiseConv1d piece count exceeds u32".into()))?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for piece in &conv.pieces {
+                out.extend_from_slice(&piece.width.to_le_bytes());
+                out.extend_from_slice(&piece.head.to_le_bytes());
+                out.push(io_dtype_to_u8(piece.out_dtype));
             }
         }
         Ok(out)
@@ -667,6 +714,27 @@ impl Stage4RecurrencePlan {
         } else {
             (false, 0, 0, None)
         };
+        let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd) && cur.remaining() > 0 {
+            let flags = cur.read_u8()?;
+            if flags & !3 != 0 {
+                return Err(XlaError::Wire(format!("unknown DepthwiseConv1d option bits {flags:#x}")));
+            }
+            let norm_eps_bits = cur.read_u32()?;
+            let count = cur.read_u32()?;
+            // Each piece is nine bytes of the plan's own: a count past them is no plan's.
+            if count as usize > cur.remaining() / 9 {
+                return Err(XlaError::Wire(format!("DepthwiseConv1d piece count {count} past the plan")));
+            }
+            let mut pieces = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let width = cur.read_u32()?;
+                let head = cur.read_u32()?;
+                pieces.push(ConvPiece { width, head, out_dtype: io_dtype_from_u8(cur.read_u8()?)? });
+            }
+            Some(ConvExtra { pieces, has_valid: flags & 1 != 0, has_documents: flags & 2 != 0, norm_eps_bits })
+        } else {
+            None
+        };
         cur.finish()?;
         let plan = Self {
             target_sm,
@@ -693,6 +761,7 @@ impl Stage4RecurrencePlan {
             max_smem_bytes,
             sm_count,
             staged,
+            conv,
         };
         plan.validate_self().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -807,6 +876,7 @@ fn build_recurrence_plan(
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
+                conv: None,
             }
         }
         Stage4RecurrenceKind::RecurrentStepStaged => {
@@ -1024,6 +1094,7 @@ fn build_recurrence_plan(
                     gate_activation,
                     norm_rounded,
                 }),
+                conv: None,
             }
         }
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
@@ -1093,6 +1164,7 @@ fn build_recurrence_plan(
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
+                conv: None,
             }
         }
         Stage4RecurrenceKind::RecurrentBackward => {
@@ -1189,6 +1261,7 @@ fn build_recurrence_plan(
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
+                conv: None,
             }
         }
         Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
@@ -1215,6 +1288,19 @@ fn build_recurrence_plan(
             let has_silu = attrs.take_bool("has_silu", false)?;
             let has_state_in = attrs.take_bool("has_state_in", false)?;
             let has_state_out = attrs.take_bool("has_state_out", false)?;
+            // A forward's pieces are its results before `state_out`, each its width and dtype, normalized
+            // over `piece_heads` (zero: not); `valid` and `documents` its operands after `state_in`.
+            let forward = matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd);
+            let (has_valid, has_documents, norm_eps_bits, heads) = if forward {
+                (
+                    attrs.take_bool("has_valid", false)?,
+                    attrs.take_bool("has_documents", false)?,
+                    attrs.take_f32("norm_eps", 1e-6)?.to_bits(),
+                    attrs.take_u32_list("piece_heads")?,
+                )
+            } else {
+                (false, false, 1e-6f32.to_bits(), None)
+            };
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1229,7 +1315,33 @@ fn build_recurrence_plan(
                     req.composite_name
                 )));
             };
-            Stage4RecurrencePlan {
+            let pieces = if forward {
+                let count = req.results.len().saturating_sub(usize::from(has_state_out));
+                let heads = heads.unwrap_or_else(|| vec![0; count]);
+                if count == 0 || heads.len() != count {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: format!("{count} pieces of {} piece_heads", heads.len()),
+                    });
+                }
+                let mut pieces = Vec::with_capacity(count);
+                for (result, head) in req.results.iter().zip(heads) {
+                    let (Some(&width), Some(out_dtype)) =
+                        (result.dims.get(2), wire_dtype_to_io_dtype(result.dtype))
+                    else {
+                        return Ok(Err(format!("{} piece {result:?} is no [B, T, width] output", req.composite_name)));
+                    };
+                    let Ok(width) = positive_u32_dim(width, "piece width") else {
+                        return Ok(Err(format!("{} piece width exceeds u32 or is zero", req.composite_name)));
+                    };
+                    pieces.push(ConvPiece { width, head, out_dtype });
+                }
+                pieces
+            } else {
+                Vec::new()
+            };
+            let conv = forward.then_some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits });
+            let mut plan = Stage4RecurrencePlan {
                 target_sm,
                 kind,
                 io_dtype,
@@ -1254,7 +1366,14 @@ fn build_recurrence_plan(
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
+                conv,
+            };
+            // A plain conv's options are the plan's without them.
+            let whole = ConvExtra::of(&DepthwiseConv1dSpec::whole(target_sm, io_dtype, plan.to_plan_request()));
+            if plan.conv.as_ref() == Some(&whole) {
+                plan.conv = None;
             }
+            plan
         }
     };
     if let Err(reason) = plan.validate_self() {
@@ -1564,7 +1683,49 @@ mod tests {
             panic!("expected depthwise_conv1d_fwd accepted");
         };
         let c_fwd_compiled = compile_planned(&c_fwd_req, &c_fwd_plan);
-        assert_eq!(c_fwd_compiled.grid_dims, [2, 1, 1]);
+        // A span of each row's tokens a program: its rows the grid's second axis.
+        assert_eq!(c_fwd_compiled.grid_dims[1..], [2, 1]);
+
+        // A gated delta rule's conv: its queries and keys normalized over their 128-channel heads in bf16,
+        // its values written in fp32, packed documents and a valid mask; a plain conv's plan has no options.
+        assert!(Stage4RecurrencePlan::decode(&c_fwd_plan.backend_config).unwrap().conv.is_none());
+        let pieces_req = RegionPlanRequest {
+            composite_name: COMPOSITE_DEPTHWISE_CONV1D_FWD.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 64, 1024]),
+                tensor(Dtype::F32, &[1024, 4]),
+                tensor(Dtype::S32, &[2, 64]),
+                tensor(Dtype::S32, &[2, 64]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 64, 256]),
+                tensor(Dtype::Bf16, &[2, 64, 256]),
+                tensor(Dtype::F32, &[2, 64, 512]),
+            ],
+            attrs: vec![
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_valid".into(), AttrValue::Bool(true)),
+                ("has_documents".into(), AttrValue::Bool(true)),
+                ("piece_heads".into(), AttrValue::I64List(vec![128, 128, 0])),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(pieces_plan) = plan_region(&pieces_req).unwrap() else {
+            panic!("a conv of pieces must be accepted");
+        };
+        let pieces_decoded = Stage4RecurrencePlan::decode(&pieces_plan.backend_config).unwrap();
+        assert_eq!(pieces_decoded.encode().unwrap(), pieces_plan.backend_config);
+        let conv = pieces_decoded.conv.as_ref().unwrap();
+        assert_eq!(conv.pieces.iter().map(|piece| (piece.width, piece.head)).collect::<Vec<_>>(),
+                   [(256, 128), (256, 128), (512, 0)]);
+        assert!(conv.has_valid && conv.has_documents);
+        let pieces_compiled = compile_planned(&pieces_req, &pieces_plan);
+        assert!(pieces_compiled.entry_symbol.contains("_p256h128_p256h128_p512of32"), "{}", pieces_compiled.entry_symbol);
+        let mut misheaded = pieces_req.clone();
+        misheaded.attrs[3] = ("piece_heads".into(), AttrValue::I64List(vec![128, 0]));
+        assert!(matches!(plan_region(&misheaded), Err(XlaError::InvalidContract { .. })));
 
         // 3. Causal depthwise conv1d backward (W=24 streaming loop + bias + SiLU + state_in + dstate_out).
         let c_bwd_req = RegionPlanRequest {
@@ -1614,11 +1775,7 @@ mod tests {
         .is_err());
         let b300_conv_plan = Stage4RecurrencePlan::decode(&c_fwd_plan.backend_config).unwrap();
         assert!(emit_depthwise_conv1d_fwd_ptx_with_facts(
-            DepthwiseConv1dSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::Bf16,
-                req: b300_conv_plan.to_plan_request(),
-            },
+            DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, b300_conv_plan.to_plan_request()),
             h100_facts,
         )
         .is_err());

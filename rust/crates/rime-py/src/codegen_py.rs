@@ -45,6 +45,7 @@ use rime_ptx::codegen::legalize::{
 use rime_ptx::codegen::recurrence::step::{
     ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
+use rime_ptx::codegen::recurrence::conv1d::ConvPiece;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
@@ -2974,6 +2975,10 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     has_state_out=false,
     accurate=false,
     uses_pdl=false,
+    pieces=None,
+    has_valid=false,
+    has_documents=false,
+    norm_eps=1e-6,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_depthwise_conv1d_ptx<'py>(
@@ -2991,12 +2996,13 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     has_state_out: bool,
     accurate: bool,
     uses_pdl: bool,
+    pieces: Option<Vec<(u32, u32, String)>>,
+    has_valid: bool,
+    has_documents: bool,
+    norm_eps: f32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
-    let spec = DepthwiseConv1dSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
-        req: RecurrencePlanRequest {
+    let mut spec = DepthwiseConv1dSpec::whole(parse_target_sm(target_sm)?, io, RecurrencePlanRequest {
             kind: if backward {
                 RecurrenceKernelKind::DepthwiseConv1dBwd
             } else {
@@ -3020,8 +3026,18 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
             uses_pdl,
             requested_chunk_size: 0,
             requested_value_block: 0,
-        },
-    };
+        });
+    if let Some(pieces) = pieces {
+        spec.pieces = pieces
+            .iter()
+            .map(|(width, head, out_dtype)| {
+                Ok(ConvPiece { width: *width, head: *head, out_dtype: parse_io_dtype(out_dtype)? })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+    }
+    spec.has_valid = has_valid;
+    spec.has_documents = has_documents;
+    spec.norm_eps_bits = norm_eps.to_bits();
     let generated = if backward {
         emit_depthwise_conv1d_bwd_ptx(spec)
     } else {
