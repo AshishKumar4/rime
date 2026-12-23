@@ -1,0 +1,1472 @@
+//! What a prefill attention call states beyond its tiles: how its operands lie, which keys each query sees, the state its
+//! softmax starts from and which gradients its backward makes; and the PTX that every family's forward and backward share
+//! to read them. Hooks on its operands and output (a rotary prologue, a gate) are programs of the shared hook IR.
+//!
+//! Visibility is Dew's `KeySpans` as given: per batch row and query, `runs` intervals `[start, end)` of keys, document ids
+//! a key has to share, and packed bits a key has to have set, on top of the static mask. A forward walks the key tiles from
+//! the least start of its rows to their greatest end; a backward walks the query tiles whose rows' intervals meet its keys.
+
+use crate::codegen::ir::{PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::tma::TileRows;
+
+use super::{AttentionCodegenSpec, AttentionDirection};
+
+/// How a call lays out its queries, keys, values and outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AttentionLayout {
+    /// `[BH, S, D]`: the rows of each head together.
+    #[default]
+    Bhsd,
+    /// `[B, S, H, D]`: the heads of each token together, as a model's projections lay them.
+    Bshd,
+}
+
+/// Which keys each query sees, read from operands (Dew's `KeySpans`): per batch row and query, `runs` intervals
+/// `[start, end)` (`i32 [B, Sq]`, or `[B, Sq, runs]`); with `ids`, document ids of the queries (`i32 [B, Sq]`) and keys
+/// (`i32 [B, Skv]`) that a key has to share; with `bits`, packed words (`i32 [B, ceil(Skv / 32), Sq]`) in which bit
+/// `k % 32` of word `k / 32` has to be set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeySpans {
+    pub runs: u32,
+    pub ids: bool,
+    pub bits: bool,
+}
+
+/// The online softmax's state before the first key, in logits as the softmax takes them (after the scale and cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InitialState {
+    /// A logit that a query sees beside its keys, of no value: one a query head (`f32 [Hq]`) or, `per_query`, one a
+    /// query and head (`f32 [B, Sq, Hq]`).
+    Sinks { per_query: bool },
+    /// A state carried from before: its peak and total (`f32 [B, Hq, Sq]`, the statistics' layout) and, with `values`,
+    /// its sum of weighted values (`f32`, the output's layout).
+    Carried { values: bool },
+}
+
+/// An additive term of each logit after the cap (Dew's `Biased`), `f32`, for the call's query heads `H`. Each form's
+/// operand has its own batch rows and heads where `rows` and `heads` say, and one shared by all (extent 1) otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bias {
+    /// A term a key, `[B|1, H|1, Skv]` (ALiBi's).
+    Key { rows: bool, heads: bool },
+    /// A term a query and key, `[B|1, H|1, Sq, Skv]`.
+    Dense { rows: bool, heads: bool },
+    /// A term a query and one a key, `[B, H, Sq]` and `[B, H, Skv]`, which a logit takes as their sum (FoX's).
+    Separable,
+    /// The terms of `width` keys from each query's origin, `[B|1, H|1, Sq|1, width]`, and the origins, `i32 [B|1, Sq]`
+    /// (`origin_rows`): key `k` takes column `k - origin` where that lies in the band, and nothing outside it.
+    Band { width: u32, rows: bool, heads: bool, queries: bool, origin_rows: bool },
+}
+
+/// Dropout of the probabilities (Dew's `Draw`): a key a row sees stays where `fmix32(word ^ key) >= keep_above`, its
+/// probability then weighing `scale` (the bits of `f32` `1 / (1 - rate)`) in the output, and nothing otherwise; the
+/// statistics stay those before the drop. A row's `word` hashes the seed (`u32 [2]`) and the row's places: its batch
+/// row's (`u32 [B]`), its query head's (`u32 [Hq]`) and, with `queries`, its query's (`u32 [Sq]`, its index otherwise). With
+/// `keys`, a key's place is read (`u32 [Skv]`), its index otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dropout {
+    pub keep_above: u32,
+    pub scale: u32,
+    pub queries: bool,
+    pub keys: bool,
+}
+
+impl Dropout {
+    /// The dropout of `rate`, in `[0, 1)`, as Dew draws it: `int(rate * 2**32)` and `float32(1 / (1 - rate))`.
+    pub fn of_rate(rate: f64, queries: bool, keys: bool) -> Self {
+        Self { keep_above: (rate * 4_294_967_296.0) as u32, scale: ((1.0 / (1.0 - rate)) as f32).to_bits(), queries, keys }
+    }
+}
+
+/// Dew's `DROP_DOMAIN`, which the seed's first word is hashed with.
+const DROP_DOMAIN: u32 = 0x6A09_E667;
+
+/// Everything a prefill call states beyond its tiles. The default is the rank-3 call of one batch row a head that sees
+/// its static mask, starts empty and goes back to every operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionSurface {
+    pub layout: AttentionLayout,
+    /// Query heads of a batch row: `B = BH / heads` indexes the operands that each batch row has.
+    pub heads: u32,
+    pub spans: Option<KeySpans>,
+    pub initial: Option<InitialState>,
+    /// The values are the leading `value_dim` columns of the keys, which the call passes alone.
+    pub values_in_key: bool,
+    /// IEEE division for the output's normalization, and the cap's exact form.
+    pub accurate: bool,
+    /// Backward only: the gradient of the queries alone.
+    pub dq_only: bool,
+    pub bias: Option<Bias>,
+    /// Backward only: the bias's gradient (`f32`, its operands' layouts, added into results that start at zero).
+    pub bias_grads: bool,
+    /// The logit of every key that the static mask or the spans hide, an `f32` scalar after the cap's (Dew's `Filled`): every
+    /// key is then walked, and only keys past the sequences stay out. A finite fill beyond what `f32` holds weighed by
+    /// powers of 2 (JAX's `-0.7 * finfo(f32).max`) saturates there, keeping a row of fills its mass. A forward then returns, after the LSE, what of
+    /// `log2(l)` its rounding lost (`lse_tail`, `log2(l) - (lse - m)`, all of it in a row of fills so large that
+    /// `m + log2(l)` rounds to `m`), and a backward takes it after the LSE: `P = 2^((s - lse) - lse_tail)`.
+    pub fill: bool,
+    pub dropout: Option<Dropout>,
+}
+
+impl Default for AttentionSurface {
+    fn default() -> Self {
+        Self {
+            layout: AttentionLayout::Bhsd,
+            heads: 1,
+            spans: None,
+            initial: None,
+            values_in_key: false,
+            accurate: false,
+            dq_only: false,
+            bias: None,
+            bias_grads: false,
+            fill: false,
+            dropout: None,
+        }
+    }
+}
+
+impl AttentionSurface {
+    /// Whether a carried sum of values is in the output before the first key.
+    pub fn starts_with_values(&self) -> bool {
+        matches!(self.initial, Some(InitialState::Carried { values: true }))
+    }
+
+    /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes: each visible key's, before
+    /// the dropout, where a fill gives hidden keys probabilities or a dropout drops some, in a backward that makes `dV`.
+    pub fn keeps_probabilities(&self) -> bool {
+        self.bias_grads && !self.dq_only && (self.fill || self.dropout.is_some())
+    }
+}
+
+/// `log2(e)` as an `f32` immediate.
+const LOG2E: &str = "0f3FB8AA3B";
+
+/// Which operands' rows an address names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Query,
+    Key,
+}
+
+impl AttentionCodegenSpec {
+    /// Key heads of a batch row, where an operand reads batch rows (whose heads are then whole groups of them).
+    fn kv_heads(&self) -> u32 {
+        self.surface.heads / self.gqa_ratio
+    }
+
+    /// Whether some operand gives each batch row its own: its index is then needed.
+    pub(super) fn reads_rows(&self) -> bool {
+        let s = &self.surface;
+        s.layout == AttentionLayout::Bshd || s.spans.is_some() || s.initial.is_some() || s.bias.is_some() || s.dropout.is_some()
+    }
+
+    /// The mask that decides which tiles a CTA walks: every one where a fill gives hidden keys a logit.
+    pub(super) fn walk_mask(&self) -> super::AttentionMask {
+        if self.surface.fill { super::AttentionMask::Full } else { self.mask }
+    }
+
+    /// Whether a tile that each row sees whole can skip the mask: ids and bits cut any tile.
+    pub(super) fn tiles_may_be_whole(&self) -> bool {
+        self.surface.spans.is_none_or(|spans| !spans.ids && !spans.bits)
+    }
+
+    /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
+    fn bit_words(&self) -> u32 {
+        self.block_kv.div_ceil(32)
+    }
+}
+
+/// The device pointers the surface adds, after the outputs and before the scalars.
+pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
+    let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    let mut params = Vec::new();
+    if let Some(spans) = spec.surface.spans {
+        params.extend([pointer("ptr_span_start"), pointer("ptr_span_end")]);
+        if spans.ids {
+            params.extend([pointer("ptr_query_ids"), pointer("ptr_key_ids")]);
+        }
+        if spans.bits {
+            params.push(pointer("ptr_key_bits"));
+        }
+    }
+    match spec.surface.bias {
+        Some(Bias::Key { .. } | Bias::Dense { .. }) => params.push(pointer("ptr_bias")),
+        Some(Bias::Separable) => params.extend([pointer("ptr_bias_rows"), pointer("ptr_bias_cols")]),
+        Some(Bias::Band { .. }) => params.extend([pointer("ptr_bias"), pointer("ptr_band_origins")]),
+        None => {}
+    }
+    if spec.surface.bias_grads {
+        match spec.surface.bias {
+            Some(Bias::Separable) => params.extend([pointer("ptr_dbias_rows"), pointer("ptr_dbias_cols")]),
+            Some(_) => params.push(pointer("ptr_dbias")),
+            None => {}
+        }
+    }
+    if let Some(dropout) = spec.surface.dropout {
+        params.extend([pointer("ptr_drop_seed"), pointer("ptr_drop_rows"), pointer("ptr_drop_heads")]);
+        if dropout.queries {
+            params.push(pointer("ptr_drop_queries"));
+        }
+        if dropout.keys {
+            params.push(pointer("ptr_drop_keys"));
+        }
+    }
+    let forward = spec.direction == AttentionDirection::Forward;
+    match spec.surface.initial {
+        Some(InitialState::Sinks { .. }) if forward => params.push(pointer("ptr_sinks")),
+        Some(InitialState::Carried { values }) if forward => {
+            params.extend([pointer("ptr_initial_m"), pointer("ptr_initial_l")]);
+            if values {
+                params.push(pointer("ptr_initial_acc"));
+            }
+        }
+        _ => {}
+    }
+    params
+}
+
+/// The registers the surface's PTX uses, for row slots `slots` (`"0"`, or `"0"` and `"1"` for two-row fragments).
+pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> Vec<PtxRegDecl> {
+    let u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
+    // The spans' registers hold signed bounds: `.b32` goes with signed and unsigned instructions alike.
+    let mut b32s: Vec<String> = Vec::new();
+    let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into()];
+    let mut preds: Vec<String> = Vec::new();
+    let mut f32s: Vec<String> = Vec::new();
+    if let Some(spans) = spec.surface.spans {
+        b32s.extend(
+            [
+                "%r_sf_q", "%r_sf_lo", "%r_sf_hi", "%r_sf_a", "%r_sf_b", "%r_sf_w", "%r_sf_l", "%r_sf_t", "%r_sf_kid",
+                "%r_sf_kv0",
+            ]
+            .map(String::from),
+        );
+        b32s.extend((0..4).flat_map(|j| [format!("%r_sf_a{j}"), format!("%r_sf_b{j}")]));
+        u64s.extend(["%rd_sf_start", "%rd_sf_end"].map(String::from));
+        preds.extend((0..4).map(|j| format!("%p_sf{j}")));
+        preds.extend(["%p_sf", "%p_sf_run", "%p_sf_cut"].map(String::from));
+        for slot in slots {
+            b32s.extend((0..spans.runs).flat_map(|r| [format!("%r_sf_lo{slot}_{r}"), format!("%r_sf_hi{slot}_{r}")]));
+            if spans.ids {
+                b32s.push(format!("%r_sf_id{slot}"));
+            }
+            if spans.bits {
+                b32s.extend((0..spec.bit_words()).map(|j| format!("%r_sf_m{slot}_{j}")));
+                u64s.push(format!("%rd_sf_bits{slot}"));
+            }
+        }
+        if spans.ids {
+            u64s.extend(["%rd_sf_qids", "%rd_sf_kids"].map(String::from));
+            b32s.push("%r_sf_kv_last".into());
+        }
+        if spans.bits {
+            u64s.push("%rd_sf_bits".into());
+            b32s.extend(["%r_sf_words", "%r_sf_shift", "%r_sf_word0"].map(String::from));
+            b32s.extend((0..=spec.bit_words()).map(|j| format!("%r_sf_v{j}")));
+        }
+    }
+    if spec.surface.initial.is_some() {
+        f32s.push("%f_sf_init".into());
+    }
+    if let Some(bias) = spec.surface.bias {
+        u64s.extend(["%rd_bias", "%rd_bias_k"].map(String::from));
+        f32s.push("%f_bias".into());
+        b32s.extend(["%r_bias_c", "%r_bias_q"].map(String::from));
+        preds.push("%p_bias".into());
+        for slot in slots {
+            match bias {
+                Bias::Key { .. } => {}
+                Bias::Separable => f32s.push(format!("%f_bias_row{slot}")),
+                Bias::Dense { .. } => {
+                    u64s.push(format!("%rd_bias_row{slot}"));
+                    preds.push(format!("%p_bias_q{slot}"));
+                }
+                Bias::Band { .. } => {
+                    u64s.push(format!("%rd_bias_row{slot}"));
+                    preds.push(format!("%p_bias_q{slot}"));
+                    b32s.push(format!("%r_bias_o{slot}"));
+                }
+            }
+        }
+        if matches!(bias, Bias::Separable | Bias::Band { .. }) {
+            u64s.push("%rd_bias_aux".into());
+        }
+        if spec.surface.bias_grads {
+            u64s.extend(["%rd_dbias", "%rd_dbias_k"].map(String::from));
+            f32s.extend(["%f_g", "%f_gsum", "%f_gshfl", "%f_gsend", "%f_gkeep"].map(String::from));
+            b32s.extend(["%r_gsh_in", "%r_gsh_out", "%r_gcol"].map(String::from));
+            preds.extend(["%p_lead", "%p_lead_row", "%p_bias_v", "%p_bias_s", "%p_g16", "%p_g8", "%p_g4"].map(String::from));
+            // The phase of a row of a dense bias or a band and its windows' terms (`emit_bias_grad_points`).
+            preds.extend(["%p_bias_n", "%p_bias_h0", "%p_bias_h1", "%p_bias_h2", "%p_bias_h3"].map(String::from));
+            b32s.extend(["%r_bias_k0", "%r_bias_h"].map(String::from));
+            f32s.extend((0..3).map(|k| format!("%f_gc{k}")).chain((0..4).map(|k| format!("%f_gw{k}"))));
+            for slot in slots {
+                match bias {
+                    Bias::Key { .. } => {}
+                    Bias::Separable => {
+                        u64s.push(format!("%rd_dbias_q{slot}"));
+                        f32s.push(format!("%f_grow{slot}"));
+                    }
+                    Bias::Dense { .. } | Bias::Band { .. } => u64s.push(format!("%rd_dbias_row{slot}")),
+                }
+            }
+            if bias == Bias::Separable {
+                u64s.push("%rd_dbias_aux".into());
+            }
+        }
+    }
+    if spec.surface.fill {
+        f32s.extend(["%f_fill", "%f_fill_n"].map(String::from));
+        preds.push("%p_valid".into());
+        // The part of `log2(l)` a fill's LSE lost (`emit_lse_store_regs`), which a backward subtracts after it.
+        f32s.push("%f_lse_tail".into());
+        if spec.direction == AttentionDirection::BackwardDkvDq {
+            u64s.push("%rd_lse_tail".into());
+            f32s.extend(slots.iter().map(|slot| format!("%f_lse_tail{slot}")));
+        }
+    }
+    if let Some(dropout) = spec.surface.dropout {
+        u64s.extend(["%rd_drop_rows", "%rd_drop_heads"].map(String::from));
+        if dropout.queries {
+            u64s.push("%rd_drop_queries".into());
+        }
+        if dropout.keys {
+            u64s.push("%rd_drop_keys".into());
+        }
+        b32s.extend(["%r_drop_seed", "%r_drop_t", "%r_drop_h"].map(String::from));
+        b32s.extend(slots.iter().map(|slot| format!("%r_drop_w{slot}")));
+        f32s.push("%f_drop".into());
+        preds.push("%p_drop".into());
+    }
+    if spec.surface.spans.is_some() || spec.surface.initial.is_some() {
+        preds.push("%p_sf_in".into());
+    }
+    if spec.surface.accurate && spec.softcap {
+        // The cap's exact form (`emit_softcap_from_z_f32`), whose scratch a backward has already.
+        preds.push("%p_tmp".into());
+        if spec.direction == AttentionDirection::Forward {
+            f32s.extend(["%f_sc_z", "%f_sc_e", "%f_sc_den", "%f_t"].map(String::from));
+        }
+    }
+    let named = |ty: PtxType, names: &[String]| {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        PtxRegDecl::named(ty, &names)
+    };
+    let mut decls = vec![named(PtxType::U32, &u32s), named(PtxType::U64, &u64s)];
+    if !b32s.is_empty() {
+        decls.push(named(PtxType::B32, &b32s));
+    }
+    if !preds.is_empty() {
+        decls.push(named(PtxType::Pred, &preds));
+    }
+    if !f32s.is_empty() {
+        decls.push(named(PtxType::F32, &f32s));
+    }
+    decls
+}
+
+/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a forward CTA, whose grid is
+/// `(query tiles, BH)` for `[BH, S, D]` and `(query tiles, B, Hq)` for `[B, S, H, D]`.
+pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let heads = spec.surface.heads;
+    match spec.surface.layout {
+        AttentionLayout::Bhsd => {
+            body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
+            if spec.reads_rows() {
+                emit_divide(body, "%r_batch", "%r_bid_bh", heads);
+                body.push(format!("mul.lo.u32 %r_q_head, %r_batch, {heads};"));
+                body.push("sub.u32 %r_q_head, %r_bid_bh, %r_q_head;".into());
+            }
+        }
+        AttentionLayout::Bshd => body.extend([
+            "mov.u32 %r_batch, %ctaid.y;".into(),
+            "mov.u32 %r_q_head, %ctaid.z;".into(),
+            format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+        ]),
+    }
+    emit_divide(body, "%r_bid_kv", "%r_bid_bh", spec.gqa_ratio);
+    if spec.surface.layout == AttentionLayout::Bshd {
+        emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+    }
+}
+
+/// Emits `%r_bid_kv`, `%r_batch` and `%r_kv_head` of a backward CTA, whose grid is `(key tiles, BH_kv)` for `[BH, S, D]`
+/// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
+pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let kv_heads = spec.kv_heads();
+    match spec.surface.layout {
+        AttentionLayout::Bhsd => {
+            body.push("mov.u32 %r_bid_kv, %ctaid.y;".into());
+            if spec.reads_rows() {
+                emit_divide(body, "%r_batch", "%r_bid_kv", kv_heads);
+                body.push(format!("mul.lo.u32 %r_kv_head, %r_batch, {kv_heads};"));
+                body.push("sub.u32 %r_kv_head, %r_bid_kv, %r_kv_head;".into());
+            }
+        }
+        AttentionLayout::Bshd => body.extend([
+            "mov.u32 %r_batch, %ctaid.y;".into(),
+            "mov.u32 %r_kv_head, %ctaid.z;".into(),
+            format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+        ]),
+    }
+}
+
+/// `dst = src / by` for a constant `by`.
+fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
+    if by == 1 {
+        body.push(format!("mov.u32 {dst}, {src};"));
+    } else if by.is_power_of_two() {
+        body.push(format!("shr.u32 {dst}, {src}, {};", by.trailing_zeros()));
+    } else {
+        body.push(format!("div.u32 {dst}, {src}, {by};"));
+    }
+}
+
+/// Where the rows of a tile from token `row` on lie in a tensor map: head `bh` (flattened) of `[BH, S, D]`, or head
+/// `head` of batch row `%r_batch` of `[B, S, H, D]`.
+pub(super) fn tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str, bh: &'a str, head: &'a str) -> TileRows<'a> {
+    match spec.surface.layout {
+        AttentionLayout::Bhsd => TileRows::Heads { row, bh },
+        AttentionLayout::Bshd => TileRows::Tokens { head, row, batch: "%r_batch" },
+    }
+}
+
+/// Emits `dst = base + (row of token `token`) * row_bytes`: of head `bh` (flattened) of `[BH, S, W]`, or of head `head`
+/// of batch row `%r_batch` of `[B, S, H, W]`, `H` the heads of `side`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_row_address(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    side: Side,
+    dst: &str,
+    base: &str,
+    (token, seq): (&str, &str),
+    (bh, head): (&str, &str),
+    row_bytes: u32,
+) {
+    match spec.surface.layout {
+        AttentionLayout::Bhsd => body.push(format!("mul.wide.u32 {dst}, {bh}, {seq};")),
+        AttentionLayout::Bshd => body.push(format!("mul.wide.u32 {dst}, %r_batch, {seq};")),
+    }
+    body.extend([format!("cvt.u64.u32 %rd_sf, {token};"), format!("add.u64 {dst}, {dst}, %rd_sf;")]);
+    if spec.surface.layout == AttentionLayout::Bshd {
+        let heads = match side {
+            Side::Query => spec.surface.heads,
+            Side::Key => spec.kv_heads(),
+        };
+        body.extend([
+            format!("mul.lo.u64 {dst}, {dst}, {heads};"),
+            format!("cvt.u64.u32 %rd_sf, {head};"),
+            format!("add.u64 {dst}, {dst}, %rd_sf;"),
+        ]);
+    }
+    body.extend([format!("mul.lo.u64 {dst}, {dst}, {row_bytes};"), format!("add.u64 {dst}, {dst}, {base};")]);
+}
+
+/// Emits what the surface reads before any row: the bias's pointers (`%rd_bias`, and `%rd_bias_aux` for a separable
+/// bias's columns or a band's origins), the fill (`%f_fill`, weighed by powers of 2) and the spans' pointers
+/// (`emit_span_pointers`).
+pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let pointer = |body: &mut Vec<String>, dst: &str, param: &str| {
+        body.extend([format!("ld.param.u64 {dst}, [{param}];"), format!("cvta.to.global.u64 {dst}, {dst};")]);
+    };
+    match spec.surface.bias {
+        Some(Bias::Key { .. } | Bias::Dense { .. }) => pointer(body, "%rd_bias", "ptr_bias"),
+        Some(Bias::Separable) => {
+            pointer(body, "%rd_bias", "ptr_bias_rows");
+            pointer(body, "%rd_bias_aux", "ptr_bias_cols");
+        }
+        Some(Bias::Band { .. }) => {
+            pointer(body, "%rd_bias", "ptr_bias");
+            pointer(body, "%rd_bias_aux", "ptr_band_origins");
+        }
+        None => {}
+    }
+    if spec.surface.bias_grads {
+        if spec.surface.bias == Some(Bias::Separable) {
+            pointer(body, "%rd_dbias", "ptr_dbias_rows");
+            pointer(body, "%rd_dbias_aux", "ptr_dbias_cols");
+        } else {
+            pointer(body, "%rd_dbias", "ptr_dbias");
+        }
+    }
+    if spec.surface.fill {
+        // A finite fill stays finite weighed by powers of 2, as every walk takes it.
+        body.extend([
+            "ld.param.f32 %f_fill_n, [fill];".into(),
+            "abs.f32 %f_fill, %f_fill_n;".into(),
+            "setp.le.f32 %p_valid, %f_fill, 0f7F7FFFFF;".into(),
+            format!("mul.f32 %f_fill, %f_fill_n, {LOG2E};"),
+            "@%p_valid max.f32 %f_fill, %f_fill, 0fFF7FFFFF;".into(),
+            "@%p_valid min.f32 %f_fill, %f_fill, 0f7F7FFFFF;".into(),
+        ]);
+        if spec.direction == AttentionDirection::BackwardDkvDq {
+            pointer(body, "%rd_lse_tail", "ptr_lse_tail");
+        }
+    }
+    if let Some(dropout) = spec.surface.dropout {
+        // The seed's part of every word: `fmix32(fmix32(seed[0] ^ DROP_DOMAIN) ^ seed[1])`.
+        pointer(body, "%rd_drop_rows", "ptr_drop_seed");
+        body.extend([
+            "ld.global.u32 %r_drop_seed, [%rd_drop_rows];".into(),
+            format!("xor.b32 %r_drop_seed, %r_drop_seed, {DROP_DOMAIN:#X};"),
+        ]);
+        super::super::emit_fmix32(body, "%r_drop_seed", "%r_drop_h");
+        body.extend(["ld.global.u32 %r_drop_t, [%rd_drop_rows + 4];".into(), "xor.b32 %r_drop_seed, %r_drop_seed, %r_drop_t;".into()]);
+        super::super::emit_fmix32(body, "%r_drop_seed", "%r_drop_h");
+        pointer(body, "%rd_drop_rows", "ptr_drop_rows");
+        pointer(body, "%rd_drop_heads", "ptr_drop_heads");
+        if dropout.queries {
+            pointer(body, "%rd_drop_queries", "ptr_drop_queries");
+        }
+        if dropout.keys {
+            pointer(body, "%rd_drop_keys", "ptr_drop_keys");
+        }
+    }
+    emit_span_pointers(body, spec);
+}
+
+/// Emits the dropout's word of row slot `slot` (query `q_tok`) of the head `%r_q_head` of batch row `%r_batch` into
+/// `%r_drop_w{slot}`: the seed's part hashed with the places of its batch row, head and query, in turn. A row past the
+/// queries reads the first query's place, and weighs nothing.
+fn emit_drop_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str) {
+    let Some(dropout) = spec.surface.dropout else {
+        return;
+    };
+    let word = format!("%r_drop_w{slot}");
+    body.push(format!("mov.u32 {word}, %r_drop_seed;"));
+    let hash = |body: &mut Vec<String>, place: &str| {
+        body.push(format!("xor.b32 {word}, {word}, {place};"));
+        super::super::emit_fmix32(body, &word, "%r_drop_h");
+    };
+    for (index, places) in [("%r_batch", "%rd_drop_rows"), ("%r_q_head", "%rd_drop_heads")] {
+        body.extend([
+            format!("mul.wide.u32 %rd_sf, {index}, 4;"),
+            format!("add.u64 %rd_sf_ptr, {places}, %rd_sf;"),
+            "ld.global.u32 %r_drop_t, [%rd_sf_ptr];".into(),
+        ]);
+        hash(body, "%r_drop_t");
+    }
+    if dropout.queries {
+        body.extend([
+            format!("setp.lt.u32 %p_drop, {q_tok}, %r_seq_q;"),
+            format!("selp.u32 %r_drop_t, {q_tok}, 0, %p_drop;"),
+            "mul.wide.u32 %rd_sf, %r_drop_t, 4;".into(),
+            "add.u64 %rd_sf_ptr, %rd_drop_queries, %rd_sf;".into(),
+            "ld.global.u32 %r_drop_t, [%rd_sf_ptr];".into(),
+        ]);
+        hash(body, "%r_drop_t");
+    } else {
+        hash(body, q_tok);
+    }
+}
+
+/// Emits the dropout's weight of row slot `slot` and key `kv_tok` into `%f_drop`: `scale` for a key it keeps, 0 for one
+/// it drops. A key past the keys reads the first key's place; its probability is 0 either way.
+pub(super) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
+    let Some(dropout) = spec.surface.dropout else {
+        return;
+    };
+    if dropout.keys {
+        body.extend([
+            format!("setp.lt.u32 %p_drop, {kv_tok}, %r_seq_kv;"),
+            format!("selp.u32 %r_drop_t, {kv_tok}, 0, %p_drop;"),
+            "mul.wide.u32 %rd_sf, %r_drop_t, 4;".into(),
+            "add.u64 %rd_sf_ptr, %rd_drop_keys, %rd_sf;".into(),
+            "ld.global.u32 %r_drop_t, [%rd_sf_ptr];".into(),
+            format!("xor.b32 %r_drop_t, %r_drop_w{slot}, %r_drop_t;"),
+        ]);
+    } else {
+        body.push(format!("xor.b32 %r_drop_t, %r_drop_w{slot}, {kv_tok};"));
+    }
+    super::super::emit_fmix32(body, "%r_drop_t", "%r_drop_h");
+    body.extend([
+        format!("setp.ge.u32 %p_drop, %r_drop_t, {};", dropout.keep_above),
+        format!("selp.f32 %f_drop, 0f{:08X}, 0f00000000, %p_drop;", dropout.scale),
+    ]);
+}
+
+/// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
+/// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
+/// row, and `%r_sf_kv_last`, the last key.
+fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let Some(spans) = spec.surface.spans else {
+        return;
+    };
+    let at_row = |body: &mut Vec<String>, dst: &str, param: &str, seq: &str, elems: u32| {
+        body.extend([
+            format!("ld.param.u64 {dst}, [{param}];"),
+            format!("cvta.to.global.u64 {dst}, {dst};"),
+            format!("mul.wide.u32 %rd_sf, %r_batch, {seq};"),
+            format!("mul.lo.u64 %rd_sf, %rd_sf, {};", 4 * elems),
+            format!("add.u64 {dst}, {dst}, %rd_sf;"),
+        ]);
+    };
+    at_row(body, "%rd_sf_start", "ptr_span_start", "%r_seq_q", spans.runs);
+    at_row(body, "%rd_sf_end", "ptr_span_end", "%r_seq_q", spans.runs);
+    if spans.ids {
+        at_row(body, "%rd_sf_qids", "ptr_query_ids", "%r_seq_q", 1);
+        at_row(body, "%rd_sf_kids", "ptr_key_ids", "%r_seq_kv", 1);
+        body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
+    }
+    if spans.bits {
+        // A batch row's words, `ceil(Skv / 32) * Sq`, pass 2^32 at long sequences: the offset is worked in 64 bits.
+        body.extend([
+            "add.u32 %r_sf_words, %r_seq_kv, 31;".into(),
+            "shr.u32 %r_sf_words, %r_sf_words, 5;".into(),
+            "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
+            "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),
+            "mul.wide.u32 %rd_sf, %r_sf_words, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_sf_ptr, %r_batch;".into(),
+            "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+            "add.u64 %rd_sf_bits, %rd_sf_bits, %rd_sf;".into(),
+        ]);
+    }
+}
+
+/// Emits the spans of row `q_tok` into slot `slot`: its runs `%r_sf_lo{slot}_{r}..%r_sf_hi{slot}_{r}`, its id and its
+/// bits' address. A row past the queries sees no key.
+pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str, tag: &str) {
+    let Some(spans) = spec.surface.spans else {
+        return;
+    };
+    for r in 0..spans.runs {
+        body.extend([format!("mov.u32 %r_sf_lo{slot}_{r}, 0;"), format!("mov.u32 %r_sf_hi{slot}_{r}, 0;")]);
+    }
+    // A row past the queries reads the first row's bits, which its empty runs leave unread.
+    if spans.ids {
+        body.push(format!("mov.u32 %r_sf_id{slot}, 0;"));
+    }
+    if spans.bits {
+        body.push(format!("mov.u64 %rd_sf_bits{slot}, %rd_sf_bits;"));
+    }
+    body.extend([
+        format!("setp.lt.u32 %p_sf, {q_tok}, %r_seq_q;"),
+        format!("@!%p_sf bra L_SF_ROW_{tag};"),
+        format!("mul.wide.u32 %rd_sf, {q_tok}, {};", 4 * spans.runs),
+    ]);
+    for (bank, base) in [("lo", "%rd_sf_start"), ("hi", "%rd_sf_end")] {
+        body.push(format!("add.u64 %rd_sf_ptr, {base}, %rd_sf;"));
+        for r in 0..spans.runs {
+            // Bounds below the first key are the first key's, so that keys compare with them unsigned.
+            body.extend([
+                format!("ld.global.u32 %r_sf_{bank}{slot}_{r}, [%rd_sf_ptr + {}];", 4 * r),
+                format!("max.s32 %r_sf_{bank}{slot}_{r}, %r_sf_{bank}{slot}_{r}, 0;"),
+            ]);
+        }
+    }
+    body.push(format!("mul.wide.u32 %rd_sf, {q_tok}, 4;"));
+    if spans.ids {
+        body.extend([
+            "add.u64 %rd_sf_ptr, %rd_sf_qids, %rd_sf;".into(),
+            format!("ld.global.u32 %r_sf_id{slot}, [%rd_sf_ptr];"),
+        ]);
+    }
+    if spans.bits {
+        body.push(format!("add.u64 %rd_sf_bits{slot}, %rd_sf_bits, %rd_sf;"));
+    }
+    body.push(format!("L_SF_ROW_{tag}:"));
+}
+
+/// Emits the bits of slot `slot`'s row over the tile of keys from `kv0` on, as `bit_words` masks
+/// `%r_sf_m{slot}_{j}` of 32 keys from `kv0 + 32 j` on, shifted right by `col` where a thread's columns start there. A
+/// word past the row's holds no key.
+pub(super) fn emit_span_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str, col: Option<&str>) {
+    let Some(spans) = spec.surface.spans else {
+        return;
+    };
+    if !spans.bits {
+        return;
+    }
+    let words = spec.bit_words();
+    body.extend([
+        format!("shr.u32 %r_sf_word0, {kv0}, 5;"),
+        format!("and.b32 %r_sf_shift, {kv0}, 31;"),
+        "mul.wide.u32 %rd_sf, %r_sf_word0, %r_seq_q;".into(),
+        "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+        format!("add.u64 %rd_sf_ptr, %rd_sf_bits{slot}, %rd_sf;"),
+        "mul.wide.u32 %rd_sf, %r_seq_q, 4;".into(),
+    ]);
+    for j in 0..=words {
+        body.extend([
+            format!("mov.u32 %r_sf_v{j}, 0;"),
+            format!("add.u32 %r_sf_t, %r_sf_word0, {j};"),
+            "setp.lt.u32 %p_sf, %r_sf_t, %r_sf_words;".into(),
+            format!("@%p_sf ld.global.u32 %r_sf_v{j}, [%rd_sf_ptr];"),
+            "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
+        ]);
+    }
+    for j in 0..words {
+        body.push(format!("shf.r.clamp.b32 %r_sf_m{slot}_{j}, %r_sf_v{j}, %r_sf_v{}, %r_sf_shift;", j + 1));
+        if let Some(col) = col {
+            body.push(format!("shr.u32 %r_sf_m{slot}_{j}, %r_sf_m{slot}_{j}, {col};"));
+        }
+    }
+}
+
+/// `dst = rb * Hb + hb`, the bias operand's row of batch row `%r_batch` and query head `%r_q_head`: each its own where the
+/// operand has its own batch rows (`rows`) or heads (`heads`), and the shared one otherwise.
+fn emit_bias_head(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, (rows, heads): (bool, bool)) {
+    match (rows, heads) {
+        (false, false) => body.push(format!("mov.u32 {dst}, 0;")),
+        (false, true) => body.push(format!("mov.u32 {dst}, %r_q_head;")),
+        (true, false) => body.push(format!("mov.u32 {dst}, %r_batch;")),
+        (true, true) => body.push(format!("mad.lo.u32 {dst}, %r_batch, {}, %r_q_head;", spec.surface.heads)),
+    }
+}
+
+/// Emits what a row reads once, for row slot `slot` (query `q_tok`) of the head `%r_q_head` of batch row `%r_batch`: its
+/// dropout's word ([`emit_drop_row`]) and what its bias reads: the pointer to the terms of its keys (`%rd_bias_k`, a key's
+/// or a separable bias's columns), its own row of a dense bias or a band (`%rd_bias_row{slot}`, with `%p_bias_q{slot}`
+/// whether the query exists), its term of a separable bias (`%f_bias_row{slot}`) and its band's origin
+/// (`%r_bias_o{slot}`).
+pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, q_tok: &str) {
+    emit_drop_row(body, spec, slot, q_tok);
+    let Some(bias) = spec.surface.bias else {
+        return;
+    };
+    // `dst = base + (index * extent + at) * elems * 4`, all in 64 bits.
+    let address =
+        |body: &mut Vec<String>, dst: &str, base: &str, (index, extent): (&str, &str), at: Option<&str>, elems: u32| {
+            body.push(format!("mul.wide.u32 %rd_sf, {index}, {extent};"));
+            if let Some(at) = at {
+                body.extend([format!("cvt.u64.u32 %rd_sf_ptr, {at};"), "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into()]);
+            }
+            body.extend([format!("mul.lo.u64 %rd_sf, %rd_sf, {};", 4 * elems), format!("add.u64 {dst}, {base}, %rd_sf;")]);
+        };
+    let first = slot == "0";
+    match bias {
+        Bias::Key { rows, heads } => {
+            if first {
+                emit_bias_head(body, spec, "%r_bias_c", (rows, heads));
+                address(body, "%rd_bias_k", "%rd_bias", ("%r_bias_c", "%r_seq_kv"), None, 1);
+            }
+        }
+        Bias::Separable => {
+            emit_bias_head(body, spec, "%r_bias_c", (true, true));
+            if first {
+                address(body, "%rd_bias_k", "%rd_bias_aux", ("%r_bias_c", "%r_seq_kv"), None, 1);
+            }
+            address(body, "%rd_sf_ptr", "%rd_bias", ("%r_bias_c", "%r_seq_q"), Some(q_tok), 1);
+            body.extend([
+                format!("mov.f32 %f_bias_row{slot}, 0f00000000;"),
+                format!("setp.lt.u32 %p_bias, {q_tok}, %r_seq_q;"),
+                format!("@%p_bias ld.global.f32 %f_bias_row{slot}, [%rd_sf_ptr];"),
+            ]);
+        }
+        Bias::Dense { rows, heads } => {
+            emit_bias_head(body, spec, "%r_bias_c", (rows, heads));
+            // A row past the queries reads nothing; its pointer is the first row's. A row is `Skv` terms long.
+            body.extend([
+                format!("setp.lt.u32 %p_bias_q{slot}, {q_tok}, %r_seq_q;"),
+                format!("selp.u32 %r_bias_q, {q_tok}, 0, %p_bias_q{slot};"),
+                "mul.wide.u32 %rd_sf, %r_bias_c, %r_seq_q;".into(),
+                "cvt.u64.u32 %rd_sf_ptr, %r_bias_q;".into(),
+                "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+                "cvt.u64.u32 %rd_sf_ptr, %r_seq_kv;".into(),
+                "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+                "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+                format!("add.u64 %rd_bias_row{slot}, %rd_bias, %rd_sf;"),
+            ]);
+        }
+        Bias::Band { width, rows, heads, queries, origin_rows } => {
+            body.push(format!("setp.lt.u32 %p_bias_q{slot}, {q_tok}, %r_seq_q;"));
+            body.push(format!("selp.u32 %r_bias_q, {q_tok}, 0, %p_bias_q{slot};"));
+            // The origin of the row's band.
+            emit_bias_head(body, spec, "%r_bias_c", (origin_rows, false));
+            address(body, "%rd_sf_ptr", "%rd_bias_aux", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), 1);
+            body.push(format!("ld.global.u32 %r_bias_o{slot}, [%rd_sf_ptr];"));
+            // Its terms: of its own query, or of the one query all share.
+            emit_bias_head(body, spec, "%r_bias_c", (rows, heads));
+            if queries {
+                address(body, &format!("%rd_bias_row{slot}"), "%rd_bias", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), width);
+            } else {
+                address(body, &format!("%rd_bias_row{slot}"), "%rd_bias", ("%r_bias_c", "1"), None, width);
+            }
+        }
+    }
+    if !spec.surface.bias_grads {
+        return;
+    }
+    // The gradient lies as the bias does: each of its pointers at the bias's offset.
+    let moved = |body: &mut Vec<String>, dst: &str, (at, from): (&str, &str), to: &str| {
+        body.extend([format!("sub.u64 %rd_sf, {at}, {from};"), format!("add.u64 {dst}, {to}, %rd_sf;")]);
+    };
+    match bias {
+        Bias::Key { .. } if first => moved(body, "%rd_dbias_k", ("%rd_bias_k", "%rd_bias"), "%rd_dbias"),
+        Bias::Key { .. } => {}
+        Bias::Separable => {
+            if first {
+                moved(body, "%rd_dbias_k", ("%rd_bias_k", "%rd_bias_aux"), "%rd_dbias_aux");
+            }
+            // `%rd_sf_ptr` still holds the row's term's address.
+            moved(body, &format!("%rd_dbias_q{slot}"), ("%rd_sf_ptr", "%rd_bias"), "%rd_dbias");
+        }
+        Bias::Dense { .. } | Bias::Band { .. } => {
+            moved(body, &format!("%rd_dbias_row{slot}"), (&format!("%rd_bias_row{slot}"), "%rd_bias"), "%rd_dbias");
+        }
+    }
+}
+
+/// Whether the bias's gradient sums the logits' gradients of each key over the rows (a key's, a separable bias's
+/// columns).
+pub(super) fn bias_sums_columns(spec: &AttentionCodegenSpec) -> bool {
+    spec.surface.bias_grads && matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable))
+}
+
+/// Whether the bias's gradient sums the logits' gradients of each row over the keys (a separable bias's rows).
+pub(super) fn bias_sums_rows(spec: &AttentionCodegenSpec) -> bool {
+    spec.surface.bias_grads && spec.surface.bias == Some(Bias::Separable)
+}
+
+/// Adds `g`, the gradient of the logit of row slot `slot` and key `kv_tok` (`P (dP - D)`), into the bias's gradient
+/// where each logit has a term of its own: a dense bias's and a band's. A key past the keys or outside the band, and a
+/// query past the queries, add nothing.
+pub(super) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, g: &str) {
+    if !spec.surface.bias_grads {
+        return;
+    }
+    let at = match spec.surface.bias {
+        Some(Bias::Dense { .. }) => {
+            body.push(format!("setp.lt.u32 %p_bias, {kv_tok}, %r_seq_kv;"));
+            kv_tok.to_string()
+        }
+        Some(Bias::Band { width, .. }) => {
+            body.extend([
+                format!("sub.u32 %r_bias_c, {kv_tok}, %r_bias_o{slot};"),
+                format!("setp.lt.u32 %p_bias, %r_bias_c, {width};"),
+            ]);
+            "%r_bias_c".to_string()
+        }
+        _ => return,
+    };
+    body.extend([
+        format!("and.pred %p_bias, %p_bias, %p_bias_q{slot};"),
+        format!("mul.wide.u32 %rd_sf, {at}, 4;"),
+        format!("add.u64 %rd_sf_ptr, %rd_dbias_row{slot}, %rd_sf;"),
+        format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {g};"),
+    ]);
+}
+
+/// Adds the gradients `g0..g7` of 8 keys from `kv_first` on into a dense bias's or a band's row of row slot `slot`, where
+/// a thread holds a row, a chunk of its keys at a time (`first` and `last` of them): 16 bytes at once at each of the
+/// row's aligned places, which its phase `h` (`%r_bias_h`, the columns before its first aligned one) fixes for every
+/// chunk. The window that straddles two chunks takes the tail of one (`%f_gc`) with the head of the next; the row's first
+/// head and last tail go one term at a time, as does a window that a band's edge or the keys' end cuts.
+pub(super) fn emit_bias_grad_points(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    kv_first: &str,
+    g: &str,
+    (first, last): (bool, bool),
+) {
+    let (limit, origin) = match spec.surface.bias {
+        Some(Bias::Dense { .. }) if spec.surface.bias_grads => ("%r_seq_kv".to_string(), None),
+        Some(Bias::Band { width, .. }) if spec.surface.bias_grads => (width.to_string(), Some(format!("%r_bias_o{slot}"))),
+        _ => return,
+    };
+    let row = format!("%rd_dbias_row{slot}");
+    let in_row = format!("%p_bias_q{slot}");
+    // The chunk's first column of the row; a key before a band's first is past its last, unsigned.
+    match &origin {
+        Some(origin) => body.push(format!("sub.u32 %r_bias_k0, {kv_first}, {origin};")),
+        None => body.push(format!("mov.u32 %r_bias_k0, {kv_first};")),
+    }
+    if first {
+        body.extend([
+            format!("cvt.u32.u64 %r_bias_h, {row};"),
+            "shr.u32 %r_bias_h, %r_bias_h, 2;".into(),
+            "add.u32 %r_bias_h, %r_bias_h, %r_bias_k0;".into(),
+            "neg.s32 %r_bias_h, %r_bias_h;".into(),
+            "and.b32 %r_bias_h, %r_bias_h, 3;".into(),
+            "setp.ne.u32 %p_bias_n, %r_bias_h, 0;".into(),
+        ]);
+        body.extend((0..4).map(|h| format!("setp.eq.u32 %p_bias_h{h}, %r_bias_h, {h};")));
+    }
+    // `%r_bias_c`, the column `k0 + off`, past the phase where `phased`.
+    let column = |body: &mut Vec<String>, off: i32, phased: bool| {
+        body.push(if phased { "add.u32 %r_bias_c, %r_bias_k0, %r_bias_h;".into() } else { "mov.u32 %r_bias_c, %r_bias_k0;".into() });
+        if off != 0 {
+            body.push(format!("{}.u32 %r_bias_c, %r_bias_c, {};", if off > 0 { "add" } else { "sub" }, off.unsigned_abs()));
+        }
+    };
+    let address = |body: &mut Vec<String>| {
+        body.extend(["mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(), format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;")]);
+    };
+    // One term at column `%r_bias_c`, where `guard` holds and the column is the row's.
+    let scalar = |body: &mut Vec<String>, term: &str, guard: &str| {
+        body.extend([
+            format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
+            format!("and.pred %p_bias, %p_bias, {guard};"),
+            format!("and.pred %p_bias, %p_bias, {in_row};"),
+        ]);
+        address(body);
+        body.push(format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {term};"));
+    };
+    // Four terms from column `%r_bias_c` at once where `active` holds and all four are the row's, else each alone.
+    let window = |body: &mut Vec<String>, terms: [String; 4], active: &str| {
+        body.extend([
+            format!("setp.lt.u32 %p_bias_v, %r_bias_c, {limit};"),
+            format!("and.pred %p_bias_v, %p_bias_v, {active};"),
+            format!("and.pred %p_bias_v, %p_bias_v, {in_row};"),
+            "add.u32 %r_bias_c, %r_bias_c, 3;".into(),
+            format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
+            "and.pred %p_bias_v, %p_bias_v, %p_bias;".into(),
+            "sub.u32 %r_bias_c, %r_bias_c, 3;".into(),
+        ]);
+        address(body);
+        body.extend([
+            format!("@%p_bias_v red.global.add.v4.f32 [%rd_sf_ptr], {{{}}};", terms.join(", ")),
+            "not.pred %p_bias_s, %p_bias_v;".into(),
+            format!("and.pred %p_bias_s, %p_bias_s, {active};"),
+        ]);
+        for (k, term) in terms.iter().enumerate() {
+            if k > 0 {
+                body.push("add.u32 %r_bias_c, %r_bias_c, 1;".into());
+            }
+            scalar(body, term, "%p_bias_s");
+        }
+    };
+    let term = |k: u32| format!("{g}{k}");
+    let windowed = || [0, 1, 2, 3].map(|k| format!("%f_gw{k}"));
+    // `%f_gw{k}` takes the term that phase `h` puts at place `k` of a window, `at(h)`.
+    let pick = |body: &mut Vec<String>, k: u32, at: &dyn Fn(u32) -> String| {
+        body.extend((0..4).map(|h| format!("@%p_bias_h{h} mov.f32 %f_gw{k}, {};", at(h))));
+    };
+    if first {
+        // The row's head, before its first aligned column: `h` terms.
+        body.push("or.pred %p_bias_s, %p_bias_h2, %p_bias_h3;".into());
+        for (k, guard) in [(0, "%p_bias_n"), (1, "%p_bias_s"), (2, "%p_bias_h3")] {
+            column(body, k, false);
+            scalar(body, &term(k as u32), guard);
+        }
+    } else {
+        // The window the chunk before began: its tail (the first `4 - h` places), then this chunk's head.
+        for k in 0..4u32 {
+            pick(body, k, &|h| if h == 0 || k + h < 4 { format!("%f_gc{}", k.min(2)) } else { term(k + h - 4) });
+        }
+        column(body, -4, true);
+        window(body, windowed(), "%p_bias_n");
+    }
+    // The chunk's first aligned window, then its second: whole where `h` is 0, else carried into the next chunk.
+    for k in 0..4u32 {
+        pick(body, k, &|h| term(k + h));
+    }
+    column(body, 0, true);
+    window(body, windowed(), &in_row);
+    column(body, 4, true);
+    window(body, [term(4), term(5), term(6), term(7)], "%p_bias_h0");
+    for h in 1..4u32 {
+        body.extend((0..4 - h).map(|k| format!("@%p_bias_h{h} mov.f32 %f_gc{k}, {};", term(h + 4 + k))));
+    }
+    if last {
+        // The row's tail, past its last aligned window: `4 - h` terms.
+        body.push("or.pred %p_bias_s, %p_bias_h1, %p_bias_h2;".into());
+        for (k, guard) in [(0, "%p_bias_n"), (1, "%p_bias_s"), (2, "%p_bias_h1")] {
+            column(body, 4 + k, true);
+            scalar(body, &format!("%f_gc{k}"), guard);
+        }
+    }
+}
+
+/// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane.
+pub(super) fn emit_lane_columns(body: &mut Vec<String>) {
+    body.extend([
+        "and.b32 %r_gcol, %r_lane, 3;".into(),
+        "setp.eq.u32 %p_lead, %r_gcol, 0;".into(),
+        "shr.u32 %r_gcol, %r_lane, 2;".into(),
+        "and.b32 %r_gcol, %r_gcol, 7;".into(),
+    ]);
+    for bit in [16u32, 8, 4] {
+        body.extend([format!("and.b32 %r_gsh_in, %r_lane, {bit};"), format!("setp.ne.u32 %p_g{bit}, %r_gsh_in, 0;")]);
+    }
+}
+
+/// Sums `g0` to `g7` of bank `g`, the logits' gradients of the eight keys from `kv_first` where each lane of the warp
+/// holds a row, over the warp's 32 rows: each exchange sends the half of the columns a lane's partner keeps, so a
+/// fourth lane ends with column `(lane >> 2) & 7` ([`emit_lane_columns`]), which it adds into the gradient of a key's
+/// bias or a separable bias's columns. Leaves `g` spent.
+pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str) {
+    for (lane, half) in [(16u32, 4u32), (8, 2), (4, 1)] {
+        for j in 0..half {
+            let (low, high) = (format!("{g}{j}"), format!("{g}{}", j + half));
+            body.extend([
+                format!("selp.f32 %f_gsend, {low}, {high}, %p_g{lane};"),
+                format!("selp.f32 %f_gkeep, {high}, {low}, %p_g{lane};"),
+                "mov.b32 %r_gsh_in, %f_gsend;".into(),
+                format!("shfl.sync.bfly.b32 %r_gsh_out, %r_gsh_in, {lane}, 31, 0xffffffff;"),
+                "mov.b32 %f_gshfl, %r_gsh_out;".into(),
+                format!("add.f32 {low}, %f_gkeep, %f_gshfl;"),
+            ]);
+        }
+    }
+    let sum = format!("{g}0");
+    emit_lane_sum(body, &sum, &[2, 1]);
+    body.push(format!("add.u32 %r_bias_c, {kv_first}, %r_gcol;"));
+    emit_bias_grad_column(body, "%r_bias_c", &sum, "%p_lead");
+}
+
+/// Adds `sum`, the logits' gradients of key `kv_tok` summed over rows, into the gradient of a key's bias or a separable
+/// bias's columns, from the threads `lead` names.
+pub(super) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &str, lead: &str) {
+    body.extend([
+        format!("setp.lt.u32 %p_bias, {kv_tok}, %r_seq_kv;"),
+        format!("and.pred %p_bias, %p_bias, {lead};"),
+        format!("mul.wide.u32 %rd_sf, {kv_tok}, 4;"),
+        "add.u64 %rd_sf_ptr, %rd_dbias_k, %rd_sf;".into(),
+        format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {sum};"),
+    ]);
+}
+
+/// Adds `sum`, the logits' gradients of row slot `slot` (query `q_tok`) summed over keys, into the gradient of a
+/// separable bias's rows, from the threads `lead` names.
+pub(super) fn emit_bias_grad_row(body: &mut Vec<String>, slot: &str, q_tok: &str, sum: &str, lead: &str) {
+    body.extend([
+        format!("setp.lt.u32 %p_bias, {q_tok}, %r_seq_q;"),
+        format!("and.pred %p_bias, %p_bias, {lead};"),
+        format!("@%p_bias red.global.add.f32 [%rd_dbias_q{slot}], {sum};"),
+    ]);
+}
+
+/// Sums `value` over the lanes that `lanes` (the xor distances, in turn) pair, through `%f_gshfl`; every lane of the warp
+/// runs it.
+pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) {
+    for lane in lanes {
+        body.extend([
+            format!("mov.b32 %r_gsh_in, {value};"),
+            format!("shfl.sync.bfly.b32 %r_gsh_out, %r_gsh_in, {lane}, 31, 0xffffffff;"),
+            "mov.b32 %f_gshfl, %r_gsh_out;".into(),
+            format!("add.f32 {value}, {value}, %f_gshfl;"),
+        ]);
+    }
+}
+
+/// Adds the bias of row slot `slot` and key `kv_tok`, times `log2(e)`, into score `s` (weighed by powers of 2, past the
+/// cap). Every tile takes it, whole or cut; a key past the keys or outside a band takes nothing.
+pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
+    let Some(bias) = spec.surface.bias else {
+        return;
+    };
+    let (row, at) = match bias {
+        Bias::Key { .. } | Bias::Separable => {
+            body.push(format!("setp.lt.u32 %p_bias, {kv_tok}, %r_seq_kv;"));
+            ("%rd_bias_k".to_string(), kv_tok.to_string())
+        }
+        Bias::Dense { .. } => {
+            body.extend([
+                format!("setp.lt.u32 %p_bias, {kv_tok}, %r_seq_kv;"),
+                format!("and.pred %p_bias, %p_bias, %p_bias_q{slot};"),
+            ]);
+            (format!("%rd_bias_row{slot}"), kv_tok.to_string())
+        }
+        Bias::Band { width, .. } => {
+            body.extend([
+                format!("sub.u32 %r_bias_c, {kv_tok}, %r_bias_o{slot};"),
+                format!("setp.lt.u32 %p_bias, %r_bias_c, {width};"),
+                format!("and.pred %p_bias, %p_bias, %p_bias_q{slot};"),
+            ]);
+            (format!("%rd_bias_row{slot}"), "%r_bias_c".to_string())
+        }
+    };
+    body.extend([
+        "mov.f32 %f_bias, 0f00000000;".into(),
+        format!("mul.wide.u32 %rd_sf, {at}, 4;"),
+        format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
+        "@%p_bias ld.global.f32 %f_bias, [%rd_sf_ptr];".into(),
+    ]);
+    if bias == Bias::Separable {
+        body.push(format!("add.f32 %f_bias, %f_bias, %f_bias_row{slot};"));
+    }
+    body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
+}
+
+/// A fill's backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
+pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+    if spec.surface.fill {
+        body.push(format!("mov.f32 %f_lse_tail{slot}, 0f00000000;"));
+    }
+}
+
+/// A fill's backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
+pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
+    if spec.surface.fill {
+        body.extend([
+            "add.u64 %rd_sf_ptr, %rd_lse_tail, %rd_off;".into(),
+            format!("ld.global.f32 %f_lse_tail{slot}, [%rd_sf_ptr];"),
+        ]);
+    }
+}
+
+/// A fill's backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
+pub(super) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
+    if spec.surface.fill {
+        body.push(format!("sub.f32 {p}, {p}, %f_lse_tail{slot};"));
+    }
+}
+
+/// Gives score `s` of a key that `%p_mask` hides its logit: the fill where the call states one, unless the key or query
+/// (`kv_tok`, `q_tok`) lies past the sequences, and `-inf` otherwise.
+pub(super) fn emit_hide(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s: &str, toks: (&str, &str)) {
+    let exists = emit_hide_backward(body, spec, s, toks);
+    body.push(format!("selp.f32 {s}, {s}, 0fFF800000, {exists};"));
+}
+
+/// A backward's form of `emit_hide`: gives a hidden key's score `s` the fill where the call states one and names the
+/// predicate of the keys whose probability stands, those that exist (`%p_valid`) with a fill and those seen
+/// (`%p_mask`) without one.
+pub(super) fn emit_hide_backward(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    s: &str,
+    (q_tok, kv_tok): (&str, &str),
+) -> &'static str {
+    if !spec.surface.fill {
+        return "%p_mask";
+    }
+    body.extend([
+        format!("selp.f32 {s}, {s}, %f_fill, %p_mask;"),
+        format!("setp.lt.u32 %p_valid, {kv_tok}, %r_seq_kv;"),
+        format!("setp.lt.u32 %p_m2, {q_tok}, %r_seq_q;"),
+        "and.pred %p_valid, %p_valid, %p_m2;".into(),
+    ]);
+    "%p_valid"
+}
+
+/// Emits `dst`, the id of key `kv_tok` (the last key's past the keys, which no query sees anyway).
+pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
+    if !spec.surface.spans.is_some_and(|spans| spans.ids) {
+        return;
+    }
+    body.extend([
+        format!("min.u32 %r_sf_kid, {kv_tok}, %r_sf_kv_last;"),
+        "mul.wide.u32 %rd_sf, %r_sf_kid, 4;".into(),
+        "add.u64 %rd_sf_ptr, %rd_sf_kids, %rd_sf;".into(),
+        "ld.global.u32 %r_sf_kid, [%rd_sf_ptr];".into(),
+    ]);
+}
+
+/// Ands into `%p_mask` whether slot `slot`'s row sees key `kv_tok` by its spans: in one of its runs, of its document (the
+/// key's id in `%r_sf_kid`, from `emit_key_id`) and with its bit set, bit `bit` of mask `chunk` (`emit_span_bits`).
+pub(super) fn emit_span_pred(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    kv_tok: &str,
+    (chunk, bit): (u32, u32),
+) {
+    let Some(spans) = spec.surface.spans else {
+        return;
+    };
+    for r in 0..spans.runs {
+        body.extend([
+            format!("setp.le.u32 %p_sf, %r_sf_lo{slot}_{r}, {kv_tok};"),
+            format!("setp.lt.u32 %p_sf_in, {kv_tok}, %r_sf_hi{slot}_{r};"),
+            "and.pred %p_sf, %p_sf, %p_sf_in;".into(),
+        ]);
+        body.push(if r == 0 { "mov.pred %p_sf_run, %p_sf;".into() } else { "or.pred %p_sf_run, %p_sf_run, %p_sf;".into() });
+    }
+    body.push("and.pred %p_mask, %p_mask, %p_sf_run;".into());
+    if spans.ids {
+        body.extend([
+            format!("setp.eq.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"),
+            "and.pred %p_mask, %p_mask, %p_sf;".into(),
+        ]);
+    }
+    if spans.bits {
+        body.extend([
+            format!("and.b32 %r_sf_t, %r_sf_m{slot}_{chunk}, {};", 1u32 << bit),
+            "setp.ne.u32 %p_sf, %r_sf_t, 0;".into(),
+            "and.pred %p_mask, %p_mask, %p_sf;".into(),
+        ]);
+    }
+}
+
+/// Ors into `%p_mask` whether slot `slot`'s row misses some key of the tile `[kv0, kv0 + block_kv)` by its runs: none of
+/// them holds the whole tile. Ids and bits cut every tile (`tiles_may_be_whole`).
+pub(super) fn emit_span_cut(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+    let Some(spans) = spec.surface.spans else {
+        return;
+    };
+    body.push(format!("add.u32 %r_sf_t, {kv0}, {};", spec.block_kv));
+    for r in 0..spans.runs {
+        body.extend([
+            format!("setp.le.u32 %p_sf, %r_sf_lo{slot}_{r}, {kv0};"),
+            format!("setp.ge.u32 %p_sf_in, %r_sf_hi{slot}_{r}, %r_sf_t;"),
+            "and.pred %p_sf, %p_sf, %p_sf_in;".into(),
+        ]);
+        body.push(if r == 0 { "mov.pred %p_sf_run, %p_sf;".into() } else { "or.pred %p_sf_run, %p_sf_run, %p_sf;".into() });
+    }
+    body.push("not.pred %p_sf_cut, %p_sf_run;".into());
+    body.push("or.pred %p_mask, %p_mask, %p_sf_cut;".into());
+}
+
+/// Reduces `reg` by `op` (`min.s32`, `max.u32`, ...) over the warp, whose every lane runs it.
+fn emit_warp_reduce(body: &mut Vec<String>, op: &str, reg: &str) {
+    for lanes in [16, 8, 4, 2, 1] {
+        body.push(format!("shfl.sync.bfly.b32 %r_sf_a, {reg}, {lanes}, 31, 0xffffffff;"));
+        body.push(format!("{op} {reg}, {reg}, %r_sf_a;"));
+    }
+}
+
+/// Reduces `%r_sf_lo` (least) and `%r_sf_hi` (greatest) over the CTA's `threads` through `slots_off` and a barrier.
+fn emit_cta_range(body: &mut Vec<String>, threads: u32, slots_off: u32) {
+    emit_warp_reduce(body, "min.s32", "%r_sf_lo");
+    emit_warp_reduce(body, "max.s32", "%r_sf_hi");
+    body.extend([
+        "shr.u32 %r_sf_w, %r_tid, 5;".into(),
+        "and.b32 %r_sf_l, %r_tid, 31;".into(),
+        "setp.eq.u32 %p_sf, %r_sf_l, 0;".into(),
+        "mad.lo.u32 %r_sf_w, %r_sf_w, 8, %r_smem32;".into(),
+        format!("@%p_sf st.shared.v2.u32 [%r_sf_w + {slots_off}], {{%r_sf_lo, %r_sf_hi}};"),
+        "bar.sync 0;".into(),
+    ]);
+    for warp in 0..threads / 32 {
+        body.extend([
+            format!("ld.shared.v2.u32 {{%r_sf_a, %r_sf_b}}, [%r_smem32 + {}];", slots_off + 8 * warp),
+            "min.s32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
+            "max.s32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
+        ]);
+    }
+}
+
+/// `dst = src` rounded down to a multiple of `by`.
+fn emit_round_down(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
+    if by.is_power_of_two() {
+        body.push(format!("and.b32 {dst}, {src}, {};", !(by - 1)));
+    } else {
+        body.push(format!("div.u32 {dst}, {src}, {by};"));
+        body.push(format!("mul.lo.u32 {dst}, {dst}, {by};"));
+    }
+}
+
+/// Narrows a forward's keys `[%r_kv, %r_kv_end)` to the tiles that its block of queries (from `%r_q_row_base`) sees by
+/// their spans: from the tile of the least start of a row's run to the greatest end. Every thread of the CTA runs it.
+pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+    let Some(spans) = spec.surface.spans.filter(|_| !spec.surface.fill) else {
+        return;
+    };
+    body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
+    for pass in 0..spec.block_q.div_ceil(threads) {
+        let label = format!("L_SF_KEYS_{pass}");
+        body.push(format!("add.u32 %r_sf_q, %r_tid, {};", pass * threads));
+        if (pass + 1) * threads > spec.block_q {
+            body.extend([format!("setp.ge.u32 %p_sf, %r_sf_q, {};", spec.block_q), format!("@%p_sf bra {label};")]);
+        }
+        body.extend([
+            "add.u32 %r_sf_q, %r_sf_q, %r_q_row_base;".into(),
+            "setp.ge.u32 %p_sf, %r_sf_q, %r_seq_q;".into(),
+            format!("@%p_sf bra {label};"),
+            format!("mul.wide.u32 %rd_sf, %r_sf_q, {};", 4 * spans.runs),
+        ]);
+        for r in 0..spans.runs {
+            body.extend([
+                "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
+                format!("ld.global.u32 %r_sf_a, [%rd_sf_ptr + {}];", 4 * r),
+                "add.u64 %rd_sf_ptr, %rd_sf_end, %rd_sf;".into(),
+                format!("ld.global.u32 %r_sf_b, [%rd_sf_ptr + {}];", 4 * r),
+                "setp.lt.s32 %p_sf, %r_sf_a, %r_sf_b;".into(),
+                "@%p_sf min.s32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
+                "@%p_sf max.s32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
+            ]);
+        }
+        body.push(format!("{label}:"));
+    }
+    emit_cta_range(body, threads, slots_off);
+    // Within the keys; a block that sees none walks none.
+    body.extend([
+        "max.s32 %r_sf_lo, %r_sf_lo, 0;".into(),
+        "mov.b32 %r_sf_t, %r_seq_kv;".into(),
+        "min.s32 %r_sf_hi, %r_sf_hi, %r_sf_t;".into(),
+        "setp.le.s32 %p_sf, %r_sf_hi, %r_sf_lo;".into(),
+        "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
+        "@%p_sf mov.u32 %r_sf_hi, 0;".into(),
+    ]);
+    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.block_kv);
+    body.extend([
+        "max.u32 %r_kv, %r_kv, %r_sf_lo;".into(),
+        "min.u32 %r_kv_end, %r_kv_end, %r_sf_hi;".into(),
+        "max.u32 %r_kv_end, %r_kv_end, %r_kv;".into(),
+    ]);
+}
+
+/// Narrows a backward's queries `[%r_q, %r_q_end)` to the tiles of the rows whose runs meet its keys
+/// `[%r_kv_base, %r_kv_base + block_kv)`: from the tile of the first such row to the last. Every thread of the CTA runs it.
+pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+    let Some(spans) = spec.surface.spans.filter(|_| !spec.surface.fill) else {
+        return;
+    };
+    // Rows four at a time, their loads in flight together.
+    let unroll = 4;
+    body.extend([
+        "mov.u32 %r_sf_lo, 2147483647;".into(),
+        "mov.u32 %r_sf_hi, 4294967295;".into(),
+        "mov.b32 %r_sf_kv0, %r_kv_base;".into(),
+        format!("add.u32 %r_sf_t, %r_kv_base, {};", spec.block_kv),
+        "mov.u32 %r_sf_q, %r_tid;".into(),
+        "L_SF_QUERIES:".into(),
+        "setp.ge.u32 %p_sf, %r_sf_q, %r_seq_q;".into(),
+        "@%p_sf bra L_SF_QUERIES_DONE;".into(),
+    ]);
+    for j in 0..unroll {
+        body.extend([
+            format!("add.u32 %r_sf_l, %r_sf_q, {};", j * threads),
+            format!("setp.lt.u32 %p_sf{j}, %r_sf_l, %r_seq_q;"),
+            format!("mul.wide.u32 %rd_sf, %r_sf_l, {};", 4 * spans.runs),
+        ]);
+        for r in 0..spans.runs {
+            // Each run of each row in turn: the last run's loads stand for the row's while the others' compare.
+            body.extend([
+                format!("mov.u32 %r_sf_a{j}, 0;"),
+                format!("mov.u32 %r_sf_b{j}, 0;"),
+                "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
+                format!("@%p_sf{j} ld.global.u32 %r_sf_a{j}, [%rd_sf_ptr + {}];", 4 * r),
+                "add.u64 %rd_sf_ptr, %rd_sf_end, %rd_sf;".into(),
+                format!("@%p_sf{j} ld.global.u32 %r_sf_b{j}, [%rd_sf_ptr + {}];", 4 * r),
+            ]);
+            if r + 1 < spans.runs {
+                emit_meets(body, j, threads);
+            }
+        }
+    }
+    for j in 0..unroll {
+        emit_meets(body, j, threads);
+    }
+    body.extend([
+        format!("add.u32 %r_sf_q, %r_sf_q, {};", unroll * threads),
+        "bra L_SF_QUERIES;".into(),
+        "L_SF_QUERIES_DONE:".into(),
+    ]);
+    // The least row in `%r_sf_lo`, the greatest in `%r_sf_hi` (-1 for none), each as unsigned.
+    emit_warp_reduce(body, "min.u32", "%r_sf_lo");
+    body.push("add.u32 %r_sf_hi, %r_sf_hi, 1;".into());
+    emit_warp_reduce(body, "max.u32", "%r_sf_hi");
+    body.extend([
+        "shr.u32 %r_sf_w, %r_tid, 5;".into(),
+        "and.b32 %r_sf_l, %r_tid, 31;".into(),
+        "setp.eq.u32 %p_sf, %r_sf_l, 0;".into(),
+        "mad.lo.u32 %r_sf_w, %r_sf_w, 8, %r_smem32;".into(),
+        format!("@%p_sf st.shared.v2.u32 [%r_sf_w + {slots_off}], {{%r_sf_lo, %r_sf_hi}};"),
+        "bar.sync 0;".into(),
+    ]);
+    for warp in 0..threads / 32 {
+        body.extend([
+            format!("ld.shared.v2.u32 {{%r_sf_a, %r_sf_b}}, [%r_smem32 + {}];", slots_off + 8 * warp),
+            "min.u32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
+            "max.u32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
+        ]);
+    }
+    // `%r_sf_hi` is one past the last row; none leaves the tiles empty.
+    body.extend([
+        "setp.le.u32 %p_sf, %r_sf_hi, %r_sf_lo;".into(),
+        "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
+        "@%p_sf mov.u32 %r_sf_hi, 0;".into(),
+    ]);
+    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.block_q);
+    body.extend([
+        "max.u32 %r_q, %r_q, %r_sf_lo;".into(),
+        "min.u32 %r_q_end, %r_q_end, %r_sf_hi;".into(),
+        "max.u32 %r_q_end, %r_q_end, %r_q;".into(),
+    ]);
+}
+
+/// Takes row `%r_sf_q + j * threads` (its run in `%r_sf_a{j}..%r_sf_b{j}`, none past the queries) into the least
+/// (`%r_sf_lo`) and greatest (`%r_sf_hi`, signed) rows whose runs meet the keys `[%r_sf_kv0, %r_sf_t)`.
+fn emit_meets(body: &mut Vec<String>, j: u32, threads: u32) {
+    body.extend([
+        format!("setp.lt.s32 %p_sf, %r_sf_a{j}, %r_sf_b{j};"),
+        format!("setp.lt.s32 %p_sf_in, %r_sf_a{j}, %r_sf_t;"),
+        "and.pred %p_sf, %p_sf, %p_sf_in;".into(),
+        format!("setp.gt.s32 %p_sf_in, %r_sf_b{j}, %r_sf_kv0;"),
+        "and.pred %p_sf, %p_sf, %p_sf_in;".into(),
+        format!("add.u32 %r_sf_l, %r_sf_q, {};", j * threads),
+        "@%p_sf min.u32 %r_sf_lo, %r_sf_lo, %r_sf_l;".into(),
+        "@%p_sf max.s32 %r_sf_hi, %r_sf_hi, %r_sf_l;".into(),
+    ]);
+}
+
+/// Emits the state row `q_tok` of query head `%r_q_head` (flattened `bh`) starts from: its peak in `m` (as the kernel weighs,
+/// by powers of 2) and total in `l`; `-inf` and `0`, no state, without one.
+pub(super) fn emit_initial_row(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (q_tok, bh): (&str, &str),
+    (m, l): (&str, &str),
+    tag: &str,
+) {
+    body.extend([format!("mov.f32 {m}, 0fFF800000;"), format!("mov.f32 {l}, 0f00000000;")]);
+    let Some(initial) = spec.surface.initial else {
+        return;
+    };
+    let heads = spec.surface.heads;
+    let load_into = |body: &mut Vec<String>, reg: &str, param: &str| {
+        body.extend([
+            format!("ld.param.u64 %rd_sf_ptr, [{param}];"),
+            "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into(),
+            "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
+            format!("ld.global.f32 {reg}, [%rd_sf_ptr];"),
+        ]);
+    };
+    body.extend([format!("setp.lt.u32 %p_sf_in, {q_tok}, %r_seq_q;"), format!("@!%p_sf_in bra L_SF_INIT_{tag};")]);
+    match initial {
+        InitialState::Sinks { per_query: false } => body.push("mul.wide.u32 %rd_sf, %r_q_head, 4;".into()),
+        InitialState::Sinks { per_query: true } => body.extend([
+            "mul.wide.u32 %rd_sf, %r_batch, %r_seq_q;".into(),
+            format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            format!("mul.lo.u64 %rd_sf, %rd_sf, {heads};"),
+            "cvt.u64.u32 %rd_sf_ptr, %r_q_head;".into(),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+        ]),
+        InitialState::Carried { .. } => body.extend([
+            format!("mul.wide.u32 %rd_sf, {bh}, %r_seq_q;"),
+            format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+        ]),
+    }
+    match initial {
+        InitialState::Sinks { .. } => {
+            load_into(body, "%f_sf_init", "ptr_sinks");
+            body.push(format!("mov.f32 {l}, 0f3F800000;"));
+        }
+        InitialState::Carried { .. } => {
+            load_into(body, "%f_sf_init", "ptr_initial_m");
+            load_into(body, l, "ptr_initial_l");
+        }
+    }
+    body.extend([format!("mul.f32 {m}, %f_sf_init, {LOG2E};"), format!("L_SF_INIT_{tag}:")]);
+}
+
+/// Whether the forward's output starts from a carried sum of values.
+pub(super) fn starts_with_values(spec: &AttentionCodegenSpec) -> bool {
+    spec.surface.starts_with_values()
+}
+
+/// Emits `dst = 1 / src`: IEEE where the call is accurate.
+pub(super) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, src: &str) {
+    body.push(if spec.surface.accurate {
+        format!("div.rn.f32 {dst}, 0f3F800000, {src};")
+    } else {
+        format!("rcp.approx.f32 {dst}, {src};")
+    });
+}
+
+/// Emits `dst`, the carried sum of values' row of query `token` of head `bh` (flattened; `%r_q_head` of `%r_batch` for
+/// `[B, S, H, D]`).
+pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, token: &str, bh: &str) {
+    body.extend(["ld.param.u64 %rd_sf_ptr, [ptr_initial_acc];".into(), "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into()]);
+    emit_row_address(
+        body,
+        spec,
+        Side::Query,
+        dst,
+        "%rd_sf_ptr",
+        (token, "%r_seq_q"),
+        (bh, "%r_q_head"),
+        4 * spec.value_dim,
+    );
+}
