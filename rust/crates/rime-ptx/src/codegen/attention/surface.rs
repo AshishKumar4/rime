@@ -2125,7 +2125,7 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
                 "sub.f32 %f_gt2, %f_gt1, 0f3F800000;".into(),
                 "setp.eq.f32 %p_gz, %f_gt2, 0f00000000;".into(),
                 "lg2.approx.ftz.f32 %f_gt1, %f_gt1;".into(),
-                "div.approx.ftz.f32 %f_gt2, %f_gt0, %f_gt2;".into(),
+                "div.approx.f32 %f_gt2, %f_gt0, %f_gt2;".into(),
                 "mul.f32 %f_gt1, %f_gt1, %f_gt2;".into(),
                 // Where `u` rounds to 1, `log2(1 + e) = e log2 e`.
                 format!("@%p_gz mul.f32 %f_gt1, %f_gt0, {LOG2E};"),
