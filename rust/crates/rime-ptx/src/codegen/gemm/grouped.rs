@@ -1571,6 +1571,9 @@ fn build_gmm_mma_sync(
         (5u32, 32u32, 1u32, 0x7Fu8)
     };
     let fast_u32_scales = matches!(req.dtype, MmaDType::NvFp4);
+    // Blockwise FP8 (`StepScales1x128`, a stage one 128-deep step): the stage's products summed apart (`%f_p*`),
+    // then added into the accumulators times their rows' and columns' scales (`emit_promote_mma_sync_step`).
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let a_uses_tma = plan.uses_tma && !has_gather;
     let w_uses_tma = plan.b_uses_tma;
     let tile_m = plan.tile_m;
@@ -1639,6 +1642,12 @@ fn build_gmm_mma_sync(
         body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
         body.push("ld.param.u64 %rd_sfb_all, [p_sfb];".into());
         body.push("cvta.to.global.u64 %rd_sfb_all, %rd_sfb_all;".into());
+    }
+    if has_step_scales {
+        for name in ["sfa", "sfb"] {
+            body.push(format!("ld.param.u64 %rd_{name}, [p_{name}];"));
+            body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
+        }
     }
     if has_gather {
         body.push("ld.param.u64 %rd_gath, [p_gather];".into());
@@ -1840,6 +1849,11 @@ fn build_gmm_mma_sync(
             if a_read.is_some() || b_read.is_some() {
                 body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tile_k};"));
             }
+            if has_step_scales {
+                for fi in 0..n_acc_regs {
+                    body.push(format!("mov.f32 %f_p{fi}, 0f00000000;"));
+                }
+            }
             if is_block_scaled_in {
                 body.push("and.b32 %r_ln, %r_tid, 31;".into());
                 body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -1973,7 +1987,8 @@ fn build_gmm_mma_sync(
                             body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                         }
                         let fb = (mi * n_atoms + ni) * 4;
-                        let d_reg = format!("{{%f{fb},%f{},%f{},%f{}}}", fb + 1, fb + 2, fb + 3);
+                        let acc = if has_step_scales { "%f_p" } else { "%f" };
+                        let d_reg = format!("{{{acc}{fb},{acc}{},{acc}{},{acc}{}}}", fb + 1, fb + 2, fb + 3);
                         if is_mxfp8 {
                             let dt = req.dtype.ptx_elem();
                             body.push(format!(
@@ -1991,6 +2006,12 @@ fn build_gmm_mma_sync(
                         }
                     }
                 }
+            }
+            if has_step_scales {
+                emit_promote_mma_sync_step(
+                    body, kidx, (m_atoms, n_atoms), (warp_m, if is_gated { warp_n / 2 } else { warp_n }), is_gated,
+                    has_gather,
+                );
             }
     };
 
@@ -2468,6 +2489,14 @@ fn build_gmm_mma_sync(
             ],
         ),
     ];
+    if has_step_scales {
+        reg_decls.extend([
+            PtxRegDecl::bank(PtxType::F32, "%f_p", n_acc_regs),
+            PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs0", "%f_cs1"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_sfb_k"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+        ]);
+    }
     if first {
         reg_decls.extend(first_registers());
     }
@@ -2499,6 +2528,79 @@ fn build_gmm_mma_sync(
 /// decodes E4M3 × E8M0 straight into `mma.sync.aligned.m16n8k16` B-fragment registers with zero
 /// 128-row padding waste, supports `gather`, `bias`, `residual`, `accumulate`, `SwigluPacked` /
 /// `GegluPacked` + `round_pre_act`, `epilogue_scales`, and unrouted tail zero-fill.
+/// A grouped `mma.sync` stage of blockwise FP8 (`StepScales1x128`, one 128-deep step a stage) added into its sums:
+/// each partial (`%f_p*`, the m16n8 fragment: rows `g`, `g + 8` of each 16, columns `2t`, `2t + 1` of each 8) times
+/// its row's scale of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's
+/// (`sfb[group][k][col]`, a gated pair's up half at `ldo` past its gate's), into `%f*`; rows past the group and
+/// columns past N add nothing.
+fn emit_promote_mma_sync_step(
+    body: &mut Vec<String>,
+    kidx: &str,
+    (m_atoms, n_atoms): (u32, u32),
+    (warp_m, warp_out_n): (u32, u32),
+    is_gated: bool,
+    has_gather: bool,
+) {
+    body.push("and.b32 %r_ln, %r_tid, 31;".into());
+    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
+    body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, %r_grp;"));
+    body.push("add.u32 %r_rbase, %r_arow, %r_rbase;".into());
+    body.push(format!("mad.lo.u32 %r_cbase_tile, %r_wni, {warp_out_n}, %r_bcol;"));
+    body.push("shl.b32 %r_tmp, %r_lquad, 1;".into());
+    body.push("add.u32 %r_cbase_tile, %r_cbase_tile, %r_tmp;".into());
+    // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long.
+    body.push(format!("mad.lo.u32 %r_tmp, %r_g, %r_kt, {kidx};"));
+    body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
+    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+    body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
+    let half = n_atoms / 2;
+    for mi in 0..m_atoms {
+        for (half_row, scale) in [(0, "%f_rs0"), (8, "%f_rs1")] {
+            let label = format!("L_PM_R{mi}_{half_row}");
+            body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16 + half_row));
+            body.push(format!("mov.f32 {scale}, 0f00000000;"));
+            body.push("setp.lt.u32 %p_m_ok, %r_gr0, %r_gend;".into());
+            body.push(format!("@!%p_m_ok bra {label};"));
+            body.push("mov.u32 %r_src_row, %r_gr0;".into());
+            if has_gather {
+                body.push("mul.wide.u32 %rd_ep_off, %r_gr0, 4;".into());
+                body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
+                body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            }
+            body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, %r_M_src;"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_src_row;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_sfa, %rd_ep_off;".into());
+            body.push(format!("ld.global.f32 {scale}, [%rd_ep_ptr];"));
+            body.push(format!("{label}:"));
+        }
+        for ni in 0..n_atoms {
+            let (column, up) = if is_gated && ni >= half { ((ni - half) * 8, true) } else { (ni * 8, false) };
+            for (pair, scale) in [(0, "%f_cs0"), (1, "%f_cs1")] {
+                let label = format!("L_PM_C{mi}_{ni}_{pair}");
+                body.push(format!("add.u32 %r_gcol, %r_cbase_tile, {};", column + pair));
+                if up {
+                    body.push("add.u32 %r_gcol, %r_gcol, %r_ldo;".into());
+                }
+                body.push(format!("mov.f32 {scale}, 0f00000000;"));
+                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
+                body.push(format!("@!%p_col_ok bra {label};"));
+                body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+                body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
+                body.push(format!("ld.global.f32 {scale}, [%rd_ep_ptr];"));
+                body.push(format!("{label}:"));
+            }
+            let fb = (mi * n_atoms + ni) * 4;
+            for (offset, row_scale, col_scale) in [(0, "%f_rs0", "%f_cs0"), (1, "%f_rs0", "%f_cs1"), (2, "%f_rs1", "%f_cs0"), (3, "%f_rs1", "%f_cs1")] {
+                body.push(format!("mul.f32 %f_ep_tmp, %f_p{}, {row_scale};", fb + offset));
+                body.push(format!("fma.rn.f32 %f{}, %f_ep_tmp, {col_scale}, %f{};", fb + offset, fb + offset));
+            }
+        }
+    }
+}
+
 fn build_gmm_weight_only_mxfp8(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -3034,9 +3136,9 @@ pub fn plan_grouped_gmm_called(
         plan.exec_family()
     };
     hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-    // Blockwise FP8 promotes each step on Hopper's consumer alone (`emit_promote_step`); other families' grouped
-    // kernels sum the steps unscaled, so they decline it (19717's remaining part).
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) && exec_family != NvidiaIsaFamily::HopperWgmmaTma {
+    // Blockwise FP8 promotes each step on Hopper's consumer (`emit_promote_step`) and `mma.sync`'s stages
+    // (`emit_promote_mma_sync_step`); Blackwell's tcgen05 grouped kernel's promotion is 19717's remaining part.
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) && exec_family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
