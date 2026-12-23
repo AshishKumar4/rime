@@ -3577,7 +3577,7 @@ private theorem decode_packed_heads_spec (gqa_ratio rows : Std.U32) (hrows : 1 �
       split
       · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
       · step as ⟨p1, hp1⟩
-        exact ⟨⟨by omega, by omega⟩, by omega⟩
+        exact ⟨by omega, by omega, by omega⟩
     · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
   · exact ⟨hrows, le_refl _⟩
 
@@ -3650,7 +3650,6 @@ private theorem pick_decode_key_tile_spec
               dsimp only
               have h16 : 16 ≤ bkv.val := by scalar_tac
               step as ⟨bkv1, hbkv1⟩
-              simp only [WP.spec_ok]
               omega
         · exact (WP.spec_ok _).mpr hinv
       · trivial
@@ -3800,8 +3799,8 @@ private theorem plan_decode_forward_spec
           have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
           step as ⟨tiles, _⟩
           clear hi13_le
-          simp only [core.num.U32.saturating_mul, bind_ok]
-          apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ _)
+          step as ⟨wave, _⟩
+          apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
           intro k hk
           exact ⟨hk.1, fun hd => absurd (hdirect.mpr hd) hnd, fun _ hpos => absurd hpos (by scalar_tac)⟩
     intro kv_splits ⟨hk1, hk_dir, hk_req⟩
@@ -3984,13 +3983,15 @@ theorem derive_attention_plan_sound
           have hparts1 : 1 ≤ parts.kv_splits.val := by
             unfold AttentionPlanOk at hr1
             exact hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-          have hvec := plan_attention_decode_spec { req with requested_splits := parts.kv_splits } facts gqa
-            (Or.inr (Or.inl hkind)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
+          have hvec := plan_attention_decode_spec
+            { req with kind := .DecodeMerge, requested_splits := parts.kv_splits } facts gqa
+            (Or.inr (Or.inl rfl)) hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok
           refine WP.spec_mono hvec (fun r hr => ?_)
           cases r with
           | Err _ => trivial
           | Ok p =>
             show AttentionPlanOk p req facts
+            rw [← hkind] at hr
             refine attention_plan_ok_of_requested_splits p req facts parts.kv_splits hr (fun hpos => ?_)
             have hp := hr
             unfold AttentionPlanOk at hp
