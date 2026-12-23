@@ -1856,8 +1856,11 @@ fn decode_on_forward(
     if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
         return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
     }
-    if !direct && surface.starts_with_state() {
-        return Ok(Err(format!("{name}: a split call's sinks and carried state go to its merge")));
+    if !direct && (surface.starts_with_state() || surface.gate.is_some()) {
+        return Ok(Err(format!("{name}: a split call's sinks, carried state and gate go to its merge")));
+    }
+    if surface.gate.is_some_and(|gate| gate.keeps_ungated) || surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
+        return Ok(Err(format!("{name} keeps neither the ungated output nor its queries: a decode has no backward")));
     }
     let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
     let cache = KeyCache { pages, sources };
@@ -1868,7 +1871,9 @@ fn decode_on_forward(
     if q.len() != 4 || k.len() != 4 {
         return Ok(Err(format!("{name} takes rank-4 queries and keys")));
     }
-    let after_values = if surface.values_in_key { 2 } else { 3 };
+    // The gate follows the values.
+    let gate_at = if surface.values_in_key { 2 } else { 3 };
+    let after_values = gate_at + usize::from(surface.gate.is_some());
     let spans_count = surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits));
     let table_at = after_values + 1 + spans_count;
     let u32_of = |v: u64| u32::try_from(v).ok().filter(|&v| v > 0);
@@ -1902,7 +1907,19 @@ fn decode_on_forward(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
-    let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), ..surface };
+    // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
+    // head's.
+    let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && dims(gate_at).and_then(<[u64]>::last) == Some(&1), ..gate });
+    let tables_at = req.operands.len() - prologue_operands(&surface) + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
+    let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue {
+        rope: prologue.rope.map(|rope| Rope {
+            rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },
+            rows: dims(tables_at).and_then(<[u64]>::first) == Some(&u64::from(batch)) && batch > 1,
+            ..rope
+        }),
+        ..prologue
+    });
+    let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), gate, query_prologue, ..surface };
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
         Ok(f) => f,
         Err(reason) => return Ok(Err(reason)),
