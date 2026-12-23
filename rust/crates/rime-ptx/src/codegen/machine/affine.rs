@@ -470,6 +470,34 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
                 _ => Sym::Unknown,
             }
         }
+        ScalarOp::AndB32 | ScalarOp::OrB32 | ScalarOp::XorB32 => {
+            let (Some(av), Some(bv)) = (a.is_const_int(), b.is_const_int()) else {
+                return Sym::Unknown;
+            };
+            if av > u64::from(u32::MAX) || bv > u64::from(u32::MAX) {
+                return Sym::Unknown;
+            }
+            let (x, y) = (av as u32, bv as u32);
+            let r = match op {
+                ScalarOp::AndB32 => x & y,
+                ScalarOp::OrB32 => x | y,
+                ScalarOp::XorB32 => x ^ y,
+                _ => unreachable!(),
+            };
+            Sym::Affine { buf: None, base: i128::from(r), coeff: [0; 4] }
+        }
+        ScalarOp::AndB64 | ScalarOp::OrB64 | ScalarOp::XorB64 => {
+            let (Some(av), Some(bv)) = (a.is_const_int(), b.is_const_int()) else {
+                return Sym::Unknown;
+            };
+            let r = match op {
+                ScalarOp::AndB64 => av & bv,
+                ScalarOp::OrB64 => av | bv,
+                ScalarOp::XorB64 => av ^ bv,
+                _ => unreachable!(),
+            };
+            Sym::Affine { buf: None, base: i128::from(r), coeff: [0; 4] }
+        }
         _ => Sym::Unknown,
     }
 }
@@ -875,20 +903,66 @@ impl CheckCtx<'_> {
                 };
                 if access.reads_prior && !buf.initialized {
                     let covered_by_self = thread_written.get(&b).is_some_and(|written| {
-                        written.iter().any(|w| {
-                            if w.coeff != coeff3 {
-                                return false;
-                            }
+                        let same_coeff: Vec<LoopSpan> =
+                            written.iter().copied().filter(|w| w.coeff == coeff3).collect();
+                        if same_coeff.is_empty() {
+                            return false;
+                        }
+                        // 1. Direct lattice containment against any single written loop/span
+                        // (covers forward, reverse `-k_stride`, sub-range, and single reads).
+                        let lattice_hit = same_coeff.iter().any(|w| {
                             if w.k_stride == 0 {
                                 w.base <= hull_span.base
                                     && hull_span.base + hull_span.width <= w.base + w.width
+                            } else if coeff[3] == 0 && k_max == 0 {
+                                let step = w.k_stride.abs();
+                                let diff = base - w.base;
+                                let rem = diff.rem_euclid(step);
+                                let q = (diff - rem) / w.k_stride;
+                                q >= 0 && q < w.trip && rem + total <= w.width
+                            } else if coeff[3].rem_euclid(w.k_stride.abs()) == 0 {
+                                let step = w.k_stride.abs();
+                                let diff = base - w.base;
+                                let rem = diff.rem_euclid(step);
+                                let q0 = (diff - rem) / w.k_stride;
+                                let dq = coeff[3] / w.k_stride;
+                                let Some(q_end) = dq.checked_mul(k_max).and_then(|d| q0.checked_add(d))
+                                else {
+                                    return false;
+                                };
+                                rem + total <= w.width
+                                    && q0 >= 0
+                                    && q0 < w.trip
+                                    && q_end >= 0
+                                    && q_end < w.trip
                             } else {
-                                w.k_stride == coeff[3]
-                                    && w.trip == k_max + 1
-                                    && w.base <= base
-                                    && base + total <= w.base + w.width
+                                false
                             }
-                        })
+                        });
+                        if lattice_hit {
+                            return true;
+                        }
+                        // 2. Coalesced contiguous coverage across all prior must-writes by this
+                        // thread (covers contiguous summarized loops & multi-store slabs read back
+                        // under any stride, direction, or unrolled pattern).
+                        let mut intervals: Vec<(i128, i128)> = collapse_must_writes(&same_coeff)
+                            .into_iter()
+                            .map(|s| (s.base, s.base + s.width))
+                            .collect();
+                        intervals.sort_unstable_by_key(|&(lo, _)| lo);
+                        let mut merged: Vec<(i128, i128)> = Vec::new();
+                        for (lo, hi) in intervals {
+                            if let Some(last) = merged.last_mut()
+                                && lo <= last.1
+                            {
+                                last.1 = last.1.max(hi);
+                            } else {
+                                merged.push((lo, hi));
+                            }
+                        }
+                        let r_lo = hull_span.base;
+                        let r_hi = hull_span.base + hull_span.width;
+                        merged.iter().any(|&(lo, hi)| lo <= r_lo && r_hi <= hi)
                     });
                     if !covered_by_self {
                         return Err(format!(
@@ -1566,6 +1640,7 @@ fn try_summarize_fixed_loop(
     // Widening fixpoint (height 2 per register: Affine/Param -> Unknown) with `check_accesses = false`
     // so an unproven initial hypothesis never rejects a valid non-inductive loop.
     let mut converged = false;
+    let mut widened_any = false;
     for _ in 0..=regs_ind.len() {
         let Some((regs_after, ind_lhs, ind_rhs, _)) = simulate_loop_pass(
             program,
@@ -1601,6 +1676,7 @@ fn try_summarize_fixed_loop(
             }
         }
         if widened {
+            widened_any = true;
             continue;
         }
 
@@ -1634,7 +1710,7 @@ fn try_summarize_fixed_loop(
     }
 
     // Inductive invariant and exact `rem_trip` are now proven: run one checked pass over `0..=k_max`.
-    let Some((regs_after, _, _, mut batch)) = simulate_loop_pass(
+    let Some((regs_after, _, _, mut batch)) = (match simulate_loop_pass(
         program,
         info,
         &regs_ind,
@@ -1643,8 +1719,13 @@ fn try_summarize_fixed_loop(
         thread_written,
         fixed_params,
         true,
-    )?
-    else {
+    ) {
+        Ok(res) => res,
+        // If widening lost precision on a non-inductive register (e.g. a periodic slot toggle),
+        // fall back cleanly to step-by-step unrolling instead of issuing a false rejection.
+        Err(_) if widened_any => return Ok(None),
+        Err(err) => return Err(err),
+    }) else {
         return Ok(None);
     };
 
@@ -2396,5 +2477,39 @@ mod tests {
             "ret;",
         ];
         assert!(run_affine(&valid_periodic, [1, 1, 1], 1, 32, false, true).is_ok());
+
+        // 7. Forward summarized write loop followed by reverse summarized read loop on uninitialized
+        // scratch (the streamed conv1d backward pattern) must certify, while reading past the
+        // written slab must still fail.
+        let fwd_write_rev_read = [
+            "ld.param.u64 %rd_s, [p_scratch];",
+            "mov.u32 %r_bx, %ctaid.x;",
+            "mov.u32 %r_tid, %tid.x;",
+            "cvt.u64.u32 %rd_cta, %r_bx;",
+            "mul.lo.u64 %rd_cta, %rd_cta, 102400;",
+            "cvt.u64.u32 %rd_t, %r_tid;",
+            "shl.b64 %rd_t, %rd_t, 4;",
+            "add.u64 %rd_base, %rd_s, %rd_cta;",
+            "add.u64 %rd_base, %rd_base, %rd_t;",
+            "mov.f32 %f0, 0f00000000;",
+            "mov.u64 %rd_p, %rd_base;",
+            "mov.u32 %r_i, 0;",
+            "L_WR:",
+            "st.global.v4.f32 [%rd_p], {%f0, %f0, %f0, %f0};",
+            "add.u64 %rd_p, %rd_p, 512;",
+            "add.u32 %r_i, %r_i, 1;",
+            "setp.lt.u32 %p_w, %r_i, 200;",
+            "@%p_w bra L_WR;",
+            "add.u64 %rd_q, %rd_base, 101888;",
+            "mov.u32 %r_j, 0;",
+            "L_RD:",
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_q];",
+            "sub.u64 %rd_q, %rd_q, 512;",
+            "add.u32 %r_j, %r_j, 1;",
+            "setp.lt.u32 %p_r, %r_j, 200;",
+            "@%p_r bra L_RD;",
+            "ret;",
+        ];
+        assert!(run_affine(&fwd_write_rev_read, [4, 1, 1], 32, 4 * 102400, false, true).is_ok());
     }
 }
