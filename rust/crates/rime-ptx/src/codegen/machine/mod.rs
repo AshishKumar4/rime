@@ -554,6 +554,13 @@ impl<'a> Program<'a> {
     /// Whether the loop `turn` is over some time whatever is read from memory in it: every turn comes to one of its ends
     /// that goes by numbers which the thread itself changes each time. That these get there is not shown.
     fn counts(&self, turn: Range<usize>) -> bool {
+        self.counted_ends(turn).into_iter().any(|ends| ends)
+    }
+
+    /// Of each instruction of the loop over `turn`, whether it is a branch that ends the loop on its count alone: one
+    /// that leaves it (or its last), which nothing the loop reads sways, guarded by a predicate that is another each time
+    /// and made of nothing read.
+    fn counted_ends(&self, turn: Range<usize>) -> Vec<bool> {
         let ops = &self.ops[turn.clone()];
         let any = |of: &[bool], regs: &[u32]| regs.iter().any(|reg| of[*reg as usize]);
         // What is made of what is read, and what runs or not by that.
@@ -598,11 +605,14 @@ impl<'a> Program<'a> {
             }
             changes = still;
         }
-        ops.iter().enumerate().any(|(nth, op)| {
-            let is_end = matches!(op.inst, PtxInst::Bra { .. }) && (nth + 1 == ops.len() || !turn.contains(&op.target));
-            let by = op.guard.as_ref().map(|guard| guard.pred as usize);
-            is_end && !swayed[nth] && by.is_some_and(|pred| changes[pred] && !read[pred])
-        })
+        ops.iter()
+            .enumerate()
+            .map(|(nth, op)| {
+                let is_end = matches!(op.inst, PtxInst::Bra { .. }) && (nth + 1 == ops.len() || !turn.contains(&op.target));
+                let by = op.guard.as_ref().map(|guard| guard.pred as usize);
+                is_end && !swayed[nth] && by.is_some_and(|pred| changes[pred] && !read[pred])
+            })
+            .collect()
     }
 
     /// Finds the instructions whose registers may differ between clusters or launches: those that a CTA's
@@ -920,14 +930,15 @@ impl<'a> Program<'a> {
             let Some(release) = release else {
                 return Err(format!("{}: (d) the release of the turn follows it", place()));
             };
-            // (d) In the loop around the spin and the release, nothing goes past the release from before the spin, and
-            // nothing between them leaves.
+            // (d) In the loop around the spin and the release, nothing goes past the release from before the spin but the
+            // loop's end on its count (`counted_ends`), once every turn it takes is taken; nothing between them leaves.
             let around = self.loops.iter().filter(|l| l.first <= first && l.last >= release).min_by_key(|l| l.last - l.first);
             let (start, end) = around.map_or((0, self.ops.len()), |l| (l.first, l.last + 1));
+            let counted = if around.is_some() { self.counted_ends(start..end) } else { vec![false; end - start] };
             for (at, other) in self.ops.iter().enumerate().take(end).skip(start) {
                 let leaves = match &other.inst {
                     PtxInst::Ret => (first..=release).contains(&at),
-                    PtxInst::Bra { .. } if at < first => other.target > release + 1,
+                    PtxInst::Bra { .. } if at < first => other.target > release + 1 && !counted[at - start],
                     PtxInst::Bra { .. } if at > pc && at < release => other.target < start || other.target > release + 1,
                     _ => false,
                 };
