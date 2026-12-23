@@ -229,11 +229,11 @@ for chain in "$lean"/Generated/*/charon-args; do
   module=$(basename "$dir")
   crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
   name=$(echo "$crate" | tr - _)
-  # All the extraction is made of: the crate's build, its chain, the float patch, and this script, which names the
-  # releases and the arguments.
+  # All the extraction is made of: the crate's build, its chain, the float patch, this script, which names each
+  # revision's release and the arguments, and the revision, which lakefile.toml pins.
   digest=$(cd "$root" && python3 tools/rust_inputs.py crate-digest "$crate" "rust/lean/Generated/$module/charon-args" \
     rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
-  if [ ! -d "$extracted/$arch-$digest" ]; then
+  if [ ! -d "$extracted/$arch-$aeneas_rev-$digest" ]; then
     # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
     # `--cfg charon` turns on the crates' `#[cfg_attr(charon, charon::...)]` extraction attributes; Charon hands
     # it to rustc beside whatever flags the caller's Cargo takes (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, config).
@@ -251,10 +251,10 @@ for chain in "$lean"/Generated/*/charon-args; do
     # Whole under its name at once, whoever else makes it.
     whole=$(mktemp -d "$extracted/.making.XXXXXX")
     cp "$staged/$module"/* "$whole/"
-    chmod 755 "$whole" && mv -T "$whole" "$extracted/$arch-$digest" 2>/dev/null || rm -rf "$whole"
+    chmod 755 "$whole" && mv -T "$whole" "$extracted/$arch-$aeneas_rev-$digest" 2>/dev/null || rm -rf "$whole"
   fi
   accounted="charon-args"
-  for made in "$extracted/$arch-$digest"/*.lean; do
+  for made in "$extracted/$arch-$aeneas_rev-$digest"/*.lean; do
     kept=$(basename "$made")
     case "$kept" in
       *_Template.lean)
