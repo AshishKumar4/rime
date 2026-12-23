@@ -826,6 +826,10 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
     opt_bool("has_silu", false),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
+    opt_bool("has_valid", false),
+    opt_bool("has_documents", false),
+    opt_f64("norm_eps", 1e-6),
+    opt_i64_list("piece_heads"),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1535,10 +1539,13 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         operands: &[
             req_slot("x"),
             req_slot("weight"),
+            // Each piece's output gradient, as many as `piece_heads` names (one without it).
             req_slot("dy"),
             opt_slot("bias", "has_bias"),
             opt_slot("state_in", "has_state_in"),
             opt_slot("dstate_out", "has_state_out"),
+            opt_slot("valid", "has_valid"),
+            opt_slot("documents", "has_documents"),
         ],
         results: &[
             req_slot("dx"),

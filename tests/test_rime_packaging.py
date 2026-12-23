@@ -1251,10 +1251,26 @@ def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) 
     shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))
     before = parts.table(copied, library=True)
     manifest = copied / "rust" / "Cargo.toml"
-    version = re.search(r'^\[workspace\.package\][^\[]*?^version = "([^"]+)"', manifest.read_text(encoding="utf-8"), re.M | re.S).group(1)
-    bumped = [manifest, copied / "rust" / "crates" / "rime-xla" / "bzlmod" / "MODULE.bazel", *(copied / "rust").rglob("Cargo.lock")]
-    for path in bumped:
-        path.write_text(path.read_text(encoding="utf-8").replace(f'"{version}"', '"99.0.0"'), encoding="utf-8")
+    manifest_text = manifest.read_text(encoding="utf-8")
+    version = re.search(r'^\[workspace\.package\][^\[]*?^version = "([^"]+)"', manifest_text, re.M | re.S).group(1)
+    quoted = re.escape(version)
+    manifest_bumped = re.sub(
+        rf'(^\[workspace\.package\][^\[]*?^version\s*=\s*)"{quoted}"', r'\1"99.0.0"', manifest_text, count=1, flags=re.M | re.S
+    )
+    assert manifest_bumped != manifest_text
+    manifest.write_text(manifest_bumped, encoding="utf-8")
+    module = copied / "rust" / "crates" / "rime-xla" / "bzlmod" / "MODULE.bazel"
+    module_text = module.read_text(encoding="utf-8")
+    module_bumped = re.sub(rf'(\bversion\s*=\s*)"{quoted}"', r'\1"99.0.0"', module_text, count=1)
+    assert module_bumped != module_text
+    module.write_text(module_bumped, encoding="utf-8")
+    members = "|".join(re.escape(member) for member in sorted(parts._Sources(copied).members))
+    member_lock_re = re.compile(rf'(name = "(?:{members})"\r?\nversion = )"{quoted}"')
+    for lock in (copied / "rust").rglob("Cargo.lock"):
+        lock_text = lock.read_text(encoding="utf-8")
+        lock_bumped = member_lock_re.sub(r'\1"99.0.0"', lock_text)
+        assert lock_bumped != lock_text, lock
+        lock.write_text(lock_bumped, encoding="utf-8")
     after = parts.table(copied, library=True)
     moved = {name for name, digest in before["names"].items() if after["names"][name] != digest}
     assert set(after["names"]) == set(before["names"])
