@@ -53,9 +53,11 @@ const B_SIDE_ADDRESS: &str = "%hkb";
 /// Further outputs a family keeps across a row of elements to store them as it stores its own
 /// (`gemm::hooked::Kept`).
 pub const KEPT: &str = "%hkc";
+/// A pair of halves as one word, the type `cvt` packs FP8 pairs to and from.
+const PAIR: &str = "%hkw";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 12] = [
+const BANKS: [(&str, PtxType); 13] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -68,6 +70,7 @@ const BANKS: [(&str, PtxType); 12] = [
     (A_SIDE_ADDRESS, PtxType::U64),
     (B_SIDE_ADDRESS, PtxType::U64),
     (KEPT, PtxType::F32),
+    (PAIR, PtxType::B32),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body
@@ -278,8 +281,8 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
 
 fn emit_e4m3_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
     body.push(format!("cvt.u16.u32 {HALF}0, {byte};"));
-    body.push(format!("cvt.rn.f16x2.e4m3x2 {INDEX}2, {HALF}0;"));
-    body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {INDEX}2;"));
+    body.push(format!("cvt.rn.f16x2.e4m3x2 {PAIR}0, {HALF}0;"));
+    body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {PAIR}0;"));
     body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
 }
 
@@ -307,16 +310,16 @@ fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
             body.push(format!(
                 "cvt.rn.satfinite.e4m3x2.f32 {HALF}0, {a}, {a};"
             ));
-            body.push(format!("cvt.u32.u16 {INDEX}3, {HALF}0;"));
-            body.push(format!("and.b32 {INDEX}3, {INDEX}3, 255;"));
+            body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
+            body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
             emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::F8E5M2 => {
             body.push(format!(
                 "cvt.rn.satfinite.e5m2x2.f32 {HALF}0, {a}, {a};"
             ));
-            body.push(format!("cvt.u32.u16 {INDEX}3, {HALF}0;"));
-            body.push(format!("and.b32 {INDEX}3, {INDEX}3, 255;"));
+            body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
+            body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
     }

@@ -1087,6 +1087,15 @@ fn build_gemm_plan(
             let [read_a, read_b] = reads;
             let dtype = read_a.iter().chain(&read_b).find_map(|(_, program)| multiplied_as(program)).unwrap_or(dtype);
             let hooks = PlanHooks { epilogue, a: read_a, b: read_b };
+            // The kernel's own results, an epilogue program's further outputs after them.
+            let further = hooks.epilogue.as_ref().map_or(0, |program| program.outputs().len().saturating_sub(1));
+            let Some(own_results) = req.results.len().checked_sub(further).filter(|own| *own > 0).map(|own| &req.results[..own])
+            else {
+                return Ok(Err(format!(
+                    "a GEMM epilogue program making {further} further outputs beside {} results",
+                    req.results.len()
+                )));
+            };
             if matches!(kind, GemmKernelKind::GroupedTgmm)
                 && dtype.is_block_scaled_fp4()
                 && !matches!(
@@ -1321,14 +1330,14 @@ fn build_gemm_plan(
 
             let output_dtype = match explicit_output_dtype {
                 Some(dt) => dt,
-                None => match infer_output_dtype(&req.results, n, epilogue) {
+                None => match infer_output_dtype(own_results, n, epilogue) {
                     Some(dt) => dt,
                     None => {
                         return Ok(Err(format!(
                             "cannot infer GEMM output_dtype from result[0]={:?} {:?} (results={}); specify output_dtype explicitly",
-                            req.results[0].dtype,
-                            req.results[0].dims,
-                            req.results.len()
+                            own_results[0].dtype,
+                            own_results[0].dims,
+                            own_results.len()
                         )));
                     }
                 },
@@ -2036,8 +2045,9 @@ mod tests {
             attrs,
             has_inplace_accumulator,
         };
-        let PlanOutcome::Accepted(plan) = plan_region(&plan_req).expect("plan_region") else {
-            panic!("{composite} must be accepted on {tgt:?}");
+        let plan = match plan_region(&plan_req).expect("plan_region") {
+            PlanOutcome::Accepted(plan) => plan,
+            declined => panic!("{composite} must be accepted on {tgt:?}: {declined:?}"),
         };
         let comp_operands = operands
             .into_iter()

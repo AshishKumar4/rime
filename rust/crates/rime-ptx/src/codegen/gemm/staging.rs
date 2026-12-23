@@ -159,6 +159,7 @@ fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDe
         PtxRegDecl::bank(PtxType::B32, "%r_sg_ro", words),
         PtxRegDecl::bank(PtxType::F32, "%f_sg_e", 16),
         PtxRegDecl::bank(PtxType::B16, "%rs_sg_h", 2),
+        PtxRegDecl::named(PtxType::B32, &["%b_sg_pair"]),
     ]);
     kernels
 }
@@ -576,8 +577,8 @@ fn emit_widen(body: &mut Vec<String>, stored: MmaDType, offset: u32, dst: &str) 
             body.push(format!("shr.u32 %r_sg_tmp, {word}, {shift};"));
             body.push("and.b32 %r_sg_tmp, %r_sg_tmp, 255;".into());
             body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
-            body.push(format!("cvt.rn.f16x2.{pair} %r_sg_tmp, %rs_sg_h0;"));
-            body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
+            body.push(format!("cvt.rn.f16x2.{pair} %b_sg_pair, %rs_sg_h0;"));
+            body.push("mov.b32 {%rs_sg_h0, %rs_sg_h1}, %b_sg_pair;".into());
             body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
         }
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
@@ -606,10 +607,7 @@ fn emit_narrow(body: &mut Vec<String>, placed: MmaDType, elements: u32) {
             for j in 0..elements / 4 {
                 body.push(format!("cvt.rn.satfinite.{pair}.f32 %rs_sg_h0, {}, {};", e(4 * j + 1), e(4 * j)));
                 body.push(format!("cvt.rn.satfinite.{pair}.f32 %rs_sg_h1, {}, {};", e(4 * j + 3), e(4 * j + 2)));
-                body.push(format!("cvt.u32.u16 %r_sg_o{j}, %rs_sg_h0;"));
-                body.push("cvt.u32.u16 %r_sg_tmp, %rs_sg_h1;".into());
-                body.push("shl.b32 %r_sg_tmp, %r_sg_tmp, 16;".into());
-                body.push(format!("or.b32 %r_sg_o{j}, %r_sg_o{j}, %r_sg_tmp;"));
+                body.push(format!("mov.b32 %r_sg_o{j}, {{%rs_sg_h0, %rs_sg_h1}};"));
             }
         }
         MmaDType::NvFp4 | MmaDType::MxFp4 => {

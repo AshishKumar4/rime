@@ -451,8 +451,8 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
             body.push(format!(
                 "cvt.rn.satfinite.{pair}.f32 %hkh0, {value}, {value};"
             ));
-            body.push("cvt.u32.u16 %hkr3, %hkh0;".into());
-            body.push("st.global.u8 [%hkd0], %hkr3;".into());
+            body.push("mov.b32 %hkw0, {%hkh0, %hkh0};".into());
+            body.push("st.global.u8 [%hkd0], %hkw0;".into());
         }
     }
 }
