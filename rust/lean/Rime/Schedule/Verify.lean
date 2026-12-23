@@ -503,10 +503,6 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
   cases a <;> cases b <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
     ir.MemorySpace.Insts.CoreCmpPartialEqMemorySpace.eq, WP.spec_ok]
 
-@[step] private theorem scope_eq_spec (a b : ir.Scope) :
-    ir.Scope.Insts.CoreCmpPartialEqScope.eq a b ⦃ _ => True ⦄ := by
-  cases a <;> cases b <;> simp [ir.Scope.Insts.CoreCmpPartialEqScope.eq, WP.spec_ok]
-
 @[step] private theorem scope_ne_spec (a b : ir.Scope) :
     core.cmp.PartialEq.ne.trait_default ir.Scope.Insts.CoreCmpPartialEqScope a b ⦃ res => res = false ↔ a = b ⦄ := by
   cases a <;> cases b <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
