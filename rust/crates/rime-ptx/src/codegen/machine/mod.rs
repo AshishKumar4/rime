@@ -362,8 +362,10 @@ pub(crate) struct Program<'a> {
     reads_global: bool,
     /// Whether some statement gives all lanes one value that is unknown.
     votes: bool,
-    /// The back edges of the spins by which CTAs wait for their turns ([`Program::find_turns`]).
+    /// The back edges of the spins by which CTAs wait for their turns ([`Program::find_turns`]), and the rank each
+    /// compares its word with.
     turn_waits: Vec<usize>,
+    turn_ranks: Vec<u32>,
     n_regs: usize,
 }
 
@@ -541,6 +543,7 @@ impl<'a> Program<'a> {
             reads_global,
             votes,
             turn_waits: Vec::new(),
+            turn_ranks: Vec::new(),
             n_regs,
         };
         program.find_differences();
@@ -857,7 +860,7 @@ impl<'a> Program<'a> {
         }
         // A register is made by each of its definitions.
         let defined_by = |reg: u32| self.ops.iter().filter(move |op| op.defs.contains(&reg));
-        let mut waits = Vec::new();
+        let (mut waits, mut ranks) = (Vec::new(), Vec::new());
         for (pc, op) in self.ops.iter().enumerate() {
             let (PtxInst::Bra { .. }, Some(guard)) = (&op.inst, &op.guard) else { continue };
             let first = op.target;
@@ -904,18 +907,29 @@ impl<'a> Program<'a> {
                     | PtxInst::AtomGlobalCas { addr, .. }
                     | PtxInst::AtomGlobalAddU32 { addr, .. } => reg_of(&addr.base),
                     PtxInst::StoreReleaseU32 { addr, src } => {
+                        // An add of 1 to the rank on every lane it runs on: a guarded one leaves the value as it was where
+                        // its guard fails.
                         let next = |def: &Op| match &def.inst {
                             PtxInst::Scalar { op: ScalarOp::AddU32, .. } => {
-                                def.srcs.contains(&rank) && def.srcs.iter().any(|reg| one(*reg))
+                                def.guard.is_none() && def.srcs.contains(&rank) && def.srcs.iter().any(|reg| one(*reg))
                             }
                             _ => false,
                         };
                         let base = reg_of(&addr.base);
                         if base == word {
                             // A value of no statement's (a constant) is no rank plus 1.
-                            let mut defs = defined_by(reg_of(src)).peekable();
-                            if defs.peek().is_none() || !defs.all(next) {
+                            let defs: Vec<usize> =
+                                self.ops.iter().enumerate().filter(|(_, op)| op.defs.contains(&reg_of(src))).map(|(at, _)| at).collect();
+                            if defs.is_empty() || !defs.iter().all(|&at| next(&self.ops[at])) {
                                 return Err(format!("{}: (a) its release hands on the rank plus 1", place()));
+                            }
+                            // The rank it adds 1 to is the one the spin compared: the adds come before the release, and
+                            // nothing defines the rank between the first of the spin and those adds, and the release.
+                            if at > pc {
+                                let from = defs.iter().copied().chain([first]).min().unwrap_or(first);
+                                if defs.iter().any(|&def| def >= at) || self.ops[from + 1..at].iter().any(|op| op.defs.contains(&rank)) {
+                                    return Err(format!("{}: (a) its release hands on the rank it waited with, plus 1", place()));
+                                }
                             }
                             if addr.offset != load_offset {
                                 return Err(format!("{}: (a) its release writes the word it waits on", place()));
@@ -952,8 +966,10 @@ impl<'a> Program<'a> {
                 }
             }
             waits.push(pc);
+            ranks.push(rank);
         }
         self.turn_waits = waits;
+        self.turn_ranks = ranks;
         Ok(())
     }
 }
@@ -1549,9 +1565,11 @@ struct Warp {
     open: Vec<(u32, u64)>,
     /// The access last made by some statements, with the statement, time and epoch.
     recent: [(u32, u32, u32, Option<Access>); RECENT],
-    /// The lanes that waited for a turn ([`Program::turn_waits`]) and have not handed it on, and each one's word.
+    /// The lanes that waited for a turn ([`Program::turn_waits`]) and have not handed it on, each one's word, and the
+    /// rank it waited with where the machine knows it.
     turns: u32,
     turn_at: [u64; 32],
+    turn_rank: [Option<u64>; 32],
 }
 
 /// Products of one warp that one `tcgen05.commit` will cover.
@@ -1640,6 +1658,7 @@ impl Warp {
             recent: [(0, 0, 0, None); RECENT],
             turns: 0,
             turn_at: [0; 32],
+            turn_rank: [None; 32],
         }
     }
 
@@ -4130,34 +4149,46 @@ impl<'a> Machine<'a> {
                     let from = self.global_addr((c, w, lane), addr);
                     self.check_global_access(base_reg, from, 4, 4, false, false)?;
                 }
-                if self.program.turn_waits.contains(&(pc + 2)) {
-                    let words: Vec<(usize, Val)> = lanes(mask).map(|lane| (lane, self.global_addr((c, w, lane), addr))).collect();
+                if let Some(wait) = self.program.turn_waits.iter().position(|&at| at == pc + 2) {
+                    let rank = self.program.turn_ranks[wait];
+                    let words: Vec<(usize, Val, Val)> = lanes(mask)
+                        .map(|lane| (lane, self.global_addr((c, w, lane), addr), self.ctas[c].warps[w].regs.get(rank, lane)))
+                        .collect();
                     let warp = &mut self.ctas[c].warps[w];
                     if warp.turns & mask != 0 {
                         return Err("waits for a turn before it hands on the last".into());
                     }
-                    for (lane, word) in words {
+                    for (lane, word, rank) in words {
                         if !word.is_known() {
                             return Err("waits for a turn at a word it cannot name".into());
                         }
                         warp.turn_at[lane] = word.bits;
+                        warp.turn_rank[lane] = rank.is_known().then_some(rank.bits);
                     }
                     warp.turns |= mask;
                 }
                 self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
                 self.followers.same(warp, *dst, mask);
             }
-            PtxInst::StoreReleaseU32 { addr, .. } => {
+            PtxInst::StoreReleaseU32 { addr, src } => {
                 self.global_store((c, w), op, mask)?;
-                // A lane that holds a turn hands on that one, at the word it waited on.
-                let words: Vec<(usize, Val)> = lanes(mask).map(|lane| (lane, self.global_addr((c, w, lane), addr))).collect();
+                // A lane that holds a turn hands on that one, at the word it waited on, to the rank it waited with plus 1
+                // where the machine knows both.
+                let words: Vec<(usize, Val, Val)> = lanes(mask)
+                    .map(|lane| (lane, self.global_addr((c, w, lane), addr), self.ctas[c].warps[w].regs.get(reg_of(src), lane)))
+                    .collect();
                 let warp = &mut self.ctas[c].warps[w];
-                for (lane, word) in words {
+                for (lane, word, value) in words {
                     if warp.turns & 1 << lane == 0 {
                         continue;
                     }
                     if !word.is_known() || word.bits != warp.turn_at[lane] {
                         return Err("hands on a turn other than the one it waited for".into());
+                    }
+                    if let Some(rank) = warp.turn_rank[lane].filter(|_| value.is_known()) {
+                        if value.bits as u32 != (rank as u32).wrapping_add(1) {
+                            return Err("hands on its turn to other than the rank it waited with plus 1".into());
+                        }
                     }
                     warp.turns &= !(1 << lane);
                 }

@@ -261,6 +261,10 @@ fn parse_attention_edges(
         return Ok(Err("rime.attention rotary_dim, rope_span, query_rope and key_rope describe rope, query_norm_eps query_norm".into()));
     }
     let rope = pairing.map(|interleaved| Rope { rotary_dim, interleaved, trailing, rows: false });
+    // `Q'` is the queries as their prologue leaves them: a forward keeps it only where it has one.
+    if forward && keeps && !(query_norm || query_rope) {
+        return Ok(Err("keeps_prologued keeps the queries' prologue: set query_norm or a rope that turns the queries".into()));
+    }
     if forward {
         let prologue = (query_norm || query_rope).then(|| QueryPrologue {
             norm_eps: query_norm.then(|| eps.unwrap_or(1e-6).to_bits()),

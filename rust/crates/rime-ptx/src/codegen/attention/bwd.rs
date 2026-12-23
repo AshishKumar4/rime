@@ -199,18 +199,19 @@ pub(super) fn emit_rope_pullback_rows(body: &mut Vec<String>, spec: &AttentionCo
         Side::Key => ("%r_seq_kv", "ptr_key_cos", "ptr_key_sin"),
     };
     surface::emit_row_address(body, spec, side, "%rd_rt_row", base, (tok, seq), (bh, head), 4 * d);
-    let batch = match spec.surface.layout {
-        AttentionLayout::Bshd => "%r_batch".to_string(),
-        AttentionLayout::Bhsd => {
-            let heads = match side {
-                Side::Query => spec.surface.heads,
-                Side::Key => spec.surface.heads / spec.gqa_ratio,
-            };
-            body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
-            "%r_rt_b".to_string()
-        }
-    };
+    // Tables of each batch row take the token's batch row (whose heads are whole groups, `reads_rows`).
     if rope.rows {
+        let batch = match spec.surface.layout {
+            AttentionLayout::Bshd => "%r_batch".to_string(),
+            AttentionLayout::Bhsd => {
+                let heads = match side {
+                    Side::Query => spec.surface.heads,
+                    Side::Key => spec.surface.heads / spec.gqa_ratio,
+                };
+                body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
+                "%r_rt_b".to_string()
+            }
+        };
         body.push(format!("mad.lo.u32 %r_rt_t, {batch}, {seq}, {tok};"));
     } else {
         body.push(format!("mov.u32 %r_rt_t, {tok};"));
@@ -1571,10 +1572,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 );
             }
             // `%p_m2`: whether the CTA reads the chunk from tensor memory, which holds it where a query tile came.
+            // `%p_tk_store`: whether the row's chunk goes to memory, `%p_in_kv` (the row's, which its rotation takes after) but
+            // past the narrower gradient.
             body.extend([
                 "selp.b64 %rd_dk_ptr, %rd_dv_ptr, %rd_dk_ptr, %p_values;".into(),
                 format!("selp.u32 %r_q_lim, {}, {}, %p_values;", spec.value_dim, spec.head_dim),
                 "mov.pred %p_m2, %p_acc_kv;".into(),
+                "mov.pred %p_tk_store, %p_in_kv;".into(),
             ]);
             for chunk in 0..wide / 8 {
                 let col_base = chunk * 8;
@@ -1583,7 +1587,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     body.extend([
                         format!("setp.lt.u32 %p_mask, {col_base}, %r_q_lim;"),
                         "and.pred %p_m2, %p_m2, %p_mask;".into(),
-                        "and.pred %p_in_kv, %p_in_kv, %p_mask;".into(),
+                        "and.pred %p_tk_store, %p_tk_store, %p_mask;".into(),
                     ]);
                 }
                 body.extend((0..8).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
@@ -1597,7 +1601,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 drained = body.len();
                 for c in [0u32, 4] {
                     body.push(format!(
-                        "@%p_in_kv st.global.v4.f32 [%rd_dk_ptr + {}], {};",
+                        "@%p_tk_store st.global.v4.f32 [%rd_dk_ptr + {}], {};",
                         (col_base + c) * 4,
                         lanes_of_four("%f_s", c)
                     ));
@@ -1655,6 +1659,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         "%p_q_end",
                         "%p_in_q",
                         "%p_in_kv",
+                        "%p_tk_store",
                         "%p_load_q",
                         "%p_mask",
                         "%p_m2",

@@ -87,6 +87,12 @@ pub enum Bias {
 }
 
 impl Bias {
+    /// Whether its gradient sums the logits' gradients of each key over the rows, which a CTA's warps each add their part
+    /// of into the same word (`emit_bias_grad_columns`): a key's bias, and a separable bias's columns.
+    pub(super) const fn grads_sum_columns(self) -> bool {
+        matches!(self, Self::Key { .. } | Self::Separable)
+    }
+
     /// Whether CTAs of different batch rows, heads or tiles of keys add into one place of its gradient: a term shared by
     /// the rows or heads, or a band's shared by the queries (whose column `k - origin` keys of several tiles reach).
     pub(super) fn grads_meet_across_ctas(self) -> bool {
@@ -332,15 +338,19 @@ impl AttentionCodegenSpec {
         self.surface.heads / self.gqa_ratio
     }
 
-    /// Whether some operand gives each batch row its own: its index is then needed.
+    /// Whether some operand gives each batch row its own: its index is then needed. Rotations' tables of each batch row
+    /// are such operands.
     pub(super) fn reads_rows(&self) -> bool {
         let s = &self.surface;
+        let row_tables = s.query_prologue.and_then(|prologue| prologue.rope).is_some_and(|rope| rope.rows)
+            || s.rope_pullback.is_some_and(|back| back.rope.rows);
         s.layout == AttentionLayout::Bshd
             || s.spans.is_some()
             || s.starts_with_state()
             || s.cache.is_some()
             || s.bias.is_some()
             || s.dropout.is_some()
+            || row_tables
     }
 
     /// The mask that decides which tiles a CTA walks: every one where a fill gives hidden keys a logit.
@@ -1416,7 +1426,7 @@ pub(super) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSp
 /// Whether the bias's gradient sums the logits' gradients of each key over the rows (a key's, a separable bias's
 /// columns).
 pub(super) fn bias_sums_columns(spec: &AttentionCodegenSpec) -> bool {
-    spec.surface.bias_grads && matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable))
+    spec.surface.bias_grads && spec.surface.bias.is_some_and(Bias::grads_sum_columns)
 }
 
 /// Whether the bias's gradient sums the logits' gradients of each row over the keys (a separable bias's rows).
@@ -2309,14 +2319,15 @@ pub(super) fn emit_query_prologue(
     let (first, last) = match prologue.rope {
         Some(rope) => {
             let half = rope.rotary_dim / 2;
-            let batch = match spec.surface.layout {
-                AttentionLayout::Bshd => "%r_batch".to_string(),
-                AttentionLayout::Bhsd => {
-                    body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
-                    "%r_pl_b".to_string()
-                }
-            };
+            // Tables of each batch row take the query's batch row.
             if rope.rows {
+                let batch = match spec.surface.layout {
+                    AttentionLayout::Bshd => "%r_batch".to_string(),
+                    AttentionLayout::Bhsd => {
+                        body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
+                        "%r_pl_b".to_string()
+                    }
+                };
                 body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
             } else {
                 body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
