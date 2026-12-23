@@ -364,7 +364,7 @@ pub(super) enum Side {
 
 impl AttentionCodegenSpec {
     /// Key heads of a batch row, where an operand reads batch rows (whose heads are then whole groups of them).
-    fn kv_heads(&self) -> u32 {
+    pub(super) fn kv_heads(&self) -> u32 {
         self.surface.heads / self.gqa_ratio
     }
 
