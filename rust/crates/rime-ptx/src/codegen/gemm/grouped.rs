@@ -103,24 +103,37 @@ pub(crate) fn emit_bank_group(body: &mut Vec<String>, first: bool) {
 }
 
 /// The registers a call reading a bank's matrices from `first` on holds them in (`emit_load_first`).
-pub(crate) fn first_registers() -> [PtxRegDecl; 2] {
-    [PtxRegDecl::named(PtxType::U32, &["%r_first", "%r_gw"]), PtxRegDecl::named(PtxType::U64, &["%rd_first"])]
+pub(crate) fn first_registers() -> [PtxRegDecl; 3] {
+    [
+        PtxRegDecl::named(PtxType::U32, &["%r_first", "%r_gw", "%r_room"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_first"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_first"]),
+    ]
 }
 
-/// Loads the bank's first matrix `%r_first` from `p_first` where the call reads one (`GroupedCall::first`).
+/// Loads the bank's first matrix `%r_first` from `p_first` where the call reads one (`GroupedCall::first`), within
+/// the bank as XLA's dynamic slice takes it: a negative one from 0, and none past the bank's `p_bank` matrices
+/// less the call's `p_groups`, so that no group reads past the bank.
 pub(crate) fn emit_load_first(body: &mut Vec<String>, first: bool) {
     if first {
         body.push("ld.param.u64 %rd_first, [p_first];".into());
         body.push("cvta.to.global.u64 %rd_first, %rd_first;".into());
         body.push("ld.global.u32 %r_first, [%rd_first];".into());
+        body.push("ld.param.u32 %r_room, [p_bank];".into());
+        body.push("ld.param.u32 %r_gw, [p_groups];".into());
+        body.push("sub.u32 %r_room, %r_room, %r_gw;".into());
+        body.push("setp.ge.u32 %p_first, %r_first, 0x80000000;".into());
+        body.push("selp.u32 %r_first, 0, %r_first, %p_first;".into());
+        body.push("min.u32 %r_first, %r_first, %r_room;".into());
     }
 }
 
 /// The registers a call scattering its rows holds them in (`emit_scattered_row`).
-pub(crate) fn scatter_registers() -> [PtxRegDecl; 2] {
+pub(crate) fn scatter_registers() -> [PtxRegDecl; 3] {
     [
         PtxRegDecl::named(PtxType::U32, &["%r_sr0", "%r_sr1", "%r_srow"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_sct", "%rd_sct_at"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_sct"]),
     ]
 }
 
@@ -134,7 +147,9 @@ pub(crate) fn emit_load_scatter(body: &mut Vec<String>, scatter: bool) {
 }
 
 /// The register holding the output row the product's `row` lies at: `scatter[row]`, loaded into `stored`
-/// (where `ok` holds, when given), where the call scatters its rows; else `row` itself.
+/// (where `ok` holds, when given), where the call scatters its rows; else `row` itself. A scattered row the
+/// output does not have (a negative or past `%r_M_out`) clears `ok`, so that nothing is stored for it; with no
+/// `ok`, `%p_sct` says whether it has it.
 pub(crate) fn emit_scattered_row<'r>(
     body: &mut Vec<String>,
     scatter: bool,
@@ -150,6 +165,10 @@ pub(crate) fn emit_scattered_row<'r>(
     body.push(format!("{guard}mul.wide.u32 %rd_sct_at, {row}, 4;"));
     body.push(format!("{guard}add.u64 %rd_sct_at, %rd_sct, %rd_sct_at;"));
     body.push(format!("{guard}ld.global.u32 {stored}, [%rd_sct_at];"));
+    body.push(format!("setp.lt.u32 %p_sct, {stored}, %r_M_out;"));
+    if let Some(ok) = ok {
+        body.push(format!("and.pred {ok}, {ok}, %p_sct;"));
+    }
     stored
 }
 
@@ -631,19 +650,20 @@ fn build_gmm_abi_and_params(
         // The element program's sides and further outputs over the output's `[M_out, N_out]` and the groups.
         let rows = Extent::of(if has_gather { gather_arg_idx } else { 0 }, 0);
         let cols = Extent { arg: 1, dim: w_n_dim, div: if is_gated { 2 } else { 1 } };
-        hooked.declare(&mut declared, Extents { rows, cols, groups });
+        hooked.declare(&mut declared, Extents { rows, cols, groups })?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`).
     if let Some(read) = hooks.a {
         let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
-        Hooked::of(read.program, Role::A).declare(&mut declared, extents);
+        Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
         let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(1, 3 - w_n_dim), groups };
-        Hooked::of(read.program, Role::B).declare(&mut declared, extents);
+        Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
     if first {
-        // The bank's first matrix the call multiplies, after every other operand (`GroupedCall::first`).
+        // The bank's first matrix the call multiplies, after every other operand (`GroupedCall::first`), and how
+        // many matrices the bank holds, which it stays within.
         declared.params.push(PtxParam { name: "p_first".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         declared.param_roles.push(FormalParamRole::DeviceArg(declared.arg_specs.len() as u8));
         declared.arg_specs.push(FormalBufferSpec {
@@ -653,6 +673,9 @@ fn build_gmm_abi_and_params(
             same_dtype_as_arg: None,
         });
         declared.scalar_rules.push(ScalarParamRule::Any);
+        declared.params.push(PtxParam { name: "p_bank".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        declared.param_roles.push(FormalParamRole::ScalarU32);
+        declared.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 1, dim: 0 });
     }
     if call.scatter {
         // The output row each of the product's rows lies at, the last operand (`GroupedCall::scatter`).
@@ -729,7 +752,7 @@ fn build_gmm_hopper(
     let mut staging =
         Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some("%r_N"), stages, tx_bytes > 0, a_bytes + b_bytes);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"));
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"), req.accurate);
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -856,7 +879,15 @@ fn build_gmm_hopper(
         }
     }
     if !b_uses_tma {
-        body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_kbytes;".into());
+        // Its matrices a W's rows apart as they lie, read through a program or not (a bank's alike).
+        let w_row = match hooks.b {
+            Some(read) => {
+                read.emit_row_bytes(&mut body, "%r_K", "%r_sg_tmp");
+                "%r_sg_tmp"
+            }
+            None => "%r_kbytes",
+        };
+        body.push(format!("mul.wide.u32 %rd_w_stride, %r_N, {w_row};"));
     }
     staging.emit_setup(&mut body);
     body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
@@ -2798,7 +2829,7 @@ pub fn plan_grouped_gmm_called(
     call: GroupedCall<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let hooks = call.hooks;
-    hooks.fits(spec.req).map_err(EmitError::Internal)?;
+    hooks.admitted(spec.req, facts)?;
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || facts.target_sm != spec.target_sm
@@ -2825,7 +2856,7 @@ pub fn plan_grouped_gmm_called(
     } else {
         plan.exec_family()
     };
-    hooks.read_on(exec_family).map_err(EmitError::Internal)?;
+    hooks.read_on(exec_family, !spec.b_kn || b_kn_swz.is_some())?;
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if is_block_scaled_in || is_weight_only_mxfp8 {

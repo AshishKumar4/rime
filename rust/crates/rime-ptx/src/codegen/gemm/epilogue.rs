@@ -1722,6 +1722,10 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     body.push("add.u32 %r_ps4, %r_ps4, %r_ps1;".into());
     body.push("selp.u32 %r_ps4, %r_ps3, %r_ps4, %p_ps0;".into());
     let stored = emit_scattered_row(body, scatter, "%r_ps4", None, "%r_srow");
+    if scatter {
+        // A row scattered where the output has none stores nothing.
+        body.push("@!%p_sct bra L_TAIL_ROW_NEXT;".into());
+    }
     body.push("mov.u32 %r_gcol, %r_ps5;".into());
     body.push("L_TAIL_COL:".into());
     body.push("setp.ge.u32 %p_ps0, %r_gcol, %r_ldo;".into());

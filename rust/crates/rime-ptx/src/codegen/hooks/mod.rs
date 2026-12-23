@@ -191,20 +191,20 @@ impl Extent {
 
     /// The extent itself as a formal dimension.
     pub const fn whole(self) -> DimConstraint {
-        self.runs(1)
+        let (arg, dim) = (self.arg, self.dim);
+        match self.div {
+            1 => DimConstraint::EqArgDim { arg, dim },
+            div => DimConstraint::DivArgDim { arg, dim, div },
+        }
     }
 
-    /// Its runs of `span`, each one value (`ceil(extent / span)`).
-    pub const fn runs(self, span: u16) -> DimConstraint {
+    /// Its runs of `span`, each one value (`ceil(extent / span)`): none where the ABI states no such divisor
+    /// (`div * span` past 16 bits).
+    pub fn runs(self, span: u16) -> Option<DimConstraint> {
         let (arg, dim) = (self.arg, self.dim);
-        match (self.div, span) {
-            (1, 1) => DimConstraint::EqArgDim { arg, dim },
-            (div, 1) => DimConstraint::DivArgDim { arg, dim, div },
-            (div, span) => DimConstraint::CeilDivArgDim {
-                arg,
-                dim,
-                div: div * span,
-            },
+        match span {
+            1 => Some(self.whole()),
+            span => Some(DimConstraint::CeilDivArgDim { arg, dim, div: self.div.checked_mul(span)? }),
         }
     }
 }
@@ -364,6 +364,18 @@ impl Program {
         &self.outputs
     }
 
+    /// Whether it reads its element's group: a side laid by group, or the group's coordinate.
+    pub fn reads_group(&self) -> bool {
+        self.sides.iter().any(|side| side.index.group) || self.nodes.contains(&Node::Coordinate(Coordinate::Group))
+    }
+
+    /// Whether it rounds a value to an FP8 type or stores one as such, which takes a target's FP8 conversions.
+    pub fn makes_fp8(&self) -> bool {
+        let fp8 = |dtype: Dtype| matches!(dtype, Dtype::F8E4M3 | Dtype::F8E5M2);
+        self.nodes.iter().any(|node| matches!(node, Node::Round(dtype, _) if fp8(*dtype)))
+            || self.outputs.iter().any(|output| fp8(output.dtype))
+    }
+
     /// What `value`'s node makes.
     pub fn kind(&self, value: Value) -> Kind {
         kind_of(&self.nodes[value.index()], &self.sides)
@@ -473,13 +485,14 @@ impl Program {
     }
 
     /// Each side operand's formal buffer, its dimensions the family's extents': the rows' and the columns'
-    /// where its own buffers state them (`Extent`), a group's as it states its groups' count.
+    /// where its own buffers state them (`Extent`), a group's as it states its groups' count; none where a run
+    /// of a side is one no ABI divisor states (`Extent::runs`).
     pub fn side_specs(
         &self,
         rows: Extent,
         cols: Extent,
         groups: DimConstraint,
-    ) -> Vec<FormalBufferSpec> {
+    ) -> Option<Vec<FormalBufferSpec>> {
         self.sides
             .iter()
             .map(|side| {
@@ -491,7 +504,7 @@ impl Program {
                 for (axis, extent) in [(index.row, rows), (index.col, cols)] {
                     match axis {
                         Axis::Broadcast => {}
-                        Axis::Block(span) => spanned.push(extent.runs(span)),
+                        Axis::Block(span) => spanned.push(extent.runs(span)?),
                         Axis::Periodic(period) => {
                             spanned.push(DimConstraint::Fixed(u32::from(period)))
                         }
@@ -502,12 +515,12 @@ impl Program {
                 }
                 let mut dims = [DimConstraint::AnyPos; 5];
                 dims[..spanned.len()].copy_from_slice(&spanned);
-                FormalBufferSpec {
+                Some(FormalBufferSpec {
                     dtype_mask: dtype_bit(side.dtype.buffer()),
                     rank: Some(spanned.len() as u8),
                     dims,
                     same_dtype_as_arg: None,
-                }
+                })
             })
             .collect()
     }
@@ -903,7 +916,7 @@ mod tests {
         let normed = b.binary(Binary::Mul, scaled, weight).unwrap();
         b.output(normed, Dtype::Bf16).unwrap();
         let program = b.finish().unwrap();
-        let specs = program.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos);
+        let specs = program.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos).unwrap();
         assert_eq!(specs[0].rank, Some(2));
         assert_eq!(
             specs[0].dims[1],
@@ -941,7 +954,7 @@ mod tests {
         let kept = b.select(mask, scaled, zero).unwrap();
         b.output(kept, Dtype::Bf16).unwrap();
         let program = b.finish().unwrap();
-        let specs = program.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos);
+        let specs = program.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos).unwrap();
         assert_eq!(
             (specs[0].rank, specs[0].dims[0]),
             (Some(1), DimConstraint::Fixed(2048))

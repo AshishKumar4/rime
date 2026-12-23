@@ -215,6 +215,10 @@ pub enum GemmPlanError {
     TmemBudgetExceeded,
     SmemBudgetExceeded,
     TileUnsupportedOnFamily,
+    /// An element program the kernel does not take at its sites (`gemm::hooked::Hooks::admitted`): its lanes,
+    /// outputs or reads unlike the product's, a group or FP8 conversion the kernel or target lacks, or a side's
+    /// runs no ABI divisor states.
+    ProgramUnfit,
     Legalize(IsaLegalityError),
 }
 
