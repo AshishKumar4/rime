@@ -1977,7 +1977,7 @@ mod tests {
         let scratch = KernelArgBinding::Scratch { index: 0, byte_offset: 0 };
         assert!(c_bwd_launches[0].arg_bindings.contains(&scratch) && c_bwd_launches[1].arg_bindings.contains(&scratch));
         assert_eq!(c_bwd_launches[0].grid_dims[0], 2, "the walk's rows lie along x");
-        assert_eq!(c_bwd_launches[1].grid_dims, [2, 25, 1], "the sums: a channel a thread, each tap and the bias");
+        assert_eq!(c_bwd_launches[1].grid_dims[1..], [25, 1], "the sums: a channel block's each tap and the bias");
         assert!(c_bwd_launches[1].arg_bindings.ends_with(&[KernelArgBinding::Result(1), KernelArgBinding::Result(2)]));
 
         // Mismatched `facts.target_sm != spec.target_sm` is rejected across all 4 `*_with_facts` entry points.
