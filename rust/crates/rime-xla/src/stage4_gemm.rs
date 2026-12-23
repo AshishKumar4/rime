@@ -10,7 +10,7 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
-    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_hooked,
+    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_called, GroupedCall,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
     emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_hooked, validate_gemm_round_pre_act,
@@ -292,6 +292,9 @@ pub struct Stage4GemmPlan {
     pub input_tiled_scales: bool,
     /// The element programs a dense or grouped GEMM runs (`PlanHooks`).
     pub hooks: PlanHooks,
+    /// Whether a grouped GEMM's matrices are a bank's from its last operand `first` on (`GroupedCall::first`),
+    /// its composite's `first` attribute.
+    pub first: bool,
 }
 
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
@@ -359,6 +362,9 @@ impl Stage4GemmPlan {
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
+        if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
+            return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
+        }
         if !self.hooks.is_empty() && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
             return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm".into());
         }
@@ -618,7 +624,7 @@ impl Stage4GemmPlan {
                 facts,
                 self.hooks.hooks(),
             ),
-            GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_hooked(
+            GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_called(
                 GroupedGemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -628,7 +634,7 @@ impl Stage4GemmPlan {
                     round_pre_act: self.round_pre_act,
                 },
                 facts,
-                self.hooks.hooks(),
+                GroupedCall { hooks: self.hooks.hooks(), first: self.first },
             ),
             GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
@@ -738,7 +744,8 @@ impl Stage4GemmPlan {
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
         ) && self.req.requested_splits != 0;
-        let has_v016_ext = self.input_tiled_scales || gemm_rpa || gemm_splits || !self.hooks.is_empty();
+        let has_v016_ext =
+            self.input_tiled_scales || gemm_rpa || gemm_splits || !self.hooks.is_empty() || self.first;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
             out.push(self.epilogue_scales.to_mask());
@@ -749,7 +756,8 @@ impl Stage4GemmPlan {
                     | (u8::from(gemm_splits) << 2)
                     | (u8::from(self.hooks.epilogue.is_some()) << 3)
                     | (u8::from(self.hooks.a.is_some()) << 4)
-                    | (u8::from(self.hooks.b.is_some()) << 5);
+                    | (u8::from(self.hooks.b.is_some()) << 5)
+                    | (u8::from(self.first) << 6);
                 out.push(flags);
                 if gemm_splits {
                     out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
@@ -819,6 +827,7 @@ impl Stage4GemmPlan {
             }
         };
         let mut hooks = PlanHooks::default();
+        let mut first = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -830,7 +839,7 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 || (flags & !0x3f) != 0 {
+                if flags == 0 || (flags & !0x7f) != 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
@@ -869,6 +878,7 @@ impl Stage4GemmPlan {
                 if (flags & 0x08) != 0 {
                     hooks.epilogue = Some(decode_program(&mut cur)?);
                 }
+                first = (flags & 0x40) != 0;
                 for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
                     if (flags & bit) != 0 {
                         let stored = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -926,6 +936,7 @@ impl Stage4GemmPlan {
             epilogue_scales,
             input_tiled_scales,
             hooks,
+            first,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -1020,6 +1031,11 @@ fn build_gemm_plan(
                 };
             }
             let [epilogue, prologue_a, prologue_b] = programs;
+            // A grouped GEMM's matrices as a bank's, from its last operand `first` on.
+            let first = attrs.take_bool("first", false)?;
+            if first && !matches!(kind, GemmKernelKind::GroupedGmm) {
+                return Ok(Err("a bank's first matrix is read by rime.grouped_gmm alone".into()));
+            }
             let scale_mode = match attrs.take_str("scale_mode")? {
                 Some(s) => match GemmScaleMode::from_str_name(s) {
                     Ok(sm) => sm,
@@ -1234,7 +1250,11 @@ fn build_gemm_plan(
                     };
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
-                        positive_u32_dim(req.operands[1].dims[0], "G"),
+                        // A bank's matrices from `first` on: the call's groups are its offsets' (`GroupedCall`).
+                        positive_u32_dim(
+                            if first { req.operands[2].dims[0].saturating_sub(1) } else { req.operands[1].dims[0] },
+                            "G",
+                        ),
                         positive_u32_dim(w_n_raw, "N"),
                         positive_u32_dim(raw_k, "K"),
                     ) else {
@@ -1395,6 +1415,7 @@ fn build_gemm_plan(
                 epilogue_scales,
                 input_tiled_scales,
                 hooks,
+                first,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1574,6 +1595,7 @@ fn build_gemm_plan(
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
+                first: false,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1716,6 +1738,7 @@ fn build_gemm_plan(
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
+                first: false,
             }
         }
         GemmKernelKind::LinearCe => {
@@ -1790,6 +1813,7 @@ fn build_gemm_plan(
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
+                first: false,
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -1847,6 +1871,7 @@ fn build_gemm_plan(
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
+                first: false,
             }
         }
     };

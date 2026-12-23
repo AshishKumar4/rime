@@ -19,7 +19,7 @@ use rime_ptx::codegen::gemm::{
     emit_syrk_ptx,
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_hooked, emit_grouped_tgmm_ptx,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx, GroupedCall,
     emit_stage4_gemm_ptx_hooked, Hooks, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
@@ -2014,7 +2014,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             )
             .unwrap();
             check_clean_cubin("gemm_s4_hooked_dense", &dense, sm, &dense.module.kernels[0].name, ptxas, &scratch, &mut report);
-            let grouped = emit_grouped_gmm_ptx_hooked(
+            let grouped = emit_grouped_gmm_ptx_called(
                 GroupedGemmSpec {
                     target_sm: sm,
                     req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..hooked_req },
@@ -2024,7 +2024,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     round_pre_act: false,
                 },
                 facts,
-                Hooks { epilogue: Some(&program), ..Hooks::default() },
+                GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, first: false },
             )
             .unwrap();
             check_clean_cubin(

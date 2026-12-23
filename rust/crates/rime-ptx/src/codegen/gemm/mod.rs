@@ -34,7 +34,7 @@ pub use epilogue::{
     GemmEpilogueScales, derive_gemm_plan_for_layout, validate_gemm_round_pre_act,
 };
 pub use grouped::{
-    GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_hooked, emit_grouped_gmm_ptx_with_facts,
+    GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts,
 };
@@ -7084,7 +7084,7 @@ mod tests {
         let mut sm80_2cta = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         sm80_2cta.multiprocessors = 2;
         let (m_out, n, k, groups) = (24u32, 16u32, 32u32, 2u32);
-        let kernel = emit_grouped_gmm_ptx_hooked(
+        let kernel = emit_grouped_gmm_ptx_called(
             GroupedGemmSpec {
                 target_sm: TargetSm::Sm80,
                 req: GemmPlanRequest {
@@ -7105,7 +7105,7 @@ mod tests {
                 round_pre_act: false,
             },
             sm80_2cta,
-            Hooks { epilogue: Some(&program), ..Hooks::default() },
+            GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, first: false },
         )
         .unwrap();
         let grid_x = match kernel.formal_abi.grid_rules[0] {
@@ -7161,6 +7161,95 @@ mod tests {
                 assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
                 let kept = f64::from(sums[r * n as usize + c]);
                 assert!((kept - sum).abs() <= 1e-2 * sum.abs().max(1.0), "({r}, {c}) sum: {kept} != {sum}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_grouped_gemm_multiplies_a_banks_matrices_from_its_first_behavioral_ptx_eval() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+
+        // A bank of 4 matrices, of which the call's 2 groups multiply the 2nd and 3rd (`first` = 1), each
+        // with its own bias.
+        let base = base_stage4_req();
+        let mut sm80_2cta = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        sm80_2cta.multiprocessors = 2;
+        let (m_out, n, k, groups, bank, first) = (24u32, 16u32, 32u32, 2u32, 4u32, 1u32);
+        let kernel = emit_grouped_gmm_ptx_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm80,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Bias,
+                    m: m_out,
+                    n,
+                    k,
+                    groups,
+                    uses_pdl: false,
+                    ..base
+                },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm80_2cta,
+            GroupedCall { first: true, ..GroupedCall::default() },
+        )
+        .unwrap();
+        let grid_x = match kernel.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(count) => count,
+            _ => 1,
+        };
+        let a: Vec<f32> = (0..(m_out * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
+            .collect();
+        let w: Vec<f32> = (0..(bank * n * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 9) as f32 - 4.0) * 0.25)))
+            .collect();
+        let bias: Vec<f32> = (0..(bank * n) as usize).map(|i| i as f32 * 0.5).collect();
+        let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [grid_x, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_bias", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_first", ParamVal::Buf(5)),
+            ],
+            vec![
+                bf16_bytes(&a),
+                bf16_bytes(&w),
+                offsets,
+                f32_bytes(&bias),
+                f32_bytes(&vec![999.0; (m_out * n) as usize]),
+                first.to_le_bytes().to_vec(),
+            ],
+        );
+        let out = read_f32s(&res.buffers[4]);
+        for r in 0..m_out as usize {
+            let matrix = first as usize + usize::from(r >= 10);
+            for c in 0..n as usize {
+                let dot: f64 = (0..k as usize)
+                    .map(|kk| f64::from(a[r * k as usize + kk]) * f64::from(w[(matrix * n as usize + c) * k as usize + kk]))
+                    .sum();
+                let want = dot + f64::from(bias[matrix * n as usize + c]);
+                let got = f64::from(out[r * n as usize + c]);
+                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
             }
         }
     }

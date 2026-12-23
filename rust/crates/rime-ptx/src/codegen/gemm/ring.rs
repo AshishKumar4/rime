@@ -30,7 +30,8 @@ use crate::codegen::gemm::epilogue::{
     epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedGemmSpec, emit_gmm_tma_atoms, emit_tgmm_tile_header, emit_tgmm_transpose_stage,
+    GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_tgmm_tile_header,
+    emit_tgmm_transpose_stage, first_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, epilogue_element};
 use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
@@ -1021,11 +1022,14 @@ fn build_ws_tcgen05_kernel(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hooks: Hooks<'_>,
+    call: GroupedCall<'_>,
 ) -> PtxKernel {
     let req = cfg.req;
     let is_gmm = cfg.is_gmm;
+    let (hooks, first) = (call.hooks, call.first);
     let hooked = hooks.epilogue();
+    // The bank's matrix a group multiplies, where the call's matrices are a bank's (`GroupedCall::first`).
+    let gw = bank_group(first);
     // An element of the output: its row, column and group, the extents the program's sides are laid over.
     let element = Element {
         row: "%r_grow",
@@ -1208,6 +1212,7 @@ fn build_ws_tcgen05_kernel(
         }
         body.push("ld.param.u64 %rd_off, [p_offsets];".into());
         body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
+        emit_load_first(&mut body, first);
     } else if b_uses_tma {
         body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
         body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
@@ -1531,18 +1536,19 @@ fn build_ws_tcgen05_kernel(
             body.push(format!("div.u32 %r_gtm, %r_gtm, {};", plan.tile_m));
             body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
             body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
+            emit_bank_group(body, first);
             if setup_ep_ptrs && req.epilogue.has_bias() {
-                body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
+                body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                 body.push("add.u64 %rd_bias, %rd_bias_all, %rd_ep_off;".into());
             }
             if setup_ep_ptrs && cfg.epilogue_scales.has_b_column_scales {
-                body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
+                body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                 body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
             }
             if role == "TMA" && !b_uses_tma {
-                body.push("cvt.u64.u32 %rd_ep_off, %r_g;".into());
+                body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
                 body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
                 body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
             }
@@ -1557,7 +1563,7 @@ fn build_ws_tcgen05_kernel(
                 } else {
                     body.push("mul.wide.u32 %rd_ep_off, %r_N, %r_kblks;".into());
                 }
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_g;".into());
+                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {gw};"));
                 body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
             }
@@ -1805,7 +1811,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_kcoord",
                 "%r_arow",
                 "%r_bcol",
-                "%r_g",
+                gw,
                 "%r_ldo",
                 "%r_bar",
                 a_bytes,
@@ -2570,6 +2576,9 @@ fn build_ws_tcgen05_kernel(
         reg_decls.push(PtxRegDecl::named(PtxType::B128, &["%q_clc"]));
     }
     let mut reg_decls = staging.with_registers(reg_decls);
+    if first {
+        reg_decls.extend(first_registers());
+    }
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
     }
@@ -2614,7 +2623,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
         plan,
         kernel_name,
         params,
-        hooks,
+        GroupedCall { hooks, first: false },
     )
 }
 
@@ -2625,7 +2634,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
     b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
-    hooks: Hooks<'_>,
+    call: GroupedCall<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
         WsTcgen05Config {
@@ -2642,7 +2651,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
         plan,
         kernel_name,
         params,
-        hooks,
+        call,
     )
 }
 
