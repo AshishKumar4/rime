@@ -1064,7 +1064,19 @@ fn attention_takes_its_whole_surface() {
         let grads = bias.grads(call, &dlogit).into_iter().zip(dbias).enumerate();
         checks.extend(grads.map(|(i, (want, got))| (format!("dbias{i}"), got, want)));
         for (name, got, want) in checks {
-            assert_near(&format!("{what} backward {name}"), &values(&mut stream, &got), &want, 0.02);
+            let got = values(&mut stream, &got);
+            assert_near(&format!("{what} backward {name}"), &got, &want, 0.02);
+            // A row whose keys but one weigh nothing (none hidden, or hidden under a fill no power of 2 holds) weighs that
+            // one 1 exactly, so its `D` is the key's `dP` by the same products and its `dQ` exactly nothing (A2b).
+            let one_hot = |row: usize, query: usize| (0..call.keys).filter(|key| sees(row, query, *key)).count() == 1;
+            if name == "dq" && fill.is_none_or(|fill| f64::from(fill) * std::f64::consts::LOG2_E < -150.0) {
+                for (row, query, head, col) in iproduct(b, sq, h).flat_map(|(row, query, head)| (0..call.width).map(move |col| (row, query, head, col))) {
+                    if one_hot(row, query) {
+                        let at = call.at((row, head, h), (query, sq), (col, call.width));
+                        assert!(got[at] == 0.0, "{what}: dQ of a row of one key, row {row} query {query} head {head}: {}", got[at]);
+                    }
+                }
+            }
         }
     }
 }

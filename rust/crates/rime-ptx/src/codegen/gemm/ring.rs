@@ -114,7 +114,7 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     uses_tma: bool,
     bars_reg: &str,
     stage_stride: u32,
-    kt_reg: &str,
+    (kt_reg, steps): (&str, Option<u32>),
     tag: &str,
     mut emit_issue_stage: FIssue,
     mut emit_compute_stage: FCompute,
@@ -122,7 +122,12 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     FIssue: FnMut(&mut Vec<String>, &str, &str, &str, &str),
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
+    // A ring as deep as the launch's steps where they are known (`steps`, a depth its ABI pins): slots past them would
+    // only hold the empty groups the waits count, so each wait drains more than the step it reads.
+    let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
     let prefetch_depth = stages.saturating_sub(1);
+    // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
+    let refills = |issued: u32| steps.is_none_or(|kt| kt > issued);
 
     if uses_cp_async && !uses_tma && prefetch_depth > 0 {
         // Pure `cp.async` ring (Ampere/Ada, skinny `mxfp8_w`): reset stage indices per tile so
@@ -155,11 +160,13 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
         body.push("bar.sync 0;".into());
         emit_compute_stage(body, "%r_kidx", "%r_sbase");
         emit_slot_release(body, false);
-        body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
-        body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
-        body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
-        emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
-        body.push(format!("L_REF_COM_{tag}:"));
+        if refills(stages) {
+            body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
+            body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
+            body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
+            emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
+            body.push(format!("L_REF_COM_{tag}:"));
+        }
         body.push("cp.async.commit_group;".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
@@ -204,20 +211,22 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     if prefetch_depth > 0 {
         body.push(format!("add.u32 %r_pk, %r_kidx, {prefetch_depth};"));
         body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
-        body.push(format!("@!%p_pref bra L_NO_PREF_{tag};"));
-        body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
-        if uses_tma {
-            body.push("shl.b32 %r_boff, %r_pstage, 3;".into());
-            body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
+        if refills(prefetch_depth) {
+            body.push(format!("@!%p_pref bra L_NO_PREF_{tag};"));
+            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+            if uses_tma {
+                body.push("shl.b32 %r_boff, %r_pstage, 3;".into());
+                body.push(format!("add.u32 %r_pbar, {bars_reg}, %r_boff;"));
+            }
+            emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
+            if uses_cp_async {
+                body.push("cp.async.commit_group;".into());
+            }
+            body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+            body.push(format!("L_NO_PREF_{tag}:"));
         }
-        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
-        if uses_cp_async {
-            body.push("cp.async.commit_group;".into());
-        }
-        body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
-        body.push(format!("L_NO_PREF_{tag}:"));
     } else {
         body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
         if uses_tma {
@@ -1612,6 +1621,15 @@ fn build_ws_tcgen05_kernel(
                 body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
             }
+            if setup_sfb_ptr && has_step_scales {
+                // The group's matrix's step scales: `sfb[group]`, `K / 128` rows of `N`.
+                body.push("shr.u32 %r_tmp, %r_K, 7;".into());
+                body.push("mul.wide.u32 %rd_ep_off, %r_N, %r_tmp;".into());
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {gw};"));
+                body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+            }
 
             body.push(format!("L_{role}_TILE:"));
             body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
@@ -2308,7 +2326,8 @@ fn build_ws_tcgen05_kernel(
     body.push("mov.u32 %r_turn, 0;".into());
     body.push("mov.u32 %r_tpar, 0;".into());
     emit_role_init(&mut body);
-    emit_role_begin(&mut body, "EP", "L_REJOIN", true, true, false);
+    // The epilogue reads each group's step scales of its matrix (`StepScales1x128`), so it sets their pointer.
+    emit_role_begin(&mut body, "EP", "L_REJOIN", true, true, has_step_scales);
 
     let a_lim_reg = if is_gmm { "%r_gend" } else { "%r_M" };
     body.push("add.u32 %r_grow, %r_arow, %r_lrow;".into());
@@ -2361,8 +2380,18 @@ fn build_ws_tcgen05_kernel(
 
         body.push("mov.f32 %f_rs, 0f00000000;".into());
         body.push("@!%p_row_ok bra L_SS_RS_DONE;".into());
-        body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_M;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_grow;".into());
+        // A grouped product's row scale is its A row's: a gathered row's its source row's, of `M_src`.
+        let scale_row = if has_gather {
+            body.push("mul.wide.u32 %rd_ep_off, %r_grow, 4;".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
+            body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            "%r_src_row"
+        } else {
+            "%r_grow"
+        };
+        let scale_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {scale_rows};"));
+        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {scale_row};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
         body.push("add.u64 %rd_ep_ptr, %rd_sfa, %rd_ep_off;".into());

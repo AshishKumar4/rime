@@ -27,8 +27,9 @@ impl Value {
     }
 }
 
-/// The storage type of a side operand or an output; every value computes in FP32, but a `Pred` side's, a
-/// mask's byte read as a predicate (nonzero where it holds).
+/// The storage type of a side operand or an output. A floating type's value computes in FP32, a `Pred` side's
+/// (a mask's byte) is a predicate (nonzero where it holds), and an unsigned integer side's (a packed format's
+/// words or meta) a 32-bit unsigned value, zero-extended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dtype {
     F32,
@@ -37,16 +38,20 @@ pub enum Dtype {
     F8E4M3,
     F8E5M2,
     Pred,
+    U8,
+    U32,
 }
 
 impl Dtype {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::F32,
         Self::Bf16,
         Self::F16,
         Self::F8E4M3,
         Self::F8E5M2,
         Self::Pred,
+        Self::U8,
+        Self::U32,
     ];
 
     pub const fn tag(self) -> &'static str {
@@ -57,21 +62,25 @@ impl Dtype {
             Self::F8E4M3 => "f8e4m3",
             Self::F8E5M2 => "f8e5m2",
             Self::Pred => "pred",
+            Self::U8 => "u8",
+            Self::U32 => "u32",
         }
     }
 
     pub const fn bytes(self) -> u32 {
         match self {
-            Self::F32 => 4,
+            Self::F32 | Self::U32 => 4,
             Self::Bf16 | Self::F16 => 2,
-            Self::F8E4M3 | Self::F8E5M2 | Self::Pred => 1,
+            Self::F8E4M3 | Self::F8E5M2 | Self::Pred | Self::U8 => 1,
         }
     }
 
-    /// What a value read as this type is: a predicate for a mask, else an FP32 value.
+    /// What a value read as this type is: a predicate for a mask, an unsigned value for an integer type, else
+    /// an FP32 value.
     pub const fn kind(self) -> Kind {
         match self {
             Self::Pred => Kind::Pred,
+            Self::U8 | Self::U32 => Kind::U32,
             _ => Kind::F32,
         }
     }
@@ -83,7 +92,8 @@ impl Dtype {
             Self::F16 => BufferDType::F16,
             Self::F8E4M3 => BufferDType::F8E4M3Fn,
             Self::F8E5M2 => BufferDType::F8E5M2,
-            Self::Pred => BufferDType::U8,
+            Self::Pred | Self::U8 => BufferDType::U8,
+            Self::U32 => BufferDType::U32,
         }
     }
 
@@ -97,25 +107,20 @@ impl Dtype {
 }
 
 /// How a side operand spans one of the element's coordinates: one value for every coordinate, one for each
-/// run of `span` of them (`Block(1)`, one for each: `coordinate / span`), or one for each place in a period
-/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams).
+/// run of `span` of them (`Block(1)`, one for each: `coordinate / span`), one for each place in a period
+/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams), or the
+/// `at`-th of the `count` values each run of `span` of them holds (`Member`: `[coordinate / span, at]`, two
+/// dimensions, a run's record of several words, as a packed operand's group's base and escapes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
     Broadcast,
     Block(u16),
     Periodic(u16),
+    Member { span: u16, at: u16, count: u16 },
 }
 
 impl Axis {
     pub const EACH: Self = Self::Block(1);
-
-    /// Whether it names coordinates at all, as its canonical text does (`parse`): runs and periods of some.
-    pub const fn valid(self) -> bool {
-        match self {
-            Self::Broadcast => true,
-            Self::Block(span) | Self::Periodic(span) => span > 0,
-        }
-    }
 
     fn tag(self) -> String {
         match self {
@@ -123,21 +128,51 @@ impl Axis {
             Self::Block(1) => "*".into(),
             Self::Block(span) => format!("/{span}"),
             Self::Periodic(period) => format!("%{period}"),
+            Self::Member { span, at, count } => format!("@{span}.{at}.{count}"),
         }
     }
 
-    /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's.
+    /// Whether it names coordinates at all, as its canonical text does (`parse`): runs and periods of some, a
+    /// run's member among its values.
+    pub const fn valid(self) -> bool {
+        match self {
+            Self::Broadcast => true,
+            Self::Block(span) => span > 0,
+            // A period of one is every coordinate's place 0: a broadcast, which names itself so.
+            Self::Periodic(period) => period > 1,
+            Self::Member { span, at, count } => span > 0 && at < count,
+        }
+    }
+
+    /// The dimensions it spans in a side's buffer: none broadcast, a member's two.
+    const fn rank(self) -> usize {
+        match self {
+            Self::Broadcast => 0,
+            Self::Block(_) | Self::Periodic(_) => 1,
+            Self::Member { .. } => 2,
+        }
+    }
+
+    /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's,
+    /// `@span.at.count` a run's member.
     pub fn parse(tag: &str) -> Result<Self, HookError> {
         let number = |text: &str| text.parse::<u16>().ok().filter(|count| *count > 1);
+        let member = |text: &str| {
+            let fields: Vec<u16> = text.split('.').map(|field| field.parse::<u16>().ok()).collect::<Option<_>>()?;
+            let [span, at, count] = fields[..] else { return None };
+            Some(Self::Member { span, at, count }).filter(|axis| axis.valid())
+        };
         match tag {
             "-" => Ok(Self::Broadcast),
             "*" => Ok(Self::EACH),
             _ => match (
                 tag.strip_prefix('/').and_then(number),
                 tag.strip_prefix('%').and_then(number),
+                tag.strip_prefix('@').and_then(member),
             ) {
-                (Some(span), _) => Ok(Self::Block(span)),
-                (_, Some(period)) => Ok(Self::Periodic(period)),
+                (Some(span), _, _) => Ok(Self::Block(span)),
+                (_, Some(period), _) => Ok(Self::Periodic(period)),
+                (_, _, Some(member)) => Ok(member),
                 _ => Err(HookError::Unreadable),
             },
         }
@@ -177,9 +212,7 @@ impl Index {
 
     /// Its dimensions, outermost first: the group's, the rows', the columns' (each where it spans it).
     pub fn rank(self) -> usize {
-        usize::from(self.group)
-            + usize::from(self.row != Axis::Broadcast)
-            + usize::from(self.col != Axis::Broadcast)
+        usize::from(self.group) + self.row.rank() + self.col.rank()
     }
 }
 
@@ -271,7 +304,32 @@ pub enum Binary {
     Min,
 }
 
-/// A comparison of two values, a predicate; `Ne` holds where either is NaN, the others do not.
+/// An operation of two unsigned 32-bit values: bitwise, shifts (a shift of 32 or more makes zero), and
+/// arithmetic modulo 2^32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bits {
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+}
+
+/// A conversion between an FP32 and an unsigned value: by value (`ToF32`, rounding to nearest even;
+/// `ToU32`, toward zero, clamped to the unsigned range, NaN to zero) or by bits (`FromBits`, `ToBits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Convert {
+    ToF32,
+    ToU32,
+    FromBits,
+    ToBits,
+}
+
+/// A comparison of two values, a predicate; `Ne` holds where either is NaN, the others do not. Unsigned values
+/// compare as unsigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Compare {
     Lt,
@@ -298,8 +356,14 @@ pub enum Node {
     /// The side operand's value of this element.
     Side(u8),
     Coordinate(Coordinate),
+    /// The coordinate as an unsigned value.
+    Index(Coordinate),
     /// An FP32 constant (`f32::to_bits`).
     Constant(u32),
+    /// An unsigned constant.
+    Integer(u32),
+    Bits(Bits, Value, Value),
+    Convert(Convert, Value),
     Unary(Unary, Value),
     Binary(Binary, Value, Value),
     Compare(Compare, Value, Value),
@@ -311,11 +375,12 @@ pub enum Node {
     Round(Dtype, Value),
 }
 
-/// What a node makes: an FP32 value or a predicate.
+/// What a node makes: an FP32 value, a predicate, or an unsigned 32-bit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     F32,
     Pred,
+    U32,
 }
 
 /// An output: a value stored as `dtype`.
@@ -334,7 +399,7 @@ pub enum HookError {
     NoSuchValue,
     #[error("a side operand the program has not declared")]
     NoSuchSide,
-    #[error("an FP32 operation reads a predicate, or a predicate's an FP32 value")]
+    #[error("an operation reads a value of a kind it does not take")]
     KindMismatch,
     #[error("a side operand no output reads")]
     UnreadSide,
@@ -349,15 +414,22 @@ pub enum HookError {
 /// An entrywise program, canonical as its `Builder` made it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Program {
-    lanes: u8,
+    lanes: Vec<Kind>,
     sides: Vec<Side>,
     nodes: Vec<Node>,
+    kinds: Vec<Kind>,
     outputs: Vec<Output>,
 }
 
 impl Program {
     pub fn lanes(&self) -> u8 {
-        self.lanes
+        self.lanes.len() as u8
+    }
+
+    /// What the family hands the program as `lane`: an FP32 value, or an unsigned one (a packed operand's
+    /// code).
+    pub fn lane_kind(&self, lane: u8) -> Kind {
+        self.lanes.get(usize::from(lane)).copied().unwrap_or(Kind::F32)
     }
 
     pub fn sides(&self) -> &[Side] {
@@ -372,9 +444,10 @@ impl Program {
         &self.outputs
     }
 
-    /// Whether it reads its element's group: a side laid by group, or the group's coordinate.
+    /// Whether it reads its element's group: a side laid by group, or the group's coordinate, as FP32 or unsigned.
     pub fn reads_group(&self) -> bool {
-        self.sides.iter().any(|side| side.index.group) || self.nodes.contains(&Node::Coordinate(Coordinate::Group))
+        self.sides.iter().any(|side| side.index.group)
+            || self.nodes.iter().any(|node| matches!(node, Node::Coordinate(Coordinate::Group) | Node::Index(Coordinate::Group)))
     }
 
     /// Whether it rounds a value to an FP8 type or stores one as such, which takes a target's FP8 conversions.
@@ -386,7 +459,7 @@ impl Program {
 
     /// What `value`'s node makes.
     pub fn kind(&self, value: Value) -> Kind {
-        kind_of(&self.nodes[value.index()], &self.sides)
+        self.kinds[value.index()]
     }
 
     /// Whether the program reads `lane` only through one rounding to `dtype` (a stored output of that
@@ -404,7 +477,15 @@ impl Program {
 
     /// The canonical text: its identity on the wire and in a kernel's digest, read back by `parse`.
     pub fn canonical(&self) -> String {
-        let mut text = format!("h1 l{}", self.lanes);
+        let mut text = format!("h1 l{}", self.lanes.len());
+        // Its unsigned lanes, where it reads any.
+        let unsigned: Vec<String> = (0..self.lanes.len())
+            .filter(|&lane| self.lanes[lane] == Kind::U32)
+            .map(|lane| lane.to_string())
+            .collect();
+        if !unsigned.is_empty() {
+            let _ = write!(text, " u{}", unsigned.join(","));
+        }
         for side in &self.sides {
             let index = side.index;
             let _ = write!(
@@ -429,12 +510,17 @@ impl Program {
     /// The program `canonical` wrote, built again through a `Builder`, which checks it as it builds.
     pub fn parse(text: &str) -> Result<Self, HookError> {
         let mut items = text.split(';');
-        let lanes = items
-            .next()
-            .and_then(|head| head.strip_prefix("h1 l"))
-            .and_then(|lanes| lanes.parse::<u8>().ok())
-            .ok_or(HookError::Unreadable)?;
-        let mut builder = Builder::new(lanes);
+        let head = items.next().and_then(|head| head.strip_prefix("h1 l")).ok_or(HookError::Unreadable)?;
+        let (count, unsigned) = match head.split_once(" u") {
+            Some((count, unsigned)) => (count, Some(unsigned)),
+            None => (head, None),
+        };
+        let mut lanes = vec![Kind::F32; usize::from(count.parse::<u8>().map_err(|_| HookError::Unreadable)?)];
+        for lane in unsigned.into_iter().flat_map(|unsigned| unsigned.split(',')) {
+            let lane: usize = lane.parse().map_err(|_| HookError::Unreadable)?;
+            *lanes.get_mut(lane).ok_or(HookError::NoSuchLane)? = Kind::U32;
+        }
+        let mut builder = Builder::with_lanes(&lanes)?;
         let mut made: Vec<Value> = Vec::new();
         for item in items {
             let fields: Vec<&str> = item.split(' ').collect();
@@ -461,22 +547,34 @@ impl Program {
                 ["coord", "row"] => builder.coordinate(Coordinate::Row)?,
                 ["coord", "col"] => builder.coordinate(Coordinate::Col)?,
                 ["coord", "group"] => builder.coordinate(Coordinate::Group)?,
+                ["at", "row"] => builder.index(Coordinate::Row)?,
+                ["at", "col"] => builder.index(Coordinate::Col)?,
+                ["at", "group"] => builder.index(Coordinate::Group)?,
                 ["const", bits] => builder.constant_bits(
                     u32::from_str_radix(bits, 16).map_err(|_| HookError::Unreadable)?,
                 )?,
+                ["int", bits] => builder.integer(u32::from_str_radix(bits, 16).map_err(|_| HookError::Unreadable)?)?,
                 ["not", a] => builder.not(made_at(&made, a)?)?,
                 ["select", p, a, b] => {
                     builder.select(made_at(&made, p)?, made_at(&made, a)?, made_at(&made, b)?)?
                 }
                 ["round", dtype, a] => builder.round(Dtype::parse(dtype)?, made_at(&made, a)?)?,
                 [op, a] => {
-                    let op = Unary::named(op).ok_or(HookError::Unreadable)?;
-                    builder.unary(op, made_at(&made, a)?)?
+                    let a = made_at(&made, a)?;
+                    if let Some(op) = Unary::named(op) {
+                        builder.unary(op, a)?
+                    } else if let Some(op) = Convert::named(op) {
+                        builder.convert(op, a)?
+                    } else {
+                        return Err(HookError::Unreadable);
+                    }
                 }
                 [op, a, b] => {
                     let (a, b) = (made_at(&made, a)?, made_at(&made, b)?);
                     if let Some(op) = Binary::named(op) {
                         builder.binary(op, a, b)?
+                    } else if let Some(op) = Bits::named(op) {
+                        builder.bits(op, a, b)?
                     } else if let Some(op) = Compare::named(op) {
                         builder.compare(op, a, b)?
                     } else if let Some(op) = Logic::named(op) {
@@ -516,6 +614,10 @@ impl Program {
                         Axis::Periodic(period) => {
                             spanned.push(DimConstraint::Fixed(u32::from(period)))
                         }
+                        Axis::Member { span, count, .. } => {
+                            spanned.push(extent.runs(span)?);
+                            spanned.push(DimConstraint::Fixed(u32::from(count)));
+                        }
                     }
                 }
                 if spanned.is_empty() {
@@ -538,6 +640,20 @@ impl Unary {
     /// The operation its canonical text names `tag`.
     pub fn named(tag: &str) -> Option<Self> {
         UNARY.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+}
+
+impl Bits {
+    /// The operation its canonical text names `tag`.
+    pub fn named(tag: &str) -> Option<Self> {
+        BITS.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+}
+
+impl Convert {
+    /// The conversion its canonical text names `tag`.
+    pub fn named(tag: &str) -> Option<Self> {
+        CONVERT.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
     }
 }
 
@@ -600,6 +716,24 @@ const COMPARE: [(Compare, &str); 6] = [
 
 const LOGIC: [(Logic, &str); 2] = [(Logic::And, "and"), (Logic::Or, "or")];
 
+const BITS: [(Bits, &str); 8] = [
+    (Bits::And, "band"),
+    (Bits::Or, "bor"),
+    (Bits::Xor, "bxor"),
+    (Bits::Shl, "shl"),
+    (Bits::Shr, "shr"),
+    (Bits::Add, "iadd"),
+    (Bits::Sub, "isub"),
+    (Bits::Mul, "imul"),
+];
+
+const CONVERT: [(Convert, &str); 4] = [
+    (Convert::ToF32, "to_f32"),
+    (Convert::ToU32, "to_u32"),
+    (Convert::FromBits, "from_bits"),
+    (Convert::ToBits, "to_bits"),
+];
+
 fn tag_of<T: PartialEq + Copy>(table: &[(T, &'static str)], op: T) -> &'static str {
     table
         .iter()
@@ -614,7 +748,13 @@ fn node_text(node: &Node) -> String {
         Node::Coordinate(Coordinate::Row) => "coord row".into(),
         Node::Coordinate(Coordinate::Col) => "coord col".into(),
         Node::Coordinate(Coordinate::Group) => "coord group".into(),
+        Node::Index(Coordinate::Row) => "at row".into(),
+        Node::Index(Coordinate::Col) => "at col".into(),
+        Node::Index(Coordinate::Group) => "at group".into(),
         Node::Constant(bits) => format!("const {bits:08x}"),
+        Node::Integer(bits) => format!("int {bits:08x}"),
+        Node::Bits(op, a, b) => format!("{} {} {}", tag_of(&BITS, op), a.0, b.0),
+        Node::Convert(op, a) => format!("{} {}", tag_of(&CONVERT, op), a.0),
         Node::Unary(op, a) => format!("{} {}", tag_of(&UNARY, op), a.0),
         Node::Binary(op, a, b) => format!("{} {} {}", tag_of(&BINARY, op), a.0, b.0),
         Node::Compare(op, a, b) => format!("{} {} {}", tag_of(&COMPARE, op), a.0, b.0),
@@ -631,20 +771,20 @@ fn made_at(made: &[Value], text: &str) -> Result<Value, HookError> {
     made.get(at).copied().ok_or(HookError::NoSuchValue)
 }
 
-fn kind_of(node: &Node, sides: &[Side]) -> Kind {
-    match node {
-        Node::Compare(..) | Node::Logic(..) | Node::Not(_) => Kind::Pred,
-        Node::Side(side) => sides[usize::from(*side)].dtype.kind(),
-        _ => Kind::F32,
-    }
-}
-
 /// The values `node` reads, in order.
 pub fn operands(node: &Node) -> Vec<Value> {
     match *node {
-        Node::Lane(_) | Node::Side(_) | Node::Coordinate(_) | Node::Constant(_) => Vec::new(),
-        Node::Unary(_, a) | Node::Not(a) | Node::Round(_, a) => vec![a],
-        Node::Binary(_, a, b) | Node::Compare(_, a, b) | Node::Logic(_, a, b) => vec![a, b],
+        Node::Lane(_)
+        | Node::Side(_)
+        | Node::Coordinate(_)
+        | Node::Index(_)
+        | Node::Constant(_)
+        | Node::Integer(_) => Vec::new(),
+        Node::Unary(_, a) | Node::Not(a) | Node::Round(_, a) | Node::Convert(_, a) => vec![a],
+        Node::Binary(_, a, b)
+        | Node::Bits(_, a, b)
+        | Node::Compare(_, a, b)
+        | Node::Logic(_, a, b) => vec![a, b],
         Node::Select(p, a, b) => vec![p, a, b],
     }
 }
@@ -653,41 +793,53 @@ pub fn operands(node: &Node) -> Vec<Value> {
 /// computation), `finish` keeping what an output reads.
 #[derive(Debug, Clone)]
 pub struct Builder {
-    lanes: u8,
+    lanes: Vec<Kind>,
     sides: Vec<Side>,
     nodes: Vec<Node>,
+    kinds: Vec<Kind>,
     made: HashMap<Node, Value>,
     outputs: Vec<Output>,
 }
 
 impl Builder {
-    /// A program of `lanes` values its family hands it at each element.
+    /// A program of `lanes` FP32 values its family hands it at each element.
     pub fn new(lanes: u8) -> Self {
         Self {
-            lanes,
+            lanes: vec![Kind::F32; usize::from(lanes)],
             sides: Vec::new(),
             nodes: Vec::new(),
+            kinds: Vec::new(),
             made: HashMap::new(),
             outputs: Vec::new(),
         }
     }
 
-    fn add(&mut self, node: Node) -> Result<Value, HookError> {
+    /// A program of the values its family hands it at each element, each of its kind: FP32, or unsigned (a
+    /// packed operand's code).
+    pub fn with_lanes(lanes: &[Kind]) -> Result<Self, HookError> {
+        if lanes.len() > usize::from(u8::MAX) || lanes.contains(&Kind::Pred) {
+            return Err(HookError::KindMismatch);
+        }
+        Ok(Self { lanes: lanes.to_vec(), ..Self::new(0) })
+    }
+
+    fn add(&mut self, node: Node, kind: Kind) -> Result<Value, HookError> {
         if let Some(value) = self.made.get(&node) {
             return Ok(*value);
         }
         let value = Value(u16::try_from(self.nodes.len()).map_err(|_| HookError::TooLarge)?);
         self.nodes.push(node);
+        self.kinds.push(kind);
         self.made.insert(node, value);
         Ok(value)
     }
 
+    fn kind(&self, value: Value) -> Result<Kind, HookError> {
+        self.kinds.get(value.index()).copied().ok_or(HookError::NoSuchValue)
+    }
+
     fn checked(&self, value: Value, kind: Kind) -> Result<Value, HookError> {
-        let node = self
-            .nodes
-            .get(value.index())
-            .ok_or(HookError::NoSuchValue)?;
-        if kind_of(node, &self.sides) == kind {
+        if self.kind(value)? == kind {
             Ok(value)
         } else {
             Err(HookError::KindMismatch)
@@ -696,10 +848,8 @@ impl Builder {
 
     /// The family's value `lane` (an accumulator, a paired one, the operand element a prologue reads).
     pub fn lane(&mut self, lane: u8) -> Result<Value, HookError> {
-        if lane >= self.lanes {
-            return Err(HookError::NoSuchLane);
-        }
-        self.add(Node::Lane(lane))
+        let kind = *self.lanes.get(usize::from(lane)).ok_or(HookError::NoSuchLane)?;
+        self.add(Node::Lane(lane), kind)
     }
 
     /// The next side operand, of `dtype` and laid as `index`, read at the element: sides are the family's
@@ -721,14 +871,18 @@ impl Builder {
 
     /// The declared side operand `side`'s value of the element.
     pub fn read(&mut self, side: u8) -> Result<Value, HookError> {
-        if usize::from(side) >= self.sides.len() {
-            return Err(HookError::NoSuchSide);
-        }
-        self.add(Node::Side(side))
+        let laid = self.sides.get(usize::from(side)).ok_or(HookError::NoSuchSide)?;
+        let kind = laid.dtype.kind();
+        self.add(Node::Side(side), kind)
     }
 
     pub fn coordinate(&mut self, coordinate: Coordinate) -> Result<Value, HookError> {
-        self.add(Node::Coordinate(coordinate))
+        self.add(Node::Coordinate(coordinate), Kind::F32)
+    }
+
+    /// The coordinate as an unsigned value.
+    pub fn index(&mut self, coordinate: Coordinate) -> Result<Value, HookError> {
+        self.add(Node::Index(coordinate), Kind::U32)
     }
 
     pub fn constant(&mut self, value: f32) -> Result<Value, HookError> {
@@ -736,53 +890,85 @@ impl Builder {
     }
 
     pub fn constant_bits(&mut self, bits: u32) -> Result<Value, HookError> {
-        self.add(Node::Constant(bits))
+        self.add(Node::Constant(bits), Kind::F32)
+    }
+
+    /// An unsigned constant.
+    pub fn integer(&mut self, value: u32) -> Result<Value, HookError> {
+        self.add(Node::Integer(value), Kind::U32)
     }
 
     pub fn unary(&mut self, op: Unary, a: Value) -> Result<Value, HookError> {
         let a = self.checked(a, Kind::F32)?;
-        self.add(Node::Unary(op, a))
+        self.add(Node::Unary(op, a), Kind::F32)
     }
 
     pub fn binary(&mut self, op: Binary, a: Value, b: Value) -> Result<Value, HookError> {
         let (a, b) = (self.checked(a, Kind::F32)?, self.checked(b, Kind::F32)?);
-        self.add(Node::Binary(op, a, b))
+        self.add(Node::Binary(op, a, b), Kind::F32)
     }
 
+    /// `op` of two unsigned values.
+    pub fn bits(&mut self, op: Bits, a: Value, b: Value) -> Result<Value, HookError> {
+        let (a, b) = (self.checked(a, Kind::U32)?, self.checked(b, Kind::U32)?);
+        self.add(Node::Bits(op, a, b), Kind::U32)
+    }
+
+    /// `a` converted as `op` says: an unsigned value's to FP32 (`ToF32`, `FromBits`), an FP32 one's to
+    /// unsigned (`ToU32`, `ToBits`).
+    pub fn convert(&mut self, op: Convert, a: Value) -> Result<Value, HookError> {
+        let (from, to) = match op {
+            Convert::ToF32 | Convert::FromBits => (Kind::U32, Kind::F32),
+            Convert::ToU32 | Convert::ToBits => (Kind::F32, Kind::U32),
+        };
+        let a = self.checked(a, from)?;
+        self.add(Node::Convert(op, a), to)
+    }
+
+    /// `op` of two values of one kind, FP32 or unsigned.
     pub fn compare(&mut self, op: Compare, a: Value, b: Value) -> Result<Value, HookError> {
-        let (a, b) = (self.checked(a, Kind::F32)?, self.checked(b, Kind::F32)?);
-        self.add(Node::Compare(op, a, b))
+        let kind = self.kind(a)?;
+        if kind == Kind::Pred {
+            return Err(HookError::KindMismatch);
+        }
+        let (a, b) = (self.checked(a, kind)?, self.checked(b, kind)?);
+        self.add(Node::Compare(op, a, b), Kind::Pred)
     }
 
     pub fn logic(&mut self, op: Logic, a: Value, b: Value) -> Result<Value, HookError> {
         let (a, b) = (self.checked(a, Kind::Pred)?, self.checked(b, Kind::Pred)?);
-        self.add(Node::Logic(op, a, b))
+        self.add(Node::Logic(op, a, b), Kind::Pred)
     }
 
     pub fn not(&mut self, a: Value) -> Result<Value, HookError> {
         let a = self.checked(a, Kind::Pred)?;
-        self.add(Node::Not(a))
+        self.add(Node::Not(a), Kind::Pred)
     }
 
+    /// `a` where `predicate` holds, else `b`, both of one kind, FP32 or unsigned.
     pub fn select(&mut self, predicate: Value, a: Value, b: Value) -> Result<Value, HookError> {
         let predicate = self.checked(predicate, Kind::Pred)?;
-        let (a, b) = (self.checked(a, Kind::F32)?, self.checked(b, Kind::F32)?);
-        self.add(Node::Select(predicate, a, b))
+        let kind = self.kind(a)?;
+        if kind == Kind::Pred {
+            return Err(HookError::KindMismatch);
+        }
+        let (a, b) = (self.checked(a, kind)?, self.checked(b, kind)?);
+        self.add(Node::Select(predicate, a, b), kind)
     }
 
     pub fn round(&mut self, dtype: Dtype, a: Value) -> Result<Value, HookError> {
         let a = self.checked(a, Kind::F32)?;
-        match dtype {
-            Dtype::F32 => Ok(a),
-            Dtype::Pred => Err(HookError::KindMismatch),
-            _ => self.add(Node::Round(dtype, a)),
+        match dtype.kind() {
+            _ if dtype == Dtype::F32 => Ok(a),
+            Kind::F32 => self.add(Node::Round(dtype, a), Kind::F32),
+            Kind::Pred | Kind::U32 => Err(HookError::KindMismatch),
         }
     }
 
     /// `value` stored as `dtype`, the next of the family's outputs.
     pub fn output(&mut self, value: Value, dtype: Dtype) -> Result<(), HookError> {
         let value = self.checked(value, Kind::F32)?;
-        if dtype == Dtype::Pred {
+        if dtype.kind() != Kind::F32 {
             return Err(HookError::KindMismatch);
         }
         self.outputs.push(Output { value, dtype });
@@ -807,6 +993,7 @@ impl Builder {
         }
         let mut renamed = vec![Value(0); self.nodes.len()];
         let mut nodes = Vec::new();
+        let mut kinds = Vec::new();
         for (at, node) in self.nodes.iter().enumerate() {
             if !read[at] {
                 continue;
@@ -815,6 +1002,8 @@ impl Builder {
             let kept = match *node {
                 Node::Unary(op, a) => Node::Unary(op, rename(a)),
                 Node::Binary(op, a, b) => Node::Binary(op, rename(a), rename(b)),
+                Node::Bits(op, a, b) => Node::Bits(op, rename(a), rename(b)),
+                Node::Convert(op, a) => Node::Convert(op, rename(a)),
                 Node::Compare(op, a, b) => Node::Compare(op, rename(a), rename(b)),
                 Node::Logic(op, a, b) => Node::Logic(op, rename(a), rename(b)),
                 Node::Not(a) => Node::Not(rename(a)),
@@ -824,6 +1013,7 @@ impl Builder {
             };
             renamed[at] = Value(nodes.len() as u16);
             nodes.push(kept);
+            kinds.push(self.kinds[at]);
         }
         for side in 0..self.sides.len() {
             if !nodes.contains(&Node::Side(side as u8)) {
@@ -842,6 +1032,7 @@ impl Builder {
             lanes: self.lanes,
             sides: self.sides,
             nodes,
+            kinds,
             outputs,
         })
     }
@@ -898,6 +1089,15 @@ mod tests {
         let empty = Index { group: false, row: Axis::Block(0), col: Axis::Broadcast };
         assert_eq!(b.side(Dtype::F32, empty), Err(HookError::Unreadable));
         assert_eq!(b.side(Dtype::F32, Index { col: Axis::Periodic(0), ..Index::ROW }), Err(HookError::Unreadable));
+        assert_eq!(b.side(Dtype::F32, Index { col: Axis::Periodic(1), ..Index::ROW }), Err(HookError::Unreadable));
+        // A program reading its group as an unsigned value reads its group.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let group = b.index(Coordinate::Group).unwrap();
+        let group = b.convert(Convert::ToF32, group).unwrap();
+        let sum = b.binary(Binary::Add, acc, group).unwrap();
+        b.output(sum, Dtype::F32).unwrap();
+        assert!(b.finish().unwrap().reads_group());
     }
 
     #[test]
