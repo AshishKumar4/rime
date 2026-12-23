@@ -15,14 +15,18 @@
 //!
 //! A fold runs in one thread from start to end, so whoever makes a [`Loops`] of a long one splits it: into one that
 //! folds pieces, and one that folds what those come to.
+//!
+//! To put elements in order is no such loop, but what says which of two comes first is a step of one ([`Sort`]).
 
 mod index;
 mod math;
+mod sort;
 mod write;
 
 use rime_facts::TargetSm;
 
 pub use index::Index;
+pub use sort::{Pass, Sort, passes};
 
 use crate::codegen::abi::{
     AliasRule, CUDA_MAX_GRID_X, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
@@ -33,7 +37,7 @@ use crate::codegen::inst::RedOp;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxType,
 };
-use crate::codegen::legalize::{IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request_with_facts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::{BufferContract, BufferDType, target_reduces_vectors};
 
@@ -259,8 +263,7 @@ pub const fn has_unary(op: Unary, ty: Ty) -> bool {
         | Unary::RoundEven
         | Unary::Rsqrt
         | Unary::Sqrt => ty.is_float(),
-        // The target has instructions for the parts of these in 32 bits, and none in 64.
-        _ => ty.is_float() && !matches!(ty, Ty::F64),
+        _ => ty.is_float(),
     }
 }
 
@@ -268,12 +271,12 @@ pub const fn has_unary(op: Unary, ty: Ty) -> bool {
 pub const fn has_binary(op: Binary, ty: Ty) -> bool {
     match op {
         Binary::Add | Binary::Multiply | Binary::Maximum | Binary::Minimum => true,
-        Binary::Subtract | Binary::Divide => !matches!(ty, Ty::Pred),
+        Binary::Subtract | Binary::Divide | Binary::Remainder | Binary::Power => !matches!(ty, Ty::Pred),
         Binary::And | Binary::Or | Binary::Xor => !ty.is_float(),
-        Binary::Remainder | Binary::ShiftLeft | Binary::ShiftRightArithmetic | Binary::ShiftRightLogical => {
+        Binary::ShiftLeft | Binary::ShiftRightArithmetic | Binary::ShiftRightLogical => {
             !ty.is_float() && !matches!(ty, Ty::Pred)
         }
-        Binary::Atan2 | Binary::Power => ty.is_float() && !matches!(ty, Ty::F64),
+        Binary::Atan2 => ty.is_float(),
     }
 }
 
@@ -305,7 +308,8 @@ const fn reduction(op: Binary, ty: Ty) -> Option<RedOp> {
 /// Whether a [`Store`] can combine elements of type `ty` by `op`. A sum of floats takes those too small to be normal for
 /// zero, as the target's instruction does.
 pub const fn has_reduction(op: Binary, ty: Ty) -> bool {
-    reduction(op, ty).is_some()
+    // There is no instruction for a product, but one that says whether an element is still what it was made of.
+    reduction(op, ty).is_some() || matches!(op, Binary::Multiply) && ty.bytes() >= 4
 }
 
 impl Part {
@@ -554,10 +558,44 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
+    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
     let written = write::write(&loops, target_reduces_vectors(target))?;
     let threads = threads(written.steps);
+    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
+    certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
+}
+
+/// The kernel for `sort` on a device of `facts`. One of [`passes`] for the same has one, if a kernel can have that many
+/// elements.
+pub fn emit_sort(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    let [inputs, outputs] = sort.buffers()?;
+    if inputs.len() + outputs.len() > MOST_BUFFERS {
+        return Err(LoopsError::TooLarge.into());
+    }
+    let sort::Sorting { written, threads, shared_bytes } = sort::write(sort, facts)?;
+    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[] };
+    certified(Emitter::Sort, written, &buffers, (threads, shared_bytes), *facts)
+}
+
+/// What a kernel is given, and each output that is an input's own memory.
+struct Buffers<'b> {
+    inputs: &'b [Buffer],
+    outputs: &'b [Buffer],
+    in_place: &'b [(usize, usize)],
+}
+
+/// The kernel of `written`, whose blocks have so many threads and so many bytes of shared memory, once its audits accept
+/// it.
+fn certified(
+    emitter: Emitter,
+    written: write::Written,
+    Buffers { inputs, outputs, in_place }: &Buffers<'_>,
+    (threads, shared_bytes): (u64, u64),
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let grid = u32::try_from(written.steps.div_ceil(threads)).ok().filter(|grid| *grid <= CUDA_MAX_GRID_X);
     let grid = grid.ok_or(LoopsError::TooLarge)?;
+    let smem_bytes = u32::try_from(shared_bytes).map_err(|_| LoopsError::TooLarge)?;
 
     let spec = |buffer: &Buffer| -> Result<FormalBufferSpec, LoopsError> {
         let count = u32::try_from(buffer.count).map_err(|_| LoopsError::TooLarge)?;
@@ -569,13 +607,13 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
         })
     };
     let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Result<Vec<_>, _>>();
-    let (arg_specs, ret_specs) = (specs(&loops.inputs)?, specs(&loops.outputs)?);
+    let (arg_specs, ret_specs) = (specs(inputs)?, specs(outputs)?);
     let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
-    let mut param_roles = Vec::with_capacity(loops.inputs.len() + loops.outputs.len());
-    for nth in 0..loops.inputs.len() {
+    let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len());
+    for nth in 0..inputs.len() {
         param_roles.push(FormalParamRole::DeviceArg(place(nth)?));
     }
-    for nth in 0..loops.outputs.len() {
+    for nth in 0..outputs.len() {
         param_roles.push(FormalParamRole::DeviceRet(place(nth)?));
     }
     let alias = |(output, input): &(usize, usize)| -> Result<AliasRule, LoopsError> {
@@ -587,25 +625,25 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
         tma_expectations: Vec::new(),
         arg_specs,
         ret_specs,
-        allowed_aliases: loops.in_place.iter().map(alias).collect::<Result<_, _>>()?,
+        allowed_aliases: in_place.iter().map(alias).collect::<Result<_, _>>()?,
         zeroed_ret_indices: Vec::new(),
         required_block: [threads as u32, 1, 1],
         required_cluster: [1; 3],
         grid_rules: [GridDimRule::Fixed(grid), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: 0,
+        smem_bytes,
         subbyte_fp4: false,
         starts: Default::default(),
         ptx_blake3: [0; 32],
     };
     let request = IsaRequest {
-        target_sm: target,
+        target_sm: facts.target_sm,
         // It says nothing where there are no products.
         mma_dtype: MmaDType::Bf16,
         tile_m: 16,
         tile_n: 8,
         tile_k: 16,
         stages: 1,
-        smem_bytes: 0,
+        smem_bytes,
         tmem_columns: 0,
         threads_per_block: threads as u32,
         cluster_ctas: 1,
@@ -616,20 +654,20 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
         uses_clc: false,
         uses_pdl: false,
     };
-    let plan = legalize_nvidia_request(request).map_err(LoopsError::Target)?;
-    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
+    let plan = legalize_nvidia_request_with_facts(request, facts).map_err(LoopsError::Target)?;
     // Programs have many of these, and in a profile each is told by its name.
     let digest = blake3::hash(written.body.join("\n").as_bytes()).to_hex();
+    let kind = if emitter == Emitter::Sort { "sort" } else { "loops" };
     let pointer = |name: String| PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) };
     let kernel = PtxKernel {
-        name: format!("rime_loops_{}", &digest[..16]),
+        name: format!("rime_{kind}_{}", &digest[..16]),
         params: written.params.into_iter().map(pointer).collect(),
         directives: KernelDirectives { reqntid: Some([threads as u32, 1, 1]), ..KernelDirectives::default() },
-        extern_shared_sym: None,
+        extern_shared_sym: (smem_bytes > 0).then(|| sort::SHARED.into()),
         reg_decls: written.registers,
         body: written.body.into(),
     };
-    certify_kernel(Emitter::Loops, facts, plan, 0, kernel, abi)
+    certify_kernel(emitter, facts, plan, 0, kernel, abi)
 }
 
 impl Buffer {

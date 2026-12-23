@@ -1834,6 +1834,133 @@ mod tests {
         assert!(race.contains("a read"), "{race}");
     }
 
+    /// A narrow read that tensor data places needs what it may read to have been written, and not all of the last word.
+    #[test]
+    fn a_narrow_read_somewhere_needs_only_the_bytes_it_may_read() {
+        let kernel = |last: u32, read: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd2, [in];
+                 mov.u32 %r0, %tid.x;
+                 setp.lt.u32 %p0, %r0, 5;
+                 @%p0 st.shared.u8 [%r0], %r0;
+                 bar.sync 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd2, %rd2, %rd1;
+                 add.u64 %rd1, %rd0, %rd1;
+                 ld.global.b32 %r1, [%rd2];
+                 min.u32 %r1, %r1, {last};
+                 {read};
+                 st.global.b32 [%rd1], %r2;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel(4, "ld.shared.u8 %r2, [%r1]"), Ok(()));
+        let early = kernel(5, "ld.shared.u8 %r2, [%r1]").expect_err("nothing wrote the sixth byte");
+        assert!(early.contains("before anything wrote it"), "{early}");
+        // Where that leaves one place, it has to be one that such a read can be from.
+        assert_eq!(kernel(0, "ld.shared.u16 %r2, [%r1+2]"), Ok(()));
+        let odd = kernel(0, "ld.shared.u16 %r2, [%r1+1]").expect_err("two bytes from the second on are not aligned");
+        assert!(odd.contains("shared byte 1 is not 2-byte aligned"), "{odd}");
+    }
+
+    /// What tensor data decides is not done again and again, but for an exchange with what an element was, until it is that.
+    #[test]
+    fn an_exchange_is_tried_again_only_with_what_is_there() {
+        // Whether all threads do it, or some that data picks.
+        let kernel = |guard: &str, first: &str, last: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 setp.eq.u32 %p1, %r0, 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 mov.f32 %f0, 0f00000000;
+                 st.global.f32 [%rd1], %f0;
+                 ld.global.b32 %r1, [%rd1];
+                 {guard}
+                 L_AGAIN: add.u32 %r2, %r1, 1;
+                 {first}
+                 atom.global.cas.b32 %r3, [%rd1], %r1, %r2;
+                 {last}
+                 @%p0 bra L_AGAIN;
+                 L_DONE: ret;"
+            ))
+        };
+        let guards = ["", "setp.eq.u32 %p2, %r1, 5; @%p2 bra L_DONE;"];
+        let (compared, moved) = ("setp.ne.u32 %p0, %r3, %r1;", "mov.b32 %r1, %r3;");
+        for guard in guards {
+            assert_eq!(kernel(guard, "", &format!("{compared} {moved}")), Ok(()));
+        }
+        let others = [
+            // What is compared with is left as it was, is something else, or is written for others to see too.
+            ("", compared.to_owned()),
+            ("", format!("{compared} mov.b32 %r1, %r2;")),
+            ("", format!("{compared} st.global.b32 [%rd1], %r3; {moved}")),
+            // It is what was there, but not any more when it is needed.
+            ("mov.b32 %r1, 1;", format!("{compared} {moved}")),
+            ("", format!("mov.b32 %r3, 7; {compared} {moved}")),
+            // It was there, but the next time it is somewhere else.
+            ("", format!("add.u64 %rd1, %rd1, 4; {compared} {moved}")),
+            // Only some threads see to it.
+            ("", format!("@%p1 {compared} {moved}")),
+            ("", format!("{compared} @%p1 {moved}")),
+            ("@%p1 atom.global.cas.b32 %r4, [%rd1], %r1, %r1;", format!("{compared} {moved}")),
+            // It is done again unless what is skipped then says otherwise, which nothing that was read is in.
+            (
+                "mov.b32 %r1, 1; setp.eq.u32 %p0, %r0, %r0;",
+                "setp.ne.u32 %p3, %r3, %r1; @%p3 bra L_BACK; setp.ne.u32 %p0, %r0, %r0; L_BACK:".to_owned(),
+            ),
+        ];
+        for ((first, last), guard) in others.iter().flat_map(|other| guards.map(|guard| (other, guard))) {
+            let endless = kernel(guard, first, last).expect_err("a thread may never be done");
+            assert!(endless.contains("a backward branch"), "{guard} {first} {last} {endless}");
+        }
+    }
+
+    /// Where data picks who looks for something in memory, that ends by how many places there are, wherever it may be found.
+    #[test]
+    fn a_search_is_over_after_the_last_place() {
+        let kernel = |step: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 shl.b32 %r1, %r0, 2;
+                 st.shared.u32 [%r1], %r0;
+                 bar.sync 0;
+                 ld.param.u64 %rd2, [in];
+                 ld.global.b32 %r2, [%rd2];
+                 mov.u32 %r3, 0;
+                 setp.eq.u32 %p2, %r2, 5;
+                 @%p2 bra L_DONE;
+                 L_NEXT: setp.ge.u32 %p0, %r3, 128;
+                 @%p0 bra L_DONE;
+                 min.u32 %r5, %r3, 124;
+                 ld.shared.u32 %r4, [%r5];
+                 setp.eq.u32 %p1, %r4, %r2;
+                 @%p1 bra L_DONE;
+                 {step}
+                 bra L_NEXT;
+                 L_DONE: st.global.u32 [%rd1], %r0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("add.u32 %r3, %r3, 4;"), Ok(()));
+        let others = [
+            // It looks at one place forever, or goes on only from some.
+            "",
+            "setp.gt.u32 %p3, %r4, 7; @%p3 add.u32 %r3, %r3, 4;",
+            "setp.gt.u32 %p3, %r4, 7; @%p3 bra L_SAME; add.u32 %r3, %r3, 4; L_SAME:",
+            "setp.gt.u32 %p3, %r4, 7; @%p3 bra L_NEXT; add.u32 %r3, %r3, 4;",
+        ];
+        for step in others {
+            let endless = kernel(step).expect_err("a search may never be over");
+            assert!(endless.contains("a backward branch"), "{step} {endless}");
+        }
+    }
+
     /// Clusters that differ in where they store are not taken for the same because lanes that do not store yet wait
     /// for the one that does, at an instruction that gives them all one address.
     #[test]
