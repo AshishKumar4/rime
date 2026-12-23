@@ -27,8 +27,10 @@ pub mod chunk_bwd;
 pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
+mod lanes;
 pub mod plan;
 pub mod step;
+pub mod walk;
 
 pub use chunk_bwd::{
     ChunkRecurrenceBwdSpec, emit_recurrence_chunk_bwd_dq_dh_ptx,

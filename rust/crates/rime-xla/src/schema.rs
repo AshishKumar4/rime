@@ -67,6 +67,10 @@ pub const COMPOSITE_RECURRENCE_CHUNK_WU_BWD: &str = "rime.recurrence_chunk_wu_bw
 pub const COMPOSITE_DEPTHWISE_CONV1D_FWD: &str = "rime.depthwise_conv1d_fwd";
 pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 
+// Stage 4 channel walks.
+pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
+pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
+
 /// Dispatch family owning planning and compilation for a `stablehlo.composite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompositeFamily {
@@ -78,6 +82,7 @@ pub enum CompositeFamily {
     GemmExt,
     RecurrenceChunked,
     RecurrenceStep,
+    ChannelWalk,
 }
 
 impl CompositeFamily {
@@ -91,6 +96,7 @@ impl CompositeFamily {
             Self::GemmExt => "gemm_ext",
             Self::RecurrenceChunked => "recurrence_chunked",
             Self::RecurrenceStep => "recurrence_step",
+            Self::ChannelWalk => "channel_walk",
         }
     }
 }
@@ -841,6 +847,8 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
+const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false)];
+
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
     // --- Stage 4 rows ---
@@ -1559,6 +1567,30 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dbias", "has_bias"),
             opt_slot("dstate_in", "has_state_in"),
         ],
+    },
+    // --- Stage 4 channel walks: whether a call packs documents is its operands' count ---
+    CompositeSchema {
+        name: COMPOSITE_DIAGONAL_SCAN,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: CHANNEL_WALK_ATTRS,
+        operands: &[req_slot("x"), req_slot("g"), req_slot("state"), opt_slot("starts", "packed documents")],
+        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_DIAGONAL_SCAN_BWD,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: CHANNEL_WALK_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("g"),
+            req_slot("entering"),
+            opt_slot("starts", "packed documents"),
+            req_slot("dy"),
+            req_slot("dfinal"),
+        ],
+        results: &[req_slot("dx"), req_slot("dg"), req_slot("dstate")],
     },
 ];
 

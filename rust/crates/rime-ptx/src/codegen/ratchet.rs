@@ -39,6 +39,7 @@ pub enum Emitter {
     ChunkBackwardWyKey,
     Conv1d,
     Conv1dBackward,
+    ChannelWalk,
     Reduction,
     RowNorm,
     RowNormBackward,
