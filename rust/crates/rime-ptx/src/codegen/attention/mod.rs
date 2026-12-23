@@ -448,7 +448,7 @@ pub fn emit_attention_ptx_with_facts(
                 || surface.quantized()
                 || !forward)
         || (surface.cache.is_some() || spec.kv_splits > 1) && (!forward || spec.uses_cta_group_2)
-        || spec.kv_splits > 1 && surface.fill
+        || spec.kv_splits > 1 && (surface.fill || surface.starts_with_state())
         || surface.cache.is_some_and(|cache| cache.pages.is_some_and(|pages| pages.size == 0))
         || surface.values_in_key && spec.value_dim > spec.head_dim
         || surface.dq_only && forward
@@ -701,10 +701,8 @@ fn build_attention_formal_abi(
         Some(KeyCache { pages: Some(_), .. }) => any,
         _ => Dim::EqArgDim { arg: k, dim: 1 },
     };
+    // The spans' bounds before a cache's lengths: an audit's bounds `[start, end)` lead the integer operands.
     let mut extra = Vec::new();
-    if surface.cache.is_some() {
-        extra.push(buffer(i32_mask, &[batch], None));
-    }
     if let Some(spans) = surface.spans {
         let bound = if spans.runs == 1 {
             buffer(i32_mask, &[batch, seq_q], None)
@@ -719,6 +717,9 @@ fn build_attention_formal_abi(
             let words = if surface.cache.is_some_and(|cache| cache.pages.is_some()) { any } else { Dim::CeilDivArgDim { arg: k, dim: 1, div: 32 } };
             extra.push(buffer(i32_mask, &[batch, words, seq_q], None));
         }
+    }
+    if surface.cache.is_some() {
+        extra.push(buffer(i32_mask, &[batch], None));
     }
     match surface.cache {
         Some(KeyCache { pages: Some(_), .. }) => extra.push(buffer(i32_mask, &[batch, any], None)),

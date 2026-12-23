@@ -282,9 +282,6 @@ impl AttentionCodegenSpec {
 pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut params = Vec::new();
-    if spec.surface.cache.is_some() {
-        params.push(pointer("ptr_kv_lens"));
-    }
     if let Some(spans) = spec.surface.spans {
         params.extend([pointer("ptr_span_start"), pointer("ptr_span_end")]);
         if spans.ids {
@@ -293,6 +290,9 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
         if spans.bits {
             params.push(pointer("ptr_key_bits"));
         }
+    }
+    if spec.surface.cache.is_some() {
+        params.push(pointer("ptr_kv_lens"));
     }
     match spec.surface.cache {
         Some(KeyCache { pages: Some(_), .. }) => params.push(pointer("ptr_page_table")),
