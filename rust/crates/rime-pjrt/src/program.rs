@@ -641,6 +641,23 @@ impl Builder {
 
     /// `node`, which `op` was read as, or where that is others put together, those.
     fn composed(&mut self, op: OpId, node: Node) -> Result<Vec<Node>, Error> {
+        if let (Op::Dot(_), [result]) = (&node.op, &node.results[..]) {
+            let to = self.values[*result].element;
+            let mut nodes = Vec::new();
+            let operands = node.operands.iter().map(|value| {
+                let Shape { element, dims } = self.values[*value].clone();
+                if element == to {
+                    return *value;
+                }
+                self.values.push(Shape { element: to, dims });
+                let converted = self.values.len() - 1;
+                nodes.push(Node { op: Op::Convert, operands: vec![*value], results: vec![converted], captures: Vec::new() });
+                converted
+            });
+            let operands = operands.collect();
+            nodes.push(Node { operands, ..node });
+            return Ok(nodes);
+        }
         let Op::Unknown(name) = &node.op else {
             return Ok(vec![node]);
         };
@@ -1277,8 +1294,8 @@ impl Builder {
         if let Some(name) = more.iter().find(|name| says(name)) {
             return Ok(fits.then(|| Op::Unknown(format!("stablehlo.dot_general with its own {name}"))));
         }
-        // Its operands may differ in type from each other, which only kernels made for that compute.
-        if a.element != b.element || a.element != to.element {
+        // Operands of types that the result's holds are computed in that, as their products are summed in it.
+        if !(to.element.holds(a.element) && to.element.holds(b.element)) {
             return Ok(fits.then(|| Op::Unknown("stablehlo.dot_general of two types".into())));
         }
         Ok(fits.then_some(Op::Dot(dot)))

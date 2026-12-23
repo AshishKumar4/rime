@@ -113,6 +113,12 @@ def turned(z, w):
             z @ w.T, z.sum(0), lax.complex(z.real, w.imag), real.astype(z.dtype), jnp.where(z.real > 0, z, w)[::-1].T]
 
 
+def widened(a, b):
+    """Products of narrower types summed in a wider one, as JAX asks for them."""
+    pairs = [(jnp.bfloat16, jnp.float32), (jnp.float16, jnp.float32), (jnp.int8, jnp.int32), (jnp.uint8, jnp.int32)]
+    return [lax.dot(a.astype(of), b.astype(of), preferred_element_type=to) for of, to in pairs]
+
+
 def anchored(x):
     """What JAX keeps for the way back of floats of eight bits: as many bits as they have, which is the floats themselves."""
     return lax.reduce_precision(x, jnp.finfo(x.dtype).nexp, jnp.finfo(x.dtype).nmant)
@@ -165,6 +171,7 @@ PROGRAMS = [
     *[(narrowed, tails.astype(dtype)) for dtype in (np.float32, np.float16, jnp.bfloat16)],
     *[(anchored, tails.astype(dtype)) for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3fnuz, jnp.float8_e5m2fnuz)],
     (factored, normal(76, 3, 5, 5), normal(77, 3, 5, 4)),
+    (widened, alike[:, :8] + 4, alike[:, 8:16].T * 3),
     (turned, normal(78, 4, 6) + 1j * normal(79, 4, 6), normal(80, 4, 6) * 3 + 1j * normal(81, 4, 6)),
     (convolved, normal(66, 2, 7, 6, 4), normal(67, 3, 3, 4, 8)),
     (drawn, np.uint32(7)),
