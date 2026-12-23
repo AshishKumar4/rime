@@ -1247,6 +1247,13 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         for launch in (backward["walk"], backward["sums"]):
             assert "red.global" not in launch["ptx_text"]
             kernels.append(launch)
+    # A diagonal recurrence's forward and backward over rows of spans: a summary, a join and a walk through
+    # their scratch, each launch bound to the composite's operands, results and scratch buffers.
+    for backward in (False, True):
+        walked = rime.codegen_emit_diagonal_scan_ptx("sm_103a", 8, 4096, 2560, has_starts=True, backward=backward)
+        assert [launch["stage"] for launch in walked["launches"]] == ["summary", "join", "walk"]
+        assert len(walked["scratch"]) == (3 if backward else 2) and walked["layout"]["spans"] > 1
+        kernels.extend(launch["kernel"] for launch in walked["launches"])
     for gen in kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]

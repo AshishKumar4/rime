@@ -2243,6 +2243,26 @@ class ConvBackwardDict(TypedDict):
     sums: GeneratedKernelDict
     scratch: ConvScratchDict
 
+class WalkLaunchDict(TypedDict):
+    stage: str
+    kernel: GeneratedKernelDict
+    operands: list[int]
+    results: list[int]
+    scratch: list[int]
+
+class WalkLayoutDict(TypedDict):
+    threads: int
+    vec: int
+    blocks: int
+    tokens: int
+    spans: int
+    turn: int
+
+class ChannelWalkDict(TypedDict):
+    launches: list[WalkLaunchDict]
+    scratch: list[int]
+    layout: WalkLayoutDict
+
 class TmaPlanDict(TypedDict):
     rank: int
     dtype: str
@@ -2915,6 +2935,18 @@ def codegen_emit_depthwise_conv1d_bwd_ptx(
     has_documents: bool = False,
     norm_eps: float = 1e-6,
 ) -> ConvBackwardDict: ...
+def codegen_emit_diagonal_scan_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    *,
+    io_dtype: str = "bf16",
+    gate_dtype: str | None = None,
+    has_starts: bool = False,
+    backward: bool = False,
+    uses_pdl: bool = False,
+) -> ChannelWalkDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,

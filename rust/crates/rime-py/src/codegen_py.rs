@@ -43,6 +43,7 @@ use rime_ptx::codegen::legalize::{
 use rime_ptx::codegen::recurrence::step::{
     ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
+use rime_ptx::codegen::recurrence::walk::{ChannelWalkSpec, WalkKind, emit_channel_walk_with_facts};
 use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
@@ -3097,6 +3098,79 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     Ok(d)
 }
 
+/// Emits a channel walk's launches through its scratch: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t`
+/// (HGRN's, RG-LRU's and MinGRU's carry), its forward (`x`, `g [B, T, C]`, `state [B, C]` fp32 and the optional
+/// `starts [B, T]` S32 to `y` and `final`) or its `backward` (with `dy` and `dfinal`, to `dx`, `dg` and
+/// `dstate`); `launches`, each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`,
+/// its buffers' bytes; `layout`, its programs.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    channels,
+    *,
+    io_dtype="bf16",
+    gate_dtype=None,
+    has_starts=false,
+    backward=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_diagonal_scan_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    io_dtype: &str,
+    gate_dtype: Option<&str>,
+    has_starts: bool,
+    backward: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = ChannelWalkSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        kind: WalkKind::Diagonal,
+        io_dtype: io,
+        gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
+        batch,
+        seq_len,
+        channels,
+        has_starts,
+        uses_pdl,
+    };
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err("diagonal scan", err))?;
+    let launches = PyList::empty(py);
+    for launch in &walk.launches {
+        let d = PyDict::new(py);
+        d.set_item("stage", format!("{:?}", launch.stage).to_lowercase())?;
+        d.set_item("kernel", kernel_to_py(py, &launch.kernel)?)?;
+        d.set_item("operands", launch.operands.clone())?;
+        d.set_item("results", launch.results.clone())?;
+        d.set_item("scratch", launch.scratch.clone())?;
+        launches.append(d)?;
+    }
+    let d = PyDict::new(py);
+    d.set_item("launches", launches)?;
+    d.set_item("scratch", walk.scratch.buffers())?;
+    let layout = PyDict::new(py);
+    for (name, value) in [
+        ("threads", walk.layout.threads),
+        ("vec", walk.layout.vec),
+        ("blocks", walk.layout.blocks),
+        ("tokens", walk.layout.tokens),
+        ("spans", walk.layout.spans),
+        ("turn", walk.layout.turn),
+    ] {
+        layout.set_item(name, value)?;
+    }
+    d.set_item("layout", layout)?;
+    Ok(d)
+}
+
 /// Emits forked/checkpointed state-pool single-step recurrent decode (`RecurrentStepPool`) with
 /// `src_slots`/`dst_slots` slot indirection and coalesced `LDG.E.128` state accesses.
 #[pyfunction]
@@ -3749,6 +3823,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_bwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_bwd_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_diagonal_scan_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_row_norm_ptx, m)?)?;
