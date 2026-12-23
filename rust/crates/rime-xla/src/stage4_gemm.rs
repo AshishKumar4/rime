@@ -870,7 +870,7 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 || (flags & !0x7f) != 0 {
+                if flags == 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
