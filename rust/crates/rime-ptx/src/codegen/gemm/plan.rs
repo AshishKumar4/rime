@@ -816,7 +816,9 @@ fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     if !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm) {
         return Ok(());
     }
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+    // A grouped GEMM's blockwise FP8 runs on Hopper's consumer (`grouped::emit_promote_step`); its kernel
+    // gradient's and `mma.sync`'s are 19717's remaining part.
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) && matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.output_dtype.is_block_quant() {
