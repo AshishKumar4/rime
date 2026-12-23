@@ -21,6 +21,10 @@ pub const MAX_ATTRS: usize = 256;
 pub const MAX_ATTR_LIST_LEN: usize = 256;
 pub const MAX_STRING_BYTES: usize = 65_536;
 pub const MAX_BACKEND_CONFIG_BYTES: usize = 1024 * 1024;
+pub const MAX_SCRATCH_BUFFERS: usize = 64;
+pub const MAX_LAUNCHES: usize = 64;
+pub const MAX_ZEROED_REGIONS: usize = 256;
+pub const MAX_SCRATCH_ALIGN_BYTES: u32 = 256;
 
 /// Distinguishes architecture-accelerated CUDA targets (`sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`)
 /// from base targets (`sm_90`, `sm_100`, `sm_103`, `sm_120`) without silent promotion.
@@ -200,6 +204,66 @@ pub struct OutputAlias {
     pub operand_index: u32,
 }
 
+/// Temporary device scratch buffer declared by Rime at plan time and allocated by XLA
+/// `BufferAssignment` before thunk emission (zero runtime `cuMemAlloc`, full CUDA Graph support).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScratchBufferSpec {
+    pub size_bytes: u64,
+    pub align_bytes: u32,
+}
+
+impl ScratchBufferSpec {
+    pub fn validate(&self) -> Result<(), XlaError> {
+        if self.size_bytes == 0 {
+            return Err(XlaError::Wire(
+                "ScratchBufferSpec size_bytes must be positive".into(),
+            ));
+        }
+        if !self.align_bytes.is_power_of_two() || self.align_bytes > MAX_SCRATCH_ALIGN_BYTES {
+            return Err(XlaError::Wire(format!(
+                "ScratchBufferSpec align_bytes={} must be a power of two in [1, {MAX_SCRATCH_ALIGN_BYTES}]",
+                self.align_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Byte sub-region inside a declared scratch buffer that XLA must zero before launching a kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScratchZeroRegion {
+    pub scratch_index: u32,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+}
+
+impl ScratchZeroRegion {
+    pub fn validate(&self, scratch_buffers: &[ScratchBufferSpec]) -> Result<(), XlaError> {
+        let Some(buf) = scratch_buffers.get(self.scratch_index as usize) else {
+            return Err(XlaError::Wire(format!(
+                "ScratchZeroRegion scratch_index {} out of range ({} scratch buffers)",
+                self.scratch_index,
+                scratch_buffers.len()
+            )));
+        };
+        if self.size_bytes == 0 {
+            return Err(XlaError::Wire(
+                "ScratchZeroRegion size_bytes must be positive".into(),
+            ));
+        }
+        let Some(end) = self.offset_bytes.checked_add(self.size_bytes) else {
+            return Err(XlaError::Wire("ScratchZeroRegion offset + size overflow".into()));
+        };
+        if end > buf.size_bytes {
+            return Err(XlaError::Wire(format!(
+                "ScratchZeroRegion [{}..{end}) exceeds scratch[{}] size {}",
+                self.offset_bytes, self.scratch_index, buf.size_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Response returned to XLA's HLO pass when a composite is accepted for lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionPlanResponse {
@@ -208,6 +272,7 @@ pub struct RegionPlanResponse {
     pub operand_layouts: Vec<Vec<u32>>,
     pub result_layouts: Vec<Vec<u32>>,
     pub output_aliases: Vec<OutputAlias>,
+    pub scratch_buffers: Vec<ScratchBufferSpec>,
     pub backend_config: Vec<u8>,
 }
 
@@ -225,7 +290,7 @@ pub struct CompileKernelRequest {
 }
 
 /// Ordered argument binding passed to `xla::gpu::CustomKernelThunk` via `se::KernelArgsPackingSpec`:
-/// either a device buffer relocation (`Operand`/`Result`) or a typed scalar immediate (`Scalar*`).
+/// either a device buffer relocation (`Operand`/`Result`/`Scratch`) or a typed scalar immediate (`Scalar*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KernelArgBinding {
     Operand(u32),
@@ -234,6 +299,7 @@ pub enum KernelArgBinding {
     ScalarU64(u64),
     ScalarF32Bits(u32),
     ScalarF64Bits(u64),
+    Scratch { index: u32, byte_offset: u64 },
 }
 
 /// Compiled device code payload emitted for `xla::gpu::CustomKernelThunk`.
@@ -250,10 +316,9 @@ pub struct KernelMetrics {
     pub frame_bytes: u32,
 }
 
-/// Response returned to XLA's native `"__rime$kernel"` thunk-folding handler.
+/// One kernel launch inside an ordered multi-launch [`CompileKernelResponse`] sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompileKernelResponse {
-    pub kernel_digest: [u8; 32],
+pub struct KernelLaunchSpec {
     pub entry_symbol: String,
     pub payload: CompiledKernelPayload,
     pub grid_dims: [u32; 3],
@@ -263,9 +328,18 @@ pub struct CompileKernelResponse {
     pub arg_bindings: Vec<KernelArgBinding>,
     pub tma_descriptors: Vec<TmaDescriptorBinding>,
     pub zeroed_output_indices: Vec<u32>,
+    pub zeroed_scratch_regions: Vec<ScratchZeroRegion>,
     pub use_pdl: bool,
     /// `Some(metrics)` for assembled CUBIN payloads; `None` for PTX-only compilation.
     pub metrics: Option<KernelMetrics>,
+}
+
+/// Response returned to XLA's native `"__rime$kernel"` thunk-folding handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileKernelResponse {
+    pub kernel_digest: [u8; 32],
+    pub scratch_buffers: Vec<ScratchBufferSpec>,
+    pub launches: Vec<KernelLaunchSpec>,
 }
 
 fn check_count(len: usize, max_len: usize, label: &'static str) -> Result<u32, XlaError> {
@@ -771,6 +845,17 @@ impl RegionPlanResponse {
         write_layouts(&mut w, &self.operand_layouts)?;
         write_layouts(&mut w, &self.result_layouts)?;
         w.write_aliases(&self.output_aliases)?;
+        let scratch_count = check_count(
+            self.scratch_buffers.len(),
+            MAX_SCRATCH_BUFFERS,
+            "scratch_buffers",
+        )?;
+        w.write_u32(scratch_count);
+        for spec in &self.scratch_buffers {
+            spec.validate()?;
+            w.write_u64(spec.size_bytes);
+            w.write_u32(spec.align_bytes);
+        }
         w.write_bytes_bounded(&self.backend_config, MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
         w.finish()
     }
@@ -793,6 +878,16 @@ impl RegionPlanResponse {
         }
 
         let output_aliases = r.read_aliases()?;
+        let scratch_count = r.read_bounded_count(MAX_SCRATCH_BUFFERS, 12, "scratch_buffers")?;
+        let mut scratch_buffers = Vec::with_capacity(scratch_count);
+        for _ in 0..scratch_count {
+            let spec = ScratchBufferSpec {
+                size_bytes: r.read_u64()?,
+                align_bytes: r.read_u32()?,
+            };
+            spec.validate()?;
+            scratch_buffers.push(spec);
+        }
         let backend_config = r.read_bytes(MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
         r.finish()?;
         Ok(Self {
@@ -801,17 +896,39 @@ impl RegionPlanResponse {
             operand_layouts,
             result_layouts,
             output_aliases,
+            scratch_buffers,
             backend_config,
         })
     }
 }
 
-/// Pointer-free TMA tensor map descriptor bound to one operand or result buffer in
-/// `CompileKernelResponse`, matching `stream_executor::gpu::TmaDescriptor::Create(...)` 1:1.
+/// Buffer category targeted by a [`TmaDescriptorBinding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TmaBufferKind {
+    Operand = 0,
+    Result = 1,
+    Scratch = 2,
+}
+
+impl TmaBufferKind {
+    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+        match tag {
+            0 => Ok(Self::Operand),
+            1 => Ok(Self::Result),
+            2 => Ok(Self::Scratch),
+            other => Err(XlaError::Wire(format!("unknown TmaBufferKind tag {other}"))),
+        }
+    }
+}
+
+/// Pointer-free TMA tensor map descriptor bound to one operand, result, or scratch buffer in
+/// `KernelLaunchSpec`, matching `stream_executor::gpu::TmaDescriptor::Create(...)` 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TmaDescriptorBinding {
-    pub is_result: bool,
+    pub buffer_kind: TmaBufferKind,
     pub buffer_index: u32,
+    pub byte_offset: u64,
     pub rank: u8,
     pub element_byte_width: u8,
     pub global_dims: [u64; 5],
@@ -826,6 +943,24 @@ pub struct TmaDescriptorBinding {
 
 impl TmaDescriptorBinding {
     pub fn validate(&self) -> Result<(), XlaError> {
+        match self.buffer_kind {
+            TmaBufferKind::Operand | TmaBufferKind::Result => {
+                if self.byte_offset != 0 {
+                    return Err(XlaError::Wire(format!(
+                        "TMA byte_offset {} must be 0 for {:?}",
+                        self.byte_offset, self.buffer_kind
+                    )));
+                }
+            }
+            TmaBufferKind::Scratch => {
+                if !self.byte_offset.is_multiple_of(16) {
+                    return Err(XlaError::Wire(format!(
+                        "TMA scratch byte_offset {} must be 16B-aligned",
+                        self.byte_offset
+                    )));
+                }
+            }
+        }
         let rank = usize::from(self.rank);
         if !(1..=5).contains(&rank) {
             return Err(XlaError::Wire(format!(
@@ -1003,134 +1138,242 @@ impl CompileKernelRequest {
     }
 }
 
+fn validate_launch_binding_scratch(
+    binding: KernelArgBinding,
+    scratch_buffers: &[ScratchBufferSpec],
+) -> Result<(), XlaError> {
+    if let KernelArgBinding::Scratch { index, byte_offset } = binding {
+        let Some(buf) = scratch_buffers.get(index as usize) else {
+            return Err(XlaError::Wire(format!(
+                "KernelArgBinding::Scratch index {index} out of range ({} scratch buffers)",
+                scratch_buffers.len()
+            )));
+        };
+        if byte_offset >= buf.size_bytes {
+            return Err(XlaError::Wire(format!(
+                "KernelArgBinding::Scratch byte_offset {byte_offset} >= scratch[{index}] size {}",
+                buf.size_bytes
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_tma_against_launch(
+    desc: &TmaDescriptorBinding,
+    prior: &[TmaDescriptorBinding],
+    arg_bindings: &[KernelArgBinding],
+    scratch_buffers: &[ScratchBufferSpec],
+) -> Result<(), XlaError> {
+    desc.validate()?;
+    if desc.buffer_kind == TmaBufferKind::Scratch {
+        let Some(buf) = scratch_buffers.get(desc.buffer_index as usize) else {
+            return Err(XlaError::Wire(format!(
+                "TMA scratch index {} out of range ({} scratch buffers)",
+                desc.buffer_index,
+                scratch_buffers.len()
+            )));
+        };
+        if desc.byte_offset >= buf.size_bytes {
+            return Err(XlaError::Wire(format!(
+                "TMA scratch byte_offset {} >= scratch[{}] size {}",
+                desc.byte_offset, desc.buffer_index, buf.size_bytes
+            )));
+        }
+    }
+    let bound = arg_bindings.iter().any(|b| match *b {
+        KernelArgBinding::Operand(idx) => {
+            desc.buffer_kind == TmaBufferKind::Operand && idx == desc.buffer_index
+        }
+        KernelArgBinding::Result(idx) => {
+            desc.buffer_kind == TmaBufferKind::Result && idx == desc.buffer_index
+        }
+        KernelArgBinding::Scratch { index, byte_offset } => {
+            desc.buffer_kind == TmaBufferKind::Scratch
+                && index == desc.buffer_index
+                && byte_offset == desc.byte_offset
+        }
+        _ => false,
+    });
+    if !bound {
+        return Err(XlaError::Wire(format!(
+            "TMA descriptor ({:?}, buffer_index={}, byte_offset={}) does not match any arg_binding",
+            desc.buffer_kind, desc.buffer_index, desc.byte_offset
+        )));
+    }
+    if prior.iter().any(|prev| {
+        prev.buffer_kind == desc.buffer_kind
+            && prev.buffer_index == desc.buffer_index
+            && prev.byte_offset == desc.byte_offset
+    }) {
+        return Err(XlaError::Wire(format!(
+            "duplicate TMA descriptor for ({:?}, buffer_index={}, byte_offset={})",
+            desc.buffer_kind, desc.buffer_index, desc.byte_offset
+        )));
+    }
+    Ok(())
+}
+
 impl CompileKernelResponse {
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
         let mut w = WireWriter::new(MAGIC_COMPILE_RESP);
         w.buf.extend_from_slice(&self.kernel_digest);
-        w.write_str(&self.entry_symbol)?;
-        match &self.payload {
-            CompiledKernelPayload::Ptx(ptx) => {
-                w.write_u8(0);
-                w.write_bytes_bounded(ptx.as_bytes(), MAX_WIRE_BYTES, "ptx payload")?;
-            }
-            CompiledKernelPayload::Cubin(cubin) => {
-                w.write_u8(1);
-                w.write_bytes_bounded(cubin, MAX_WIRE_BYTES, "cubin payload")?;
-            }
-        }
-        for d in self.grid_dims {
-            w.write_u32(d);
-        }
-        for d in self.block_dims {
-            w.write_u32(d);
-        }
-        for d in self.cluster_dims {
-            w.write_u32(d);
-        }
-        w.write_u32(self.shared_memory_bytes);
-
-        let bind_count = check_count(
-            self.arg_bindings.len(),
-            MAX_TENSORS,
-            "arg_bindings",
+        let scratch_count = check_count(
+            self.scratch_buffers.len(),
+            MAX_SCRATCH_BUFFERS,
+            "scratch_buffers",
         )?;
-        w.write_u32(bind_count);
-        for binding in &self.arg_bindings {
-            match *binding {
-                KernelArgBinding::Operand(idx) => {
+        w.write_u32(scratch_count);
+        for spec in &self.scratch_buffers {
+            spec.validate()?;
+            w.write_u64(spec.size_bytes);
+            w.write_u32(spec.align_bytes);
+        }
+        if self.launches.is_empty() {
+            return Err(XlaError::Wire(
+                "CompileKernelResponse launches must be non-empty".into(),
+            ));
+        }
+        let launch_count = check_count(self.launches.len(), MAX_LAUNCHES, "launches")?;
+        w.write_u32(launch_count);
+
+        for launch in &self.launches {
+            w.write_str(&launch.entry_symbol)?;
+            match &launch.payload {
+                CompiledKernelPayload::Ptx(ptx) => {
                     w.write_u8(0);
-                    w.write_u32(idx);
+                    w.write_bytes_bounded(ptx.as_bytes(), MAX_WIRE_BYTES, "ptx payload")?;
                 }
-                KernelArgBinding::Result(idx) => {
+                CompiledKernelPayload::Cubin(cubin) => {
                     w.write_u8(1);
-                    w.write_u32(idx);
-                }
-                KernelArgBinding::ScalarU32(val) => {
-                    w.write_u8(2);
-                    w.write_u32(val);
-                }
-                KernelArgBinding::ScalarU64(val) => {
-                    w.write_u8(3);
-                    w.write_u64(val);
-                }
-                KernelArgBinding::ScalarF32Bits(bits) => {
-                    w.write_u8(4);
-                    w.write_u32(bits);
-                }
-                KernelArgBinding::ScalarF64Bits(bits) => {
-                    w.write_u8(5);
-                    w.write_u64(bits);
+                    w.write_bytes_bounded(cubin, MAX_WIRE_BYTES, "cubin payload")?;
                 }
             }
-        }
+            for d in launch.grid_dims {
+                w.write_u32(d);
+            }
+            for d in launch.block_dims {
+                w.write_u32(d);
+            }
+            for d in launch.cluster_dims {
+                w.write_u32(d);
+            }
+            w.write_u32(launch.shared_memory_bytes);
 
-        let tma_count = check_count(
-            self.tma_descriptors.len(),
-            MAX_TENSORS,
-            "tma_descriptors",
-        )?;
-        w.write_u32(tma_count);
-        for (i, desc) in self.tma_descriptors.iter().enumerate() {
-            desc.validate()?;
-            let bound = self.arg_bindings.iter().any(|b| match *b {
-                KernelArgBinding::Operand(idx) => !desc.is_result && idx == desc.buffer_index,
-                KernelArgBinding::Result(idx) => desc.is_result && idx == desc.buffer_index,
-                _ => false,
-            });
-            if !bound {
-                return Err(XlaError::Wire(format!(
-                    "TMA descriptor (is_result={}, buffer_index={}) does not match any arg_binding",
-                    desc.is_result, desc.buffer_index
-                )));
+            let bind_count = check_count(
+                launch.arg_bindings.len(),
+                MAX_TENSORS,
+                "arg_bindings",
+            )?;
+            w.write_u32(bind_count);
+            for &binding in &launch.arg_bindings {
+                validate_launch_binding_scratch(binding, &self.scratch_buffers)?;
+                match binding {
+                    KernelArgBinding::Operand(idx) => {
+                        w.write_u8(0);
+                        w.write_u32(idx);
+                    }
+                    KernelArgBinding::Result(idx) => {
+                        w.write_u8(1);
+                        w.write_u32(idx);
+                    }
+                    KernelArgBinding::ScalarU32(val) => {
+                        w.write_u8(2);
+                        w.write_u32(val);
+                    }
+                    KernelArgBinding::ScalarU64(val) => {
+                        w.write_u8(3);
+                        w.write_u64(val);
+                    }
+                    KernelArgBinding::ScalarF32Bits(bits) => {
+                        w.write_u8(4);
+                        w.write_u32(bits);
+                    }
+                    KernelArgBinding::ScalarF64Bits(bits) => {
+                        w.write_u8(5);
+                        w.write_u64(bits);
+                    }
+                    KernelArgBinding::Scratch { index, byte_offset } => {
+                        w.write_u8(6);
+                        w.write_u32(index);
+                        w.write_u64(byte_offset);
+                    }
+                }
             }
-            if self.tma_descriptors[..i].iter().any(|prev| {
-                prev.is_result == desc.is_result && prev.buffer_index == desc.buffer_index
-            }) {
-                return Err(XlaError::Wire(format!(
-                    "duplicate TMA descriptor for (is_result={}, buffer_index={})",
-                    desc.is_result, desc.buffer_index
-                )));
-            }
-            let rank = usize::from(desc.rank);
-            w.write_bool(desc.is_result);
-            w.write_u32(desc.buffer_index);
-            w.write_u8(desc.rank);
-            w.write_u8(desc.element_byte_width);
-            for &d in &desc.global_dims[..rank] {
-                w.write_u64(d);
-            }
-            for &s in &desc.global_strides[..rank - 1] {
-                w.write_u64(s);
-            }
-            for &b in &desc.box_dims[..rank] {
-                w.write_u32(b);
-            }
-            for &es in &desc.element_strides[..rank] {
-                w.write_u32(es);
-            }
-            w.write_u8(desc.interleave);
-            w.write_u8(desc.swizzle);
-            w.write_u8(desc.l2_promotion);
-            w.write_u8(desc.float_oob_fill);
-        }
 
-        let zero_count = check_count(
-            self.zeroed_output_indices.len(),
-            MAX_TENSORS,
-            "zeroed_output_indices",
-        )?;
-        w.write_u32(zero_count);
-        for &idx in &self.zeroed_output_indices {
-            w.write_u32(idx);
-        }
+            let tma_count = check_count(
+                launch.tma_descriptors.len(),
+                MAX_TENSORS,
+                "tma_descriptors",
+            )?;
+            w.write_u32(tma_count);
+            for (i, desc) in launch.tma_descriptors.iter().enumerate() {
+                validate_tma_against_launch(
+                    desc,
+                    &launch.tma_descriptors[..i],
+                    &launch.arg_bindings,
+                    &self.scratch_buffers,
+                )?;
+                let rank = usize::from(desc.rank);
+                w.write_u8(desc.buffer_kind as u8);
+                w.write_u32(desc.buffer_index);
+                w.write_u64(desc.byte_offset);
+                w.write_u8(desc.rank);
+                w.write_u8(desc.element_byte_width);
+                for &d in &desc.global_dims[..rank] {
+                    w.write_u64(d);
+                }
+                for &s in &desc.global_strides[..rank - 1] {
+                    w.write_u64(s);
+                }
+                for &b in &desc.box_dims[..rank] {
+                    w.write_u32(b);
+                }
+                for &es in &desc.element_strides[..rank] {
+                    w.write_u32(es);
+                }
+                w.write_u8(desc.interleave);
+                w.write_u8(desc.swizzle);
+                w.write_u8(desc.l2_promotion);
+                w.write_u8(desc.float_oob_fill);
+            }
 
-        w.write_bool(self.use_pdl);
-        match self.metrics {
-            None => w.write_bool(false),
-            Some(m) => {
-                w.write_bool(true);
-                w.write_u32(m.registers);
-                w.write_u32(m.frame_bytes);
+            let zero_count = check_count(
+                launch.zeroed_output_indices.len(),
+                MAX_TENSORS,
+                "zeroed_output_indices",
+            )?;
+            w.write_u32(zero_count);
+            for (i, &idx) in launch.zeroed_output_indices.iter().enumerate() {
+                if launch.zeroed_output_indices[..i].contains(&idx) {
+                    return Err(XlaError::Wire(format!(
+                        "duplicate zeroed_output_index {idx} in launch"
+                    )));
+                }
+                w.write_u32(idx);
+            }
+
+            let zero_scratch_count = check_count(
+                launch.zeroed_scratch_regions.len(),
+                MAX_ZEROED_REGIONS,
+                "zeroed_scratch_regions",
+            )?;
+            w.write_u32(zero_scratch_count);
+            for region in &launch.zeroed_scratch_regions {
+                region.validate(&self.scratch_buffers)?;
+                w.write_u32(region.scratch_index);
+                w.write_u64(region.offset_bytes);
+                w.write_u64(region.size_bytes);
+            }
+
+            w.write_bool(launch.use_pdl);
+            match launch.metrics {
+                None => w.write_bool(false),
+                Some(m) => {
+                    w.write_bool(true);
+                    w.write_u32(m.registers);
+                    w.write_u32(m.frame_bytes);
+                }
             }
         }
         w.finish()
@@ -1139,140 +1382,171 @@ impl CompileKernelResponse {
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut r = WireReader::new(bytes, MAGIC_COMPILE_RESP)?;
         let kernel_digest = r.read_exact::<32>()?;
-        let entry_symbol = r.read_str("entry_symbol")?;
-        let payload = match r.read_u8()? {
-            0 => {
-                let raw = r.read_bytes(MAX_WIRE_BYTES, "ptx payload")?;
-                let text = String::from_utf8(raw)
-                    .map_err(|_| XlaError::Wire("ptx payload is not valid UTF-8".into()))?;
-                CompiledKernelPayload::Ptx(text)
-            }
-            1 => CompiledKernelPayload::Cubin(r.read_bytes(MAX_WIRE_BYTES, "cubin payload")?),
-            other => return Err(XlaError::Wire(format!("unknown payload tag {other}"))),
-        };
-        let grid_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
-        let block_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
-        let cluster_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
-        let shared_memory_bytes = r.read_u32()?;
+        let scratch_count = r.read_bounded_count(MAX_SCRATCH_BUFFERS, 12, "scratch_buffers")?;
+        let mut scratch_buffers = Vec::with_capacity(scratch_count);
+        for _ in 0..scratch_count {
+            let spec = ScratchBufferSpec {
+                size_bytes: r.read_u64()?,
+                align_bytes: r.read_u32()?,
+            };
+            spec.validate()?;
+            scratch_buffers.push(spec);
+        }
+        let launch_count = r.read_bounded_count(MAX_LAUNCHES, 64, "launches")?;
+        if launch_count == 0 {
+            return Err(XlaError::Wire(
+                "CompileKernelResponse launches must be non-empty".into(),
+            ));
+        }
+        let mut launches = Vec::with_capacity(launch_count);
+        for _ in 0..launch_count {
+            let entry_symbol = r.read_str("entry_symbol")?;
+            let payload = match r.read_u8()? {
+                0 => {
+                    let raw = r.read_bytes(MAX_WIRE_BYTES, "ptx payload")?;
+                    let text = String::from_utf8(raw)
+                        .map_err(|_| XlaError::Wire("ptx payload is not valid UTF-8".into()))?;
+                    CompiledKernelPayload::Ptx(text)
+                }
+                1 => CompiledKernelPayload::Cubin(r.read_bytes(MAX_WIRE_BYTES, "cubin payload")?),
+                other => return Err(XlaError::Wire(format!("unknown payload tag {other}"))),
+            };
+            let grid_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+            let block_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+            let cluster_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+            let shared_memory_bytes = r.read_u32()?;
 
-        let bind_count = r.read_bounded_count(MAX_TENSORS, 5, "arg_bindings")?;
-        let mut arg_bindings = Vec::with_capacity(bind_count);
-        for _ in 0..bind_count {
-            let binding = match r.read_u8()? {
-                0 => KernelArgBinding::Operand(r.read_u32()?),
-                1 => KernelArgBinding::Result(r.read_u32()?),
-                2 => KernelArgBinding::ScalarU32(r.read_u32()?),
-                3 => KernelArgBinding::ScalarU64(r.read_u64()?),
-                4 => KernelArgBinding::ScalarF32Bits(r.read_u32()?),
-                5 => KernelArgBinding::ScalarF64Bits(r.read_u64()?),
-                other => {
+            let bind_count = r.read_bounded_count(MAX_TENSORS, 5, "arg_bindings")?;
+            let mut arg_bindings = Vec::with_capacity(bind_count);
+            for _ in 0..bind_count {
+                let binding = match r.read_u8()? {
+                    0 => KernelArgBinding::Operand(r.read_u32()?),
+                    1 => KernelArgBinding::Result(r.read_u32()?),
+                    2 => KernelArgBinding::ScalarU32(r.read_u32()?),
+                    3 => KernelArgBinding::ScalarU64(r.read_u64()?),
+                    4 => KernelArgBinding::ScalarF32Bits(r.read_u32()?),
+                    5 => KernelArgBinding::ScalarF64Bits(r.read_u64()?),
+                    6 => KernelArgBinding::Scratch {
+                        index: r.read_u32()?,
+                        byte_offset: r.read_u64()?,
+                    },
+                    other => {
+                        return Err(XlaError::Wire(format!(
+                            "unknown KernelArgBinding tag {other}"
+                        )));
+                    }
+                };
+                validate_launch_binding_scratch(binding, &scratch_buffers)?;
+                arg_bindings.push(binding);
+            }
+
+            let tma_count = r.read_bounded_count(MAX_TENSORS, 35, "tma_descriptors")?;
+            let mut tma_descriptors: Vec<TmaDescriptorBinding> = Vec::with_capacity(tma_count);
+            for _ in 0..tma_count {
+                let buffer_kind = TmaBufferKind::from_u8(r.read_u8()?)?;
+                let buffer_index = r.read_u32()?;
+                let byte_offset = r.read_u64()?;
+                let rank_u8 = r.read_u8()?;
+                let element_byte_width = r.read_u8()?;
+                let rank = usize::from(rank_u8);
+                if !(1..=5).contains(&rank) {
                     return Err(XlaError::Wire(format!(
-                        "unknown KernelArgBinding tag {other}"
+                        "TMA rank {rank_u8} outside [1, 5]"
                     )));
                 }
-            };
-            arg_bindings.push(binding);
-        }
+                let mut global_dims = [0u64; 5];
+                for d in &mut global_dims[..rank] {
+                    *d = r.read_u64()?;
+                }
+                let mut global_strides = [0u64; 4];
+                for s in &mut global_strides[..rank - 1] {
+                    *s = r.read_u64()?;
+                }
+                let mut box_dims = [0u32; 5];
+                for b in &mut box_dims[..rank] {
+                    *b = r.read_u32()?;
+                }
+                let mut element_strides = [0u32; 5];
+                for es in &mut element_strides[..rank] {
+                    *es = r.read_u32()?;
+                }
+                let interleave = r.read_u8()?;
+                let swizzle = r.read_u8()?;
+                let l2_promotion = r.read_u8()?;
+                let float_oob_fill = r.read_u8()?;
+                let desc = TmaDescriptorBinding {
+                    buffer_kind,
+                    buffer_index,
+                    byte_offset,
+                    rank: rank_u8,
+                    element_byte_width,
+                    global_dims,
+                    global_strides,
+                    box_dims,
+                    element_strides,
+                    interleave,
+                    swizzle,
+                    l2_promotion,
+                    float_oob_fill,
+                };
+                validate_tma_against_launch(&desc, &tma_descriptors, &arg_bindings, &scratch_buffers)?;
+                tma_descriptors.push(desc);
+            }
 
-        let tma_count = r.read_bounded_count(MAX_TENSORS, 27, "tma_descriptors")?;
-        let mut tma_descriptors: Vec<TmaDescriptorBinding> = Vec::with_capacity(tma_count);
-        for _ in 0..tma_count {
-            let is_result = r.read_bool()?;
-            let buffer_index = r.read_u32()?;
-            let rank_u8 = r.read_u8()?;
-            let element_byte_width = r.read_u8()?;
-            let rank = usize::from(rank_u8);
-            if !(1..=5).contains(&rank) {
-                return Err(XlaError::Wire(format!(
-                    "TMA rank {rank_u8} outside [1, 5]"
-                )));
+            let zero_count = r.read_bounded_count(MAX_TENSORS, 4, "zeroed_output_indices")?;
+            let mut zeroed_output_indices = Vec::with_capacity(zero_count);
+            for _ in 0..zero_count {
+                let idx = r.read_u32()?;
+                if zeroed_output_indices.contains(&idx) {
+                    return Err(XlaError::Wire(format!(
+                        "duplicate zeroed_output_index {idx} in launch"
+                    )));
+                }
+                zeroed_output_indices.push(idx);
             }
-            let mut global_dims = [0u64; 5];
-            for d in &mut global_dims[..rank] {
-                *d = r.read_u64()?;
+
+            let zero_scratch_count =
+                r.read_bounded_count(MAX_ZEROED_REGIONS, 20, "zeroed_scratch_regions")?;
+            let mut zeroed_scratch_regions = Vec::with_capacity(zero_scratch_count);
+            for _ in 0..zero_scratch_count {
+                let region = ScratchZeroRegion {
+                    scratch_index: r.read_u32()?,
+                    offset_bytes: r.read_u64()?,
+                    size_bytes: r.read_u64()?,
+                };
+                region.validate(&scratch_buffers)?;
+                zeroed_scratch_regions.push(region);
             }
-            let mut global_strides = [0u64; 4];
-            for s in &mut global_strides[..rank - 1] {
-                *s = r.read_u64()?;
-            }
-            let mut box_dims = [0u32; 5];
-            for b in &mut box_dims[..rank] {
-                *b = r.read_u32()?;
-            }
-            let mut element_strides = [0u32; 5];
-            for es in &mut element_strides[..rank] {
-                *es = r.read_u32()?;
-            }
-            let interleave = r.read_u8()?;
-            let swizzle = r.read_u8()?;
-            let l2_promotion = r.read_u8()?;
-            let float_oob_fill = r.read_u8()?;
-            let desc = TmaDescriptorBinding {
-                is_result,
-                buffer_index,
-                rank: rank_u8,
-                element_byte_width,
-                global_dims,
-                global_strides,
-                box_dims,
-                element_strides,
-                interleave,
-                swizzle,
-                l2_promotion,
-                float_oob_fill,
+
+            let use_pdl = r.read_bool()?;
+            let metrics = if r.read_bool()? {
+                Some(KernelMetrics {
+                    registers: r.read_u32()?,
+                    frame_bytes: r.read_u32()?,
+                })
+            } else {
+                None
             };
-            desc.validate()?;
-            let bound = arg_bindings.iter().any(|b| match *b {
-                KernelArgBinding::Operand(idx) => !desc.is_result && idx == desc.buffer_index,
-                KernelArgBinding::Result(idx) => desc.is_result && idx == desc.buffer_index,
-                _ => false,
+            launches.push(KernelLaunchSpec {
+                entry_symbol,
+                payload,
+                grid_dims,
+                block_dims,
+                cluster_dims,
+                shared_memory_bytes,
+                arg_bindings,
+                tma_descriptors,
+                zeroed_output_indices,
+                zeroed_scratch_regions,
+                use_pdl,
+                metrics,
             });
-            if !bound {
-                return Err(XlaError::Wire(format!(
-                    "TMA descriptor (is_result={}, buffer_index={}) does not match any arg_binding",
-                    desc.is_result, desc.buffer_index
-                )));
-            }
-            if tma_descriptors.iter().any(|prev| {
-                prev.is_result == desc.is_result && prev.buffer_index == desc.buffer_index
-            }) {
-                return Err(XlaError::Wire(format!(
-                    "duplicate TMA descriptor for (is_result={}, buffer_index={})",
-                    desc.is_result, desc.buffer_index
-                )));
-            }
-            tma_descriptors.push(desc);
         }
-
-        let zero_count = r.read_bounded_count(MAX_TENSORS, 4, "zeroed_output_indices")?;
-        let mut zeroed_output_indices = Vec::with_capacity(zero_count);
-        for _ in 0..zero_count {
-            zeroed_output_indices.push(r.read_u32()?);
-        }
-
-        let use_pdl = r.read_bool()?;
-        let metrics = if r.read_bool()? {
-            Some(KernelMetrics {
-                registers: r.read_u32()?,
-                frame_bytes: r.read_u32()?,
-            })
-        } else {
-            None
-        };
         r.finish()?;
         Ok(Self {
             kernel_digest,
-            entry_symbol,
-            payload,
-            grid_dims,
-            block_dims,
-            cluster_dims,
-            shared_memory_bytes,
-            arg_bindings,
-            tma_descriptors,
-            zeroed_output_indices,
-            use_pdl,
-            metrics,
+            scratch_buffers,
+            launches,
         })
     }
 }
@@ -1326,9 +1600,35 @@ mod tests {
             operand_layouts: vec![vec![1, 1]],
             result_layouts: Vec::new(),
             output_aliases: Vec::new(),
+            scratch_buffers: Vec::new(),
             backend_config: Vec::new(),
         };
         assert!(bad_resp.encode().is_err());
+
+        // ScratchBufferSpec roundtrip and rejections on RegionPlanResponse.
+        let plan_with_scratch = RegionPlanResponse {
+            plan_digest: [0x11; 32],
+            custom_call_target: "__rime$kernel".into(),
+            operand_layouts: vec![vec![1, 0]],
+            result_layouts: vec![vec![1, 0]],
+            output_aliases: Vec::new(),
+            scratch_buffers: vec![ScratchBufferSpec {
+                size_bytes: 5 * 1024 * 1024,
+                align_bytes: 16,
+            }],
+            backend_config: b"RXR4test".to_vec(),
+        };
+        let encoded_plan = plan_with_scratch.encode().expect("scratch plan encodes");
+        assert_eq!(
+            RegionPlanResponse::decode(&encoded_plan).expect("scratch plan decodes"),
+            plan_with_scratch
+        );
+        let mut bad_scratch_zero = plan_with_scratch.clone();
+        bad_scratch_zero.scratch_buffers[0].size_bytes = 0;
+        assert!(bad_scratch_zero.encode().is_err());
+        let mut bad_scratch_align = plan_with_scratch;
+        bad_scratch_align.scratch_buffers[0].align_bytes = 24;
+        assert!(bad_scratch_align.encode().is_err());
 
         // Rank-0 finalized scalar tensors occupy 9 bytes each (1 dtype + 4 rank + 4 layout len)
         // and must roundtrip in `CompileKernelRequest` without over-demanding bytes on either
@@ -1359,10 +1659,11 @@ mod tests {
     }
 
     #[test]
-    fn tma_descriptor_wire_roundtrip_and_rejections() {
+    fn tma_descriptor_and_multi_launch_scratch_wire_roundtrip_and_rejections() {
         let valid_tma = TmaDescriptorBinding {
-            is_result: false,
+            buffer_kind: TmaBufferKind::Operand,
             buffer_index: 0,
+            byte_offset: 0,
             rank: 3,
             element_byte_width: 2,
             global_dims: [64, 256, 4, 0, 0],
@@ -1374,27 +1675,96 @@ mod tests {
             l2_promotion: 2,
             float_oob_fill: 0,
         };
-        let resp = CompileKernelResponse {
-            kernel_digest: [0xAB; 32],
+        let scratch_tma = TmaDescriptorBinding {
+            buffer_kind: TmaBufferKind::Scratch,
+            buffer_index: 0,
+            byte_offset: 64,
+            ..valid_tma
+        };
+        let launch0 = KernelLaunchSpec {
             entry_symbol: "k_tma".into(),
             payload: CompiledKernelPayload::Ptx(".version 8.5".into()),
             grid_dims: [4, 4, 1],
             block_dims: [256, 1, 1],
             cluster_dims: [0, 0, 0],
             shared_memory_bytes: 32_768,
-            arg_bindings: vec![KernelArgBinding::Operand(0), KernelArgBinding::Result(0)],
+            arg_bindings: vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::Scratch {
+                    index: 0,
+                    byte_offset: 0,
+                },
+            ],
             tma_descriptors: vec![valid_tma],
             zeroed_output_indices: Vec::new(),
+            zeroed_scratch_regions: vec![ScratchZeroRegion {
+                scratch_index: 0,
+                offset_bytes: 4096,
+                size_bytes: 256,
+            }],
             use_pdl: false,
             metrics: None,
         };
-        let wire = resp.encode().expect("valid TMA response encodes");
-        let decoded = CompileKernelResponse::decode(&wire).expect("valid TMA response decodes");
+        let launch1 = KernelLaunchSpec {
+            entry_symbol: "k_merge".into(),
+            payload: CompiledKernelPayload::Ptx(".version 8.5".into()),
+            grid_dims: [2, 1, 1],
+            block_dims: [128, 1, 1],
+            cluster_dims: [0, 0, 0],
+            shared_memory_bytes: 0,
+            arg_bindings: vec![
+                KernelArgBinding::Scratch {
+                    index: 0,
+                    byte_offset: 64,
+                },
+                KernelArgBinding::Result(1),
+            ],
+            tma_descriptors: vec![scratch_tma],
+            zeroed_output_indices: vec![1],
+            zeroed_scratch_regions: Vec::new(),
+            use_pdl: true,
+            metrics: Some(KernelMetrics {
+                registers: 48,
+                frame_bytes: 0,
+            }),
+        };
+        let resp = CompileKernelResponse {
+            kernel_digest: [0xAB; 32],
+            scratch_buffers: vec![ScratchBufferSpec {
+                size_bytes: 8192,
+                align_bytes: 256,
+            }],
+            launches: vec![launch0, launch1],
+        };
+        let wire = resp.encode().expect("valid multi-launch scratch response encodes");
+        let decoded = CompileKernelResponse::decode(&wire).expect("valid multi-launch scratch response decodes");
         assert_eq!(decoded, resp);
 
-        // Duplicate (is_result, buffer_index) rejected at encode.
+        // Empty launches rejected.
+        let mut empty_launches = resp.clone();
+        empty_launches.launches.clear();
+        assert!(empty_launches.encode().is_err());
+
+        // Out-of-range scratch binding and zeroed scratch region rejected.
+        let mut bad_scratch_idx = resp.clone();
+        bad_scratch_idx.launches[0].arg_bindings[2] = KernelArgBinding::Scratch {
+            index: 1,
+            byte_offset: 0,
+        };
+        assert!(bad_scratch_idx.encode().is_err());
+
+        let mut bad_zero_region = resp.clone();
+        bad_zero_region.launches[0].zeroed_scratch_regions[0] = ScratchZeroRegion {
+            scratch_index: 0,
+            offset_bytes: 8000,
+            size_bytes: 512,
+        };
+        assert!(bad_zero_region.encode().is_err());
+
+        // Duplicate (buffer_kind, buffer_index, byte_offset) rejected at encode.
         let mut dup = resp.clone();
-        dup.tma_descriptors.push(valid_tma);
+        dup.launches[0].tma_descriptors.push(valid_tma);
         assert!(dup.encode().is_err());
 
         // Unaligned global stride rejected.
@@ -1447,7 +1817,7 @@ mod tests {
         assert!(bad_32b_swz.validate().is_err());
 
         let mut orphan_tma = resp;
-        orphan_tma.tma_descriptors[0].buffer_index = 7;
+        orphan_tma.launches[0].tma_descriptors[0].buffer_index = 7;
         assert!(orphan_tma.encode().is_err());
     }
 }

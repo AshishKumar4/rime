@@ -234,7 +234,7 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         grid_x,
@@ -457,7 +457,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
-    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
         grid_x,

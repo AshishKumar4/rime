@@ -258,9 +258,11 @@ mod tests {
         assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(cerr).is_empty());
         let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
-        assert!(kresp.entry_symbol.starts_with("rime_rows_swiglu_"));
-        assert_eq!(kresp.metrics, None);
-        let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {
+        assert_eq!(kresp.launches.len(), 1);
+        let launch = &kresp.launches[0];
+        assert!(launch.entry_symbol.starts_with("rime_rows_swiglu_"));
+        assert_eq!(launch.metrics, None);
+        let CompiledKernelPayload::Ptx(ptx) = &launch.payload else {
             panic!("expected PTX payload when ptxas_path is None");
         };
         assert!(ptx.contains(".entry "));
@@ -280,7 +282,8 @@ mod tests {
         assert_eq!(cstatus2, RimeXlaStatus::Ok as i32);
         let kresp2 = CompileKernelResponse::decode(&take_buf_bytes(out_kernel2)).unwrap();
         assert_eq!(kresp2.kernel_digest, kresp.kernel_digest);
-        assert_eq!(kresp2.entry_symbol, kresp.entry_symbol);
+        assert_eq!(kresp2.launches.len(), 1);
+        assert_eq!(kresp2.launches[0].entry_symbol, launch.entry_symbol);
     }
 
     #[cfg(not(miri))]
@@ -391,10 +394,12 @@ mod tests {
         assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(cerr).is_empty());
         let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
-        assert!(kresp.entry_symbol.starts_with("rime_gemm_s4_"));
-        assert_eq!(kresp.block_dims, [256, 1, 1]);
+        assert_eq!(kresp.launches.len(), 1);
+        let launch = &kresp.launches[0];
+        assert!(launch.entry_symbol.starts_with("rime_gemm_s4_"));
+        assert_eq!(launch.block_dims, [256, 1, 1]);
         assert_eq!(
-            kresp.arg_bindings,
+            launch.arg_bindings,
             vec![
                 KernelArgBinding::Operand(0),
                 KernelArgBinding::Operand(1),
@@ -405,7 +410,7 @@ mod tests {
                 KernelArgBinding::ScalarU32(128),
             ]
         );
-        let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {
+        let CompiledKernelPayload::Ptx(ptx) = &launch.payload else {
             panic!("expected PTX payload when ptxas_path is None");
         };
         assert!(ptx.contains("tcgen05.mma"));

@@ -587,6 +587,7 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
         tma_expectations: Vec::new(),
         arg_specs,
         ret_specs,
+        scratch_specs: Vec::new(),
         allowed_aliases: loops.in_place.iter().map(alias).collect::<Result<_, _>>()?,
         zeroed_ret_indices: Vec::new(),
         required_block: [threads as u32, 1, 1],
