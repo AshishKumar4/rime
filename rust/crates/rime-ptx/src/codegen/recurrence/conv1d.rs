@@ -174,7 +174,15 @@ pub fn derive_conv1d_layout(
     let budget = facts.block_registers / (facts.resident_threads * 3 / 8).max(1);
     // A walk whose taps and window one channel's registers cannot hold at all streams them from memory: its
     // registers then a channel's few values beside its scalars, whatever its taps.
-    let scalars = if backward { 2 * taps + 32 } else { taps + 24 };
+    // A packed walk (`documents`) also holds each window input's document and, the backward, each later token's,
+    // each with its predicate (past the hardware's few, held in registers too): ptxas's spills of the
+    // packed backward at 10 taps where they went uncounted (row 19648).
+    let documents = match (spec.has_documents, backward) {
+        (false, _) => 0,
+        (true, false) => 2 * taps - 1,
+        (true, true) => 3 * taps - 2,
+    };
+    let scalars = documents + if backward { 2 * taps + 32 } else { taps + 24 };
     let streamed = thread_registers(channel_registers(taps, backward, req.accurate), 1, scalars) > facts.thread_registers;
     let (per_channel, scalars) = if streamed {
         (streamed_channel_registers(backward), STREAMED_SCALARS)
