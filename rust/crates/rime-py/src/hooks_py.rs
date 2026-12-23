@@ -70,7 +70,8 @@ impl HookBuilder {
     }
 
     /// A side operand of `dtype`, by the group where `group`, its rows and columns spanned as `row` and `col`
-    /// say (`-` broadcast, `*` each, `/span` a block's, `%period` a period's).
+    /// say (`-` broadcast, `*` each, `/span` a block's, `%period` a period's, `@span.at.count` the `at`-th of
+    /// each block's `count` values).
     fn side(&mut self, dtype_tag: &str, group: bool, row: &str, col: &str) -> PyResult<usize> {
         let index = Index {
             group,
