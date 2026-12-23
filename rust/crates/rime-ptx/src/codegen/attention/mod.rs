@@ -581,9 +581,9 @@ pub fn plan_attention_with_facts(
         || surface.deterministic && forward
         // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
         // gradient that CTAs of several rows, heads or key tiles share has no order.
-        // A deterministic call's adds into one word come in a fixed order: those of CTAs in their turns, and of one CTA's
-        // warps never into the same column (`Bias::grads_sum_columns`, whose warps add each column at once).
-        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(|bias| bias.grads_meet_across_ctas() || bias.grads_sum_columns())
+        // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
+        // (`bwd::emit_ordered_columns`), and of CTAs only in their turns.
+        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
         // The gate's, the query prologue's and the delta pass's loads and stores are of 16-bit elements.

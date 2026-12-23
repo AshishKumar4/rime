@@ -988,6 +988,19 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
+            // Deterministic with a separable bias's gradients: its queries' terms in the turns, its keys' in the order of
+            // the warps.
+            (
+                "deterministic_bias",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    deterministic: true,
+                    bias: Some(Bias::Separable),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+            ),
             (
                 "deterministic",
                 AttentionSurface {
