@@ -3,7 +3,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
+    AttentionSurface, Bias, Dropout, FlashDecodeSpec, InitialState, KeySpans, QsaAttentionSpec, Rounds, emit_attention_ptx, emit_flash_decode_direct_ptx, emit_flash_decode_merge_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -405,6 +405,11 @@ struct Reference<'a> {
     cap: Option<f64>,
     /// The weight of each batch row, head, query and key in the output: what a dropout keeps it at, 1 without one.
     drop: &'a dyn Fn(usize, usize, usize, usize) -> f64,
+    /// The factor of each batch row, head, query and key's product before the cap: a quantized call's query's and key's
+    /// scales, 1 without them.
+    scales: &'a dyn Fn(usize, usize, usize, usize) -> f64,
+    /// The bound of the codes the values take of each weight at its row's maximum, where the call rounds them.
+    rounds: Option<f64>,
 }
 
 impl Reference<'_> {
@@ -435,10 +440,12 @@ impl Reference<'_> {
             for (key, logit) in logits.iter().enumerate() {
                 let weight = logit.map_or(0.0, |l| (l - peak).exp() / total);
                 weights.push(weight);
-                let dropped = weight * (self.drop)(row, head, query, key);
+                let taken = match self.rounds {
+                    Some(bound) => (bound * weight * total).round_ties_even().min(bound.floor()),
+                    None => weight * total * (self.drop)(row, head, query, key),
+                };
                 for (d, a) in acc.iter_mut().enumerate() {
-                    *a += dropped * total
-                        * self.values[c.at((row, head / group, c.kv_heads), (key, c.keys), (d, self.value_heads_width))];
+                    *a += taken * self.values[c.at((row, head / group, c.kv_heads), (key, c.keys), (d, self.value_heads_width))];
                 }
             }
             out.extend(acc.iter().map(|a| if total > 0.0 { a / total } else { 0.0 }));
@@ -457,7 +464,7 @@ impl Reference<'_> {
                     * k[c.at((row, head / (c.heads / c.kv_heads), c.kv_heads), (key, c.keys), (d, c.width))]
             })
             .sum();
-        let scaled = dot * scale_of(c.width);
+        let scaled = dot * scale_of(c.width) * (self.scales)(row, head, query, key);
         match self.cap {
             None => (scaled, 1.0),
             Some(cap) => {
@@ -798,7 +805,9 @@ impl DropCase {
 ///   row's LSE holds only saturated, then a separable bias under a cap with a dropout and sinks a head, each with its
 ///   gradients;
 /// - `[BH, S, D]` with two runs and packed bits, values the keys' leading columns, a carried state and a backward of
-///   `dQ` alone; a dense bias and its gradients, and a fill for the keys the spans hide;
+///   `dQ` alone; a dense bias and its gradients, and a fill for the keys the spans hide; then a quantized forward: codes
+///   with their queries' and keys' scales, a bias of each key under a cap, and the weights rounded to codes at each
+///   row's maximum;
 /// - on Blackwell, heads 256 wide as Qwen-class models train, whose backward gives each tile of keys two CTAs, `dV` in
 ///   one and `dK` with `dQ` in the other; a bias of each key and its gradients, under a cap with a dropout.
 #[test]
@@ -807,14 +816,17 @@ fn attention_takes_its_whole_surface() {
     let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
     let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false };
     let blackwell = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
-    // Each call with its bias, fill, cap and dropout (its rate, and whether it reads places of the queries and keys).
-    let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)));
+    // Each call with its bias, fill, cap, dropout (its rate, and whether it reads places of the queries and keys) and,
+    // quantized, the bound of its codes.
+    let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), None);
+    let bhsd = Call { layout: AttentionLayout::Bhsd, ..call };
     let cases = [
-        (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true))),
-        (call, Bias::Separable, None, Some(30.0), Some((0.1, false))),
-        (Call { layout: AttentionLayout::Bhsd, ..call }, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None),
+        (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), None),
+        (call, Bias::Separable, None, Some(30.0), Some((0.1, false)), None),
+        (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
+        (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
-    for (call, bias, fill, cap, dropout) in cases.into_iter().chain(blackwell.then_some(qwen)) {
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(blackwell.then_some(qwen)) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);
@@ -832,9 +844,21 @@ fn attention_takes_its_whole_surface() {
             (KeySpans { runs: 2, ids: false, bits: true }, operands, Box::new(sees))
         };
         let values_in_key = !bshd;
-        let q_host = filled(b * h * sq * call.width, 1);
-        let k_host = filled(b * call.kv_heads * call.keys * call.width, 2);
-        let v_host = filled(b * call.kv_heads * call.keys * call.value_width, 5);
+        // A quantized call's operands are codes, with scales of each batch row, head and query or key.
+        let quantized = rounds.is_some();
+        let coded = |values: Vec<f32>| -> Vec<f32> { values.into_iter().map(|x| if quantized { x * 64.0 } else { x }).collect() };
+        let q_host = coded(filled(b * h * sq * call.width, 1));
+        let k_host = coded(filled(b * call.kv_heads * call.keys * call.width, 2));
+        let v_host = coded(filled(b * call.kv_heads * call.keys * call.value_width, 5));
+        let query_scales: Vec<f32> = (0..b * h * sq).map(|i| (1.0 + (i % 5) as f32 * 0.25) / 64.0).collect();
+        let key_scales: Vec<f32> = (0..b * h * call.keys).map(|i| (1.0 + (i % 3) as f32 * 0.5) / 64.0).collect();
+        let scales_of = |row: usize, head: usize, query: usize, key: usize| {
+            if !quantized {
+                return 1.0;
+            }
+            let at = row * h + head;
+            f64::from(query_scales[at * sq + query]) * f64::from(key_scales[at * call.keys + key])
+        };
         let upload_at = |stream: &mut Stream, heads: usize, tokens: usize, width: usize, values: &[f32]| {
             upload(&gpu, stream, &call.dims(heads, tokens, width), values)
         };
@@ -873,10 +897,12 @@ fn attention_takes_its_whole_surface() {
             fill: fill.map(f64::from),
             cap: cap.map(f64::from),
             drop: &drop_of,
+            scales: &scales_of,
+            rounds,
         };
         let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
         let form = dropout.as_ref().map(|dropout| dropout.form);
-        let what = format!("{layout:?} {} wide, {:?} fill {fill:?} cap {cap:?} dropout {form:?},", call.width, bias.bias);
+        let what = format!("{layout:?} {} wide, {:?} fill {fill:?} cap {cap:?} dropout {form:?} rounds {rounds:?},", call.width, bias.bias);
 
         // Forward.
         let surface = AttentionSurface {
@@ -888,6 +914,9 @@ fn attention_takes_its_whole_surface() {
             bias: Some(bias.bias),
             fill: fill.is_some(),
             dropout: form,
+            query_scales: quantized,
+            key_scales: quantized,
+            rounds: rounds.map(Rounds::of),
             ..AttentionSurface::default()
         };
         let forward = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, call, (surface, cap.is_some()), !bshd));
@@ -900,6 +929,10 @@ fn attention_takes_its_whole_surface() {
         let drop_operands = |stream: &mut Stream| dropout.as_ref().map_or(Vec::new(), |dropout| dropout.operands(&gpu, stream));
         args.extend(drop_operands(&mut stream));
         let f32s = |stream: &mut Stream, dims: &[u64], values: &[f32]| gpu.from_host(stream, BufferDType::F32, dims, values).unwrap();
+        if quantized {
+            args.push(f32s(&mut stream, &sizes(&[b, h, sq]), &query_scales));
+            args.push(f32s(&mut stream, &sizes(&[b, h, call.keys]), &key_scales));
+        }
         if sinks_here {
             args.push(f32s(&mut stream, &sizes(&[h]), &sinks));
         } else if !bshd {
@@ -924,6 +957,10 @@ fn attention_takes_its_whole_surface() {
             let saturated = |want: f64| if seeing { want } else { want.max(-f64::from(f32::MAX)) };
             let (got, want): (Vec<f32>, Vec<f64>) = rows.map(|(_, (got, want))| (*got, saturated(*want))).unzip();
             assert_near(&format!("{what} sums of rows that see keys: {seeing}"), &got, &want, share);
+        }
+        // Dew differentiates a quantized call straight through, by the dense one's backward.
+        if quantized {
+            continue;
         }
 
         // Backward, from the forward's statistics, with the bias's gradients: of every operand on `[B, S, H, D]`, of

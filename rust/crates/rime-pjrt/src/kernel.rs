@@ -71,8 +71,9 @@ struct Wanted {
     results: Vec<Shape>,
 }
 
-/// The matrices that a product of `Bf16` tensors is one of, as the operands and the result, and whether the second has
-/// its columns as rows. Neighbouring dimensions that go the same way are one.
+/// The matrices that a product of `Bf16` or `F16` tensors is one of, as the operands and the result, and whether the
+/// second has its columns as rows. Neighbouring dimensions that go the same way are one. Products of these types are
+/// exact in what sums them, as their precision asks of any.
 fn matrices(dot: &Dot, a: &Shape, b: &Shape) -> Option<([Shape; 3], bool)> {
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
@@ -81,9 +82,10 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape) -> Option<([Shape; 3], bool)> {
     let fits = dot.batch.is_empty() && order([&rows, &over]) && (columns_first || order([&by, &columns]));
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
     let (m, n, k) = (size(a, &rows), size(b, &columns), size(a, &over));
-    let bf16 = |dims: [u64; 2]| Shape { element: Element::Bf16, dims: dims.into() };
-    let all = [bf16([m, k]), bf16(if columns_first { [n, k] } else { [k, n] }), bf16([m, n])];
-    let plain = [a, b].iter().all(|shape| shape.element == Element::Bf16 && shape.count() > 0);
+    let element = a.element;
+    let matrix = |dims: [u64; 2]| Shape { element, dims: dims.into() };
+    let all = [matrix([m, k]), matrix(if columns_first { [n, k] } else { [k, n] }), matrix([m, n])];
+    let plain = matches!(element, Element::Bf16 | Element::F16) && [a, b].iter().all(|shape| shape.count() > 0);
     (fits && plain).then_some((all, columns_first))
 }
 
