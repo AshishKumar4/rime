@@ -13,7 +13,7 @@ use rime_ptx::codegen::gemm::{
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_hooked,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
+    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_hooked, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
@@ -289,8 +289,8 @@ pub struct Stage4GemmPlan {
     pub b_kn: bool,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
-    /// The element program a grouped GEMM's epilogue runs (`rime_ptx::codegen::hooks`), its composite's
-    /// `hook` attribute (`Program::canonical`).
+    /// The element program a dense or grouped GEMM's epilogue runs (`rime_ptx::codegen::hooks`), its
+    /// composite's `hook` attribute (`Program::canonical`).
     pub hook: Option<Program>,
 }
 
@@ -308,8 +308,8 @@ impl Stage4GemmPlan {
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
-        if self.hook.is_some() && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
-            return Err("a GEMM hook program runs in rime.grouped_gmm alone".into());
+        if self.hook.is_some() && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
+            return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm".into());
         }
         validate_out_tensor_scale(
             self.req.kind,
@@ -555,7 +555,7 @@ impl Stage4GemmPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let res = match self.req.kind {
-            GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts(
+            GemmKernelKind::Dense => emit_stage4_gemm_ptx_hooked(
                 Stage4GemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -565,6 +565,7 @@ impl Stage4GemmPlan {
                     round_pre_act: self.round_pre_act,
                 },
                 facts,
+                self.hook.as_ref(),
             ),
             GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_hooked(
                 GroupedGemmSpec {
@@ -954,11 +955,13 @@ fn build_gemm_plan(
             let accurate = attrs.take_bool("accurate", false)?;
             // A grouped GEMM's element program (`hooks::Program::canonical`), read through its Builder.
             let hook = match attrs.take_str("hook")? {
-                Some(text) if matches!(kind, GemmKernelKind::GroupedGmm) => match Program::parse(text) {
-                    Ok(program) => Some(program),
-                    Err(error) => return Ok(Err(format!("unreadable GEMM hook program: {error}"))),
-                },
-                Some(_) => return Ok(Err("a GEMM hook program runs in rime.grouped_gmm alone".into())),
+                Some(text) if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => {
+                    match Program::parse(text) {
+                        Ok(program) => Some(program),
+                        Err(error) => return Ok(Err(format!("unreadable GEMM hook program: {error}"))),
+                    }
+                }
+                Some(_) => return Ok(Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm".into())),
                 None => None,
             };
             let scale_mode = match attrs.take_str("scale_mode")? {

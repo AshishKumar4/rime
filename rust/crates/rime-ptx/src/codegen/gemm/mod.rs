@@ -14,7 +14,6 @@ pub mod epilogue;
 pub mod gemv;
 pub mod grouped;
 pub mod hooked;
-pub mod hooks;
 pub mod linear_ce;
 pub mod persistent;
 pub mod plan;
@@ -39,18 +38,12 @@ pub use grouped::{
     emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts,
 };
-pub use hooks::{
-    DerivedEpilogueVjp, GemmGateActivation, GemmHookKernelSpec, GemmHookOp, GemmPrologueOp,
-    GemmVjpOp, derive_epilogue_vjp, emit_epilogue_hook_chain_f32, emit_epilogue_vjp_chain_f32,
-    emit_gelu_f32, emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx,
-    emit_prologue_hook_chain_f32, emit_round_to_io_f32, io_dtype_lossless_in,
-};
 pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx, emit_linear_ce_merge_ptx_with_facts,
 };
 pub use persistent::{
-    Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
+    Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_overwrite,
     emit_stage4_gemm_ptx_with_facts,
 };
 pub use plan::{
@@ -5847,316 +5840,96 @@ mod tests {
     }
 
     #[test]
-    fn behavioral_witness_stage4_theme6_composable_hooks_and_derived_vjp_finite_diff() {
-        use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::rows::ptx_eval::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
-
-        // 1. Unary/broadcast chain: `BiasCol -> Silu -> ScaleConst(0.75) -> ResidualAdd`
-        //    verified against central finite differences in `f64`.
-        let (m, n) = (5usize, 11usize);
-        let ops1 = vec![
-            GemmHookOp::BiasCol { side_idx: 0 },
-            GemmHookOp::Silu,
-            GemmHookOp::ScaleConst { scale_bits: 0.75f32.to_bits() },
-            GemmHookOp::ResidualAdd { side_idx: 1, io_dtype: ReductionIoDType::F32 },
-        ];
-        let spec1 = GemmHookKernelSpec {
-            target_sm: TargetSm::Sm103a,
-            ops: ops1,
-            out_dtype: ReductionIoDType::F32,
-            cotangent_dtype: ReductionIoDType::F32,
-            num_sides: 2,
-            accurate: true,
-            uses_pdl: false,
+    fn a_dense_gemm_runs_its_element_program_on_a_gated_pair_behavioral_ptx_eval() {
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index, Unary};
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
         };
-        let (fwd1, vjp1_meta) = emit_gemm_hook_epilogue_ptx(&spec1).unwrap();
-        let (bwd1, _) = emit_gemm_hook_epilogue_vjp_ptx(&spec1).unwrap();
-        assert!(!vjp1_meta.read_rounded_alone && !vjp1_meta.passes_cotangent_narrow);
 
-        let acc0: Vec<f32> = (0..m * n).map(|i| (((i * 7 + 1) % 13) as f32 - 6.0) * 0.25).collect();
-        let bias: Vec<f32> = (0..n).map(|c| (c as f32 - 5.0) * 0.1).collect();
-        let resid: Vec<f32> = (0..m * n).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
-        let dout: Vec<f32> = (0..m * n).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.3).collect();
+        // silu(gate) * up * scale[row] as the output, up kept in bf16 as a further output.
+        let mut b = Builder::new(2);
+        let (gate, up) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+        let act = b.unary(Unary::Silu, gate).unwrap();
+        let product = b.binary(Binary::Mul, act, up).unwrap();
+        let scale = b.side(Dtype::F32, Index::ROW).unwrap();
+        let out = b.binary(Binary::Mul, product, scale).unwrap();
+        b.output(out, Dtype::F32).unwrap();
+        b.output(up, Dtype::Bf16).unwrap();
+        let program = b.finish().unwrap();
 
-        let fwd_res = run_ptx_grid(
-            &fwd1.ptx_text,
-            [m as u32, (n as u32).div_ceil(128)],
-            fwd1.threads_per_block,
-            0,
-            &[
-                ("p_acc0", ParamVal::Buf(0)),
-                ("p_side0", ParamVal::Buf(1)),
-                ("p_side1", ParamVal::Buf(2)),
-                ("p_out", ParamVal::Buf(3)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-            ],
-            vec![f32_bytes(&acc0), f32_bytes(&bias), f32_bytes(&resid), vec![0u8; m * n * 4]],
-        );
-        let bwd_res = run_ptx_grid(
-            &bwd1.ptx_text,
-            [m as u32, (n as u32).div_ceil(128)],
-            bwd1.threads_per_block,
-            0,
-            &[
-                ("p_acc0", ParamVal::Buf(0)),
-                ("p_dout", ParamVal::Buf(1)),
-                ("p_side0", ParamVal::Buf(2)),
-                ("p_side1", ParamVal::Buf(3)),
-                ("p_dacc0", ParamVal::Buf(4)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-            ],
-            vec![
-                f32_bytes(&acc0),
-                f32_bytes(&dout),
-                f32_bytes(&bias),
-                f32_bytes(&resid),
-                vec![0u8; m * n * 4],
-            ],
-        );
-        let got_out = read_f32s(&fwd_res.buffers[3]);
-        let got_dacc0 = read_f32s(&bwd_res.buffers[4]);
-        let f1_eval = |a: f64, b: f64, r: f64| -> f64 {
-            let x = a + b;
-            let s = 1.0 / (1.0 + (-x).exp());
-            0.75 * (x * s) + r
-        };
-        let eps = 1e-5f64;
-        for r in 0..m {
-            for (c, &bias_c) in bias.iter().enumerate() {
-                let idx = r * n + c;
-                let a = f64::from(acc0[idx]);
-                let b = f64::from(bias_c);
-                let rv = f64::from(resid[idx]);
-                let exp_y = f1_eval(a, b, rv) as f32;
-                assert!((got_out[idx] - exp_y).abs() < 1e-4, "hook fwd mismatch at {idx}");
-                let fd = (f1_eval(a + eps, b, rv) - f1_eval(a - eps, b, rv)) / (2.0 * eps);
-                let exp_da = (f64::from(dout[idx]) * fd) as f32;
-                assert!(
-                    (got_dacc0[idx] - exp_da).abs() < 2e-4,
-                    "hook VJP d_acc0 mismatch at {idx}: got {} exp {exp_da}",
-                    got_dacc0[idx]
-                );
-            }
-        }
-
-        // 2. Paired `GatedMul(Gelu)` + `RowScale` + `ColScale` VJP verified against finite diffs,
-        //    plus conflicting side-shape rejection!
-        let ops2 = vec![
-            GemmHookOp::GatedMul { gate_act: GemmGateActivation::Gelu, pre_round: None },
-            GemmHookOp::RowScale { side_idx: 0 },
-            GemmHookOp::ColScale { side_idx: 1 },
-        ];
-        let spec2 = GemmHookKernelSpec {
-            target_sm: TargetSm::Sm103a,
-            ops: ops2,
-            out_dtype: ReductionIoDType::F32,
-            cotangent_dtype: ReductionIoDType::F32,
-            num_sides: 2,
-            accurate: true,
-            uses_pdl: false,
-        };
-        let (bwd2, vjp2_meta) = emit_gemm_hook_epilogue_vjp_ptx(&spec2).unwrap();
-        assert_eq!(vjp2_meta.accumulators, 2);
-        let acc1: Vec<f32> = (0..m * n).map(|i| (((i * 3 + 4) % 11) as f32 - 5.0) * 0.2).collect();
-        let rscale: Vec<f32> = (0..m).map(|r| 0.5 + 0.2 * r as f32).collect();
-        let cscale: Vec<f32> = (0..n).map(|c| 0.4 + 0.1 * c as f32).collect();
-        let bwd2_res = run_ptx_grid(
-            &bwd2.ptx_text,
-            [m as u32, (n as u32).div_ceil(128)],
-            bwd2.threads_per_block,
-            0,
-            &[
-                ("p_acc0", ParamVal::Buf(0)),
-                ("p_acc1", ParamVal::Buf(1)),
-                ("p_dout", ParamVal::Buf(2)),
-                ("p_side0", ParamVal::Buf(3)),
-                ("p_side1", ParamVal::Buf(4)),
-                ("p_dacc0", ParamVal::Buf(5)),
-                ("p_dacc1", ParamVal::Buf(6)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-            ],
-            vec![
-                f32_bytes(&acc0),
-                f32_bytes(&acc1),
-                f32_bytes(&dout),
-                f32_bytes(&rscale),
-                f32_bytes(&cscale),
-                vec![0u8; m * n * 4],
-                vec![0u8; m * n * 4],
-            ],
-        );
-        let dg = read_f32s(&bwd2_res.buffers[5]);
-        let du = read_f32s(&bwd2_res.buffers[6]);
-        let f2_eval = |g: f64, u: f64, rs: f64, cs: f64| -> f64 {
-            let gelu = 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044715 * g * g * g)).tanh());
-            gelu * u * rs * cs
-        };
-        for (r, &rscale_r) in rscale.iter().enumerate() {
-            for (c, &cscale_c) in cscale.iter().enumerate() {
-                let idx = r * n + c;
-                let g = f64::from(acc0[idx]);
-                let u = f64::from(acc1[idx]);
-                let rs = f64::from(rscale_r);
-                let cs = f64::from(cscale_c);
-                let fd_g = (f2_eval(g + eps, u, rs, cs) - f2_eval(g - eps, u, rs, cs)) / (2.0 * eps);
-                let fd_u = (f2_eval(g, u + eps, rs, cs) - f2_eval(g, u - eps, rs, cs)) / (2.0 * eps);
-                assert!(
-                    (dg[idx] - (f64::from(dout[idx]) * fd_g) as f32).abs() < 3e-4,
-                    "GatedMul(Gelu) d_gate mismatch at {idx}"
-                );
-                assert!(
-                    (du[idx] - (f64::from(dout[idx]) * fd_u) as f32).abs() < 3e-4,
-                    "GatedMul(Gelu) d_up mismatch at {idx}"
-                );
-            }
-        }
-        // Conflicting reuse of `side_idx = 0` across `RowScale` and `BiasCol` must be rejected.
-        let bad_sides = GemmHookKernelSpec {
-            ops: vec![GemmHookOp::RowScale { side_idx: 0 }, GemmHookOp::BiasCol { side_idx: 0 }],
-            num_sides: 1,
-            ..spec1
-        };
-        assert!(emit_gemm_hook_epilogue_ptx(&bad_sides).is_err());
-
-        // High-scale GELU derivative accuracy witness: `g = 1.0, up = 1.0, dout = 128.0` MUST match
-        // exact f64 `128 * gelu'(1)` within `< 1e-4` (catches stale `0x3e096a1c` vs `3 * 0.044715`).
-        {
-            let spec_hi = GemmHookKernelSpec {
+        let (m, n, k) = (64usize, 128usize, 64usize);
+        let mut req = base_stage4_req();
+        req.m = m as u32;
+        req.n = n as u32;
+        req.k = k as u32;
+        req.epilogue = GemmEpilogue::SwigluPacked;
+        req.output_dtype = GemmOutputDType::F32;
+        req.persistent = false;
+        req.uses_pdl = false;
+        req.accurate = true;
+        req.requested_tile_m = 64;
+        req.requested_tile_n = 128;
+        req.requested_tile_k = 32;
+        let kernel = emit_stage4_gemm_ptx_hooked(
+            Stage4GemmSpec {
                 target_sm: TargetSm::Sm80,
-                ops: vec![GemmHookOp::GatedMul {
-                    gate_act: GemmGateActivation::Gelu,
-                    pre_round: None,
-                }],
-                out_dtype: ReductionIoDType::F32,
-                cotangent_dtype: ReductionIoDType::F32,
-                num_sides: 0,
-                accurate: true,
-                uses_pdl: false,
-            };
-            let (kv, _) = emit_gemm_hook_epilogue_vjp_ptx(&spec_hi).unwrap();
-            let res = run_ptx_grid(
-                &kv.ptx_text,
-                [1, 1],
-                kv.threads_per_block,
-                0,
-                &[
-                    ("p_acc0", ParamVal::Buf(0)),
-                    ("p_acc1", ParamVal::Buf(1)),
-                    ("p_dout", ParamVal::Buf(2)),
-                    ("p_dacc0", ParamVal::Buf(3)),
-                    ("p_dacc1", ParamVal::Buf(4)),
-                    ("p_m", ParamVal::U32(1)),
-                    ("p_n", ParamVal::U32(1)),
-                ],
-                vec![
-                    f32_bytes(&[1.0]),
-                    f32_bytes(&[1.0]),
-                    f32_bytes(&[128.0]),
-                    vec![0u8; 4],
-                    vec![0u8; 4],
-                ],
-            );
-            let dg1 = read_f32s(&res.buffers[3])[0];
-            let g = 1.0_f64;
-            let s2p = (2.0_f64 / std::f64::consts::PI).sqrt();
-            let c = 0.044715_f64;
-            let u = s2p * (g + c * g * g * g);
-            let t = u.tanh();
-            let gelu_prime = 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * s2p * (1.0 + 3.0 * c * g * g);
-            let exp_dg = (128.0 * gelu_prime) as f32;
-            assert!(
-                (dg1 - exp_dg).abs() < 1e-4,
-                "GELU VJP at g=1,up=1,dout=128 mismatch: got {dg1} exp {exp_dg}"
-            );
+                req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
+            Some(&program),
+        )
+        .unwrap();
+        let a: Vec<f32> =
+            (0..m * k).map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.125))).collect();
+        let w: Vec<f32> =
+            (0..n * k).map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 9) as f32 - 4.0) * 0.125))).collect();
+        let scale: Vec<f32> = (0..m).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [1, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_hook_s0", ParamVal::Buf(3)),
+                ("p_hook_o1", ParamVal::Buf(4)),
+            ],
+            vec![
+                bf16_bytes(&a),
+                bf16_bytes(&w),
+                vec![0u8; m * (n / 2) * 4],
+                f32_bytes(&scale),
+                vec![0u8; m * (n / 2) * 2],
+            ],
+        );
+        let (out, ups) = (read_f32s(&res.buffers[2]), read_bf16s(&res.buffers[4]));
+        let dot = |r: usize, c: usize| -> f64 {
+            (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(w[c * k + kk])).sum()
+        };
+        for r in 0..m {
+            for c in 0..n / 2 {
+                let (gate, up) = (dot(r, c), dot(r, c + n / 2));
+                let want = gate / (1.0 + (-gate).exp()) * up * f64::from(scale[r]);
+                let got = f64::from(out[r * (n / 2) + c]);
+                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
+                let kept = f64::from(ups[r * (n / 2) + c]);
+                assert!((kept - up).abs() <= 1e-2 * up.abs().max(1.0), "({r}, {c}) up: {kept} != {up}");
+            }
         }
+    }
 
-        // Repeated `ResidualAdd(side=4)` five-input chain VJP witness: single-use side 3 + repeated
-        // side 4 (`x + r3 + r4 + r4`, `dout = 1.0`) MUST never panic on `side_idx >= 4`, MUST emit
-        // scratch register ONLY for repeated side 4, and MUST accumulate `dr3 = 1.0`, `dr4 = 2.0`.
-        {
-            use crate::codegen::gemm::hooks::epilogue_vjp_repeated_residual_regs;
-            use crate::codegen::ir::{KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-            let ops = vec![
-                GemmHookOp::ResidualAdd { side_idx: 3, io_dtype: ReductionIoDType::F32 },
-                GemmHookOp::ResidualAdd { side_idx: 4, io_dtype: ReductionIoDType::F32 },
-                GemmHookOp::ResidualAdd { side_idx: 4, io_dtype: ReductionIoDType::F32 },
-            ];
-            let vjp = derive_epilogue_vjp(&ops, ReductionIoDType::F32, ReductionIoDType::F32).unwrap();
-            let side_ptrs = ["%rd_s0", "%rd_s1", "%rd_s2", "%rd_dr3", "%rd_dr4"];
-            let side_grad_ptrs = [None, None, None, Some("%rd_dr3"), Some("%rd_dr4")];
-            let rep_regs = epilogue_vjp_repeated_residual_regs(&vjp, &side_grad_ptrs);
-            assert_eq!(rep_regs, vec!["%f_dres4".to_string()]);
-            let mut body = vec![
-                "ld.param.u64 %rd_d0, [p_d0];".into(),
-                "cvta.to.global.u64 %rd_d0, %rd_d0;".into(),
-                "ld.param.u64 %rd_dr3, [p_dr3];".into(),
-                "cvta.to.global.u64 %rd_dr3, %rd_dr3;".into(),
-                "ld.param.u64 %rd_dr4, [p_dr4];".into(),
-                "cvta.to.global.u64 %rd_dr4, %rd_dr4;".into(),
-                "mov.u32 %r_row, 0;".into(),
-                "mov.u32 %r_col, 0;".into(),
-                "mov.u32 %r_n, 1;".into(),
-                "ld.global.f32 %f_d0, [%rd_d0];".into(),
-            ];
-            emit_epilogue_vjp_chain_f32(
-                &mut body,
-                &vjp,
-                "%f_d0",
-                None,
-                &side_ptrs,
-                &side_grad_ptrs,
-                "%r_row",
-                "%r_col",
-                "%r_n",
-                false,
-            );
-            body.push("st.global.f32 [%rd_d0], %f_d0;".into());
-            body.push("ret;".into());
-            let mut f32_decls = vec!["%f_d0".to_string()];
-            f32_decls.extend(rep_regs);
-            let kernel = PtxKernel {
-                name: "test_rep_res_vjp_s4".into(),
-                params: vec![
-                    PtxParam { name: "p_d0".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_dr3".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_dr4".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                ],
-                directives: KernelDirectives {
-                    reqntid: Some([1, 1, 1]),
-                    maxntid: None,
-                    minnctapersm: None,
-                    reqnctapercluster: None,
-                },
-                extern_shared_sym: None,
-                reg_decls: vec![
-                    PtxRegDecl::named(PtxType::U32, &["%r_row", "%r_col", "%r_n"]),
-                    PtxRegDecl::named(PtxType::U64, &["%rd_d0", "%rd_dr3", "%rd_dr4", "%rd_ep_off", "%rd_ep_ptr"]),
-                    PtxRegDecl::Named { ty: PtxType::F32, names: f32_decls },
-                ],
-                body: body.into(),
-            };
-            let ptx = PtxModule { ptx_version: (8, 0), target_sm: TargetSm::Sm80, kernels: vec![kernel] }
-                .emit_text()
-                .unwrap();
-            let res = run_ptx_grid(
-                &ptx,
-                [1, 1],
-                1,
-                0,
-                &[
-                    ("p_d0", ParamVal::Buf(0)),
-                    ("p_dr3", ParamVal::Buf(1)),
-                    ("p_dr4", ParamVal::Buf(2)),
-                ],
-                vec![f32_bytes(&[1.0]), f32_bytes(&[0.0]), f32_bytes(&[0.0])],
-            );
-            assert_eq!(read_f32s(&res.buffers[0])[0], 1.0);
-            assert_eq!(read_f32s(&res.buffers[1])[0], 1.0, "single ResidualAdd(3) must write dr3=1.0");
-            assert_eq!(read_f32s(&res.buffers[2])[0], 2.0, "repeated ResidualAdd(4) must accumulate dr4=2.0");
-        }
+    #[test]
+    fn behavioral_witness_dense_geglu_and_planner_regressions() {
+        use crate::codegen::rows::ptx_eval::{ParamVal, read_f32s, run_ptx_grid};
 
         // Dense `mma.sync` GeGLU behavioral witness: `sm_80` BF16 `M=64, N=128, K=64, epilogue=GegluPacked`,
         // `A[0,0]=1, B_gate[0,0]=1, B_up[0,0]=1` (rest 0) -> `gelu(1) * 1 ≈ 0.84119` (never `silu(1) ≈ 0.73106`).

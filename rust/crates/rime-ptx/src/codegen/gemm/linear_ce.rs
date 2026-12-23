@@ -30,7 +30,7 @@ use crate::codegen::gemm::epilogue::{
     TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
     legalize_gemm_isa_request, resolve_gemm_ptx_version,
 };
-use crate::codegen::gemm::hooks::emit_round_to_io_f32;
+use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
     derive_gemm_plan,

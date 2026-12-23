@@ -36,8 +36,7 @@ use crate::codegen::gemm::epilogue::{
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked};
-use crate::codegen::gemm::plan::GemmEpilogue;
+use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, epilogue_element};
 use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -563,49 +562,6 @@ fn build_gmm_abi_and_params(
         ptx_blake3: [0u8; 32],
     };
     Ok((params, abi))
-}
-
-/// One element of a grouped product's epilogue: the element program where the call gives one (`hook`, its
-/// lanes the accumulator or a gated pair's two, then the element's initial accumulator where accumulating),
-/// else the fused epilogue the request names; the FP32 register the kernel stores.
-#[allow(clippy::too_many_arguments)]
-fn grouped_element(
-    body: &mut Vec<String>,
-    spec: GroupedGemmSpec,
-    hook: Option<&Hooked<'_>>,
-    lanes: &[&str],
-    element: Element<'_>,
-    bias_ptr: Option<&str>,
-    res_ptr: Option<&str>,
-    acc_in_ptr: Option<&str>,
-) -> String {
-    let req = spec.req;
-    match (hook, lanes) {
-        (Some(hooked), _) => {
-            let out = hooked.element(body, lanes, element, req.accurate);
-            if acc_in_ptr.is_some() {
-                emit_epilogue_elem_f32(
-                    body, &out, GemmEpilogue::Plain, req.output_dtype, req.accurate, None, None, acc_in_ptr,
-                    element.row, element.col, element.cols,
-                );
-            }
-            out
-        }
-        (None, [gate, up]) => {
-            emit_gated_pair_f32(
-                body, req.epilogue, req.output_dtype, gate, up, "%f_ep_tmp", spec.round_pre_act, req.accurate,
-            );
-            "%f_ep_tmp".into()
-        }
-        (None, _) => {
-            let reg = lanes.first().copied().unwrap_or("%f_ep_tmp");
-            emit_epilogue_elem_f32(
-                body, reg, req.epilogue, req.output_dtype, req.accurate, bias_ptr, res_ptr, acc_in_ptr,
-                element.row, element.col, element.cols,
-            );
-            reg.to_string()
-        }
-    }
 }
 
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`) `tcgen05.mma.cta_group::{1,2}` + double-buffered
@@ -1164,8 +1120,8 @@ fn build_gmm_hopper(
                 );
                 let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
                 let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
-                let out = grouped_element(
-                    &mut body, spec, hooked.as_ref(), &[&gate, &up], element, None, None, None,
+                let out = epilogue_element(
+                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[&gate, &up], element, None, None, None,
                 );
                 emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
@@ -1186,8 +1142,8 @@ fn build_gmm_hopper(
                     &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                 );
                 let element = Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
-                let out = grouped_element(
-                    &mut body, spec, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
+                let out = epilogue_element(
+                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
                 );
                 emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
@@ -1855,8 +1811,8 @@ fn build_gmm_mma_sync(
                     let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
                     let element =
                         Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
-                    let out = grouped_element(
-                        &mut body, spec, hooked.as_ref(), &[&gate, &up], element, None, None, None,
+                    let out = epilogue_element(
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[&gate, &up], element, None, None, None,
                     );
                     emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
@@ -1882,8 +1838,8 @@ fn build_gmm_mma_sync(
                     );
                     let element =
                         Element { row: rreg, col: "%r_gcol", group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
-                    let out = grouped_element(
-                        &mut body, spec, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
+                    let out = epilogue_element(
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[&reg], element, bias_ptr, res_ptr, acc_in_ptr,
                     );
                     emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
@@ -2676,15 +2632,7 @@ pub fn emit_grouped_gmm_ptx_hooked(
     hook: Option<&Program>,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if let Some(program) = hook {
-        let gated = spec.req.epilogue.is_gated_packed();
-        let lanes = if gated { 2 } else { 1 };
-        if program.lanes() != lanes || !(gated || spec.req.epilogue == GemmEpilogue::Plain) {
-            return Err(EmitError::Internal(format!(
-                "a grouped GEMM's element program reads {} lanes beside its {:?} epilogue, which hands it {lanes}",
-                program.lanes(),
-                spec.req.epilogue,
-            )));
-        }
+        Hooked::new(program).fits(spec.req).map_err(EmitError::Internal)?;
     }
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
         || spec.epilogue_scales.has_out_tensor_scale_buf

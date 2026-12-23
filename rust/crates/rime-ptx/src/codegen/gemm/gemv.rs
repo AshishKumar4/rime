@@ -22,9 +22,8 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    emit_epilogue_elem_f32, emit_epilogue_store_f32, resolve_gemm_ptx_version,
+    emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gelu_f32, resolve_gemm_ptx_version,
 };
-use crate::codegen::gemm::hooks::{emit_gelu_f32, emit_round_to_io_f32};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, PARTS_MERGED_AT_ONCE, derive_gemm_plan,
@@ -37,7 +36,7 @@ use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_re
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
-    emit_branch_unless_vector_aligned, emit_gate_act_f32, emit_scalar_load_to_f32,
+    emit_branch_unless_vector_aligned, emit_gate_act_f32, emit_round_to_io_f32, emit_scalar_load_to_f32,
     emit_v4_global_store_from_f32, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;

@@ -6,6 +6,8 @@
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
 };
+use crate::codegen::gemm::epilogue::{emit_epilogue_elem_f32, emit_gated_pair_f32};
+use crate::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType, GemmPlanRequest};
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -93,6 +95,35 @@ impl<'a> Hooked<'a> {
             });
             declared.scalar_rules.push(ScalarParamRule::Any);
         }
+    }
+
+    /// Whether the program fits the product `req` names, as the kernel hands it its lanes and stores its first
+    /// output: one lane, or a gated pair's two (the request's fused epilogue then `Plain` or naming that pair
+    /// alone), its first output the kernel's own type (FP32 where the kernel quantizes it to blocks).
+    pub fn fits(&self, req: GemmPlanRequest) -> Result<(), String> {
+        let gated = req.epilogue.is_gated_packed();
+        let lanes = if gated { 2 } else { 1 };
+        let kept = match req.output_dtype {
+            GemmOutputDType::F32 | GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => Dtype::F32,
+            GemmOutputDType::Bf16 => Dtype::Bf16,
+            GemmOutputDType::F16 => Dtype::F16,
+            GemmOutputDType::F8E4M3 => Dtype::F8E4M3,
+        };
+        let first = self.program.outputs().first().map(|output| output.dtype);
+        if self.program.lanes() != lanes || !(gated || req.epilogue == GemmEpilogue::Plain) {
+            return Err(format!(
+                "a GEMM's element program reads {} lanes beside its {:?} epilogue, which hands it {lanes}",
+                self.program.lanes(),
+                req.epilogue,
+            ));
+        }
+        if first != Some(kept) {
+            return Err(format!(
+                "a GEMM's element program's first output is {first:?}, its kernel's {:?} keeps {kept:?}",
+                req.output_dtype,
+            ));
+        }
+        Ok(())
     }
 
     /// Each side's and further output's address, loaded once where the kernel loads its own.
@@ -187,6 +218,74 @@ fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element:
             ));
             body.push("cvt.u32.u16 %hkr3, %hkh0;".into());
             body.push("st.global.u8 [%hkd0], %hkr3;".into());
+        }
+    }
+}
+
+/// One element of a GEMM's epilogue: the element program where the call gives one (`hook`, its lanes the
+/// accumulator or a gated pair's two, then the element's initial accumulator where accumulating), else the
+/// fused epilogue the request names; the FP32 register the kernel stores.
+#[allow(clippy::too_many_arguments)]
+pub fn epilogue_element(
+    body: &mut Vec<String>,
+    req: GemmPlanRequest,
+    round_pre_act: bool,
+    hook: Option<&Hooked<'_>>,
+    lanes: &[&str],
+    element: Element<'_>,
+    bias_ptr: Option<&str>,
+    res_ptr: Option<&str>,
+    acc_in_ptr: Option<&str>,
+) -> String {
+    match (hook, lanes) {
+        (Some(hooked), _) => {
+            let out = hooked.element(body, lanes, element, req.accurate);
+            if acc_in_ptr.is_some() {
+                emit_epilogue_elem_f32(
+                    body,
+                    &out,
+                    GemmEpilogue::Plain,
+                    req.output_dtype,
+                    req.accurate,
+                    None,
+                    None,
+                    acc_in_ptr,
+                    element.row,
+                    element.col,
+                    element.cols,
+                );
+            }
+            out
+        }
+        (None, [gate, up]) => {
+            emit_gated_pair_f32(
+                body,
+                req.epilogue,
+                req.output_dtype,
+                gate,
+                up,
+                "%f_ep_tmp",
+                round_pre_act,
+                req.accurate,
+            );
+            "%f_ep_tmp".into()
+        }
+        (None, _) => {
+            let reg = lanes.first().copied().unwrap_or("%f_ep_tmp");
+            emit_epilogue_elem_f32(
+                body,
+                reg,
+                req.epilogue,
+                req.output_dtype,
+                req.accurate,
+                bias_ptr,
+                res_ptr,
+                acc_in_ptr,
+                element.row,
+                element.col,
+                element.cols,
+            );
+            reg.to_string()
         }
     }
 }

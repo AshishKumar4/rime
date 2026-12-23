@@ -17,15 +17,14 @@ use rime_ptx::codegen::attention::{
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
     emit_syrk_ptx,
-    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
-    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx,
-    emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_hooked, emit_grouped_tgmm_ptx,
+    emit_stage4_gemm_ptx_hooked, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::NvidiaIsaFamily;
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::pipeline::OverlapRule;
 use rime_ptx::codegen::loops::{
     self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Store, Ty, Unary, has_binary, has_reduction,
@@ -1973,42 +1972,66 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let hook_spec = GemmHookKernelSpec {
-            target_sm: sm,
-            ops: vec![
-                GemmHookOp::GatedMul {
-                    gate_act: GemmGateActivation::Gelu,
-                    pre_round: Some(ReductionIoDType::Bf16),
-                },
-                GemmHookOp::BiasCol { side_idx: 0 },
-                GemmHookOp::ScaleConst { scale_bits: 0.5f32.to_bits() },
-            ],
-            out_dtype: ReductionIoDType::Bf16,
-            cotangent_dtype: ReductionIoDType::Bf16,
-            num_sides: 1,
-            accurate: false,
-            uses_pdl: pdl,
+        // An element program (`codegen::hooks`) in a dense and a grouped GEMM: a gated pair's GELU on its
+        // lanes rounded to bf16, a column bias, a halving, the biased sum a further FP32 output.
+        let program = {
+            use rime_ptx::codegen::hooks as hk;
+            let mut b = hk::Builder::new(2);
+            let (gate, up) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+            let gate = b.round(hk::Dtype::Bf16, gate).unwrap();
+            let up = b.round(hk::Dtype::Bf16, up).unwrap();
+            let act = b.unary(hk::Unary::GeluTanh, gate).unwrap();
+            let product = b.binary(hk::Binary::Mul, act, up).unwrap();
+            let bias = b.side(hk::Dtype::F32, hk::Index::COL).unwrap();
+            let sum = b.binary(hk::Binary::Add, product, bias).unwrap();
+            let half = b.constant(0.5).unwrap();
+            let out = b.binary(hk::Binary::Mul, sum, half).unwrap();
+            b.output(out, hk::Dtype::Bf16).unwrap();
+            b.output(sum, hk::Dtype::F32).unwrap();
+            b.finish().unwrap()
         };
-        let (hk_fwd, _) = emit_gemm_hook_epilogue_ptx(&hook_spec).unwrap();
-        check_clean_cubin(
-            "gemm_s4_hook_epilogue_fwd",
-            &hk_fwd,
-            sm,
-            &hk_fwd.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let (hk_vjp, _) = emit_gemm_hook_epilogue_vjp_ptx(&hook_spec).unwrap();
-        check_clean_cubin(
-            "gemm_s4_hook_epilogue_vjp",
-            &hk_vjp,
-            sm,
-            &hk_vjp.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        // Blackwell's tcgen05 kernels (`gemm::ring`) do not run a program yet.
+        if !matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let hooked_req = GemmPlanRequest {
+                epilogue: GemmEpilogue::GegluPacked,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 128,
+                n: 256,
+                k: 128,
+                ..base_req
+            };
+            let dense = emit_stage4_gemm_ptx_hooked(
+                Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest { kind: GemmKernelKind::Dense, ..hooked_req },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                Some(&program),
+            )
+            .unwrap();
+            check_clean_cubin("gemm_s4_hooked_dense", &dense, sm, &dense.module.kernels[0].name, ptxas, &scratch, &mut report);
+            let grouped = emit_grouped_gmm_ptx_hooked(
+                GroupedGemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..hooked_req },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                Some(&program),
+            )
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_hooked_grouped", &grouped, sm, &grouped.module.kernels[0].name, ptxas, &scratch, &mut report,
+            );
+        }
 
         if matches!(sm, TargetSm::Sm90a) {
             // Non-16-bit Hopper WGMMA (`F8E4M3` GMM/TGMM and `Tf32` LinearCe) must emit the exact

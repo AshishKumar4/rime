@@ -7,7 +7,6 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
@@ -1695,4 +1694,50 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     body.push(format!("add.u32 %r_ps3, %r_ps3, {num_ctas};"));
     body.push("bra L_TAIL_ROW;".into());
     body.push("L_TAIL_DONE:".into());
+}
+
+/// Exact tanh-GELU cubic coefficient (`0.044715`); forward and derivative derive from this single
+/// constant (`3 * 0.044715 = 0.134145_f32`, bits `0x3e095a9c`).
+const GELU_TANH_COEFF: f32 = 0.044715_f32;
+const GELU_TANH_COEFF_3X: f32 = 3.0_f32 * GELU_TANH_COEFF;
+const GELU_SQRT_2_OVER_PI: f32 = 0.797_884_6_f32;
+const GELU_TWO_SQRT_2_OVER_PI: f32 = 2.0_f32 * GELU_SQRT_2_OVER_PI;
+
+/// Emits forward tanh-GELU and optional exact derivative `d/dx gelu(x)` into `dst` (and `slope_dst`).
+///
+/// Uses the exact identity `gelu(x) = x * sigmoid(2 * u)` where `u = sqrt(2/pi) * (x + 0.044715 * x^3)`,
+/// so `gelu'(x) = s + 2 * x * s * (1 - s) * sqrt(2/pi) * (1 + 3 * 0.044715 * x^2)`.
+pub fn emit_gelu_f32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    slope_dst: Option<&str>,
+    accurate: bool,
+) {
+    let c1 = GELU_TANH_COEFF.to_bits();
+    let c3 = GELU_TANH_COEFF_3X.to_bits();
+    let s2p = GELU_SQRT_2_OVER_PI.to_bits();
+    let two_s2p = GELU_TWO_SQRT_2_OVER_PI.to_bits();
+    body.push(format!("mul.f32 %f_hk_x2, {src}, {src};"));
+    body.push(format!("mul.f32 %f_hk_t0, %f_hk_x2, {src};"));
+    body.push(format!("fma.rn.f32 %f_hk_t0, %f_hk_t0, 0f{c1:08x}, {src};"));
+    body.push(format!("mul.f32 %f_hk_t0, %f_hk_t0, 0f{s2p:08x};"));
+    body.push("mul.f32 %f_hk_t0, %f_hk_t0, 0f40000000;".into()); // 2 * u
+    emit_gate_act_f32(
+        body,
+        "%f_hk_t0",
+        "%f_hk_sig",
+        None,
+        GateActivation::Sigmoid,
+        accurate,
+    );
+    if let Some(sd) = slope_dst {
+        body.push("sub.f32 %f_hk_t1, 0f3f800000, %f_hk_sig;".into());
+        body.push("mul.f32 %f_hk_t1, %f_hk_sig, %f_hk_t1;".into()); // s * (1 - s)
+        body.push(format!("fma.rn.f32 %f_hk_t0, %f_hk_x2, 0f{c3:08x}, 0f3f800000;"));
+        body.push(format!("mul.f32 %f_hk_t0, %f_hk_t0, 0f{two_s2p:08x};"));
+        body.push(format!("mul.f32 %f_hk_t0, %f_hk_t0, {src};"));
+        body.push(format!("fma.rn.f32 {sd}, %f_hk_t0, %f_hk_t1, %f_hk_sig;"));
+    }
+    body.push(format!("mul.f32 {dst}, {src}, %f_hk_sig;"));
 }

@@ -789,30 +789,6 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, merge=True, round_logits=True)
     assert gmm_k["tmem_columns"] > 0 and gmm_k["uses_tma"] is True
     assert tgmm_k["tmem_columns"] > 0
-    hook_fwd = rime.codegen_emit_gemm_hook_epilogue_ptx(
-        "sm_103a",
-        [{"op": "round_to", "io_dtype": "bf16"}, {"op": "bias_col", "side": 0}, {"op": "silu"}],
-        out_dtype="bf16",
-        cotangent_dtype="bf16",
-        num_sides=1,
-    )
-    assert hook_fwd["read_rounded_alone"] is True and hook_fwd["passes_cotangent_narrow"] is True
-    hook_vjp = rime.codegen_emit_gemm_hook_epilogue_ptx(
-        "sm_103a",
-        [{"op": "gated_mul", "gate_act": "gelu", "pre_round": "bf16"}, {"op": "scale_const", "scale": 0.5}],
-        out_dtype="bf16",
-        cotangent_dtype="bf16",
-        backward=True,
-    )
-    assert hook_vjp["read_rounded_alone"] is True and hook_vjp["accumulators"] == 2
-    assert (
-        rime.codegen_validate_generated_ptx(hook_fwd["ptx_text"], hook_fwd["symbol"], hook_fwd["abi_spec"])[0]
-        == hook_fwd["ptx_blake3"]
-    )
-    assert (
-        rime.codegen_validate_generated_ptx(hook_vjp["ptx_text"], hook_vjp["symbol"], hook_vjp["abi_spec"])[0]
-        == hook_vjp["ptx_blake3"]
-    )
     assert kernels[5]["ptx_version"] == (8, 4)
     assert not kernels[6]["uses_tma"]
     assert not kernels[11]["uses_tma"]

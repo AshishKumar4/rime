@@ -2596,17 +2596,6 @@ def codegen_emit_linear_ce_ptx(
     requested_tile_n: int = 0,
     requested_tile_k: int = 0,
 ) -> GeneratedKernelDict: ...
-def codegen_emit_gemm_hook_epilogue_ptx(
-    target_sm: str,
-    ops: list[dict[str, object]],
-    *,
-    out_dtype: str = "bf16",
-    cotangent_dtype: str = "bf16",
-    num_sides: int = 0,
-    backward: bool = False,
-    accurate: bool = False,
-    uses_pdl: bool = False,
-) -> dict[str, object]: ...
 def codegen_plan_attention_launch(
     target_sm: str,
     batch: int,
