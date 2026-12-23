@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -29,6 +30,27 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_SCRIPT = ROOT / "rust" / "packaging" / "release.py"
 EXPORT_SCRIPT = ROOT / "rust" / "packaging" / "export_standalone.py"
+
+
+def _c_abi_symbols_from_header() -> tuple[str, ...]:
+    header = ROOT / "rust" / "crates" / "rime-xla" / "include" / "rime_xla.h"
+    stripped = re.sub(
+        r"/\*.*?\*/|//[^\n]*", "", header.read_text(encoding="utf-8"), flags=re.DOTALL
+    )
+    syms = tuple(
+        sorted(
+            re.findall(
+                r"^[A-Za-z_][A-Za-z0-9_* \t]+?[ \t]+(rime_xla_[a-z0-9_]+)[ \t]*\(",
+                stripped,
+                re.MULTILINE,
+            )
+        )
+    )
+    assert syms
+    return syms
+
+
+_C_ABI_SYMBOLS: tuple[str, ...] = _c_abi_symbols_from_header()
 
 
 def _live_extension_path(tmp_path: Path) -> Path:
@@ -216,15 +238,12 @@ def _build_synthetic_elf64_cdylib(
     *,
     e_machine: int = 62,
     soname: bytes = b"librime_xla.so",
-    syms: tuple[bytes, ...] = (
-        b"rime_xla_abi_version",
-        b"rime_xla_plan_region",
-        b"rime_xla_compile_kernel",
-        b"rime_xla_free_buf",
-    ),
+    syms: tuple[bytes, ...] | None = None,
 ) -> bytes:
     """Builds a minimal ELF64 `ET_DYN` shared object with `.text`, `.dynstr`, `.dynsym`, and
     `.dynamic` (`DT_SONAME`), exercising `verify_xla_cdylib` across host platforms."""
+    if syms is None:
+        syms = tuple(s.encode("ascii") for s in _C_ABI_SYMBOLS)
     dynstr = bytearray(b"\x00")
     soname_off = len(dynstr)
     dynstr.extend(soname + b"\x00")
@@ -590,12 +609,7 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
 
     # Pure-Python `.a` verifier must require real callable text/function exports on BOTH Mach-O
     # and ELF64 archives, accept empty symbol-less Rust CGUs, and reject data-section symbols.
-    mac_syms = (
-        b"_rime_xla_abi_version",
-        b"_rime_xla_plan_region",
-        b"_rime_xla_compile_kernel",
-        b"_rime_xla_free_buf",
-    )
+    mac_syms = tuple(f"_{s}".encode("ascii") for s in _C_ABI_SYMBOLS)
     good_mac_ar = tmp_path / "good_mac.a"
     good_mac_ar.write_bytes(
         b"!<arch>\n"
@@ -632,12 +646,7 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
         )
         assert rc_mar != 0
 
-    elf_names = (
-        b"rime_xla_abi_version",
-        b"rime_xla_plan_region",
-        b"rime_xla_compile_kernel",
-        b"rime_xla_free_buf",
-    )
+    elf_names = tuple(s.encode("ascii") for s in _C_ABI_SYMBOLS)
     good_elf_ar = tmp_path / "good_elf.a"
     good_elf_ar.write_bytes(
         b"!<arch>\n"
@@ -835,17 +844,15 @@ def _build_bad_abi_stub_archive(scratch: Path) -> Path:
     stub_c = scratch / "stub.c"
     stub_o = scratch / "stub.o"
     stub_a = scratch / "librime_xla_bad.a"
-    stub_c.write_text(
-        "#include <stddef.h>\n"
-        "#include <stdint.h>\n"
-        "uint32_t rime_xla_abi_version(void) { return 999999u; }\n"
-        "int32_t rime_xla_plan_region(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
-        "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
-        "int32_t rime_xla_compile_kernel(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
-        "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
-        "void rime_xla_free_buf(uint8_t* p, size_t n) { (void)p; (void)n; }\n",
-        encoding="utf-8",
-    )
+    stub_lines = [
+        "#include <stddef.h>\n",
+        "#include <stdint.h>\n",
+        "uint32_t rime_xla_abi_version(void) { return 999999u; }\n",
+    ]
+    for sym in _C_ABI_SYMBOLS:
+        if sym != "rime_xla_abi_version":
+            stub_lines.append(f"void {sym}(void) {{}}\n")
+    stub_c.write_text("".join(stub_lines), encoding="utf-8")
     subprocess.run([cc, "-c", str(stub_c), "-o", str(stub_o)], check=True)
     subprocess.run([ar, "rcs", str(stub_a), str(stub_o)], check=True)
     return stub_a
@@ -1201,3 +1208,78 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
         )
         a_kv = dict(line.split("=", 1) for line in a_res.stdout.splitlines() if "=" in line)
         assert Path(a_kv["archive"]).is_file() and a_kv["sri"].startswith("sha256-")
+
+
+def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothing_else(tmp_path: Path) -> None:
+    """The digest an extraction is kept by (`tools/rust_inputs.py crate-digest`) moves with the crate, a workspace crate
+    it depends on or takes a file of, the lock, a file named beside them, the caller's compiler flags and Cargo's
+    configuration; not with any other crate, nor with a test no library names."""
+    def written(name: str, text: str) -> None:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+
+    def digest(**flags: str) -> str:
+        return subprocess.run([sys.executable, str(ROOT / "tools/rust_inputs.py"), "crate-digest", "top", "args"], cwd=tmp_path,
+                              check=True, stdout=subprocess.PIPE, text=True, env={**os.environ, **flags}).stdout
+
+    for name, needs in (("top", 'base = { path = "../base" }\nserde = "1"'), ("base", ""), ("other", ""), ("apart", "")):
+        written(f"rust/crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\n[dependencies]\n{needs}\n')
+    moved = {"rust/crates/top/src/lib.rs": True, "rust/crates/base/src/lib.rs": True, "rust/Cargo.lock": True, "args": True,
+             "rust/crates/other/src/shared.rs": True, "rust/crates/other/src/lib.rs": True, "rust/.cargo/config.toml": True,
+             "rust/crates/top/tests/named.rs": True, "rust/crates/apart/src/lib.rs": False, "rust/crates/top/tests/t.rs": False}
+    for name in moved:
+        written(name, "first")
+    written("rust/crates/top/src/taken.rs", '#[path = "../../other/src/shared.rs"]\nmod shared;\n'
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/named.rs"));\n')
+    for name, moves in moved.items():
+        before = digest()
+        written(name, "second")
+        assert (digest() != before) == moves, name
+    assert digest(RUSTFLAGS="-Copt-level=1") != digest() == digest(CARGO_TERM_COLOR="never")
+
+
+def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) -> None:
+    """`rime/parts.json`: bumping the workspace's version, where a release does (its manifest, locks and MODULE.bazel),
+    moves the digests of what reads its version, and no other."""
+    sys.path.insert(0, str(ROOT / "rust" / "packaging"))
+    import parts
+
+    copied = tmp_path / "repo"
+    for rel in ("rust-toolchain.toml", "src/_rime.pyi", "rust/Cargo.toml", "rust/Cargo.lock", "rust/packaging/rime/__init__.py"):
+        (copied / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, copied / rel)
+    shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))
+    before = parts.table(copied, library=True)
+    manifest = copied / "rust" / "Cargo.toml"
+    version = re.search(r'^\[workspace\.package\][^\[]*?^version = "([^"]+)"', manifest.read_text(encoding="utf-8"), re.M | re.S).group(1)
+    bumped = [manifest, copied / "rust" / "crates" / "rime-xla" / "bzlmod" / "MODULE.bazel", *(copied / "rust").rglob("Cargo.lock")]
+    for path in bumped:
+        path.write_text(path.read_text(encoding="utf-8").replace(f'"{version}"', '"99.0.0"'), encoding="utf-8")
+    after = parts.table(copied, library=True)
+    moved = {name for name, digest in before["names"].items() if after["names"][name] != digest}
+    assert set(after["names"]) == set(before["names"])
+    assert "RIME_CORE_VERSION" in moved
+    assert "ResidualCalibrator" not in moved and after["files"] == before["files"], sorted(moved)
+
+
+def test_a_change_behind_a_name_moves_its_digest(tmp_path: Path) -> None:
+    """`rime/parts.json`: a change to what a name's file imports through `crate::`, moves that name's digest, and not
+    the library's, which reaches none of it."""
+    sys.path.insert(0, str(ROOT / "rust" / "packaging"))
+    import parts
+
+    copied = tmp_path / "repo"
+    for rel in ("rust-toolchain.toml", "src/_rime.pyi", "rust/Cargo.toml", "rust/Cargo.lock", "rust/packaging/rime/__init__.py"):
+        (copied / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, copied / rel)
+    shutil.copytree(ROOT / "rust" / "crates", copied / "rust" / "crates", ignore=shutil.ignore_patterns("target"))
+    before = parts.table(copied, library=True)
+    root = copied / "rust" / "crates" / "rime-py" / "src" / "digests.rs"
+    # derive_config_key parses its hashes by parse_hash32, which canon_py.rs takes from `crate::digests`.
+    text = root.read_text(encoding="utf-8")
+    assert "fn parse_hash32(hex: &str)" in text
+    root.write_text(text.replace("fn parse_hash32(hex: &str)", "fn parse_hash32(hex: &str) /* another */", 1), encoding="utf-8")
+    after = parts.table(copied, library=True)
+    assert after["names"]["derive_config_key"] != before["names"]["derive_config_key"]
+    assert after["files"] == before["files"]
+

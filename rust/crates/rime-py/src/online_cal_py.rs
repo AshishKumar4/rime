@@ -16,7 +16,7 @@ use rime_facts::online_cal::{
 };
 
 use crate::facts_py::{PyCandidateSelection, PyResidualEstimate};
-use crate::val_err;
+use crate::errors::val_err;
 
 const ALLOWED_GRAPH_KEYS: &[&str] = &["node_features", "edges", "global_features"];
 

@@ -17,7 +17,7 @@ use rime_ptx::codegen::recurrence::walk::{
 };
 
 use crate::compile::CompiledKernel;
-use crate::plan::PlanOutcome;
+use crate::plan::{PlanOutcome, PlanResult};
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile_launches, finalize_stage4_plan_launches,
@@ -26,8 +26,7 @@ use crate::stage4_bridge::{
 use crate::wire::{CompileKernelRequest, Dtype, RegionPlanRequest, ScratchBufferSpec, TensorDesc};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
-pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
-pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
+pub use crate::schema::{COMPOSITE_DIAGONAL_SCAN, COMPOSITE_DIAGONAL_SCAN_BWD};
 
 /// Binary magic header for encoded Stage 4 channel-walk plans (`"RXW4"`).
 pub const MAGIC_STAGE4_WALK_PLAN: &[u8; 4] = b"RXW4";
@@ -98,9 +97,13 @@ impl WalkPlan {
     }
 }
 
-/// The walk `req` asks for on `target_sm`, its operands and results checked against the composite's contract;
-/// `Err` a reason to decline it.
-fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Result<WalkPlan, String>, XlaError> {
+/// The walk `req` asks for on `target_sm`, its operands and results checked against the composite's contract
+/// (its operands alone where it states no results, `inferred`); `Err` a reason to decline it.
+fn build_walk_plan(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    inferred: bool,
+) -> Result<Result<WalkPlan, String>, XlaError> {
     let backward = req.composite_name == COMPOSITE_DIAGONAL_SCAN_BWD;
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
@@ -143,7 +146,7 @@ fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
     let shaped = |given: &[TensorDesc], wanted: &[TensorDesc]| {
         given.len() == wanted.len() && given.iter().zip(wanted).all(|(g, w)| g.dtype == w.dtype && g.dims == w.dims)
     };
-    if !shaped(&req.operands, &operands) || !shaped(&req.results, &results) {
+    if !shaped(&req.operands, &operands) || !(inferred || shaped(&req.results, &results)) {
         return Ok(Err(format!(
             "{}: operands and results must be x, g [B, T, C], state [B, C] f32{}{} and {}",
             req.composite_name,
@@ -173,25 +176,34 @@ fn scratch_buffers(bytes: &[u64]) -> Vec<ScratchBufferSpec> {
 
 /// Plans one channel-walk `stablehlo.composite` request: its launches, legalized, through its scratch.
 pub fn plan_stage4_walk_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_stage4_walk_composite_detailed(req, false)?.outcome)
+}
+
+/// `plan_stage4_walk_composite`, a request stating no results (`results_optional`) given its results' dims
+/// from its launches' formal ABIs.
+pub(crate) fn plan_stage4_walk_composite_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     if req.has_inplace_accumulator {
-        return Ok(PlanOutcome::Declined(format!("{} aliases no operand", req.composite_name)));
+        return Ok(PlanResult::declined(format!("{} aliases no operand", req.composite_name)));
     }
-    let plan = match build_walk_plan(req, target_sm)? {
+    let plan = match build_walk_plan(req, target_sm, results_optional && req.results.is_empty())? {
         Ok(plan) => plan,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let facts = match device_facts(target_sm, plan.max_smem_bytes, plan.sm_count) {
         Ok(facts) => facts,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+        Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     let walk = match plan_channel_walk_with_facts(plan.spec, facts, plan.backward) {
         Ok(walk) => walk,
         Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!("Stage 4 {} rejected: {reason:?}", plan.composite_name())));
+            return Ok(PlanResult::declined(format!("Stage 4 {} rejected: {reason:?}", plan.composite_name())));
         }
     };
     let bindings: Vec<Vec<(u32, u64)>> =
@@ -219,6 +231,7 @@ pub fn plan_stage4_walk_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         plan.encode(),
         b"rime.xla.plan.stage4_walk.v1",
         plan.composite_name(),
+        results_optional,
     )
 }
 

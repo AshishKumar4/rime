@@ -16,6 +16,7 @@ pub mod compile;
 pub mod cubin_cache;
 pub mod loops;
 pub mod plan;
+pub mod schema;
 pub(crate) mod stage4_bridge;
 pub mod stage4_families;
 pub mod stage4_gemm;

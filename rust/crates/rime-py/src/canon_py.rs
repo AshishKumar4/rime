@@ -21,7 +21,8 @@ use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
 };
 
-use crate::{parse_hash32, val_err};
+use crate::digests::parse_hash32;
+use crate::errors::val_err;
 
 /// Native frozen namespace exposing every `rime_canon::graph::NodeKind` numeric tag directly
 /// from the single Rust `for_each_canon_node_kind!` declaration (zero Python tag duplication).

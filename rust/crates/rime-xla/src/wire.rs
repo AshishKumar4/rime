@@ -141,6 +141,43 @@ impl Dtype {
             Self::F64 | Self::S64 | Self::U64 => 8,
         }
     }
+
+    /// Canonical lowercase wire dtype tag shared across Rust, Python, and Dew.
+    pub const fn wire_tag(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::F8E4M3Fn => "f8e4m3fn",
+            Self::F8E5M2 => "f8e5m2",
+            Self::S32 => "s32",
+            Self::U32 => "u32",
+            Self::S64 => "s64",
+            Self::U64 => "u64",
+            Self::Pred => "pred",
+            Self::U8 => "u8",
+        }
+    }
+
+    /// Parses canonical wire dtype tags and standard JAX/NumPy dtype aliases.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "bfloat16" => Some(Self::Bf16),
+            "f16" | "float16" => Some(Self::F16),
+            "f32" | "float32" => Some(Self::F32),
+            "f64" | "float64" => Some(Self::F64),
+            "f8e4m3" | "f8e4m3fn" | "f8_e4m3fn" | "float8_e4m3fn" => Some(Self::F8E4M3Fn),
+            "f8e5m2" | "f8_e5m2" | "float8_e5m2" => Some(Self::F8E5M2),
+            "s32" | "i32" | "int32" => Some(Self::S32),
+            "u32" | "uint32" => Some(Self::U32),
+            "s64" | "i64" | "int64" => Some(Self::S64),
+            "u64" | "uint64" => Some(Self::U64),
+            "pred" | "bool" => Some(Self::Pred),
+            "u8" | "uint8" | "f8e8m0fnu" | "f8_e8m0fnu" | "float8_e8m0fnu" => Some(Self::U8),
+            _ => None,
+        }
+    }
 }
 
 /// Validates that `minor_to_major` is a permutation of `0..rank`.
