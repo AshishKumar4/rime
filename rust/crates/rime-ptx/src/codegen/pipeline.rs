@@ -259,6 +259,15 @@ impl Pipelines {
                     *waits == OwnWaits::Nothing || latest.is_none_or(|i| i + stages > j + 1)
                 });
                 if let Some(completion) = without_need {
+                    if std::env::var_os("RIME_WAIT_DEBUG").is_some() {
+                        eprintln!(
+                            "NEEDED j={j} stages={stages} ring={} closed_by={:?} batch.stage={} done={:?} known={:?} needed={:?} completion={:?} issued_by={}",
+                            ring.len(), closed_by, batch.stage, batch.done, batch.known, batch.needed, completion, issued_by(completion)
+                        );
+                        for (i, b) in ring.iter().enumerate() {
+                            eprintln!("  ring[{i}] closed_by={} stage={} done={:?}", b.closed_by, b.stage, b.done);
+                        }
+                    }
                     self.note_break(OverlapRule::NeededWaits, batch.closed_by, issued_by(completion));
                 }
             }

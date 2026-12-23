@@ -123,6 +123,9 @@ pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     FCompute: FnMut(&mut Vec<String>, &str, &str),
 {
     let prefetch_depth = stages.saturating_sub(1);
+    if std::env::var_os("RIME_COV_DEBUG").is_some() {
+        eprintln!("RING {tag} stages={stages} stride={stage_stride} cp={uses_cp_async} tma={uses_tma}");
+    }
 
     if uses_cp_async && !uses_tma && prefetch_depth > 0 {
         // Pure `cp.async` ring (Ampere/Ada, skinny `mxfp8_w`): reset stage indices per tile so
