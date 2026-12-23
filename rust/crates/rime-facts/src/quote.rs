@@ -1,7 +1,10 @@
 //! What Rime quotes a launch plan at: Rime's analytic price, calibrated on GPU receipts, and never less than the
 //! physics bound of the same launches (`#![forbid(unsafe_code)]`).
 //!
-//! The calibration is `tools/fit_calibrator.py`'s fit, with a within-group ranking loss, of the receipts it names.
+//! The calibration is CM02's fit (December 2026) of every GPU timing Dew held that its launches could be priced for:
+//! the CM01 receipts, the multi-GPU boards (A100, H100, GH200, B200, B300, RTX PRO 6000: GEMM, attention, recurrence,
+//! rows) and the dispatch windows' kernels joined to the launches they make, 1396 timings of 23 (SKU, family) cells,
+//! at the settings whose held-out MAPE and within-group top-1 regret were least over 48, without the ranking loss.
 
 use std::sync::OnceLock;
 
