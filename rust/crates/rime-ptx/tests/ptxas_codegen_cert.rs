@@ -1050,6 +1050,58 @@ ptxas: &Path, version: Version) -> Report {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
+    // Heads wider than 128 with `mma.sync` and on Hopper: two column groups of warps (warpgroups) take each gradient's
+    // columns in parts, of 64 rows, or with `mma.sync` 32 where 64 do not fit; heads 256 wide, and 192 over values of 128
+    // (on Hopper in parts of 128 and 64 columns, whole atoms). Each also over packed documents with selected keys, a
+    // separable bias's gradient and a dropout.
+    for (label, sm, rows, hd, dv, swz) in [
+        ("attn_bwd_wide_sm80", TargetSm::Sm80, 64, 256, 256, SwizzleMode::None),
+        ("attn_bwd_wide_sm80_32", TargetSm::Sm80, 32, 256, 256, SwizzleMode::None),
+        ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
+        ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 256, 256, SwizzleMode::B128),
+        ("attn_bwd_latent_sm90a", TargetSm::Sm90a, 64, 192, 128, SwizzleMode::B128),
+        ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 32, 256, 256, SwizzleMode::B128),
+        ("attn_bwd_latent_sm120a", TargetSm::Sm120a, 32, 192, 128, SwizzleMode::B128),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: rows,
+            block_kv: rows,
+            head_dim: hd,
+            value_dim: dv,
+            stages: 1,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 4,
+            swizzle: swz,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        let label = format!("{label}_dropped");
+        let surface = AttentionSurface {
+            spans: Some(KeySpans { runs: 2, ids: true, bits: true }),
+            bias: Some(Bias::Separable),
+            bias_grads: true,
+            dropout: Some(Dropout::of_rate(0.1, false, false)),
+            ..spec.surface
+        };
+        let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), surface, ..spec };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
     report
 }
 
