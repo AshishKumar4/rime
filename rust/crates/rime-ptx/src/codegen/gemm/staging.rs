@@ -737,55 +737,69 @@ pub(crate) fn emit_stage_read_tile(
             body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
             body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
             body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
-            match read.stored {
-                Stored::Elements(stored) => {
-                    let bytes = element_bytes(stored);
-                    body.push(format!("mul.wide.u32 %rd_sg_off, %r_lr, {k};"));
-                    body.push("cvt.u64.u32 %rd_sg_at, %r_sg_kc;".into());
-                    body.push("add.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
-                    body.push(format!("mul.lo.u64 %rd_sg_off, %rd_sg_off, {bytes};"));
-                    body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_off;"));
-                    match element_type(stored) {
-                        Some(dtype) => emit_load(body, dtype, "%rd_sg_at", lanes[0]),
-                        None => defect(body, "a GEMM operand read through a program lies as packed elements"),
-                    }
-                }
-                Stored::Packed(packing) => {
-                    // Its row's words, `K / group * words` of them; each stream's word and code as staging reads them.
-                    body.push(format!("mul.lo.u32 %r_sg_gw, {k}, {};", packing.words));
-                    body.push(format!("div.u32 %r_sg_gw, %r_sg_gw, {};", packing.group));
-                    body.push("mul.wide.u32 %rd_sg_off, %r_lr, %r_sg_gw;".into());
-                    body.push(format!("div.u32 %r_sg_gw, %r_sg_kc, {};", packing.group));
-                    body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
-                    body.push(format!("rem.u32 %r_sg_in, %r_sg_kc, {};", packing.group));
-                    for (lane, plane) in lanes.iter().zip(packing.planes()) {
-                        let (block, words) = (plane.block(), u32::from(plane.words));
-                        body.push(format!("div.u32 %r_sg_wi, %r_sg_in, {block};"));
-                        body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_wi, {words}, %r_sg_gw;"));
-                        body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {words};"));
-                        body.push("add.u32 %r_sg_wi, %r_sg_wi, %r_sg_sh;".into());
-                        body.push(format!("add.u32 %r_sg_wi, %r_sg_wi, {};", plane.offset));
-                        body.push("cvt.u64.u32 %rd_sg_at, %r_sg_wi;".into());
-                        body.push("add.u64 %rd_sg_at, %rd_sg_off, %rd_sg_at;".into());
-                        body.push("shl.b64 %rd_sg_at, %rd_sg_at, 2;".into());
-                        body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_at;"));
-                        body.push(format!("ld.global.u32 {lane}, [%rd_sg_at];"));
-                        body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {block};"));
-                        body.push(format!("div.u32 %r_sg_sh, %r_sg_sh, {words};"));
-                        body.push(format!("mul.lo.u32 %r_sg_sh, %r_sg_sh, {};", plane.bits));
-                        body.push(format!("shr.u32 {lane}, {lane}, %r_sg_sh;"));
-                        if plane.bits < 32 {
-                            body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
-                        }
-                    }
-                }
-            }
-            let made = read.hooked.element(body, &lanes, element, false);
+            emit_read_lanes(body, read.stored, base, ("%r_lr", k), "%r_sg_kc", &lanes);
+            let made = read.hooked.element(body, &lanes, element, read.accurate);
             body.push(format!("selp.f32 %f_sg_e{e}, {made}, 0f00000000, %p_sg_kin;"));
         }
         emit_narrow(body, placed, elements);
         body.push("st.shared.v4.b32 [%r_dst], {%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3};".into());
         body.push(format!("L_RD_{tag}_{v}:"));
+    }
+}
+
+/// The lanes `lanes` of an operand's program read at depth `depth` of row `row` of `rows_k`'s K (`.u32`
+/// registers; `base` the operand's address, `.u64`): its element widened to FP32 (`lanes[0]`), or each stream's
+/// code of its packed words (`Packing`), one lane each.
+pub(crate) fn emit_read_lanes(
+    body: &mut Vec<String>,
+    stored: Stored,
+    base: &str,
+    (row, k): (&str, &str),
+    depth: &str,
+    lanes: &[&str],
+) {
+    match stored {
+        Stored::Elements(stored) => {
+            let bytes = element_bytes(stored);
+            body.push(format!("mul.wide.u32 %rd_sg_off, {row}, {k};"));
+            body.push(format!("cvt.u64.u32 %rd_sg_at, {depth};"));
+            body.push("add.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
+            body.push(format!("mul.lo.u64 %rd_sg_off, %rd_sg_off, {bytes};"));
+            body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_off;"));
+            match element_type(stored) {
+                Some(dtype) => emit_load(body, dtype, "%rd_sg_at", lanes[0]),
+                None => defect(body, "a GEMM operand read through a program lies as packed elements"),
+            }
+        }
+        Stored::Packed(packing) => {
+            // Its row's words, `K / group * words` of them; each stream's word and code at the depth.
+            body.push(format!("mul.lo.u32 %r_sg_gw, {k}, {};", packing.words));
+            body.push(format!("div.u32 %r_sg_gw, %r_sg_gw, {};", packing.group));
+            body.push(format!("mul.wide.u32 %rd_sg_off, {row}, %r_sg_gw;"));
+            body.push(format!("div.u32 %r_sg_gw, {depth}, {};", packing.group));
+            body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
+            body.push(format!("rem.u32 %r_sg_in, {depth}, {};", packing.group));
+            for (lane, plane) in lanes.iter().zip(packing.planes()) {
+                let (block, words) = (plane.block(), u32::from(plane.words));
+                body.push(format!("div.u32 %r_sg_wi, %r_sg_in, {block};"));
+                body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_wi, {words}, %r_sg_gw;"));
+                body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {words};"));
+                body.push("add.u32 %r_sg_wi, %r_sg_wi, %r_sg_sh;".into());
+                body.push(format!("add.u32 %r_sg_wi, %r_sg_wi, {};", plane.offset));
+                body.push("cvt.u64.u32 %rd_sg_at, %r_sg_wi;".into());
+                body.push("add.u64 %rd_sg_at, %rd_sg_off, %rd_sg_at;".into());
+                body.push("shl.b64 %rd_sg_at, %rd_sg_at, 2;".into());
+                body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_at;"));
+                body.push(format!("ld.global.u32 {lane}, [%rd_sg_at];"));
+                body.push(format!("rem.u32 %r_sg_sh, %r_sg_in, {block};"));
+                body.push(format!("div.u32 %r_sg_sh, %r_sg_sh, {words};"));
+                body.push(format!("mul.lo.u32 %r_sg_sh, %r_sg_sh, {};", plane.bits));
+                body.push(format!("shr.u32 {lane}, {lane}, %r_sg_sh;"));
+                if plane.bits < 32 {
+                    body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                }
+            }
+        }
     }
 }
 
@@ -1604,6 +1618,7 @@ mod tests {
                     hooked: Hooked::of(&made, Role::B),
                     rows: "%r_M",
                     group: None,
+                    accurate: false,
                 };
                 staging.add_k_minor("%rd_op", direct, rows, at, swizzle, "B", Some(read));
                 let got = stage_at(&staging, (step, 0), size, &bytes, &[0; M as usize], (DEPTH, 16));
