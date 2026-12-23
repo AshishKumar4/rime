@@ -522,10 +522,8 @@ pub fn plan_attention_with_facts(
     }
     // A forward's grid holds the heads (key heads where a tile packs a group's) times the splits of the keys in its third
     // axis, within CUDA's.
-    if forward {
-        if u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) > u64::from(CUDA_MAX_GRID_YZ) {
-            return Err(AttentionPlanError::InvalidSplitCount.into());
-        }
+    if forward && u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) > u64::from(CUDA_MAX_GRID_YZ) {
+        return Err(AttentionPlanError::InvalidSplitCount.into());
     }
     // A tile packs whole groups of a key head's query heads, of the rows a model's projections lay out, by itself; a cache
     // and splits belong to a forward, whose partials take no fill's tail.

@@ -4185,10 +4185,10 @@ impl<'a> Machine<'a> {
                     if !word.is_known() || word.bits != warp.turn_at[lane] {
                         return Err("hands on a turn other than the one it waited for".into());
                     }
-                    if let Some(rank) = warp.turn_rank[lane].filter(|_| value.is_known()) {
-                        if value.bits as u32 != (rank as u32).wrapping_add(1) {
-                            return Err("hands on its turn to other than the rank it waited with plus 1".into());
-                        }
+                    if let Some(rank) = warp.turn_rank[lane].filter(|_| value.is_known())
+                        && value.bits as u32 != (rank as u32).wrapping_add(1)
+                    {
+                        return Err("hands on its turn to other than the rank it waited with plus 1".into());
                     }
                     warp.turns &= !(1 << lane);
                 }
