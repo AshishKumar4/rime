@@ -1552,7 +1552,7 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                     ("%r_q_tok1", "1", bot_r, "%f_row_max1"),
                 ] {
                     let sr = format!("%f_s{s_idx}");
-                    body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
+                    body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
                     surface::emit_scales(body, spec, slot, &sr);
                     emit_forward_softcap(body, spec, &sr);
                     surface::emit_bias(body, spec, slot, "%r_kv_tok", &sr);
@@ -2982,7 +2982,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             body.push(format!("add.u32 %r_kv_tok, %r_kv, {col};"));
         }
         surface::emit_key_scale(body, spec, "%r_kv_tok");
-        body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
+        body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
         surface::emit_scales(body, spec, "0", sr);
         emit_forward_softcap(body, spec, sr);
         surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
