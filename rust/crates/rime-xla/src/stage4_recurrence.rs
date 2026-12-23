@@ -1683,8 +1683,8 @@ mod tests {
             panic!("expected depthwise_conv1d_fwd accepted");
         };
         let c_fwd_compiled = compile_planned(&c_fwd_req, &c_fwd_plan);
-        // A span of each row's tokens a program: its rows the grid's second axis.
-        assert_eq!(c_fwd_compiled.grid_dims[1..], [2, 1]);
+        // A span of each row's tokens a program: its rows the grid's first axis.
+        assert_eq!((c_fwd_compiled.grid_dims[0], c_fwd_compiled.grid_dims[2]), (2, 1));
 
         // A gated delta rule's conv: its queries and keys normalized over their 128-channel heads in bf16,
         // its values written in fp32, packed documents and a valid mask; a plain conv's plan has no options.

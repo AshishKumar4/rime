@@ -3930,12 +3930,12 @@ mod tests {
             let cdy: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.57).cos() * 0.7).collect();
             let xf: Vec<f64> = cx_in.iter().map(|&v| v as f64).collect();
 
-            let crate::codegen::abi::GridDimRule::CeilDivArgDim { div, mul, .. } = cf_k.formal_abi.grid_rules[0] else {
+            let crate::codegen::abi::GridDimRule::CeilDivArgDim { div, mul, .. } = cf_k.formal_abi.grid_rules[1] else {
                 panic!("a conv's programs are its spans' channel blocks");
             };
             let fwd_res = run_ptx_grid(
                 &cf_k.ptx_text,
-                [(seq_t as u32).div_ceil(div) * mul, b_dim as u32],
+                [b_dim as u32, (seq_t as u32).div_ceil(div) * mul],
                 cf_k.threads_per_block,
                 cf_k.smem_bytes,
                 &[
