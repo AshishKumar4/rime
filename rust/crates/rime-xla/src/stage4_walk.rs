@@ -316,6 +316,10 @@ mod tests {
         TensorDesc { dtype, dims: dims.to_vec(), minor_to_major: Vec::new() }
     }
 
+    fn laid(tensors: &[TensorDesc], layouts: &[Vec<u32>]) -> Vec<TensorDesc> {
+        tensors.iter().zip(layouts).map(|(t, l)| TensorDesc { minor_to_major: l.clone(), ..t.clone() }).collect()
+    }
+
     #[test]
     fn a_diagonal_scan_and_its_backward_plan_and_compile_through_their_scratch() {
         // RG-LRU's carry over 2048-token rows of 2560 channels with packed documents, and a preconditioned key
@@ -389,8 +393,9 @@ mod tests {
             let compiled = compile_kernel(&CompileKernelRequest {
                 backend_config: plan.backend_config.clone(),
                 target: b300(),
-                operands: req.operands.clone(),
-                results: req.results.clone(),
+                // Laid as the plan lays them, which the compiler reads back.
+                operands: laid(&req.operands, &plan.operand_layouts),
+                results: laid(&req.results, &plan.result_layouts),
                 output_aliases: Vec::new(),
                 ptxas_path: None,
                 scratch_dir: None,
