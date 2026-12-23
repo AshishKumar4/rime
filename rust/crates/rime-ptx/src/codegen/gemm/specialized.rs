@@ -3301,7 +3301,7 @@ mod tests {
         emit_splitk_gemv_ptx,
     };
     use crate::codegen::reduction::ReductionIoDType;
-    use crate::codegen::rows::ptx_eval::{
+    use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, f32_to_e4m3fn_satfinite,
         read_f32s, run_ptx_grid, run_ptx_grid_3d,
     };
