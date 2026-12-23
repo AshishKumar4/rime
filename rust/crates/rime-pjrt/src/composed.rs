@@ -198,8 +198,7 @@ impl Maker<'_> {
             self.becomes(value, result);
             return true;
         }
-        // What is cut rounds to infinities, of a type this crate calculates with.
-        let Some(integer) = unsigned(element).filter(|_| exponent > 0 && element.has_infinities()) else {
+        let Some(integer) = unsigned(element).filter(|_| exponent > 0) else {
             return false;
         };
         let bits = self.bits(value, integer);
