@@ -161,15 +161,36 @@ impl Element {
 
     /// How a float narrower than 64 bits is made up; `None` for those this crate only moves.
     const fn layout(self) -> Option<Layout> {
-        let (exponent, mantissa, infinite) = match self {
-            F32 => (8, 23, true),
-            Bf16 => (8, 7, true),
-            F16 => (5, 10, true),
-            F8E5M2 => (5, 2, true),
-            F8E4M3FN => (4, 3, false),
+        let infinite = match self {
+            F32 | Bf16 | F16 | F8E5M2 => true,
+            F8E4M3FN => false,
             _ => return None,
         };
-        Some(Layout { exponent, mantissa, infinite })
+        match self.fields() {
+            Some((exponent, mantissa)) => Some(Layout { exponent, mantissa, infinite }),
+            None => None,
+        }
+    }
+
+    /// How many bits the exponent and the mantissa of a float have.
+    pub(crate) const fn fields(self) -> Option<(u32, u32)> {
+        Some(match self {
+            F4E2M1FN => (2, 1),
+            F8E3M4 => (3, 4),
+            F8E4M3 | F8E4M3FN | F8E4M3B11FNUZ | F8E4M3FNUZ => (4, 3),
+            F8E5M2 | F8E5M2FNUZ => (5, 2),
+            F8E8M0FNU => (8, 0),
+            Bf16 => (8, 7),
+            F16 => (5, 10),
+            F32 => (8, 23),
+            F64 => (11, 52),
+            _ => return None,
+        })
+    }
+
+    /// Whether this crate calculates with the float, and it has infinities.
+    pub(crate) const fn has_infinities(self) -> bool {
+        matches!(self, F64) || matches!(self.layout(), Some(Layout { infinite: true, .. }))
     }
 
     /// Whether this crate can calculate with it.
