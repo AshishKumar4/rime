@@ -2228,7 +2228,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     }
     for (reg, param) in [
         ("%rd_k", "p_k"), ("%rd_v", "p_v"), ("%rd_beta", "p_beta"), ("%rd_a", "p_a"), ("%rd_dw", "p_dw"),
-        ("%rd_du", "p_du"), ("%rd_dk", "p_dk"), ("%rd_dv", "p_dv"), ("%rd_db", "p_dbeta"),
+        ("%rd_du", "p_du"), ("%rd_dk", "p_dk"), ("%rd_dv", "p_dv"), ("%rd_dbeta", "p_dbeta"),
     ] {
         emit_load_global_ptr(&mut body, reg, param);
     }
@@ -2656,7 +2656,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_tmp, %r_tid;".into());
     body.push("add.u64 %rd_off, %rd_row, %rd_tmp;".into());
     body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-    let outputs: &[(u32, &str)] = if decays { &[(db_vec, "%rd_db"), (dg_vec, "%rd_dg")] } else { &[(db_vec, "%rd_db")] };
+    let outputs: &[(u32, &str)] = if decays { &[(db_vec, "%rd_dbeta"), (dg_vec, "%rd_dg")] } else { &[(db_vec, "%rd_dbeta")] };
     for &(off, dst) in outputs {
         vec_at(&mut body, off, "%r_tid");
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
@@ -2707,7 +2707,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_k", "%rd_v", "%rd_beta", "%rd_g", "%rd_a", "%rd_dw", "%rd_du", "%rd_dk", "%rd_dv", "%rd_db",
+                "%rd_k", "%rd_v", "%rd_beta", "%rd_g", "%rd_a", "%rd_dw", "%rd_du", "%rd_dk", "%rd_dv", "%rd_dbeta",
                 "%rd_dg", "%rd_smem", "%rd_row", "%rd_tmp", "%rd_off", "%rd_ptr", "%rd_src", "%rd_dst",
             ],
         ),
