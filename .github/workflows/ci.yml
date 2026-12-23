@@ -43,12 +43,13 @@ permissions:
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to about eight:
 # a run of main takes eight at most, and then the runtime's three; a branch's takes four. Each branch's runs are apart
-# from every other branch's, and a newer run of a branch, main included, ends an older one: only the newest commit of
-# main is checked on every platform. A run of one job is apart from runs of all, so it ends none of them; a release's
+# from every other branch's. A run of one job is apart from runs of all, so it ends none of them; a release's
 # run is apart from all.
 concurrency:
   group: ${{ startsWith(github.ref, 'refs/tags/v') && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  cancel-in-progress: true
+  # A run of main that has started finishes, the newest commit's waiting behind it in place of any older one: a main that
+  # moves faster than its matrix runs still has every run it starts finish. A newer run of a branch ends an older one.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # A branch's run builds and tests on Linux alone. Main's, releases' and a full run's build, test and package on every
