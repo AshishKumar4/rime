@@ -281,6 +281,10 @@ impl Stage4AttentionPlan {
                     || self.requested_splits == 0
                     || self.scale_log2e_bits != 0
                     || self.softcap_val_bits.is_some()
+                    // Heads lay out the states it folds, whole groups of the rows; without any, one stands for all.
+                    || self.num_q_heads == 0
+                    || !self.batch.is_multiple_of(self.num_q_heads)
+                    || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none()
                 {
                     return Err(XlaError::Wire(
                         "DecodeMerge plan carries unsupported decode/QSA-only fields".into(),
