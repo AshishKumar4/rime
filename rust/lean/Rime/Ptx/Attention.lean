@@ -120,7 +120,13 @@ def prefillSplitsKeyTile (bkv hd dv : Nat) (keys : Bool) : Bool :=
 /-- Whether a backward CTA holds a third tile of probabilities (`owns_probability_tile`): on Blackwell, where the bias's
 gradient reads probabilities other than `dV`'s (`keeps`) and the CTA makes `dV` of a tile of keys it holds alone. -/
 def ownsProbTile (family : codegen.legalize.NvidiaIsaFamily) (bkv hd dv : Nat) (keys keeps : Bool) : Bool :=
-  keeps && keys && decide (family = .BlackwellTcgen05Tmem) && !prefillSplitsKeyTile bkv hd dv keys
+  if keeps then
+    if keys then
+      match family with
+      | .BlackwellTcgen05Tmem => !prefillSplitsKeyTile bkv hd dv keys
+      | _ => false
+    else false
+  else false
 
 /-- The columns `P` packs a Blackwell forward's `block_kv` scores into. -/
 def prefillPCols (dtype : codegen.ir.MmaDType) (bkv : Nat) : Nat :=
@@ -1132,7 +1138,7 @@ private theorem splits_key_tile_spec (block_kv head_dim value_dim : Std.U32) (ke
     have ht : (UScalar.cast .U64 tail).val = tail.val := by scalar_tac
     step as ⟨i2, hi2⟩
     step as ⟨i4, hi4⟩
-    simp only [WP.spec_ok, Bool.true_and, decide_eq_decide]
+    simp only [Bool.true_and, decide_eq_decide]
     constructor <;> intro h <;> scalar_tac
 
 @[step]
@@ -1171,7 +1177,6 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
         omega
       step as ⟨i, hi⟩
       step as ⟨i1, hi1⟩
-      simp only [WP.spec_ok]
       show i1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true
       unfold prefillBwdCols
       simp only [Bool.true_eq_false, ↓reduceIte]
@@ -1695,11 +1700,10 @@ private theorem owns_probability_tile_spec (family : codegen.legalize.NvidiaIsaF
     codegen.attention.plan.owns_probability_tile family block_kv head_dim value_dim key_grads keeps ⦃ b =>
       b = ownsProbTile family block_kv.val head_dim.val value_dim.val key_grads keeps ⦄ := by
   unfold codegen.attention.plan.owns_probability_tile ownsProbTile
-  cases family <;> cases keeps <;> cases key_grads <;> simp [WP.spec_ok]
-  apply WP.spec_bind (splits_key_tile_spec block_kv head_dim value_dim true)
-  intro b hb
+  cases family <;> cases keeps <;> cases key_grads <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  step as ⟨b, hb⟩
   rw [← hb]
-  cases b <;> simp [WP.spec_ok]
+  cases b <;> simp only [WP.spec_ok] <;> decide
 
 @[step]
 private theorem compute_prefill_smem_for_cfg_spec
