@@ -256,7 +256,7 @@ fn hook_dtype_to_io_dtype(dt: HookDtype) -> Option<ReductionIoDType> {
         HookDtype::Bf16 => Some(ReductionIoDType::Bf16),
         HookDtype::F16 => Some(ReductionIoDType::F16),
         HookDtype::F32 => Some(ReductionIoDType::F32),
-        HookDtype::F8E4M3 | HookDtype::F8E5M2 | HookDtype::Pred => None,
+        HookDtype::F8E4M3 | HookDtype::F8E5M2 | HookDtype::Pred | HookDtype::U8 | HookDtype::U32 => None,
     }
 }
 
