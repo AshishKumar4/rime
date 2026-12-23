@@ -487,7 +487,7 @@ pub fn emit_attention_ptx_with_facts(
         || surface.query_prologue.is_some_and(|prologue| {
             !forward
                 || prologue.keeps && spec.kv_splits > 1
-                || prologue.norm_eps.is_some_and(|eps| !(f32::from_bits(eps) >= 0.0))
+                || prologue.norm_eps.is_some_and(|eps| f32::from_bits(eps).is_nan() || f32::from_bits(eps) < 0.0)
                 || prologue.rope.is_some_and(|rope| !rope_fits(rope, spec.head_dim))
         })
         // A pullback of rotations is a backward's of its gradients.
