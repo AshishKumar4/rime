@@ -352,8 +352,8 @@ pub(crate) struct Program<'a> {
     copies_arrive: bool,
     /// Whether some product needs a `wgmma.fence` after its registers were written.
     fences_registers: bool,
-    /// Whether some statement adds into global memory.
-    reduces: bool,
+    /// Whether some statement reads or reduces global memory (needing uninitialized-byte tracking).
+    reads_global: bool,
     /// Whether some statement gives all lanes one value that is unknown.
     votes: bool,
     n_regs: usize,
@@ -499,7 +499,15 @@ impl<'a> Program<'a> {
         let uses = |want: fn(&PtxInst<u32>) -> bool| ops.iter().any(|op| want(&op.inst));
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
         let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
-        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobal { .. } | PtxInst::AtomGlobalCas { .. }));
+        let reads_global = uses(|inst| {
+            matches!(
+                inst,
+                PtxInst::Load { space: Space::Global, .. }
+                    | PtxInst::CpAsync { .. }
+                    | PtxInst::RedGlobal { .. }
+                    | PtxInst::AtomGlobalCas { .. }
+            )
+        });
         let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
         let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
@@ -514,7 +522,7 @@ impl<'a> Program<'a> {
             shares_threads,
             copies_arrive,
             fences_registers,
-            reduces,
+            reads_global,
             votes,
             n_regs,
         };
@@ -638,6 +646,111 @@ impl<'a> Program<'a> {
         });
         let any = |regs: &[u32]| regs.iter().any(|reg| from[*reg as usize]);
         self.ops.iter().any(|op| !goes_on(op) && (any(&op.srcs) || any(&op.decides)))
+    }
+
+    /// Whether every cluster executes identical unconditional global stores at strictly affine
+    /// offsets of `ctaid.{x,y,z}` (no `ctaid`- or data-tainted guards, and no non-affine ops on
+    /// any `ctaid`-tainted path reaching a global store address).
+    pub(crate) fn cta_affine_uniform_stores(&self) -> bool {
+        let reads_mem_or_non_det = |inst: &PtxInst<u32>| {
+            matches!(
+                inst,
+                PtxInst::Load { space: Space::Global | Space::Shared, .. }
+                    | PtxInst::AtomGlobalCas { .. }
+                    | PtxInst::AtomSharedAddU32 { .. }
+                    | PtxInst::VoteBallot { .. }
+                    | PtxInst::LdMatrix { .. }
+                    | PtxInst::Tcgen05Ld { .. }
+            )
+        };
+        let mut cta_taint = vec![false; self.n_regs];
+        for &(reg, ref constant) in &self.constants {
+            if matches!(constant, Constant::Special(SpecialReg::Ctaid(_))) {
+                cta_taint[reg as usize] = true;
+            }
+        }
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for op in &self.ops {
+                let has = op.uses.iter().any(|&r| cta_taint[r as usize])
+                    || reads_mem_or_non_det(&op.inst);
+                if has {
+                    for &def in &op.defs {
+                        grew |= !std::mem::replace(&mut cta_taint[def as usize], true);
+                    }
+                }
+            }
+        }
+        for op in &self.ops {
+            if let Some(guard) = &op.guard
+                && cta_taint[guard.pred as usize]
+            {
+                return false;
+            }
+        }
+        let mut non_affine = vec![false; self.n_regs];
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for op in &self.ops {
+                let has_non_affine = op.uses.iter().any(|&r| non_affine[r as usize]);
+                let has_cta = op.uses.iter().any(|&r| cta_taint[r as usize]);
+                let makes_non_affine = has_non_affine
+                    || reads_mem_or_non_det(&op.inst)
+                    || (has_cta && !Self::is_cta_affine_op(op, &cta_taint));
+                if makes_non_affine {
+                    for &def in &op.defs {
+                        grew |= !std::mem::replace(&mut non_affine[def as usize], true);
+                    }
+                }
+            }
+        }
+        for op in &self.ops {
+            let addr = match &op.inst {
+                PtxInst::Store { space: Space::Global, addr, .. }
+                | PtxInst::RedGlobal { addr, .. }
+                | PtxInst::AtomGlobalCas { addr, .. } => addr,
+                _ => continue,
+            };
+            if non_affine[reg_of(&addr.base) as usize] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_cta_affine_op(op: &Op, cta_taint: &[bool]) -> bool {
+        let PtxInst::Scalar { op: sop, .. } = &op.inst else {
+            return false;
+        };
+        match sop {
+            ScalarOp::AddU64
+            | ScalarOp::SubU64
+            | ScalarOp::AddU32
+            | ScalarOp::SubU32
+            | ScalarOp::MovB32
+            | ScalarOp::MovF32
+            | ScalarOp::MovS32
+            | ScalarOp::MovU32
+            | ScalarOp::MovU64
+            | ScalarOp::CvtaParamU64
+            | ScalarOp::CvtaGlobalU64
+            | ScalarOp::CvtS32U32
+            | ScalarOp::CvtU32S32
+            | ScalarOp::CvtU64U32 => true,
+            ScalarOp::ShlB32 | ScalarOp::ShlB64 => {
+                op.srcs.len() >= 2 && !cta_taint[op.srcs[1] as usize]
+            }
+            ScalarOp::MulLoU64
+            | ScalarOp::MulLoU32
+            | ScalarOp::MulWideU32
+            | ScalarOp::MadLoU32 => {
+                op.srcs.len() >= 2
+                    && !(cta_taint[op.srcs[0] as usize] && cta_taint[op.srcs[1] as usize])
+            }
+            _ => false,
+        }
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of
@@ -884,6 +997,60 @@ impl Bytes {
         let at = word * 64 + self.words[word].trailing_ones() as usize;
         (at < self.len).then_some(at)
     }
+
+    /// If the written bytes at or after `start_from` form one non-empty contiguous interval
+    /// `[lo, hi)`, returns `Some((lo - start_from, hi - start_from))`; else `None`.
+    fn contiguous_range(&self, start_from: usize) -> Option<(u64, u64)> {
+        let mut lo: Option<usize> = None;
+        let mut hi: usize = 0;
+        let mut ended = false;
+        for (wi, &raw) in self.words.iter().enumerate() {
+            let base = wi * 64;
+            if base >= self.len {
+                break;
+            }
+            let valid_bits = (self.len - base).min(64);
+            let mut w = if valid_bits == 64 { raw } else { raw & ((1u64 << valid_bits) - 1) };
+            if base + 64 <= start_from {
+                continue;
+            }
+            if base < start_from {
+                let skip = start_from - base;
+                w &= !((1u64 << skip) - 1);
+            }
+            if w == 0 {
+                if lo.is_some() {
+                    ended = true;
+                }
+                continue;
+            }
+            if ended {
+                return None;
+            }
+            let first_bit = w.trailing_zeros() as usize;
+            let last_bit = 63 - w.leading_zeros() as usize;
+            let shifted = w >> first_bit;
+            let run_len = last_bit - first_bit + 1;
+            let full_run = if run_len == 64 { u64::MAX } else { (1u64 << run_len) - 1 };
+            if shifted != full_run {
+                return None;
+            }
+            let seg_lo = base + first_bit;
+            let seg_hi = base + last_bit + 1;
+            match lo {
+                None => {
+                    lo = Some(seg_lo);
+                    hi = seg_hi;
+                }
+                Some(_) if seg_lo == hi => hi = seg_hi,
+                Some(_) => return None,
+            }
+            if seg_hi < base + valid_bits {
+                ended = true;
+            }
+        }
+        lo.map(|s| ((s - start_from) as u64, (hi - start_from) as u64))
+    }
 }
 
 /// How far a launch got in its loops: the most any cluster did.
@@ -1017,6 +1184,25 @@ impl Coverage {
     pub(crate) fn unwritten(&self, index: usize, buffer: usize) -> Option<usize> {
         let launch = &self.launches[index];
         launch.written[buffer].as_ref()?.first_missing().filter(|_| !launch.conditional_store)
+    }
+
+    /// The first byte of `buffer` that nothing in launch `index` unconditionally wrote
+    /// (never waived by `conditional_store`).
+    pub(crate) fn strict_unwritten(&self, index: usize, buffer: usize) -> Option<usize> {
+        self.launches[index].written[buffer].as_ref()?.first_missing()
+    }
+
+    /// If `buffer` in launch `index` received unconditional writes over one non-empty contiguous
+    /// interval relative to `first`, returns `Some((lo, hi))`.
+    pub(crate) fn written_contiguous_range(
+        &self,
+        index: usize,
+        buffer: usize,
+        first: u64,
+    ) -> Option<(u64, u64)> {
+        self.launches[index].written[buffer]
+            .as_ref()?
+            .contiguous_range(first as usize)
     }
 
     /// The lanes of `mask` wrote `bytes` each at `at` in `buffer` of launch `index`.
@@ -1555,7 +1741,7 @@ impl<'a> Machine<'a> {
         }
         let groups = ctas.len() * warps.div_ceil(GROUP_WARPS);
         let unzeroed = launch.buffers.iter().map(|buffer| {
-            let checked = program.reduces && buffer.writable && !buffer.initialized;
+            let checked = program.reads_global && buffer.writable && !buffer.initialized;
             checked.then(|| Bytes::none_in(buffer))
         });
         let unzeroed = unzeroed.collect();
@@ -1922,12 +2108,13 @@ impl<'a> Machine<'a> {
             inst if inst.is_local() => (pc..pc + 1, pc + 1, false),
             _ => return Err(decides("whether this synchronization happens".into())),
         };
+        let check_bounds = !matches!(&op.inst, PtxInst::Bra { .. });
         if loops {
             // One pass stands for all of them only if it assumes nothing of what they change.
             self.forget((c, w), region.clone(), mask, origin.by);
         }
         for at in region.clone() {
-            self.maybe(c, w, at, mask)?;
+            self.maybe(c, w, at, mask, check_bounds)?;
         }
         self.pc = pc as u32;
         self.forget((c, w), region, mask, origin.by);
@@ -1946,7 +2133,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Executes one instruction that some lanes of `mask` may not reach.
-    fn maybe(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<()> {
+    fn maybe(&mut self, c: usize, w: usize, pc: usize, mask: u32, check_bounds: bool) -> Step<()> {
         self.pc = pc as u32;
         let program = self.program;
         let op = &program.ops[pc];
@@ -1959,8 +2146,19 @@ impl<'a> Machine<'a> {
             | PtxInst::Load { space: Space::Shared | Space::Param, .. } => {
                 self.exec_plain((c, w), pc, op, mask)?;
             }
-            // Whether the address is in range may be what the data decides.
-            PtxInst::Load { space: Space::Global, .. } => {
+            // Whether the address is in range may be what the data decides, but an in-bounds read
+            // of a writable uninitialized buffer is still invalid.
+            PtxInst::Load { space: Space::Global, ty, addr, dst } => {
+                self.part_ways((c, w), mask, addr);
+                let total = ty.bytes() * dst.len() as u32;
+                for lane in lanes(mask) {
+                    let from = self.global_addr((c, w, lane), addr);
+                    if from.is_known()
+                        && let Some((buffer, offset)) = self.launch.place(from.bits, total)
+                    {
+                        self.check_initialized(buffer, offset, total)?;
+                    }
+                }
                 for &reg in &op.defs {
                     self.ctas[c].warps[w].regs.fill(reg, mask, Val::unknown(pc));
                     self.followers.same(warp, reg, mask);
@@ -1981,9 +2179,31 @@ impl<'a> Machine<'a> {
                     self.shared_add((c, w, lane), pc, *dst, addr, Val::unknown(pc))?;
                 }
             }
-            PtxInst::Store { .. } | PtxInst::RedGlobal { .. } => self.conditional_store = true,
-            PtxInst::AtomGlobalCas { dst, .. } => {
+            PtxInst::Store { ty, addr, src, .. } => {
                 self.conditional_store = true;
+                self.check_maybe_global_write(
+                    (c, w),
+                    mask,
+                    addr,
+                    ty.bytes() * src.len() as u32,
+                    false,
+                    check_bounds,
+                )?;
+            }
+            PtxInst::RedGlobal { op, addr, src } => {
+                self.conditional_store = true;
+                self.check_maybe_global_write(
+                    (c, w),
+                    mask,
+                    addr,
+                    op.bytes() * src.len() as u32,
+                    true,
+                    check_bounds,
+                )?;
+            }
+            PtxInst::AtomGlobalCas { dst, ty, addr, .. } => {
+                self.conditional_store = true;
+                self.check_maybe_global_write((c, w), mask, addr, ty.bytes(), true, check_bounds)?;
                 self.ctas[c].warps[w].regs.fill(*dst, mask, Val::unknown(pc));
                 self.followers.same(warp, *dst, mask);
             }
@@ -4434,6 +4654,60 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn check_initialized(&self, buffer: usize, offset: usize, bytes: u32) -> Step<()> {
+        if self.unzeroed[buffer]
+            .as_ref()
+            .is_some_and(|own| !own.has(offset..offset + bytes as usize))
+        {
+            return Err(format!(
+                "reads uninitialized bytes {offset}..{} of buffer {buffer}",
+                offset + bytes as usize
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks permissions, required initialization (for reductions/atomics), and bounds (for
+    /// single-instruction predicated writes) on data-predicated global writes without crediting
+    /// coverage or initialization.
+    fn check_maybe_global_write(
+        &mut self,
+        (c, w): (usize, usize),
+        mask: u32,
+        addr: &Addr<u32>,
+        total: u32,
+        adds: bool,
+        check_bounds: bool,
+    ) -> Step<()> {
+        self.part_ways((c, w), mask, addr);
+        for lane in lanes(mask) {
+            let at = self.global_addr((c, w, lane), addr);
+            if !at.is_known() {
+                continue;
+            }
+            let place = if check_bounds {
+                self.global_place(at, total)?
+            } else {
+                let idx = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
+                if let Some(buf) = self.launch.buffers.get(idx)
+                    && !buf.writable
+                {
+                    return Err(format!("writes operand {idx}"));
+                }
+                self.launch.place(at.bits, total)
+            };
+            if let Some((buffer, offset)) = place {
+                if !self.launch.buffers[buffer].writable {
+                    return Err(format!("writes operand {buffer}"));
+                }
+                if adds {
+                    self.check_initialized(buffer, offset, total)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn global_add(&mut self, at: Val, bytes: u32) -> Step<()> {
         if let Some((buffer, offset)) = self.global_place(at, bytes)?
             && self.unzeroed[buffer].as_ref().is_some_and(|own| !own.has(offset..offset + bytes as usize))
@@ -4456,7 +4730,10 @@ impl<'a> Machine<'a> {
         let total = bytes * dst.len() as u32;
         let mut at = [None; LANES];
         let mut words = true;
-        if let Some(reach) = self.reach((c, w), mask, addr, (total, total)) {
+        if let Some(reach) = self
+            .reach((c, w), mask, addr, (total, total))
+            .filter(|reach| self.unzeroed[reach.buffer].is_none())
+        {
             self.note_move(reach.buffer, total);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
@@ -4474,7 +4751,11 @@ impl<'a> Machine<'a> {
             for lane in lanes(mask) {
                 let from = self.global_addr((c, w, lane), addr);
                 self.check_global_aligned(from, total)?;
-                at[lane] = self.global_place(from, total)?.map(|_| from.bits);
+                let place = self.global_place(from, total)?;
+                if let Some((buffer, offset)) = place {
+                    self.check_initialized(buffer, offset, total)?;
+                }
+                at[lane] = place.map(|_| from.bits);
             }
         }
         if !words || lanes(mask).all(|lane| at[lane].is_none()) {
@@ -4678,7 +4959,9 @@ impl<'a> Machine<'a> {
             None => Some(Val::known(16)),
         };
         let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
-        let reach = size.and_then(|size| self.reach((c, w), mask, src, size));
+        let reach = size
+            .and_then(|size| self.reach((c, w), mask, src, size))
+            .filter(|reach| self.unzeroed[reach.buffer].is_none());
         if let (Some(reach), Some(size)) = (&reach, size) {
             self.note_move(reach.buffer, 16);
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
@@ -4694,8 +4977,11 @@ impl<'a> Machine<'a> {
                 if !bytes.is_known() || bytes.bits > 0 {
                     self.check_global_aligned(from, 16)?;
                 }
-                if bytes.is_known() && bytes.bits > 0 {
-                    self.global_place(from, bytes.bits as u32)?;
+                if bytes.is_known()
+                    && bytes.bits > 0
+                    && let Some((buffer, offset)) = self.global_place(from, bytes.bits as u32)?
+                {
+                    self.check_initialized(buffer, offset, bytes.bits as u32)?;
                 }
             }
             let at = self.shared_addr(place, dst)?;

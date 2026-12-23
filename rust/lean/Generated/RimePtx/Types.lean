@@ -121,7 +121,7 @@ structure codegen.abi.FormalTmaExpectation where
   oob_fill : codegen.tma.TmaOobFill
 
 /-- [rime_ptx::codegen::tma::BufferDType]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1114:0-1128:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1126:0-1140:1
     Visibility: public -/
 @[rime_discriminant u8]
 inductive codegen.tma.BufferDType where
@@ -140,7 +140,7 @@ inductive codegen.tma.BufferDType where
 | F4E2M1Fn : codegen.tma.BufferDType
 
 /-- [rime_ptx::codegen::abi::FormalParamRole]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 154:0-163:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 154:0-164:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.FormalParamRole where
@@ -152,6 +152,7 @@ inductive codegen.abi.FormalParamRole where
 | ScalarU64 : codegen.abi.FormalParamRole
 | ScalarF32 : codegen.abi.FormalParamRole
 | ScalarF64 : codegen.abi.FormalParamRole
+| Scratch : Std.U8 → codegen.abi.FormalParamRole
 
 /-- [rime_ptx::codegen::tma::TmaL2Promotion]
     Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 269:0-274:1
@@ -179,7 +180,7 @@ structure codegen.tma.TmaTiledSpec where
   oob_fill : codegen.tma.TmaOobFill
 
 /-- [rime_ptx::codegen::tma::KernelParamBinding]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 898:0-907:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 898:0-908:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.tma.KernelParamBinding where
@@ -197,9 +198,31 @@ inductive codegen.tma.KernelParamBinding where
 | ScalarU64 : Std.U64 → codegen.tma.KernelParamBinding
 | ScalarF32Bits : Std.U32 → codegen.tma.KernelParamBinding
 | ScalarF64Bits : Std.U64 → codegen.tma.KernelParamBinding
+| Scratch : Std.U8 → codegen.tma.KernelParamBinding
+
+/-- [rime_ptx::codegen::abi::ScratchFactor]
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 201:0-208:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.abi.ScratchFactor where
+| One : codegen.abi.ScratchFactor
+| Fixed : Std.U64 → codegen.abi.ScratchFactor
+| ArgDim : Std.U8 → Std.U8 → codegen.abi.ScratchFactor
+| CeilDivArgDim : Std.U8 → Std.U8 → Std.U32 → codegen.abi.ScratchFactor
+| RetDim : Std.U8 → Std.U8 → codegen.abi.ScratchFactor
+| GridDim : Std.U8 → codegen.abi.ScratchFactor
+
+/-- [rime_ptx::codegen::abi::FormalScratchSpec]
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 212:0-223:1
+    Visibility: public -/
+structure codegen.abi.FormalScratchSpec where
+  min_align : Std.U32
+  size_factors : Array codegen.abi.ScratchFactor 4#usize
+  needs_initialized : Bool
+  writes_output : Bool
 
 /-- [rime_ptx::codegen::abi::DimConstraint]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 198:0-226:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 332:0-360:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.DimConstraint where
@@ -239,7 +262,7 @@ inductive codegen.abi.DimConstraint where
   codegen.abi.DimConstraint
 
 /-- [rime_ptx::codegen::abi::FormalBufferSpec]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 230:0-237:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 364:0-371:1
     Visibility: public -/
 structure codegen.abi.FormalBufferSpec where
   dtype_mask : Std.U16
@@ -248,7 +271,7 @@ structure codegen.abi.FormalBufferSpec where
   same_dtype_as_arg : Option Std.U8
 
 /-- [rime_ptx::codegen::abi::ScalarParamRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 241:0-250:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 375:0-384:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.ScalarParamRule where
@@ -264,7 +287,7 @@ inductive codegen.abi.ScalarParamRule where
 | Fixed : Std.U32 → codegen.abi.ScalarParamRule
 
 /-- [rime_ptx::codegen::abi::GridDimRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 254:0-261:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 388:0-395:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.GridDimRule where
@@ -286,7 +309,7 @@ inductive codegen.abi.GridDimRule where
   codegen.abi.GridDimRule
 
 /-- [rime_ptx::codegen::abi::AliasRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 265:0-269:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 399:0-403:1
     Visibility: public -/
 structure codegen.abi.AliasRule where
   arg_index : Std.U8
@@ -294,14 +317,15 @@ structure codegen.abi.AliasRule where
   required : Bool
 
 /-- [rime_ptx::codegen::abi::BufferStarts]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 274:0-277:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 408:0-412:1
     Visibility: public -/
 structure codegen.abi.BufferStarts where
   args : alloc.vec.Vec Std.U8
   rets : alloc.vec.Vec Std.U8
+  scratches : alloc.vec.Vec Std.U8
 
 /-- [rime_ptx::codegen::abi::FormalKernelAbi]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 281:0-298:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 416:0-434:1
     Visibility: public -/
 structure codegen.abi.FormalKernelAbi where
   param_roles : alloc.vec.Vec codegen.abi.FormalParamRole
@@ -309,6 +333,7 @@ structure codegen.abi.FormalKernelAbi where
   tma_expectations : alloc.vec.Vec codegen.abi.FormalTmaExpectation
   arg_specs : alloc.vec.Vec codegen.abi.FormalBufferSpec
   ret_specs : alloc.vec.Vec codegen.abi.FormalBufferSpec
+  scratch_specs : alloc.vec.Vec codegen.abi.FormalScratchSpec
   allowed_aliases : alloc.vec.Vec codegen.abi.AliasRule
   zeroed_ret_indices : alloc.vec.Vec Std.U8
   required_block : Array Std.U32 3#usize
@@ -320,7 +345,7 @@ structure codegen.abi.FormalKernelAbi where
   ptx_blake3 : Array Std.U8 32#usize
 
 /-- [rime_ptx::codegen::abi::BufferRef]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1319:0-1322:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1655:0-1658:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.BufferRef where
@@ -350,7 +375,7 @@ inductive codegen.tma.TmaSpecError where
 | ArithmeticOverflow : codegen.tma.TmaSpecError
 
 /-- [rime_ptx::codegen::abi::AbiError]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1327:0-1356:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1663:0-1692:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.AbiError where
@@ -415,14 +440,14 @@ inductive codegen.abi.AbiError where
   codegen.abi.AbiError
 
 /-- [rime_ptx::codegen::abi::CertifiedLaunch]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1367:0-1370:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1703:0-1706:1
     Visibility: public -/
 structure codegen.abi.CertifiedLaunch where
   grid : Array Std.U32 3#usize
   bindings : alloc.vec.Vec codegen.tma.KernelParamBinding
 
 /-- [rime_ptx::codegen::tma::BufferContract]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1207:0-1211:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1219:0-1223:1
     Visibility: public -/
 structure codegen.tma.BufferContract where
   dtype : codegen.tma.BufferDType
@@ -831,7 +856,7 @@ structure codegen.legalize.LegalizedIsaPlan where
   cta_group_size : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 75:0-82:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 81:0-88:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -840,7 +865,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 86:0-90:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 92:0-96:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where
@@ -985,7 +1010,7 @@ structure codegen.recurrence.plan.StagedStepSmemLayout where
   total_bytes : Std.U32
 
 /-- [rime_ptx::codegen::reduction::ReductionKind]
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 29:0-40:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 31:0-42:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.reduction.ReductionKind where
@@ -996,7 +1021,7 @@ inductive codegen.reduction.ReductionKind where
 | RowMax : codegen.reduction.ReductionKind
 
 /-- [rime_ptx::codegen::reduction::ReductionIoDType]
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 56:0-60:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 58:0-62:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.reduction.ReductionIoDType where
@@ -1005,7 +1030,7 @@ inductive codegen.reduction.ReductionIoDType where
 | F16 : codegen.reduction.ReductionIoDType
 
 /-- [rime_ptx::codegen::reduction::ReductionEpilogue]
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 89:0-96:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 91:0-98:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.reduction.ReductionEpilogue where
@@ -1014,7 +1039,7 @@ inductive codegen.reduction.ReductionEpilogue where
 | RowQuantizeFp8E4M3 : codegen.reduction.ReductionEpilogue
 
 /-- [rime_ptx::codegen::reduction::ReductionSpec]
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 100:0-112:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 102:0-114:1
     Visibility: public -/
 structure codegen.reduction.ReductionSpec where
   target_sm : rime_facts.TargetSm
@@ -1030,7 +1055,7 @@ structure codegen.reduction.ReductionSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::reduction::ReductionSpecError]
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 116:0-125:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 118:0-127:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.reduction.ReductionSpecError where
@@ -1046,7 +1071,7 @@ inductive codegen.reduction.ReductionSpecError where
   codegen.reduction.ReductionSpecError
 
 /-- [rime_ptx::codegen::reduction::ReductionLayout]
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 129:0-134:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 131:0-136:1
     Visibility: public -/
 structure codegen.reduction.ReductionLayout where
   threads_per_block : Std.U32

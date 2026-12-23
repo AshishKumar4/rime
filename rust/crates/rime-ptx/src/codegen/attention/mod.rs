@@ -640,7 +640,7 @@ fn build_attention_formal_abi(
     scalar_rules,
     tma_expectations,
     arg_specs,
-    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads_per_block, 1, 1],
+    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads_per_block, 1, 1],
     required_cluster,
     grid_rules,
     smem_bytes,

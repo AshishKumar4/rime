@@ -1333,12 +1333,14 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert!(compiled.tma_descriptors.is_empty());
-        assert_eq!(compiled.arg_bindings.len(), 5);
-        assert_eq!(compiled.arg_bindings[2], KernelArgBinding::ScalarU32(32));
-        assert_eq!(compiled.arg_bindings[3], KernelArgBinding::ScalarU32(1024));
+        assert_eq!(compiled.launches.len(), 1);
+        let compiled_launch = &compiled.launches[0];
+        assert!(compiled_launch.tma_descriptors.is_empty());
+        assert_eq!(compiled_launch.arg_bindings.len(), 5);
+        assert_eq!(compiled_launch.arg_bindings[2], KernelArgBinding::ScalarU32(32));
+        assert_eq!(compiled_launch.arg_bindings[3], KernelArgBinding::ScalarU32(1024));
         assert_eq!(
-            compiled.arg_bindings[4],
+            compiled_launch.arg_bindings[4],
             KernelArgBinding::ScalarF32Bits(scale.to_bits())
         );
 
@@ -1365,7 +1367,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(sum_compiled.grid_dims, [16, 1, 1]);
+        assert_eq!(sum_compiled.launches.len(), 1);
+        assert_eq!(sum_compiled.launches[0].grid_dims, [16, 1, 1]);
 
         // Tampered non-zero scalar on RowSum plan is rejected on decode/compile.
         let mut bad_sum_plan = sum_plan.backend_config;
@@ -1421,9 +1424,10 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(rms_compiled.block_dims, [256, 1, 1]);
+        assert_eq!(rms_compiled.launches.len(), 1);
+        assert_eq!(rms_compiled.launches[0].block_dims, [256, 1, 1]);
         assert_eq!(
-            rms_compiled.arg_bindings.last(),
+            rms_compiled.launches[0].arg_bindings.last(),
             Some(&KernelArgBinding::ScalarF32Bits((1e-5f32).to_bits()))
         );
 
@@ -1509,17 +1513,19 @@ mod tests {
                 scratch_dir: None,
             })
             .unwrap();
-            assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(ref s) if !s.is_empty()));
+            assert_eq!(compiled.launches.len(), 1);
+            let launch = &compiled.launches[0];
+            assert!(matches!(launch.payload, CompiledKernelPayload::Ptx(ref s) if !s.is_empty()));
             let expected_scale_log2e = (f64::from(scale) * std::f64::consts::LOG2_E) as f32;
             assert_eq!(
-                compiled.arg_bindings.last(),
+                launch.arg_bindings.last(),
                 Some(&KernelArgBinding::ScalarF32Bits(
                     expected_scale_log2e.to_bits()
                 ))
             );
             if expect_tma {
-                assert_eq!(compiled.tma_descriptors.len(), 3);
-                for (i, td) in compiled.tma_descriptors.iter().enumerate() {
+                assert_eq!(launch.tma_descriptors.len(), 3);
+                for (i, td) in launch.tma_descriptors.iter().enumerate() {
                     assert!(!td.is_result && td.buffer_index == i as u32);
                     assert_eq!(td.rank, 3);
                     assert_eq!(td.element_byte_width, 2);
@@ -1527,7 +1533,7 @@ mod tests {
                     assert_eq!(&td.global_strides[..2], &[128, 32_768]);
                 }
             } else {
-                assert!(compiled.tma_descriptors.is_empty());
+                assert!(launch.tma_descriptors.is_empty());
             }
             // Wire roundtrip of CompileKernelResponse preserves TMA descriptors byte-exact.
             let wire = compiled.encode().unwrap();
@@ -1591,7 +1597,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(bwd_compiled.tma_descriptors.len(), 4);
+        assert_eq!(bwd_compiled.launches.len(), 1);
+        assert_eq!(bwd_compiled.launches[0].tma_descriptors.len(), 4);
         // Omitting the required dQ alias at compile time must be rejected.
         assert!(compile_kernel(&CompileKernelRequest {
             backend_config: bwd_plan.backend_config,
@@ -1665,8 +1672,9 @@ mod tests {
                     scratch_dir: None,
                 })
                 .unwrap();
-                assert_eq!(compiled.tma_descriptors.len(), if expect_tma { 2 } else { 0 });
-                assert!(compiled
+                assert_eq!(compiled.launches.len(), 1);
+                assert_eq!(compiled.launches[0].tma_descriptors.len(), if expect_tma { 2 } else { 0 });
+                assert!(compiled.launches[0]
                     .arg_bindings
                     .contains(&KernelArgBinding::ScalarU32(4)));
                 let wire = compiled.encode().unwrap();
@@ -1774,7 +1782,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(b300_compiled.tma_descriptors.len(), 3);
+        assert_eq!(b300_compiled.launches.len(), 1);
+        assert_eq!(b300_compiled.launches[0].tma_descriptors.len(), 3);
 
         // 2. Zero manual tile/swizzle attrs on A100 derives SwizzleMode::None (no TMA).
         let mut a100_req = b300_req.clone();
@@ -1803,7 +1812,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert!(a100_compiled.tma_descriptors.is_empty());
+        assert_eq!(a100_compiled.launches.len(), 1);
+        assert!(a100_compiled.launches[0].tma_descriptors.is_empty());
 
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
         //    instead of failing on default 2-stage 64x64 SMEM.
@@ -1848,7 +1858,7 @@ mod tests {
         .unwrap();
         // Tighten opt-in SMEM strictly below the full-budget plan's SMEM so the auto-planner
         // must step down (e.g. smaller block_kv or stages=1) and still succeed.
-        let tighter_limit = full_compiled.shared_memory_bytes - 4096;
+        let tighter_limit = full_compiled.launches[0].shared_memory_bytes - 4096;
         let h100_tight = target(9, 0, true, tighter_limit, 6);
         let mut tight_req = h100_full;
         tight_req.target = h100_tight;
@@ -1865,8 +1875,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert!(tight_compiled.shared_memory_bytes <= tighter_limit);
-        assert!(tight_compiled.shared_memory_bytes < full_compiled.shared_memory_bytes);
+        assert!(tight_compiled.launches[0].shared_memory_bytes <= tighter_limit);
+        assert!(tight_compiled.launches[0].shared_memory_bytes < full_compiled.launches[0].shared_memory_bytes);
 
         // 4. High-batch GQA backward (`B=1024, Hq=64, Hkv=8` => `BH_q=65536, BH_kv=8192`) must
         //    succeed with `grid.y = 8192 <= 65535` instead of failing on `BH_q > 65535`.
@@ -1914,7 +1924,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(big_bwd_compiled.grid_dims[1], 8_192);
+        assert_eq!(big_bwd_compiled.launches[0].grid_dims[1], 8_192);
 
         // 5. Clustered H100 forward (`cluster_ctas=2`, NO manual tile attrs) derives `64x64, stages=2`.
         let cl_ops = |laid: bool| {
@@ -1967,7 +1977,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(h100_cl_compiled.cluster_dims, [2, 1, 1]);
+        assert_eq!(h100_cl_compiled.launches[0].cluster_dims, [2, 1, 1]);
 
         // 6. B300 2-CTA `256x64, D=256` under `131_072 B` opt-in SMEM without explicit `stages`
         //    steps down from 2 stages (`148_480 B`) to 1 stage (`115_712 B <= 131_072 B`).
@@ -2021,8 +2031,8 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(b300_2cta_compiled.cluster_dims, [2, 1, 1]);
-        assert!(b300_2cta_compiled.shared_memory_bytes <= 131_072);
+        assert_eq!(b300_2cta_compiled.launches[0].cluster_dims, [2, 1, 1]);
+        assert!(b300_2cta_compiled.launches[0].shared_memory_bytes <= 131_072);
     }
 
     #[test]
@@ -2081,7 +2091,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(b300_compiled.tma_descriptors.len(), 2);
+        assert_eq!(b300_compiled.launches[0].tma_descriptors.len(), 2);
 
         // 2. Legal non-power-of-two chunk C=96 (SM103a inter_chunk_state 64x64x96, 50,176 B)
         // succeeds for both result-derived omitted chunk_size and explicit chunk_size=96.
@@ -2134,8 +2144,8 @@ mod tests {
                 scratch_dir: None,
             })
             .unwrap();
-            assert_eq!(c96_compiled.tma_descriptors.len(), 2);
-            assert_eq!(c96_compiled.shared_memory_bytes, 50_176);
+            assert_eq!(c96_compiled.launches[0].tma_descriptors.len(), 2);
+            assert_eq!(c96_compiled.launches[0].shared_memory_bytes, 50_176);
         }
 
         // 3. A100 non-TMA auto-derives SwizzleMode::None cleanly.

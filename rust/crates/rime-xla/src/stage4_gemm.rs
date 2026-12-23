@@ -1864,7 +1864,6 @@ pub fn compile_stage4_gemm_kernel(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::wire::CompileKernelResponse;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
@@ -1917,7 +1916,7 @@ mod tests {
         results: Vec<TensorDesc>,
         attrs: Vec<(String, AttrValue)>,
         has_inplace_accumulator: bool,
-    ) -> (RegionPlanResponse, CompileKernelResponse) {
+    ) -> (RegionPlanResponse, crate::wire::KernelLaunchSpec) {
         let plan_req = RegionPlanRequest {
             composite_name: composite.into(),
             composite_version: 1,
@@ -1946,7 +1945,7 @@ mod tests {
                 t
             })
             .collect();
-        let compiled = compile_kernel(&CompileKernelRequest {
+        let mut compiled = compile_kernel(&CompileKernelRequest {
             target: tgt,
             backend_config: plan.backend_config.clone(),
             operands: comp_operands,
@@ -1956,7 +1955,8 @@ mod tests {
             scratch_dir: None,
         })
         .expect("compile_kernel");
-        (plan, compiled)
+        assert_eq!(compiled.launches.len(), 1);
+        (plan, compiled.launches.remove(0))
     }
 
     #[test]
