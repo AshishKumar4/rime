@@ -15,6 +15,8 @@
 //! What multiplies the stage does not see a difference, so it is the same code for either way of loading.
 
 use crate::codegen::gemm::epilogue::TileRowSource;
+use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Read, Role};
+use crate::codegen::hooks::emit::defect;
 use crate::codegen::gemm::plan::{GemmLaunchPlan, raw_operand_bytes};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
@@ -67,13 +69,49 @@ pub(crate) struct GlobalRows<'a> {
 pub(crate) struct StagedRows<'a> {
     pub(crate) from: GlobalRows<'a>,
     pub(crate) rows: u32,
+    /// Bytes of a row as it lies in global memory, which its raw slot keeps.
     pub(crate) row_bytes: u32,
+    /// Bytes of a row as it lies in the stage, of the product's type.
+    pub(crate) placed_bytes: u32,
     /// Offset of the operand in the stage.
     pub(crate) at: u32,
     /// Offset of its raw slot in the stage.
     pub(crate) raw: u32,
     /// Keeps the labels of a kernel's operands apart.
     pub(crate) tag: &'a str,
+    /// Its element program, where threads read it through one, and along which coordinate its rows go.
+    pub(crate) read: Option<StagedRead<'a>>,
+    pub(crate) along: Along,
+}
+
+/// An operand staged through its element program (`gemm::hooked::Read`): the type its rows lie as, the
+/// program, the register with the rows its sides span (A's, or W's N), its group's where grouped, and along
+/// which of the operand's coordinates a staged row's elements go.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StagedRead<'a> {
+    pub(crate) stored: MmaDType,
+    pub(crate) hooked: Hooked<'a>,
+    pub(crate) rows: &'a str,
+    pub(crate) group: Option<&'a str>,
+    /// Whether the program computes as the request's `accurate` asks (`hooks::emit::Site::accurate`).
+    pub(crate) accurate: bool,
+}
+
+/// Along which coordinate a staged row's elements go: K, the row being one of the operand's own; or a B's N
+/// (its `up` half's where gated), the row being one of K.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Along {
+    K,
+    N { up: bool },
+}
+
+/// The registers a stage's elements take their place in the operand from: the step (of `tile_k` along K),
+/// the tile's first column of B, and how far on a gated B's other half is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Coords<'a> {
+    pub(crate) step: &'a str,
+    pub(crate) b_col: &'a str,
+    pub(crate) half: &'a str,
 }
 
 /// How rows lie in a stage.
@@ -106,6 +144,36 @@ fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
         PtxRegDecl::bank(PtxType::U64, "%rd_sg_base", 4),
     ]);
     kernels
+}
+
+/// The registers staging through element programs uses beside staging's own: a row's place in the operand
+/// and whether it holds one, an element's coordinate along its row and whether it lies within the operand,
+/// the strides and first bytes of the operand being fetched, the raw words a placed column is made from, the
+/// elements of one column widened to FP32, and halves for the conversions.
+fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDecl> {
+    kernels.extend([
+        PtxRegDecl::named(PtxType::Pred, &["%p_sg_rin", "%p_sg_kin"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_sg_rrow", "%r_sg_k0", "%r_sg_kc", "%r_sg_klast", "%r_sg_rlast", "%r_sg_rstride", "%r_sg_rfirst"],
+        ),
+        PtxRegDecl::bank(PtxType::B32, "%r_sg_rw", words + 1),
+        PtxRegDecl::bank(PtxType::B32, "%r_sg_ro", words),
+        PtxRegDecl::bank(PtxType::F32, "%f_sg_e", 16),
+        PtxRegDecl::bank(PtxType::B16, "%rs_sg_h", 2),
+        PtxRegDecl::named(PtxType::B32, &["%b_sg_pair"]),
+    ]);
+    kernels
+}
+
+/// Bytes of one element of `dtype`, which an operand read through a program is of (`hooked::Read::fits`).
+fn element_bytes(dtype: MmaDType) -> u32 {
+    dtype.checked_tile_bytes(1).unwrap_or(1)
+}
+
+/// Raw words of `stored` elements one placed column of 16 bytes of `placed` ones is made from.
+fn read_words(stored: MmaDType, placed: MmaDType) -> u32 {
+    16 / element_bytes(placed) * element_bytes(stored) / 4
 }
 
 /// The address `offset` bytes from that in `register`.
@@ -319,6 +387,128 @@ impl StagedRows<'_> {
         self.emit_row_done(body);
     }
 
+    /// As [`emit_settle`](Self::emit_settle), for rows read through their program (`read`): each placed column of
+    /// 16 bytes of `placed` elements is made from the raw words of its `read.stored` ones, each widened to FP32,
+    /// run through the program at its place in the operand and narrowed to `placed`. An element past K, or of a
+    /// row or column the operand does not have, is zero, whatever the program makes of it; its coordinates are
+    /// clamped within the operand, so the program's sides are read where they lie. `k` holds K.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_settle_read(
+        &self,
+        body: &mut Vec<String>,
+        stage: &str,
+        thread: &str,
+        place: Place,
+        read: StagedRead<'_>,
+        placed: MmaDType,
+        coords: Coords<'_>,
+        k: &str,
+    ) {
+        let (stored_bytes, placed_bytes) = (element_bytes(read.stored), element_bytes(placed));
+        let elements = 16 / placed_bytes;
+        let words = read_words(read.stored, placed);
+        body.push(format!("sub.u32 %r_sg_klast, {k}, 1;"));
+        body.push(format!("sub.u32 %r_sg_rlast, {}, 1;", read.rows));
+        // Each element's coordinate along its row starts at the tile's first: K's at the step, N's at the column.
+        match self.along {
+            Along::K => body.push(format!("mul.lo.u32 %r_sg_k0, {}, {};", coords.step, self.placed_bytes / placed_bytes)),
+            Along::N { up: false } => body.push(format!("mov.u32 %r_sg_k0, {};", coords.b_col)),
+            Along::N { up: true } => body.push(format!("add.u32 %r_sg_k0, {}, {};", coords.b_col, coords.half)),
+        }
+        self.emit_each_row(body, stage, thread);
+        body.push("mov.b32 %r_sg_rw0, %r_sg_w0;".into());
+        self.emit_row_place(body, coords.step, k);
+        let element_row = match self.along {
+            Along::K => Element {
+                row: "%r_sg_rrow",
+                col: "%r_sg_kc",
+                stored: "%r_sg_rrow",
+                group: read.group,
+                rows: read.rows,
+                cols: k,
+            },
+            Along::N { .. } => Element {
+                row: "%r_sg_kc",
+                col: "%r_sg_rrow",
+                stored: "%r_sg_kc",
+                group: read.group,
+                rows: read.rows,
+                cols: k,
+            },
+        };
+        let last = match self.along {
+            Along::K => "%r_sg_klast",
+            Along::N { .. } => "%r_sg_rlast",
+        };
+        for atom in 0..self.placed_bytes / place.atom_bytes {
+            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
+            let offset = self.at + atom * place.rows * place.atom_bytes;
+            if offset > 0 {
+                body.push(format!("add.u32 %r_sg_place, %r_sg_place, {offset};"));
+            }
+            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+            for column in (0..place.atom_bytes).step_by(16) {
+                let first = (atom * place.atom_bytes + column) / placed_bytes;
+                for w in 1..=words {
+                    let from = self.raw + first * stored_bytes + 4 * w;
+                    body.push(format!("ld.shared.b32 %r_sg_rw{w}, {};", at("%r_sg_slot", from)));
+                }
+                for w in 0..words {
+                    body.push(format!("shf.r.clamp.b32 %r_sg_ro{w}, %r_sg_rw{w}, %r_sg_rw{}, %r_sg_bits;", w + 1));
+                }
+                for e in 0..elements {
+                    body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {};", first + e));
+                    let limit = if self.along == Along::K { k } else { read.rows };
+                    body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {limit};"));
+                    body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
+                    body.push(format!("min.u32 %r_sg_kc, %r_sg_kc, {last};"));
+                    let lane = format!("%f_sg_e{e}");
+                    emit_widen(body, read.stored, e * stored_bytes, &lane);
+                    let made = read.hooked.element(body, &[lane.as_str()], element_row, read.accurate);
+                    body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
+                }
+                emit_narrow(body, placed, elements);
+                let to = if column == 0 {
+                    "%r_sg_place"
+                } else {
+                    body.push(format!("xor.b32 %r_sg_col, %r_sg_place, {column};"));
+                    "%r_sg_col"
+                };
+                body.push(format!("st.shared.v4.b32 [{to}], {{%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3}};"));
+                body.push(format!("mov.b32 %r_sg_rw0, %r_sg_rw{words};"));
+            }
+        }
+        self.emit_row_done(body);
+    }
+
+    /// The place of row `%r_sg_row` in the operand, clamped within it, in `%r_sg_rrow`, and whether the operand
+    /// has it in `%p_sg_rin`: one of its own rows (`Along::K`), as it was fetched; or of K at step `step`.
+    fn emit_row_place(&self, body: &mut Vec<String>, step: &str, k: &str) {
+        match (self.along, self.from.rows) {
+            (Along::N { .. }, _) => {
+                body.push(format!("mad.lo.u32 %r_sg_rrow, {step}, {}, %r_sg_row;", self.rows));
+                body.push(format!("setp.lt.u32 %p_sg_rin, %r_sg_rrow, {k};"));
+                body.push("min.u32 %r_sg_rrow, %r_sg_rrow, %r_sg_klast;".into());
+            }
+            (Along::K, TileRowSource::Gathered { base_row, row_lim, gather_ptr, m_src }) => {
+                // The row a gathered row is of, as the fetching lane read it: none past the tile's own.
+                body.push(format!("add.u32 %r_sg_rrow, {base_row}, %r_sg_row;"));
+                body.push(format!("setp.lt.u32 %p_sg_rin, %r_sg_rrow, {row_lim};"));
+                body.push("mul.wide.u32 %rd_sg_off, %r_sg_rrow, 4;".into());
+                body.push(format!("add.u64 %rd_sg_off, {gather_ptr}, %rd_sg_off;"));
+                body.push("mov.u32 %r_sg_rrow, 0xFFFFFFFF;".into());
+                body.push("@%p_sg_rin ld.global.u32 %r_sg_rrow, [%rd_sg_off];".into());
+                body.push(format!("setp.lt.u32 %p_sg_rin, %r_sg_rrow, {m_src};"));
+                body.push("min.u32 %r_sg_rrow, %r_sg_rrow, %r_sg_rlast;".into());
+            }
+            (Along::K, _) => {
+                self.emit_which_row(body, 0);
+                body.push("mov.u32 %r_sg_rrow, %r_sg_src;".into());
+                body.push("mov.pred %p_sg_rin, %p_sg_in;".into());
+            }
+        }
+    }
+
     /// As [`emit_settle`](Self::emit_settle), for an operand whose columns the tensor cores read as rows: element
     /// `(row, column)` goes to row `column` of `place`.
     pub(crate) fn emit_transpose(
@@ -362,6 +552,98 @@ impl StagedRows<'_> {
         body.push(format!("setp.lt.u32 %p_sg_ok, %r_sg_left, {};", self.row_bytes));
         body.push(format!("@%p_sg_ok bra L_WORD_{tag};"));
         self.emit_row_done(body);
+    }
+}
+
+/// A GEMM's operands read through programs (`hooked::Hooks`), as staging reads them: A's sides spanning the rows
+/// in `rows.0`, B's those in `rows.1`, each by the group in `group` where grouped, computing as `accurate` asks.
+pub(crate) fn staged_reads<'a>(
+    hooks: Hooks<'a>,
+    rows: (&'a str, &'a str),
+    group: Option<&'a str>,
+    accurate: bool,
+) -> (Option<StagedRead<'a>>, Option<StagedRead<'a>>) {
+    let staged = |read: Option<Read<'a>>, role: Role, rows: &'a str| {
+        read.map(|read| StagedRead {
+            stored: read.stored,
+            hooked: Hooked::of(read.program, role),
+            rows,
+            group,
+            accurate,
+        })
+    };
+    (staged(hooks.a, Role::A, rows.0), staged(hooks.b, Role::B, rows.1))
+}
+
+/// The element of `stored` at byte `offset` of the raw words `%r_sg_ro*`, widened to FP32 in `dst`.
+fn emit_widen(body: &mut Vec<String>, stored: MmaDType, offset: u32, dst: &str) {
+    let word = format!("%r_sg_ro{}", offset / 4);
+    let shift = 8 * (offset % 4);
+    match stored {
+        MmaDType::Tf32 => body.push(format!("mov.b32 {dst}, {word};")),
+        MmaDType::Bf16 => {
+            if shift == 0 {
+                body.push(format!("shl.b32 %r_sg_tmp, {word}, 16;"));
+            } else {
+                body.push(format!("and.b32 %r_sg_tmp, {word}, 0xFFFF0000;"));
+            }
+            body.push(format!("mov.b32 {dst}, %r_sg_tmp;"));
+        }
+        MmaDType::F16 => {
+            body.push(format!("shr.u32 %r_sg_tmp, {word}, {shift};"));
+            body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
+            body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
+        }
+        MmaDType::F8E4M3 => {
+            // The byte as the low half of a pair, widened to F16 and then to F32.
+            body.push(format!("shr.u32 %r_sg_tmp, {word}, {shift};"));
+            body.push("and.b32 %r_sg_tmp, %r_sg_tmp, 255;".into());
+            body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
+            body.push("cvt.rn.f16x2.e4m3x2 %b_sg_pair, %rs_sg_h0;".into());
+            body.push("mov.b32 {%rs_sg_h0, %rs_sg_h1}, %b_sg_pair;".into());
+            body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
+        }
+        MmaDType::F8E5M2 => {
+            // An E5M2 code is an F16's upper byte.
+            body.push(format!("shr.u32 %r_sg_tmp, {word}, {shift};"));
+            body.push("and.b32 %r_sg_tmp, %r_sg_tmp, 255;".into());
+            body.push("shl.b32 %r_sg_tmp, %r_sg_tmp, 8;".into());
+            body.push("cvt.u16.u32 %rs_sg_h0, %r_sg_tmp;".into());
+            body.push(format!("cvt.f32.f16 {dst}, %rs_sg_h0;"));
+        }
+        MmaDType::NvFp4 | MmaDType::MxFp4 => {
+            defect(body, "a GEMM operand read through a program lies as packed FP4 elements");
+        }
+    }
+}
+
+/// The `elements` FP32 elements `%f_sg_e*` narrowed to `placed`, as the four words `%r_sg_o*` of a column.
+fn emit_narrow(body: &mut Vec<String>, placed: MmaDType, elements: u32) {
+    let e = |i: u32| format!("%f_sg_e{i}");
+    match placed {
+        // The FP32 value whole: the tensor cores read a TF32 operand's leading bits of it, as they read one TMA loads.
+        MmaDType::Tf32 => {
+            for j in 0..elements {
+                body.push(format!("mov.b32 %r_sg_o{j}, {};", e(j)));
+            }
+        }
+        MmaDType::Bf16 | MmaDType::F16 => {
+            let pair = if placed == MmaDType::Bf16 { "bf16x2" } else { "f16x2" };
+            for j in 0..elements / 2 {
+                body.push(format!("cvt.rn.{pair}.f32 %r_sg_o{j}, {}, {};", e(2 * j + 1), e(2 * j)));
+            }
+        }
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 => {
+            let pair = if placed == MmaDType::F8E4M3 { "e4m3x2" } else { "e5m2x2" };
+            for j in 0..elements / 4 {
+                body.push(format!("cvt.rn.satfinite.{pair}.f32 %rs_sg_h0, {}, {};", e(4 * j + 1), e(4 * j)));
+                body.push(format!("cvt.rn.satfinite.{pair}.f32 %rs_sg_h1, {}, {};", e(4 * j + 3), e(4 * j + 2)));
+                body.push(format!("mov.b32 %r_sg_o{j}, {{%rs_sg_h0, %rs_sg_h1}};"));
+            }
+        }
+        MmaDType::NvFp4 | MmaDType::MxFp4 => {
+            defect(body, "a GEMM operand read through a program multiplies packed FP4 elements");
+        }
     }
 }
 
@@ -423,7 +705,7 @@ impl<'a> Staging<'a> {
         if !plan.uses_tma {
             for (&(base_row, row_lim, rows, at), (base, tag)) in operands.iter().zip(BASES) {
                 let source = TileRowSource::Direct { base_row, row_lim };
-                staging.add_k_minor(base, source, rows, at, plan.swizzle, tag);
+                staging.add_k_minor(base, source, rows, at, plan.swizzle, tag, None);
             }
         }
         staging
@@ -496,16 +778,43 @@ impl<'a> Staging<'a> {
 
     /// The kernel's registers, and those of staging if anything is staged.
     pub(crate) fn with_registers(&self, kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
-        if self.is_empty() { kernels } else { with_staging_registers(kernels) }
+        if self.is_empty() {
+            return kernels;
+        }
+        let words = self.operands.iter().filter_map(|(rows, _)| rows.read).map(|read| read_words(read.stored, self.dtype)).max();
+        match words {
+            Some(words) => with_read_registers(with_staging_registers(kernels), words),
+            None => with_staging_registers(kernels),
+        }
     }
 
-    fn add(&mut self, from: GlobalRows<'a>, rows: u32, inner: u32, at: u32, settle: Settle, tag: &'a str) {
-        let row_bytes = self.dtype.checked_tile_bytes(inner).unwrap_or(0);
-        self.operands.push((StagedRows { from, rows, row_bytes, at, raw: self.raw, tag }, settle));
-        self.raw += raw_operand_bytes(self.dtype, rows, inner).unwrap_or(0);
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        from: GlobalRows<'a>,
+        rows: u32,
+        inner: u32,
+        at: u32,
+        settle: Settle,
+        tag: &'a str,
+        (read, along): (Option<StagedRead<'a>>, Along),
+    ) {
+        // Rows read through a program lie in their raw slot as their own type (`plan::GemmReads`).
+        let from = match read {
+            Some(_) => GlobalRows { stride: "%r_sg_rstride", first: "%r_sg_rfirst", ..from },
+            None => from,
+        };
+        let stored = read.map_or(self.dtype, |read| read.stored);
+        let row_bytes = stored.checked_tile_bytes(inner).unwrap_or(0);
+        let placed_bytes = self.dtype.checked_tile_bytes(inner).unwrap_or(0);
+        let staged = StagedRows { from, rows, row_bytes, placed_bytes, at, raw: self.raw, tag, read, along };
+        self.operands.push((staged, settle));
+        self.raw += raw_operand_bytes(stored, rows, inner).unwrap_or(0);
     }
 
-    /// Adds an operand that lies K-minor, `rows` of it from address `base`, to go to byte `at` of a stage.
+    /// Adds an operand that lies K-minor, `rows` of it from address `base`, to go to byte `at` of a stage, read
+    /// through its program where `read` gives one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_k_minor(
         &mut self,
         base: &'a str,
@@ -514,14 +823,17 @@ impl<'a> Staging<'a> {
         at: u32,
         swizzle: SwizzleMode,
         tag: &'a str,
+        read: Option<StagedRead<'a>>,
     ) {
         let from = GlobalRows { base, stride: "%r_sg_kstride", first: "%r_sg_kfirst", rows: source };
         let atom_bytes = stage_atom_bytes(self.dtype, swizzle, self.tile_k);
-        self.add(from, rows, self.tile_k, at, Settle::Rows(Place { rows, atom_bytes, swizzle }), tag);
+        let settle = Settle::Rows(Place { rows, atom_bytes, swizzle });
+        self.add(from, rows, self.tile_k, at, settle, tag, (read, Along::K));
     }
 
     /// Adds a B that lies N-minor, `columns` of it, in halves where `gated`. It goes to byte `at` of a stage with
     /// swizzle `n_minor`, or K-minor with `k_minor` where the tensor cores cannot read it as it is.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_n_minor(
         &mut self,
         base: &'a str,
@@ -530,6 +842,7 @@ impl<'a> Staging<'a> {
         at: u32,
         n_minor: Option<SwizzleMode>,
         k_minor: SwizzleMode,
+        read: Option<StagedRead<'a>>,
     ) {
         let halves: &[(&'a str, &'a str)] = if gated {
             &[("%r_sg_nfirst", "NB"), ("%r_sg_nfirst_u", "NBU")]
@@ -550,7 +863,7 @@ impl<'a> Staging<'a> {
                 let place = Place { rows: columns, atom_bytes, swizzle: k_minor };
                 (at + i as u32 * width * atom_bytes, Settle::Transposed(place))
             };
-            self.add(from, self.tile_k, width, at, settle, tag);
+            self.add(from, self.tile_k, width, at, settle, tag, (read, Along::N { up: i == 1 }));
         }
     }
 
@@ -594,6 +907,25 @@ impl<'a> Staging<'a> {
             body.push(format!("mad.lo.u32 %r_sg_nfirst_u, {half}, {}, %r_sg_nfirst;", self.elem_bytes()));
         }
         for (rows, _) in &self.operands {
+            if let Some(read) = rows.read {
+                // Strides and first bytes of rows lying as their own type, for this operand alone.
+                let bytes = element_bytes(read.stored);
+                match rows.along {
+                    Along::K => {
+                        body.push(format!("mul.lo.u32 %r_sg_rstride, {}, {bytes};", self.k));
+                        body.push(format!("mul.lo.u32 %r_sg_rfirst, {step}, {};", self.tile_k * bytes));
+                    }
+                    Along::N { up } => {
+                        body.push(format!("mul.lo.u32 %r_sg_rstride, {}, {bytes};", self.n.unwrap_or(self.k)));
+                        if up {
+                            body.push(format!("add.u32 %r_sg_rfirst, {b_col}, {half};"));
+                            body.push(format!("mul.lo.u32 %r_sg_rfirst, %r_sg_rfirst, {bytes};"));
+                        } else {
+                            body.push(format!("mul.lo.u32 %r_sg_rfirst, {b_col}, {bytes};"));
+                        }
+                    }
+                }
+            }
             rows.emit_fetch(body, stage, lane);
         }
         body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
@@ -625,15 +957,28 @@ impl<'a> Staging<'a> {
     }
 
     /// In [`SETTLE_THREADS`], once the rows for the stage at `stage` have come and the products have read the stage: moves
-    /// the rows to their place, shows them to the tensor cores, and gives the raw slot back. The stage's number times 8 is
-    /// in `%r_boff`. The caller then arrives at the stage's barrier, each thread.
-    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str) {
+    /// the rows to their place, through their programs where read through one (at `coords`), shows them to the tensor
+    /// cores, and gives the raw slot back. The stage's number times 8 is in `%r_boff`. The caller then arrives at the
+    /// stage's barrier, each thread.
+    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         for (rows, settle) in &self.operands {
-            match *settle {
-                Settle::Rows(place) => rows.emit_settle(body, stage, thread, place),
-                Settle::Transposed(place) => {
+            match (*settle, rows.read, coords) {
+                (Settle::Rows(place), None, _) => rows.emit_settle(body, stage, thread, place),
+                (Settle::Rows(place), Some(read), Some(coords)) => {
+                    rows.emit_settle_read(body, stage, thread, place, read, self.dtype, coords, self.k);
+                }
+                // A kernel staging an operand read through a program names where its elements lie.
+                (Settle::Rows(_), Some(_), None) => {
+                    defect(body, "a GEMM operand read through a program, staged where no coordinates are given");
+                }
+                (Settle::Transposed(place), None, _) => {
                     rows.emit_transpose(body, stage, thread, place, self.elem_bytes());
                 }
+                // A B the tensor cores read only as K-minor, which lies N-minor and is read through a program.
+                (Settle::Transposed(_), Some(_), _) => defect(
+                    body,
+                    "a GEMM operand read through a program and transposed into its stage, which threads do not yet run",
+                ),
             }
         }
         body.push("fence.proxy.async.shared::cta;".into());
@@ -650,7 +995,7 @@ mod tests {
     use crate::codegen::ir::{KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind};
     use crate::codegen::gemm::{
         GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-        GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, derive_gemm_plan_for_layout, emit_grouped_gmm_ptx,
+        GemmReads, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, derive_gemm_plan_for_layout, emit_grouped_gmm_ptx,
         emit_stage4_gemm_ptx,
     };
     use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -708,7 +1053,7 @@ mod tests {
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_on, [%r_raw_bars], 0;".into());
         body.push("@!%p_on bra L_MOVE;".into());
         body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-        staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid");
+        staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid", Some(Coords { step: "%r_step", b_col: "%r_col", half: "%r_half" }));
         body.push("L_DONE:".into());
         body.push("bar.sync 0;".into());
         body.push(format!("add.u32 %r_at, %r_tid, {AT};"));
@@ -747,6 +1092,8 @@ mod tests {
             reg_decls: staging.with_registers(registers),
             body: body.into(),
         };
+        // The registers an operand's program writes (`hooks::emit::declared`).
+        let kernel = crate::codegen::hooks::emit::declared(kernel).unwrap();
         let module = PtxModule { ptx_version: (8, 6), target_sm: TargetSm::Sm90a, kernels: vec![kernel] };
         let gathered: Vec<u8> = rows.iter().flat_map(|row| row.to_le_bytes()).collect();
         let result = run_ptx_grid(
@@ -818,7 +1165,7 @@ mod tests {
                     let at = AT;
                     let size = at + rows * row_bytes;
                     let mut staging = Staging::new(dtype, tile_k, "%r_K", None, 1, false, size);
-                    staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A");
+                    staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A", None);
                     let got = stage(&staging, step, 0, size, &bytes, &gathered);
                     let atom_bytes = stage_atom_bytes(dtype, swizzle, tile_k);
                     let place = Place { rows, atom_bytes, swizzle };
@@ -832,6 +1179,98 @@ mod tests {
                                 got[tma_place(place, at, row, column)],
                                 want,
                                 "{dtype:?} {swizzle:?} source {i} rows {rows} step {step}: ({row}, {column})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows read through a program lie where TMA would have put the program's results, of the product's type, made
+    /// from the operand's own type at each element's place, with zeros past K and for rows the operand does not have.
+    #[test]
+    fn rows_read_through_a_program_lie_as_its_results() {
+        use crate::codegen::hooks::{Binary, Builder, Coordinate, Dtype};
+        use crate::codegen::machine::launch::{f16_to_f32, f32_to_f16};
+
+        // x * 2 + row / 4 + k / 8, of the product's type.
+        let program = |placed: Dtype| {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let two = b.constant(2.0).unwrap();
+            let doubled = b.binary(Binary::Mul, x, two).unwrap();
+            let row = b.coordinate(Coordinate::Row).unwrap();
+            let quarter = b.constant(0.25).unwrap();
+            let by_row = b.binary(Binary::Mul, row, quarter).unwrap();
+            let col = b.coordinate(Coordinate::Col).unwrap();
+            let eighth = b.constant(0.125).unwrap();
+            let by_col = b.binary(Binary::Mul, col, eighth).unwrap();
+            let sum = b.binary(Binary::Add, doubled, by_row).unwrap();
+            let sum = b.binary(Binary::Add, sum, by_col).unwrap();
+            b.output(sum, placed).unwrap();
+            b.finish().unwrap()
+        };
+        let value = |i: u32| ((i * 7 % 13) as f32 - 6.0) * 0.5;
+        let gathered: Vec<i32> = (0..M as i32).map(|i| [i * 7 % 90, -1, 90, 89 - i][(i % 4) as usize]).collect();
+        let direct = TileRowSource::Direct { base_row: "%r_first", row_lim: "%r_M" };
+        let gather = TileRowSource::Gathered { base_row: "%r_first", row_lim: "%r_M", gather_ptr: "%rd_rows", m_src: "%r_M" };
+        let row_of = |source: usize, row: u32| -> Option<u32> {
+            let row = if source == 0 {
+                (32 + row < M).then_some(32 + row)
+            } else {
+                (32 + row < M).then(|| u32::try_from(gathered[32 + row as usize]).ok()).flatten()
+            };
+            row.filter(|&row| row < M)
+        };
+        for (stored, placed, tile_k, swizzle) in [
+            (MmaDType::Tf32, MmaDType::Bf16, 64, SwizzleMode::B128),
+            (MmaDType::Bf16, MmaDType::Bf16, 64, SwizzleMode::B64),
+            (MmaDType::F16, MmaDType::Bf16, 32, SwizzleMode::None),
+            (MmaDType::Tf32, MmaDType::F16, 64, SwizzleMode::B128),
+        ] {
+            let made = program(if placed == MmaDType::Bf16 { Dtype::Bf16 } else { Dtype::F16 });
+            let bytes: Vec<u8> = (0..M * K)
+                .flat_map(|i| match stored {
+                    MmaDType::Tf32 => value(i).to_le_bytes().to_vec(),
+                    MmaDType::Bf16 => f32_to_bf16(value(i)).to_le_bytes().to_vec(),
+                    _ => f32_to_f16(value(i)).to_le_bytes().to_vec(),
+                })
+                .collect();
+            let decode = |low: u8, high: u8| {
+                let half = u16::from_le_bytes([low, high]);
+                if placed == MmaDType::Bf16 { bf16_to_f32(half) } else { f16_to_f32(half) }
+            };
+            let round = |x: f32| if placed == MmaDType::Bf16 { bf16_to_f32(f32_to_bf16(x)) } else { f16_to_f32(f32_to_f16(x)) };
+            for (i, source) in [direct, gather].into_iter().enumerate() {
+                for (rows, step) in [(64, 0), (64, K / tile_k), (48, 1)] {
+                    let row_bytes = placed.checked_tile_bytes(tile_k).unwrap();
+                    let at = 1024;
+                    let size = at + rows * row_bytes;
+                    let mut staging = Staging::new(placed, tile_k, "%r_K", None, 1, false, size);
+                    let read = StagedRead {
+                        stored,
+                        hooked: Hooked::of(&made, Role::A),
+                        rows: "%r_M",
+                        group: None,
+                        accurate: false,
+                    };
+                    staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A", Some(read));
+                    let got = stage(&staging, step, 0, size, &bytes, &gathered);
+                    let atom_bytes = stage_atom_bytes(placed, swizzle, tile_k);
+                    let place = Place { rows, atom_bytes, swizzle };
+                    for row in 0..rows {
+                        for element in 0..tile_k {
+                            let k = step * tile_k + element;
+                            let want = row_of(i, row).filter(|_| k < K).map_or(0.0, |row| {
+                                round(value(row * K + k) * 2.0 + row as f32 * 0.25 + k as f32 * 0.125)
+                            });
+                            let low = got[tma_place(place, at, row, 2 * element)];
+                            let high = got[tma_place(place, at, row, 2 * element + 1)];
+                            assert_eq!(
+                                decode(low, high),
+                                want,
+                                "{stored:?} as {placed:?} {swizzle:?} source {i} rows {rows} step {step}: ({row}, {k})"
                             );
                         }
                     }
@@ -860,7 +1299,7 @@ mod tests {
                 let at = AT;
                 let size = at + columns * tile_k * elem;
                 let mut staging = Staging::new(dtype, tile_k, "%r_K", Some("%r_N"), 1, false, size);
-                staging.add_n_minor("%rd_op", columns, gated, at, n_minor, k_minor);
+                staging.add_n_minor("%rd_op", columns, gated, at, n_minor, k_minor, None);
                 let got = stage(&staging, step, half, size, &bytes, &[0]);
                 for column in 0..columns {
                     for k in 0..tile_k {
@@ -950,7 +1389,7 @@ mod tests {
                         requested_stages: 0,
                         requested_splits: 0,
                     };
-                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn).unwrap();
+                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn, GemmReads::NONE).unwrap();
                     assert_eq!(plan.exec_family(), family, "{what}");
                     if tensor_cores {
                         let by_tma = (plan.uses_tma, plan.b_uses_tma);

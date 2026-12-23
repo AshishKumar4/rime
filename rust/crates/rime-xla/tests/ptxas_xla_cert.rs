@@ -29,8 +29,7 @@ use rime_xla::stage4_gemm::{
     COMPOSITE_SPLITK_GEMV, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_STAGE4_GEMM,
 };
 use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, COMPOSITE_CHAINED_GEMM, COMPOSITE_GEMM_HOOK_EPILOGUE,
-    COMPOSITE_GEMM_HOOK_EPILOGUE_VJP, COMPOSITE_SYRK,
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_CHAINED_GEMM, COMPOSITE_SYRK,
 };
 use rime_xla::stage4_recurrence::{
     COMPOSITE_DEPTHWISE_CONV1D_BWD, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_BWD,
@@ -2679,7 +2678,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
         },
         // Stage 5.4 Gaps #1-#4: NVFP4 packed-U8 TMA, quantized MXFP8/NVFP4 decode GEMV,
-        // 2-CTA grouped_gmm/grouped_tgmm, gemm_hook_epilogue+VJP, SYRK, Chained QKV, Batched GEMM.
+        // 2-CTA grouped_gmm/grouped_tgmm, SYRK, Chained QKV, Batched GEMM.
         CertCase {
             label: "gemm_s4_nvfp4_b300_tma",
             composite: COMPOSITE_STAGE4_GEMM,
@@ -2831,76 +2830,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(128),
                 ScalarU32(1024),
                 ScalarU32(1024),
-            ],
-        },
-        CertCase {
-            label: "gemm_hook_epilogue_b300",
-            composite: COMPOSITE_GEMM_HOOK_EPILOGUE,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[128]),
-                tensor(Dtype::Bf16, &[64, 128]),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[64, 128])],
-            attrs: vec![
-                (
-                    "ops".into(),
-                    AttrValue::Str("gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16".into()),
-                ),
-                ("uses_pdl".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: true,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(64),
-                ScalarU32(128),
-            ],
-        },
-        CertCase {
-            label: "gemm_hook_epilogue_vjp_b300",
-            composite: COMPOSITE_GEMM_HOOK_EPILOGUE_VJP,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::Bf16, &[64, 128]),
-                tensor(Dtype::F32, &[128]),
-                tensor(Dtype::Bf16, &[64, 128]),
-            ],
-            results: vec![
-                tensor(Dtype::F32, &[64, 128]),
-                tensor(Dtype::F32, &[64, 128]),
-            ],
-            attrs: vec![
-                (
-                    "ops".into(),
-                    AttrValue::Str("gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16".into()),
-                ),
-                ("uses_pdl".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: true,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Res(0),
-                Res(1),
-                ScalarU32(64),
-                ScalarU32(128),
             ],
         },
         CertCase {

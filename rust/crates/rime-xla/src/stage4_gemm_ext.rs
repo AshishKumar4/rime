@@ -1,5 +1,4 @@
 //! Stage 5.4 in-process XLA:GPU bridge for specialized GEMM composites:
-//! - `rime.gemm_hook_epilogue` & `rime.gemm_hook_epilogue_vjp` (composable `gemm::hooks` DAG + derived symbolic VJP)
 //! - `rime.syrk` (symmetric `C = A @ A^T` with upper-triangle skipping & single-TMA reuse)
 //! - `rime.chained_gemm` (single-TMA shared-`X` 2/3-output QKV / Gate+Up GEMM)
 //! - `rime.batched_gemm` (3D batched `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T` with 3D TMA)
@@ -11,25 +10,19 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmGateActivation,
-    GemmHookKernelSpec, GemmHookOp, GemmOutputDType, PlannedGemmKernel, SyrkSpec,
-    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx_with_facts,
-    emit_gemm_hook_epilogue_ptx_with_facts, emit_gemm_hook_epilogue_vjp_ptx_with_facts,
-    emit_syrk_ptx_with_facts, plan_batched_gemm_with_facts, plan_chained_gemm_with_facts,
-    plan_gemm_hook_epilogue_vjp_with_facts, plan_gemm_hook_epilogue_with_facts,
-    plan_syrk_with_facts,
+    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmOutputDType, PlannedGemmKernel, SyrkSpec,
+    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx_with_facts, emit_syrk_ptx_with_facts,
+    plan_batched_gemm_with_facts, plan_chained_gemm_with_facts, plan_syrk_with_facts,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
-use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi,
-    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
-    positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
+    mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_mma_dtype,
 };
 use crate::stage4_gemm::{
     epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8, output_dtype_to_u8,
@@ -40,8 +33,6 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 /// Binary magic header for Stage 5.4 specialized GEMM plans (`"RXE4"`).
 pub const MAGIC_STAGE4_GEMM_EXT_PLAN: &[u8; 4] = b"RXE4";
 
-pub const COMPOSITE_GEMM_HOOK_EPILOGUE: &str = "rime.gemm_hook_epilogue";
-pub const COMPOSITE_GEMM_HOOK_EPILOGUE_VJP: &str = "rime.gemm_hook_epilogue_vjp";
 pub const COMPOSITE_SYRK: &str = "rime.syrk";
 pub const COMPOSITE_CHAINED_GEMM: &str = "rime.chained_gemm";
 pub const COMPOSITE_BATCHED_GEMM: &str = "rime.batched_gemm";
@@ -49,219 +40,10 @@ pub const COMPOSITE_BATCHED_GEMM: &str = "rime.batched_gemm";
 pub fn is_stage4_gemm_ext_composite(composite_name: &str) -> bool {
     matches!(
         composite_name,
-        COMPOSITE_GEMM_HOOK_EPILOGUE
-            | COMPOSITE_GEMM_HOOK_EPILOGUE_VJP
-            | COMPOSITE_SYRK
+        COMPOSITE_SYRK
             | COMPOSITE_CHAINED_GEMM
             | COMPOSITE_BATCHED_GEMM
     )
-}
-
-fn parse_io_dtype(s: &str) -> Result<ReductionIoDType, String> {
-    match s {
-        "f32" | "float32" => Ok(ReductionIoDType::F32),
-        "bf16" | "bfloat16" => Ok(ReductionIoDType::Bf16),
-        "f16" | "float16" => Ok(ReductionIoDType::F16),
-        other => Err(format!("unsupported ReductionIoDType {other:?}")),
-    }
-}
-
-fn parse_gate_act(s: &str) -> Result<GemmGateActivation, String> {
-    match s {
-        "silu" => Ok(GemmGateActivation::Silu),
-        "gelu" => Ok(GemmGateActivation::Gelu),
-        "sigmoid" => Ok(GemmGateActivation::Sigmoid),
-        other => Err(format!("unsupported GemmGateActivation {other:?}")),
-    }
-}
-
-/// Parses comma-separated `GemmHookOp` specs, e.g.
-/// `"gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16,scale_const:0.5"`.
-pub fn parse_hook_ops(raw: &str) -> Result<Vec<GemmHookOp>, String> {
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ops = Vec::new();
-    for token in raw.split(',') {
-        let tok = token.trim();
-        let parts: Vec<&str> = tok.split(':').collect();
-        let op = match parts.as_slice() {
-            ["scale_const", v] => {
-                let f: f32 = v
-                    .parse()
-                    .map_err(|_| format!("invalid scale_const float {v:?}"))?;
-                if !f.is_finite() {
-                    return Err(format!("scale_const must be finite, got {v:?}"));
-                }
-                GemmHookOp::ScaleConst {
-                    scale_bits: f.to_bits(),
-                }
-            }
-            ["bias_col", idx] => GemmHookOp::BiasCol {
-                side_idx: idx
-                    .parse()
-                    .map_err(|_| format!("invalid bias_col side_idx {idx:?}"))?,
-            },
-            ["residual_add", idx, dt] => GemmHookOp::ResidualAdd {
-                side_idx: idx
-                    .parse()
-                    .map_err(|_| format!("invalid residual_add side_idx {idx:?}"))?,
-                io_dtype: parse_io_dtype(dt)?,
-            },
-            ["row_scale", idx] => GemmHookOp::RowScale {
-                side_idx: idx
-                    .parse()
-                    .map_err(|_| format!("invalid row_scale side_idx {idx:?}"))?,
-            },
-            ["col_scale", idx] => GemmHookOp::ColScale {
-                side_idx: idx
-                    .parse()
-                    .map_err(|_| format!("invalid col_scale side_idx {idx:?}"))?,
-            },
-            ["round_to", dt] => GemmHookOp::RoundTo {
-                io_dtype: parse_io_dtype(dt)?,
-            },
-            ["silu"] => GemmHookOp::Silu,
-            ["gelu"] => GemmHookOp::Gelu,
-            ["sigmoid"] => GemmHookOp::Sigmoid,
-            ["relu_sq"] | ["relusq"] => GemmHookOp::ReluSq,
-            ["gated_mul", act] => GemmHookOp::GatedMul {
-                gate_act: parse_gate_act(act)?,
-                pre_round: None,
-            },
-            ["gated_mul", act, dt] => GemmHookOp::GatedMul {
-                gate_act: parse_gate_act(act)?,
-                pre_round: Some(parse_io_dtype(dt)?),
-            },
-            _ => return Err(format!("unrecognized GemmHookOp {tok:?}")),
-        };
-        ops.push(op);
-    }
-    Ok(ops)
-}
-
-fn validate_hook_ops(ops: &[GemmHookOp]) -> Result<(), String> {
-    for op in ops {
-        if let GemmHookOp::ScaleConst { scale_bits } = *op
-            && !f32::from_bits(scale_bits).is_finite()
-        {
-            return Err("non-finite GemmHookOp::ScaleConst".into());
-        }
-    }
-    Ok(())
-}
-
-fn encode_hook_ops(out: &mut Vec<u8>, ops: &[GemmHookOp]) -> Result<(), XlaError> {
-    validate_hook_ops(ops).map_err(XlaError::Wire)?;
-    let count = u16::try_from(ops.len()).map_err(|_| {
-        XlaError::Wire(format!(
-            "GemmHookOp count {} exceeds u16 wire limit",
-            ops.len()
-        ))
-    })?;
-    out.extend_from_slice(&count.to_le_bytes());
-    for op in ops {
-        match *op {
-            GemmHookOp::ScaleConst { scale_bits } => {
-                out.push(0);
-                out.extend_from_slice(&scale_bits.to_le_bytes());
-            }
-            GemmHookOp::BiasCol { side_idx } => {
-                out.push(1);
-                out.push(side_idx);
-            }
-            GemmHookOp::ResidualAdd { side_idx, io_dtype } => {
-                out.push(2);
-                out.push(side_idx);
-                out.push(io_dtype_to_u8(io_dtype));
-            }
-            GemmHookOp::RowScale { side_idx } => {
-                out.push(3);
-                out.push(side_idx);
-            }
-            GemmHookOp::ColScale { side_idx } => {
-                out.push(4);
-                out.push(side_idx);
-            }
-            GemmHookOp::RoundTo { io_dtype } => {
-                out.push(5);
-                out.push(io_dtype_to_u8(io_dtype));
-            }
-            GemmHookOp::Silu => out.push(6),
-            GemmHookOp::Gelu => out.push(7),
-            GemmHookOp::Sigmoid => out.push(8),
-            GemmHookOp::ReluSq => out.push(9),
-            GemmHookOp::GatedMul { gate_act, pre_round } => {
-                out.push(10);
-                out.push(match gate_act {
-                    GemmGateActivation::Silu => 0,
-                    GemmGateActivation::Gelu => 1,
-                    GemmGateActivation::Sigmoid => 2,
-                });
-                match pre_round {
-                    None => out.push(0),
-                    Some(dt) => {
-                        out.push(1);
-                        out.push(io_dtype_to_u8(dt));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_hook_ops(cur: &mut PlanCursor<'_>) -> Result<Vec<GemmHookOp>, XlaError> {
-    let count = usize::from(cur.read_u16()?);
-    let mut ops = Vec::with_capacity(count.min(64));
-    for _ in 0..count {
-        let op = match cur.read_u8()? {
-            0 => {
-                let scale_bits = cur.read_u32()?;
-                if !f32::from_bits(scale_bits).is_finite() {
-                    return Err(XlaError::Wire("non-finite GemmHookOp::ScaleConst".into()));
-                }
-                GemmHookOp::ScaleConst { scale_bits }
-            }
-            1 => GemmHookOp::BiasCol { side_idx: cur.read_u8()? },
-            2 => GemmHookOp::ResidualAdd {
-                side_idx: cur.read_u8()?,
-                io_dtype: io_dtype_from_u8(cur.read_u8()?)?,
-            },
-            3 => GemmHookOp::RowScale { side_idx: cur.read_u8()? },
-            4 => GemmHookOp::ColScale { side_idx: cur.read_u8()? },
-            5 => GemmHookOp::RoundTo {
-                io_dtype: io_dtype_from_u8(cur.read_u8()?)?,
-            },
-            6 => GemmHookOp::Silu,
-            7 => GemmHookOp::Gelu,
-            8 => GemmHookOp::Sigmoid,
-            9 => GemmHookOp::ReluSq,
-            10 => {
-                let gate_act = match cur.read_u8()? {
-                    0 => GemmGateActivation::Silu,
-                    1 => GemmGateActivation::Gelu,
-                    2 => GemmGateActivation::Sigmoid,
-                    other => {
-                        return Err(XlaError::Wire(format!(
-                            "unknown GemmGateActivation tag {other}"
-                        )));
-                    }
-                };
-                let pre_round = if cur.read_bool()? {
-                    Some(io_dtype_from_u8(cur.read_u8()?)?)
-                } else {
-                    None
-                };
-                GemmHookOp::GatedMul { gate_act, pre_round }
-            }
-            other => {
-                return Err(XlaError::Wire(format!("unknown GemmHookOp tag {other}")));
-            }
-        };
-        ops.push(op);
-    }
-    Ok(ops)
 }
 
 fn wire_dtype_to_output_dtype(dt: Dtype) -> Option<GemmOutputDType> {
@@ -276,20 +58,6 @@ fn wire_dtype_to_output_dtype(dt: Dtype) -> Option<GemmOutputDType> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4GemmExtKind {
-    HookEpilogue {
-        ops: Vec<GemmHookOp>,
-        out_dtype: ReductionIoDType,
-        cotangent_dtype: ReductionIoDType,
-        num_sides: u8,
-        accurate: bool,
-    },
-    HookEpilogueVjp {
-        ops: Vec<GemmHookOp>,
-        out_dtype: ReductionIoDType,
-        cotangent_dtype: ReductionIoDType,
-        num_sides: u8,
-        accurate: bool,
-    },
     Syrk {
         dtype: MmaDType,
         output_dtype: GemmOutputDType,
@@ -332,8 +100,6 @@ pub struct Stage4GemmExtPlan {
 impl Stage4GemmExtPlan {
     pub const fn composite_name(&self) -> &'static str {
         match self.kind {
-            Stage4GemmExtKind::HookEpilogue { .. } => COMPOSITE_GEMM_HOOK_EPILOGUE,
-            Stage4GemmExtKind::HookEpilogueVjp { .. } => COMPOSITE_GEMM_HOOK_EPILOGUE_VJP,
             Stage4GemmExtKind::Syrk { .. } => COMPOSITE_SYRK,
             Stage4GemmExtKind::ChainedGemm { .. } => COMPOSITE_CHAINED_GEMM,
             Stage4GemmExtKind::BatchedGemm { .. } => COMPOSITE_BATCHED_GEMM,
@@ -345,36 +111,6 @@ impl Stage4GemmExtPlan {
     ) -> Result<(Stage4GemmExtSpec, NvidiaTargetFacts), EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = match &self.kind {
-            Stage4GemmExtKind::HookEpilogue {
-                ops,
-                out_dtype,
-                cotangent_dtype,
-                num_sides,
-                accurate,
-            } => Stage4GemmExtSpec::HookEpilogue(GemmHookKernelSpec {
-                target_sm: self.target_sm,
-                ops: ops.clone(),
-                out_dtype: *out_dtype,
-                cotangent_dtype: *cotangent_dtype,
-                num_sides: *num_sides,
-                accurate: *accurate,
-                uses_pdl: self.uses_pdl,
-            }),
-            Stage4GemmExtKind::HookEpilogueVjp {
-                ops,
-                out_dtype,
-                cotangent_dtype,
-                num_sides,
-                accurate,
-            } => Stage4GemmExtSpec::HookEpilogueVjp(GemmHookKernelSpec {
-                target_sm: self.target_sm,
-                ops: ops.clone(),
-                out_dtype: *out_dtype,
-                cotangent_dtype: *cotangent_dtype,
-                num_sides: *num_sides,
-                accurate: *accurate,
-                uses_pdl: self.uses_pdl,
-            }),
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
@@ -441,14 +177,6 @@ impl Stage4GemmExtPlan {
     fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match &spec {
-            Stage4GemmExtSpec::HookEpilogue(s) => plan_gemm_hook_epilogue_with_facts(s, facts)
-                .map(|(p, _)| p)
-                .map_err(EmitError::Plan),
-            Stage4GemmExtSpec::HookEpilogueVjp(s) => {
-                plan_gemm_hook_epilogue_vjp_with_facts(s, facts)
-                    .map(|(p, _)| p)
-                    .map_err(EmitError::Plan)
-            }
             Stage4GemmExtSpec::Syrk(s) => plan_syrk_with_facts(*s, facts),
             Stage4GemmExtSpec::ChainedGemm(s) => plan_chained_gemm_with_facts(*s, facts),
             Stage4GemmExtSpec::BatchedGemm(s) => plan_batched_gemm_with_facts(*s, facts),
@@ -459,14 +187,6 @@ impl Stage4GemmExtPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let generated = match &spec {
-            Stage4GemmExtSpec::HookEpilogue(s) => emit_gemm_hook_epilogue_ptx_with_facts(s, facts)
-                .map(|(k, _)| k)
-                .map_err(emit_reason)?,
-            Stage4GemmExtSpec::HookEpilogueVjp(s) => {
-                emit_gemm_hook_epilogue_vjp_ptx_with_facts(s, facts)
-                    .map(|(k, _)| k)
-                    .map_err(emit_reason)?
-            }
             Stage4GemmExtSpec::Syrk(s) => {
                 emit_syrk_ptx_with_facts(*s, facts).map_err(emit_reason)?
             }
@@ -490,34 +210,6 @@ impl Stage4GemmExtPlan {
         out.extend_from_slice(&self.sm_count.to_le_bytes());
         out.push(u8::from(self.uses_pdl));
         match &self.kind {
-            Stage4GemmExtKind::HookEpilogue {
-                ops,
-                out_dtype,
-                cotangent_dtype,
-                num_sides,
-                accurate,
-            } => {
-                out.push(0);
-                out.push(io_dtype_to_u8(*out_dtype));
-                out.push(io_dtype_to_u8(*cotangent_dtype));
-                out.push(*num_sides);
-                out.push(u8::from(*accurate));
-                encode_hook_ops(&mut out, ops)?;
-            }
-            Stage4GemmExtKind::HookEpilogueVjp {
-                ops,
-                out_dtype,
-                cotangent_dtype,
-                num_sides,
-                accurate,
-            } => {
-                out.push(1);
-                out.push(io_dtype_to_u8(*out_dtype));
-                out.push(io_dtype_to_u8(*cotangent_dtype));
-                out.push(*num_sides);
-                out.push(u8::from(*accurate));
-                encode_hook_ops(&mut out, ops)?;
-            }
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
@@ -589,20 +281,6 @@ impl Stage4GemmExtPlan {
         let sm_count = cur.read_u32()?;
         let uses_pdl = cur.read_bool()?;
         let kind = match cur.read_u8()? {
-            0 => Stage4GemmExtKind::HookEpilogue {
-                out_dtype: io_dtype_from_u8(cur.read_u8()?)?,
-                cotangent_dtype: io_dtype_from_u8(cur.read_u8()?)?,
-                num_sides: cur.read_u8()?,
-                accurate: cur.read_bool()?,
-                ops: decode_hook_ops(&mut cur)?,
-            },
-            1 => Stage4GemmExtKind::HookEpilogueVjp {
-                out_dtype: io_dtype_from_u8(cur.read_u8()?)?,
-                cotangent_dtype: io_dtype_from_u8(cur.read_u8()?)?,
-                num_sides: cur.read_u8()?,
-                accurate: cur.read_bool()?,
-                ops: decode_hook_ops(&mut cur)?,
-            },
             2 => Stage4GemmExtKind::Syrk {
                 dtype: mma_dtype_from_u8(cur.read_u8()?)?,
                 output_dtype: output_dtype_from_u8(cur.read_u8()?)?,
@@ -670,8 +348,6 @@ impl Stage4GemmExtPlan {
 
     fn validate(&self) -> Result<(), String> {
         match &self.kind {
-            Stage4GemmExtKind::HookEpilogue { ops, .. }
-            | Stage4GemmExtKind::HookEpilogueVjp { ops, .. } => validate_hook_ops(ops),
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
@@ -756,84 +432,6 @@ fn build_plan(
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let kind = match req.composite_name.as_str() {
-        COMPOSITE_GEMM_HOOK_EPILOGUE | COMPOSITE_GEMM_HOOK_EPILOGUE_VJP => {
-            let is_vjp = req.composite_name == COMPOSITE_GEMM_HOOK_EPILOGUE_VJP;
-            let raw_ops = attrs.take_str("ops")?.unwrap_or("");
-            let ops = match parse_hook_ops(raw_ops) {
-                Ok(v) => v,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            let accurate = attrs.take_bool("accurate", false)?;
-            let has_gated = ops.iter().any(|op| matches!(op, GemmHookOp::GatedMul { .. }));
-            let acc_count: usize = if has_gated { 2 } else { 1 };
-            let fixed_args = if is_vjp { acc_count + 1 } else { acc_count };
-            if req.operands.len() < fixed_args || req.results.is_empty() {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: format!(
-                        "expected at least {fixed_args} operands and 1 result, got ({}, {})",
-                        req.operands.len(),
-                        req.results.len()
-                    ),
-                });
-            }
-            let inferred_sides = req.operands.len() - fixed_args;
-            let num_sides = attrs.take_u32("num_sides", inferred_sides as u32)?;
-            if num_sides as usize != inferred_sides || num_sides > u32::from(u8::MAX) {
-                return Ok(Err(format!(
-                    "num_sides={num_sides} disagrees with operand count (expected {inferred_sides})"
-                )));
-            }
-            let out_dtype = match attrs.take_str("out_dtype")? {
-                Some(s) => match parse_io_dtype(s) {
-                    Ok(dt) => dt,
-                    Err(reason) => return Ok(Err(reason)),
-                },
-                None if !is_vjp => match wire_dtype_to_io_dtype(req.results[0].dtype) {
-                    Some(dt) => dt,
-                    None => {
-                        return Ok(Err(format!(
-                            "unsupported hook epilogue result dtype {:?}",
-                            req.results[0].dtype
-                        )));
-                    }
-                },
-                None => ReductionIoDType::Bf16,
-            };
-            let cotangent_dtype = match attrs.take_str("cotangent_dtype")? {
-                Some(s) => match parse_io_dtype(s) {
-                    Ok(dt) => dt,
-                    Err(reason) => return Ok(Err(reason)),
-                },
-                None if is_vjp => match wire_dtype_to_io_dtype(req.operands[acc_count].dtype) {
-                    Some(dt) => dt,
-                    None => {
-                        return Ok(Err(format!(
-                            "unsupported hook VJP cotangent dtype {:?}",
-                            req.operands[acc_count].dtype
-                        )));
-                    }
-                },
-                None => out_dtype,
-            };
-            if is_vjp {
-                Stage4GemmExtKind::HookEpilogueVjp {
-                    ops,
-                    out_dtype,
-                    cotangent_dtype,
-                    num_sides: num_sides as u8,
-                    accurate,
-                }
-            } else {
-                Stage4GemmExtKind::HookEpilogue {
-                    ops,
-                    out_dtype,
-                    cotangent_dtype,
-                    num_sides: num_sides as u8,
-                    accurate,
-                }
-            }
-        }
         COMPOSITE_SYRK => {
             if req.operands.is_empty() || req.results.len() != 1 || req.operands[0].dims.len() != 2 {
                 return Err(XlaError::InvalidContract {
@@ -1039,8 +637,6 @@ fn build_plan(
 }
 
 enum Stage4GemmExtSpec {
-    HookEpilogue(GemmHookKernelSpec),
-    HookEpilogueVjp(GemmHookKernelSpec),
     Syrk(SyrkSpec),
     ChainedGemm(ChainedGemmSpec),
     BatchedGemm(BatchedGemmSpec),
@@ -1230,23 +826,5 @@ mod tests {
         let pos = raw.len() - 5;
         raw[pos..pos + 4].copy_from_slice(&64u32.to_le_bytes());
         assert!(Stage4GemmExtPlan::decode(&raw).is_err());
-
-        // Non-finite ScaleConst is rejected symmetrically by validate()/encode() and decode().
-        let bad_hook = Stage4GemmExtPlan {
-            target_sm: TargetSm::Sm103a,
-            max_smem_bytes: 227 * 1024,
-            sm_count: 148,
-            uses_pdl: false,
-            kind: Stage4GemmExtKind::HookEpilogue {
-                ops: vec![GemmHookOp::ScaleConst {
-                    scale_bits: f32::INFINITY.to_bits(),
-                }],
-                out_dtype: ReductionIoDType::Bf16,
-                cotangent_dtype: ReductionIoDType::Bf16,
-                num_sides: 0,
-                accurate: false,
-            },
-        };
-        assert!(bad_hook.encode().is_err());
     }
 }
