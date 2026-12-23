@@ -129,7 +129,7 @@ fn io(path: &std::path::Path, e: std::io::Error) -> String {
 
 /// Starts the dump of a certification of `symbol` whose text is `text`, hashed `hash`: reserves its files, writes the
 /// text, and has this thread's records go beside it until the returned `Open` drops. `None` when unset.
-pub(crate) fn begin(symbol: &str, hash: &[u8; 32], text: &str) -> Result<Option<Open>, String> {
+pub(crate) fn begin(symbol: &str, hash: &[u8; 32], text: &str, max_smem_bytes: u32) -> Result<Option<Open>, String> {
     let Some(dir) = dir() else { return Ok(None) };
     std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
     let short: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
@@ -140,6 +140,8 @@ pub(crate) fn begin(symbol: &str, hash: &[u8; 32], text: &str) -> Result<Option<
             Ok(mut f) => {
                 f.write_all(text.as_bytes()).map_err(|e| io(&ptx, e))?;
                 TARGET.with(|t| *t.borrow_mut() = Some((base, false)));
+                // The device's shared-memory ceiling, which the audit's pipeline rules read beside the ABI's bytes.
+                append(&format!("{{\"facts\":{{\"max_smem_bytes\":{max_smem_bytes}}}}}\n"))?;
                 return Ok(Some(Open(())));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -201,6 +203,15 @@ pub(crate) fn runs(runs: &[Run<'_>]) -> Result<(), String> {
         out.push(format!("{{\"launch_index\":{},\"origin\":{:?},\"launch\":{launch_json}}}", run.index, run.origin));
     }
     append(&format!("{{\"runs\":[{}]}}\n", out.join(",")))
+}
+
+/// Records the start of a batch of launches: `sweep`, the launches the verdict rests on, or `alignment`, the reruns with
+/// buffers moved that only find where buffers must start (their coverage is their own).
+pub(crate) fn batch(kind: &str) -> Result<(), String> {
+    if !open() {
+        return Ok(());
+    }
+    append(&format!("{{\"batch\":{}}}\n", string(kind)))
 }
 
 /// Records a batch's verdict: the clusters it ran, or why it failed.

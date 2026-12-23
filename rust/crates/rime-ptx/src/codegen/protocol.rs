@@ -1245,6 +1245,7 @@ impl Audit<'_> {
     fn run_shapes(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
         let mut planned = Vec::new();
         let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
+        audit_dump::batch("sweep")?;
         let ran = Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage);
         audit_dump::verdict(&ran)?;
         self.clusters += ran?;
@@ -1436,6 +1437,7 @@ impl Audit<'_> {
     /// Runs `moved`, and raises `starts` to what the kernel then needs. Whether any needs more.
     fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
+        audit_dump::batch("alignment")?;
         let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
         audit_dump::verdict(&ran)?;
         ran?;
