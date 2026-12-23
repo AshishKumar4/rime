@@ -100,6 +100,7 @@ pub(crate) fn validate_row_program(
     if program.lanes() != expected_lanes
         || program.outputs().is_empty()
         || program.reads_group()
+        || (0..expected_lanes).any(|l| program.lane_kind(l) != crate::codegen::hooks::Kind::F32)
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
@@ -118,7 +119,9 @@ pub(crate) fn validate_collapsed_hooks(
 ) -> Result<(), RowSpecError> {
     if let Some(formed) = hooks.formed {
         validate_row_program(formed, 0, facts)?;
-        if formed.outputs().len() != streams as usize {
+        if formed.outputs().len() != streams as usize
+            || formed.outputs().iter().any(|o| o.dtype.kind() != crate::codegen::hooks::Kind::F32)
+        {
             return Err(RowSpecError::InvalidChainConfig);
         }
     }
@@ -1049,5 +1052,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn formed_fp8_output_rounds_through_shared_hook_emitter_in_fwd_and_bwd() {
+        // S=1, pre=1, F32 EACH input 1.0625 -> F8E4M3 output, io_dtype=f32:
+        // E4M3 rounds 1.0625 (1 + 1/16, halfway between 1.0 and 1.125) to nearest-even = 1.0,
+        // so both forward `read` and backward `dpre` must use 1.0 rather than raw 1.0625.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let mut b = Builder::new(0);
+        let x = b.side(HookDtype::F32, Index::EACH);
+        b.output(x, HookDtype::F8E4M3).unwrap();
+        let formed = b.finish().unwrap();
+
+        let base_spec = MhcCollapsedNormSpec {
+            target_sm: TargetSm::Sm90a,
+            io_dtype: ReductionIoDType::F32,
+            streams: 1,
+            has_weight: false,
+            weight_offset: false,
+            after_cast: false,
+            backward: false,
+            has_read_cotangent: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 4,
+        };
+        let fwd_k =
+            emit_mhc_collapsed_norm_ptx_hooked(base_spec, Some(&formed), None, &[], facts).unwrap();
+        let fwd_res = run_ptx_grid(
+            &fwd_k.ptx_text,
+            [1, 1],
+            fwd_k.threads_per_block,
+            fwd_k.smem_bytes,
+            &[
+                ("p_pre", ParamVal::Buf(0)),
+                ("p_hook_a0", ParamVal::Buf(1)),
+                ("p_y", ParamVal::Buf(2)),
+                ("p_read", ParamVal::Buf(3)),
+                ("p_msq", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
+            ],
+            vec![
+                f32_bytes(&[1.0]),
+                f32_bytes(&[1.0625; 4]),
+                vec![0u8; 16],
+                vec![0u8; 16],
+                vec![0u8; 4],
+            ],
+        );
+        let got_read = read_f32s(&fwd_res.buffers[3]);
+        assert_eq!(got_read, vec![1.0; 4], "formed F8E4M3 output must round 1.0625 -> 1.0");
+
+        let bwd_spec = MhcCollapsedNormSpec { backward: true, ..base_spec };
+        let bwd_k =
+            emit_mhc_collapsed_norm_ptx_hooked(bwd_spec, Some(&formed), None, &[], facts).unwrap();
+        let bwd_res = run_ptx_grid(
+            &bwd_k.ptx_text,
+            [1, 1],
+            bwd_k.threads_per_block,
+            bwd_k.smem_bytes,
+            &[
+                ("p_pre", ParamVal::Buf(0)),
+                ("p_dy", ParamVal::Buf(1)),
+                ("p_msq", ParamVal::Buf(2)),
+                ("p_dread", ParamVal::Buf(3)),
+                ("p_hook_a0", ParamVal::Buf(4)),
+                ("p_dpre", ParamVal::Buf(5)),
+                ("p_dstreams", ParamVal::Buf(6)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+            ],
+            vec![
+                f32_bytes(&[1.0]),
+                f32_bytes(&[0.0; 4]),
+                f32_bytes(&[1.0]),
+                f32_bytes(&[1.0; 4]),
+                f32_bytes(&[1.0625; 4]),
+                vec![0u8; 4],
+                vec![0u8; 16],
+            ],
+        );
+        // With dy=0 and dread=1.0 across 4 cols, dpre = sum(rounded_stream * 1.0) = 4.0 (not 4.25).
+        let got_dpre = read_f32s(&bwd_res.buffers[5]);
+        assert_eq!(got_dpre, vec![4.0], "bwd dpre must use E4M3-rounded 1.0 stream");
+
+        // Targets without FP8 support reject FP8 formed outputs at admission.
+        let sm80_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        assert!(
+            emit_mhc_collapsed_norm_ptx_hooked(
+                MhcCollapsedNormSpec { target_sm: TargetSm::Sm80, ..base_spec },
+                Some(&formed),
+                None,
+                &[],
+                sm80_facts,
+            )
+            .is_err()
+        );
+
+        // Row cotangents always supply widened f32 lanes, so U32-lane (`u0`) programs are rejected.
+        let u32_cot = Program::parse("p0 = f32(u0); out bf16 p0").unwrap();
+        let rms_spec = RowNormSpec {
+            target_sm: TargetSm::Sm90a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 16,
+        };
+        assert!(emit_row_norm_bwd_ptx_hooked(rms_spec, Some(&u32_cot), facts).is_err());
     }
 }
