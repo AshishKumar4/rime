@@ -4696,10 +4696,30 @@ private theorem stages_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     step as ⟨t, ht⟩
     cases t <;> simp_all
 
+/-- `RawOperand.row_bytes` never panics: a packed row's groups and words are counted in checked arithmetic, a
+group of no depths holding none. -/
+@[step]
+private theorem raw_operand_row_bytes_spec (raw : codegen.gemm.plan.RawOperand) (inner : Std.U32) :
+    codegen.gemm.plan.RawOperand.row_bytes raw inner ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.RawOperand.row_bytes
+  cases raw with
+  | Elements dtype => step
+  | Packed group words =>
+    simp only
+    split
+    · simp only [WP.spec_ok]
+    · step as ⟨i, hi⟩
+      simp only [lift, bind_ok]
+      split
+      · simp only [WP.spec_ok]
+      · step as ⟨i1, hi1⟩
+        simp only [lift, bind_ok]
+        split <;> simp only [WP.spec_ok]
+
 /-- `raw_operand_bytes` never panics: sizes that do not fit are refused. -/
 @[step]
-private theorem raw_operand_bytes_spec (dtype : codegen.ir.MmaDType) (rows inner : Std.U32) :
-    codegen.gemm.plan.raw_operand_bytes dtype rows inner ⦃ _ => True ⦄ := by
+private theorem raw_operand_bytes_spec (raw : codegen.gemm.plan.RawOperand) (rows inner : Std.U32) :
+    codegen.gemm.plan.raw_operand_bytes raw rows inner ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.raw_operand_bytes
   step as ⟨o⟩
   cases o with
@@ -6034,7 +6054,7 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
         cases h
   intro b_tma hboth
   apply WP.spec_bind (read_rows_spec
-    { a_tma, b_tma, b_n_minor := minor, a_raw := req.dtype, b_raw := req.dtype } reads hboth)
+    { a_tma, b_tma, b_n_minor := minor, a_raw := .Elements req.dtype, b_raw := .Elements req.dtype } reads hboth)
   intro rows hrows
   obtain ⟨hrows_minor, -, -, -, -, -, -, hrows_a, hrows_both⟩ := hrows
   apply WP.spec_mono (plan_gemm_rows_spec req facts rows hm hn hk hpdl hclc
