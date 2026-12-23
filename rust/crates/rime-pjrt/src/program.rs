@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use rime_xla::loops::Pass;
 
 use crate::Error;
-use crate::composed::{Algorithm, Convolution, Maker, Places, Windows};
+use crate::composed::{Algorithm, Convolution, Fourier, Maker, Places, Windows};
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::rename;
 use crate::number::{Class, Element, Number};
@@ -675,6 +675,49 @@ impl Builder {
                 };
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 done = maker.random(algorithm, *state, [*after, *bits]).then_some(maker.nodes);
+            }
+            ("stablehlo.fft", [value], [result]) => {
+                let kind = match self.value(op, "fft_type")? {
+                    Attr::Case(name) if name == "FFT" => Fourier::Fft,
+                    Attr::Case(name) if name == "IFFT" => Fourier::Ifft,
+                    Attr::Case(name) if name == "RFFT" => Fourier::Rfft,
+                    Attr::Case(name) if name == "IRFFT" => Fourier::Irfft,
+                    _ => return self.unfit(op, "fft_type"),
+                };
+                let lengths: Option<Vec<u64>> =
+                    self.integers(op, "fft_length")?.into_iter().map(|n| u64::try_from(n).ok().filter(|n| *n > 0)).collect();
+                let (from, to) = (shape(self, *value), shape(self, *result));
+                // The transformed dimensions are the last ones, of those lengths, but for the half and one of what a
+                // transform of real numbers makes and its inverse reads.
+                let fits = lengths.as_ref().is_some_and(|lengths| {
+                    let (k, rank) = (lengths.len(), from.dims.len());
+                    let whole = |dims: &[u64]| -> Option<Vec<u64>> {
+                        (rank >= k).then(|| dims[..rank - k].iter().chain(lengths).copied().collect())
+                    };
+                    let halved = |dims: &[u64]| whole(dims).map(|mut dims| {
+                        dims[rank - 1] = lengths[k - 1] / 2 + 1;
+                        dims
+                    });
+                    let complex = |shape: &Shape| shape.element.class() == Class::Complex;
+                    (1..=3).contains(&k)
+                        && to.dims.len() == rank
+                        && match kind {
+                            Fourier::Fft | Fourier::Ifft => complex(&from) && to == from && whole(&from.dims) == Some(from.dims.clone()),
+                            Fourier::Rfft => {
+                                complex(&to) && to.element.part() == from.element && from.element.class() == Class::Float
+                                    && whole(&from.dims) == Some(from.dims.clone()) && halved(&from.dims) == Some(to.dims.clone())
+                            }
+                            Fourier::Irfft => {
+                                complex(&from) && from.element.part() == to.element
+                                    && whole(&from.dims) == Some(to.dims.clone()) && halved(&from.dims) == Some(from.dims.clone())
+                            }
+                        }
+                });
+                if let (true, Some(lengths)) = (fits, lengths) {
+                    let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                    maker.fourier(kind, &lengths, *value, *result);
+                    done = Some(maker.nodes);
+                }
             }
             ("stablehlo.bitcast_convert", [value], [result]) => {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };

@@ -237,6 +237,61 @@ impl Maker<'_> {
     }
 }
 
+// --- Fourier transforms -----------------------------------------------------------------------------
+
+/// Which discrete Fourier transform, as StableHLO names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fourier {
+    Fft,
+    Ifft,
+    Rfft,
+    Irfft,
+}
+
+impl Maker<'_> {
+    /// Has `result` be the transform `kind` of `value` along its last dimensions, of `lengths`: along each, the
+    /// products with the matrix of the transform of that length. A transform of real numbers makes only the first half
+    /// and one of what it would, since the rest is those turned over and conjugated; its inverse reads only those.
+    pub(crate) fn fourier(&mut self, kind: Fourier, lengths: &[u64], value: Value, result: Value) {
+        let complex = if kind == Fourier::Irfft { self.shape(value).element } else { self.shape(result).element };
+        let inverse = matches!(kind, Fourier::Ifft | Fourier::Irfft);
+        let mut found = self.convert(value, complex);
+        let rank = self.shape(found).dims.len();
+        for (nth, &n) in lengths.iter().enumerate() {
+            let (dim, last) = (rank - lengths.len() + nth, nth + 1 == lengths.len());
+            let half = n / 2 + 1;
+            let (from, to) = match kind {
+                Fourier::Rfft if last => (n, half),
+                Fourier::Irfft if last => (half, n),
+                _ => (n, n),
+            };
+            let mut bytes = vec![0; (from * to) as usize * complex.bytes()];
+            for (at, entry) in bytes.chunks_exact_mut(complex.bytes()).enumerate() {
+                let (j, k) = (at as u64 / to, at as u64 % to);
+                // Of the inverse of real numbers, each but the first and, where `n` is even, the middle stands for two.
+                let twice = kind == Fourier::Irfft && last && j != 0 && 2 * j != n;
+                let size = if twice { 2.0 } else { 1.0 } / if inverse { n as f64 } else { 1.0 };
+                let turn = std::f64::consts::TAU * (j * k % n) as f64 / n as f64 * if inverse { 1.0 } else { -1.0 };
+                Number::Complex(size * turn.cos(), size * turn.sin()).write(complex, entry);
+            }
+            let matrix = self.op(Op::Constant(Literal { bytes, splat: false }), &[], complex, &[from, to]);
+            let mut dims = self.shape(found).dims;
+            dims.remove(dim);
+            dims.push(to);
+            let product = Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)] });
+            let product = self.op(product, &[found, matrix], complex, &dims);
+            let mut order: Vec<usize> = (0..rank - 1).collect();
+            order.insert(dim, rank - 1);
+            found = self.transpose(product, order);
+        }
+        if kind == Fourier::Irfft {
+            let Shape { element, dims } = self.shape(result);
+            found = self.op(Op::Unary(Unary::Real), &[found], element, &dims);
+        }
+        self.becomes(found, result);
+    }
+}
+
 // --- complex numbers on devices ---------------------------------------------------------------------
 
 impl Maker<'_> {

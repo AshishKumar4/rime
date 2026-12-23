@@ -119,6 +119,14 @@ def widened(a, b):
     return [lax.dot(a.astype(of), b.astype(of), preferred_element_type=to) for of, to in pairs]
 
 
+def transformed(x):
+    """Discrete Fourier transforms, of lengths odd and even, and of real numbers."""
+    z = x + 1j * x[::-1]
+    fft = jnp.fft
+    return [fft.fft(z), fft.ifft(z, axis=-2), fft.rfft(x), fft.irfft(fft.rfft(x)), fft.irfft(z, n=9), fft.fft2(z),
+            fft.rfftn(x), fft.irfftn(z, s=(5, 6)), jax.grad(lambda x: jnp.abs(fft.rfft(x)).sum())(x)]
+
+
 def anchored(x):
     """What JAX keeps for the way back of floats of eight bits: as many bits as they have, which is the floats themselves."""
     return lax.reduce_precision(x, jnp.finfo(x.dtype).nexp, jnp.finfo(x.dtype).nmant)
@@ -172,6 +180,7 @@ PROGRAMS = [
     *[(anchored, tails.astype(dtype)) for dtype in (jnp.float8_e4m3fn, jnp.float8_e4m3fnuz, jnp.float8_e5m2fnuz)],
     (factored, normal(76, 3, 5, 5), normal(77, 3, 5, 4)),
     (widened, alike[:, :8] + 4, alike[:, 8:16].T * 3),
+    (transformed, normal(82, 5, 7, 6)),
     (turned, normal(78, 4, 6) + 1j * normal(79, 4, 6), normal(80, 4, 6) * 3 + 1j * normal(81, 4, 6)),
     (convolved, normal(66, 2, 7, 6, 4), normal(67, 3, 3, 4, 8)),
     (drawn, np.uint32(7)),
