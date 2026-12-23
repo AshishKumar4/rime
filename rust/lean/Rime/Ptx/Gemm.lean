@@ -4704,13 +4704,7 @@ private theorem raw_operand_row_bytes_spec (raw : codegen.gemm.plan.RawOperand) 
   unfold codegen.gemm.plan.RawOperand.row_bytes
   cases raw with
   | Elements dtype => step
-  | Packed group words =>
-    simp only
-    repeat' first
-      | (simp only [WP.spec_ok]; done)
-      | split
-      | step
-      | simp only [lift, bind_ok]
+  | Packed group words => step*
 
 /-- `raw_operand_bytes` never panics: sizes that do not fit are refused. -/
 @[step]
