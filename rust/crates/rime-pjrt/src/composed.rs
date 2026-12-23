@@ -292,6 +292,91 @@ impl Maker<'_> {
     }
 }
 
+// --- batch normalisation ----------------------------------------------------------------------------
+
+/// Which of StableHLO's batch normalisations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Norm {
+    Inference,
+    Training,
+    Grad,
+}
+
+impl Maker<'_> {
+    /// Of `value`, the means along every dimension but `feature`.
+    fn means(&mut self, value: Value, feature: usize) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        let over: Vec<usize> = (0..dims.len()).filter(|dim| *dim != feature).collect();
+        let count: u64 = over.iter().map(|dim| dims[*dim]).product();
+        let zero = self.all(element, &[], 0);
+        let adds = self.adds(element);
+        let sums = self.op(Op::Reduce { dims: over, body: adds }, &[value, zero], element, &[dims[feature]]);
+        self.by_float(Binary::Divide, sums, count as f64)
+    }
+
+    fn by_float(&mut self, op: Binary, a: Value, b: f64) -> Value {
+        let Shape { element, dims } = self.shape(a);
+        let mut bytes = vec![0; element.bytes()];
+        Number::Float(b).write(element, &mut bytes);
+        let b = self.op(Op::Constant(Literal { bytes, splat: true }), &[], element, &dims);
+        self.binary(op, a, b)
+    }
+
+    /// What has one element for each feature, spread along `feature` of `like`.
+    fn per_feature(&mut self, value: Value, feature: usize, like: Value) -> Value {
+        let Shape { element, dims } = self.shape(like);
+        self.op(Op::Broadcast { dims: vec![feature] }, &[value], element, &dims)
+    }
+
+    /// Has `results` be the batch normalisation `norm` of `operands`, along dimension `feature` of the first, as the
+    /// StableHLO specification defines each.
+    pub(crate) fn normalized(&mut self, norm: Norm, operands: &[Value], results: &[Value], epsilon: f64, feature: usize) {
+        let x = operands[0];
+        let (mean, variance) = match norm {
+            Norm::Training => {
+                let mean = self.means(x, feature);
+                let spread = self.per_feature(mean, feature, x);
+                let centered = self.binary(Binary::Subtract, x, spread);
+                let squares = self.binary(Binary::Multiply, centered, centered);
+                (mean, self.means(squares, feature))
+            }
+            _ => (operands[if norm == Norm::Grad { 2 } else { 3 }], operands[if norm == Norm::Grad { 3 } else { 4 }]),
+        };
+        let spread = self.per_feature(mean, feature, x);
+        let centered = self.binary(Binary::Subtract, x, spread);
+        let more = self.by_float(Binary::Add, variance, epsilon);
+        let deviation = self.unary(Unary::Sqrt, more);
+        let spread = self.per_feature(deviation, feature, x);
+        let normal = self.binary(Binary::Divide, centered, spread);
+        let scale = self.per_feature(operands[1], feature, x);
+        if norm == Norm::Grad {
+            let given = operands[4];
+            let products = self.binary(Binary::Multiply, given, normal);
+            let [mean_given, mean_products] = [given, products].map(|value| self.means(value, feature));
+            let count = self.shape(x).dims.iter().product::<u64>() / self.shape(x).dims[feature];
+            let [offset, scales] = [mean_given, mean_products].map(|mean| self.by_float(Binary::Multiply, mean, count as f64));
+            let [mean_given, mean_products] = [mean_given, mean_products].map(|mean| self.per_feature(mean, feature, x));
+            let less = self.binary(Binary::Subtract, given, mean_given);
+            let along = self.binary(Binary::Multiply, normal, mean_products);
+            let less = self.binary(Binary::Subtract, less, along);
+            let per = self.binary(Binary::Divide, scale, spread);
+            let operand = self.binary(Binary::Multiply, per, less);
+            for (found, result) in [operand, scales, offset].into_iter().zip(results) {
+                self.becomes(found, *result);
+            }
+            return;
+        }
+        let scaled = self.binary(Binary::Multiply, scale, normal);
+        let offset = self.per_feature(operands[2], feature, x);
+        let found = self.binary(Binary::Add, scaled, offset);
+        self.becomes(found, results[0]);
+        if norm == Norm::Training {
+            self.becomes(mean, results[1]);
+            self.becomes(variance, results[2]);
+        }
+    }
+}
+
 // --- complex numbers on devices ---------------------------------------------------------------------
 
 impl Maker<'_> {
@@ -330,9 +415,9 @@ impl Maker<'_> {
         self.select(is_zero, zero, found)
     }
 
-    /// A body that adds two floats of 32 bits.
-    fn adds(&mut self) -> usize {
-        let args = [self.value(Element::F32, &[]), self.value(Element::F32, &[])];
+    /// A body that adds two elements.
+    fn adds(&mut self, element: Element) -> usize {
+        let args = [self.value(element, &[]), self.value(element, &[])];
         let mut inside = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
         let sum = inside.binary(Binary::Add, args[0], args[1]);
         let nodes = inside.nodes;
@@ -421,7 +506,7 @@ impl Maker<'_> {
                 let (parts, starts) = (self.parts(*value), self.parts(*start));
                 let shape = self.values[result].dims.clone();
                 let sums = [0, 1].map(|nth| {
-                    let adds = self.adds();
+                    let adds = self.adds(Element::F32);
                     self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], Element::F32, &shape)
                 });
                 self.of_parts(sums)

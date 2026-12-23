@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use rime_xla::loops::Pass;
 
 use crate::Error;
-use crate::composed::{Algorithm, Convolution, Fourier, Maker, Places, Windows};
+use crate::composed::{Algorithm, Convolution, Fourier, Maker, Norm, Places, Windows};
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::rename;
 use crate::number::{Class, Element, Number};
@@ -435,6 +435,12 @@ impl Builder {
         }
     }
 
+    /// The float of type `ty` that `bits` are.
+    fn float(&self, ty: TypeId, bits: u64) -> Option<f64> {
+        let Type::Element(element) = &self.module.types[ty] else { return None };
+        Element::from_name(element).map(|element| Number::read(element, &bits.to_le_bytes()).float())
+    }
+
     fn integer(&self, op: OpId, name: &str) -> Result<i64, Error> {
         match self.value(op, name)? {
             Attr::Integer { value, .. } => Ok(*value),
@@ -675,6 +681,46 @@ impl Builder {
                 };
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 done = maker.random(algorithm, *state, [*after, *bits]).then_some(maker.nodes);
+            }
+            (name @ ("stablehlo.batch_norm_inference" | "stablehlo.batch_norm_training" | "stablehlo.batch_norm_grad"), ..) => {
+                let epsilon = match self.value(op, "epsilon")? {
+                    Attr::Float { ty, bits } => self.float(*ty, *bits),
+                    _ => None,
+                };
+                let Some(epsilon) = epsilon else { return self.unfit(op, "epsilon") };
+                let x = shape(self, node.operands[0]);
+                let Some(feature) = usize::try_from(self.integer(op, "feature_index")?).ok().filter(|dim| *dim < x.dims.len()) else {
+                    return self.unfit(op, "feature_index");
+                };
+                let norm = match name {
+                    "stablehlo.batch_norm_inference" => Norm::Inference,
+                    "stablehlo.batch_norm_training" => Norm::Training,
+                    _ => Norm::Grad,
+                };
+                // Of floats it computes with, the operand and what is shaped like it, and the others one for each feature.
+                let features = Shape { element: x.element, dims: vec![x.dims[feature]] };
+                let like = |value: &Value| {
+                    let found = shape(self, *value);
+                    found == x || found == features
+                };
+                let wide = |value: &Value| shape(self, *value) == x;
+                let (ins, outs) = match norm {
+                    Norm::Inference => (vec![true, false, false, false, false], vec![true]),
+                    Norm::Training => (vec![true, false, false], vec![true, false, false]),
+                    Norm::Grad => (vec![true, false, false, false, true], vec![true, false, false]),
+                };
+                let fits = x.element.class() == Class::Float
+                    && x.element.is_number()
+                    && node.operands.len() == ins.len()
+                    && node.results.len() == outs.len()
+                    && node.operands.iter().chain(&node.results).zip(ins.iter().chain(&outs)).all(|(value, is_wide)| {
+                        like(value) && wide(value) == *is_wide
+                    });
+                if fits {
+                    let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                    maker.normalized(norm, &node.operands, &node.results, epsilon, feature);
+                    done = Some(maker.nodes);
+                }
             }
             ("stablehlo.fft", [value], [result]) => {
                 let kind = match self.value(op, "fft_type")? {
@@ -1158,13 +1204,10 @@ impl Builder {
             let setting = match &self.module.attrs[*attr] {
                 Attr::Bool(val) => Setting::Bool(*val),
                 Attr::Integer { value, .. } => Setting::Integer(*value),
-                Attr::Float { ty, bits } => {
-                    let Type::Element(element) = &self.module.types[*ty] else {
-                        return self.unfit(op, name);
-                    };
-                    let element = Element::from_name(element).map_or_else(|| self.unfit(op, name), Ok)?;
-                    Setting::Float(Number::read(element, &bits.to_le_bytes()).float())
-                }
+                Attr::Float { ty, bits } => match self.float(*ty, *bits) {
+                    Some(val) => Setting::Float(val),
+                    None => return self.unfit(op, name),
+                },
                 Attr::String(text) => Setting::Text(text.clone()),
                 _ => match self.listed(*attr) {
                     Some(items) => Setting::Integers(items),
@@ -1963,6 +2006,52 @@ mod tests {
         let found = run(&compiled, &vec![vec![given]]).remove(0).remove(0);
         let found: Vec<f32> = found.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect();
         assert_eq!([found[0], found[1], found[3]], [2.0, 1.0, 2.0], "{found:?}");
+    }
+
+    /// Batch normalisations are what the specification says they are, of each feature apart.
+    #[test]
+    fn batch_norms_are_of_each_feature() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::run;
+        use crate::options::Options;
+        let x = [[1.0f64, 2.0], [3.0, 4.0], [5.0, 9.0]];
+        let (scale, offset, epsilon) = ([2.0, 3.0], [1.0, -1.0], 0.25);
+        let mean = |of: &dyn Fn(usize) -> f64| (0..3).map(of).sum::<f64>() / 3.0;
+        let means = [0, 1].map(|c| mean(&|r| x[r][c]));
+        let deviations = [0, 1].map(|c| (mean(&|r| (x[r][c] - means[c]).powi(2)) + epsilon).sqrt());
+        let normal = |r: usize, c: usize| (x[r][c] - means[c]) / deviations[c];
+        let trained: Vec<f64> = (0..6).map(|at| scale[at % 2] * normal(at / 2, at % 2) + offset[at % 2]).collect();
+        // Of what is given back as the operand itself.
+        let back = |at: usize| {
+            let (r, c) = (at / 2, at % 2);
+            scale[c] / deviations[c] * (x[r][c] - means[c] - normal(r, c) * mean(&|r| x[r][c] * normal(r, c)))
+        };
+        let (t, f) = ("tensor<3x2xf32>", "tensor<2xf32>");
+        let norm = "<{epsilon = 2.500000e-01 : f32, feature_index = 1 : i64}>";
+        let given = format!(
+            "%s = \"stablehlo.constant\"() <{{value = dense<[2.0, 3.0]> : {f}}}> : () -> {f}
+             %o = \"stablehlo.constant\"() <{{value = dense<[1.0, -1.0]> : {f}}}> : () -> {f}
+             %n:3 = \"stablehlo.batch_norm_training\"(%a, %s, %o) {norm} : ({t}, {f}, {f}) -> ({t}, {f}, {f})"
+        );
+        let inferred = format!("%r = \"stablehlo.batch_norm_inference\"(%a, %s, %o, %n#1, %n#2) {norm} : ({t}, {f}, {f}, {f}, {f}) -> {t}");
+        let grads = format!(
+            "%g:3 = \"stablehlo.batch_norm_grad\"(%a, %s, %n#1, %n#2, %a) {norm} : ({t}, {f}, {f}, {f}, {t}) -> ({t}, {f}, {f})
+             %r = \"stablehlo.negate\"(%g#0) : ({t}) -> {t}"
+        );
+        let cases = [
+            ("trained", format!("%r = \"stablehlo.negate\"(%n#0) : ({t}) -> {t}"), trained.iter().map(|val| -val).collect::<Vec<_>>()),
+            ("inferred", inferred, trained.clone()),
+            ("back", grads, (0..6).map(|at| -back(at)).collect()),
+        ];
+        let bytes: Vec<u8> = x.iter().flatten().flat_map(|val| (*val as f32).to_le_bytes()).collect();
+        for (case, body, wanted) in cases {
+            let program = with(t, &format!("{given}\n{body}")).expect("a module");
+            let compiled = compile(program, &Options::default(), &Target::default()).expect("a program");
+            let found = run(&compiled, &vec![vec![bytes.clone()]]).remove(0).remove(0);
+            let found: Vec<f64> = found.as_chunks::<4>().0.iter().map(|bytes| f64::from(f32::from_le_bytes(*bytes))).collect();
+            let near = found.iter().zip(&wanted).all(|(found, wanted)| (found - wanted).abs() < 1e-5 * (1.0 + wanted.abs()));
+            assert!(near, "{case}: {found:?} is not {wanted:?}");
+        }
     }
 
     #[test]
