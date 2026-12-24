@@ -126,12 +126,16 @@ fn devices_and_memories_are_there_until_the_client_is_not() {
     let devices = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
     let memories = get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client }));
     let memories = list(memories.addressable_memories, memories.num_addressable_memories);
-    // Each device's own memory, then the host's pinned memory it reaches, which a buffer is put in by its handle.
+    // Each device's own memory, then the host's pinned memory it reaches, which a buffer is put in by its handle. No two
+    // memories of the client have one id.
+    let mut seen = std::collections::HashSet::new();
     for (device, theirs) in list(devices.devices, devices.num_devices).iter().zip(memories.chunks(Space::ALL.len())) {
         let own = get!(Device_AddressableMemories(PJRT_Device_AddressableMemories_Args { device: *device }));
         assert_eq!(list(own.memories, own.num_memories), theirs);
         let first = get!(Device_DefaultMemory(PJRT_Device_DefaultMemory_Args { device: *device }));
         assert_eq!(first.memory, theirs[0]);
+        let ids = theirs.iter().map(|memory| get!(Memory_Id(PJRT_Memory_Id_Args { memory: *memory })).id);
+        ids.for_each(|id| assert!(seen.insert(id), "memory {id} is two"));
         for (memory, space) in theirs.iter().zip(Space::ALL) {
             let by = get!(Memory_AddressableByDevices(PJRT_Memory_AddressableByDevices_Args { memory: *memory }));
             assert_eq!(list(by.devices, by.num_devices), [*device]);

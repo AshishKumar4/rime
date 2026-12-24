@@ -324,7 +324,9 @@ struct MemoryHandle {
     text: String,
     devices: [*mut PJRT_Device; 1],
     client: Arc<Client>,
+    /// Its own, which no other memory of the client has, and its device's.
     id: i64,
+    device: i64,
     space: Space,
     /// By the address of the key.
     attached: Mutex<HashMap<usize, Attached>>,
@@ -454,7 +456,8 @@ impl ClientHandle {
                     text: format!("{}:{id} {}", handle.name, space.name()),
                     devices: [null_mut()],
                     client: Arc::clone(&handle.client),
-                    id: *id,
+                    id: (nth * Space::ALL.len() + space as usize) as i64,
+                    device: *id,
                     space,
                     attached: Mutex::default(),
                 }))
@@ -737,7 +740,7 @@ functions! {
             (&device.client, device.id, Space::Device)
         } else {
             let memory: &MemoryHandle = behind((*args).memory)?;
-            (&memory.client, memory.id, memory.space)
+            (&memory.client, memory.device, memory.space)
         };
         if !Arc::ptr_eq(of, &client.client) {
             return Err(Error::invalid("a buffer is to be made on a device of another client"));
@@ -1126,21 +1129,28 @@ functions! {
     fn executable_memory(args: PJRT_Executable_GetCompiledMemoryStats_Args) {
         let executable: &ExecutableHandle = behind((*args).executable)?;
         let compiled = executable.executable.compiled();
-        let size = |tensors: &[usize]| -> i64 {
-            tensors.iter().map(|tensor| compiled.tensors[*tensor].shape.bytes() as i64).sum()
+        let hosted = compiled.hosted();
+        // Of the device's memory, and of the host's pinned memory.
+        let size = |tensors: &[usize]| -> [i64; 2] {
+            let bytes = |on_host: bool| {
+                let there = tensors.iter().filter(|tensor| hosted.contains(tensor) == on_host);
+                there.map(|tensor| compiled.tensors[*tensor].shape.bytes() as i64).sum()
+            };
+            [bytes(false), bytes(true)]
         };
         let shared = compiled.inputs.iter().zip(&compiled.aliases).filter(|(_, alias)| alias.is_some());
         let shared: Vec<usize> = shared.map(|(input, _)| *input).collect();
         let (inputs, outputs, alias) = (size(&compiled.inputs), size(&compiled.outputs), size(&shared));
         let workspace = compiled.plan.bytes as i64;
-        let all = inputs + outputs - alias + workspace;
+        let all = inputs[0] + outputs[0] - alias[0] + workspace;
         (*args).generated_code_size_in_bytes = executable.code_bytes as i64;
-        ((*args).argument_size_in_bytes, (*args).output_size_in_bytes) = (inputs, outputs);
-        ((*args).alias_size_in_bytes, (*args).temp_size_in_bytes) = (alias, workspace);
-        ((*args).host_generated_code_size_in_bytes, (*args).host_argument_size_in_bytes) = (0, 0);
-        ((*args).host_output_size_in_bytes, (*args).host_alias_size_in_bytes, (*args).host_temp_size_in_bytes) = (0, 0, 0);
+        ((*args).argument_size_in_bytes, (*args).output_size_in_bytes) = (inputs[0], outputs[0]);
+        ((*args).alias_size_in_bytes, (*args).temp_size_in_bytes) = (alias[0], workspace);
+        ((*args).host_generated_code_size_in_bytes, (*args).host_argument_size_in_bytes) = (0, inputs[1]);
+        ((*args).host_output_size_in_bytes, (*args).host_alias_size_in_bytes) = (outputs[1], alias[1]);
+        (*args).host_temp_size_in_bytes = 0;
         ((*args).peak_memory_in_bytes, (*args).total_size_in_bytes, (*args).total_allocation_bytes) = (all, all, all);
-        ((*args).indefinite_allocations, (*args).peak_unpadded_heap_bytes) = (inputs + outputs - alias, workspace);
+        ((*args).indefinite_allocations, (*args).peak_unpadded_heap_bytes) = (inputs[0] + outputs[0] - alias[0], workspace);
     }
 
     /// The program as it was given. Its size is asked for first, with no place to put it.
@@ -1239,7 +1249,7 @@ functions! {
     fn buffer_copy_to_memory(args: PJRT_Buffer_CopyToMemory_Args) {
         let memory: &MemoryHandle = behind((*args).dst_memory)?;
         let place = (memory.devices[0], behind::<_, DeviceHandle>(memory.devices[0])?.memories);
-        (*args).dst_buffer = copy(behind((*args).buffer)?, (&memory.client, memory.id, memory.space), place)?;
+        (*args).dst_buffer = copy(behind((*args).buffer)?, (&memory.client, memory.device, memory.space), place)?;
     }
 
     fn buffer_to_host(args: PJRT_Buffer_ToHostBuffer_Args) {

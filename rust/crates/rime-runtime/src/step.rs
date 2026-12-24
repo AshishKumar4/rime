@@ -518,8 +518,12 @@ impl Step {
         kind: Kind,
         pairs: &[(Value, Value)],
     ) -> Result<(), RuntimeError> {
-        if matches!(kind, Kind::Permute(_)) {
-            let what = "a permutation says who gets from whom: see `Step::permute`";
+        let what = match kind {
+            Kind::Permute(_) => "a permutation says who gets from whom: see `Step::permute`",
+            Kind::RaggedAllToAll => "a ragged all-to-all says where each row lands: see `Step::ragged_all_to_all`",
+            _ => "",
+        };
+        if !what.is_empty() {
             return Err(RuntimeError::Collective(what.into()));
         }
         self.exchange(among, kind, Vec::new(), pairs, Vec::new())
@@ -945,6 +949,7 @@ fn elements(
         Kind::AllGather => (had.checked_mul(ranks) == Some(got), had),
         Kind::ReduceScatter(_) => (got.checked_mul(ranks) == Some(had), got),
         Kind::AllToAll => (had == got && had.is_multiple_of(ranks), had / ranks),
+        Kind::RaggedAllToAll => (false, 0),
     };
     if dtype != to.dtype || !fits {
         let what = format!("{kind:?} among {ranks} ranks does not make {to:?} of {from:?}");

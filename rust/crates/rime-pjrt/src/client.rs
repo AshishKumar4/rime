@@ -390,11 +390,16 @@ impl Executable {
         }
         // Which of the program's arguments each is, and for which device.
         let of = |nth: usize| (nth % inputs.len(), self.devices[nth / inputs.len()]);
+        let (taken_in, _) = self.spaces();
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
             let wanted = &tensors[inputs[own]].shape;
             if !same(&arg.backend, &self.backend) {
                 return Err(Error::invalid(format!("argument {own} is of another client than the program")));
+            }
+            if arg.space != taken_in[own] {
+                let (given, taken) = (arg.space.name(), taken_in[own].name());
+                return Err(Error::invalid(format!("argument {own} is in {given} memory, and the program takes it in {taken}")));
             }
             if arg.shape != *wanted || arg.device != device {
                 let Shape { element, dims } = &arg.shape;

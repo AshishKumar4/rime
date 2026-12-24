@@ -28,7 +28,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Program, Shape, Value};
+use crate::program::{Node, Op, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -603,9 +603,18 @@ fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
 }
 
 impl Compiled {
-    /// The bytes it has on a device.
+    /// The bytes it has of a device's memory: of its arguments and results those in the host's pinned memory are none.
     pub(crate) fn bytes(&self) -> u64 {
-        footprint(&self.tensors, &self.graph.tensors, &self.plan)
+        let hosted: u64 = self.hosted().iter().map(|tensor| self.tensors[*tensor].shape.bytes() as u64).sum();
+        footprint(&self.tensors, &self.graph.tensors, &self.plan) - hosted
+    }
+
+    /// Its arguments' and results' tensors that are in the host's pinned memory, each once.
+    pub fn hosted(&self) -> std::collections::BTreeSet<usize> {
+        let main = self.program.main();
+        let inputs = self.inputs.iter().zip(main.params.iter().map(|param| param.space));
+        let outputs = self.outputs.iter().zip(main.spaces.iter().copied());
+        inputs.chain(outputs).filter(|(_, space)| *space == Space::PinnedHost).map(|(tensor, _)| *tensor).collect()
     }
 }
 
@@ -640,13 +649,17 @@ fn place(
         // A result takes an argument's memory over where the caller allows it and that is right.
         let value = placer.is(main.results[nth]);
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
-        let bytes = program.values[main.results[nth]].bytes();
-        let alias = alias.filter(|param| program.values[main.args[*param]].bytes() == bytes);
+        // Of as many bytes, in the memory the result is to be in.
+        let (bytes, space) = (program.values[main.results[nth]].bytes(), program.main().spaces[nth]);
+        let fits = |param: &usize| {
+            program.values[main.args[*param]].bytes() == bytes && program.main().params[*param].space == space
+        };
+        let alias = alias.filter(fits);
         // Where it names none, an argument that the caller lets go of for whichever result of as many bytes.
         let donors: Vec<usize> = (program.main().params.iter().enumerate())
             .filter(|(param, own)| own.donor && aliases[*param].is_none())
             .map(|(param, _)| param)
-            .filter(|param| program.values[main.args[*param]].bytes() == bytes)
+            .filter(fits)
             .collect();
         let mut takes = |param: &usize| {
             let goal = Goal { tensor: inputs[*param], old: Some(main.args[*param]) };

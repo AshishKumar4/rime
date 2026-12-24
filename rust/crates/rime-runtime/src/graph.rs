@@ -715,6 +715,7 @@ impl Prepared {
             tables,
             at: Cursor::default(),
             writing_out: false,
+            written: vec![false; layout.slots.len()],
             executable,
             uses: Vec::new(),
         };
@@ -846,8 +847,10 @@ struct Builder<'a> {
     tables: Vec<u64>,
     /// The next of `works`, `captured` and `tables`, which a loop written out comes to again each turn.
     at: Cursor,
-    /// Whether it is writing out a loop, whose collectives' graphs it copies for each turn.
+    /// Whether it is writing out a loop, whose collectives' graphs it copies for each turn, and whether each slot is the
+    /// condition of a loop written out.
     writing_out: bool,
+    written: Vec<bool>,
     executable: Executable,
     /// The nodes of operations that use arguments, those in loops among them.
     uses: Vec<(sys::CUgraphNode, Action)>,
@@ -863,9 +866,28 @@ impl Builder<'_> {
         plan: &StepPlan,
         after: &[sys::CUgraphNode],
     ) -> Result<Vec<sys::CUgraphNode>, RuntimeError> {
+        // CUDA runs no graph in a loop that calls the host or uses events, as NCCL's do where it reaches another
+        // machine, and says no more than that it is invalid: a loop of a fixed number of turns whose collectives do is
+        // written out, with no condition and nothing that counts its turns. One whose turns its data decides was
+        // refused once captured (`refuse_host_calls`).
+        let mut seen = self.at.collective;
+        for node in &frame.nodes {
+            match &node.action {
+                Action::Collective { .. } => seen += 1,
+                Action::Loop { condition, until, body, .. } => {
+                    let within = collectives_in(body);
+                    let calls_host = self.captured[seen..][..within].iter().any(|captured| captured.calls_host);
+                    self.written[*condition] = calls_host && matches!(until, Until::Turns(_));
+                    seen += within;
+                }
+                _ => {}
+            }
+        }
         // An operation before a loop may set its condition, so the handles come first.
         for node in &frame.nodes {
-            if let Action::Loop { condition, .. } = node.action {
+            if let Action::Loop { condition, .. } = node.action
+                && !self.written[condition]
+            {
                 self.conditions[condition] = self.condition(graph)?;
             }
         }
@@ -888,6 +910,7 @@ impl Builder<'_> {
                     }
                     added
                 }
+                Action::Count { condition, .. } if self.written[condition] => self.empty(graph, &waits)?,
                 Action::Count {
                     condition,
                     counter,
@@ -969,18 +992,9 @@ impl Builder<'_> {
                     ..
                 } => {
                     let (_, plan) = loops.next().expect("every loop has a plan");
-                    // CUDA runs no graph in a loop that calls the host or uses events, as NCCL's do where it
-                    // reaches another machine, and says no more than that it is invalid.
-                    let calls_host = (self.captured[self.at.collective..][..collectives_in(body)].iter())
-                        .any(|captured| captured.calls_host);
-                    match (calls_host, until) {
-                        (false, _) => {
-                            let (added, turn) = self.while_node(graph, &waits, self.conditions[condition])?;
-                            self.add(turn, body, plan, &[])?;
-                            added
-                        }
+                    match until {
                         // Its turns written out, each after the one before.
-                        (true, Until::Turns(turns)) => {
+                        Until::Turns(turns) if self.written[condition] => {
                             let (first, mut last) = (self.at, waits);
                             let outer = std::mem::replace(&mut self.writing_out, true);
                             for _ in 0..turns {
@@ -991,7 +1005,11 @@ impl Builder<'_> {
                             self.writing_out = outer;
                             last[0]
                         }
-                        (true, Until::Zero(_)) => unreachable!("such a loop is refused once captured"),
+                        _ => {
+                            let (added, turn) = self.while_node(graph, &waits, self.conditions[condition])?;
+                            self.add(turn, body, plan, &[])?;
+                            added
+                        }
                     }
                 }
             });
@@ -1282,7 +1300,9 @@ impl Graph {
             }
             reached.sort_unstable();
             reached.dedup();
-            reach(&self.gpu, &reached)
+            reach(&self.gpu, &reached)?;
+            // Its counts are none before any other is told it may go on, and so writes there.
+            stream.synchronize()
         };
         // All go on, or none, before any makes its collectives, in which the others would wait for it.
         let placed = placed(stream);

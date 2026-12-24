@@ -2,7 +2,7 @@
 //! (`stand_in_nccl.h`), which moves and reduces the bytes but only once every rank has come.
 
 use rime_graph::Disagreement::Stuck;
-use rime_runtime::{Collective, Communicator, CommunicatorId, Reduction};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Ragged, Reduction};
 
 use super::*;
 use crate::common::ranks::{Rank, on_ranks};
@@ -688,6 +688,45 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
         "{}",
         errors[1]
     );
+    assert_sound(&mut driver);
+}
+
+/// A ragged all-to-all among ranks is a collective of their schedule: a step with one needs the others to compile it
+/// with, and ranks that come to it and to an all-reduce in other orders are all refused, before any waits for another.
+#[test]
+fn a_ragged_all_to_all_comes_in_the_ranks_order() {
+    let mut driver = Driver::take();
+    let errors = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let [operand, output, result] = [(); 3].map(|()| rank.words(&[0; 4]));
+        let offsets = [(); 3].map(|()| rank.words(&[0; 2]));
+        let sum = rank.words(&[1]);
+        let ragged = |step: &mut Step| Ragged {
+            operand: step.tensor(&operand),
+            output: step.tensor(&output),
+            offsets: [0, 1, 2].map(|nth| step.tensor(&offsets[nth])),
+            indices: [Index { bytes: 4, signed: true }; 3],
+            result: step.tensor(&result),
+            row_bytes: 4,
+        };
+        let mut alone = Step::new();
+        let made = ragged(&mut alone);
+        alone.ragged_all_to_all(Some(&world), made).unwrap();
+        let (gpu, mut stream) = (rank.gpu.clone(), rank.gpu.stream().unwrap());
+        assert!(matches!(gpu.compile(&mut stream, alone), Err(RuntimeError::Alone)));
+        let mut step = Step::new();
+        let sum_ = step.tensor(&sum);
+        let made = ragged(&mut step);
+        if rank.number == 0 {
+            step.ragged_all_to_all(Some(&world), made).unwrap();
+            step.collective(&world, SUM, &[(sum_, sum_)]).unwrap();
+        } else {
+            step.collective(&world, SUM, &[(sum_, sum_)]).unwrap();
+            step.ragged_all_to_all(Some(&world), made).unwrap();
+        }
+        rank.compile(step).map(drop).unwrap_err()
+    });
+    assert!(errors.iter().all(|error| matches!(error, RuntimeError::Disagreement(_))), "{errors:?}");
     assert_sound(&mut driver);
 }
 
