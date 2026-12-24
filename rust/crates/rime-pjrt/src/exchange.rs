@@ -134,7 +134,7 @@ impl Room {
                 let started = std::thread::Builder::new().spawn_scoped(scope, move || run(own, device));
                 threads.push(started.map_err(|why| {
                     room.leave(true);
-                    Error::exhausted(format!("no thread for a device: {why}"))
+                    Error::unavailable(format!("no thread for a device: {why}"))
                 })?);
             }
             let ended = threads.into_iter().map(|thread| match thread.join() {
