@@ -2057,7 +2057,8 @@ mod tests {
 
     /// The work an attention forward does, counted as its clusters run, is that of its plan (nvgpu-lean's
     /// `NV.Bounds.Work` of the launch): the multiply-adds of every tile's scores and values (Lean `forwardMacs`), each
-    /// operand byte read once and each result byte written once, whether `mma.sync`, `wgmma` or `tcgen05` multiplies.
+    /// operand byte read once and each result byte written once, whether `mma.sync`, `wgmma` or `tcgen05` multiplies;
+    /// and no plain load's latency binds it.
     #[test]
     fn an_attention_forward_does_the_work_of_its_tiles() {
         use crate::codegen::attention::derive_attention_plan;
@@ -2135,6 +2136,15 @@ mod tests {
             assert_eq!(work.read_bytes, 3 * heads * seq * dim * 2, "{target_sm:?}");
             assert_eq!(work.dram_candidates, work.read_bytes, "{target_sm:?}");
             assert_eq!(work.write_bytes, heads * seq * (dim + 2) * 4, "{target_sm:?}");
+            // Bound by its work, not by waiting on its plain loads (`floor::work_binds`).
+            let ctas = u64::from(seq.div_ceil(bq) as u32) * heads * u64::from(plan.cluster_ctas.max(1));
+            let shape = crate::codegen::floor::LaunchShape {
+                ctas,
+                threads: generated.threads_per_block,
+                smem_bytes: generated.smem_bytes,
+            };
+            let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
+            assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
         }
     }
 
