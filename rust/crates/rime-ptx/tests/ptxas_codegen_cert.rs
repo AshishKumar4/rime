@@ -3739,6 +3739,38 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
     }
+    // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
+    for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (own, documents) in [(false, false), (true, true)] {
+            let spec = rime_ptx::codegen::attention::bits::PackedBitsSpec {
+                target_sm: sm,
+                rows: 2,
+                queries: 4096,
+                entries: 256,
+                words: 128,
+                own,
+                documents,
+                uses_pdl: false,
+            };
+            let bits = rime_ptx::codegen::attention::bits::emit_packed_bits_ptx(spec).unwrap();
+            let label = format!("packed_bits_{sm:?}{}", if documents { "_own_docs" } else { "" });
+            check_clean_cubin(&label, &bits, sm, &bits.module.kernels[0].name, ptxas, &scratch, &mut report);
+        }
+        let slots = rime_ptx::codegen::attention::bits::PackedSlotBitsSpec {
+            target_sm: sm,
+            rows: 2,
+            queries: 4096,
+            kept: 64,
+            keys: 4000,
+            uses_pdl: false,
+        };
+        let bits = rime_ptx::codegen::attention::bits::emit_packed_slot_bits_ptx(slots).unwrap();
+        let label = format!("packed_slot_bits_{sm:?}");
+        check_clean_cubin(&label, &bits, sm, &bits.module.kernels[0].name, ptxas, &scratch, &mut report);
+    }
     report
 }
 

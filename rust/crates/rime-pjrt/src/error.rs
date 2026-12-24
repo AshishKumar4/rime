@@ -66,8 +66,15 @@ impl Error {
         Self::new(Code::NotFound, message)
     }
 
+    /// Memory is too little for what was asked: of the device's, for a device's program. Nothing else is said so, so
+    /// that a caller may take less of it on this code alone, which carries nothing more.
     pub fn exhausted(message: impl Into<String>) -> Self {
         Self::new(Code::ResourceExhausted, message)
+    }
+
+    /// Something the system has none of now, but for memory.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(Code::Unavailable, message)
     }
 
     /// The caller asked for something that is gone, or not there yet.
