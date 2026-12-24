@@ -3,6 +3,8 @@
 //! - R2: `MixedSourcesOptions` (`backward`, `last_partial` `Partial(state, anchor)`, `emit_stream`, `shifted`)
 //! - R3: `GatedReadSpec` (forward + interleaved `run_cols` backward with `other` and `parted` cotangent hook)
 
+use std::sync::Arc;
+
 use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -13,6 +15,7 @@ use rime_ptx::codegen::rows::{
     emit_mixed_sources_ptx_with_options, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands,
 };
+use rime_runtime::cuda_core::{Context, DeviceAllocation, RawDeviceBuffer, sys};
 use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
 
 use crate::common::load;
@@ -285,9 +288,11 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
     }
 
     // 4. R1.2: unweighted `after_cast` + `silu` epilogue must NOT round `x * mult` before epilogue
-    //    (Dew norm_swiglu.py:725-733,791-796).
+    //    (Dew norm_swiglu.py:725-733,791-796). At `x[0] = 0.5625, x[1..] = 0.25`, `x[0]*inv = 2.18165`
+    //    gives `bf16(silu(2.18165)) = 1.9609375`, whereas premature rounding `bf16(2.18165) = 2.1875`
+    //    would give `bf16(silu(2.1875)) = 1.96875`.
     let uw_cols = 64usize;
-    let uw_x: Vec<f32> = (0..uw_cols).map(|c| if c == 0 { 1.0 } else { 0.25 }).collect();
+    let uw_x: Vec<f32> = (0..uw_cols).map(|c| if c == 0 { 0.5625 } else { 0.25 }).collect();
     let uw_dy = vec![1.0f32; uw_cols];
     let uw_spec = RowNormSpec {
         io_dtype: ReductionIoDType::F32,
@@ -328,8 +333,20 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
     let m_uw_bf16 = gpu.zeros(&mut stream, BufferDType::F32, &[1]).unwrap();
     stream.run(k_uw_f32.launch(&[&d_uw_x], &[&y_uw_f32, &m_uw_f32], &[Scalar::F32(eps)]).unwrap()).unwrap();
     stream.run(k_uw_bf16.launch(&[&d_uw_x], &[&y_uw_bf16, &m_uw_bf16], &[Scalar::F32(eps)]).unwrap()).unwrap();
-    // F32 out vs BF16 out: since `x*inv` is unrounded before `silu`, `bf16(y_f32) == y_bf16`
-    // and both backward `dx` values (with identical `dy=1.0`) must agree!
+    let got_y_uw_f32 = values(&mut stream, &y_uw_f32);
+    let got_y_uw_bf16 = values(&mut stream, &y_uw_bf16);
+    assert_eq!(
+        got_y_uw_bf16[0], 1.9609375,
+        "R1.2 unweighted after_cast epilogue fwd rounded x*mult before silu (got {})",
+        got_y_uw_bf16[0]
+    );
+    for (c, (&yf, &yb)) in got_y_uw_f32.iter().zip(&got_y_uw_bf16).enumerate() {
+        assert_eq!(
+            yb,
+            bf16_round(yf),
+            "R1.2 unweighted after_cast epilogue fwd diverged at c={c}: f32={yf} bf16={yb}"
+        );
+    }
     let k_uw_bwd_f32 = load(&gpu, &emit_row_norm_bwd_ptx_with_operands(uw_spec, uw_bwd_ops, facts).unwrap());
     let k_uw_bwd_bf16 = load(&gpu, &emit_row_norm_bwd_ptx_with_operands(uw_spec, uw_bwd_bf16_ops, facts).unwrap());
     let dx_uw_f32 = gpu.zeros(&mut stream, BufferDType::F32, &[1, uw_cols as u64]).unwrap();
@@ -345,10 +362,28 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         );
     }
 
-    // 5. R1.3: F32 x+output with BF16 branch and unaligned row stride (`cols=65`, `Streaming` tier)
-    //    exercises `can_vec_p1=false, can_vec_p2=true` reading `%rd_stream_row` without misalign fault.
+    // 5. R1.3: F32 x+output (both 16B-aligned, `cols=64`) with BF16 branch (`can_vec_p1=false,
+    //    can_vec_p2=true`) and `Streaming` tier (`stage_cap=0`) paired with a +4B-offset `stream`
+    //    buffer: without checking `%rd_stream_row` in `can_vec_p2`, Pass 2 would misalign-fault.
+    struct ShiftedAlloc {
+        memory: RawDeviceBuffer,
+        offset: usize,
+        bytes: usize,
+    }
+    // SAFETY: `memory` stays alive for the lifetime of `ShiftedAlloc` and `offset + bytes <= memory.len_bytes()`.
+    unsafe impl DeviceAllocation for ShiftedAlloc {
+        fn device_ptr(&self) -> sys::CUdeviceptr {
+            self.memory.cu_deviceptr() + self.offset as u64
+        }
+        fn len_bytes(&self) -> usize {
+            self.bytes
+        }
+        fn context(&self) -> Arc<Context> {
+            self.memory.context().clone()
+        }
+    }
     let st_rows = 2usize;
-    let st_cols = 65usize;
+    let st_cols = 64usize;
     let st_x = synth(st_rows * st_cols, 7, 1.0);
     let st_br: Vec<f32> = synth(st_rows * st_cols, 8, 0.5).into_iter().map(bf16_round).collect();
     let st_spec = RowNormSpec {
@@ -367,13 +402,36 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
     let d_st_x = upload_f32(&gpu, &mut stream, &[st_rows as u64, st_cols as u64], &st_x);
     let d_st_br = upload(&gpu, &mut stream, &[st_rows as u64, st_cols as u64], &st_br);
     let y_st = gpu.zeros(&mut stream, BufferDType::F32, &[st_rows as u64, st_cols as u64]).unwrap();
-    let s_st = gpu.zeros(&mut stream, BufferDType::F32, &[st_rows as u64, st_cols as u64]).unwrap();
+    let s_backing = gpu.zeros(&mut stream, BufferDType::F32, &[(st_rows * st_cols + 1) as u64]).unwrap();
+    let s_bytes = st_rows * st_cols * 4;
+    let s_storage = RawDeviceBuffer::foreign(
+        Arc::new(ShiftedAlloc {
+            memory: s_backing.storage().clone(),
+            offset: 4,
+            bytes: s_bytes,
+        }),
+        s_bytes,
+    );
+    // SAFETY: `s_storage` owns a live 4B-aligned sub-slice of zeroed `s_backing` unused elsewhere.
+    let s_st = unsafe { Tensor::from_storage(BufferDType::F32, &[st_rows as u64, st_cols as u64], s_storage) }.unwrap();
+    assert_eq!(d_st_x.storage().cu_deviceptr() % 16, 0);
+    assert_eq!(y_st.storage().cu_deviceptr() % 16, 0);
+    assert_eq!(s_st.storage().cu_deviceptr() % 16, 4);
     let m_st = gpu.zeros(&mut stream, BufferDType::F32, &[st_rows as u64]).unwrap();
     stream
         .run(k_st.launch(&[&d_st_x, &d_st_br], &[&y_st, &s_st, &m_st], &[Scalar::F32(eps)]).unwrap())
         .unwrap();
     let want_s_st: Vec<f64> = st_x.iter().zip(&st_br).map(|(&a, &b)| f64::from(a + b)).collect();
+    let mut want_y_st = vec![0.0f64; st_rows * st_cols];
+    for r in 0..st_rows {
+        let sq: f64 = want_s_st[r * st_cols..(r + 1) * st_cols].iter().map(|&v| v * v).sum();
+        let inv = (sq / st_cols as f64 + f64::from(eps)).sqrt().recip();
+        for c in 0..st_cols {
+            want_y_st[r * st_cols + c] = want_s_st[r * st_cols + c] * inv;
+        }
+    }
     assert_near("R1.3 unaligned F32+BF16 stream", &values(&mut stream, &s_st), &want_s_st, 1e-5);
+    assert_near("R1.3 unaligned F32+BF16 y", &values(&mut stream, &y_st), &want_y_st, 1e-5);
 }
 
 #[test]
