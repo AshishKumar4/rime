@@ -1872,10 +1872,10 @@ fn pick_prefill_kv(
         )?;
         return Ok((req.requested_block_kv, res));
     }
-    // A backward's tile is square with `mma.sync` and on Hopper (`validate_prefill_tiles`); Blackwell's takes as many keys
-    // as its rows where they fit, else 64.
+    // A backward's tile takes as many keys as rows where they fit, else 64 where its family takes fewer keys than rows
+    // (Blackwell's: `validate_prefill_tiles`, which refuses the narrower tile elsewhere).
     if is_bwd {
-        match try_prefill_candidate(
+        return match try_prefill_candidate(
             facts,
             true,
             req.dtype,
@@ -1890,12 +1890,12 @@ fn pick_prefill_kv(
             req.values_in_key,
             req.makes,
         ) {
-            Ok(res) => return Ok((block_q, res)),
+            Ok(res) => Ok((block_q, res)),
             Err(why) => {
-                if block_q == 64 || !matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+                if block_q == 64 {
                     return Err(why);
                 }
-                let res = try_prefill_candidate(
+                match try_prefill_candidate(
                     facts,
                     true,
                     req.dtype,
@@ -1909,10 +1909,12 @@ fn pick_prefill_kv(
                     req.staged_key_bytes,
                     req.values_in_key,
                     req.makes,
-                )?;
-                return Ok((64, res));
+                ) {
+                    Ok(res) => Ok((64, res)),
+                    Err(_) => Err(why),
+                }
             }
-        }
+        };
     }
     match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes) {
         Ok(res) => Ok((64, res)),
