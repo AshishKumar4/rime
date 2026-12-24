@@ -1165,7 +1165,7 @@ impl Builder {
                 let dims = self.dims(op, "permutation", from.dims.len())?;
                 let permuted = dims.iter().map(|dim| from.dims[*dim]);
                 let fits = dims.len() == from.dims.len() && permuted.eq(to.dims.iter().copied());
-                (fits && from.element == to.element).then_some(Op::Transpose { dims })
+                (fits && from.element == to.element).then(|| Op::transpose(dims, &from.dims))
             }
             ("slice", [from], [to]) => self.slice(op, from, to)?,
             ("concatenate", [first, ..], [to]) => {
@@ -1872,6 +1872,13 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
+    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
+    /// past another is of size 1, as it then leaves each element where it was.
+    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
+        let moved = order.iter().filter(|dim| dims[**dim] != 1);
+        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
+    }
+
     /// The bodies it has, but for those of a function.
     pub(crate) fn bodies(&self) -> Vec<usize> {
         match self {

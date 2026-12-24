@@ -1234,6 +1234,40 @@ fn folds_whose_bodies_call_functions_compute_on_a_device() {
     near(&found, &want, &compiled);
 }
 
+/// A page pool's rows written as a server's batched step writes keys, in the pool it takes over: under vmap the write is a
+/// scatter over a batch of one, between transposes that only move that axis of size 1, which leave every element where
+/// it was and so copy nothing.
+#[test]
+fn a_pool_written_between_transposes_of_an_axis_of_one_is_written_in_place() {
+    let (pool, wide, upright) = ("tensor<2x33x16x32xf32>", "tensor<2x1x33x16x32xf32>", "tensor<1x2x33x16x32xf32>");
+    let (places, rows) = ("tensor<1x3x1x2xi32>", "tensor<1x2x3x1x32xf32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({pool}, {places}, {rows}) -> {pool},
+                              arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{}}, {{}}]}}> ({{
+             ^bb0(%pool: {pool}, %at: {places}, %rows: {rows}):
+             %wide = \"stablehlo.reshape\"(%pool) : ({pool}) -> {wide}
+             %upright = \"stablehlo.transpose\"(%wide) <{{permutation = array<i64: 1, 0, 2, 3, 4>}}> : ({wide}) -> {upright}
+             %written = \"stablehlo.scatter\"(%upright, %at, %rows) <{{scatter_dimension_numbers = #stablehlo.scatter<
+               update_window_dims = [1, 4], inserted_window_dims = [2, 3], input_batching_dims = [0],
+               scatter_indices_batching_dims = [0], scatter_dims_to_operand_dims = [2, 3], index_vector_dim = 3>}}> ({{
+               ^bb0(%old: tensor<f32>, %new: tensor<f32>):
+               \"stablehlo.return\"(%new) : (tensor<f32>) -> ()
+             }}) : ({upright}, {places}, {rows}) -> {upright}
+             %back = \"stablehlo.transpose\"(%written) <{{permutation = array<i64: 1, 0, 2, 3, 4>}}> : ({upright}) -> {wide}
+             %result = \"stablehlo.reshape\"(%back) : ({wide}) -> {pool}
+             \"func.return\"(%result) : ({pool}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let (compiled, found, want) = both(&program, &mut Random(9));
+    assert!(found == want);
+    assert_eq!(compiled.aliases, [Some(0), None, None]);
+    // Of the pool's bytes, none more than the rows and their places.
+    assert!(compiled.plan.bytes < 2 * 33 * 16 * 32 * 4, "{}", compiled.plan.bytes);
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };

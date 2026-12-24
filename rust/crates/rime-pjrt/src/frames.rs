@@ -329,7 +329,8 @@ impl Writer<'_> {
         let apart = [&dims[..dim], &[count], &each[dim..]].concat();
         let apart = self.node(Op::Reshape, from, (element, apart), work);
         let order = [&[dim][..], &(0..dim).collect::<Vec<_>>(), &(dim + 1..=dims.len()).collect::<Vec<_>>()].concat();
-        self.node(Op::Transpose { dims: order }, apart, (element, [&[count], &each[..]].concat()), work)
+        let op = Op::transpose(order, &self.program.values[apart].dims);
+        self.node(op, apart, (element, [&[count], &each[..]].concat()), work)
     }
 
     /// The other way: the first dimension of `from` counts parts, which become one along `dim` of the rest.
@@ -337,7 +338,7 @@ impl Writer<'_> {
         let Shape { element, dims } = self.program.values[from].clone();
         let order = [&(1..=dim).collect::<Vec<_>>()[..], &[0], &(dim + 1..dims.len()).collect::<Vec<_>>()].concat();
         let to = order.iter().map(|dim| dims[*dim]).collect();
-        let apart = self.node(Op::Transpose { dims: order }, from, (element, to), work);
+        let apart = self.node(Op::transpose(order, &dims), from, (element, to), work);
         let node = Node { op: Op::Reshape, operands: vec![apart], results: vec![result], ..Node::default() };
         work.push(Work::of(node));
     }
