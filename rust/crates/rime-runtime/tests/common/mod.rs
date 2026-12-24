@@ -119,7 +119,8 @@ pub fn epilogue(target_sm: TargetSm, cols: u32) -> GeneratedKernel {
 
 pub fn load(gpu: &Gpu, kernel: &GeneratedKernel) -> Kernel {
     // SAFETY: rime-ptx emitted the PTX and its ABI together.
-    unsafe { Kernel::load_ptx(gpu, kernel) }.unwrap()
+    unsafe { Kernel::load_ptx(gpu, &kernel.ptx_text, &kernel.symbol, &kernel.formal_abi, kernel.module.target_sm) }
+        .unwrap()
 }
 
 /// `kernel` compiled by the ptxas `DEW_PTXAS` names, as a bundle holds it.
