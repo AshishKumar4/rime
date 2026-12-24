@@ -1165,6 +1165,75 @@ fn exported_programs_compute_the_same_on_a_device() {
     }
 }
 
+/// A fold whose body calls functions, as JAX writes `jnp.where`, computes on a device as by its definition: the largest
+/// of each row, and of several at once its largest, its sum scaled to that, and the first column it is in.
+#[test]
+fn folds_whose_bodies_call_functions_compute_on_a_device() {
+    let (x, f, i) = ("tensor<32x16xf32>", "tensor<f32>", "tensor<i32>");
+    let (rows, row) = ("(tensor<32xf32>, tensor<32xf32>, tensor<32xi32>)", "tensor<32xf32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\",
+             function_type = ({x}) -> ({row}, tensor<32xf32>, tensor<32xf32>, tensor<32xi32>)}}> ({{
+             ^bb0(%x: {x}):
+             %low = \"stablehlo.constant\"() <{{value = dense<0xFF800000> : {f}}}> : () -> {f}
+             %zero = \"stablehlo.constant\"() <{{value = dense<0.0> : {f}}}> : () -> {f}
+             %first = \"stablehlo.constant\"() <{{value = dense<0> : {i}}}> : () -> {i}
+             %ones = \"stablehlo.constant\"() <{{value = dense<1.0> : {x}}}> : () -> {x}
+             %columns = \"stablehlo.iota\"() <{{iota_dimension = 1 : i64}}> : () -> tensor<32x16xi32>
+             %most = \"stablehlo.reduce\"(%x, %low) <{{dimensions = array<i64: 1>}}> ({{
+               ^bb0(%a: {f}, %b: {f}):
+               %above = \"stablehlo.compare\"(%a, %b) <{{comparison_direction = #stablehlo<comparison_direction GT>}}>
+                 : ({f}, {f}) -> tensor<i1>
+               %kept = \"func.call\"(%above, %a, %b) <{{callee = @_where}}> : (tensor<i1>, {f}, {f}) -> {f}
+               \"stablehlo.return\"(%kept) : ({f}) -> ()
+             }}) : ({x}, {f}) -> {row}
+             %r:3 = \"stablehlo.reduce\"(%x, %ones, %columns, %low, %zero, %first) <{{dimensions = array<i64: 1>}}> ({{
+               ^bb0(%am: {f}, %as: {f}, %ai: {i}, %bm: {f}, %bs: {f}, %bi: {i}):
+               %m = \"stablehlo.maximum\"(%am, %bm) : ({f}, {f}) -> {f}
+               %da = \"stablehlo.subtract\"(%am, %m) : ({f}, {f}) -> {f}
+               %db = \"stablehlo.subtract\"(%bm, %m) : ({f}, {f}) -> {f}
+               %ea = \"stablehlo.exponential\"(%da) : ({f}) -> {f}
+               %eb = \"stablehlo.exponential\"(%db) : ({f}) -> {f}
+               %sa = \"stablehlo.multiply\"(%as, %ea) : ({f}, {f}) -> {f}
+               %sb = \"stablehlo.multiply\"(%bs, %eb) : ({f}, {f}) -> {f}
+               %s = \"stablehlo.add\"(%sa, %sb) : ({f}, {f}) -> {f}
+               %c = \"func.call\"(%am, %bm, %ai, %bi) <{{callee = @pick}}> : ({f}, {f}, {i}, {i}) -> {i}
+               \"stablehlo.return\"(%m, %s, %c) : ({f}, {f}, {i}) -> ()
+             }}) : ({x}, {x}, tensor<32x16xi32>, {f}, {f}, {i}) -> {rows}
+             \"func.return\"(%most, %r#0, %r#1, %r#2) : ({row}, tensor<32xf32>, tensor<32xf32>, tensor<32xi32>) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"_where\", sym_visibility = \"private\",
+             function_type = (tensor<i1>, {f}, {f}) -> {f}}}> ({{
+             ^bb0(%p: tensor<i1>, %a: {f}, %b: {f}):
+             %s = \"stablehlo.select\"(%p, %a, %b) : (tensor<i1>, {f}, {f}) -> {f}
+             \"func.return\"(%s) : ({f}) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"pick\", sym_visibility = \"private\",
+             function_type = ({f}, {f}, {i}, {i}) -> {i}}}> ({{
+             ^bb0(%am: {f}, %bm: {f}, %ai: {i}, %bi: {i}):
+             %above = \"stablehlo.compare\"(%am, %bm) <{{comparison_direction = #stablehlo<comparison_direction GT>}}>
+               : ({f}, {f}) -> tensor<i1>
+             %level = \"stablehlo.compare\"(%am, %bm) <{{comparison_direction = #stablehlo<comparison_direction EQ>}}>
+               : ({f}, {f}) -> tensor<i1>
+             %lower = \"stablehlo.minimum\"(%ai, %bi) : ({i}, {i}) -> {i}
+             %tied = \"func.call\"(%level, %lower, %bi) <{{callee = @_where_i}}> : (tensor<i1>, {i}, {i}) -> {i}
+             %c = \"stablehlo.select\"(%above, %ai, %tied) : (tensor<i1>, {i}, {i}) -> {i}
+             \"func.return\"(%c) : ({i}) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"_where_i\", sym_visibility = \"private\",
+             function_type = (tensor<i1>, {i}, {i}) -> {i}}}> ({{
+             ^bb0(%p: tensor<i1>, %a: {i}, %b: {i}):
+             %s = \"stablehlo.select\"(%p, %a, %b) : (tensor<i1>, {i}, {i}) -> {i}
+             \"func.return\"(%s) : ({i}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let (compiled, found, want) = both(&program, &mut Random(3));
+    near(&found, &want, &compiled);
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };
