@@ -664,7 +664,7 @@ fn surface_spec(
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
     // Heads wider than 128 take tiles as the planner has them with `mma.sync`, whose shared memory holds as many stages as
     // it does: a backward's 32 rows, four column groups of warps taking each gradient's columns in parts.
-    let wide = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    let wide_heads = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
     let planned = || {
         let kind = match direction {
             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
@@ -685,7 +685,7 @@ fn surface_spec(
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        _ if wide => planned(),
+        _ if wide_heads => planned(),
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
