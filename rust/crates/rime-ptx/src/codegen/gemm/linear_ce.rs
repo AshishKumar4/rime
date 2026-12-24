@@ -61,6 +61,10 @@ pub struct LinearCeSpec {
     /// Merge only: when `false` (default), out-of-range targets (`< 0 || >= V`) emit `loss = 0.0`;
     /// when `true`, out-of-range targets emit `loss = peak + log(mass)` (matching `label_logit = 0`).
     pub keep_oob_logsumexp: bool,
+    /// Forward only: when true, also stores each logit as its softmax reads it (after `round_logits` and
+    /// `bias`) in the input dtype, `out_z[M, V]` after the summaries: a head whose logits a backward or a
+    /// distillation reads again writes them once beside their terms, never reduced from them after.
+    pub store_logits: bool,
 }
 
 fn mma_to_round_io(dtype: MmaDType) -> ReductionIoDType {
@@ -183,6 +187,28 @@ fn emit_logit_post_f32(
     }
 }
 
+/// Emits the store of logit `z_reg` (FP32, as the softmax reads it) at `out_z[row * V + col]` in the input
+/// dtype `dtype` (`LinearCeSpec::store_logits`), rounded once where narrower (a rounded logit exactly).
+fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg: &str, dtype: MmaDType) {
+    let (bytes_log2, convert, store) = match dtype {
+        MmaDType::Bf16 => (1, Some("cvt.rn.bf16.f32"), "st.global.b16"),
+        MmaDType::F16 => (1, Some("cvt.rn.f16.f32"), "st.global.b16"),
+        _ => (2, None, "st.global.f32"),
+    };
+    body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, %r_V;"));
+    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_reg};"));
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {bytes_log2};"));
+    body.push("add.u64 %rd_ep_ptr, %rd_out_z, %rd_ep_off;".into());
+    match convert {
+        Some(cvt) => {
+            body.push(format!("{cvt} %h0, {z_reg};"));
+            body.push(format!("{store} [%rd_ep_ptr], %h0;"));
+        }
+        None => body.push(format!("{store} [%rd_ep_ptr], {z_reg};")),
+    }
+}
+
 /// Builds common `.param` list and `FormalKernelAbi` for `emit_linear_ce_fwd_ptx`.
 fn build_linear_ce_fwd_abi(
     spec: LinearCeSpec,
@@ -270,6 +296,13 @@ fn build_linear_ce_fwd_abi(
         ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         params.push(PtxParam { name: "p_out_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(4));
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    // Optional `out_z [M, V]` in the input dtype, after the summaries (`store_logits`).
+    if spec.store_logits {
+        ret_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [eq_m, eq_v, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
+        params.push(PtxParam { name: "p_out_z".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceRet(4 + u8::from(spec.emit_best)));
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -450,6 +483,10 @@ fn build_linear_ce_blackwell(
         body.push("ld.param.u64 %rd_out_b, [p_out_b];".into());
         body.push("cvta.to.global.u64 %rd_out_b, %rd_out_b;".into());
     }
+    if spec.store_logits {
+        body.push("ld.param.u64 %rd_out_z, [p_out_z];".into());
+        body.push("cvta.to.global.u64 %rd_out_z, %rd_out_z;".into());
+    }
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_V, [p_v];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -594,6 +631,9 @@ fn build_linear_ce_blackwell(
         body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
         body.push(format!("@!%p_valid bra {lbl};"));
         emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
+        if spec.store_logits {
+            emit_store_logit(&mut body, &reg, "%r_grow", "%r_gcol", req.dtype);
+        }
         emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
         body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
         body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
@@ -687,7 +727,7 @@ fn build_linear_ce_blackwell(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_tgt", "%rd_bias", "%rd_out_m",
-                "%rd_out_l", "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_smem", "%rd_ep_off",
+                "%rd_out_l", "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem", "%rd_ep_off",
                 "%rd_ep_ptr",
             ],
         ),
@@ -778,6 +818,10 @@ fn build_linear_ce_hopper(
     if spec.emit_best {
         body.push("ld.param.u64 %rd_out_b, [p_out_b];".into());
         body.push("cvta.to.global.u64 %rd_out_b, %rd_out_b;".into());
+    }
+    if spec.store_logits {
+        body.push("ld.param.u64 %rd_out_z, [p_out_z];".into());
+        body.push("cvta.to.global.u64 %rd_out_z, %rd_out_z;".into());
     }
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_V, [p_v];".into());
@@ -922,6 +966,9 @@ fn build_linear_ce_hopper(
                 body.push(format!("and.pred %p_valid, {rok}, %p_col_ok;"));
                 body.push(format!("@!%p_valid bra {lbl};"));
                 emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
+                if spec.store_logits {
+                    emit_store_logit(&mut body, &reg, row_reg, "%r_gcol", req.dtype);
+                }
                 emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
                 body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
                 body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
@@ -1002,7 +1049,7 @@ fn build_linear_ce_hopper(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tgt", "%rd_bias", "%rd_out_m", "%rd_out_l",
-                "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_smem", "%rd_da", "%rd_db",
+                "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem", "%rd_da", "%rd_db",
                 "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
@@ -1103,6 +1150,10 @@ fn build_linear_ce_mma_sync(
     if spec.emit_best {
         body.push("ld.param.u64 %rd_out_b, [p_out_b];".into());
         body.push("cvta.to.global.u64 %rd_out_b, %rd_out_b;".into());
+    }
+    if spec.store_logits {
+        body.push("ld.param.u64 %rd_out_z, [p_out_z];".into());
+        body.push("cvta.to.global.u64 %rd_out_z, %rd_out_z;".into());
     }
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_V, [p_v];".into());
@@ -1302,6 +1353,9 @@ fn build_linear_ce_mma_sync(
                     body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_valid bra {lbl};"));
                     emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
+                    if spec.store_logits {
+                        emit_store_logit(&mut body, &reg, "%r_grow", "%r_gcol", req.dtype);
+                    }
                     emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
                     body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
                     body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
@@ -1439,7 +1493,7 @@ fn build_linear_ce_mma_sync(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_tgt", "%rd_bias", "%rd_out_m",
-                "%rd_out_l", "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_smem", "%rd_ep_off",
+                "%rd_out_l", "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem", "%rd_ep_off",
                 "%rd_ep_ptr",
             ],
         ),
@@ -1496,11 +1550,12 @@ pub fn plan_linear_ce_fwd_with_facts(
         legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let kernel_name = format!(
-        "rime_lce_fwd_{}_{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_lce_fwd_{}_{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.epilogue.tag(),
         if spec.round_logits { "_rnd" } else { "" },
         if spec.emit_best { "_best" } else { "" },
+        if spec.store_logits { "_z" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         plan.tile_m,
@@ -1570,6 +1625,7 @@ pub fn plan_linear_ce_merge_with_facts(
     if !matches!(spec.req.kind, GemmKernelKind::LinearCeMerge)
         || facts.target_sm != spec.target_sm
         || spec.round_logits
+        || spec.store_logits
         || spec.req.epilogue.has_bias()
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
