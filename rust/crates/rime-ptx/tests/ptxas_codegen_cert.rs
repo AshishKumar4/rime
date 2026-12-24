@@ -33,6 +33,10 @@ use rime_ptx::codegen::loops::{
     has_unary,
 };
 use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
+use rime_ptx::codegen::recurrence::chunk_fwd::{
+    derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
+    emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
@@ -3844,6 +3848,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 2,
+                requested_chunks: 0,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3862,6 +3867,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
+            requested_chunks: 0,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3878,6 +3884,36 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+
+        // Every chunked launch of a packed row's chunk table: nine chunks for a row of 256 tokens, its documents
+        // each starting a chunk of its own.
+        let tabled = |kind, states: bool| ChunkRecurrenceBwdSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            requested_key_heads: 2,
+            requested_chunks: 9,
+            req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+        };
+        use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
+        let table_kernels = [
+            ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
+            ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
+            ("rec_s4_chunk_fwd_wu_table", emit_recurrence_chunk_fwd_wu_ptx(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
+            ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
+        ];
+        // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory: a
+        // target whose CTA holds fewer bytes (sm89's, sm120's) is one its planner refuses, which Dew's selector
+        // reads; every target that holds its layout emits it.
+        let wy_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let wy_fits = derive_chunk_wu_bwd_layout(cbwd_dim, cbwd_base.value_dim)
+            .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes);
+        let wy_kernels = wy_fits
+            .then(|| ("rec_s4_chunk_wu_bwd_table", emit_recurrence_chunk_wu_bwd_ptx(tabled(ChunkIntra, false))));
+        for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
+            let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
+            check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
+        }
 
         let rch_k = emit_row_chain_ptx(
             RowChainSpec {

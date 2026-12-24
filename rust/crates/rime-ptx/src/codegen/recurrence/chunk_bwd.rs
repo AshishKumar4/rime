@@ -19,7 +19,7 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
+    AliasRule, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
@@ -28,7 +28,7 @@ use crate::codegen::prefetch::{
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, MmaDType, PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo,
+    GeneratedKernel, MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -37,8 +37,10 @@ use crate::codegen::recurrence::{
     legalize_recurrence_request,
 };
 use crate::codegen::recurrence::heads::{
-    Column, chunk_states, decay_operand, emit_batch_rows, emit_heads, emit_row_address, head_state, leading_operand,
-    pointer, scalar, token_operand, token_stride, value_head_rows,
+    CHUNK, Column, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
+    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_heads, emit_launch_chunk, emit_load_chunk,
+    emit_row_address, head_state, leading_operand, pointer, push_chunk_table, scalar, token_operand, token_stride,
+    value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -55,6 +57,11 @@ pub struct ChunkRecurrenceBwdSpec {
     /// The keys' (and queries') heads, each read by `num_heads / key_heads` value heads (`Hk < Hv`, grouped
     /// queries); zero, the value heads' own.
     pub requested_key_heads: u32,
+    /// A packed row's chunks: the entries of the table each launch reads as its last operand (`S32 [B, NC, 3]`,
+    /// each chunk's first token, its tokens and whether it starts a document), so a document starts a chunk of its
+    /// own and its state enters as zero, the table's chunks past a row's last of no tokens; zero, a row's tokens in
+    /// turn, `ceil(T / C)` chunks.
+    pub requested_chunks: u32,
     pub req: RecurrencePlanRequest,
 }
 
@@ -70,6 +77,19 @@ impl ChunkRecurrenceBwdSpec {
         let key_heads = self.key_heads();
         key_heads > 0 && self.req.num_heads.is_multiple_of(key_heads)
     }
+
+    /// A row's chunks: its table's (`requested_chunks`), else `ceil(T / C)`.
+    pub const fn chunks(&self) -> u32 {
+        if self.requested_chunks == 0 { self.req.seq_len.div_ceil(CHUNK) } else { self.requested_chunks }
+    }
+
+    /// Whether every chunked launch of the spec takes its rows' chunks: a table holds at least a row's chunks of
+    /// its tokens in turn (a packed row's documents only add chunks), its chunks those of `C` tokens.
+    pub const fn chunks_cover(&self) -> bool {
+        self.requested_chunks == 0
+            || (self.requested_chunks >= self.req.seq_len.div_ceil(CHUNK)
+                && matches!(self.req.requested_chunk_size, 0 | CHUNK))
+    }
 }
 
 pub(super) fn decay_tag(decay: DecayKind) -> &'static str {
@@ -78,6 +98,27 @@ pub(super) fn decay_tag(decay: DecayKind) -> &'static str {
         DecayKind::PerHead => "phd",
         DecayKind::PerKeyDim => "pkd",
     }
+}
+
+/// A packed row's chunk table where `spec` reads one (`push_chunk_table`), an operand of its own role.
+fn push_table_role(
+    spec: ChunkRecurrenceBwdSpec,
+    params: &mut Vec<PtxParam>,
+    arg_specs: &mut Vec<FormalBufferSpec>,
+    param_roles: &mut Vec<FormalParamRole>,
+    scalar_rules: &mut Vec<ScalarParamRule>,
+) {
+    let before = arg_specs.len();
+    push_chunk_table(spec, params, arg_specs);
+    if arg_specs.len() > before {
+        param_roles.push(FormalParamRole::DeviceArg(before as u8));
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+}
+
+/// A kernel name's mark of a packed row's table of `requested_chunks` chunks, none without one.
+fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
+    if spec.requested_chunks == 0 { String::new() } else { format!("_t{}", spec.requested_chunks) }
 }
 
 pub(super) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
@@ -646,7 +687,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
-    if !spec.grouped() {
+    if !spec.grouped() || !spec.chunks_cover() {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
@@ -661,7 +702,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
 
     let kernel_name = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -669,6 +710,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         dk,
         dv,
         bv,
+        table_tag(spec),
         if req.has_state_out { "_dhf" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
@@ -706,8 +748,9 @@ fn plan_chunk_bwd_dq_dh_internal(
         arg_specs.push(arg);
         scalar_rules.push(ScalarParamRule::Any);
     }
+    push_table_role(spec, &mut params, &mut arg_specs, &mut param_roles, &mut scalar_rules);
 
-    let ret_specs = vec![chunk_states(hv, dk, dv), head_state(hv, dk, dv), token_operand(io_mask, hv, dv)];
+    let ret_specs = vec![chunk_states(spec, dv), head_state(hv, dk, dv), token_operand(io_mask, hv, dv)];
     params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);
     params.extend(["p_batch", "p_seq"].map(scalar));
     param_roles.extend([
@@ -851,11 +894,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
-    // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
-    // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
-    body.push("sub.u32 %r_NC, %r_T, 1;".into());
-    body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
-    body.push("add.u32 %r_NC, %r_NC, 1;".into());
+    // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it, or a packed
+    // row's table's.
+    emit_chunk_count(&mut body, spec, c);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
@@ -952,22 +993,16 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     body.push("L_INIT_DHE:".into());
     body.push("bar.sync 0;".into());
 
-    // Chunk `NC - 1 - step` of head `%r_bh` starts at row `%rd_{of}` of the sequences.
-    let first_row = |body: &mut Vec<String>, step: &str, of: &str| {
-        body.push(format!("sub.u32 %r_{of}, %r_NC, {step};"));
-        body.push(format!("sub.u32 %r_{of}, %r_{of}, 1;"));
-        body.push(format!("mul.wide.u32 %rd_{of}, %r_b, %r_T;"));
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_{of}, {c};"));
-        body.push(format!("add.u64 %rd_{of}, %rd_{of}, %rd_tmp;"));
+    // Step `step` walks chunk `NC - 1 - step`, from the last to the first, as the state's gradient does.
+    let reversed = |body: &mut Vec<String>, step: &str, chunk: &str| {
+        body.push(format!("sub.u32 {chunk}, %r_NC, {step};"));
+        body.push(format!("sub.u32 {chunk}, {chunk}, 1;"));
     };
-    // Copies the operands of a chunk: `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
+    // Copies the operands of a chunk (`emit_load_chunk`: its tokens `%r_valid_ld`, fewer than `C` in a tail, and
+    // its last): `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
-        first_row(body, step, "load");
-        // The chunk's tokens (`%r_valid_ld`, fewer than `C` in a tail) and its last.
-        body.push(format!("mul.lo.u32 %r_valid_ld, %r_load, {c};"));
-        body.push("sub.u32 %r_valid_ld, %r_T, %r_valid_ld;".into());
-        body.push(format!("min.u32 %r_valid_ld, %r_valid_ld, {c};"));
-        body.push("sub.u32 %r_last_ld, %r_valid_ld, 1;".into());
+        reversed(body, step, "%r_load");
+        emit_load_chunk(body, spec, c, "%r_load", "%rd_load");
         if matches!(req.decay, DecayKind::PerHead) {
             // One exponent per token, which make one row of shared memory, a tail's past its last token its
             // last one's.
@@ -1012,11 +1047,13 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         for (slot, off) in slots {
             body.push(format!("add.u32 {slot}, %r_sbase, {};", off - layout.g_off));
         }
-        first_row(body, "%r_kidx", "cidx");
-        // The chunk's tokens: a tail's rows past them store nothing.
-        body.push(format!("mul.lo.u32 %r_valid, %r_cidx, {c};"));
-        body.push("sub.u32 %r_valid, %r_T, %r_valid;".into());
-        body.push(format!("min.u32 %r_valid, %r_valid, {c};"));
+        reversed(body, "%r_kidx", "%r_cidx");
+        // The chunk's tokens: a tail's rows past them store nothing; a table's chunk of none (past its row's last)
+        // leaves the state's gradient as it is, its slice of the tape zero (step 1).
+        emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", "%rd_cidx");
+        if spec.requested_chunks > 0 {
+            body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
+        }
         body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * 2));
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
         body.push("mul.wide.u32 %rd_tmp, %r_voff, 2;".into());
@@ -1038,6 +1075,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+        if spec.requested_chunks > 0 {
+            body.push("@%p_oob mov.f32 %f_tmp, 0f00000000;".into());
+        }
         body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
         body.push("@!%p_in bra L_SAVE_DH_PACK;".into());
         body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
@@ -1057,6 +1097,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("add.u32 %r_i, %r_i, 128;".into());
         body.push("bra L_SAVE_DH;".into());
         body.push("L_SAVE_DHE:".into());
+        if spec.requested_chunks > 0 {
+            body.push("@%p_oob bra L_CHUNK_SKIP;".into());
+        }
 
         // 2. Compute causal decayed `S[C, C]` (BF16/F16 core-matrix or row-major).
         if by_threads {
@@ -1460,6 +1503,24 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 }
             }
         }
+        if spec.requested_chunks > 0 {
+            // A chunk starting a document entered its state as zero: the state before it, another document's,
+            // takes none of its gradient.
+            emit_chunk_reset(body, spec, "%r_cidx");
+            body.push("@!%p_reset bra L_CHUNK_SKIP;".into());
+            body.push("mov.u32 %r_i, %r_tid;".into());
+            body.push("L_RESET_DH:".into());
+            body.push(format!("setp.ge.u32 %p_done, %r_i, {dh_pad_elems};"));
+            body.push("@%p_done bra L_RESET_DHE;".into());
+            body.push("shl.b32 %r_soff, %r_i, 2;".into());
+            body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
+            body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
+            body.push(format!("add.u32 %r_i, %r_i, {};", plan.threads_per_block));
+            body.push("bra L_RESET_DH;".into());
+            body.push("L_RESET_DHE:".into());
+            body.push("bar.sync 0;".into());
+            body.push("L_CHUNK_SKIP:".into());
+        }
     };
     // The chunks go from the last to the first, as the state's gradient does.
     body.push("mul.wide.u32 %rd_do_v, %r_voff, 2;".into());
@@ -1522,6 +1583,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_cp_done", "%p_cp_row", "%p_rowok",
             ],
         ),
+        PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
+        PtxRegDecl::named(PtxType::U32, &SPAN_U32),
+        PtxRegDecl::named(PtxType::U64, &SPAN_U64),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(
@@ -1602,7 +1666,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
-    if !spec.grouped() {
+    if !spec.grouped() || !spec.chunks_cover() {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
@@ -1618,7 +1682,7 @@ fn plan_chunk_bwd_wy_key_internal(
     debug_assert_eq!(layout.total_bytes, smem_bytes);
 
     let kernel_name = format!(
-        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}_{}",
+        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -1626,6 +1690,7 @@ fn plan_chunk_bwd_wy_key_internal(
         dk,
         dv,
         vq,
+        table_tag(spec),
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
@@ -1642,8 +1707,8 @@ fn plan_chunk_bwd_wy_key_internal(
         token_operand(io_mask, hk, dk),
         token_operand(io_mask, hv, dv),
         token_operand(io_mask, hv, dv),
-        chunk_states(hv, dk, dv),
-        chunk_states(hv, dk, dv),
+        chunk_states(spec, dv),
+        chunk_states(spec, dv),
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -1665,6 +1730,7 @@ fn plan_chunk_bwd_wy_key_internal(
         arg_specs.push(arg);
         scalar_rules.push(ScalarParamRule::Any);
     }
+    push_table_role(spec, &mut params, &mut arg_specs, &mut param_roles, &mut scalar_rules);
 
     let mut ret_specs = vec![token_operand(io_mask, hv, dk), token_operand(io_mask, hv, dk)];
     params.extend([pointer("p_dq"), pointer("p_dk")]);
@@ -1694,7 +1760,7 @@ fn plan_chunk_bwd_wy_key_internal(
     ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: c, mul: 1 },
+        chunk_grid(spec),
         value_head_rows(hv),
         GridDimRule::Fixed(1),
     ],
@@ -1795,11 +1861,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     emit_load_global_ptr(&mut body, "%rd_dk", "p_dk");
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
-    // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
-    // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
-    body.push("sub.u32 %r_NC, %r_T, 1;".into());
-    body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
-    body.push("add.u32 %r_NC, %r_NC, 1;".into());
+    // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it, or a packed
+    // row's table's.
+    emit_chunk_count(&mut body, spec, c);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
@@ -1831,6 +1895,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         DecayKind::PerKeyDim => columns.extend([("%rd_g", "%r_h", dk * 4), ("%rd_dg", "%r_h", dk * 4)]),
     }
     emit_heads(&mut body, spec, &columns);
+    // The chunk's tokens (`%r_valid`, fewer than `C` in a tail; a table's chunk of none exits before its tensor
+    // memory) and its first token's row of the batch row's, `b T + t0`.
+    emit_launch_chunk(&mut body, spec, c, "%rd_bht");
 
     body.push("mov.u64 %rd_smem, smem_cbwd;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -1873,15 +1940,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         emit_non_bw_lane_setup(&mut body);
     }
 
-    // Compute per-chunk global pointers, and the chunk's tokens (`%r_valid`, fewer than `C` in a tail).
-    // The chunk's first token's row of the batch row's, `b T + t0`, each operand's every head's row apart.
-    body.push("mul.wide.u32 %rd_bht, %r_b, %r_T;".into());
-    body.push(format!("mul.lo.u32 %r_t0, %r_cidx, {c};"));
-    body.push("sub.u32 %r_valid, %r_T, %r_t0;".into());
-    body.push(format!("min.u32 %r_valid, %r_valid, {c};"));
-    body.push("sub.u32 %r_last, %r_valid, 1;".into());
-    body.push("cvt.u64.u32 %rd_tmp, %r_t0;".into());
-    body.push("add.u64 %rd_bht, %rd_bht, %rd_tmp;".into());
+    // Per-chunk global pointers, each operand's every head's row apart from the chunk's first, `%rd_bht`.
     body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(hk, dk) * 2));
     body.push("add.u64 %rd_q_c, %rd_q, %rd_qk_off;".into());
     body.push("add.u64 %rd_k_c, %rd_k, %rd_qk_off;".into());
@@ -2588,6 +2647,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 "%p_jdone", "%p_ddone", "%p_end", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_cp_row",
             ],
         ),
+        PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
+        PtxRegDecl::named(PtxType::U32, &SPAN_U32),
+        PtxRegDecl::named(PtxType::U64, &SPAN_U64),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(
@@ -2601,7 +2663,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             PtxType::U32,
             &[
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
-                "%r_cidx", "%r_valid", "%r_last", "%r_t0", "%r_voff", "%r_vi", "%r_smem_base", "%r_g_addr",
+                "%r_cidx", "%r_valid", "%r_last", "%r_voff", "%r_vi", "%r_smem_base", "%r_g_addr",
                 "%r_ds_addr", "%r_dq_addr", "%r_dk_addr", "%r_dw_addr", "%r_sa_addr", "%r_sb_addr",
                 "%r_dgs_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol",
                 "%r_lrow", "%r_turn", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
