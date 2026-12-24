@@ -109,6 +109,10 @@ jobs:
     if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      # Linux's tests are of crates each optimized by itself: link-time optimization across them, as what ships has, doubled
+      # their build and made them no faster.
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.part == 'tests' && 'false' || 'thin' }}
     strategy:
       fail-fast: false
       # With Verus, Miri, Kani and Lean, eight of the account's jobs at most.
@@ -245,7 +249,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$IS_LINUX" = "true" ]; then
-            sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
+            # At the tests' profile, so what builds the crates (HiGHS among it) is built once.
+            sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked -- -D warnings
             if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
               sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked -- --nocapture
             else
@@ -496,9 +501,9 @@ jobs:
             touch "$kept"
           done
 
-      # A red run's passed crates too.
+      # A red run's passed crates too, and those of one a newer push ended.
       - name: Keep the crates whose harnesses passed
-        if: ${{ !cancelled() }}
+        if: always()
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/kani-passed
