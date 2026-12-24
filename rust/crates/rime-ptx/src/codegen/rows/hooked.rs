@@ -92,7 +92,7 @@ pub(crate) struct RowAbiTables<'a> {
 }
 
 /// Validates that `program` is legal for an ungrouped `rows` kernel on `facts` with `expected_lanes`.
-pub(crate) fn validate_row_program(
+pub fn validate_row_program(
     program: &Program,
     expected_lanes: u8,
     facts: NvidiaTargetFacts,

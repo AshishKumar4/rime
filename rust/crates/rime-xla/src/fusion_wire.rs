@@ -1,0 +1,733 @@
+//! Bounded little-endian binary wire codec and Stage 5 computation-rewrite bridge connecting
+//! XLA:GPU's HLO pass (`rime_xla_rewrite_computation`) to the shared `rime-fusion` recognizer and
+//! product/row hook fuser (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+use rime_fusion::RewriteOptions;
+use rime_fusion::ir::{
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, Graph, Node, NodeId, Op,
+    ReduceKind, Replacement, RewritePlan, ScalarConst, Shape, SlotShape, UnaryOp, ValueId,
+};
+
+use crate::XlaError;
+use crate::plan::driver_ptx_supports_target;
+use crate::stage4_bridge::device_facts;
+use crate::wire::{
+    DeviceTarget, MAGIC_GRAPH_REQ, MAGIC_GRAPH_RESP, MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK,
+    WireReader, WireWriter,
+};
+
+/// Upper bound on values/nodes in a single serialized computation (further bounded by remaining
+/// wire bytes before allocation).
+const MAX_GRAPH_VALUES: usize = 1 << 20;
+const MAX_GRAPH_NODES: usize = 1 << 20;
+
+/// Stage 5 request: rewrite one XLA `HloComputation` serialized as a [`Graph`].
+#[derive(Debug, Clone)]
+pub struct GraphRewriteRequest {
+    pub target: DeviceTarget,
+    pub options: RewriteOptions,
+    pub graph: Graph,
+}
+
+/// Stage 5 response: disjoint `rime.*` composite replacements for the computation.
+#[derive(Debug, Clone)]
+pub struct GraphRewriteResponse {
+    pub plan: RewritePlan,
+}
+
+/// Runs `rime_fusion::rewrite_graph` on a validated [`GraphRewriteRequest`].
+pub fn rewrite_computation(req: &GraphRewriteRequest) -> Result<GraphRewriteResponse, XlaError> {
+    let sm = req
+        .target
+        .to_target_sm()
+        .filter(|sm| {
+            driver_ptx_supports_target(*sm, req.target.driver_ptx_major, req.target.driver_ptx_minor)
+        })
+        .ok_or_else(|| XlaError::Wire(format!("unsupported CUDA target {:?}", req.target)))?;
+    let facts = device_facts(sm, req.target.smem_per_block_optin, req.target.sm_count)
+        .map_err(XlaError::Verification)?;
+    let plan = rime_fusion::rewrite_graph(&req.graph, facts, &req.options);
+    Ok(GraphRewriteResponse { plan })
+}
+
+impl GraphRewriteRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        let mut w = WireWriter::new(MAGIC_GRAPH_REQ);
+        w.write_device_target(self.target);
+        let flags = u8::from(self.options.accurate)
+            | (u8::from(self.options.fuse_products) << 1)
+            | (u8::from(self.options.fuse_row_hooks) << 2)
+            | (u8::from(self.options.recognize_patterns) << 3)
+            | (u8::from(self.options.use_cost_gate) << 4);
+        w.write_u8(flags);
+
+        // Values
+        w.write_u32(u32::try_from(self.graph.values.len()).map_err(|_| XlaError::Wire("too many values".into()))?);
+        for sh in &self.graph.values {
+            w.write_u8(encode_dtype(sh.dtype));
+            w.write_u32(u32::try_from(sh.dims.len()).map_err(|_| XlaError::Wire("rank overflow".into()))?);
+            for &d in &sh.dims {
+                w.write_u64(d);
+            }
+        }
+
+        // Nodes
+        w.write_u32(u32::try_from(self.graph.nodes.len()).map_err(|_| XlaError::Wire("too many nodes".into()))?);
+        for node in &self.graph.nodes {
+            w.write_u32(node.id.0);
+            encode_op(&mut w, &node.op)?;
+            w.write_u32(u32::try_from(node.operands.len()).map_err(|_| XlaError::Wire("operand count overflow".into()))?);
+            for &v in &node.operands {
+                w.write_u32(v.0);
+            }
+            w.write_u32(u32::try_from(node.results.len()).map_err(|_| XlaError::Wire("result count overflow".into()))?);
+            for &v in &node.results {
+                w.write_u32(v.0);
+            }
+        }
+
+        // Outputs
+        w.write_u32(u32::try_from(self.graph.outputs.len()).map_err(|_| XlaError::Wire("output count overflow".into()))?);
+        for &v in &self.graph.outputs {
+            w.write_u32(v.0);
+        }
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut r = WireReader::new(bytes, MAGIC_GRAPH_REQ)?;
+        let target = r.read_device_target()?;
+        let flags = r.read_u8()?;
+        if flags & !0x1f != 0 {
+            return Err(XlaError::Wire(format!("unknown RewriteOptions flags 0x{flags:02x}")));
+        }
+        let options = RewriteOptions {
+            accurate: (flags & 0x01) != 0,
+            fuse_products: (flags & 0x02) != 0,
+            fuse_row_hooks: (flags & 0x04) != 0,
+            recognize_patterns: (flags & 0x08) != 0,
+            use_cost_gate: (flags & 0x10) != 0,
+        };
+
+        let val_count = r.read_bounded_count(MAX_GRAPH_VALUES, 5, "graph values")?;
+        let mut values = Vec::with_capacity(val_count);
+        for _ in 0..val_count {
+            let dtype = decode_dtype(r.read_u8()?)?;
+            let rank = r.read_bounded_count(MAX_TENSOR_RANK, 8, "value rank")?;
+            let mut dims = Vec::with_capacity(rank);
+            for _ in 0..rank {
+                dims.push(r.read_u64()?);
+            }
+            values.push(Shape { dtype, dims });
+        }
+
+        let node_count = r.read_bounded_count(MAX_GRAPH_NODES, 13, "graph nodes")?;
+        let mut nodes = Vec::with_capacity(node_count);
+        for expected_idx in 0..node_count {
+            let id = NodeId(r.read_u32()?);
+            if id.0 as usize != expected_idx {
+                return Err(XlaError::Wire(format!(
+                    "node id {} must match sequential index {expected_idx}",
+                    id.0
+                )));
+            }
+            let op = decode_op(&mut r)?;
+            let op_count = r.read_bounded_count(MAX_GRAPH_VALUES, 4, "node operands")?;
+            let mut operands = Vec::with_capacity(op_count);
+            for _ in 0..op_count {
+                let vid = r.read_u32()?;
+                if (vid as usize) >= values.len() {
+                    return Err(XlaError::Wire(format!("operand ValueId {vid} out of range")));
+                }
+                operands.push(ValueId(vid));
+            }
+            let res_count = r.read_bounded_count(MAX_GRAPH_VALUES, 4, "node results")?;
+            let mut results = Vec::with_capacity(res_count);
+            for _ in 0..res_count {
+                let vid = r.read_u32()?;
+                if (vid as usize) >= values.len() {
+                    return Err(XlaError::Wire(format!("result ValueId {vid} out of range")));
+                }
+                results.push(ValueId(vid));
+            }
+            nodes.push(Node { id, op, operands, results });
+        }
+
+        let out_count = r.read_bounded_count(MAX_GRAPH_VALUES, 4, "graph outputs")?;
+        let mut outputs = Vec::with_capacity(out_count);
+        for _ in 0..out_count {
+            let vid = r.read_u32()?;
+            if (vid as usize) >= values.len() {
+                return Err(XlaError::Wire(format!("output ValueId {vid} out of range")));
+            }
+            outputs.push(ValueId(vid));
+        }
+        r.finish()?;
+        Ok(Self { target, options, graph: Graph { values, nodes, outputs } })
+    }
+}
+
+impl GraphRewriteResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        let mut w = WireWriter::new(MAGIC_GRAPH_RESP);
+        w.write_u32(
+            u32::try_from(self.plan.replacements.len())
+                .map_err(|_| XlaError::Wire("too many replacements".into()))?,
+        );
+        for rep in &self.plan.replacements {
+            w.write_u32(rep.anchor.0);
+            w.write_u32(u32::try_from(rep.replaced_nodes.len()).map_err(|_| XlaError::Wire("too many replaced nodes".into()))?);
+            for &nid in &rep.replaced_nodes {
+                w.write_u32(nid.0);
+            }
+            w.write_str(&rep.composite_name)?;
+            encode_attrs(&mut w, &rep.attrs)?;
+            encode_slots(&mut w, &rep.operands)?;
+            encode_slots(&mut w, &rep.results)?;
+            w.write_f64(rep.estimated_saved_seconds);
+        }
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut r = WireReader::new(bytes, MAGIC_GRAPH_RESP)?;
+        let count = r.read_bounded_count(MAX_GRAPH_NODES, 24, "replacements")?;
+        let mut replacements = Vec::with_capacity(count);
+        for _ in 0..count {
+            let anchor = NodeId(r.read_u32()?);
+            let rep_n = r.read_bounded_count(MAX_GRAPH_NODES, 4, "replaced_nodes")?;
+            let mut replaced_nodes = Vec::with_capacity(rep_n);
+            for _ in 0..rep_n {
+                replaced_nodes.push(NodeId(r.read_u32()?));
+            }
+            let composite_name = r.read_str("composite_name")?;
+            let attrs = decode_attrs(&mut r)?;
+            let operands = decode_slots(&mut r)?;
+            let results = decode_slots(&mut r)?;
+            let estimated_saved_seconds = r.read_f64()?;
+            replacements.push(Replacement {
+                anchor,
+                replaced_nodes,
+                composite_name,
+                attrs,
+                operands,
+                results,
+                estimated_saved_seconds,
+            });
+        }
+        r.finish()?;
+        Ok(Self { plan: RewritePlan { replacements } })
+    }
+}
+
+fn encode_slots(w: &mut WireWriter, slots: &[SlotShape]) -> Result<(), XlaError> {
+    w.write_u32(u32::try_from(slots.len()).map_err(|_| XlaError::Wire("slot count overflow".into()))?);
+    for s in slots {
+        w.write_u32(s.value.0);
+        w.write_u32(u32::try_from(s.composite_dims.len()).map_err(|_| XlaError::Wire("slot rank overflow".into()))?);
+        for &d in &s.composite_dims {
+            w.write_u64(d);
+        }
+    }
+    Ok(())
+}
+
+fn decode_slots(r: &mut WireReader<'_>) -> Result<Vec<SlotShape>, XlaError> {
+    let n = r.read_bounded_count(MAX_GRAPH_VALUES, 8, "slots")?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let value = ValueId(r.read_u32()?);
+        let rank = r.read_bounded_count(MAX_TENSOR_RANK, 8, "slot rank")?;
+        let mut composite_dims = Vec::with_capacity(rank);
+        for _ in 0..rank {
+            composite_dims.push(r.read_u64()?);
+        }
+        out.push(SlotShape { value, composite_dims });
+    }
+    Ok(out)
+}
+
+fn encode_attrs(w: &mut WireWriter, attrs: &[(String, AttrVal)]) -> Result<(), XlaError> {
+    w.write_u32(u32::try_from(attrs.len()).map_err(|_| XlaError::Wire("attr count overflow".into()))?);
+    for (k, v) in attrs {
+        w.write_str(k)?;
+        match v {
+            AttrVal::Bool(b) => {
+                w.write_u8(1);
+                w.write_bool(*b);
+            }
+            AttrVal::I64(i) => {
+                w.write_u8(2);
+                w.write_i64(*i);
+            }
+            AttrVal::F64(f) => {
+                w.write_u8(3);
+                w.write_f64(*f);
+            }
+            AttrVal::Str(s) => {
+                w.write_u8(4);
+                w.write_str(s)?;
+            }
+            AttrVal::I64List(xs) => {
+                w.write_u8(5);
+                w.write_u32(u32::try_from(xs.len()).map_err(|_| XlaError::Wire("attr list overflow".into()))?);
+                for &x in xs {
+                    w.write_i64(x);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_attrs(r: &mut WireReader<'_>) -> Result<Vec<(String, AttrVal)>, XlaError> {
+    let n = r.read_bounded_count(MAX_ATTRS, 6, "attrs")?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let k = r.read_str("attr key")?;
+        let v = match r.read_u8()? {
+            1 => AttrVal::Bool(r.read_bool()?),
+            2 => AttrVal::I64(r.read_i64()?),
+            3 => AttrVal::F64(r.read_f64()?),
+            4 => AttrVal::Str(r.read_str("attr str")?),
+            5 => {
+                let len = r.read_bounded_count(MAX_ATTR_LIST_LEN, 8, "attr i64 list")?;
+                let mut xs = Vec::with_capacity(len);
+                for _ in 0..len {
+                    xs.push(r.read_i64()?);
+                }
+                AttrVal::I64List(xs)
+            }
+            tag => return Err(XlaError::Wire(format!("unknown attr tag {tag}"))),
+        };
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+const fn encode_dtype(dt: FusionDtype) -> u8 {
+    match dt {
+        FusionDtype::Bf16 => 1,
+        FusionDtype::F16 => 2,
+        FusionDtype::F32 => 3,
+        FusionDtype::F64 => 4,
+        FusionDtype::F8E4M3Fn => 5,
+        FusionDtype::F8E5M2 => 6,
+        FusionDtype::S32 => 7,
+        FusionDtype::U32 => 8,
+        FusionDtype::S64 => 9,
+        FusionDtype::U64 => 10,
+        FusionDtype::Pred => 11,
+        FusionDtype::U8 => 12,
+        FusionDtype::S8 => 13,
+        FusionDtype::F8E8M0Fnu => 14,
+    }
+}
+
+fn decode_dtype(tag: u8) -> Result<FusionDtype, XlaError> {
+    Ok(match tag {
+        1 => FusionDtype::Bf16,
+        2 => FusionDtype::F16,
+        3 => FusionDtype::F32,
+        4 => FusionDtype::F64,
+        5 => FusionDtype::F8E4M3Fn,
+        6 => FusionDtype::F8E5M2,
+        7 => FusionDtype::S32,
+        8 => FusionDtype::U32,
+        9 => FusionDtype::S64,
+        10 => FusionDtype::U64,
+        11 => FusionDtype::Pred,
+        12 => FusionDtype::U8,
+        13 => FusionDtype::S8,
+        14 => FusionDtype::F8E8M0Fnu,
+        _ => return Err(XlaError::Wire(format!("unknown fusion Dtype tag {tag}"))),
+    })
+}
+
+fn encode_usize_vec(w: &mut WireWriter, xs: &[usize]) -> Result<(), XlaError> {
+    w.write_u32(u32::try_from(xs.len()).map_err(|_| XlaError::Wire("axis list overflow".into()))?);
+    for &x in xs {
+        w.write_u32(u32::try_from(x).map_err(|_| XlaError::Wire("axis overflow".into()))?);
+    }
+    Ok(())
+}
+
+fn decode_usize_vec(r: &mut WireReader<'_>, label: &'static str) -> Result<Vec<usize>, XlaError> {
+    let n = r.read_bounded_count(MAX_TENSOR_RANK, 4, label)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.read_u32()? as usize);
+    }
+    Ok(out)
+}
+
+fn encode_op(w: &mut WireWriter, op: &Op) -> Result<(), XlaError> {
+    match op {
+        Op::Parameter(idx) => {
+            w.write_u8(1);
+            w.write_u32(*idx);
+        }
+        Op::Constant(c) => {
+            w.write_u8(2);
+            match *c {
+                ScalarConst::F32(b) => {
+                    w.write_u8(1);
+                    w.write_u32(b);
+                }
+                ScalarConst::F64(b) => {
+                    w.write_u8(2);
+                    w.write_u64(b);
+                }
+                ScalarConst::I64(v) => {
+                    w.write_u8(3);
+                    w.write_i64(v);
+                }
+                ScalarConst::U32(v) => {
+                    w.write_u8(4);
+                    w.write_u32(v);
+                }
+                ScalarConst::Bool(b) => {
+                    w.write_u8(5);
+                    w.write_bool(b);
+                }
+            }
+        }
+        Op::Unary(u) => {
+            w.write_u8(3);
+            w.write_u8(*u as u8);
+        }
+        Op::Binary(b) => {
+            w.write_u8(4);
+            w.write_u8(*b as u8);
+        }
+        Op::Compare(c) => {
+            w.write_u8(5);
+            w.write_u8(*c as u8);
+        }
+        Op::Select => w.write_u8(6),
+        Op::Clamp => w.write_u8(7),
+        Op::Convert => w.write_u8(8),
+        Op::Bitcast => w.write_u8(9),
+        Op::Broadcast { dims } => {
+            w.write_u8(10);
+            encode_usize_vec(w, dims)?;
+        }
+        Op::Reshape => w.write_u8(11),
+        Op::Transpose { perm } => {
+            w.write_u8(12);
+            encode_usize_vec(w, perm)?;
+        }
+        Op::Slice { starts, limits, strides } => {
+            w.write_u8(13);
+            if starts.len() != limits.len() || starts.len() != strides.len() {
+                return Err(XlaError::Wire("slice bounds length mismatch".into()));
+            }
+            w.write_u32(u32::try_from(starts.len()).map_err(|_| XlaError::Wire("slice rank overflow".into()))?);
+            for i in 0..starts.len() {
+                w.write_u64(starts[i]);
+                w.write_u64(limits[i]);
+                w.write_u64(strides[i]);
+            }
+        }
+        Op::Concatenate { dim } => {
+            w.write_u8(14);
+            w.write_u32(u32::try_from(*dim).map_err(|_| XlaError::Wire("concat dim overflow".into()))?);
+        }
+        Op::Dot(d) => {
+            w.write_u8(15);
+            encode_usize_vec(w, &d.lhs_batch)?;
+            encode_usize_vec(w, &d.rhs_batch)?;
+            encode_usize_vec(w, &d.lhs_contract)?;
+            encode_usize_vec(w, &d.rhs_contract)?;
+        }
+        Op::Reduce { dims, kind } => {
+            w.write_u8(16);
+            encode_usize_vec(w, dims)?;
+            w.write_u8(*kind as u8);
+        }
+        Op::Composite { name, version, attrs } => {
+            w.write_u8(17);
+            w.write_str(name)?;
+            w.write_u32(*version);
+            encode_attrs(w, attrs)?;
+        }
+        Op::Opaque { opcode } => {
+            w.write_u8(18);
+            w.write_str(opcode)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_op(r: &mut WireReader<'_>) -> Result<Op, XlaError> {
+    Ok(match r.read_u8()? {
+        1 => Op::Parameter(r.read_u32()?),
+        2 => {
+            let c = match r.read_u8()? {
+                1 => ScalarConst::F32(r.read_u32()?),
+                2 => ScalarConst::F64(r.read_u64()?),
+                3 => ScalarConst::I64(r.read_i64()?),
+                4 => ScalarConst::U32(r.read_u32()?),
+                5 => ScalarConst::Bool(r.read_bool()?),
+                tag => return Err(XlaError::Wire(format!("unknown ScalarConst tag {tag}"))),
+            };
+            Op::Constant(c)
+        }
+        3 => Op::Unary(decode_unary(r.read_u8()?)?),
+        4 => Op::Binary(decode_binary(r.read_u8()?)?),
+        5 => Op::Compare(decode_compare(r.read_u8()?)?),
+        6 => Op::Select,
+        7 => Op::Clamp,
+        8 => Op::Convert,
+        9 => Op::Bitcast,
+        10 => Op::Broadcast { dims: decode_usize_vec(r, "broadcast dims")? },
+        11 => Op::Reshape,
+        12 => Op::Transpose { perm: decode_usize_vec(r, "transpose perm")? },
+        13 => {
+            let rank = r.read_bounded_count(MAX_TENSOR_RANK, 24, "slice rank")?;
+            let (mut starts, mut limits, mut strides) =
+                (Vec::with_capacity(rank), Vec::with_capacity(rank), Vec::with_capacity(rank));
+            for _ in 0..rank {
+                starts.push(r.read_u64()?);
+                limits.push(r.read_u64()?);
+                strides.push(r.read_u64()?);
+            }
+            Op::Slice { starts, limits, strides }
+        }
+        14 => Op::Concatenate { dim: r.read_u32()? as usize },
+        15 => Op::Dot(DotDims {
+            lhs_batch: decode_usize_vec(r, "lhs_batch")?,
+            rhs_batch: decode_usize_vec(r, "rhs_batch")?,
+            lhs_contract: decode_usize_vec(r, "lhs_contract")?,
+            rhs_contract: decode_usize_vec(r, "rhs_contract")?,
+        }),
+        16 => {
+            let dims = decode_usize_vec(r, "reduce dims")?;
+            let kind = decode_reduce_kind(r.read_u8()?)?;
+            Op::Reduce { dims, kind }
+        }
+        17 => {
+            let name = r.read_str("composite name")?;
+            let version = r.read_u32()?;
+            let attrs = decode_attrs(r)?;
+            Op::Composite { name, version, attrs }
+        }
+        18 => Op::Opaque { opcode: r.read_str("opaque opcode")? },
+        tag => return Err(XlaError::Wire(format!("unknown Op tag {tag}"))),
+    })
+}
+
+fn decode_unary(tag: u8) -> Result<UnaryOp, XlaError> {
+    const ALL: [UnaryOp; 19] = [
+        UnaryOp::Neg,
+        UnaryOp::Abs,
+        UnaryOp::Exp,
+        UnaryOp::Exp2,
+        UnaryOp::Log,
+        UnaryOp::Log2,
+        UnaryOp::Sqrt,
+        UnaryOp::Rsqrt,
+        UnaryOp::Recip,
+        UnaryOp::Tanh,
+        UnaryOp::Sigmoid,
+        UnaryOp::Silu,
+        UnaryOp::GeluTanh,
+        UnaryOp::Erf,
+        UnaryOp::Floor,
+        UnaryOp::Ceil,
+        UnaryOp::RoundEven,
+        UnaryOp::Trunc,
+        UnaryOp::Not,
+    ];
+    ALL.get(tag as usize)
+        .copied()
+        .ok_or_else(|| XlaError::Wire(format!("unknown UnaryOp tag {tag}")))
+}
+
+fn decode_binary(tag: u8) -> Result<BinaryOp, XlaError> {
+    const ALL: [BinaryOp; 11] = [
+        BinaryOp::Add,
+        BinaryOp::Sub,
+        BinaryOp::Mul,
+        BinaryOp::Div,
+        BinaryOp::Max,
+        BinaryOp::Min,
+        BinaryOp::And,
+        BinaryOp::Or,
+        BinaryOp::Xor,
+        BinaryOp::Shl,
+        BinaryOp::Shr,
+    ];
+    ALL.get(tag as usize)
+        .copied()
+        .ok_or_else(|| XlaError::Wire(format!("unknown BinaryOp tag {tag}")))
+}
+
+fn decode_compare(tag: u8) -> Result<CompareOp, XlaError> {
+    const ALL: [CompareOp; 6] = [
+        CompareOp::Lt,
+        CompareOp::Le,
+        CompareOp::Gt,
+        CompareOp::Ge,
+        CompareOp::Eq,
+        CompareOp::Ne,
+    ];
+    ALL.get(tag as usize)
+        .copied()
+        .ok_or_else(|| XlaError::Wire(format!("unknown CompareOp tag {tag}")))
+}
+
+fn decode_reduce_kind(tag: u8) -> Result<ReduceKind, XlaError> {
+    const ALL: [ReduceKind; 5] = [
+        ReduceKind::Sum,
+        ReduceKind::Max,
+        ReduceKind::Min,
+        ReduceKind::Prod,
+        ReduceKind::Other,
+    ];
+    ALL.get(tag as usize)
+        .copied()
+        .ok_or_else(|| XlaError::Wire(format!("unknown ReduceKind tag {tag}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::compile_kernel;
+    use crate::plan::{PlanOutcome, plan_region};
+    use crate::wire::{
+        ArchSuffix, AttrValue, CompileKernelRequest, Dtype as WireDtype, RegionPlanRequest,
+        TensorDesc,
+    };
+
+    fn sm103_target() -> DeviceTarget {
+        DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 148,
+            clock_mhz: 2032,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 128 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        }
+    }
+
+    fn to_wire_dtype(dt: FusionDtype) -> WireDtype {
+        match dt {
+            FusionDtype::Bf16 => WireDtype::Bf16,
+            FusionDtype::F16 => WireDtype::F16,
+            FusionDtype::F32 => WireDtype::F32,
+            FusionDtype::F64 => WireDtype::F64,
+            FusionDtype::F8E4M3Fn => WireDtype::F8E4M3Fn,
+            FusionDtype::F8E5M2 => WireDtype::F8E5M2,
+            FusionDtype::S32 => WireDtype::S32,
+            FusionDtype::U32 => WireDtype::U32,
+            FusionDtype::S64 => WireDtype::S64,
+            FusionDtype::U64 => WireDtype::U64,
+            FusionDtype::Pred => WireDtype::Pred,
+            FusionDtype::U8 => WireDtype::U8,
+            other => panic!("unsupported test wire dtype {other:?}"),
+        }
+    }
+
+    fn to_wire_attr(v: &AttrVal) -> AttrValue {
+        match v {
+            AttrVal::Bool(b) => AttrValue::Bool(*b),
+            AttrVal::I64(i) => AttrValue::I64(*i),
+            AttrVal::F64(f) => AttrValue::F64(*f),
+            AttrVal::Str(s) => AttrValue::Str(s.clone()),
+            AttrVal::I64List(xs) => AttrValue::I64List(xs.clone()),
+        }
+    }
+
+    fn row_major(rank: usize) -> Vec<u32> {
+        (0..rank as u32).rev().collect()
+    }
+
+    #[test]
+    fn wire_roundtrip_and_end_to_end_plan_plus_compile_to_ptx() {
+        // Build a graph with a StatsOnly-RMSNorm-prologued + bias-SiLU-epilogued GEMM and a packed SwiGLU.
+        let mut g = Graph::default();
+        let (_, stream) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 64, 256])]);
+        let (_, inv) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [2, 64, 4])]);
+        let (_, w_gemm) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 512])]);
+        let (_, bias) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512])]);
+
+        let (_, s32) = g.push_node(Op::Convert, vec![stream[0]], vec![Shape::new(FusionDtype::F32, [2, 64, 256])]);
+        let (_, scaled) = g.push_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![s32[0], inv[0]],
+            vec![Shape::new(FusionDtype::F32, [2, 64, 256])],
+        );
+        let (_, a_bf16) = g.push_node(Op::Convert, vec![scaled[0]], vec![Shape::new(FusionDtype::Bf16, [2, 64, 256])]);
+        let (_, dot) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![2], rhs_contract: vec![0] }),
+            vec![a_bf16[0], w_gemm[0]],
+            vec![Shape::new(FusionDtype::F32, [2, 64, 512])],
+        );
+        let (_, bias_b) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![bias[0]], vec![Shape::new(FusionDtype::Bf16, [2, 64, 512])]);
+        let (_, biased) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bias_b[0]], vec![Shape::new(FusionDtype::F32, [2, 64, 512])]);
+        let (_, act) = g.push_node(Op::Unary(UnaryOp::Silu), vec![biased[0]], vec![Shape::new(FusionDtype::F32, [2, 64, 512])]);
+        let (_, y) = g.push_node(Op::Convert, vec![act[0]], vec![Shape::new(FusionDtype::Bf16, [2, 64, 512])]);
+        g.outputs = vec![y[0]];
+
+        let target = sm103_target();
+        let req = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: g.clone() };
+        let encoded = req.encode().expect("encode RXGW");
+        let decoded = GraphRewriteRequest::decode(&encoded).expect("decode RXGW");
+        let resp = rewrite_computation(&decoded).expect("rewrite_computation");
+        let resp_bytes = resp.encode().expect("encode RXGR");
+        let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
+
+        assert_eq!(resp_rt.plan.replacements.len(), 1);
+        let rep = &resp_rt.plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.gemm");
+
+        // Feed the replacement straight into Stage 5 `plan_region` + `compile_kernel` -> real PTX!
+        let operands: Vec<TensorDesc> = rep
+            .operands
+            .iter()
+            .map(|s| TensorDesc {
+                dtype: to_wire_dtype(g.value_shape(s.value).dtype),
+                dims: s.composite_dims.clone(),
+                minor_to_major: row_major(s.composite_dims.len()),
+            })
+            .collect();
+        let results: Vec<TensorDesc> = rep
+            .results
+            .iter()
+            .map(|s| TensorDesc {
+                dtype: to_wire_dtype(g.value_shape(s.value).dtype),
+                dims: s.composite_dims.clone(),
+                minor_to_major: row_major(s.composite_dims.len()),
+            })
+            .collect();
+        let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), to_wire_attr(v))).collect();
+
+        let plan_req = RegionPlanRequest {
+            target,
+            composite_name: rep.composite_name.clone(),
+            composite_version: 1,
+            operands: operands.clone(),
+            results: results.clone(),
+            attrs,
+        };
+        let PlanOutcome::Accepted(plan_resp) = plan_region(&plan_req).expect("plan_region ok") else {
+            panic!("expected plan_region to admit fused rime.gemm");
+        };
+        let compile_req = CompileKernelRequest {
+            target,
+            backend_config: plan_resp.backend_config,
+            operands,
+            results,
+            output_aliases: plan_resp.output_aliases,
+        };
+        let compiled = compile_kernel(&compile_req).expect("compile_kernel to real verified PTX");
+        assert!(!compiled.launches.is_empty());
+        assert!(compiled.launches[0].ptx_text.contains(".visible .entry"));
+    }
+}

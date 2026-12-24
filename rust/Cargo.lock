@@ -248,6 +248,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rime-fusion"
+version = "0.2.7"
+dependencies = [
+ "rime-algebra",
+ "rime-canon",
+ "rime-facts",
+ "rime-ptx",
+ "thiserror",
+]
+
+[[package]]
 name = "rime-graph"
 version = "0.2.7"
 
@@ -331,6 +342,7 @@ dependencies = [
  "rime-canon",
  "rime-facts",
  "rime-fs",
+ "rime-fusion",
  "rime-ptx",
  "thiserror",
 ]

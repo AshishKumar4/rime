@@ -1,0 +1,21 @@
+[package]
+name = "rime-fusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared typed HLO/StableHLO graph recognition, hooked product/row fusion, and algebraic lowering for Rime Stage 5 (rime-xla) and Stage 6 (rime-pjrt)"
+
+[lib]
+name = "rime_fusion"
+doctest = false
+
+[dependencies]
+rime-algebra = { path = "../rime-algebra" }
+rime-canon = { path = "../rime-canon" }
+rime-facts = { path = "../rime-facts" }
+rime-ptx = { path = "../rime-ptx" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

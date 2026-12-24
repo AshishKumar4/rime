@@ -13,6 +13,8 @@ pub const MAGIC_PLAN_REQ: &[u8; 4] = b"RXPL";
 pub const MAGIC_PLAN_RESP: &[u8; 4] = b"RXPR";
 pub const MAGIC_COMPILE_REQ: &[u8; 4] = b"RXCK";
 pub const MAGIC_COMPILE_RESP: &[u8; 4] = b"RXKR";
+pub const MAGIC_GRAPH_REQ: &[u8; 4] = b"RXGW";
+pub const MAGIC_GRAPH_RESP: &[u8; 4] = b"RXGR";
 
 pub const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TENSORS: usize = 256;
@@ -424,43 +426,43 @@ fn validate_layout_field(
     Ok(())
 }
 
-struct WireWriter {
+pub(crate) struct WireWriter {
     buf: Vec<u8>,
 }
 
 impl WireWriter {
-    fn new(magic: &[u8; 4]) -> Self {
+    pub(crate) fn new(magic: &[u8; 4]) -> Self {
         let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(magic);
         buf.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         Self { buf }
     }
 
-    fn write_u8(&mut self, v: u8) {
+    pub(crate) fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
-    fn write_bool(&mut self, v: bool) {
+    pub(crate) fn write_bool(&mut self, v: bool) {
         self.write_u8(u8::from(v));
     }
 
-    fn write_u16(&mut self, v: u16) {
+    pub(crate) fn write_u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn write_u32(&mut self, v: u32) {
+    pub(crate) fn write_u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn write_u64(&mut self, v: u64) {
+    pub(crate) fn write_u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn write_i64(&mut self, v: i64) {
+    pub(crate) fn write_i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn write_f64(&mut self, v: f64) {
+    pub(crate) fn write_f64(&mut self, v: f64) {
         self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
     }
 
@@ -476,7 +478,7 @@ impl WireWriter {
         Ok(())
     }
 
-    fn write_str(&mut self, s: &str) -> Result<(), XlaError> {
+    pub(crate) fn write_str(&mut self, s: &str) -> Result<(), XlaError> {
         self.write_bytes_bounded(s.as_bytes(), MAX_STRING_BYTES, "string")
     }
 
@@ -493,7 +495,7 @@ impl WireWriter {
         }
     }
 
-    fn write_device_target(&mut self, target: DeviceTarget) {
+    pub(crate) fn write_device_target(&mut self, target: DeviceTarget) {
         self.write_u16(target.sm_major);
         self.write_u16(target.sm_minor);
         self.write_u8(target.arch_suffix as u8);
@@ -550,7 +552,7 @@ impl WireWriter {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<u8>, XlaError> {
+    pub(crate) fn finish(self) -> Result<Vec<u8>, XlaError> {
         if self.buf.len() > MAX_WIRE_BYTES {
             return Err(XlaError::Wire(format!(
                 "encoded message size {} exceeds cap {MAX_WIRE_BYTES}",
@@ -561,13 +563,13 @@ impl WireWriter {
     }
 }
 
-struct WireReader<'a> {
+pub(crate) struct WireReader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
-    fn new(bytes: &'a [u8], expected_magic: &[u8; 4]) -> Result<Self, XlaError> {
+    pub(crate) fn new(bytes: &'a [u8], expected_magic: &[u8; 4]) -> Result<Self, XlaError> {
         if bytes.len() > MAX_WIRE_BYTES {
             return Err(XlaError::Wire(format!(
                 "message size {} exceeds cap {MAX_WIRE_BYTES}",
@@ -594,7 +596,7 @@ impl<'a> WireReader<'a> {
         self.bytes.len().saturating_sub(self.pos)
     }
 
-    fn finish(self) -> Result<(), XlaError> {
+    pub(crate) fn finish(self) -> Result<(), XlaError> {
         if self.pos != self.bytes.len() {
             return Err(XlaError::Wire(format!(
                 "{} trailing unparsed bytes",
@@ -627,11 +629,11 @@ impl<'a> WireReader<'a> {
         Ok(out)
     }
 
-    fn read_u8(&mut self) -> Result<u8, XlaError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, XlaError> {
         Ok(self.read_exact::<1>()?[0])
     }
 
-    fn read_bool(&mut self) -> Result<bool, XlaError> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool, XlaError> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -639,27 +641,27 @@ impl<'a> WireReader<'a> {
         }
     }
 
-    fn read_u16(&mut self) -> Result<u16, XlaError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, XlaError> {
         Ok(u16::from_le_bytes(self.read_exact::<2>()?))
     }
 
-    fn read_u32(&mut self) -> Result<u32, XlaError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, XlaError> {
         Ok(u32::from_le_bytes(self.read_exact::<4>()?))
     }
 
-    fn read_u64(&mut self) -> Result<u64, XlaError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, XlaError> {
         Ok(u64::from_le_bytes(self.read_exact::<8>()?))
     }
 
-    fn read_i64(&mut self) -> Result<i64, XlaError> {
+    pub(crate) fn read_i64(&mut self) -> Result<i64, XlaError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>()?))
     }
 
-    fn read_f64(&mut self) -> Result<f64, XlaError> {
+    pub(crate) fn read_f64(&mut self) -> Result<f64, XlaError> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
-    fn read_bounded_count(
+    pub(crate) fn read_bounded_count(
         &mut self,
         max_count: usize,
         min_item_bytes: usize,
@@ -688,7 +690,7 @@ impl<'a> WireReader<'a> {
         Ok(self.read_slice(len)?.to_vec())
     }
 
-    fn read_str(&mut self, label: &'static str) -> Result<String, XlaError> {
+    pub(crate) fn read_str(&mut self, label: &'static str) -> Result<String, XlaError> {
         let len = self.read_bounded_count(MAX_STRING_BYTES, 1, label)?;
         let raw = self.read_slice(len)?;
         std::str::from_utf8(raw)
@@ -704,7 +706,7 @@ impl<'a> WireReader<'a> {
         }
     }
 
-    fn read_device_target(&mut self) -> Result<DeviceTarget, XlaError> {
+    pub(crate) fn read_device_target(&mut self) -> Result<DeviceTarget, XlaError> {
         Ok(DeviceTarget {
             sm_major: self.read_u16()?,
             sm_minor: self.read_u16()?,
