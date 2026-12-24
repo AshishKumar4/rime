@@ -2366,6 +2366,7 @@ def codegen_emit_attention_ptx(
     key_rope: bool | None = None,
     keeps_prologued: bool = False,
     deterministic: bool = False,
+    delta_form: Literal["output", "products"] | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -3071,6 +3072,7 @@ def codegen_emit_diagonal_scan_ptx(
     has_starts: bool = False,
     backward: bool = False,
     uses_pdl: bool = False,
+    span_tokens: int = 0,
 ) -> ChannelWalkDict: ...
 def codegen_derive_tma_2d(
     rows: int,
