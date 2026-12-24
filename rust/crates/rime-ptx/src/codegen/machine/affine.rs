@@ -2785,6 +2785,7 @@ mod tests {
                     writable: false,
                     initialized: true,
                     is_scratch: false,
+                    async_rows: true,
                 },
                 Buffer {
                     bytes: scratch_bytes,
@@ -2794,6 +2795,7 @@ mod tests {
                     writable: true,
                     initialized,
                     is_scratch: true,
+                    async_rows: true,
                 },
             ],
             vector_reductions: false,

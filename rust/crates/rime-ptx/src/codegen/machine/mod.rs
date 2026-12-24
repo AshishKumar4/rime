@@ -1007,6 +1007,9 @@ pub(crate) struct Buffer {
     pub(crate) initialized: bool,
     /// Whether this buffer is a kernel-declared scratch workspace (strictly bounds/provenance checked).
     pub(crate) is_scratch: bool,
+    /// Whether each of its rows starts where `cp.async` copies from, at a multiple of its smallest copy, wherever the
+    /// ABI lets its extents be: registers carry rows that do not.
+    pub(crate) async_rows: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1924,6 +1927,8 @@ pub(crate) struct Machine<'a> {
     conditional_store: bool,
     /// Per result that has to be zeroed before anything is added to it, what this cluster wrote of it.
     unzeroed: Vec<Option<Bytes>>,
+    /// Global loads that read a buffer whose rows may start where `cp.async` cannot copy from.
+    ragged_loads: HashSet<usize>,
     /// Per writable scratch buffer, sparse byte intervals this cluster may write or read.
     scratch_writes: Vec<Option<Spans>>,
     scratch_reads: Vec<Option<Spans>>,
@@ -2038,6 +2043,7 @@ impl<'a> Machine<'a> {
             phases: 0,
             conditional_store: false,
             unzeroed,
+            ragged_loads: HashSet::new(),
             scratch_writes,
             scratch_reads,
             may_scratch,
@@ -3177,7 +3183,9 @@ impl<'a> Machine<'a> {
             return;
         }
         let loaded = |val: &Val| (val.by != 0 && val.by != NOTHING).then(|| val.by as usize - 1);
-        let from_global = |at: &usize| matches!(program.ops[*at].inst, PtxInst::Load { space: Space::Global, .. });
+        let from_global = |at: &usize| {
+            matches!(program.ops[*at].inst, PtxInst::Load { space: Space::Global, .. }) && !self.ragged_loads.contains(at)
+        };
         if let Some(load) = vals.iter().filter_map(loaded).find(from_global) {
             self.coverage.pipelines.note_break(OverlapRule::AsyncStaging, pc, load);
         }
@@ -5232,10 +5240,16 @@ impl<'a> Machine<'a> {
         let total = bytes * dst.len() as u32;
         let mut at = [None; LANES];
         let mut words = true;
+        let ragged = |machine: &mut Self, buffer: usize| {
+            if !machine.launch.buffers[buffer].async_rows {
+                machine.ragged_loads.insert(pc);
+            }
+        };
         if let Some(reach) = self
             .reach((c, w), mask, addr, (total, total))
             .filter(|reach| self.unzeroed[reach.buffer].is_none())
         {
+            ragged(self, reach.buffer);
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, false, true);
@@ -5257,6 +5271,9 @@ impl<'a> Machine<'a> {
             for lane in lanes(mask) {
                 let from = self.global_addr((c, w, lane), addr);
                 let place = self.check_global_access(base_reg, from, total, total, false, false)?;
+                if let Some((buffer, _)) = place {
+                    ragged(self, buffer);
+                }
                 at[lane] = place.map(|_| from.bits);
             }
         }

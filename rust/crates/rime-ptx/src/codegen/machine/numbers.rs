@@ -119,6 +119,7 @@ pub fn run(
             writable: true,
             initialized: true,
             is_scratch: false,
+            async_rows: true,
         }).collect(),
         vector_reductions: true,
         in_bounds: true,

@@ -269,6 +269,31 @@ fn root_of(abi: &FormalKernelAbi, mut at: DimRef) -> Option<(DimRef, u64)> {
     None
 }
 
+/// The fewest bytes one `cp.async` copies, and so what the place it copies from is a multiple of.
+const CP_ASYNC_LEAST_BYTES: u64 = 4;
+
+/// What every extent the ABI lets `at` have is a multiple of, `walked` dimensions after the one asked about.
+fn multiple_of(abi: &FormalKernelAbi, free: &[FreeDim], at: DimRef, walked: usize) -> u64 {
+    // Each step names another dimension, so a longer walk is a cycle.
+    let from = |at: DimRef| {
+        if walked < 5 * (abi.arg_specs.len() + abi.ret_specs.len()) { multiple_of(abi, free, at, walked + 1) } else { 1 }
+    };
+    let rule = spec_of(abi, at).dims[at.dim];
+    match rule {
+        _ if is_free(rule) => free.iter().find(|dim| dim.at == at).map_or(1, |dim| dim.step),
+        DimConstraint::Fixed(extent) => extent.into(),
+        DimConstraint::LogicalFixed(extent) => u64::from(extent) / pack_of(abi, at),
+        DimConstraint::EqArgDim { arg, dim } | DimConstraint::MultipleOfArgDim { arg, dim } => from(arg_dim(arg, dim)),
+        DimConstraint::EqRetDim { ret, dim } => from(DimRef { side: Side::Ret, buffer: ret.into(), dim: dim.into() }),
+        DimConstraint::DivArgDim { arg, dim, div } => {
+            let multiple = from(arg_dim(arg, dim));
+            multiple / gcd(multiple, div.into())
+        }
+        DimConstraint::SubMulArgDim { mul, .. } | DimConstraint::CeilDivMulArgDim { mul, .. } => mul.into(),
+        _ => 1,
+    }
+}
+
 fn all_dims(abi: &FormalKernelAbi) -> impl Iterator<Item = (DimRef, DimConstraint)> + '_ {
     let args = abi.arg_specs.iter().enumerate().map(|(i, s)| (Side::Arg, i, s));
     let rets = abi.ret_specs.iter().enumerate().map(|(i, s)| (Side::Ret, i, s));
@@ -574,8 +599,14 @@ fn build_launch(
     let steered = integers.is_some() && args.iter().any(|arg| is_integer(arg.dtype));
     let mut buffers = Vec::with_capacity(scratch_base + abi.scratch_specs.len());
     let mut integers_before = 0;
+    let free = free_dims(abi);
     for (i, contract) in args.iter().chain(rets).enumerate() {
         let is_arg = i < args.len();
+        let at = |dim| if is_arg { DimRef { side: Side::Arg, buffer: i, dim } } else { DimRef { side: Side::Ret, buffer: i - args.len(), dim } };
+        let rank = rank_of(spec_of(abi, at(0)));
+        // A row of a buffer of one dimension is all of it, and where it starts is the kernel's to ask.
+        let row_bytes = multiple_of(abi, &free, at(rank - 1), 0) * contract.dtype.element_bytes();
+        let async_rows = rank == 1 || row_bytes.is_multiple_of(CP_ASYNC_LEAST_BYTES);
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
@@ -591,6 +622,7 @@ fn build_launch(
             writable: !is_arg || (0..rets.len()).any(|ret| storage_slot(abi, ret) == i),
             initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
             is_scratch: false,
+            async_rows,
         });
     }
     for spec in &abi.scratch_specs {
@@ -603,6 +635,7 @@ fn build_launch(
             writable: spec.writes_output,
             initialized: spec.needs_initialized,
             is_scratch: true,
+            async_rows: true,
         });
     }
     let mut params = Vec::with_capacity(abi.param_roles.len());
@@ -2328,6 +2361,57 @@ mod tests {
             starts: Default::default(),
             ptx_blake3: [0; 32],
         }
+    }
+
+    /// Bytes a loop moves from global to shared memory through registers could come by `cp.async` where each row of
+    /// them starts at a multiple of its smallest copy (row 20063); rows of an odd number of halves have only registers.
+    #[test]
+    fn rows_cp_async_could_copy_do_not_come_through_registers() {
+        let staged = |width: u32| {
+            let halves = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::Bf16),
+                rank: Some(2),
+                dims: [
+                    DimConstraint::Fixed(2),
+                    DimConstraint::Fixed(width),
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                ],
+                same_dtype_as_arg: None,
+            };
+            let mut abi = row_of_floats(1);
+            (abi.arg_specs, abi.ret_specs) = (vec![halves], vec![halves]);
+            // Each turn, the threads move a row into shared memory and from there to the result.
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 shl.b32 %r3, %r0, 1;
+                 mov.u32 %r1, 0;
+                 setp.ge.u32 %p0, %r0, {width};
+                 L_TURN:
+                 mad.lo.u32 %r2, %r1, {width}, %r0;
+                 mul.wide.u32 %rd2, %r2, 2;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 @!%p0 ld.global.u16 %h0, [%rd3];
+                 @!%p0 st.shared.u16 [%r3], %h0;
+                 bar.sync 0;
+                 @!%p0 ld.shared.u16 %h1, [%r3];
+                 @!%p0 st.global.u16 [%rd4], %h1;
+                 bar.sync 0;
+                 add.u32 %r1, %r1, 1;
+                 setp.lt.u32 %p1, %r1, 2;
+                 @%p1 bra L_TURN;
+                 ret;"
+            );
+            let params = [("in", PtxType::U64), ("out", PtxType::U64)];
+            let audited = audit_of(TargetSm::Sm90a, &params, &abi, body).expect("a synchronized kernel");
+            audited.defects.into_iter().map(|defect| defect.rule).collect::<Vec<_>>()
+        };
+        assert_eq!(staged(128), [OverlapRule::AsyncStaging]);
+        assert_eq!(staged(127), []);
     }
 
     /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first
