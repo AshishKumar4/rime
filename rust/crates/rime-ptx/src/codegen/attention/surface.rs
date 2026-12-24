@@ -691,7 +691,8 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         f32s.extend(slots.iter().map(|slot| format!("%f_qs{slot}")));
     }
     if spec.surface.key_scales {
-        u64s.push("%rd_ks".into());
+        let own = if spec.packed_heads > 1 { slots.len() } else { 1 };
+        u64s.extend(slots[..own].iter().map(|slot| key_scales(spec, slot)));
         f32s.push("%f_ks".into());
     }
     if spec.surface.query_scales || spec.surface.key_scales {
@@ -1439,9 +1440,15 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     }
 }
 
+/// The register of the pointer to row slot `slot`'s scales of its keys (`[B * H, Skv]`, of its head): the CTA's one where
+/// its rows share a head, each slot's where a tile packs heads.
+fn key_scales(spec: &AttentionCodegenSpec, slot: &str) -> String {
+    if spec.packed_heads > 1 { format!("%rd_ks{slot}") } else { "%rd_ks".into() }
+}
+
 /// Emits a quantized call's scales of row slot `slot` (`row`, of head `b * H + h` in both layouts): its query's into
-/// `%f_qs{slot}`, 0 past the queries, and once the pointer to its head's keys' (`%rd_ks`, which a tile of packed heads
-/// does not share: `validate_attention_spec`).
+/// `%f_qs{slot}`, 0 past the queries, and the pointer to its head's keys' (`key_scales`): once, or each slot's where a tile
+/// packs heads.
 fn emit_scale_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, row: &QueryRow) {
     let q_tok = row.tok.as_str();
     if spec.surface.query_scales {
@@ -1458,36 +1465,48 @@ fn emit_scale_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &st
             format!("@%p_sc ld.global.f32 %f_qs{slot}, [%rd_sf_ptr];"),
         ]);
     }
-    if spec.surface.key_scales && slot == "0" {
+    if spec.surface.key_scales && (slot == "0" || spec.packed_heads > 1) {
+        let ks = key_scales(spec, slot);
         body.extend([
-            format!("mul.wide.u32 %rd_sf, %r_bid_bh, {};", key_extent(spec)),
+            format!("mul.wide.u32 %rd_sf, {}, {};", row.bh, key_extent(spec)),
             "shl.b64 %rd_sf, %rd_sf, 2;".into(),
-            "ld.param.u64 %rd_ks, [ptr_key_scales];".into(),
-            "cvta.to.global.u64 %rd_ks, %rd_ks;".into(),
-            "add.u64 %rd_ks, %rd_ks, %rd_sf;".into(),
+            format!("ld.param.u64 {ks}, [ptr_key_scales];"),
+            format!("cvta.to.global.u64 {ks}, {ks};"),
+            format!("add.u64 {ks}, {ks}, %rd_sf;"),
         ]);
     }
 }
 
-/// Emits key `kv_tok`'s scale into `%f_ks`, 0 past the keys, where a quantized call scales its keys.
+/// Emits key `kv_tok`'s scale into `%f_ks`, 0 past the keys, where a quantized call scales its keys, from row slot
+/// `slot`'s pointer to its head's (`key_scales`).
+fn emit_key_scale_of(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str, slot: &str) {
+    body.extend([
+        "mov.f32 %f_ks, 0f00000000;".into(),
+        format!("setp.lt.u32 %p_sc, {kv_tok}, %r_seq_kv;"),
+        format!("mul.wide.u32 %rd_sf, {kv_tok}, 4;"),
+        format!("add.u64 %rd_sf_ptr, {}, %rd_sf;", key_scales(spec, slot)),
+        "@%p_sc ld.global.f32 %f_ks, [%rd_sf_ptr];".into(),
+    ]);
+}
+
+/// Emits key `kv_tok`'s scale into `%f_ks` for every row of the tile, which share a head unless the tile packs heads
+/// (whose rows read their own in `emit_scales`).
 pub(super) fn emit_key_scale(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
-    if spec.surface.key_scales {
-        body.extend([
-            "mov.f32 %f_ks, 0f00000000;".into(),
-            format!("setp.lt.u32 %p_sc, {kv_tok}, %r_seq_kv;"),
-            format!("mul.wide.u32 %rd_sf, {kv_tok}, 4;"),
-            "add.u64 %rd_sf_ptr, %rd_ks, %rd_sf;".into(),
-            "@%p_sc ld.global.f32 %f_ks, [%rd_sf_ptr];".into(),
-        ]);
+    if spec.surface.key_scales && spec.packed_heads == 1 {
+        emit_key_scale_of(body, spec, kv_tok, "0");
     }
 }
 
-/// Multiplies score `s` of row slot `slot` by its query's scale and its key's (`emit_key_scale`), before the cap.
-pub(super) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, s: &str) {
+/// Multiplies score `s` of row slot `slot` and key `kv_tok` by its query's scale and its key's (`emit_key_scale`, or the
+/// row's own of a tile of packed heads), before the cap.
+pub(super) fn emit_scales(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
     if spec.surface.query_scales {
         body.push(format!("mul.f32 {s}, {s}, %f_qs{slot};"));
     }
     if spec.surface.key_scales {
+        if spec.packed_heads > 1 {
+            emit_key_scale_of(body, spec, kv_tok, slot);
+        }
         body.push(format!("mul.f32 {s}, {s}, %f_ks;"));
     }
 }

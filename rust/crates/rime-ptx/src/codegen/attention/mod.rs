@@ -543,8 +543,6 @@ pub fn plan_attention_with_facts(
             && (!gqa_packs
                 || surface.layout != AttentionLayout::Bshd
                 || spec.uses_cta_group_2
-                // A quantized call's keys' scales are a head's, which the packed heads do not share.
-                || surface.quantized()
                 || !forward)
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2)
         || spec.kv_splits == 0
@@ -1580,7 +1578,7 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                 ] {
                     let sr = format!("%f_s{s_idx}");
                     body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
-                    surface::emit_scales(body, spec, slot, &sr);
+                    surface::emit_scales(body, spec, slot, "%r_kv_tok", &sr);
                     emit_forward_softcap(body, spec, &sr);
                     surface::emit_bias(body, spec, slot, "%r_kv_tok", &sr);
                     if cut {
@@ -3010,7 +3008,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         surface::emit_key_scale(body, spec, "%r_kv_tok");
         body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
-        surface::emit_scales(body, spec, "0", sr);
+        surface::emit_scales(body, spec, "0", "%r_kv_tok", sr);
         emit_forward_softcap(body, spec, sr);
         surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
         if masked {

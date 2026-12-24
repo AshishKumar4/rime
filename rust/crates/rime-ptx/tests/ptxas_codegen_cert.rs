@@ -744,7 +744,8 @@ ptxas: &Path, version: Version) -> Report {
         // Decoding on the forward over a cache, its tiles packing a key head's 8 query heads (`[B, T, H, D]`): rows that the
         // batch rows choose with spans, sinks of each query and a carried state, split; pages of 64 keys head-major that
         // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys; each packed row's
-        // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split.
+        // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
+        // each its own scales of its query and keys, quantized.
         if g2 {
             continue;
         }
@@ -786,6 +787,17 @@ ptxas: &Path, version: Version) -> Report {
                     cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
                     bias: Some(Bias::Key { rows: true, heads: true }),
                     dropout: Some(Dropout::of_rate(0.1, true, false)),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_quantized",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+                    query_scales: true,
+                    key_scales: true,
+                    rounds: Some(Rounds::of(127.5)),
                     ..decoding
                 },
                 1,
