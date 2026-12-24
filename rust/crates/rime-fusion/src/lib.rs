@@ -393,7 +393,7 @@ impl ContractedDag {
         for slot in &rep.operands {
             if let Some(v) = slot.value {
                 let users = self.super_operand_users.entry(v).or_default();
-                if !users.contains(&rep_idx) {
+                if users.last() != Some(&rep_idx) {
                     users.push(rep_idx);
                 }
             }
@@ -1505,6 +1505,13 @@ mod tests {
             g.outputs = vec![y[0]];
             let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
             let plan = rewrite_graph(&g, sm103_facts(), &opts);
+            assert!(
+                plan.replacements.iter().any(|r| {
+                    r.results.iter().any(|s| s.value == Some(y[0]))
+                        && r.operands.iter().any(|s| s.value == Some(b[0]))
+                }),
+                "expected A's epilogue to bypass C=f32(B) and bind B directly"
+            );
             let mut erased: HashSet<ValueId> = HashSet::new();
             for rep in &plan.replacements {
                 let bound_r: HashSet<ValueId> = rep.results.iter().filter_map(|s| s.value).collect();
