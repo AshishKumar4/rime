@@ -1069,7 +1069,8 @@ fn attention_takes_its_whole_surface() {
         // Each form's largest error of `D` and the row, query and head it falls at, which a gradient's failure states.
         let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
-            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
+            // A deterministic call's walk of products adds its column groups' sums in order too (`bwd::emit_ordered_rows`).
+            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: deterministic && products, ..surface };
             // With `mma.sync` and no TMA, the 128-byte swizzle the public emitter defaults to: copies land plain rows.
             let delta_spec = surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false);
             let copies = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::AmpereAdaMmaSync);
@@ -1089,6 +1090,10 @@ fn attention_takes_its_whole_surface() {
                 delta_args.push(output.clone());
             }
             delta_args.push(got.clone());
+            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros.
+            if delta_surface.deterministic {
+                delta_args.extend([call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()));
+            }
             delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
             delta_args.extend(bias.operands(&gpu, &mut stream));
             delta_args.extend(drop_operands(&mut stream));

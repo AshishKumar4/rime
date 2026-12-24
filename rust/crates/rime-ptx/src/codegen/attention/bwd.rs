@@ -1809,8 +1809,9 @@ fn emit_two_row_fragment_store_smem(
         body.push(format!("mad.lo.u32 %r_col_b, %r_wcol, {}, %r_col_b;", part * 2));
     }
     // A column group's offset is a thread's, past the atoms a static column splits: where the tile's rows take several,
-    // each column's atom comes of the column at run time, as the products' loads take it (`emit_mma_sync_gemm`).
-    let split_atoms = grid.cols > 1 && uses_tma && atom_bytes > 0 && atom_bytes < row_bytes;
+    // each column's atom comes of the column at run time (`TileLayout::emit_place`), as the products' loads take it.
+    let split_atoms = grid.cols > 1 && uses_tma && atom_bytes < row_bytes;
+    let layout = super::TileLayout { row_bytes, swizzle, atom_bytes, pitch: rows, atoms: true };
     for g in 0..s_groups {
         let byte_col = g * 16; // 8 BF16/F16 elems = 16 bytes
         let r0 = g * 4;
@@ -1821,19 +1822,7 @@ fn emit_two_row_fragment_store_smem(
             body.push(format!("{pack_op} %r_pack, {val_prefix}{hi}, {val_prefix}{lo};"));
             if split_atoms {
                 body.push(format!("add.u32 %r_fs_col, %r_col_b, {byte_col};"));
-                if atom_bytes.is_power_of_two() {
-                    body.extend([
-                        format!("shr.u32 %r_fs_atom, %r_fs_col, {};", atom_bytes.trailing_zeros()),
-                        format!("and.b32 %r_fs_col, %r_fs_col, {};", atom_bytes - 1),
-                    ]);
-                } else {
-                    body.extend([
-                        format!("div.u32 %r_fs_atom, %r_fs_col, {atom_bytes};"),
-                        format!("rem.u32 %r_fs_col, %r_fs_col, {atom_bytes};"),
-                    ]);
-                }
-                emit_smem_ld_addr(body, "%r_p_off", dst_base_reg, row_reg, "%r_fs_col", rows, row_bytes, atom_bytes, 0, uses_tma, swizzle, "%r_swz");
-                body.push(format!("mad.lo.u32 %r_p_off, %r_fs_atom, {}, %r_p_off;", rows * atom_bytes));
+                layout.emit_place(body, ("%r_p_off", dst_base_reg), (row_reg, "%r_fs_col", "%r_fs_atom"));
             } else {
                 emit_smem_ld_addr(
                     body,
@@ -2760,38 +2749,9 @@ fn emit_mma_sync_gemm(
             body.push(format!("add.u32 %r_row_ld, %r_lm_b_row, {k_elem_off};"));
             body.push("shl.b32 %r_col_ld, %r_wrow, 5;".into()); // warp row * 16 elems * 2B
             body.push("add.u32 %r_col_ld, %r_col_ld, %r_lm_col8_b;".into());
-            let split_atoms = uses_tma && a_atom_bytes > 0 && a_atom_bytes < a_row_bytes;
-            if split_atoms {
-                if a_atom_bytes.is_power_of_two() {
-                    let sh = a_atom_bytes.trailing_zeros();
-                    let mask = a_atom_bytes - 1;
-                    body.push(format!("shr.u32 %r_atom, %r_col_ld, {sh};"));
-                    body.push(format!("and.b32 %r_col_ld, %r_col_ld, {mask};"));
-                } else {
-                    body.push(format!("div.u32 %r_atom, %r_col_ld, {a_atom_bytes};"));
-                    body.push(format!("rem.u32 %r_col_ld, %r_col_ld, {a_atom_bytes};"));
-                }
-            }
-            emit_smem_ld_addr(
-                body,
-                "%r_ld_a",
-                a_base_reg,
-                "%r_row_ld",
-                "%r_col_ld",
-                a_tile_rows,
-                a_row_bytes,
-                a_atom_bytes,
-                0,
-                uses_tma,
-                a_swizzle,
-                "%r_swz",
-            );
-            if split_atoms {
-                body.push(format!(
-                    "mad.lo.u32 %r_ld_a, %r_atom, {}, %r_ld_a;",
-                    a_tile_rows * a_atom_bytes
-                ));
-            }
+            // The column's atom comes of it at run time (`TileLayout::emit_place`), where TMA lands the tile's rows in atoms.
+            let layout = super::TileLayout { row_bytes: a_row_bytes, swizzle: a_swizzle, atom_bytes: a_atom_bytes, pitch: a_tile_rows, atoms: uses_tma };
+            layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
         } else {
             // K-major A[m_rows, k_dim]
             emit_smem_ld_addr(

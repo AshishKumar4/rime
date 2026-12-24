@@ -2197,8 +2197,8 @@ impl TileLayout {
         Self { row_bytes, swizzle: SwizzleMode::None, atom_bytes: row_bytes, pitch: 0, atoms: false }
     }
 
-    /// Emits `dst = base +` the place of byte `col` (a multiple of 16, a register it overwrites) of row `row` (`tmp`
-    /// overwritten too).
+    /// Emits `dst = base +` the place of byte `col` (a register it overwrites) of row `row` (`tmp` overwritten too): its
+    /// atom's, then its row's, whose swizzle leaves the byte's place within its 16 bytes.
     pub(super) fn emit_place(&self, body: &mut Vec<String>, (dst, base): (&str, &str), (row, col, tmp): (&str, &str, &str)) {
         if self.atoms {
             // The 16 bytes' place as a box of the tensor map would land them: atom, row within it, swizzled.
@@ -5104,14 +5104,14 @@ mod tests {
         };
         let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
-        // Deterministic walks over column groups of warps (`mma.sync`'s 32 rows, Hopper's wide heads) add the groups' sums in
-        // order through shared memory the plan holds (`bwd::emit_ordered_rows`).
+        // Deterministic walks over column groups of `mma.sync`'s warps (two of 32 rows, four of heads wider than 128) add the
+        // groups' sums in order through shared memory the plan holds (`bwd::emit_ordered_rows`).
         for (sm, head, block, makes, deterministic) in [
             (TargetSm::Sm103a, 128, 128, walk, false),
             (TargetSm::Sm120a, 128, 64, walk, false),
             (TargetSm::Sm120a, 128, 64, of_output, false),
             (TargetSm::Sm80, 128, 32, walk, true),
-            (TargetSm::Sm90a, 256, 64, walk, true),
+            (TargetSm::Sm86, 256, 32, walk, true),
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(request(head, block, makes), facts).unwrap_or_else(|e| panic!("{sm:?} {head}: {e:?}"));
