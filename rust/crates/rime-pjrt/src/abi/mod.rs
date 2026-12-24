@@ -357,7 +357,16 @@ struct Shardings {
 
 impl Shardings {
     fn new(splits: &[Option<Split>]) -> Self {
-        let messages: Vec<Vec<u8>> = splits.iter().map(|split| split.as_ref().map_or_else(Vec::new, sharding)).collect();
+        Self::of(splits.iter().map(|split| split.as_ref().map_or_else(Vec::new, sharding)).collect())
+    }
+
+    /// Of a program's results: XLA has a program of none return the empty tuple, whose sharding is the one sharding of
+    /// type `TUPLE` that holds none.
+    fn of_results(splits: &[Option<Split>]) -> Self {
+        if splits.is_empty() { Self::of(vec![vec![0x08, 2]]) } else { Self::new(splits) }
+    }
+
+    fn of(messages: Vec<Vec<u8>>) -> Self {
         let starts = messages.iter().map(|message| message.as_ptr().cast()).collect();
         let sizes = messages.iter().map(Vec::len).collect();
         Self { messages, starts, sizes }
@@ -547,7 +556,7 @@ impl ExecutableHandle {
             input_layouts: compiled.inputs.iter().map(|input| layout(&compiled.tensors[*input].shape)).collect(),
             output_layouts: outputs.iter().map(layout).collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
-            output_shardings: Shardings::new(&compiled.splits.1),
+            output_shardings: Shardings::of_results(&compiled.splits.1),
             executable,
         }
     }
