@@ -7,6 +7,9 @@
 use std::collections::BTreeMap;
 
 use rime_facts::catalog::{Multiprocessor, TargetSpec};
+use rime_facts::bounds::BoundsError;
+use rime_facts::gbdt::LaunchFeatureInput;
+use rime_facts::quote::sku_of_spec;
 use rime_facts::work::{PricedTarget, Serial, Work, launch_seconds, wave};
 
 use crate::ir::{KernelSchedule, MemorySpace, ScheduleOp, TargetCapabilities};
@@ -1204,7 +1207,7 @@ pub fn select_launch_plan(
     best
 }
 
-/// Prices a verified schedule launch using `rime-facts::work::launch_seconds` (one truth!).
+/// Rime's analytic price of a verified schedule's launch (`rime_facts::work::launch_seconds`).
 pub fn price_schedule_launch(
     per_program_work: &Work,
     schedule: &KernelSchedule,
@@ -1212,18 +1215,43 @@ pub fn price_schedule_launch(
     priced: &PricedTarget,
     serial: Option<Serial>,
 ) -> f64 {
+    let (programs, resident, warps) = schedule_launch_geometry(schedule, budget);
+    launch_seconds(per_program_work, programs, priced, resident, warps, serial)
+}
+
+/// What a verified schedule's launch of a kernel `family` reads at by `reading`: `rime_facts::quote::quote` for its
+/// seconds, `rime_facts::quote::rank_key` to rank it among the candidates of one choice, each of its analytic price
+/// ([`price_schedule_launch`]) and its launch as the calibration reads one (its work, grid, residency, warps and
+/// shared memory a block). `None` where the target is no SKU the catalog names.
+pub fn read_schedule_launch(
+    per_program_work: &Work,
+    schedule: &KernelSchedule,
+    budget: &ResourceBudget,
+    priced: &PricedTarget,
+    serial: Option<Serial>,
+    family: &str,
+    reading: fn(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, BoundsError>,
+) -> Option<Result<f64, BoundsError>> {
+    let sku = sku_of_spec(priced.spec())?;
+    let analytic = price_schedule_launch(per_program_work, schedule, budget, priced, serial);
+    let (programs, resident, warps) = schedule_launch_geometry(schedule, budget);
+    let launch = LaunchFeatureInput {
+        work: per_program_work.clone(),
+        programs: programs.unsigned_abs(),
+        resident: resident.unsigned_abs(),
+        warps,
+        live_regs: 0.0,
+        shared_bytes_cta: budget.smem_bytes,
+    };
+    Some(reading(&sku, family, &[launch], analytic))
+}
+
+/// A schedule's launch as Rime prices one: its grid's programs, the blocks resident to a multiprocessor, its warps.
+fn schedule_launch_geometry(schedule: &KernelSchedule, budget: &ResourceBudget) -> (i64, i64, f64) {
     let programs = (schedule.grid[0] as i64)
         .saturating_mul(schedule.grid[1] as i64)
         .saturating_mul(schedule.grid[2] as i64);
-    let warps = (budget.threads_per_block as f64) / 32.0;
-    launch_seconds(
-        per_program_work,
-        programs,
-        priced,
-        budget.resident_blocks_per_sm.max(1) as i64,
-        warps,
-        serial,
-    )
+    (programs, budget.resident_blocks_per_sm.max(1) as i64, f64::from(budget.threads_per_block) / 32.0)
 }
 
 /// Elements of an `elem_bits`-wide dtype spanned by one row of a `swizzle`-byte swizzle

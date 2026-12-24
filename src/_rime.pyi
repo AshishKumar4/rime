@@ -2066,6 +2066,8 @@ class ScheduleVerifyPlanDict(TypedDict):
     operand_dims: list[list[str]]
     output_dims: list[list[str]]
     launch_seconds: float | None
+    quoted_seconds: float | None
+    rank_key: float | None
 
 class DerivedTileDict(TypedDict):
     tile_m: int
@@ -2087,6 +2089,7 @@ def schedule_verify_and_plan(
     per_program_work: object | None = None,
     serial_consumers: int | None = None,
     serial_ahead: float = 0.0,
+    family: str | None = None,
 ) -> ScheduleVerifyPlanDict: ...
 def schedule_derive_fitting_tile(
     tile_m: int,
