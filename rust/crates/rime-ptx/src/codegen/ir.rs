@@ -719,8 +719,9 @@ pub const fn align_up(val: u32, align: u32) -> u32 {
 
 /// Derives Hopper (`sm_90a`) warp-specialized `setmaxnreg.{dec,inc}` register budgets
 /// `(prod_dec_regs, cons_inc_regs)` mechanically from the CTA 65,536-register pool (`65536 / (n_wgs * 128)`),
-/// clamping `n_wgs` to hardware CTA capacity `[2, 8]` (256..=1024 threads),
-/// always 8-aligned in `[24, 232]` with `prod_dec * 128 * prod_wgs + cons_inc * 128 * cons_wgs <= 65536`.
+/// clamping `n_wgs` to hardware CTA capacity `[2, 8]` (256..=1024 threads): the entry count at most 248 (`.maxnreg` holds
+/// 255, in steps of 8), the consumers' at most 256 (`setmaxnreg`'s range, 24 to 256), always 8-aligned with
+/// `prod_dec * 128 * prod_wgs + cons_inc * 128 * cons_wgs <= 65536`.
 pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u32) {
     let n_wgs = if total_wgs < 2 {
         2
@@ -738,7 +739,7 @@ pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u
     };
     let c_wgs = n_wgs - p_wgs;
     let raw_entry = (65536 / (n_wgs * 128)) / 8 * 8;
-    let entry_regs = if raw_entry > 240 { 240 } else { raw_entry };
+    let entry_regs = if raw_entry > 248 { 248 } else { raw_entry };
     let prod_dec = if entry_regs < 40 {
         if entry_regs < 24 { 24 } else { entry_regs }
     } else {
@@ -746,8 +747,8 @@ pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u
     };
     let rem = (entry_regs * n_wgs).saturating_sub(prod_dec * p_wgs);
     let raw_cons = (rem / c_wgs) / 8 * 8;
-    let cons_inc = if raw_cons > 232 {
-        232
+    let cons_inc = if raw_cons > 256 {
+        256
     } else if raw_cons < 24 {
         24
     } else {
@@ -1002,8 +1003,8 @@ mod tests {
                 let n_wgs = total_wgs.clamp(2, 8);
                 let p_wgs = prod_wgs.clamp(1, n_wgs - 1);
                 let c_wgs = n_wgs - p_wgs;
-                assert!((24..=232).contains(&p) && p.is_multiple_of(8));
-                assert!((24..=232).contains(&c) && c.is_multiple_of(8));
+                assert!((24..=40).contains(&p) && p.is_multiple_of(8));
+                assert!((24..=256).contains(&c) && c.is_multiple_of(8));
                 assert!(p * 128 * p_wgs + c * 128 * c_wgs <= 65536);
             }
         }
@@ -1094,8 +1095,8 @@ mod kani_proofs {
         let n_wgs = total_wgs.clamp(2, 8);
         let p_wgs = prod_wgs.clamp(1, n_wgs - 1);
         let c_wgs = n_wgs - p_wgs;
-        assert!(p >= 24 && p <= 232 && p % 8 == 0);
-        assert!(c >= 24 && c <= 232 && c % 8 == 0);
+        assert!(p >= 24 && p <= 40 && p % 8 == 0);
+        assert!(c >= 24 && c <= 256 && c % 8 == 0);
         assert!(p * 128 * p_wgs + c * 128 * c_wgs <= 65536);
     }
 

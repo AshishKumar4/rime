@@ -98,6 +98,7 @@ pub struct Step {
 pub enum Action {
     /// Computed by its definition.
     Define(Node),
+    /// It writes the kernels' results, and then their scratch.
     Launch(Arc<Kernel>),
     /// The one tensor it reads becomes the one it writes.
     Copy,
@@ -134,13 +135,45 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     if !unknown.is_empty() {
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
     }
-    let fingerprint = to_hex(&fingerprint(&program, options, target));
     let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
-    // Loops that gather for their next turns hold two turns' worth: where that does not fit, they stay as they are. Where
-    // that does not fit either, what was gathered whole before a loop is gathered in each turn.
+    let mut least: Option<u64> = None;
+    let found = each_way(&program, options, target, &mut |compiled| {
+        least = Some(least.map_or(compiled.bytes(), |least| least.min(compiled.bytes())));
+        fits(&compiled).then_some(compiled)
+    })?;
+    // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
+    let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
+    found.ok_or_else(|| {
+        Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"))
+    })
+}
+
+/// Of the ways `program` compiles for `target`, the one that takes the least of a device's memory.
+#[cfg(test)]
+pub(crate) fn least(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     let mut least: Option<Compiled> = None;
+    each_way(&program, options, target, &mut |compiled| {
+        if least.as_ref().is_none_or(|least| compiled.bytes() < least.bytes()) {
+            least = Some(compiled);
+        }
+        None
+    })?;
+    least.ok_or_else(|| Error::internal("no program was compiled"))
+}
+
+/// Compiles `program` for `target` in each of its ways, from the one that likely runs fastest to the one that takes the
+/// least memory, until `take` takes one, which is returned: loops that gather for their next turns hold two turns'
+/// worth, and where that is too much they stay as they are; then what was gathered whole before a loop is gathered in
+/// each turn.
+fn each_way(
+    program: &Program,
+    options: &Options,
+    target: &Target,
+    take: &mut dyn FnMut(Compiled) -> Option<Compiled>,
+) -> Result<Option<Compiled>, Error> {
+    let fingerprint = to_hex(&fingerprint(program, options, target));
     for hoist in [true, false] {
-        let local = partition(&program, options, target.device.as_ref(), hoist)?;
+        let local = partition(program, options, target.device.as_ref(), hoist)?;
         let hoists = local.hoists;
         let mut tries = Vec::with_capacity(2);
         if target.device.is_some() {
@@ -151,12 +184,8 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
         }
         tries.push(local);
         for local in tries {
-            let compiled = finish(local, target, fingerprint.clone())?;
-            if fits(&compiled) {
-                return Ok(compiled);
-            }
-            if least.as_ref().is_none_or(|least| compiled.bytes() < least.bytes()) {
-                least = Some(compiled);
+            if let Some(taken) = take(finish(local, target, fingerprint.clone())?) {
+                return Ok(Some(taken));
             }
         }
         // Only what was exchanged once before a loop could take less memory in each turn instead.
@@ -164,7 +193,7 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
             break;
         }
     }
-    least.ok_or_else(|| Error::internal("no program was compiled"))
+    Ok(None)
 }
 
 /// [`compile`] once the program is what each device does.
@@ -172,8 +201,12 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     if let Some(device) = &target.device {
         for_kernels(&mut local.program, device)?;
     }
-    let (mut without, mut refused) = (BTreeSet::new(), BTreeSet::new());
-    let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut refused)?;
+    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut declined, &mut refused)?;
+    if !declined.is_empty() {
+        let declined: Vec<String> = declined.into_iter().collect();
+        return Err(Error::unimplemented(format!("these composites, which no kernel takes: {}", declined.join("; "))));
+    }
     if !refused.is_empty() {
         let refused: Vec<String> = refused.into_iter().collect();
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
@@ -380,7 +413,7 @@ impl Placer<'_> {
             return Ok(());
         }
         let mut from = self.all(&reads);
-        let to = self.all(&writes);
+        let mut to = self.all(&writes);
         // Where a result is wanted that updates something else, that is there first.
         for (write, read) in updates {
             if from[read] != to[write] {
@@ -391,7 +424,13 @@ impl Placer<'_> {
         let action = match doing {
             Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
             Doing::Node(node) => Action::Define(node),
-            Doing::Kernel(kernel) => Action::Launch(kernel),
+            Doing::Kernel(kernel) => {
+                // Its scratch, which only its launches use, comes after its results.
+                let scratch = kernel.scratch.iter().map(|bytes| Shape { element: Element::U8, dims: vec![*bytes] });
+                let scratch: Vec<Shape> = scratch.collect();
+                to.extend(scratch.iter().map(|shape| self.workspace(shape)));
+                Action::Launch(kernel)
+            }
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
@@ -591,10 +630,17 @@ fn place(
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
         let bytes = program.values[main.results[nth]].bytes();
         let alias = alias.filter(|param| program.values[main.args[*param]].bytes() == bytes);
-        let taken = alias.filter(|param| {
+        // Where it names none, an argument that the caller lets go of for whichever result of as many bytes.
+        let donors: Vec<usize> = (program.main().params.iter().enumerate())
+            .filter(|(param, own)| own.donor && aliases[*param].is_none())
+            .map(|(param, _)| param)
+            .filter(|param| program.values[main.args[*param]].bytes() == bytes)
+            .collect();
+        let mut takes = |param: &usize| {
             let goal = Goal { tensor: inputs[*param], old: Some(main.args[*param]) };
             placer.settle(&mut main, value, goal)
-        });
+        };
+        let taken = alias.filter(&mut takes).or_else(|| donors.into_iter().find(|param| takes(param)));
         goals.push(match taken {
             Some(param) => {
                 aliases[param] = Some(nth);

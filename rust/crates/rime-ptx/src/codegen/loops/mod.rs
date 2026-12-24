@@ -105,11 +105,15 @@ pub enum Unary {
     Ceil,
     Cosine,
     Exp,
+    /// `2^x`.
+    Exp2,
     ExpMinusOne,
     Floor,
     IsFinite,
     LeadingZeros,
     Log,
+    /// The logarithm to base 2.
+    Log2,
     LogPlusOne,
     Logistic,
     Negate,

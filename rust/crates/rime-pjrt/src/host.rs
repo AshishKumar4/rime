@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::Error;
-use crate::client::{Backend, Event, Loaded, Memory, Run};
+use crate::client::{Backend, Event, Held, Loaded, Memory, Run};
 use crate::compile::{Action, Compiled, Target};
 use crate::eval::{self, Bytes};
 use crate::exchange::{Peers, Room};
@@ -68,6 +68,11 @@ impl Backend for Host {
 
     fn kind(&self, _: i64) -> &str {
         "host"
+    }
+
+    /// The host's memory is the operating system's to say of.
+    fn memory(&self, _: i64) -> Result<Option<Held>, Error> {
+        Ok(None)
     }
 
     fn allocate(&self, _: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error> {

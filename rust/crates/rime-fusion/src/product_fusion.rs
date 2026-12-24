@@ -1,0 +1,774 @@
+//! Product-region prologue and epilogue fusion into hooked `rime.gemm` composites.
+//!
+//! Replaces Python `src/dew/algebra/fusion.py`:
+//! - Anchors on `Op::Dot` (contiguous leading row dims `[*row_dims, K] @ [K, N]` or `[N, K]`).
+//! - Walks backwards from A and B to absorb fusible entrywise/cast/broadcast/scale/`inv_rms`
+//!   prologues into `prologue_a` / `prologue_b` (`hooks::Program`), keeping shared producers intact
+//!   for external readers and marking private producers as replaced.
+//! - Walks forwards from the dot result to absorb fusible elementwise/bias/residual/activation/cast
+//!   consumers (and multi-output escaping intermediates) into `hook` (`hooks::Program`), with strict
+//!   cycle-freedom verification (`GraphIndex::reaches_any`).
+//! - Checks real target legality via `plan_stage4_gemm_hooked` and prices fused vs unfused via
+//!   `rime_ptx::codegen::cost::gemm_plan_seconds` (CM02) + eliminated intermediate DRAM traffic.
+
+use std::collections::{HashSet, VecDeque};
+
+use rime_ptx::codegen::cost::gemm_plan_seconds;
+use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
+use rime_ptx::codegen::gemm::persistent::{Stage4GemmSpec, plan_stage4_gemm_hooked};
+use rime_ptx::codegen::gemm::plan::{
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+};
+use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+
+use crate::RewriteOptions;
+use crate::hook_build::{
+    CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
+};
+use crate::ir::{
+    AttrVal, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
+};
+
+/// Maximum prologue or epilogue nodes absorbed into one GEMM hook.
+const MAX_HOOK_NODES: usize = 32;
+
+/// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
+/// CM02 costing, and emitted `rime.gemm` composite attributes (matching `stage4_gemm.rs` defaults).
+#[derive(Debug, Clone, Copy)]
+struct GemmControls {
+    persistent: bool,
+    uses_pdl: bool,
+    uses_clc: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+    requested_stages: u32,
+    requested_splits: u32,
+}
+
+impl Default for GemmControls {
+    fn default() -> Self {
+        Self {
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        }
+    }
+}
+
+/// Parsed 2D dense matrix multiplication geometry extracted from an `Op::Dot` or plain `rime.gemm`.
+struct DenseMatmul {
+    a_val: ValueId,
+    b_val: ValueId,
+    out_val: ValueId,
+    m: u64,
+    n: u64,
+    k: u64,
+    row_dims: Vec<u64>,
+    b_kn: bool,
+    mma_dtype: MmaDType,
+    controls: GemmControls,
+}
+
+/// Fuses eligible `Op::Dot` and plain `rime.gemm` composite regions in `graph` into `rime.gemm`
+/// replacements with prologue/epilogue hooks.
+pub fn fuse_products(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
+    claimed: &mut HashSet<NodeId>,
+) -> Vec<Replacement> {
+    let mut out = Vec::new();
+    for node in &graph.nodes {
+        if claimed.contains(&node.id) {
+            continue;
+        }
+        let (mm, require_hook) = match &node.op {
+            Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
+                Some(mm) => (mm, false),
+                None => continue,
+            },
+            Op::Composite { name, version: 1, attrs } if name == "rime.gemm" => {
+                match match_plain_gemm_composite(graph, node.id, attrs) {
+                    Some(mm) => (mm, true),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if let Some(rep) =
+            try_fuse_matmul(graph, index, target, options, admit, claimed, node.id, &mm, require_hook)
+        {
+            for &nid in &rep.replaced_nodes {
+                claimed.insert(nid);
+            }
+            out.push(rep);
+        }
+    }
+    out
+}
+
+/// Extracts dense matmul geometry from an unhooked, plain `rime.gemm` composite so surrounding
+/// prologues/epilogues fuse through the exact same pipeline as plain `Op::Dot`.
+fn match_plain_gemm_composite(
+    graph: &Graph,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+) -> Option<DenseMatmul> {
+    let node = graph.node(node_id);
+    if node.operands.len() != 2 || node.results.len() != 1 {
+        return None;
+    }
+    let mut b_kn = false; // `rime.gemm` schema default `b_layout = "nk"`.
+    let mut controls = GemmControls::default();
+    let req_u32 = |v: &AttrVal| -> Option<u32> {
+        let AttrVal::I64(x) = v else { return None };
+        u32::try_from(*x).ok()
+    };
+    for (k, v) in attrs {
+        match k.as_str() {
+            "accurate" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.accurate = *b;
+            }
+            "persistent" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.persistent = *b;
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.uses_pdl = *b;
+            }
+            "uses_clc" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.uses_clc = *b;
+            }
+            "requested_tile_m" => controls.requested_tile_m = req_u32(v)?,
+            "requested_tile_n" => controls.requested_tile_n = req_u32(v)?,
+            "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
+            "requested_stages" => controls.requested_stages = req_u32(v)?,
+            "requested_splits" => controls.requested_splits = req_u32(v)?,
+            "b_layout" => {
+                let AttrVal::Str(s) = v else { return None };
+                b_kn = match s.as_str() {
+                    "kn" => true,
+                    "nk" => false,
+                    _ => return None,
+                };
+            }
+            "output_dtype" => {
+                let AttrVal::Str(_) = v else { return None };
+            }
+            "epilogue" => {
+                if !matches!(v, AttrVal::Str(s) if s == "plain" || s == "none") {
+                    return None;
+                }
+            }
+            "scale_mode" | "gather_mode" => {
+                if !matches!(v, AttrVal::Str(s) if s == "none") {
+                    return None;
+                }
+            }
+            "accumulate" | "first" | "scatter" | "has_a_tensor_scale" | "has_b_tensor_scale"
+            | "has_b_column_scales" | "has_out_tensor_scale_buf" | "tiled_scales"
+            | "round_pre_act" => {
+                if *v != AttrVal::Bool(false) {
+                    return None;
+                }
+            }
+            // Decline any hooked, packed, scaled, or unrecognized attribute rather than dropping it.
+            _ => return None,
+        }
+    }
+    let a_val = node.operands[0];
+    let b_val = node.operands[1];
+    let out_val = node.results[0];
+    let a_shape = graph.value_shape(a_val);
+    let b_shape = graph.value_shape(b_val);
+    let out_shape = graph.value_shape(out_val);
+    if a_shape.dtype != b_shape.dtype || a_shape.rank() < 2 || b_shape.rank() != 2 {
+        return None;
+    }
+    let mma_dtype = a_shape.dtype.to_mma_dtype()?;
+    let k = a_shape.dims[a_shape.rank() - 1];
+    let (bk, n) = if b_kn { (b_shape.dims[0], b_shape.dims[1]) } else { (b_shape.dims[1], b_shape.dims[0]) };
+    if bk != k || k == 0 || n == 0 {
+        return None;
+    }
+    let row_dims = a_shape.dims[..a_shape.rank() - 1].to_vec();
+    let m = row_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if m == 0 || out_shape.num_elements() != m.checked_mul(n) {
+        return None;
+    }
+    Some(DenseMatmul { a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, controls })
+}
+
+fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<DenseMatmul> {
+    let node = graph.node(dot_id);
+    if node.operands.len() != 2 || node.results.len() != 1 {
+        return None;
+    }
+    if !dims.lhs_batch.is_empty() || !dims.rhs_batch.is_empty() {
+        return None;
+    }
+    let a_val = node.operands[0];
+    let b_val = node.operands[1];
+    let out_val = node.results[0];
+    let a_shape = graph.value_shape(a_val);
+    let b_shape = graph.value_shape(b_val);
+    let out_shape = graph.value_shape(out_val);
+
+    if a_shape.dtype != b_shape.dtype {
+        return None;
+    }
+    let mma_dtype = a_shape.dtype.to_mma_dtype()?;
+    // Support standard contiguous row axes: A = [*row_dims, K], B = [K, N] or [N, K].
+    if a_shape.rank() < 2 || b_shape.rank() != 2 {
+        return None;
+    }
+    if dims.lhs_contract.as_slice() != [a_shape.rank() - 1] {
+        return None;
+    }
+    let b_kn = match dims.rhs_contract.as_slice() {
+        [0] => true,
+        [1] => false,
+        _ => return None,
+    };
+    let k = a_shape.dims[a_shape.rank() - 1];
+    let (bk, n) = if b_kn { (b_shape.dims[0], b_shape.dims[1]) } else { (b_shape.dims[1], b_shape.dims[0]) };
+    if bk != k || k == 0 || n == 0 {
+        return None;
+    }
+    let row_dims = a_shape.dims[..a_shape.rank() - 1].to_vec();
+    let m = row_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if m == 0 {
+        return None;
+    }
+    let expected_out_elems = m.checked_mul(n)?;
+    if out_shape.num_elements() != Some(expected_out_elems) {
+        return None;
+    }
+    Some(DenseMatmul {
+        a_val,
+        b_val,
+        out_val,
+        m,
+        n,
+        k,
+        row_dims,
+        b_kn,
+        mma_dtype,
+        controls: GemmControls::default(),
+    })
+}
+
+struct PrologueCapture {
+    root_val: ValueId,
+    root_stored: Stored,
+    hook: CompiledHook,
+    /// Nodes inside the prologue subgraph (subset that is private can be deleted on splice).
+    all_nodes: Vec<NodeId>,
+}
+
+struct EpilogueCapture {
+    hook: CompiledHook,
+    nodes: Vec<NodeId>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fuse_matmul(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
+    claimed: &HashSet<NodeId>,
+    dot_id: NodeId,
+    mm: &DenseMatmul,
+    require_hook: bool,
+) -> Option<Replacement> {
+    let a_grid = TileGrid { rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() };
+    let b_grid = if mm.b_kn {
+        TileGrid::from_2d(mm.k, mm.n)
+    } else {
+        TileGrid::from_2d(mm.n, mm.k)
+    };
+    let out_grid = TileGrid { rows: mm.m, cols: mm.n, row_dims: mm.row_dims.clone() };
+
+    let pro_a = capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype);
+    let pro_b = if !mm.b_kn {
+        // B prologues require B staged as it lies (K-minor / NK layout).
+        capture_prologue(graph, index, claimed, dot_id, mm.b_val, &b_grid, mm.mma_dtype)
+    } else {
+        None
+    };
+    let epi = capture_epilogue(graph, index, claimed, dot_id, mm.out_val, &out_grid);
+
+    // Search all 8 subsets in priority order (most-fused first -> epilogue only ->
+    // A+B / A-only / B-only prologues -> bare GEMM), matching `fusion.py`'s variant search.
+    let variants: [(bool, bool, bool); 8] = [
+        (true, true, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ];
+
+    for (use_a, use_b, use_e) in variants {
+        if require_hook && !(use_a || use_b || use_e) {
+            continue;
+        }
+        let ca = if use_a { pro_a.as_ref() } else { None };
+        let cb = if use_b { pro_b.as_ref() } else { None };
+        let ce = if use_e { epi.as_ref() } else { None };
+        if use_a && ca.is_none() || use_b && cb.is_none() || use_e && ce.is_none() {
+            continue;
+        }
+
+        let primary_out_val = ce.and_then(|e| e.hook.outputs[0].value).unwrap_or(mm.out_val);
+        let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(primary_out_val).dtype) else {
+            continue;
+        };
+
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: mm.mma_dtype,
+            output_dtype,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: mm.m as u32,
+            n: mm.n as u32,
+            k: mm.k as u32,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: mm.controls.persistent,
+            uses_pdl: mm.controls.uses_pdl,
+            uses_clc: mm.controls.uses_clc,
+            accurate: options.accurate || mm.controls.accurate,
+            requested_tile_m: mm.controls.requested_tile_m,
+            requested_tile_n: mm.controls.requested_tile_n,
+            requested_tile_k: mm.controls.requested_tile_k,
+            requested_stages: mm.controls.requested_stages,
+            requested_splits: mm.controls.requested_splits,
+        };
+
+        let hooks = Hooks {
+            epilogue: ce.map(|e| &e.hook.program),
+            a: ca.map(|a| Read { stored: a.root_stored, program: &a.hook.program }),
+            b: cb.map(|b| Read { stored: b.root_stored, program: &b.hook.program }),
+        };
+
+        let spec = Stage4GemmSpec {
+            target_sm: target.target_sm,
+            req,
+            b_kn: mm.b_kn,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        if hooks.lies(mm.b_kn).is_err() {
+            continue;
+        }
+        let Ok(fused_planned) = plan_stage4_gemm_hooked(spec, target, hooks) else {
+            continue;
+        };
+
+        // Exact `rime.gemm` operand order: [A, B, epilogue_sides..., a_sides..., b_sides...].
+        let a_val = ca.map_or(mm.a_val, |a| a.root_val);
+        let b_val = cb.map_or(mm.b_val, |b| b.root_val);
+        let a_operand = SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm.m, mm.k]);
+        let b_operand = SlotShape::bound(
+            b_val,
+            graph.value_shape(b_val).dtype,
+            if mm.b_kn { vec![mm.k, mm.n] } else { vec![mm.n, mm.k] },
+        );
+        let mut operands = vec![a_operand, b_operand];
+        if let Some(e) = ce {
+            operands.extend(e.hook.sides.iter().cloned());
+        }
+        if let Some(a) = ca {
+            operands.extend(a.hook.sides.iter().cloned());
+        }
+        if let Some(b) = cb {
+            operands.extend(b.hook.sides.iter().cloned());
+        }
+
+        // Assemble replaced_nodes by first computing the exact transitive `keep` closure of all
+        // prologue nodes needed by external users, graph outputs, OR ANY operand of this
+        // replacement (such as an epilogue side reading a prologue intermediate `h = silu(x);
+        // dot(h, W) + h`, or an upstream producer `neg(x)` feeding a kept shared `silu(neg(x))`).
+        let mut region_set: HashSet<NodeId> = HashSet::new();
+        region_set.insert(dot_id);
+        if let Some(e) = ce {
+            region_set.extend(&e.nodes);
+        }
+        if let Some(a) = ca {
+            region_set.extend(&a.all_nodes);
+        }
+        if let Some(b) = cb {
+            region_set.extend(&b.all_nodes);
+        }
+
+        let mut keep: HashSet<NodeId> = HashSet::new();
+        let mut keep_q: VecDeque<NodeId> = VecDeque::new();
+        for op_slot in &operands {
+            if let Some(v) = op_slot.value
+                && let Some((pid, _)) = index.producer_of(v)
+                && region_set.contains(&pid)
+                && keep.insert(pid)
+            {
+                keep_q.push_back(pid);
+            }
+        }
+        for pro in [ca, cb].into_iter().flatten() {
+            for &nid in &pro.all_nodes {
+                if graph.node(nid).results.iter().any(|&r| index.escapes(r, &region_set))
+                    && keep.insert(nid)
+                {
+                    keep_q.push_back(nid);
+                }
+            }
+        }
+        while let Some(nid) = keep_q.pop_front() {
+            for &op_v in &graph.node(nid).operands {
+                if let Some((pid, _)) = index.producer_of(op_v)
+                    && region_set.contains(&pid)
+                    && keep.insert(pid)
+                {
+                    keep_q.push_back(pid);
+                }
+            }
+        }
+        if keep.contains(&dot_id) || ce.is_some_and(|e| e.nodes.iter().any(|n| keep.contains(n))) {
+            continue;
+        }
+
+        let replaced_set: HashSet<NodeId> = region_set
+            .iter()
+            .copied()
+            .filter(|nid| !keep.contains(nid))
+            .collect();
+        let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
+        replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+        // Verify CM02 cost gate strictly over ACTUALLY REMOVED nodes (never crediting kept shared
+        // prologue nodes, accounting for eliminated standalone kernel launches and standalone
+        // epilogue output writes vs replayed shared prologue side traffic).
+        let mut saved_seconds = 0.0;
+        if options.use_cost_gate && (ca.is_some() || cb.is_some() || ce.is_some()) {
+            let mut eliminated_bytes = 0u64;
+            let mut extra_unfused_bytes = 0u64;
+            if ce.is_some() {
+                if !index.escapes(mm.out_val, &replaced_set) {
+                    // Unfused epilogue reads `mm.out_val` and writes `primary_out_val`, while
+                    // `bare_s` already charged writing `mm.out_val` and `fused_s` charges writing
+                    // `primary_out_val`.
+                    extra_unfused_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0)
+                        + graph.value_shape(primary_out_val).byte_size().unwrap_or(0);
+                } else {
+                    extra_unfused_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
+                }
+            }
+            for &nid in &replaced_nodes {
+                if nid == dot_id {
+                    continue;
+                }
+                for &r in &graph.node(nid).results {
+                    if !index.escapes(r, &replaced_set) {
+                        eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
+                    }
+                }
+            }
+            // Count eliminated standalone kernel launches: 1 for an absorbed epilogue, plus 1 for
+            // each prologue whose nodes are all removed (0 if any prologue node had to be kept).
+            let mut eliminated_kernels: usize = usize::from(ce.is_some());
+            let mut replayed_bytes = 0u64;
+            for pro in [ca, cb].into_iter().flatten() {
+                let any_kept = pro.all_nodes.iter().any(|n| keep.contains(n));
+                if any_kept {
+                    replayed_bytes += graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
+                    for side in &pro.hook.sides {
+                        if let Some(sv) = side.value {
+                            replayed_bytes += graph.value_shape(sv).byte_size().unwrap_or(0);
+                        }
+                    }
+                } else {
+                    eliminated_kernels += 1;
+                }
+            }
+            let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
+            let launch_s = crate::kernel_launch_seconds(target);
+            let unfused_extra_s = (eliminated_kernels as f64) * launch_s
+                + (2.0 * eliminated_bytes as f64 + extra_unfused_bytes as f64
+                    - replayed_bytes as f64)
+                    / bw_bytes_per_s;
+
+            let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
+                .unwrap_or(GemmOutputDType::Bf16);
+            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
+            let bare_spec = Stage4GemmSpec { req: bare_req, ..spec };
+            let quoted = plan_stage4_gemm_hooked(bare_spec, target, Hooks::default())
+                .ok()
+                .and_then(|bare_planned| {
+                    let fused_lp = fused_planned.launch_plan.as_ref()?;
+                    let bare_lp = bare_planned.launch_plan.as_ref()?;
+                    let fused_s = gemm_plan_seconds(&req, fused_lp, &target).ok()??;
+                    let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
+                    Some((bare_s + unfused_extra_s) - fused_s)
+                });
+            let Some(quoted_saved) = quoted else {
+                continue;
+            };
+            saved_seconds = quoted_saved;
+            if saved_seconds < 0.0 {
+                continue;
+            }
+        }
+
+        let results = match ce {
+            Some(e) => e.hook.outputs.clone(),
+            None => vec![SlotShape::bound(
+                mm.out_val,
+                graph.value_shape(mm.out_val).dtype,
+                vec![mm.m, mm.n],
+            )],
+        };
+
+        let mut attrs = vec![
+            ("b_layout".to_owned(), AttrVal::Str(if mm.b_kn { "kn" } else { "nk" }.to_owned())),
+            ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
+            ("persistent".to_owned(), AttrVal::Bool(mm.controls.persistent)),
+        ];
+        if mm.controls.uses_pdl {
+            attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
+        }
+        if mm.controls.uses_clc {
+            attrs.push(("uses_clc".to_owned(), AttrVal::Bool(true)));
+        }
+        if mm.controls.requested_tile_m > 0 {
+            attrs.push(("requested_tile_m".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_m))));
+        }
+        if mm.controls.requested_tile_n > 0 {
+            attrs.push(("requested_tile_n".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_n))));
+        }
+        if mm.controls.requested_tile_k > 0 {
+            attrs.push(("requested_tile_k".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_k))));
+        }
+        if mm.controls.requested_stages > 0 {
+            attrs.push(("requested_stages".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_stages))));
+        }
+        if mm.controls.requested_splits > 0 {
+            attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_splits))));
+        }
+        if let Some(e) = ce {
+            attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
+        }
+        if let Some(a) = ca {
+            attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
+        }
+        if let Some(b) = cb {
+            attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
+        }
+
+        let candidate = Replacement {
+            anchor: dot_id,
+            replaced_nodes,
+            composite_name: "rime.gemm".to_owned(),
+            attrs,
+            operands,
+            results,
+            estimated_saved_seconds: saved_seconds,
+        };
+        if admit(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Walks backward from a GEMM operand (`target_val`) along a linear chain of entrywise/cast/
+/// broadcast/scale operations (such as `x * inv_rms * weight` from `StatsOnly` RMSNorm) to find a
+/// primary tensor `root_val` of `grid` shape and compile the intervening ops into a prologue hook.
+fn capture_prologue(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    dot_id: NodeId,
+    target_val: ValueId,
+    grid: &TileGrid,
+    target_mma_dtype: MmaDType,
+) -> Option<PrologueCapture> {
+    let (prod_id, _) = index.producer_of(target_val)?;
+    if claimed.contains(&prod_id) || prod_id == dot_id {
+        return None;
+    }
+    let prod = graph.node(prod_id);
+    if !is_fusible_prologue_op(&prod.op) {
+        return None;
+    }
+
+    // Collect backward closure of entrywise nodes sharing `grid`, picking one primary grid-shaped
+    // ancestor as `root_val` (lane 0) and treating all other operands as side buffers.
+    let mut visited: Vec<NodeId> = Vec::new();
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    let mut primary_root: Option<ValueId> = None;
+
+    let mut cur = target_val;
+    while visited.len() < MAX_HOOK_NODES {
+        let Some((nid, _)) = index.producer_of(cur) else {
+            primary_root = Some(cur);
+            break;
+        };
+        if claimed.contains(&nid) || nid == dot_id || seen.contains(&nid) {
+            primary_root = Some(cur);
+            break;
+        }
+        let node = graph.node(nid);
+        if node.results.len() != 1 || !is_fusible_prologue_op(&node.op) {
+            primary_root = Some(cur);
+            break;
+        }
+        if !grid.matches_element_grid(graph.value_shape(cur)) {
+            return None;
+        }
+        // Pick the non-side-projection grid-shaped operand (if any) as the continuing primary spine
+        // so commuted `inv_rms_repeat * x` or `weight_bcast * x` always walks along `x`.
+        let is_side_projection = |v: ValueId| {
+            crate::hook_build::resolve_side_index(graph, index, v, grid)
+                .is_some_and(|(_, idx, _)| idx != rime_ptx::codegen::hooks::Index::ELEMENT)
+        };
+        let next_spine = node
+            .operands
+            .iter()
+            .copied()
+            .find(|&op| {
+                grid.matches_element_grid(graph.value_shape(op))
+                    && index.scalar_const(graph, op).is_none()
+                    && !is_side_projection(op)
+            })
+            .or_else(|| {
+                node.operands.iter().copied().find(|&op| {
+                    grid.matches_element_grid(graph.value_shape(op))
+                        && index.scalar_const(graph, op).is_none()
+                })
+            });
+        seen.insert(nid);
+        visited.push(nid);
+        match next_spine {
+            Some(next) => cur = next,
+            None => {
+                // No grid-shaped operand to carry as lane 0 -> cannot build a 1-lane read prologue.
+                return None;
+            }
+        }
+    }
+
+    let root_val = primary_root?;
+    if visited.is_empty() || root_val == target_val {
+        return None;
+    }
+    let root_shape = graph.value_shape(root_val);
+    if !grid.matches_element_grid(root_shape) {
+        return None;
+    }
+    let root_mma = root_shape.dtype.to_mma_dtype()?;
+    let root_stored = Stored::Elements(root_mma);
+
+    // Reverse into topological order (root -> target_val).
+    visited.reverse();
+    // Prologue lane 0 reads the already-rounded stored tensor (`root_stored`).
+    let hook = compile_hook_subgraph(graph, index, grid, &[root_val], &visited, &[target_val], false)?;
+    // Verify the prologue output dtype matches the GEMM's multiplied MMA dtype.
+    let expected_hdt = target_mma_to_hook_dtype(target_mma_dtype)?;
+    if hook.program.outputs().len() != 1 || hook.program.outputs()[0].dtype != expected_hdt {
+        return None;
+    }
+
+    Some(PrologueCapture { root_val, root_stored, hook, all_nodes: visited })
+}
+
+/// Walks forward from `dot_out` absorbing fusible elementwise consumers into a single multi-output
+/// epilogue `hooks::Program`, rejecting any consumer that would introduce a cycle.
+fn capture_epilogue(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    dot_id: NodeId,
+    dot_out: ValueId,
+    grid: &TileGrid,
+) -> Option<EpilogueCapture> {
+    let region = collect_forward_elementwise_region(
+        graph,
+        index,
+        claimed,
+        dot_id,
+        dot_out,
+        grid,
+        MAX_HOOK_NODES,
+        is_fusible_epilogue_op,
+        true,
+    )?;
+
+    // GEMM epilogue lane 0 is the unrounded F32 MMA accumulator, so non-F32 `Dot` outputs
+    // (`bf16`/`f16`) must round to `dot_out`'s dtype before downstream epilogue consumers.
+    let hook = compile_hook_subgraph(
+        graph,
+        index,
+        grid,
+        &[dot_out],
+        &region.nodes,
+        &region.outputs,
+        true,
+    )?;
+    Some(EpilogueCapture { hook, nodes: region.nodes })
+}
+
+fn is_fusible_prologue_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp | Op::Convert | Op::Reshape
+    )
+}
+
+fn is_fusible_epilogue_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp | Op::Convert | Op::Reshape
+    )
+}
+
+const fn wire_to_gemm_out_dtype(dt: Dtype) -> Option<GemmOutputDType> {
+    match dt {
+        Dtype::Bf16 => Some(GemmOutputDType::Bf16),
+        Dtype::F16 => Some(GemmOutputDType::F16),
+        Dtype::F32 => Some(GemmOutputDType::F32),
+        Dtype::F8E4M3Fn => Some(GemmOutputDType::F8E4M3),
+        _ => None,
+    }
+}
+
+const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hooks::Dtype> {
+    match dt {
+        MmaDType::Bf16 => Some(rime_ptx::codegen::hooks::Dtype::Bf16),
+        MmaDType::F16 => Some(rime_ptx::codegen::hooks::Dtype::F16),
+        MmaDType::F8E4M3 => Some(rime_ptx::codegen::hooks::Dtype::F8E4M3),
+        MmaDType::F8E5M2 => Some(rime_ptx::codegen::hooks::Dtype::F8E5M2),
+        _ => None,
+    }
+}

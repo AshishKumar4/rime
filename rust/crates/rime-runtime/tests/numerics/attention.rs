@@ -243,6 +243,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_splits: 0,
         keeps_probabilities: false,
         staged_key_bytes: 0,
+        values_in_key: false,
         makes: GRADIENTS_MADE,
     }
 }
@@ -867,9 +868,9 @@ impl DropCase {
 ///   with their queries' and keys' scales, a bias of each key under a cap, and the weights rounded to codes at each
 ///   row's maximum;
 /// - heads 256 wide as Qwen-class models train, whose backward on Blackwell gives each tile of keys two CTAs, `dV` in
-///   one and `dK` with `dQ` in the other, and with `mma.sync` four column groups of warps a tile of 32 rows; a bias of
-///   each key and its gradients, under a cap with a dropout; and heads 192 wide over values of 128, as DeepSeek's latent
-///   heads train (Hopper has no backward of heads wider than 128).
+///   one and `dK` with `dQ` in the other, with `mma.sync` four column groups of warps a tile of 32 rows, and on Hopper
+///   walks its queries twice, `dV` and then `dK` with `dQ`; a bias of each key and its gradients, under a cap with a
+///   dropout; and heads 192 wide over values of 128, as DeepSeek's latent heads train.
 #[test]
 fn attention_takes_its_whole_surface() {
     let (gpu, mut stream, target_sm) = device();
@@ -887,9 +888,7 @@ fn attention_takes_its_whole_surface() {
         (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
         (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
-    let hopper = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::HopperWgmmaTma);
-    let wide_calls = [qwen, latent].into_iter().filter(|_| !hopper);
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(wide_calls) {
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent]) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);
@@ -1068,7 +1067,8 @@ fn attention_takes_its_whole_surface() {
         // Each form's largest error of `D` and the row, query and head it falls at, which a gradient's failure states.
         let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
-            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
+            // A deterministic call's walk of products adds its column groups' sums in order too (`bwd::emit_ordered_rows`).
+            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: deterministic && products, ..surface };
             // With `mma.sync` and no TMA, the 128-byte swizzle the public emitter defaults to: copies land plain rows.
             let delta_spec = surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false);
             let copies = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::AmpereAdaMmaSync);
@@ -1088,11 +1088,19 @@ fn attention_takes_its_whole_surface() {
                 delta_args.push(output.clone());
             }
             delta_args.push(got.clone());
+            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros: operands it returns too.
+            let delta_counters: Vec<Tensor> = if delta_surface.deterministic {
+                [call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()).collect()
+            } else {
+                Vec::new()
+            };
+            delta_args.extend(delta_counters.iter().cloned());
             delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
             delta_args.extend(bias.operands(&gpu, &mut stream));
             delta_args.extend(drop_operands(&mut stream));
             let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
-            stream.run(delta.launch(&delta_refs, &[&got], &scalars).unwrap()).unwrap();
+            let delta_rets: Vec<&Tensor> = std::iter::once(&got).chain(&delta_counters).collect();
+            stream.run(delta.launch(&delta_refs, &delta_rets, &scalars).unwrap()).unwrap();
             let got_d = values(&mut stream, &got);
             let (at, error) = got_d.iter().zip(&along).map(|(g, w)| (f64::from(*g) - w).abs()).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
             let (row, rest) = (at / (h * sq), at % (h * sq));
@@ -1211,6 +1219,91 @@ fn attention_takes_its_whole_surface() {
             }
         }
     }
+}
+
+/// Absorbed MLA on the forward: 16 query heads over one head of keys 576 wide whose leading columns are the values,
+/// causal, as the planner tiles it: each CTA multiplies the whole scores by a part of the values (`value_part`), from
+/// its keys' tile where the parts start on its atoms.
+#[test]
+fn attention_takes_mla_heads() {
+    // DeepSeek's 576 and 512, two parts of 256; and values 400 wide, whose second part of 208 starts at 192 and leaves the
+    // first's 16 columns.
+    for (d, dv) in [(576, 512), (576, 400)] {
+        mla_heads(d, dv);
+    }
+}
+
+/// An MLA forward of heads `d` wide over the keys' leading `dv` columns as values.
+fn mla_heads(d: usize, dv: usize) {
+    const SEQ: usize = 80;
+    const HQ: usize = 16;
+    let (gpu, mut stream, target) = device();
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+    let req = AttentionPlanRequest {
+        seq_kv: SEQ as u32,
+        num_kv_heads: 1,
+        head_dim: d as u32,
+        value_dim: dv as u32,
+        mask: AttentionMask::Causal,
+        values_in_key: true,
+        ..request(AttentionScheduleKind::PrefillForward, SEQ, HQ)
+    };
+    let plan = derive_attention_plan(req, facts).unwrap();
+    let kernel = load(
+        &gpu,
+        &emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "mla".into(),
+            target_sm: target,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: d as u32,
+            value_dim: dv as u32,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: HQ as u32,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: HQ as u32, values_in_key: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .unwrap(),
+    );
+    // `[1, S, Hq, D]` queries and `[1, S, 1, D]` keys, in multiples of 1/32.
+    let q: Vec<f32> = filled(SEQ * HQ * d, 3).iter().map(|x| x / 4.0).collect();
+    let k: Vec<f32> = filled(SEQ * d, 9).iter().map(|x| x / 4.0).collect();
+    let (qw, kw) = (wide(&q), wide(&k));
+    let scale = scale_of(d);
+    let mut want_out = vec![0.0; SEQ * HQ * dv];
+    let mut want_sums = vec![0.0; HQ * SEQ];
+    for t in 0..SEQ {
+        for h in 0..HQ {
+            let row = &qw[(t * HQ + h) * d..][..d];
+            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * d..][..d]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = logits.iter().map(|logit| (logit - peak).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            want_sums[h * SEQ + t] = (peak + total.ln()) * std::f64::consts::LOG2_E;
+            let out = &mut want_out[(t * HQ + h) * dv..][..dv];
+            for (j, weight) in weights.iter().enumerate() {
+                out.iter_mut().zip(&kw[j * d..][..dv]).for_each(|(o, v)| *o += weight / total * v);
+            }
+        }
+    }
+    let q = upload(&gpu, &mut stream, &sizes(&[1, SEQ, HQ, d]), &q);
+    let k = upload(&gpu, &mut stream, &sizes(&[1, SEQ, 1, d]), &k);
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, HQ, dv])).unwrap();
+    let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, HQ, SEQ])).unwrap());
+    let scale_log2e = Scalar::F32((scale * std::f64::consts::LOG2_E) as f32);
+    stream.run(kernel.launch(&[&q, &k], &[&output, &sums, &tail], &[scale_log2e]).unwrap()).unwrap();
+    assert_near(&format!("MLA {d}/{dv} outputs"), &values(&mut stream, &output), &want_out, 0.01);
+    assert_near(&format!("MLA {d}/{dv} sums"), &values(&mut stream, &sums), &want_sums, 1e-4);
 }
 
 /// A server's decode on the forward, over each cache it keeps: two batch rows of 16 query heads over 2 of keys (a tile
@@ -1577,6 +1670,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 ..AttentionSurface::default()
             }
             .staged_key_bytes(d as u32, dv as u32),
+            values_in_key: case.values_in_key,
             ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
         };
         let plan = derive_attention_plan(req, facts).unwrap();

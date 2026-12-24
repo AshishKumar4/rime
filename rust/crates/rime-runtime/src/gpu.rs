@@ -67,6 +67,15 @@ impl Gpu {
         &self.context
     }
 
+    /// The bytes of the device's memory that nothing holds now, this process or another.
+    pub fn free_memory(&self) -> Result<u64, RuntimeError> {
+        self.context.bind_to_thread()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: the context is current on this thread, and both pointers are to values that outlive the call.
+        unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total).result()? };
+        Ok(free as u64)
+    }
+
     /// The bytes of memory the device has. That is all of them and not what is free, so that what goes by it is the same
     /// whatever else runs there; what the driver and other programs keep is for the caller to take off.
     pub fn total_memory(&self) -> Result<u64, RuntimeError> {

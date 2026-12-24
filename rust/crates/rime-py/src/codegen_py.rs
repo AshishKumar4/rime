@@ -2431,6 +2431,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
         round_logits,
         emit_best,
         keep_oob_logsumexp,
+        store_logits: false,
     };
     let generated = if merge {
         emit_linear_ce_merge_ptx(spec)
@@ -2476,6 +2477,7 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     requested_stages=0,
     requested_splits=0,
     keeps_probabilities=false,
+    values_in_key=false,
     dq_only=false,
     delta_form=None,
 ))]
@@ -2505,6 +2507,7 @@ fn codegen_plan_attention_launch<'py>(
     requested_stages: u32,
     requested_splits: u32,
     keeps_probabilities: bool,
+    values_in_key: bool,
     dq_only: bool,
     delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -2541,6 +2544,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
         staged_key_bytes: 0,
+        values_in_key,
         makes,
     };
     let plan =
@@ -2652,6 +2656,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_splits,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         },
         kv_head_major_pages,
@@ -2788,6 +2793,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         },
     };
@@ -3380,7 +3386,8 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
 /// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
 /// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
 /// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names): at `span_tokens` where stated
-/// (whole turns, another part's layout), else those the target's catalog part derives.
+/// (whole turns, another part's layout), else those the device's `sm_count` multiprocessors derive (zero: the
+/// target's catalog part's), as XLA's planner derives them (`codegen_plan_xla_composite`'s `sm_count`).
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3395,6 +3402,7 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     backward=false,
     uses_pdl=false,
     span_tokens=0,
+    sm_count=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_diagonal_scan_ptx<'py>(
@@ -3410,6 +3418,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
     backward: bool,
     uses_pdl: bool,
     span_tokens: u32,
+    sm_count: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let spec = ChannelWalkSpec {
@@ -3425,7 +3434,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
         uses_pdl,
         span_tokens,
     };
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
     let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err("diagonal scan", err))?;
     let launches = PyList::empty(py);
     for launch in &walk.launches {
@@ -3531,7 +3540,8 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
 /// Emits chunked GDN/KDA/SSD backward kernel (`stage="dq_dh"` reverse-chunk state adjoint carry,
 /// or `stage="wy_key"` parallel per-chunk `vq=128` held-sum + WY/key backward) over the layer's
 /// `[batch, seq_len, heads, dim]` operands, `num_heads` the values' and `key_heads` the keys' (each read by
-/// `num_heads / key_heads` value heads; None, the values'), every gradient a value head's.
+/// `num_heads / key_heads` value heads; None, the values'), every gradient a value head's; `chunks` a packed
+/// row's chunk table's chunks (its last operand, `int32 [batch, chunks, 3]`), zero its tokens in turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3551,6 +3561,7 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     requested_chunk_size=0,
     requested_value_block=0,
     key_heads=None,
+    chunks=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
@@ -3571,6 +3582,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     requested_chunk_size: u32,
     requested_value_block: u32,
     key_heads: Option<u32>,
+    chunks: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let is_wy_key = match stage {
@@ -3582,6 +3594,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
+        requested_chunks: chunks,
+        reads: false,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3620,7 +3634,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 /// Emits a delta rule's chunked launch (`stage="wu"` the WY form, `"h"` the states with `V_new`, `"o"` the output,
 /// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
 /// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
-/// key_heads` value heads; None, the values').
+/// key_heads` value heads; None, the values'); `chunks` a packed row's chunk table's chunks (its last operand,
+/// `int32 [batch, chunks, 3]`), zero its tokens in turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3640,6 +3655,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     requested_chunk_size=0,
     requested_value_block=0,
     key_heads=None,
+    chunks=0,
+    reads=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -3660,6 +3677,8 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     requested_chunk_size: u32,
     requested_value_block: u32,
     key_heads: Option<u32>,
+    chunks: u32,
+    reads: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -3672,6 +3691,8 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
+        requested_chunks: chunks,
+        reads,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),
