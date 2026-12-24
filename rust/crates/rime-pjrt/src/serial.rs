@@ -8,6 +8,7 @@
 //! lengths; kernels, which steps share, once each.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, LazyLock};
 
 use rime_canon::framing::{blake3_domain, to_hex};
@@ -62,7 +63,8 @@ pub(crate) fn write(
     // Kernels before the steps that launch them, each once however many steps do.
     let mut kernels: Vec<&Arc<Kernel>> = Vec::new();
     each_kernel(&compiled.steps, &mut |kernel| {
-        if out.kernels.insert(Arc::as_ptr(kernel), kernels.len()).is_none() {
+        if let Entry::Vacant(place) = out.kernels.entry(Arc::as_ptr(kernel)) {
+            place.insert(kernels.len());
             kernels.push(kernel);
         }
     });

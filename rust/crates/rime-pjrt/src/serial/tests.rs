@@ -69,25 +69,29 @@ fn visit(steps: &[Step], visit_one: &mut impl FnMut(&Step)) {
     }
 }
 
-/// Kernels that several steps launch are one kernel when they come back too.
+/// A kernel that several steps launch comes back as one kernel, and each step launches its own: steps launching
+/// one kernel twice and then another.
 #[test]
 fn kernels_that_steps_share_stay_shared() {
-    let program = Program::read(&fixtures::read("loop.1.27.3.mixed.mlirbc")).expect("a program");
+    let program = Program::read(&fixtures::read("mlp.1.27.3.mixed.mlirbc")).expect("a program");
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let compiled = compile(program, &Options::default(), &on).expect("a program");
-    let kernels = |compiled: &Compiled| {
-        let mut all: Vec<*const Kernel> = Vec::new();
-        visit(&compiled.steps, &mut |step| {
-            if let Action::Launch(kernel) = &step.action {
-                all.push(Arc::as_ptr(kernel));
-            }
-        });
-        let launches = all.len();
-        all.sort_unstable();
-        all.dedup();
-        (launches, all.len())
+    let mut compiled = compile(program, &Options::default(), &on).expect("a program");
+    let mut launched: Vec<Step> = Vec::new();
+    visit(&compiled.steps, &mut |step| {
+        if let Action::Launch(kernel) = &step.action
+            && launched.iter().all(|seen| !matches!(&seen.action, Action::Launch(other) if Arc::ptr_eq(other, kernel)))
+        {
+            launched.push(step.clone());
+        }
+    });
+    let [first, second, ..] = &launched[..] else { panic!("the program launches fewer than two kernels") };
+    compiled.steps = vec![first.clone(), first.clone(), second.clone()];
+    let back = again(&compiled, on.device.as_ref());
+    let kernel = |nth: usize| match &back.steps[nth].action {
+        Action::Launch(kernel) => Arc::clone(kernel),
+        other => panic!("step {nth} is {other:?}"),
     };
-    assert_eq!(kernels(&again(&compiled, on.device.as_ref())), kernels(&compiled));
+    assert!(Arc::ptr_eq(&kernel(0), &kernel(1)) && !Arc::ptr_eq(&kernel(1), &kernel(2)));
 }
 
 /// Bytes that another build, format or device made, or that are cut short or run on, are refused as invalid, not read
