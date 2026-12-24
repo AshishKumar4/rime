@@ -1,6 +1,7 @@
 //! The chunked recurrence's token operands as a layer holds them, `[B, T, H, D]`: their ABI specs (a key head's
 //! keys and queries, a value head's values, gates, states and chunk states), a CTA's batch row, value head and
-//! key head (grouped queries read in place), and a token row's address in 64 bits.
+//! key head (grouped queries read in place), a token row's address in 64 bits, and a row's chunks: its tokens in
+//! turn, or a packed row's table of them, each document starting a chunk of its own.
 
 use crate::codegen::abi::{DimConstraint, FormalBufferSpec, GridDimRule, dtype_bit};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -27,6 +28,141 @@ pub(super) const EQ_T: DimConstraint = DimConstraint::EqArgDim { arg: 0, dim: 1 
 
 /// A sequence's chunks, `NC = ceil(T / C)`.
 pub(super) const EQ_NC: DimConstraint = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: CHUNK as u16 };
+
+/// A launch's chunks a row as its operands state them: `ceil(T / C)` of its tokens in turn, or its table's
+/// (`ChunkRecurrenceBwdSpec::requested_chunks`).
+pub(super) const fn chunk_dim(spec: ChunkRecurrenceBwdSpec) -> DimConstraint {
+    match spec.requested_chunks {
+        0 => EQ_NC,
+        chunks => DimConstraint::Fixed(chunks),
+    }
+}
+
+/// The grid's axis over a row's chunks (`chunk_dim`'s), a CTA a chunk.
+pub(super) const fn chunk_grid(spec: ChunkRecurrenceBwdSpec) -> GridDimRule {
+    match spec.requested_chunks {
+        0 => GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: CHUNK, mul: 1 },
+        chunks => GridDimRule::Fixed(chunks),
+    }
+}
+
+/// The words of a chunk's entry in a packed row's table: its first token, its tokens (none past the row's last
+/// chunk) and whether it starts a document (one) or continues the one before it (zero).
+pub(super) const TABLE_WORDS: u32 = 3;
+
+/// A packed row's chunk table where `spec` reads one (`requested_chunks`), `S32 [B, NC, 3]` (`TABLE_WORDS`), the
+/// launch's last operand (`p_chunks`) after the parameters and operands it has without one.
+pub(super) fn push_chunk_table(
+    spec: ChunkRecurrenceBwdSpec,
+    params: &mut Vec<PtxParam>,
+    args: &mut Vec<FormalBufferSpec>,
+) {
+    if spec.requested_chunks == 0 {
+        return;
+    }
+    let (any, fixed) = (DimConstraint::AnyPos, DimConstraint::Fixed);
+    params.push(pointer("p_chunks"));
+    args.push(FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::S32),
+        rank: Some(3),
+        dims: [EQ_B, fixed(spec.requested_chunks), fixed(TABLE_WORDS), any, any],
+        same_dtype_as_arg: None,
+    });
+}
+
+/// The registers a launch's chunk spans hold (`emit_chunk_span`, `emit_chunk_reset`): the table's pointer and a
+/// chunk's entry, its first token and its document's start.
+pub(super) const SPAN_U32: [&str; 2] = ["%r_cfirst", "%r_creset"];
+pub(super) const SPAN_U64: [&str; 2] = ["%rd_chunks", "%rd_ct"];
+pub(super) const SPAN_PRED: [&str; 1] = ["%p_reset"];
+
+/// `%r_NC`, a launch's chunks a row (`chunk_dim`'s): `ceil(T / C)` of `%r_T`'s tokens in chunks of `c`, or its
+/// table's, whose pointer it loads into `%rd_chunks`.
+pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32) {
+    match spec.requested_chunks {
+        0 => {
+            // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
+            body.push("sub.u32 %r_NC, %r_T, 1;".into());
+            body.push(format!("div.u32 %r_NC, %r_NC, {c};"));
+            body.push("add.u32 %r_NC, %r_NC, 1;".into());
+        }
+        chunks => {
+            body.push(format!("mov.u32 %r_NC, {chunks};"));
+            body.push("ld.param.u64 %rd_chunks, [p_chunks];".into());
+            body.push("cvta.to.global.u64 %rd_chunks, %rd_chunks;".into());
+        }
+    }
+}
+
+/// `%rd_ct`, the address of chunk `chunk`'s entry of row `%r_b` in the table at `%rd_chunks`, in 64 bits.
+fn emit_table_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+    let entry = u64::from(TABLE_WORDS) * 4;
+    body.push("cvt.u64.u32 %rd_ct, %r_b;".into());
+    body.push(format!("mul.lo.u64 %rd_ct, %rd_ct, {};", u64::from(spec.requested_chunks) * entry));
+    body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
+    body.push("add.u64 %rd_ct, %rd_ct, %rd_tmp;".into());
+    body.push("add.u64 %rd_ct, %rd_ct, %rd_chunks;".into());
+}
+
+/// Chunk `chunk`'s span of row `%r_b`: its tokens in `valid` (a tail's fewer than `c`, none past a table's last
+/// chunk) and its first token's row of the batch's in the 64-bit `row` (`b T + t0`), from `%r_T` or the table at
+/// `%rd_chunks` (`emit_chunk_count`).
+pub(super) fn emit_chunk_span(
+    body: &mut Vec<String>,
+    spec: ChunkRecurrenceBwdSpec,
+    c: u32,
+    chunk: &str,
+    valid: &str,
+    row: &str,
+) {
+    if spec.requested_chunks == 0 {
+        body.push(format!("mul.lo.u32 {valid}, {chunk}, {c};"));
+        body.push(format!("sub.u32 {valid}, %r_T, {valid};"));
+        body.push(format!("min.u32 {valid}, {valid}, {c};"));
+        body.push(format!("mul.wide.u32 {row}, %r_b, %r_T;"));
+        body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {c};"));
+    } else {
+        emit_table_entry(body, spec, chunk);
+        body.push("ld.global.u32 %r_cfirst, [%rd_ct];".into());
+        body.push(format!("ld.global.u32 {valid}, [%rd_ct+4];"));
+        body.push(format!("mul.wide.u32 {row}, %r_b, %r_T;"));
+        body.push("cvt.u64.u32 %rd_tmp, %r_cfirst;".into());
+    }
+    body.push(format!("add.u64 {row}, {row}, %rd_tmp;"));
+}
+
+/// `%p_reset`, whether chunk `chunk` of row `%r_b` starts a document, whose state enters as zero: never without a
+/// table.
+pub(super) fn emit_chunk_reset(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+    if spec.requested_chunks == 0 {
+        body.push("setp.ne.u32 %p_reset, 0, 0;".into());
+        return;
+    }
+    emit_table_entry(body, spec, chunk);
+    body.push("ld.global.u32 %r_creset, [%rd_ct+8];".into());
+    body.push("setp.ne.u32 %p_reset, %r_creset, 0;".into());
+}
+
+/// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last` and
+/// its first's row in `%rd_row`; a CTA of a table's chunk past the row's last, of no tokens, exits (before any
+/// barrier or tensor memory its launch holds).
+pub(super) fn emit_launch_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32, row: &str) {
+    emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", row);
+    if spec.requested_chunks > 0 {
+        body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
+        body.push("@%p_oob bra L_EXIT;".into());
+    }
+    body.push("sub.u32 %r_last, %r_valid, 1;".into());
+}
+
+/// A walk's chunk to load (`emit_chunk_span` into `%r_valid_ld` and `row`) and its last token, `%r_last_ld`: a
+/// chunk of no tokens (a table's past the row's last) its first row's, so no copy reads past the row, and its walk
+/// step skips it.
+pub(super) fn emit_load_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32, chunk: &str, row: &str) {
+    emit_chunk_span(body, spec, c, chunk, "%r_valid_ld", row);
+    body.push("max.u32 %r_last_ld, %r_valid_ld, 1;".into());
+    body.push("sub.u32 %r_last_ld, %r_last_ld, 1;".into());
+}
 
 /// A launch's first operand, its keys or queries `[B, T, Hk, Dk]` in the tokens' dtype (`io`): the dims and dtype
 /// the others follow.
@@ -76,13 +212,13 @@ pub(super) fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBuff
     }
 }
 
-/// Each chunk's entering state, `F32 [B, Hv, NC, Dk, Dv]`, a value head's chunks in turn.
-pub(super) fn chunk_states(heads: u32, key_dim: u32, value_dim: u32) -> FormalBufferSpec {
+/// Each chunk's state, `F32 [B, Hv, NC, Dk, Dv]` (`chunk_dim`'s chunks), a value head's chunks in turn.
+pub(super) fn chunk_states(spec: ChunkRecurrenceBwdSpec, value_dim: u32) -> FormalBufferSpec {
     let fixed = DimConstraint::Fixed;
     FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::F32),
         rank: Some(5),
-        dims: [EQ_B, fixed(heads), EQ_NC, fixed(key_dim), fixed(value_dim)],
+        dims: [EQ_B, fixed(spec.req.num_heads), chunk_dim(spec), fixed(spec.req.key_dim), fixed(value_dim)],
         same_dtype_as_arg: None,
     }
 }
