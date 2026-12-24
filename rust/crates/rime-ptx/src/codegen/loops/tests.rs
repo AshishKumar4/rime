@@ -274,6 +274,31 @@ fn folds_go_over_every_element_once() {
     }
 }
 
+/// A fold of 2^16 turns into one word that reads no memory (each turn its own count), and 32 steps that multiply one
+/// word by 3, each trying again for as many steps as changed it before: loops whose turns walk no memory, which the
+/// kernel states (`certify_kernel_turning`), past those of the memory its launch holds (row 20066).
+#[test]
+fn loops_that_walk_no_memory_run_whole() {
+    let turns = 1u64 << 16;
+    let nodes = vec![
+        Node::Const(Ty::U32, 0),
+        Node::Held(0),
+        Node::Count(Index::dim(0)),
+        Node::Convert(Ty::U32, 2),
+        Node::Binary(Binary::Add, 1, 3),
+    ];
+    let fold = Fold { dims: vec![turns], inits: vec![0], next: vec![4] };
+    let part = Part { dims: Vec::new(), nodes, fold: Some(fold), stores: vec![Store::new(0, Index::default(), 1)] };
+    let counted = one(Vec::new(), buffer(Ty::U32, 1), part);
+    let found = run(&counted, &[], 0);
+    assert_eq!(found[0], ((turns * (turns - 1) / 2) as u32).to_le_bytes());
+    let product = Store { by: Some(Binary::Multiply), ..Store::new(0, Index::default(), 0) };
+    let part = Part { dims: vec![32], nodes: vec![Node::Const(Ty::U32, 3)], fold: None, stores: vec![product] };
+    let tripled = Loops { inputs: vec![buffer(Ty::U32, 1)], outputs: vec![buffer(Ty::U32, 1)], parts: vec![part], in_place: vec![(0, 0)] };
+    let found = run(&tripled, &[1u32.to_le_bytes().to_vec()], 0);
+    assert_eq!(found[0], 3u32.wrapping_pow(32).to_le_bytes());
+}
+
 /// One sum over a row of 2^21 elements: its one thread walks every element, well past the 2^24 steps a warp once had
 /// before the audit took it for one that never exits (row 20066), which the launch's memory now bounds.
 #[test]

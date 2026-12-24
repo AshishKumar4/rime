@@ -211,9 +211,15 @@ pub(super) fn write(loops: &Loops, sums: bool) -> Result<Written, LoopsError> {
     }
     body.out.put(format!("{end}: ret;"));
     let registers = body.out.registers();
-    // A thread takes one step of one part, and folds all of that part's dimensions.
-    let folds = loops.parts.iter().filter_map(|part| part.fold.as_ref());
-    let turns = folds.map(|fold| fold.dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim))).max().unwrap_or(0);
+    // A thread takes one step of one part, or a vector of them, each element at a time where they are not aligned: for
+    // each, it folds all the part's fold dimensions, and tries again to combine each element into a place that other
+    // steps change, at most once for each step of the launch that does so before it (`combine`).
+    let turns = loops.parts.iter().zip(&shares).map(|(part, shares)| {
+        let folds = part.fold.as_ref().map_or(0, |fold| fold.dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim)));
+        let combined = part.stores.iter().filter(|store| store.by.is_some()).count() as u64;
+        shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
+    });
+    let turns = turns.max().unwrap_or(0);
     Ok(Written { body: body.out.text, registers, params, steps, turns })
 }
 
