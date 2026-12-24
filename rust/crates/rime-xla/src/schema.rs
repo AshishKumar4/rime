@@ -831,19 +831,36 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("has_state_out", false),
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
 /// The delta rule's chunked forward launches' and its WY form's backward's attributes: the decay, the states
-/// launch's entering and final states, and the chunk size and value block a caller asks for.
+/// launch's entering and final states, the chunk size and value block a caller asks for, and a packed row's chunk
+/// table (`has_chunks`, the launch's last operand).
 const RECURRENCE_CHUNK_FWD_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+/// The WY launch's and its backward's attributes: the chunked forward's and whether the correction reads along
+/// reads of its own (`has_reads`, its operand after the decays).
+const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
+    opt_bool("has_reads", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -853,6 +870,7 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     req_bool("delta_rule"),
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1550,6 +1568,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("w_wy", "delta_rule"),
             opt_slot("decay", "decay != none"),
             opt_slot("dh_final", "has_state_out"),
+            opt_slot("chunks", "has_chunks"),
         ],
         results: &[req_slot("dh_chunks"), req_slot("dh0"), req_slot("dv_new")],
     },
@@ -1567,6 +1586,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("dh_chunks"),
             opt_slot("dv_new", "delta_rule"),
             opt_slot("decay", "decay != none"),
+            opt_slot("chunks", "has_chunks"),
         ],
         results: &[
             req_slot("dq"),
@@ -1579,8 +1599,15 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_WU,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
-        operands: &[req_slot("k"), req_slot("v"), req_slot("beta"), opt_slot("decay", "decay != none")],
+        attrs: RECURRENCE_CHUNK_WY_ATTRS,
+        operands: &[
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("beta"),
+            opt_slot("decay", "decay != none"),
+            opt_slot("reads", "has_reads"),
+            opt_slot("chunks", "has_chunks"),
+        ],
         results: &[req_slot("w"), req_slot("u"), req_slot("inverse")],
     },
     CompositeSchema {
@@ -1594,6 +1621,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("u"),
             opt_slot("decay", "decay != none"),
             opt_slot("h0", "has_state_in"),
+            opt_slot("chunks", "has_chunks"),
         ],
         results: &[req_slot("h_chunks"), req_slot("v_new"), opt_slot("h_final", "has_state_out")],
     },
@@ -1608,6 +1636,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("v_new"),
             req_slot("h_chunks"),
             opt_slot("decay", "decay != none"),
+            opt_slot("chunks", "has_chunks"),
         ],
         results: &[req_slot("out")],
     },
@@ -1615,17 +1644,25 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        attrs: RECURRENCE_CHUNK_WY_ATTRS,
         operands: &[
             req_slot("k"),
             req_slot("v"),
             req_slot("beta"),
             opt_slot("decay", "decay != none"),
+            opt_slot("reads", "has_reads"),
             req_slot("inverse"),
             req_slot("dw"),
             req_slot("du"),
+            opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("dk"), req_slot("dv"), req_slot("dbeta"), opt_slot("ddecay", "decay != none")],
+        results: &[
+            req_slot("dk"),
+            req_slot("dv"),
+            req_slot("dbeta"),
+            opt_slot("ddecay", "decay != none"),
+            opt_slot("dreads", "has_reads"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_DEPTHWISE_CONV1D_FWD,

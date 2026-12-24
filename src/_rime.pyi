@@ -2961,6 +2961,7 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
     key_heads: int | None = None,
+    chunks: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -2980,6 +2981,8 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
     key_heads: int | None = None,
+    chunks: int = 0,
+    reads: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
@@ -3078,6 +3081,7 @@ def codegen_emit_diagonal_scan_ptx(
     backward: bool = False,
     uses_pdl: bool = False,
     span_tokens: int = 0,
+    sm_count: int = 0,
 ) -> ChannelWalkDict: ...
 def codegen_derive_tma_2d(
     rows: int,
