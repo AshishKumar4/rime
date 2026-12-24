@@ -296,7 +296,8 @@ fn build_stage4_gemm_abi_and_params(
         let n_rule = if plan.b_uses_tma {
             DimConstraint::LogicalMultipleOf(tma_k_align)
         } else {
-            d_any
+            // Rows an `mma.sync` stage copies 16 bytes at a time (`NMinorB`).
+            NMinorB::planned(req, plan, true, hooks.b.is_some()).and_then(NMinorB::n_rule).unwrap_or(d_any)
         };
         [DimConstraint::EqArgDim { arg: 0, dim: 1 }, n_rule, d_any, d_any, d_any]
     } else {
@@ -1358,9 +1359,7 @@ fn build_stage4_mma_sync(
     let warp_n_bytes = warp_n * atom_bytes;
     let is_swiglu = req.epilogue.is_gated_packed();
     // An N-minor B whose stage `ldmatrix.trans` reads as it lies (`NMinorB`): copied row by row, not transposed.
-    let n_minor = (spec.b_kn && !uses_tma && !is_swiglu && b_read.is_none())
-        .then(|| NMinorB::of(req.dtype, plan.tile_n, warp_n))
-        .flatten();
+    let n_minor = NMinorB::planned(req, plan, spec.b_kn, b_read.is_some());
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     let is_block_scaled_in = matches!(

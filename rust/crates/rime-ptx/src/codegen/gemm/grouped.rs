@@ -414,7 +414,8 @@ fn build_gmm_abi_and_params(
         let n_rule = if w_uses_tma {
             DimConstraint::LogicalMultipleOf(tma_k_align)
         } else {
-            d_any
+            // Rows an `mma.sync` stage copies 16 bytes at a time (`NMinorB`).
+            NMinorB::planned(req, plan, true, hooks.b.is_some()).and_then(NMinorB::n_rule).unwrap_or(d_any)
         };
         [bank, eq_k, n_rule, d_any, d_any]
     } else {
@@ -1543,9 +1544,7 @@ fn build_gmm_mma_sync(
     let a_uses_tma = plan.uses_tma && !has_gather;
     let w_uses_tma = plan.b_uses_tma;
     // An N-minor B whose stage `ldmatrix.trans` reads as it lies (`NMinorB`): copied row by row, not transposed.
-    let n_minor = (spec.b_kn && !w_uses_tma && !is_gated && b_read.is_none())
-        .then(|| NMinorB::of(req.dtype, plan.tile_n, (plan.tile_n / 2).max(8)))
-        .flatten();
+    let n_minor = NMinorB::planned(req, plan, spec.b_kn, b_read.is_some());
     // A warpgroup of its own copies the operands with `cp.async` (`plan::copies_beside`), streaming a CTA's tiles
     // through the ring without draining it between them; the other multiplies.
     let ws_cp = !w_uses_tma && plan.threads_per_block == 256;

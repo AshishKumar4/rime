@@ -7,7 +7,7 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::abi::{DimConstraint, FormalKernelAbi};
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
@@ -1133,6 +1133,37 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     layout: StageLayout,
     tag: &str,
 ) {
+    emit_stage_rows(
+        body, dtype, (tile_rows, tile_k), threads, (sbase, smem_off), gptr, (k_bytes, k_off), row_src, layout,
+        Copies::Either, tag,
+    );
+}
+
+/// How a staged tile's pieces are copied (`emit_stage_rows`): 16 bytes at a time by `cp.async` where every piece
+/// starts at a multiple of 16 bytes, which the launch tells (`Either`), or known so as the kernel is made, its ABI
+/// stating it (`Whole`), or element by element (`Elements`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copies {
+    Either,
+    Whole,
+    Elements,
+}
+
+/// [`emit_stage_rowmajor_tile_to_smem`], its pieces copied as `copies` says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_rows(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (tile_rows, tile_k): (u32, u32),
+    threads: u32,
+    (sbase, smem_off): (&str, u32),
+    gptr: &str,
+    (k_bytes, k_off): (&str, &str),
+    row_src: TileRowSource<'_>,
+    layout: StageLayout,
+    copies: Copies,
+    tag: &str,
+) {
     let (elem_bytes, ty, elem, zero) = match dtype {
         MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
         MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
@@ -1143,15 +1174,22 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     let vec_stride = threads * 16;
     let n_vecs = total_bytes.div_ceil(vec_stride).max(1);
 
-    body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
-    body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
-    body.push("and.b32 %r_remk, %r_remk, 15;".into());
-    body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-    body.push(format!("@%p_v bra L_SCAL_{tag};"));
+    let paths: &[bool] = match copies {
+        Copies::Either => &[true, false],
+        Copies::Whole => &[true],
+        Copies::Elements => &[false],
+    };
+    if copies == Copies::Either {
+        body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
+        body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
+        body.push("and.b32 %r_remk, %r_remk, 15;".into());
+        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+        body.push(format!("@%p_v bra L_SCAL_{tag};"));
+    }
 
-    for whole in [true, false] {
+    for &whole in paths {
         let path = if whole { "CP" } else { "EL" };
-        if !whole {
+        if !whole && copies == Copies::Either {
             body.push(format!("bra L_STG_DONE_{tag};"));
             body.push(format!("L_SCAL_{tag}:"));
         }
@@ -1239,13 +1277,32 @@ pub(crate) struct NMinorB {
     pub(crate) tile_n: u32,
     /// A warp's columns of the tile.
     pub(crate) warp_n: u32,
+    /// Whether B's rows are whole 16-byte pieces (N a multiple of 8), copied 16 bytes at a time and so stated by the
+    /// kernel's ABI (`n_rule`); else element by element.
+    pub(crate) aligned: bool,
 }
 
 impl NMinorB {
-    /// The stage for a tile of `tile_n` columns, `warp_n` a warp's, of `dtype`: one where `ldmatrix.trans` reads its
-    /// 16-bit elements, every column a warp reads in its own whole pieces.
-    pub(crate) fn of(dtype: MmaDType, tile_n: u32, warp_n: u32) -> Option<Self> {
-        (matches!(dtype, MmaDType::Bf16 | MmaDType::F16) && warp_n.is_multiple_of(8)).then_some(Self { tile_n, warp_n })
+    /// The stage of an `mma.sync` kernel planned as `plan` whose B lies N-minor (`b_kn`), neither a gated pair's nor
+    /// read through a program (`b_read`): one where `ldmatrix.trans` reads its 16-bit elements, every column a warp
+    /// reads in its own whole pieces. Its kernel and its ABI ask it alike.
+    pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool, b_read: bool) -> Option<Self> {
+        let mma_sync =
+            matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma);
+        let warp_n = (plan.tile_n / 2).max(8);
+        (b_kn
+            && mma_sync
+            && !plan.b_uses_tma
+            && !req.epilogue.is_gated_packed()
+            && !b_read
+            && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+            && warp_n.is_multiple_of(8))
+        .then_some(Self { tile_n: plan.tile_n, warp_n, aligned: req.n.is_multiple_of(8) })
+    }
+
+    /// The rule its kernel's ABI states of B's N: whole 16-byte pieces a row where it copies them so.
+    pub(crate) fn n_rule(self) -> Option<DimConstraint> {
+        self.aligned.then_some(DimConstraint::LogicalMultipleOf(8))
     }
 
     const fn row_bytes(self) -> u32 {
@@ -1280,19 +1337,17 @@ impl NMinorB {
     ) {
         body.push(format!("shl.b32 %r_nb_row, {n}, 1;"));
         body.push(format!("shl.b32 %r_nb_col, {col}, 1;"));
-        emit_stage_rowmajor_tile_to_smem(
+        emit_stage_rows(
             body,
             dtype,
-            tile_k,
-            self.tile_n,
+            (tile_k, self.tile_n),
             threads,
-            sbase,
-            smem_off,
+            (sbase, smem_off),
             gptr,
-            "%r_nb_row",
-            "%r_nb_col",
+            ("%r_nb_row", "%r_nb_col"),
             TileRowSource::Direct { base_row: k_start, row_lim: k },
             StageLayout::Swizzled { mask: self.mask() },
+            if self.aligned { Copies::Whole } else { Copies::Elements },
             tag,
         );
     }
