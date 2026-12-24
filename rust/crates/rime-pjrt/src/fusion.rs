@@ -155,21 +155,34 @@ impl Read {
                 operands.push(reshaped);
             }
         }
-        let (mut results, mut after, mut defined, mut definition) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // Its definition is the nodes it removes, which read the values around them as they did, each value they make
+        // another of its own.
+        let mut inside: Vec<Node> = removed.iter().map(|nth| program.bodies[self.body].nodes[*nth].clone()).collect();
+        let mut own: HashMap<Value, Value> = HashMap::new();
+        for value in inside.iter_mut().flat_map(|node| node.results.iter_mut()) {
+            let shape = program.values[*value].clone();
+            let renamed = fresh(program, shape);
+            own.insert(std::mem::replace(value, renamed), renamed);
+        }
+        for value in inside.iter_mut().flat_map(|node| node.operands.iter_mut().chain(node.captures.iter_mut())) {
+            *value = own.get(value).copied().unwrap_or(*value);
+        }
+        let mine = |value: Value| own.get(&value).copied().ok_or_else(|| broken("a result it does not make"));
+        let (mut results, mut after, mut defined) = (Vec::new(), Vec::new(), Vec::new());
         for slot in &found.results {
             let element = element(slot.dtype).ok_or_else(|| broken("a result of a type no program has"))?;
             let shape = Shape { element, dims: slot.composite_dims.clone() };
             match slot.value.map(|value| self.values[value.0 as usize]) {
                 Some(value) if program.values[value].dims == slot.composite_dims => {
                     results.push(value);
-                    defined.push(value);
+                    defined.push(mine(value)?);
                 }
                 Some(value) => {
-                    let (made, inside) = (fresh(program, shape.clone()), fresh(program, shape));
+                    let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
                     after.push(node(Op::Reshape, vec![made], vec![value]));
-                    definition.push(node(Op::Reshape, vec![value], vec![inside]));
+                    inside.push(node(Op::Reshape, vec![mine(value)?], vec![reshaped]));
                     results.push(made);
-                    defined.push(inside);
+                    defined.push(reshaped);
                 }
                 // A result nothing reads, which the kernel writes and its definition has as zeros.
                 None => {
@@ -177,17 +190,14 @@ impl Read {
                     let zero = fresh(program, Shape { element, dims: Vec::new() });
                     let zeros = fresh(program, shape);
                     let literal = Literal { bytes: vec![0; element.bytes()], splat: true };
-                    definition.push(node(Op::Constant(literal), Vec::new(), vec![zero]));
-                    definition.push(node(Op::Broadcast { dims: Vec::new() }, vec![zero], vec![zeros]));
+                    inside.push(node(Op::Constant(literal), Vec::new(), vec![zero]));
+                    inside.push(node(Op::Broadcast { dims: Vec::new() }, vec![zero], vec![zeros]));
                     results.push(made);
                     defined.push(zeros);
                 }
             }
         }
-        // Its definition is the nodes it removes, which read the values around them as they did: those that are not its
-        // operands it captures.
-        let mut inside: Vec<Node> = removed.iter().map(|nth| program.bodies[self.body].nodes[*nth].clone()).collect();
-        inside.append(&mut definition);
+        // What it reads around it that is not among its operands, it captures.
         let made: HashSet<Value> = inside.iter().flat_map(|node| node.results.iter().copied()).collect();
         let read = inside.iter().flat_map(|node| node.operands.iter().chain(&node.captures)).copied();
         let mut captures: Vec<Value> = read.filter(|value| !made.contains(value) && !operands.contains(value)).collect();
