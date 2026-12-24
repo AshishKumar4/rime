@@ -2376,6 +2376,7 @@ pub fn plan_stage4_gemm_hooked(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         hooks.read_on(!spec.b_kn || swz.is_some())?;
+        legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout(

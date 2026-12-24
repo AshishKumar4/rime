@@ -93,6 +93,12 @@ pub fn derive_expected_tma_spec(
     if rank != 2 && rank != 3 {
         return Err(format!("FormalTmaExpectation expects rank 2 or 3, got {rank}"));
     }
+    if outer_box == 0 || outer_box > crate::codegen::tma::TMA_MAX_BOX_DIM {
+        return Err(format!(
+            "TMA outer_box {outer_box} for param #{param_index} exceeds hardware limit 1..={}",
+            crate::codegen::tma::TMA_MAX_BOX_DIM
+        ));
+    }
     let data_type = mma_dtype_to_tma_dtype(mma_dtype);
     let swz = swizzle_mode_to_tma_swizzle(swizzle);
     let req_inner_box = if mma_dtype.is_block_scaled_fp4() {
