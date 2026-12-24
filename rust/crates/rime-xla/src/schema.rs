@@ -600,6 +600,8 @@ const GEMM_DENSE_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_stages", 0),
     opt_u32("requested_splits", 0),
     opt_str("b_layout", "nk", &["nk", "kn"]),
+    // B in parts side by side, each its own operand after A (`Stage4GemmPlan::b_parts`).
+    opt_u32("b_parts", 1),
     opt_bool("has_a_tensor_scale", false),
     opt_bool("has_b_tensor_scale", false),
     opt_bool("has_b_column_scales", false),
@@ -632,6 +634,8 @@ const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_tile_k", 0),
     opt_u32("requested_stages", 0),
     opt_str("b_layout", "nk", &["nk", "kn"]),
+    // B in parts side by side, each its own operand after A (`Stage4GemmPlan::b_parts`).
+    opt_u32("b_parts", 1),
     opt_bool("has_a_tensor_scale", false),
     opt_bool("has_b_tensor_scale", false),
     opt_bool("has_b_column_scales", false),
@@ -664,6 +668,8 @@ const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_stages", 0),
     opt_u32("requested_splits", 0),
     opt_str("b_layout", "nk", &["nk", "kn"]),
+    // B in parts side by side, each its own operand after A (`Stage4GemmPlan::b_parts`).
+    opt_u32("b_parts", 1),
     opt_bool("has_a_tensor_scale", false),
     opt_bool("has_b_tensor_scale", false),
     opt_bool("has_b_column_scales", false),
