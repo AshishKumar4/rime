@@ -1732,8 +1732,8 @@ mod tests {
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
-        AttentionMask, AttentionPlanRequest, AttentionScheduleKind, QsaAttentionSpec,
-        emit_qsa_attention_fwd_ptx,
+        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, AttentionScheduleKind, AttentionSurface,
+        QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
     use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp, parse_ptx_body};
@@ -1923,6 +1923,75 @@ mod tests {
         ("lanes use barriers before they are initialized", |s| drop_first(s, IS_BAR)),
         ("the consumer does not wait for its data", |s| drop_poll(s, <[usize]>::last)),
     ];
+
+    /// A deterministic backward, whose CTAs take turns at each query tile's `dQ` (`Program::find_turns`).
+    fn turning_backward(target_sm: TargetSm) -> GeneratedKernel {
+        emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "turns".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
+            surface: AttentionSurface { deterministic: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("a legal kernel")
+    }
+
+    /// The add that makes what a turn's release hands on, and the rank it adds 1 to.
+    fn turn_add(stmts: &[PtxStmt]) -> (usize, crate::codegen::inst::Reg) {
+        let release = all(stmts, |i| matches!(i, PtxInst::StoreReleaseU32 { .. }))[0];
+        let Some(PtxInst::StoreReleaseU32 { src: Operand::Reg(next), .. }) = inst(&stmts[release]) else { unreachable!() };
+        let add = (0..stmts.len())
+            .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Scalar { op: ScalarOp::AddU32, dst, .. }) if dst == next))
+            .expect("the add of the rank and 1");
+        let Some(PtxInst::Scalar { srcs, .. }) = inst(&stmts[add]) else { unreachable!() };
+        let rank = srcs.iter().find_map(|src| match src {
+            Operand::Reg(reg) => Some(reg.clone()),
+            _ => None,
+        });
+        (add, rank.expect("the rank"))
+    }
+
+    #[test]
+    fn turn_release_defects_are_rejected() {
+        for target in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let generated = turning_backward(target);
+            assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()), "{target:?}");
+            let mutants: &[(&str, Edit)] = &[
+                ("the rank moves on between the spin and the release", |s| {
+                    let release = all(s, |i| matches!(i, PtxInst::StoreReleaseU32 { .. }))[0];
+                    let (_, rank) = turn_add(s);
+                    let inst = PtxInst::Scalar { op: ScalarOp::AddU32, dst: rank.clone(), srcs: vec![Operand::Reg(rank), Operand::Imm(Imm::Dec(1))] };
+                    s.insert(release, PtxStmt::Op { guard: None, inst });
+                }),
+                ("a guard can skip the add the release hands on", |s| {
+                    let (add, _) = turn_add(s);
+                    let spin = all(s, |i| matches!(i, PtxInst::LoadAcquireU32 { .. }))[0] + 2;
+                    let Some(PtxStmt::Op { guard: Some(guard), .. }) = s.get(spin).cloned() else { unreachable!() };
+                    if let PtxStmt::Op { guard: skipped, .. } = &mut s[add] {
+                        *skipped = Some(Guard { pred: guard.pred, negated: false });
+                    }
+                }),
+            ];
+            for (name, edit) in mutants {
+                assert!(audit(&generated, target, *edit).is_err(), "{target:?}: `{name}` passes the audit");
+            }
+        }
+    }
 
     #[test]
     fn hopper_ring_defects_are_rejected() {

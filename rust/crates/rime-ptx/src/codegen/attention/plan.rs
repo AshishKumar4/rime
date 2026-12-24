@@ -1226,8 +1226,9 @@ pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_g
 /// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
 /// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
 /// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail, and a delta call's (no gradient)
-/// the scores and `dP` alone. Where its 512 columns hold not all three, one CTA of a tile accumulates `dV` from the
-/// probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail past the wider.
+/// the probabilities, exact over the scores, beside `dP`. Where its 512 columns hold not all three, one CTA of a tile
+/// accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail
+/// past the wider.
 pub const fn backward_columns(
     block_kv: u32,
     head_dim: u32,
@@ -1237,7 +1238,13 @@ pub const fn backward_columns(
 ) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
-        return Some((if query_grads { tail } else { block_kv }, false));
+        if query_grads {
+            return Some((tail, false));
+        }
+        return match block_kv.checked_mul(2) {
+            Some(v) => Some((v, false)),
+            None => None,
+        };
     }
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
@@ -1450,6 +1457,16 @@ pub(crate) fn key_tile_sets(family: NvidiaIsaFamily, stages: u32, staged: u32) -
     if converts_in_step && staged > 0 { 1 } else { stages }
 }
 
+/// The staging areas of a cache of codes (`staged` bytes a key) a forward keeps: a stage each where the threads that
+/// multiply a stage take it into the tiles (`mma.sync`, `key_tile_sets`); two for a loader of its own (Hopper's,
+/// Blackwell's), whose stages alternate between them (`codes::CodeStage::emit_area`).
+pub(crate) fn code_areas(family: NvidiaIsaFamily, stages: u32) -> u32 {
+    match family {
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => stages,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 2,
+    }
+}
+
 fn compute_prefill_smem_for_cfg(
     cfg: PrefillTileConfig,
     local_q: u32,
@@ -1558,7 +1575,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // A cache of codes lands each stage's keys past every stage's tiles (`codes::CodeStage`).
+        // A cache of codes lands its stages' keys in `code_areas` areas past every stage's tiles (`codes::CodeStage`).
         let staged_raw = match local_kv.checked_mul(cfg.staged_key_bytes) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1567,7 +1584,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let staged = match staged_stage.checked_mul(cfg.stages) {
+        let staged = match staged_stage.checked_mul(code_areas(cfg.family, cfg.stages)) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };

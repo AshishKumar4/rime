@@ -16,6 +16,7 @@
 //! - `plan`: pure-safe Aeneas-extractable hardware planners and spec validators proved in Lean 4
 
 pub mod chain;
+pub mod hooked;
 pub mod norm;
 pub mod plan;
 pub mod pointwise;
@@ -27,9 +28,11 @@ pub use chain::{
     RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, plan_row_chain_with_facts,
     validate_row_chain_ops,
 };
+pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
-    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx,
-    emit_row_norm_fwd_ptx_with_facts, plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
+    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked, emit_row_norm_bwd_ptx_with_facts,
+    emit_row_norm_fwd_ptx, emit_row_norm_fwd_ptx_with_facts, plan_row_norm_bwd_hooked,
+    plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
@@ -47,11 +50,13 @@ pub use plan::{
     validate_top_k_mask_spec,
 };
 pub use pointwise::{
-    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
+    emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
     emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx, emit_swiglu_ptx_with_facts,
-    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
-    plan_mixed_sources_with_facts, plan_sinkhorn_with_facts, plan_swiglu_with_facts,
+    plan_mhc_collapsed_norm_hooked, plan_mhc_collapsed_norm_with_facts,
+    plan_mhc_stream_mix_with_facts, plan_mixed_sources_with_facts, plan_sinkhorn_with_facts,
+    plan_swiglu_with_facts,
 };
 pub use primitives::PlannedRowKernel;
 pub use quantize::{
@@ -181,10 +186,19 @@ mod tests {
         assert!(sk4_fwd.working_in_regs);
         assert_eq!(sk4_fwd.smem_bytes, 0);
         assert_eq!(sk4_fwd.per_thread_floats, 0);
+        assert_eq!(sk4_fwd.min_cta_per_sm, 2);
 
         let sk8_fwd = derive_sinkhorn_plan(8, 20, false, 4, b200).unwrap();
         assert!(sk8_fwd.working_in_regs);
         assert_eq!(sk8_fwd.smem_bytes, 0);
+        assert_eq!(sk8_fwd.min_cta_per_sm, 2);
+
+        // H=12 fwd with 256 threads keeps 144 matrix floats + 48 control regs = 192 regs/thread,
+        // which fits 1 CTA/SM (255 regs/thread) but not 2 CTAs/SM (128 regs/thread): must emit min_cta_per_sm=1.
+        let sk12_t256 = derive_sinkhorn_plan(12, 20, false, 8, b200).unwrap();
+        assert!(sk12_t256.working_in_regs);
+        assert_eq!(sk12_t256.smem_bytes, 0);
+        assert_eq!(sk12_t256.min_cta_per_sm, 1);
 
         let sk16_fwd = derive_sinkhorn_plan(16, 20, false, 4, b200).unwrap();
         assert!(!sk16_fwd.working_in_regs);
@@ -2060,7 +2074,7 @@ mod tests {
             target_sm: TargetSm::Sm89,
             io_dtype: ReductionIoDType::F32,
             top_k: 8,
-            emit_indices: false,
+            emit_indices: true,
             emit_values: false,
             has_keep: false,
             mask_output: false,
@@ -2068,6 +2082,31 @@ mod tests {
             threads_per_block: 1024,
         })
         .unwrap();
+        let tk_radix_512 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 512,
+        })
+        .unwrap();
+        assert_eq!(tk_radix_512.module.kernels[0].directives.minnctapersm, Some(1));
+        assert!(emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 1024,
+        })
+        .is_err());
         let sc_sm89 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
             target_sm: TargetSm::Sm89,
             op: PrefixScanOp::Add,
@@ -3411,6 +3450,107 @@ mod tests {
                 "inverse_rounded rms bwd f64 [{i}]: got {} exp_f64 {exp_f64}",
                 got_dx[i]
             );
+        }
+    }
+
+    #[test]
+    fn router_warpgroup_topk_matches_f64_reference_across_cached_uncached_and_large_k() {
+        let cases: &[(usize, u32, bool, bool, u32)] = &[
+            // (experts, top_k, renormalize, accurate, threads_per_block)
+            (256, 8, true, false, 128),  // B200 MoE training shape (cached + ping-pong + Warp-0)
+            (192, 6, false, true, 128),  // non-stride-multiple E, non-pow2 top_k, unrenormalized
+            (1536, 8, true, false, 128), // uncached global fallback (E > 8 * stride)
+            (64, 40, true, false, 128),  // top_k > 32 Thread-0 SMEM fallback
+            (256, 8, true, false, 512),  // warps = 16 single-bank fallback
+        ];
+        for &(experts, top_k, renormalize, accurate, threads) in cases {
+            let kern = emit_router_ptx(RouterSpec {
+                target_sm: TargetSm::Sm100a,
+                top_k,
+                renormalize,
+                emit_counts: false,
+                accurate,
+                uses_pdl: false,
+                threads_per_block: threads,
+            })
+            .unwrap();
+            let mut logits = Vec::with_capacity(experts);
+            for e in 0..experts {
+                // Include deliberate ties (e.g. e == 17 and e == 145) and wide spread.
+                let v = if e == 17 || e == 145 {
+                    3.25f32
+                } else {
+                    (((e * 37 + 11) % 97) as f32 - 48.0) * 0.0625
+                };
+                logits.push(v);
+            }
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [1, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(experts as u32)),
+                ],
+                vec![
+                    f32_bytes(&logits),
+                    vec![0u8; (top_k as usize) * 4],
+                    vec![0u8; (top_k as usize) * 4],
+                    vec![0u8; experts * 4],
+                ],
+            );
+            let got_w = read_f32s(&res.buffers[1]);
+            let got_idx = read_u32s(&res.buffers[2]);
+            let got_sc = read_f32s(&res.buffers[3]);
+
+            // Float64 reference softmax + deterministic lowest-index top-k + optional renorm.
+            let max_l = logits.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
+            let exps: Vec<f64> = logits.iter().map(|&v| ((v as f64) - max_l).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            let ref_sc: Vec<f64> = exps.iter().map(|&v| v / sum_e).collect();
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_by(|&a, &b| {
+                // Sort by quantized f32 score order (matching PTX), lowest index on ties.
+                let sa = (ref_sc[a] as f32).to_bits();
+                let sb = (ref_sc[b] as f32).to_bits();
+                sb.cmp(&sa).then_with(|| a.cmp(&b))
+            });
+            let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
+            let exp_w: Vec<f64> = if renormalize {
+                let cmax = exp_idx
+                    .iter()
+                    .fold(f64::NEG_INFINITY, |a, &i| a.max(logits[i as usize] as f64));
+                let cexps: Vec<f64> = exp_idx
+                    .iter()
+                    .map(|&i| ((logits[i as usize] as f64) - cmax).exp())
+                    .collect();
+                let csum: f64 = cexps.iter().sum();
+                cexps.iter().map(|&v| v / csum).collect()
+            } else {
+                exp_idx.iter().map(|&i| ref_sc[i as usize]).collect()
+            };
+
+            assert_eq!(
+                got_idx, exp_idx,
+                "router top-k indices mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads})"
+            );
+            for (j, (&gw, &ew)) in got_w.iter().zip(exp_w.iter()).enumerate() {
+                assert!(
+                    (gw as f64 - ew).abs() <= 2e-4,
+                    "router weight[{j}] mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads}): got {gw} exp {ew}"
+                );
+            }
+            for (e, (&gs, &es)) in got_sc.iter().zip(ref_sc.iter()).enumerate() {
+                assert!(
+                    (gs as f64 - es).abs() <= 2e-4,
+                    "router score[{e}] mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads}): got {gs} exp {es}"
+                );
+            }
         }
     }
 }
