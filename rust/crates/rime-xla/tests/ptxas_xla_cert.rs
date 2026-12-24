@@ -593,6 +593,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64]),
                 tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -612,6 +613,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(2),
                 Res(0),
                 Res(1),
+                Res(2),
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
@@ -633,6 +635,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             results: vec![
                 tensor(Dtype::F32, &[1, 128, 4, 64]),
+                tensor(Dtype::F32, &[1, 4, 128]),
                 tensor(Dtype::F32, &[1, 4, 128]),
                 tensor(Dtype::F32, &[1, 128, 4, 64]),
                 tensor(Dtype::Bf16, &[1, 128, 4, 64]),
@@ -664,6 +667,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(1),
                 Res(2),
                 Res(3),
+                Res(4),
                 Operand(3),
                 Operand(4),
                 Operand(5),
@@ -682,6 +686,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256, 64]),
@@ -704,7 +709,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }],
             expect_bindings: vec![
                 Operand(0),
@@ -713,6 +718,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(3),
                 Operand(4),
                 Operand(5),
+                Operand(6),
                 Res(0),
                 Res(1),
                 Res(2),
@@ -1623,6 +1629,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![
                 tensor(Dtype::F32, &[8, 256, 64]),
                 tensor(Dtype::F32, &[8, 256]),
+                tensor(Dtype::F32, &[8, 256]),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -1639,6 +1646,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(2),
                 Res(0),
                 Res(1),
+                Res(2),
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
@@ -1653,6 +1661,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256, 64]),
@@ -1672,7 +1681,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }],
             expect_bindings: vec![
                 Operand(0),
@@ -1681,6 +1690,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(3),
                 Operand(4),
                 Operand(5),
+                Operand(6),
                 Res(0),
                 Res(1),
                 Res(2),
@@ -1701,6 +1711,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64]),
                 tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -1717,6 +1728,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(2),
                 Res(0),
                 Res(1),
+                Res(2),
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
