@@ -261,6 +261,8 @@ pub enum Op {
     Dot(DotDims),
     Reduce { dims: Vec<usize>, kind: ReduceKind },
     Composite { name: String, version: u32, attrs: Vec<(String, AttrVal)> },
+    /// Monotonic `0..dims[dim]` index tensor along `dim` (HLO/StableHLO `iota`).
+    Iota { dim: usize },
     /// Unrecognized / side-effectful / collective barrier. Never fused across.
     Opaque { opcode: String },
 }
@@ -321,9 +323,133 @@ impl Graph {
         self.nodes.push(Node { id, op, operands, results: results.clone() });
         (id, results)
     }
+    /// Validates structural SSA, sequential node IDs, value-index bounds, exact op arities, and
+    /// axis/rank invariants so downstream matchers and untrusted wire callers never observe cycles,
+    /// undefined values, or out-of-bounds operand indexing.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut defined = vec![false; self.values.len()];
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.id.0 as usize != idx {
+                return Err(format!("node id {} does not match sequential index {idx}", node.id.0));
+            }
+            for &op in &node.operands {
+                let oi = op.0 as usize;
+                if oi >= self.values.len() {
+                    return Err(format!("node {idx} operand ValueId {oi} out of range"));
+                }
+                if !defined[oi] {
+                    return Err(format!(
+                        "node {idx} operand ValueId {oi} is not defined earlier (SSA violation)"
+                    ));
+                }
+            }
+            validate_op_arity(self, idx, node)?;
+            for &res in &node.results {
+                let ri = res.0 as usize;
+                if ri >= self.values.len() {
+                    return Err(format!("node {idx} result ValueId {ri} out of range"));
+                }
+                if defined[ri] {
+                    return Err(format!("ValueId {ri} defined more than once"));
+                }
+                defined[ri] = true;
+            }
+        }
+        for &out in &self.outputs {
+            let oi = out.0 as usize;
+            if oi >= self.values.len() || !defined[oi] {
+                return Err(format!("graph output ValueId {oi} is out of range or undefined"));
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Precomputed def-use and topological reachability index over a [`Graph`].
+fn validate_op_arity(graph: &Graph, idx: usize, node: &Node) -> Result<(), String> {
+    let (ops, rets) = (node.operands.len(), node.results.len());
+    let expect = |want_ops: usize, want_rets: usize, label: &str| -> Result<(), String> {
+        if ops != want_ops || rets != want_rets {
+            return Err(format!(
+                "node {idx} ({label}) expects ({want_ops} ops, {want_rets} rets), got ({ops}, {rets})"
+            ));
+        }
+        Ok(())
+    };
+    match &node.op {
+        Op::Parameter(_) => expect(0, 1, "Parameter")?,
+        Op::Constant(_) => expect(0, 1, "Constant")?,
+        Op::Iota { dim } => {
+            expect(0, 1, "Iota")?;
+            let r = graph.value_shape(node.results[0]).rank();
+            if *dim >= r {
+                return Err(format!("node {idx} Iota dim {dim} out of range for rank {r}"));
+            }
+        }
+        Op::Unary(_) => expect(1, 1, "Unary")?,
+        Op::Binary(_) => expect(2, 1, "Binary")?,
+        Op::Compare(_) => expect(2, 1, "Compare")?,
+        Op::Select => expect(3, 1, "Select")?,
+        Op::Clamp => expect(3, 1, "Clamp")?,
+        Op::Convert => expect(1, 1, "Convert")?,
+        Op::Bitcast => expect(1, 1, "Bitcast")?,
+        Op::Broadcast { dims } => {
+            expect(1, 1, "Broadcast")?;
+            let src_r = graph.value_shape(node.operands[0]).rank();
+            let dst_r = graph.value_shape(node.results[0]).rank();
+            if dims.len() != src_r || dims.iter().any(|&d| d >= dst_r) {
+                return Err(format!("node {idx} invalid Broadcast dims {dims:?}"));
+            }
+        }
+        Op::Reshape => expect(1, 1, "Reshape")?,
+        Op::Transpose { perm } => {
+            expect(1, 1, "Transpose")?;
+            let src_r = graph.value_shape(node.operands[0]).rank();
+            if perm.len() != src_r || perm.iter().any(|&d| d >= src_r) {
+                return Err(format!("node {idx} invalid Transpose perm {perm:?}"));
+            }
+        }
+        Op::Slice { starts, limits, strides } => {
+            expect(1, 1, "Slice")?;
+            let src_r = graph.value_shape(node.operands[0]).rank();
+            if starts.len() != src_r || limits.len() != src_r || strides.len() != src_r {
+                return Err(format!("node {idx} Slice bounds length does not match rank {src_r}"));
+            }
+        }
+        Op::Concatenate { dim } => {
+            if ops == 0 || rets != 1 {
+                return Err(format!("node {idx} Concatenate expects >=1 ops and 1 ret"));
+            }
+            let dst_r = graph.value_shape(node.results[0]).rank();
+            if *dim >= dst_r {
+                return Err(format!("node {idx} Concatenate dim {dim} out of range for rank {dst_r}"));
+            }
+        }
+        Op::Dot(_) => expect(2, 1, "Dot")?,
+        Op::Reduce { dims, .. } => {
+            expect(1, 1, "Reduce")?;
+            let src_r = graph.value_shape(node.operands[0]).rank();
+            if dims.iter().any(|&d| d >= src_r) {
+                return Err(format!("node {idx} Reduce dims {dims:?} out of range for rank {src_r}"));
+            }
+        }
+        Op::Composite { .. } | Op::Opaque { .. } => {}
+    }
+    Ok(())
+}
+
+/// Exact IEEE-754 round-to-nearest-even from `f32` to `bf16` (stored back as exact `f32`).
+fn round_f32_to_bf16_rne(x: f32) -> f32 {
+    let bits = x.to_bits();
+    if (bits & 0x7f80_0000) == 0x7f80_0000 {
+        // Inf stays Inf; quieten NaN payload in top 16 bits.
+        let mant = bits & 0x007f_ffff;
+        let out = if mant == 0 { bits & 0xffff_0000 } else { (bits & 0xffff_0000) | 0x0040_0000 };
+        return f32::from_bits(out);
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+    f32::from_bits(rounded)
+}
 #[derive(Debug)]
 pub struct GraphIndex {
     /// For each [`ValueId`], the `(NodeId, result_slot)` that defines it.
@@ -349,7 +475,7 @@ impl GraphIndex {
             }
             for &op in &node.operands {
                 let u = &mut users[op.0 as usize];
-                if !u.contains(&node.id) {
+                if u.last() != Some(&node.id) {
                     u.push(node.id);
                 }
             }
@@ -407,33 +533,47 @@ impl GraphIndex {
         false
     }
 
-    /// Unwraps trivial same-value layout wrappers (single-element broadcast, identity reshape)
-    /// when inspecting a scalar constant.
+    /// Iteratively unwraps trivial same-value layout wrappers (`Broadcast`, `Reshape`) and
+    /// semantics-preserving or exact-rounded `Convert` steps when inspecting a scalar constant.
+    ///
+    /// Never strips narrowing conversions without applying their exact IEEE rounding (e.g.
+    /// `f32 -> bf16` uses exact round-to-nearest-even; unsupported narrowings return `None`).
     pub fn scalar_const(&self, graph: &Graph, mut v: ValueId) -> Option<ScalarConst> {
-        for _ in 0..8 {
+        let mut casts: Vec<Dtype> = Vec::new();
+        let mut base: Option<ScalarConst> = None;
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        while seen.insert(v) {
             let (nid, _) = self.producer_of(v)?;
             let node = graph.node(nid);
             match &node.op {
-                Op::Constant(c) => return Some(*c),
+                Op::Constant(c) => {
+                    base = Some(*c);
+                    break;
+                }
                 Op::Broadcast { .. } | Op::Reshape => {
                     v = *node.operands.first()?;
                 }
                 Op::Convert => {
-                    let inner = self.scalar_const(graph, *node.operands.first()?)?;
-                    let target = graph.value_shape(v).dtype;
-                    return match target {
-                        Dtype::F32 | Self::BF16_OR_F16_MARKER => inner.as_f32_bits().map(ScalarConst::F32),
-                        Dtype::F64 => inner.as_f64().map(|x| ScalarConst::F64(x.to_bits())),
-                        _ => None,
-                    };
+                    casts.push(graph.value_shape(v).dtype);
+                    v = *node.operands.first()?;
                 }
                 _ => return None,
             }
         }
-        None
+        let mut val = base?;
+        for dst in casts.into_iter().rev() {
+            val = match dst {
+                Dtype::F32 => ScalarConst::F32(val.as_f32_bits()?),
+                Dtype::F64 => ScalarConst::F64(val.as_f64()?.to_bits()),
+                Dtype::Bf16 => {
+                    let f = f32::from_bits(val.as_f32_bits()?);
+                    ScalarConst::F32(round_f32_to_bf16_rne(f).to_bits())
+                }
+                _ => return None,
+            };
+        }
+        Some(val)
     }
-
-    const BF16_OR_F16_MARKER: Dtype = Dtype::Bf16;
 }
 
 /// Optional view adaptation between a graph value's shape and a composite slot's expected rank.

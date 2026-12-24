@@ -11,14 +11,14 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
-    Rounds, Sinks, decode_runs_on_forward, derive_attention_plan, derive_prefill_resources,
+    Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{NvidiaIsaFamily, isa_family_for};
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
@@ -293,11 +293,7 @@ fn attention_shape(
         AttentionLayout::Bhsd => 3,
         AttentionLayout::Bshd => 4,
     };
-    let terms = match bias {
-        None => 0,
-        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
-        Some(BiasForm::Separable) => 2,
-    };
+    let terms = bias_terms(bias);
     let (bias_at, count) = operand_layout(surface, direction, (terms, bias == Some(BiasForm::Band)));
     if operands.len() != count {
         return Err(format!("rime.attention takes {count} operands as its attributes state, got {}", operands.len()));
@@ -399,6 +395,15 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
 fn prologue_operands(surface: &AttentionSurface) -> usize {
     let prologue = surface.query_prologue.map_or(0, |prologue| usize::from(prologue.norm_eps.is_some()) + 2 * usize::from(prologue.rope.is_some()));
     prologue + surface.rope_pullback.map_or(0, |back| 2 * (usize::from(back.query) + usize::from(back.key)))
+}
+
+/// The operands of a bias's terms, which a band's origins follow.
+const fn bias_terms(bias: Option<BiasForm>) -> usize {
+    match bias {
+        None => 0,
+        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
+        Some(BiasForm::Separable) => 2,
+    }
 }
 
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
@@ -1640,8 +1645,15 @@ fn build_family_plan(
                 } else {
                     1u32
                 };
+                // The tiles take the heads as wide as whole steps of the products (`checked_tile_cols`), as the
+                // planner's own tiles do; the spec keeps the heads' widths, its loads filling the columns past them.
+                let (Some(tile_head), Some(tile_value)) =
+                    (checked_tile_cols(dtype, head_dim), checked_tile_cols(dtype, value_dim))
+                else {
+                    return Ok(Err(format!("rime.attention heads {head_dim} and {value_dim} past u32 as whole tiles")));
+                };
                 let sw = req_swizzle
-                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, head_dim));
+                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, tile_head));
                 if req_block_q > 0 && req_block_kv > 0 && req_stages > 0 {
                     (req_block_q, req_block_kv, req_stages, sw)
                 } else {
@@ -1679,8 +1691,8 @@ fn build_family_plan(
                             for &bkv in bkv_cands {
                                 if !bq.is_multiple_of(cta_div)
                                     || !bkv.is_multiple_of(cta_div)
-                                    || !head_dim.is_multiple_of(cta_div)
-                                    || !value_dim.is_multiple_of(cta_div)
+                                    || !tile_head.is_multiple_of(cta_div)
+                                    || !tile_value.is_multiple_of(cta_div)
                                 {
                                     continue;
                                 }
@@ -1691,8 +1703,8 @@ fn build_family_plan(
                                     dtype,
                                     local_q,
                                     bkv,
-                                    head_dim,
-                                    value_dim,
+                                    tile_head,
+                                    tile_value,
                                     uses_cta_group_2,
                                 )
                                 .is_err()
@@ -1701,7 +1713,7 @@ fn build_family_plan(
                                 }
                                 // A delta of the output runs a kernel of its own (`output_delta_resources`).
                                 let resources = if is_bwd && surface.delta && !surface.delta_products {
-                                    output_delta_resources(facts.family, dtype, bq, bkv, value_dim)
+                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value)
                                 } else {
                                     derive_prefill_resources(PrefillTileConfig {
                                         family: facts.family,
@@ -1709,8 +1721,8 @@ fn build_family_plan(
                                         dtype,
                                         block_q: bq,
                                         block_kv: bkv,
-                                        head_dim,
-                                        value_dim,
+                                        head_dim: tile_head,
+                                        value_dim: tile_value,
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
@@ -1995,14 +2007,25 @@ fn build_family_plan(
     Ok(Ok(plan))
 }
 
-/// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward: where tensor
-/// cores take its queries' type (`decode_runs_on_forward`, as `derive_attention_plan` routes it); the vector kernels take
-/// the rest.
+/// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward, as
+/// `derive_attention_plan` routes it (`decode_runs_on_forward`): where tensor cores take its queries' type and heads and a
+/// tile of the forward fits the target. The vector kernels take the rest. A call the forward's reading refuses stays with
+/// it where tensor cores take its type and heads (`tensor_cores_take_decode`), so that it names what it does not take.
 pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
-    let decode = matches!(
-        req.composite_name.as_str(),
-        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
-    );
+    let direct = match req.composite_name.as_str() {
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT => true,
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV => false,
+        _ => return false,
+    };
+    let call = check_plan_target(req).ok().and_then(|target_sm| {
+        let mut attrs = AttrMap::build(&req.composite_name, &req.attrs).ok()?;
+        let uses_pdl = attrs.take_bool("uses_pdl", false).ok()?;
+        decode_forward_call(req, target_sm, &mut attrs, (direct, uses_pdl)).ok()?.ok()
+    });
+    if let Some(call) = call {
+        let ratio = call.plan_req.num_q_heads / call.plan_req.num_kv_heads;
+        return decode_runs_on_forward(call.plan_req, call.facts, ratio);
+    }
     let head = |at: usize| req.operands.get(at).and_then(|t| t.dims.get(3)).and_then(|&d| u32::try_from(d).ok());
     // Values in the keys are their leading columns, no wider than the keys.
     let values_in_key = req.attrs.iter().any(|(key, value)| key == "values" && matches!(value, AttrValue::Str(s) if s == "key"));
@@ -2014,14 +2037,16 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     ) else {
         return false;
     };
-    decode && decode_runs_on_forward(family, dtype, head_dim, value_dim)
+    tensor_cores_take_decode(family, dtype, head_dim, value_dim)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
 /// cache's keys (a pool of pages `[P, page, Hkv, D]` or head-major `[Hkv, P, page, D]` with `page_size` and
 /// `kv_head_major_pages`, else rows `[R, S, Hkv, D]`, `sources` choosing them), its values unless `values` is `"key"`
 /// (`value_dim` of the keys' columns), the spans (`spans`, `runs`, `ids`, `bits`), `kv_lens` (`i32 [B]`), the table or
-/// sources and, direct, the sinks (`sinks`) and the carried state (`initial`), as `rime.attention` takes them;
+/// sources, the bias (`bias`: its terms, a band's `[B|1, Hq|1, T|1, width]` beside its origins `i32 [B|1, T]`) and,
+/// direct, the sinks (`sinks`: `"head"` `[Hq]`, `"query"` `[B, T, Hq]`) and the carried state (`initial`), as
+/// `rime.attention` takes them;
 /// `requested_splits` on a split (`0` derives them), `requested_block_kv`, the scale, cap, mask, `accurate` and
 /// `uses_pdl`. Direct, the output in the queries' type `[B, T, Hq, Dv]` and the LSE `[B, Hq, T]`; split, partials
 /// `[B * Hq, T, splits, Dv]` and their LSEs `[B * Hq, T, splits]`, which `rime.attention_decode_merge` folds with the
@@ -2032,6 +2057,62 @@ fn decode_on_forward(
     attrs: &mut AttrMap<'_>,
     (direct, uses_pdl): (bool, bool),
 ) -> Result<Result<Stage4FamilyPlan, String>, XlaError> {
+    let name = req.composite_name.as_str();
+    let call = match decode_forward_call(req, target_sm, attrs, (direct, uses_pdl))? {
+        Ok(call) => call,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let DecodeForwardCall { plan_req, facts, surface, mask, softcap, scale_log2e_bits, softcap_val_bits } = call;
+    let plan = match derive_attention_plan(plan_req, facts) {
+        Ok(plan) if plan.uses_tensor_core => plan,
+        Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
+        Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
+    };
+    Ok(Ok(Stage4FamilyPlan::Attention {
+        target_sm,
+        direction: AttentionDirection::Forward,
+        dtype: plan_req.dtype,
+        block_q: plan.block_q,
+        block_kv: plan.block_kv,
+        head_dim: plan_req.head_dim,
+        value_dim: plan_req.value_dim,
+        surface,
+        stages: plan.stages,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: plan_req.uses_pdl,
+        mask,
+        softcap,
+        gqa_ratio: plan.gqa_ratio,
+        swizzle: plan.swizzle,
+        scale_log2e_bits,
+        softcap_val_bits,
+        fill_bits: None,
+        kv_splits: plan.kv_splits,
+        packed_heads: plan.gqa_group_tile,
+    }))
+}
+
+/// A decode composite's call on the prefill forward (`decode_forward_call`): its plan's request and target, and what its
+/// kernel takes beside them.
+struct DecodeForwardCall {
+    plan_req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    surface: AttentionSurface,
+    mask: AttentionMask,
+    softcap: bool,
+    scale_log2e_bits: u32,
+    softcap_val_bits: Option<u32>,
+}
+
+/// Reads a decode composite as the prefill forward's call (`decode_on_forward`), its attributes taken from `attrs`.
+fn decode_forward_call(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    attrs: &mut AttrMap<'_>,
+    (direct, uses_pdl): (bool, bool),
+) -> Result<Result<DecodeForwardCall, String>, XlaError> {
     let name = req.composite_name.as_str();
     let Some(dtype) = req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)) else {
         return Ok(Err(format!("unsupported operand 0 dtype for {name}")));
@@ -2081,8 +2162,8 @@ fn decode_on_forward(
         (true, None) => surface.sinks = Some(Sinks::Head),
         (true, Some(_)) => return Ok(Err(format!("{name} takes has_sinks or sinks, not both"))),
     }
-    if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
-        return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
+    if fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
+        return Ok(Err(format!("{name} takes no fill, dropout or scales, head-major pages without a page size, or sources with pages")));
     }
     if !direct && (surface.starts_with_state() || surface.gate.is_some()) {
         return Ok(Err(format!("{name}: a split call's sinks, carried state and gate go to its merge")));
@@ -2135,6 +2216,7 @@ fn decode_on_forward(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
+    let capacity = seq_kv;
     let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
     // head's.
@@ -2152,6 +2234,21 @@ fn decode_on_forward(
         ..prologue
     });
     let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), gate, query_prologue, ..surface };
+    // The bias's terms and a band's origins, after the table or sources and a cache's scales, as `rime.attention` takes
+    // them: of the batch rows, query heads and queries, and the keys a row's cache holds.
+    let terms = bias_terms(bias);
+    let (bias_at, _) = operand_layout(&surface, AttentionDirection::Forward, (terms, bias == Some(BiasForm::Band)));
+    let bias = match bias {
+        None => None,
+        Some(_) if req.operands.len() < bias_at + terms + usize::from(bias == Some(BiasForm::Band)) => {
+            return Ok(Err(format!("{name} takes its bias's operands after the table or sources")));
+        }
+        Some(form) => match bias_of(form, &req.operands[bias_at..], (batch, heads, seq_q, capacity)) {
+            Ok(bias) => Some(bias),
+            Err(reason) => return Ok(Err(format!("{name}: {reason}"))),
+        },
+    };
+    let surface = AttentionSurface { bias, ..surface };
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
         Ok(f) => f,
         Err(reason) => return Ok(Err(reason)),
@@ -2185,35 +2282,7 @@ fn decode_on_forward(
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    let plan = match derive_attention_plan(plan_req, facts) {
-        Ok(plan) if plan.uses_tensor_core => plan,
-        Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
-        Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
-    };
-    Ok(Ok(Stage4FamilyPlan::Attention {
-        target_sm,
-        direction: AttentionDirection::Forward,
-        dtype,
-        block_q: plan.block_q,
-        block_kv: plan.block_kv,
-        head_dim,
-        value_dim,
-        surface,
-        stages: plan.stages,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_cta_group_2: false,
-        uses_pdl: plan_req.uses_pdl,
-        mask,
-        softcap,
-        gqa_ratio: plan.gqa_ratio,
-        swizzle: plan.swizzle,
-        scale_log2e_bits,
-        softcap_val_bits,
-        fill_bits: None,
-        kv_splits: plan.kv_splits,
-        packed_heads: plan.gqa_group_tile,
-    }))
+    Ok(Ok(DecodeForwardCall { plan_req, facts, surface, mask, softcap, scale_log2e_bits, softcap_val_bits }))
 }
 
 /// Plans one Stage 4 `reduction` / `attention` / `recurrence` `stablehlo.composite` request.
@@ -3145,6 +3214,50 @@ mod tests {
         .unwrap();
         assert_eq!(b300_2cta_compiled.launches[0].cluster_dims, [2, 1, 1]);
         assert!(b300_2cta_compiled.launches[0].shared_memory_bytes <= 131_072);
+
+        // Heads 88 wide, two CTAs a cluster, the tiles left to the picker: tiles of 96 columns, whose loads fill the 8 past
+        // each head, each CTA's half of the values' 48 a swizzled row. The picker sizes the tiles, not the heads.
+        let b300 = target(10, 3, true, 232_448, 8);
+        let d88 = |laid: bool| -> (Vec<TensorDesc>, Vec<TensorDesc>) {
+            let rows = |width: u64, dtype: Dtype| tensor(dtype, &[2, 512, width], laid);
+            (
+                vec![rows(88, Dtype::Bf16), rows(88, Dtype::Bf16), rows(88, Dtype::Bf16)],
+                vec![rows(88, Dtype::F32), tensor(Dtype::F32, &[2, 512], laid), tensor(Dtype::F32, &[2, 512], laid)],
+            )
+        };
+        let (operands, results) = d88(false);
+        let d88_req = RegionPlanRequest {
+            target: b300,
+            operands,
+            results,
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.10660035817780521)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+                ("uses_cta_group_2".into(), AttrValue::Bool(true)),
+            ],
+            ..b300_2cta_req
+        };
+        let d88_plan = match plan_region(&d88_req).unwrap() {
+            PlanOutcome::Accepted(plan) => plan,
+            PlanOutcome::Declined(reason) => panic!("a 2-CTA forward of heads 88 wide declined: {reason}"),
+        };
+        let Stage4FamilyPlan::Attention { head_dim: 88, value_dim: 88, .. } = Stage4FamilyPlan::decode(&d88_plan.backend_config).unwrap() else {
+            panic!("expected an attention plan of heads 88 wide");
+        };
+        let (operands, results) = d88(true);
+        let d88_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: d88_plan.backend_config,
+            target: b300,
+            operands,
+            results,
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(d88_compiled.launches[0].cluster_dims, [2, 1, 1]);
     }
 
     #[test]

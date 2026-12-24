@@ -1098,8 +1098,53 @@ mod tests {
         assert_eq!(compiled.grid_dims, [1, 1, 4 * small]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
 
+        // A split over a band of 64 keys from each query's origin (`i32 [B, T]`, a query's cache slot), each head's
+        // terms, after the cache's lengths; the merge then takes each query's own sinks `[B, T, Hq]`.
+        let band = RegionPlanRequest {
+            operands: [
+                make_req(b300_small, small.into(), 0.125).operands,
+                vec![tensor(Dtype::F32, &[1, 16, 1, 64], false), tensor(Dtype::S32, &[1, 1], false)],
+            ]
+            .concat(),
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("bias".into(), AttrValue::Str("band".into())),
+            ],
+            ..make_req(b300_small, small.into(), 0.125)
+        };
+        let PlanOutcome::Accepted(band_plan) = plan_region(&band).unwrap() else {
+            panic!("expected a band-biased split decode accepted");
+        };
+        let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
+        let band_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: band_plan.backend_config,
+            target: b300_small,
+            operands: band.operands.iter().map(laid).collect(),
+            results: band.results.iter().map(laid).collect(),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(band_compiled.launches.len(), 1);
+
         // The merge folds the partials with the rows' sinks and carried values.
         let sp = u64::from(small);
+        let query_sinks = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
+            composite_version: 1,
+            target: b300_small,
+            operands: vec![
+                tensor(Dtype::F32, &[16, 1, sp, 128], false),
+                tensor(Dtype::F32, &[16, 1, sp], false),
+                tensor(Dtype::F32, &[1, 1, 16], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[16, 1, 128], false), tensor(Dtype::F32, &[16, 1], false)],
+            attrs: vec![("sinks".into(), AttrValue::Str("query".into()))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&query_sinks).unwrap(), PlanOutcome::Accepted(_)), "a merge of each query's sinks");
         let merge_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
             composite_version: 1,
@@ -1125,7 +1170,6 @@ mod tests {
         };
         let decoded_merge = Stage4AttentionPlan::decode(&mplan.backend_config).unwrap();
         assert_eq!(decoded_merge.encode().unwrap(), mplan.backend_config);
-        let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
         let mcompiled = compile_kernel(&CompileKernelRequest {
             backend_config: mplan.backend_config,
             target: b300_small,
@@ -1336,6 +1380,63 @@ mod tests {
         assert_eq!(tc_compiled.launches.len(), 1);
         assert_eq!(tc_compiled.launches[0].grid_dims, [1, 2, 2]);
         assert!(tc_compiled.launches[0].use_pdl);
+
+        // MLA-wide heads (640 = 512 + 128 of rope, values 512) whose 8 packed queries leave no tile of keys room in 99 KiB
+        // (sm_86) decode on the vector kernels, as the planner routes them (`decode_runs_on_forward`), and on B300's forward.
+        let a10 = target(8, 6, false, 101_376, 72);
+        let mla_req = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 1, 8, 640], false),
+                tensor(Dtype::Bf16, &[1, 1024, 1, 640], false),
+                tensor(Dtype::Bf16, &[1, 1024, 1, 512], false),
+                tensor(Dtype::S32, &[1], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[1, 1, 8, 512], false), tensor(Dtype::F32, &[1, 8, 1], false)],
+            attrs: vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.0395))],
+            ..direct_req.clone()
+        };
+        for (target, vector) in [(a10, true), (b300, false)] {
+            let PlanOutcome::Accepted(plan) = plan_region(&RegionPlanRequest { target, ..mla_req.clone() }).unwrap() else {
+                panic!("expected the MLA-wide direct decode accepted on sm_{}{}", target.sm_major, target.sm_minor);
+            };
+            assert_eq!(Stage4AttentionPlan::decode(&plan.backend_config).is_ok(), vector, "sm_{}{}", target.sm_major, target.sm_minor);
+        }
+
+        // A direct decode over a band of 32 keys from each query's origin, of each batch row and head, with each query's own
+        // sinks after it, as a speculative verify's few queries take them.
+        let verify = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 3, 16, 128], false),
+                tensor(Dtype::Bf16, &[2, 1024, 2, 128], false),
+                tensor(Dtype::Bf16, &[2, 1024, 2, 128], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::F32, &[2, 16, 3, 32], false),
+                tensor(Dtype::S32, &[2, 3], false),
+                tensor(Dtype::F32, &[2, 3, 16], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[2, 3, 16, 128], false), tensor(Dtype::F32, &[2, 16, 3], false)],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("bias".into(), AttrValue::Str("band".into())),
+                ("sinks".into(), AttrValue::Str("query".into())),
+            ],
+            ..direct_req.clone()
+        };
+        let PlanOutcome::Accepted(verify_plan) = plan_region(&verify).unwrap() else {
+            panic!("expected a band-biased direct decode with each query's sinks accepted");
+        };
+        let verify_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: verify_plan.backend_config,
+            target: b300,
+            operands: verify.operands.iter().map(laid).collect(),
+            results: verify.results.iter().map(laid).collect(),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(verify_compiled.launches.len(), 1);
 
         // 2. A direct decode takes no `requested_splits` nor `seq_kv`; the vector kernels' `RXA4` blobs (of `f32`)
         //    keep their per-kind invariants.

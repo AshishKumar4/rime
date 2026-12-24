@@ -128,10 +128,10 @@ impl StepRing<'_> {
         body.push("add.u32 %r_ring_step, %r_ring_step, 1;".into());
     }
 
-    /// Loads step `%r_ring_step` into the stage just used, where there can be one.
-    fn emit_refill(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>) {
+    /// Loads step `%r_ring_step` into the stage just used, where there can be one (its labels tagged `tag`).
+    fn emit_refill(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, tag: &str) {
         if self.refills {
-            self.emit_load(body, copies, load, "NEXT");
+            self.emit_load(body, copies, load, &format!("NEXT{tag}"));
         } else if matches!(copies, Copies::CpAsync { .. }) {
             // Each step waits for all groups but the last ones, so each still adds one.
             body.push("cp.async.commit_group;".into());
@@ -357,12 +357,26 @@ pub(crate) fn emit_shared_ring(
     store: &dyn Fn(&mut Vec<String>),
 ) {
     ring.emit_prefill(body, copies, load);
-    body.push("L_K_LOOP:".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
+    emit_ring_walk(body, ring, copies, ("", ring.steps, exit), load, (step, store));
+}
+
+/// Emits the steps of a walk of a shared ring, its labels tagged `tag`, until `%r_kidx` reaches `end`, then leaves through
+/// `exit`: each waits for its stage, multiplies it (`step`), frees it, loads the step a ring ahead into it, writes what
+/// holds neither up (`store`) and moves on.
+fn emit_ring_walk(
+    body: &mut Vec<String>,
+    ring: StepRing<'_>,
+    copies: Copies<'_>,
+    (tag, end, exit): (&str, &str, &str),
+    load: EmitLoad<'_>,
+    (step, store): (&Emit<'_>, &Emit<'_>),
+) {
+    body.push(format!("L_K_LOOP{tag}:"));
+    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {end};"));
     body.push(format!("@%p_kdone bra {exit};"));
     ring.emit_stage(body, copies);
     match copies {
-        Copies::Tma { bar, .. } => emit_spin(body, "L_SPIN_LOADED", bar, "%r_par"),
+        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par"),
         Copies::CpAsync { tensor_cores } => {
             body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
             if tensor_cores {
@@ -378,10 +392,10 @@ pub(crate) fn emit_shared_ring(
         Copies::CpAsync { tensor_cores } => tensor_cores,
     };
     emit_slot_release(body, crosses);
-    ring.emit_refill(body, copies, load);
+    ring.emit_refill(body, copies, load, tag);
     store(body);
     ring.emit_next_step(body);
-    body.push("bra L_K_LOOP;".into());
+    body.push(format!("bra L_K_LOOP{tag};"));
 }
 
 /// What a walk of an [`emit_shared_ring_walks`] does: its step, as in [`emit_shared_ring`], and what it does once its
@@ -404,32 +418,11 @@ pub(crate) fn emit_shared_ring_walks(
     walks: &[Walk<'_>],
 ) {
     ring.emit_prefill(body, copies, load);
-    let crosses = match copies {
-        Copies::Tma { .. } => true,
-        Copies::CpAsync { tensor_cores } => tensor_cores,
-    };
     for (w, (step, done)) in walks.iter().enumerate() {
         body.push(format!("mul.lo.u32 %r_walk_end, {each}, {};", w + 1));
-        body.push(format!("L_K_LOOP_W{w}:"));
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_walk_end;".into());
-        body.push(format!("@%p_kdone bra L_WALKED_{w};"));
-        ring.emit_stage(body, copies);
-        match copies {
-            Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED_W{w}"), bar, "%r_par"),
-            Copies::CpAsync { tensor_cores } => {
-                body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
-                if tensor_cores {
-                    body.push("fence.proxy.async.shared::cta;".into());
-                }
-                body.push("bar.sync 0;".into());
-            }
-        }
-        step(body);
-        emit_slot_release(body, crosses);
-        ring.emit_load(body, copies, load, &format!("NEXT_W{w}"));
-        ring.emit_next_step(body);
-        body.push(format!("bra L_K_LOOP_W{w};"));
-        body.push(format!("L_WALKED_{w}:"));
+        let exit = format!("L_WALKED_{w}");
+        emit_ring_walk(body, ring, copies, (&format!("_W{w}"), "%r_walk_end", &exit), load, (*step, &|_: &mut Vec<String>| {}));
+        body.push(format!("{exit}:"));
         done(body);
     }
 }
@@ -553,7 +546,7 @@ pub(crate) fn emit_overlapped_ring(
     body.push("fence.proxy.async.shared::cta;".into());
     body.push("xor.b32 %r_turn, %r_turn, 1;".into());
     body.push("L_STAGE_READ:".into());
-    ring.emit_refill(body, copies, load);
+    ring.emit_refill(body, copies, load, "");
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());

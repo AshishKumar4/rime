@@ -135,14 +135,17 @@ pub fn rewrite_graph_admitted_with(
     options: &RewriteOptions,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
-    let sm = target
-        .to_target_sm()
-        .filter(|sm| {
-            driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
-        })
-        .ok_or_else(|| XlaError::Wire(format!("unsupported CUDA target {target:?}")))?;
-    let facts = device_facts(sm, target.smem_per_block_optin, target.sm_count)
-        .map_err(XlaError::Verification)?;
+    graph.validate().map_err(XlaError::Wire)?;
+    // Unsupported CUDA SMs (e.g. sm_75, base sm_90) or drivers below a target's minimum PTX ISA
+    // cleanly emit zero rewrites rather than turning plain XLA computations into errors.
+    let Some(sm) = target.to_target_sm().filter(|sm| {
+        driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
+    }) else {
+        return Ok(RewritePlan { replacements: Vec::new() });
+    };
+    let Ok(facts) = device_facts(sm, target.smem_per_block_optin, target.sm_count) else {
+        return Ok(RewritePlan { replacements: Vec::new() });
+    };
     Ok(rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
         plan_replacement(target, rep).is_some_and(|plan| also(rep, &plan))
     }))
@@ -276,7 +279,9 @@ impl GraphRewriteRequest {
             outputs.push(ValueId(vid));
         }
         r.finish()?;
-        Ok(Self { target, options, graph: Graph { values, nodes, outputs } })
+        let graph = Graph { values, nodes, outputs };
+        graph.validate().map_err(XlaError::Wire)?;
+        Ok(Self { target, options, graph })
     }
 }
 
@@ -576,6 +581,10 @@ fn encode_op(w: &mut WireWriter, op: &Op) -> Result<(), XlaError> {
             w.write_u8(18);
             w.write_str(opcode)?;
         }
+        Op::Iota { dim } => {
+            w.write_u8(19);
+            w.write_u32(u32::try_from(*dim).map_err(|_| XlaError::Wire("iota dim overflow".into()))?);
+        }
     }
     Ok(())
 }
@@ -634,6 +643,7 @@ fn decode_op(r: &mut WireReader<'_>) -> Result<Op, XlaError> {
             Op::Composite { name, version, attrs }
         }
         18 => Op::Opaque { opcode: r.read_str("opaque opcode")? },
+        19 => Op::Iota { dim: r.read_u32()? as usize },
         tag => return Err(XlaError::Wire(format!("unknown Op tag {tag}"))),
     })
 }
@@ -714,8 +724,11 @@ fn decode_reduce_kind(tag: u8) -> Result<ReduceKind, XlaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(miri))]
     use crate::compile::compile_kernel;
-    use crate::wire::{ArchSuffix, CompileKernelRequest};
+    use crate::wire::ArchSuffix;
+    #[cfg(not(miri))]
+    use crate::wire::CompileKernelRequest;
 
     fn sm103_target() -> DeviceTarget {
         DeviceTarget {
@@ -731,6 +744,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wire_roundtrip_and_ssa_validation() {
+        let target = sm103_target();
+        let mut g = Graph::default();
+        let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 32])]);
+        let (_, idx) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(FusionDtype::S32, [16])]);
+        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![a[0]], vec![Shape::new(FusionDtype::Bf16, [16, 32])]);
+        g.outputs = vec![neg[0], idx[0]];
+
+        let req = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: g };
+        let req_bytes = req.encode().expect("encode RXGW");
+        let req_rt = GraphRewriteRequest::decode(&req_bytes).expect("decode RXGW");
+        assert_eq!(req_rt.graph.nodes.len(), 3);
+        assert_eq!(req_rt.graph.outputs.len(), 2);
+
+        let resp = GraphRewriteResponse { plan: RewritePlan { replacements: Vec::new() } };
+        let resp_bytes = resp.encode().expect("encode RXGR");
+        let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
+        assert!(resp_rt.plan.replacements.is_empty());
+
+        let mut bad_g = Graph::default();
+        let (_, p) = bad_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4])]);
+        bad_g.nodes.push(Node {
+            id: NodeId(1),
+            op: Op::Convert,
+            operands: vec![ValueId(1)],
+            results: vec![ValueId(1)],
+        });
+        bad_g.values.push(Shape::new(FusionDtype::F32, [4]));
+        bad_g.outputs = vec![p[0]];
+        let bad_bytes = GraphRewriteRequest {
+            target,
+            options: RewriteOptions::default(),
+            graph: bad_g,
+        }
+        .encode()
+        .expect("encode cyclic RXGW");
+        assert!(GraphRewriteRequest::decode(&bad_bytes).is_err());
+
+        // Unsupported SM (sm_75) and below-minimum driver PTX ceiling (sm_103a with PTX 8.4)
+        // must cleanly return an empty RewritePlan (zero rewrites, no error).
+        let sm75 = DeviceTarget { sm_major: 7, sm_minor: 5, arch_suffix: ArchSuffix::Base, ..target };
+        let old_drv = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 4, ..target };
+        for unavailable in [sm75, old_drv] {
+            let resp = rewrite_computation(&GraphRewriteRequest {
+                target: unavailable,
+                options: RewriteOptions::default(),
+                graph: req_rt.graph.clone(),
+            })
+            .expect("unavailable target cleanly returns empty plan");
+            assert!(resp.plan.replacements.is_empty());
+        }
+    }
+
+    #[cfg(not(miri))]
     #[test]
     fn wire_roundtrip_and_end_to_end_plan_plus_compile_to_ptx() {
         // Build a graph with a StatsOnly-RMSNorm-prologued + bias-SiLU-epilogued GEMM and a packed SwiGLU.
@@ -875,6 +943,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn rewrite_graph_admitted_skips_declined_composites_without_refusal() {
         let target = sm103_target();
@@ -952,5 +1021,120 @@ mod tests {
         .unwrap();
         assert!(saw_plan.get(), "caller predicate receives the exact RegionPlanResponse");
         assert!(filtered.replacements.is_empty());
+
+        // Verify RXGW decode rejects SSA cycles / arity mismatches cleanly.
+        let mut bad_g = Graph::default();
+        let (_, p) = bad_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4])]);
+        bad_g.nodes.push(Node {
+            id: NodeId(1),
+            op: Op::Convert,
+            operands: vec![ValueId(1)], // self-cycle
+            results: vec![ValueId(1)],
+        });
+        bad_g.values.push(Shape::new(FusionDtype::F32, [4]));
+        bad_g.outputs = vec![p[0]];
+        let bad_bytes = GraphRewriteRequest {
+            target,
+            options: RewriteOptions::default(),
+            graph: bad_g,
+        }
+        .encode()
+        .unwrap();
+        assert!(GraphRewriteRequest::decode(&bad_bytes).is_err());
+
+        // Verify existing plain `rime.gemm` composite absorbs surrounding bias+SiLU into `hook=`
+        // and passes real `plan_region` + `compile_kernel` -> PTX.
+        let mut cg = Graph::default();
+        let (_, ca) = cg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, cb) = cg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+        let (_, cbias) = cg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, cgemm) = cg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("epilogue".into(), AttrVal::Str("plain".into())),
+                ],
+            },
+            vec![ca[0], cb[0]],
+            vec![Shape::new(FusionDtype::F32, [128, 256])],
+        );
+        let (_, cb_b) = cg.push_node(Op::Broadcast { dims: vec![1] }, vec![cbias[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, cb_f) = cg.push_node(Op::Convert, vec![cb_b[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, cadd) = cg.push_node(Op::Binary(BinaryOp::Add), vec![cgemm[0], cb_f[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, csilu) = cg.push_node(Op::Unary(UnaryOp::Silu), vec![cadd[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, cout) = cg.push_node(Op::Convert, vec![csilu[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        cg.outputs = vec![cout[0]];
+        let cplan = rewrite_graph_admitted(&cg, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(cplan.replacements.len(), 1);
+        assert!(cplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(plan_replacement(target, &cplan.replacements[0]).is_some());
+
+        // Row 20026: `rime.mhc_collapsed_norm(backward=true)` + reshaped residual cotangent add
+        // fuses into one hooked `rime.mhc_collapsed_norm`, plans cleanly, and compiles to PTX.
+        let mut mg = Graph::default();
+        let (_, mst) = mg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 512])]);
+        let (_, mpre) = mg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32, 2])]);
+        let (_, mdy) = mg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, mmsq) = mg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [32])]);
+        let (_, mw) = mg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, mdres) = mg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        let (_, mbwd) = mg.push_node(
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![mst[0], mpre[0], mdy[0], mmsq[0], mw[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [32, 512]),
+                Shape::new(FusionDtype::F32, [32, 2]),
+                Shape::new(FusionDtype::F32, [32, 256]),
+            ],
+        );
+        let (_, mdst4) = mg.push_node(Op::Reshape, vec![mbwd[0]], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        let (_, msum) = mg.push_node(Op::Binary(BinaryOp::Add), vec![mdst4[0], mdres[0]], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        mg.outputs = vec![msum[0], mbwd[1], mbwd[2]];
+        let mplan = rewrite_graph_admitted(&mg, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(mplan.replacements.len(), 1);
+        let mrep = &mplan.replacements[0];
+        assert_eq!(mrep.composite_name, "rime.mhc_collapsed_norm");
+        assert!(mrep.attrs.iter().any(|(k, v)| k == "hook_outs" && v == &AttrVal::Str("parted".into())));
+        let m_plan_resp = plan_replacement(target, mrep).expect("hooked mhc_collapsed_norm must plan");
+        #[cfg(not(miri))]
+        {
+            let creq = CompileKernelRequest {
+                target,
+                backend_config: m_plan_resp.backend_config,
+                operands: mrep
+                    .operands
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                results: mrep
+                    .results
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = compile_kernel(&creq).expect("hooked mhc_collapsed_norm must emit PTX");
+            assert_eq!(compiled.launches.len(), 1);
+        }
     }
 }

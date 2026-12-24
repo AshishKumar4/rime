@@ -1,22 +1,26 @@
-//! Post-op cotangent hook fusion for `rime.row_norm_bwd` composites.
+//! Post-op cotangent hook fusion for `rime.row_norm_bwd` and `rime.mhc_collapsed_norm`
+//! (`backward=true`) composites.
 //!
 //! Replaces Python `src/dew/algebra/hooked.py`: absorbs fusible elementwise consumers of a
-//! `rime.row_norm_bwd` composite's first output (`dx`, e.g. residual cotangent sum `dx + d_res`,
-//! casts, broadcasts, multiple escaping outputs) directly into the composite's `hook=` attribute,
-//! eliminating the extra memory round-trip of `dx`.
+//! `rime.row_norm_bwd` (`dx`) or `rime.mhc_collapsed_norm` (`dstreams`) primary output (e.g.
+//! residual cotangent sum `dx + d_res` / `dstreams + d_res`, casts, broadcasts, multiple escaping
+//! outputs) directly into the composite's `hook=` attribute, eliminating the extra memory
+//! round-trip.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::hooked::validate_row_program;
 
 use crate::RewriteOptions;
-use crate::hook_build::{TileGrid, compile_hook_subgraph};
+use crate::hook_build::{
+    TileGrid, collect_forward_elementwise_region, collect_forward_elementwise_region_matching,
+    compile_hook_subgraph, compile_parted_hook_subgraph,
+};
 use crate::ir::{AttrVal, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId};
 
-const MAX_ROW_HOOK_NODES: usize = 24;
-
-/// Absorbs fusible elementwise consumers of `rime.row_norm_bwd` primary outputs (`dx`) into `hook=`.
+/// Absorbs fusible elementwise consumers of `rime.row_norm_bwd` (`dx`) and
+/// `rime.mhc_collapsed_norm` (`backward=true`, `dstreams`) primary outputs into `hook=`.
 pub fn fuse_row_hooks(
     graph: &Graph,
     index: &GraphIndex,
@@ -30,24 +34,36 @@ pub fn fuse_row_hooks(
         if claimed.contains(&node.id) {
             continue;
         }
-        let Op::Composite { name, attrs, .. } = &node.op else {
+        let Op::Composite { name, version: 1, attrs } = &node.op else {
             continue;
         };
-        if name != "rime.row_norm_bwd" {
-            continue;
-        }
         // Skip if already hooked.
-        if attrs.iter().any(|(k, _)| k == "hook") {
+        if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
             continue;
         }
-        let Some(&dx_val) = node.results.first() else {
+        let Some(&primary_val) = node.results.first() else {
             continue;
         };
-        let Some(grid) = TileGrid::from_shape(graph.value_shape(dx_val)) else {
+        let Some(grid) = TileGrid::from_shape(graph.value_shape(primary_val)) else {
             continue;
         };
-        let Some(rep) = try_hook_row_norm_bwd(graph, index, target, claimed, node.id, attrs, dx_val, &grid)
-        else {
+        let rep = match name.as_str() {
+            "rime.row_norm_bwd" => {
+                try_hook_row_norm_bwd(graph, index, target, claimed, node.id, attrs, primary_val, &grid)
+            }
+            "rime.mhc_collapsed_norm" => try_hook_mhc_collapsed_bwd(
+                graph,
+                index,
+                target,
+                claimed,
+                node.id,
+                attrs,
+                primary_val,
+                &grid,
+            ),
+            _ => None,
+        };
+        let Some(rep) = rep else {
             continue;
         };
         if !admit(&rep) {
@@ -62,6 +78,130 @@ pub fn fuse_row_hooks(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_hook_mhc_collapsed_bwd(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+    dstreams_val: ValueId,
+    parted_grid: &TileGrid,
+) -> Option<Replacement> {
+    let is_backward = orig_attrs
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            ("backward", AttrVal::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if !is_backward {
+        return None;
+    }
+    let streams = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("streams", AttrVal::I64(s)) if *s >= 1 => u32::try_from(*s).ok(),
+        _ => None,
+    })?;
+    if !parted_grid.cols.is_multiple_of(u64::from(streams)) {
+        return None;
+    }
+
+    let region = collect_forward_elementwise_region_matching(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        dstreams_val,
+        |sh| parted_grid.matches_parted_grid(sh, streams),
+        |op| op.is_elementwise() || matches!(op, Op::Reshape),
+        true,
+    )?;
+
+    // Do not rewrite if the only captured nodes are pure reshapes (no arithmetic absorbed).
+    if !region
+        .nodes
+        .iter()
+        .any(|&nid| graph.node(nid).op.is_elementwise())
+    {
+        return None;
+    }
+
+    // `rows/pointwise.rs:1208` already rounds each stream lane to `io_dtype` before the hook.
+    let compiled = compile_parted_hook_subgraph(
+        graph,
+        index,
+        parted_grid,
+        streams,
+        dstreams_val,
+        &region.nodes,
+        &region.outputs,
+    )?;
+    let streams_u8 = u8::try_from(streams).ok()?;
+    if validate_row_program(&compiled.program, streams_u8, target).is_err() {
+        return None;
+    }
+
+    let anchor_node = graph.node(anchor_id);
+    let mut operands: Vec<SlotShape> = anchor_node
+        .operands
+        .iter()
+        .map(|&v| {
+            let sh = graph.value_shape(v);
+            SlotShape::bound(v, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    operands.extend(compiled.sides.iter().cloned());
+
+    // Hooked `rime.mhc_collapsed_norm` backward ABI (`rows/pointwise.rs:730-757`):
+    // omits unhooked `p_dstreams` (slot 0) and emits `[dpre, (dw_partials), hook_outs...]`.
+    let mut results: Vec<SlotShape> = anchor_node
+        .results
+        .iter()
+        .skip(1)
+        .map(|&orig_r| {
+            let sh = graph.value_shape(orig_r);
+            SlotShape::bound(orig_r, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    results.extend(compiled.outputs.iter().cloned());
+
+    let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
+    let mut attrs = orig_attrs.to_vec();
+    attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
+    attrs.push(("hook_outs".to_owned(), AttrVal::Str(hook_outs)));
+
+    let mut replaced_nodes = vec![anchor_id];
+    replaced_nodes.extend(&region.nodes);
+
+    let mut eliminated_bytes = 0u64;
+    if !index.escapes(dstreams_val, &region.region_set) {
+        eliminated_bytes += graph.value_shape(dstreams_val).byte_size().unwrap_or(0);
+    }
+    for &nid in &region.nodes {
+        let node = graph.node(nid);
+        if matches!(node.op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_)) {
+            continue;
+        }
+        let r = node.results[0];
+        if !index.escapes(r, &region.region_set) {
+            eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
+        }
+    }
+    let bw = crate::dram_bytes_per_sec(target);
+    let estimated_saved_seconds = (2.0 * eliminated_bytes as f64) / bw;
+
+    Some(Replacement {
+        anchor: anchor_id,
+        replaced_nodes,
+        composite_name: "rime.mhc_collapsed_norm".to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_hook_row_norm_bwd(
     graph: &Graph,
     index: &GraphIndex,
@@ -72,74 +212,27 @@ fn try_hook_row_norm_bwd(
     dx_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
-    let mut region_nodes: Vec<NodeId> = Vec::new();
-    let mut region_set: HashSet<NodeId> = HashSet::new();
-    region_set.insert(anchor_id);
+    let region = collect_forward_elementwise_region(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        dx_val,
+        grid,
+        |op| op.is_elementwise(),
+        false,
+    )?;
 
-    let mut frontier: VecDeque<NodeId> = VecDeque::new();
-    for &u in index.users_of(dx_val) {
-        frontier.push_back(u);
-    }
-
-    while let Some(cand_id) = frontier.pop_front() {
-        if region_nodes.len() >= MAX_ROW_HOOK_NODES {
-            break;
-        }
-        if claimed.contains(&cand_id) || region_set.contains(&cand_id) {
-            continue;
-        }
-        let cand = graph.node(cand_id);
-        if cand.results.len() != 1 || !cand.op.is_elementwise() {
-            continue;
-        }
-        let res = cand.results[0];
-        if !grid.matches_element_grid(graph.value_shape(res)) {
-            continue;
-        }
-
-        // Cycle-freedom check: no external operand of `cand` may depend on `region_set`.
-        let side_targets: HashSet<NodeId> = cand
-            .operands
-            .iter()
-            .filter_map(|&op| index.producer_of(op).map(|(p, _)| p))
-            .filter(|p| !region_set.contains(p))
-            .collect();
-        if !side_targets.is_empty() {
-            let region_vec: Vec<NodeId> = region_set.iter().copied().collect();
-            if index.reaches_any(graph, &region_vec, &side_targets) {
-                continue;
-            }
-        }
-
-        region_set.insert(cand_id);
-        region_nodes.push(cand_id);
-        for &u in index.users_of(res) {
-            frontier.push_back(u);
-        }
-    }
-
-    if region_nodes.is_empty() {
-        return None;
-    }
-
-    region_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-
-    let mut hook_outs: Vec<ValueId> = Vec::new();
-    let last_res = graph.node(*region_nodes.last()?).results[0];
-    if index.escapes(last_res, &region_set) {
-        hook_outs.push(last_res);
-    }
-    for &nid in &region_nodes {
-        let r = graph.node(nid).results[0];
-        if r != last_res && index.escapes(r, &region_set) {
-            hook_outs.push(r);
-        }
-    }
-    if hook_outs.is_empty() {
-        return None;
-    }
-
-    let compiled = compile_hook_subgraph(graph, index, grid, &[dx_val], &region_nodes, &hook_outs)?;
+    // `rows/norm.rs:1335` already rounds `dx` to `io_dtype` before feeding hook lane 0.
+    let compiled = compile_hook_subgraph(
+        graph,
+        index,
+        grid,
+        &[dx_val],
+        &region.nodes,
+        &region.outputs,
+        false,
+    )?;
     // Validate against Rime's real row-hook contract (lane kind, FP8 target support, side rank).
     if validate_row_program(&compiled.program, 1, target).is_err() {
         return None;
@@ -159,7 +252,7 @@ fn try_hook_row_norm_bwd(
     // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs:1573-1628`):
     // `[dx (slot 0, auxiliary if absorbed privately), original non-dx results..., hook_outs...]`.
     let dx_shape = graph.value_shape(dx_val);
-    let dx_slot = if index.escapes(dx_val, &region_set) {
+    let dx_slot = if index.escapes(dx_val, &region.region_set) {
         SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols])
     } else {
         SlotShape::auxiliary(dx_shape.dtype, vec![grid.rows, grid.cols])
@@ -169,23 +262,21 @@ fn try_hook_row_norm_bwd(
         let sh = graph.value_shape(orig_r);
         results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
     }
-    // Avoid duplicating `dx_val` in `hook_outs` if it is already kept at slot 0; only emit
-    // `compiled.outputs` that are not bare `dx_val` (already covered by slot 0).
     results.extend(compiled.outputs.iter().cloned());
 
     let mut attrs = orig_attrs.to_vec();
     attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
 
     let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&region_nodes);
+    replaced_nodes.extend(&region.nodes);
 
     let mut eliminated_bytes = 0u64;
-    if !index.escapes(dx_val, &region_set) {
+    if !index.escapes(dx_val, &region.region_set) {
         eliminated_bytes += graph.value_shape(dx_val).byte_size().unwrap_or(0);
     }
-    for &nid in &region_nodes {
+    for &nid in &region.nodes {
         let r = graph.node(nid).results[0];
-        if !index.escapes(r, &region_set) {
+        if !index.escapes(r, &region.region_set) {
             eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
         }
     }

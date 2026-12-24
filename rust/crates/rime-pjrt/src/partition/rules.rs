@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::exchange::{Exchange, Kind, reduced_as};
 use crate::number::{Class, Element, Number};
-use crate::program::{Binary, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Binary, Body, Composite, Gather, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// The factors of each dimension of a tensor.
 pub(super) type Dims = Vec<Vec<usize>>;
@@ -78,7 +78,8 @@ pub(super) struct Floats {
 
 impl Floats {
     pub(super) fn of(program: &Program) -> Self {
-        let nodes = || program.bodies.iter().flat_map(|body| &body.nodes);
+        let live = super::live(program);
+        let nodes = || live.iter().flat_map(|body| &program.bodies[*body].nodes);
         let mut found = Self::default();
         for node in nodes() {
             let val = match &node.op {
@@ -104,7 +105,7 @@ impl Floats {
             }
         });
         let accumulated = accumulations(program, &sums);
-        let mut apart = program.bodies.iter().flat_map(|body| &body.results).copied().collect();
+        let mut apart = live.iter().flat_map(|body| &program.bodies[*body].results).copied().collect();
         grow(&mut apart, |apart| {
             for node in nodes() {
                 let is_kept = is_move(&node.op) || found.scaled(node).next().is_some();
@@ -166,10 +167,11 @@ fn grow(set: &mut HashSet<Value>, mut pass: impl FnMut(&mut HashSet<Value>)) {
 /// reads what it was given or what it leaves, the loop's condition neither. What a loop starts with is any, since it is
 /// added once. That is what XLA's `while_loop_all_reduce_code_motion` takes out of loops.
 fn accumulations(program: &Program, sums: &HashSet<Value>) -> HashSet<Value> {
-    let nodes = || program.bodies.iter().flat_map(|body| &body.nodes);
+    let live: Vec<&Body> = super::live(program).into_iter().map(|body| &program.bodies[body]).collect();
+    let nodes = || live.iter().flat_map(|body| &body.nodes);
     let made: HashMap<Value, &Node> = nodes().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
     let mut uses: HashMap<Value, usize> = HashMap::new();
-    for body in &program.bodies {
+    for body in &live {
         let read = body.nodes.iter().flat_map(|node| node.operands.iter().chain(&node.captures));
         for value in read.chain(&body.results) {
             *uses.entry(*value).or_default() += 1;
