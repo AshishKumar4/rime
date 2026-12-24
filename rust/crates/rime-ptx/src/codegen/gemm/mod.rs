@@ -7064,13 +7064,18 @@ mod tests {
         req,
         b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
+        // The persistent walk strides its tiles by the blocks its plan launches: four tiles, two of each group.
+        let (plan, _) =
+            derive_gemm_plan_for_layout(req, NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(), true, GemmReads::NONE)
+                .unwrap();
+        let ctas = plan.active_ctas;
         let (a, w) = (draw(m_src * k, 3), draw(groups * k * n, 4));
         let offsets: [i32; 4] = [0, 5, 5, 12];
         let gather: [i32; 12] = [9, 0, 4, 2, 7, 1, 8, 3, 6, 5, 2, 0];
         let words = |values: &[i32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let res = run_ptx_grid(
             &kern.ptx_text,
-            [2, 1],
+            [ctas, 1],
             kern.threads_per_block,
             kern.smem_bytes,
             &[
