@@ -3299,13 +3299,13 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
 /// The kernel of a delta call without a dropout for the backward `spec` on `family`, its `params` the call's
 /// (`attention_params`): `D = rowsum(dO ∘ O)` of each query row, added into the call's other terms, formed by that backward's own
 /// `dP` product (`emit_dp_product`) over a tile of `dO` and the rows of `O` in `V`'s place, and read off its diagonal.
-/// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads, with the shared memory and tensor
-/// memory the planner gives it (`plan::output_delta_resources`).
+/// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads, with the tensor memory the planner
+/// gives it (`plan::output_delta_resources`, whose shared memory its two tiles fill).
 pub(super) fn build_attention_delta_kernel(
     spec: &AttentionCodegenSpec,
     family: NvidiaIsaFamily,
     params: Vec<PtxParam>,
-    (smem, tmem): (u32, u32),
+    tmem: u32,
 ) -> PtxKernel {
     // A tile's diagonal lies in the rows of `O` of its own queries: its products are no wider than its queries.
     let spec = &AttentionCodegenSpec { block_kv: spec.block_kv.min(spec.block_q), ..spec.clone() };
@@ -3512,7 +3512,7 @@ pub(super) fn build_attention_delta_kernel(
     }
     body.push("ret;".into());
 
-    let kernel = PtxKernel {
+    PtxKernel {
         name: spec.symbol.clone(),
         params,
         directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
@@ -3539,8 +3539,7 @@ pub(super) fn build_attention_delta_kernel(
         ]]
         .concat(),
         body: body.into(),
-    };
-    kernel
+    }
 }
 
 /// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of

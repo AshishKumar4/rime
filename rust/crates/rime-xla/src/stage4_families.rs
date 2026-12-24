@@ -2177,6 +2177,7 @@ fn decode_on_forward(
         requested_splits,
         keeps_probabilities: false,
         staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
+        makes: GRADIENTS_MADE,
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));

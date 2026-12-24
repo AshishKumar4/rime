@@ -798,7 +798,7 @@ fn emit_attention_delta_ptx(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let spec = &planned.normalized_spec;
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let kernel = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false), (planned.smem_bytes, planned.tmem_columns));
+    let kernel = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false), planned.tmem_columns);
     certify_kernel(
         Emitter::AttentionBackward,
         facts,
