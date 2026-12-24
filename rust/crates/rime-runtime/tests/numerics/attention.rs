@@ -284,13 +284,15 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
 }
 
 /// fp32 values off TF32's grid over one key, whose weight is exactly 1: each output is its value rounded to the nearest
-/// TF32 (ties away from zero), as XLA's TF32 products round their operands, where the tensor cores alone would cut it.
+/// TF32 (ties away from zero), as XLA's TF32 products round their operands, where the tensor cores alone would cut it;
+/// NVIDIA's canonical NaN stays a NaN.
 #[test]
 fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
     let (gpu, mut stream, target) = device();
     let dtype = MmaDType::Tf32;
-    let fine: Vec<f32> =
+    let mut fine: Vec<f32> =
         rows(1, 3).iter().enumerate().map(|(i, x)| x + ((i * 7919 + 3) % 1013) as f32 * 9.765_625e-5).collect();
+    fine[5] = f32::from_bits(0x7FFF_FFFF);
     let q = upload_as(&gpu, &mut stream, &sizes(&[HEADS, QUERIES, HEAD_DIM]), &rows(QUERIES, 1), dtype);
     let [k, v] = [rows(1, 2), fine.clone()].map(|values| upload_as(&gpu, &mut stream, &sizes(&[HEADS, 1, HEAD_DIM]), &values, dtype));
     let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
@@ -307,7 +309,9 @@ fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
     let got = values(&mut stream, &output);
     let want: Vec<f32> = (0..HEADS * QUERIES * HEAD_DIM).map(|at| nearest(fine[at / (QUERIES * HEAD_DIM) * HEAD_DIM + at % HEAD_DIM])).collect();
     assert!(fine.iter().any(|x| nearest(*x) != cut(*x)), "some value rounds up");
-    assert_eq!(got, want);
+    for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+        assert!(if want.is_nan() { got.is_nan() } else { got == want }, "{at}: {got} for {want}");
+    }
 }
 
 /// Attention over `keys` keys of a batch of one, with everything about its kernel left to the planner.
