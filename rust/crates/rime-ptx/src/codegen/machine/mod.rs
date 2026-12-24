@@ -1076,16 +1076,19 @@ pub(crate) struct Launch {
     pub(crate) track_scratch_races: bool,
     /// Tiles `clusterlaunchcontrol` still hands out, in order, before it reports none left.
     pub(crate) pending_tiles: Vec<[u32; 3]>,
+    /// The most turns a thread takes around loops that walk none of the launch's memory (`GeneratedKernel::turns`).
+    pub(crate) turns: u64,
 }
 
 impl Launch {
     /// Steps after which one warp of the launch counts as looping forever, so that a kernel that never exits is
-    /// reported: as many as its program has statements, once more than the words of memory the launch holds. A loop that
-    /// ends walks what the launch holds, a word of it a turn or more; one that walks none of it never ends.
+    /// reported: as many as its program has statements, once more than the words of memory the launch holds and the
+    /// turns its kernel states (`turns`). A loop that ends walks what the launch holds, a word of it a turn or more, or
+    /// is one of those its kernel counts; one that does neither never ends.
     pub(crate) fn runaway_steps(&self, statements: usize) -> u64 {
         let buffers = self.buffers.iter().map(|buffer| buffer.bytes.div_ceil(4)).fold(0u64, u64::saturating_add);
         let words = buffers.saturating_add(u64::from(self.smem_bytes.div_ceil(4)));
-        (statements as u64).saturating_mul(words.saturating_add(1))
+        (statements as u64).saturating_mul(words.saturating_add(self.turns).saturating_add(1))
     }
 
     /// What `ld.param` reads of parameter `index`.
