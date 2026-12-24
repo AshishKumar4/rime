@@ -1942,7 +1942,7 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn, GemmReads::NONE)
+    let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;
@@ -2074,6 +2074,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         target_sm: sm,
         req,
         b_kn,
+        b_parts: 1,
         epilogue_scales: GemmEpilogueScales {
             has_a_tensor_scale,
             has_b_tensor_scale,
@@ -2167,6 +2168,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn,
+        b_parts: 1,
         epilogue_scales: GemmEpilogueScales {
             has_a_tensor_scale,
             has_b_tensor_scale,
@@ -2255,6 +2257,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
             target_sm: sm,
             req,
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales {
                 has_a_tensor_scale,
                 has_b_tensor_scale,
@@ -3442,8 +3445,21 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
         uses_pdl,
         span_tokens,
     };
+    channel_walk_to_py(py, spec, backward, sm_count, "diagonal scan")
+}
+
+/// A channel walk of `spec` on `target_sm`'s part of `sm_count` multiprocessors (zero: its catalog part's),
+/// emitted as a dict: `launches`, each its stage, kernel and composite bindings; `scratch`, its buffers' bytes;
+/// `layout`, its programs.
+fn channel_walk_to_py<'py>(
+    py: Python<'py>,
+    spec: ChannelWalkSpec,
+    backward: bool,
+    sm_count: u32,
+    what: &str,
+) -> PyResult<Bound<'py, PyDict>> {
     let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
-    let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err("diagonal scan", err))?;
+    let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err(what, err))?;
     let launches = PyList::empty(py);
     for launch in &walk.launches {
         let d = PyDict::new(py);
@@ -3470,6 +3486,66 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
     }
     d.set_item("layout", layout)?;
     Ok(d)
+}
+
+/// Emits Mamba's selective scan as a channel walk (`WalkKind::Selective`): a channel's `states` states `h_t =
+/// exp(delta_t A) h_{t-1} + delta_t x_t B_t`, `y_t = C_t . h_t + D x_t`, its step `dt` or, `biased`, `softplus(dt +
+/// bias)`; its forward (`x`, `dt`, `A [C, N]` fp32, `B` and `C [B, T, N]` in `rows_dtype`, `D [C]` fp32, `state [B,
+/// C, N]` fp32, the optional `bias [C]` fp32 and `starts [B, T]` S32, to `y`, `final` and each span's entering
+/// states) or its `backward` (with the forward's entering states in the state's place, `dy` and `dfinal`, to `dx`,
+/// `ddt`, each span's share of `dA`, `dB`, `dC`, each span's share of `dD`, `dstate` and each span's share of
+/// `dbias`): as `codegen_emit_diagonal_scan_ptx` returns them.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    channels,
+    states,
+    *,
+    io_dtype="bf16",
+    gate_dtype=None,
+    rows_dtype=None,
+    biased=false,
+    has_starts=false,
+    backward=false,
+    uses_pdl=false,
+    span_tokens=0,
+    sm_count=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_selective_scan_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    states: u32,
+    io_dtype: &str,
+    gate_dtype: Option<&str>,
+    rows_dtype: Option<&str>,
+    biased: bool,
+    has_starts: bool,
+    backward: bool,
+    uses_pdl: bool,
+    span_tokens: u32,
+    sm_count: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = ChannelWalkSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        kind: WalkKind::Selective { states, biased, rows_dtype: rows_dtype.map_or(Ok(io), parse_io_dtype)? },
+        io_dtype: io,
+        gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
+        gate_group: 1,
+        batch,
+        seq_len,
+        channels,
+        has_starts,
+        uses_pdl,
+        span_tokens,
+    };
+    channel_walk_to_py(py, spec, backward, sm_count, "selective scan")
 }
 
 /// Emits forked/checkpointed state-pool single-step recurrent decode (`RecurrentStepPool`) with
@@ -4424,6 +4500,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_bwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_diagonal_scan_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_selective_scan_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_row_norm_ptx, m)?)?;

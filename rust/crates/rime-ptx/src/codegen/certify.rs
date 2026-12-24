@@ -46,11 +46,15 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
     }
 }
 
-/// What [`audit_protocol`] found in each kernel it accepted in this process, by the kernel's digest and the
-/// shared memory it was planned for. Emission is deterministic and a compiler emits one kernel for every
-/// plan, compile and repeated layer, so each is executed once.
+/// A kernel as [`audit_protocol`] executed it: the digest of its printed text, the shared memory it was planned for
+/// and the turns its emitter states.
 #[cfg(not(miri))]
-static AUDITED: Mutex<BTreeMap<([u8; 32], u32, u64), Audited>> = Mutex::new(BTreeMap::new());
+type KernelOnDevice = ([u8; 32], u32, u64);
+
+/// What [`audit_protocol`] found in each kernel it accepted in this process ([`KernelOnDevice`]). Emission is
+/// deterministic and a compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
+#[cfg(not(miri))]
+static AUDITED: Mutex<BTreeMap<KernelOnDevice, Audited>> = Mutex::new(BTreeMap::new());
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
@@ -63,7 +67,7 @@ fn audit_once(
 ) -> Result<Audited, String> {
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
     // A kernel's turns are its emitter's to state: the same text audited for more of them proves nothing for fewer.
-    let kernel_on_device = (digest, facts.max_smem_bytes, turns);
+    let kernel_on_device: KernelOnDevice = (digest, facts.max_smem_bytes, turns);
     let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(found) = audited().get(&kernel_on_device) {
         return Ok(found.clone());
