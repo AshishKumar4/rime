@@ -992,6 +992,7 @@ fn a_step_runs_on_other_arguments_each_time() {
     assert_eq!(changed(&mut driver), 3);
     // Only those that use what moved: the copy into another tensor kept.
     let moved = gpu.from_host(&mut stream, BufferDType::F32, &[128, 128], &ones).unwrap();
+    stream.synchronize().unwrap();
     held.replay_with(&mut graph, &[&b, &a, y, &moved]).unwrap();
     assert_eq!(changed(&mut driver), 4);
     held.synchronize().unwrap();

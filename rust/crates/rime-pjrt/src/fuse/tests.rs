@@ -1393,6 +1393,23 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     assert_eq!(found[0][2].len(), 4);
 }
 
+/// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
+/// made of it are one launch.
+#[test]
+fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 300]);
+    let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+    let tanh = maker.op(0, Op::Unary(Unary::Tanh), &[sums], (Element::F32, &[16]));
+    let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[tanh], (Element::F32, &[16, 300]));
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], (Element::F32, &[16, 300]));
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    near(&found, &want, &compiled);
+}
+
 /// What a scan does: every turn reads a part of one array and stores a part of another, neither of which is copied.
 #[test]
 fn a_loop_updates_its_state_where_it_is() {
