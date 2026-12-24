@@ -14,7 +14,7 @@ rev = "b89ab1eb38812ae8d668fae9974bbb92ca3eb37f"
 [[require]]
 name = "nvgpu"
 git = "https://github.com/AshishKumar4/nvgpu-lean"
-rev = "078ebdc505795d455dae3af8b981dc60990dae4f"
+rev = "01b31b924a613d78af3e0b70a5a6332de0d9b1fa"
 
 # The proofs: theorems over the extracted crates, the float model, and the audit of every guarantee.
 [[lean_lib]]
