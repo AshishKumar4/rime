@@ -11,7 +11,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
-    Rounds, Sinks, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
+    Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
@@ -1658,8 +1658,15 @@ fn build_family_plan(
                 } else {
                     1u32
                 };
+                // The tiles take the heads as wide as whole steps of the products (`checked_tile_cols`), as the
+                // planner's own tiles do; the spec keeps the heads' widths, its loads filling the columns past them.
+                let (Some(tile_head), Some(tile_value)) =
+                    (checked_tile_cols(dtype, head_dim), checked_tile_cols(dtype, value_dim))
+                else {
+                    return Ok(Err(format!("rime.attention heads {head_dim} and {value_dim} past u32 as whole tiles")));
+                };
                 let sw = req_swizzle
-                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, head_dim));
+                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, tile_head));
                 if req_block_q > 0 && req_block_kv > 0 && req_stages > 0 {
                     (req_block_q, req_block_kv, req_stages, sw)
                 } else {
@@ -1697,8 +1704,8 @@ fn build_family_plan(
                             for &bkv in bkv_cands {
                                 if !bq.is_multiple_of(cta_div)
                                     || !bkv.is_multiple_of(cta_div)
-                                    || !head_dim.is_multiple_of(cta_div)
-                                    || !value_dim.is_multiple_of(cta_div)
+                                    || !tile_head.is_multiple_of(cta_div)
+                                    || !tile_value.is_multiple_of(cta_div)
                                 {
                                     continue;
                                 }
@@ -1709,8 +1716,8 @@ fn build_family_plan(
                                     dtype,
                                     local_q,
                                     bkv,
-                                    head_dim,
-                                    value_dim,
+                                    tile_head,
+                                    tile_value,
                                     uses_cta_group_2,
                                 )
                                 .is_err()
@@ -1719,7 +1726,7 @@ fn build_family_plan(
                                 }
                                 // A delta of the output runs a kernel of its own (`output_delta_resources`).
                                 let resources = if is_bwd && surface.delta && !surface.delta_products {
-                                    output_delta_resources(facts.family, dtype, bq, bkv, value_dim)
+                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value)
                                 } else {
                                     derive_prefill_resources(PrefillTileConfig {
                                         family: facts.family,
@@ -1727,8 +1734,8 @@ fn build_family_plan(
                                         dtype,
                                         block_q: bq,
                                         block_kv: bkv,
-                                        head_dim,
-                                        value_dim,
+                                        head_dim: tile_head,
+                                        value_dim: tile_value,
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
@@ -3249,6 +3256,49 @@ mod tests {
         .unwrap();
         assert_eq!(b300_2cta_compiled.launches[0].cluster_dims, [2, 1, 1]);
         assert!(b300_2cta_compiled.launches[0].shared_memory_bytes <= 131_072);
+
+        // Heads 72 wide (DiT-XL's), two CTAs a cluster, the tiles left to the picker: tiles of 80 columns, whose loads
+        // fill the 8 past each head, under heads 72 wide.
+        let b300 = target(10, 3, true, 232_448, 8);
+        let d72 = |laid: bool| -> (Vec<TensorDesc>, Vec<TensorDesc>) {
+            let rows = |width: u64, dtype: Dtype| tensor(dtype, &[2, 512, width], laid);
+            (
+                vec![rows(72, Dtype::Bf16), rows(72, Dtype::Bf16), rows(72, Dtype::Bf16)],
+                vec![rows(72, Dtype::F32), tensor(Dtype::F32, &[2, 512], laid), tensor(Dtype::F32, &[2, 512], laid)],
+            )
+        };
+        let (operands, results) = d72(false);
+        let d72_req = RegionPlanRequest {
+            target: b300,
+            operands,
+            results,
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.1178511301977579)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+                ("uses_cta_group_2".into(), AttrValue::Bool(true)),
+            ],
+            ..b300_2cta_req
+        };
+        let PlanOutcome::Accepted(d72_plan) = plan_region(&d72_req).unwrap() else {
+            panic!("expected a 2-CTA forward of heads 72 wide accepted with tiles of its own picking");
+        };
+        let Stage4FamilyPlan::Attention { head_dim: 72, value_dim: 72, .. } = Stage4FamilyPlan::decode(&d72_plan.backend_config).unwrap() else {
+            panic!("expected an attention plan of heads 72 wide");
+        };
+        let (operands, results) = d72(true);
+        let d72_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: d72_plan.backend_config,
+            target: b300,
+            operands,
+            results,
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(d72_compiled.launches[0].cluster_dims, [2, 1, 1]);
     }
 
     #[test]
