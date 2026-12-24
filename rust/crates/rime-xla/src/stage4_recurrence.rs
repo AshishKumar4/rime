@@ -3063,9 +3063,12 @@ mod tests {
         let slots = |count: u64| tensor(Dtype::F32, &[b, count, hv, d, d]);
         let words = || tensor(Dtype::S32, &[b, table, 3]);
         let forked_attrs = |states: bool| -> Vec<(String, AttrValue)> {
+            // The states' walk takes its given memories in the entering state's place; its gradient's states its
+            // rule.
+            let flag = if states { "has_state_in" } else { "delta_rule" };
             vec![
                 ("decay".into(), AttrValue::Str("per_head".into())),
-                (if states { "has_state_in" } else { "delta_rule" }.into(), AttrValue::Bool(true)),
+                (flag.into(), AttrValue::Bool(true)),
                 ("has_state_out".into(), AttrValue::Bool(true)),
                 ("has_chunks".into(), AttrValue::Bool(true)),
                 ("slots_given".into(), AttrValue::I64(2)),
