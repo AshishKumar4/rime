@@ -595,6 +595,8 @@ pub fn plan_attention_with_facts(
         || spec.kv_splits == 0
         || spec.kv_splits > 1 && !spec.writes_partials()
         || spec.writes_partials() && (surface.fill || surface.starts_with_state())
+        // A rounded call's codes take each row's peak over all its keys, which no split of them sees.
+        || spec.kv_splits > 1 && surface.rounds.is_some()
         // The ABI ties the operands along a pool's keys to its table by the page's size, a 16-bit factor.
         || surface.cache.is_some_and(|cache| cache.pages.is_some_and(|pages| pages.size == 0 || pages.size > u32::from(u16::MAX)))
         || surface.values_in_key && spec.value_dim > spec.head_dim
@@ -666,9 +668,11 @@ pub fn plan_attention_with_facts(
     } else {
         spec.swizzle
     };
+    // Packed heads of none are one, as every emitter reads them.
     let normalized_spec = AttentionCodegenSpec {
         stages: spec.stages.min(spec.most_tiles()),
         swizzle,
+        packed_heads: packed,
         ..spec.clone()
     };
     if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq)
@@ -1636,7 +1640,7 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                     if cut {
                         let row = surface::query_row(spec, slot);
                         emit_score_mask_pred(body, spec, (&row.tok, &row.pos), "%r_kv_tok");
-                        surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
+                        surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
                         surface::emit_hide(body, spec, &sr, (q_reg, "%r_kv_tok"));
                     }
                     body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
@@ -1755,6 +1759,10 @@ fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodeg
         body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 2, r0 + 2));
         body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 3, r0 + 3));
     }
+    if spec.dtype == MmaDType::Tf32 {
+        emit_two_row_tf32_p(body, spec, pv_steps);
+        return;
+    }
     for step in 0..pv_steps {
         for (pair_idx, g) in [step * 2, step * 2 + 1].into_iter().enumerate() {
             let r0 = g * 4;
@@ -1767,6 +1775,96 @@ fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodeg
             }
         }
     }
+}
+
+/// A `tf32` call's register-resident `P` (`mma.sync` `m16n8k8`): of each step's 8 keys, a lane of group `g` takes columns
+/// `t` and `t + 4` (its place `t` in its four) of rows `g` and `g + 8` (`a0..a3`), which the scores' fragment gives the
+/// lanes of its four in pairs, column `c` lane `c / 2`'s `c % 2`-th.
+fn emit_two_row_tf32_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, pv_steps: u32) {
+    body.extend([
+        "and.b32 %r_pk_lo, %r_lane, 0xFFFFFFFC;".into(),
+        "shr.u32 %r_pk_h, %r_col_lane, 1;".into(),
+        "add.u32 %r_pk_lo, %r_pk_lo, %r_pk_h;".into(),
+        "add.u32 %r_pk_hi, %r_pk_lo, 2;".into(),
+        "and.b32 %r_pk_h, %r_col_lane, 1;".into(),
+        "setp.ne.u32 %p_pk_odd, %r_pk_h, 0;".into(),
+    ]);
+    for step in 0..pv_steps {
+        let r0 = step * 4;
+        for r in r0..r0 + 4 {
+            surface::emit_round_codes(body, spec, &format!("%f_s{r}"));
+        }
+        // `a0` (row `g`, column `t`), `a1` (`g + 8`), `a2` (column `t + 4`), `a3`.
+        for (k, (src, lo, hi)) in [("%r_pk_lo", r0, r0 + 1), ("%r_pk_lo", r0 + 2, r0 + 3), ("%r_pk_hi", r0, r0 + 1), ("%r_pk_hi", r0 + 2, r0 + 3)]
+            .into_iter()
+            .enumerate()
+        {
+            body.extend([
+                format!("mov.b32 %r_pk_x0, %f_s{lo};"),
+                format!("mov.b32 %r_pk_x1, %f_s{hi};"),
+                format!("shfl.sync.idx.b32 %r_pk_x0, %r_pk_x0, {src}, 31, 0xffffffff;"),
+                format!("shfl.sync.idx.b32 %r_pk_x1, %r_pk_x1, {src}, 31, 0xffffffff;"),
+                format!("selp.b32 %r_p{}, %r_pk_x1, %r_pk_x0, %p_pk_odd;", step * 4 + k as u32),
+            ]);
+        }
+    }
+}
+
+/// Whether a call's `mma.sync` products split each fp32 operand in two (`AttentionSurface::highest` of a `tf32` call).
+pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
+    spec.surface.highest && spec.dtype == MmaDType::Tf32
+}
+
+/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`), each the nearest TF32
+/// (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past TF32's 10 are
+/// cleared: `cvt.rna.tf32.f32` by integer steps), and what is left of them (`{prefix}l{i}`), exact in fp32 and at most
+/// half a unit, whose own 13 low bits the tensor cores drop, as `emit_split_products` multiplies them.
+pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
+    for (i, reg) in regs.iter().enumerate() {
+        body.extend([
+            format!("add.u32 {prefix}h{i}, {reg}, 4096;"),
+            format!("and.b32 {prefix}h{i}, {prefix}h{i}, 0xFFFFE000;"),
+            format!("mov.b32 %f_split, {reg};"),
+            format!("mov.b32 %f_split_hi, {prefix}h{i};"),
+            "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
+            format!("mov.b32 {prefix}l{i}, %f_split;"),
+        ]);
+    }
+}
+
+/// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
+/// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): three products, the small terms first, `lo·hi` into `D`
+/// from `C`, then `hi·lo` and `hi·hi` onto it.
+pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c): (&str, &str)) {
+    let (ah, al) = ("{%r_sah0, %r_sah1, %r_sah2, %r_sah3}", "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}");
+    let (bh, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbl0, %r_sbl1}");
+    body.extend([
+        dtype.mma_sync_instruction(d, al, bh, c, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, bl, d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, bh, d, "%r_zero", "%r_zero"),
+    ]);
+}
+
+/// The registers of split products (`emit_tf32_split`, `emit_split_products`), none where the call's are whole.
+pub(super) fn split_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if !splits_products(spec) {
+        return Vec::new();
+    }
+    vec![
+        PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3", "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3", "%r_sbh0", "%r_sbh1", "%r_sbl0", "%r_sbl1"],
+        ),
+        PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
+    ]
+}
+
+/// The registers `emit_two_row_tf32_p` takes.
+fn tf32_p_registers() -> [PtxRegDecl; 2] {
+    [
+        PtxRegDecl::named(PtxType::U32, &["%r_pk_lo", "%r_pk_hi", "%r_pk_h", "%r_pk_x0", "%r_pk_x1"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_pk_odd"]),
+    ]
 }
 
 /// The largest finite value of `P` packed in `dtype` for a product with the values.
@@ -2010,7 +2108,8 @@ fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: 
                 });
             }
         };
-        if !spec.narrow_output() {
+        // An output in fp32 (of a `tf32` call's queries' type) stores as the accumulators hold it.
+        if !spec.narrow_output() || spec.dtype == MmaDType::Tf32 {
             put(body, "f32", regs);
             return;
         }
@@ -3199,6 +3298,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     body.extend([
         "mad.lo.u32 %r_bar, %r_b, 8, %r_sbar;".into(),
     ]);
+    // A row's ids of the tile's keys, while its scores are still made: the 128 loads would otherwise meet the 128 scores.
+    surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
     wait(&mut body, "%r_bar", "%r_round", "SM_S", false);
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
@@ -3218,8 +3319,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         if masked {
             let row = surface::query_row(spec, "0");
             emit_score_mask_pred(body, spec, (&row.tok, &row.pos), "%r_kv_tok");
-            surface::emit_key_id(body, spec, "%r_kv_tok");
-            surface::emit_span_pred(body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
+            surface::emit_span_pred(body, spec, ("0", true), "%r_kv_tok", (col / 32, col % 32));
             surface::emit_hide(body, spec, sr, ("%r_q_tok", "%r_kv_tok"));
         }
         body.push(format!("max.f32 %f_row_max, %f_row_max, {sr};"));
@@ -4277,6 +4377,7 @@ fn build_mma_sync_attn_kernel(
     uses_tma: bool,
 ) -> PtxKernel {
     let mk = spec.dtype.mma_sync_k();
+    let split = splits_products(spec);
     let raw_q_bytes = spec
         .dtype
         .checked_tile_bytes(spec.block_q * spec.head_cols())
@@ -4580,6 +4681,10 @@ fn build_mma_sync_attn_kernel(
         "shl.b32 %r_lm_bcol, %r_lm_bcol, 1;".into(),
         "mad.lo.u32 %r_q_warp_row, %r_warp, 16, %r_lm_arow;".into(),
     ]);
+    // A `tf32` lane's column of the values, its group's (`emit_two_row_tf32_p`'s `g`), in bytes.
+    if spec.dtype == MmaDType::Tf32 {
+        body.push("shl.b32 %r_v_lane, %r_group, 2;".into());
+    }
     let await_queries = |body: &mut Vec<String>, tag: &str| {
         if uses_tma {
             body.extend([
@@ -4648,6 +4753,9 @@ fn build_mma_sync_attn_kernel(
                 "%r_swz",
             );
             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
+            if split {
+                emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+            }
             for g in 0..s_groups {
                 let k_row_off = g * 8;
                 let s0 = format!("%f_s{}", g * 4);
@@ -4674,17 +4782,23 @@ fn build_mma_sync_attn_kernel(
                     "%r_swz",
                 );
                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
-                body.push(mma_op(
-                    "{%r_a0, %r_a1, %r_a2, %r_a3}",
-                    &s0,
-                    &s1,
-                    &s2,
-                    &s3,
-                    &s0,
-                    &s1,
-                    &s2,
-                    &s3,
-                ));
+                if split {
+                    emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                    let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
+                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                } else {
+                    body.push(mma_op(
+                        "{%r_a0, %r_a1, %r_a2, %r_a3}",
+                        &s0,
+                        &s1,
+                        &s2,
+                        &s3,
+                        &s0,
+                        &s1,
+                        &s2,
+                        &s3,
+                    ));
+                }
             }
         }
         if rounds {
@@ -4704,10 +4818,17 @@ fn build_mma_sync_attn_kernel(
                 p_base + 3
             );
             let v_row_base = step * mk;
-            if v_row_base == 0 {
-                body.push("mov.u32 %r_v_row, %r_lm_arow;".into());
-            } else {
-                body.push(format!("add.u32 %r_v_row, %r_lm_arow, {v_row_base};"));
+            if split {
+                let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
+                emit_tf32_split(body, &p.iter().map(String::as_str).collect::<Vec<_>>(), "%r_sa");
+            }
+            // A `tf32` call's loads below place their own rows.
+            if spec.dtype != MmaDType::Tf32 {
+                if v_row_base == 0 {
+                    body.push("mov.u32 %r_v_row, %r_lm_arow;".into());
+                } else {
+                    body.push(format!("add.u32 %r_v_row, %r_lm_arow, {v_row_base};"));
+                }
             }
             for n_tile in 0..o_n_tiles {
                 let n_col_byte = n_tile * n8_bytes;
@@ -4715,29 +4836,49 @@ fn build_mma_sync_attn_kernel(
                 let d1 = format!("%f_o{}", n_tile * 4 + 1);
                 let d2 = format!("%f_o{}", n_tile * 4 + 2);
                 let d3 = format!("%f_o{}", n_tile * 4 + 3);
-                if places_part {
-                    body.push(format!("mad.lo.u32 %r_v_colb, %r_vpart_col, {elem}, {n_col_byte};"));
-                    key_layout.emit_place(body, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
+                if spec.dtype == MmaDType::Tf32 {
+                    // `b0`, `b1` at (key, column) `(t, g)` and `(t + 4, g)`, an fp32 at a time: `ldmatrix` turns only
+                    // 16-bit ones.
+                    for (reg, dk) in [("%r_b0", 0), ("%r_b1", 4)] {
+                        body.push(format!("add.u32 %r_v_row, %r_col_lane, {};", v_row_base + dk));
+                        if places_part {
+                            body.push(format!("mad.lo.u32 %r_v_colb, %r_vpart_col, {elem}, {n_col_byte};"));
+                            body.push("add.u32 %r_v_colb, %r_v_colb, %r_v_lane;".into());
+                            key_layout.emit_place(body, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
+                        } else {
+                            emit_smem_ld_addr(body, "%r_ld_b", "%r_v_addr", "%r_v_row", "%r_v_lane", spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
+                        }
+                        body.push(format!("ld.shared.b32 {reg}, [%r_ld_b];"));
+                    }
                 } else {
-                    emit_smem_ld_addr(
-                        body,
-                        "%r_ld_b",
-                        "%r_v_addr",
-                        "%r_v_row",
-                        "0",
-                        spec.block_kv,
-                        v_row_bytes,
-                        v_atom_bytes,
-                        n_col_byte,
-                        uses_tma,
-                        v_swz,
-                        "%r_swz",
-                    );
+                    if places_part {
+                        body.push(format!("mad.lo.u32 %r_v_colb, %r_vpart_col, {elem}, {n_col_byte};"));
+                        key_layout.emit_place(body, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
+                    } else {
+                        emit_smem_ld_addr(
+                            body,
+                            "%r_ld_b",
+                            "%r_v_addr",
+                            "%r_v_row",
+                            "0",
+                            spec.block_kv,
+                            v_row_bytes,
+                            v_atom_bytes,
+                            n_col_byte,
+                            uses_tma,
+                            v_swz,
+                            "%r_swz",
+                        );
+                    }
+                    body.push("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                 }
-                body.extend([
-                    "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into(),
-                    mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3),
-                ]);
+                if split {
+                    emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                    let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
+                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                } else {
+                    body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
+                }
             }
         }
         if rounds {
@@ -4783,7 +4924,12 @@ fn build_mma_sync_attn_kernel(
             "%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%rd_k", "%rd_v", "%rd_ptr",
             "%rd_tmp", "%p_cp_done", "%p_cp_in",
         ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(),
-        places_part.then(|| PtxRegDecl::named(PtxType::U32, &["%r_v_colb", "%r_v_atom"])).into_iter().collect(), vec![
+        places_part.then(|| PtxRegDecl::named(PtxType::U32, &["%r_v_colb", "%r_v_atom"])).into_iter().collect(),
+        if spec.dtype == MmaDType::Tf32 {
+            [tf32_p_registers().as_slice(), &[PtxRegDecl::named(PtxType::U32, &["%r_v_lane"])]].concat()
+        } else {
+            Vec::new()
+        }, split_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -7387,7 +7533,11 @@ mod kani_proofs {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
             } else {
                 assert_eq!(tmem, 0);
-                assert!(matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16));
+                // `wgmma` multiplies 16-bit types here, `mma.sync` TF32 too.
+                assert!(
+                    matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
+                        || spec.dtype == MmaDType::Tf32 && plan.family != NvidiaIsaFamily::HopperWgmmaTma
+                );
             }
         } else if target_sm == TargetSm::Sm100a
             && direction == AttentionDirection::Forward

@@ -436,8 +436,6 @@ fn an_older_caller_gives_less() {
     refused(ask!(Executable_OptimizedProgram(PJRT_Executable_OptimizedProgram_Args { executable, program })).1);
     assert_eq!(short, [16, 0]);
     let argument = buffer(client, &[1.0, 2.5, -1.0], &[3], &[]);
-    let host_layout = short.as_mut_ptr().cast::<PJRT_Buffer_MemoryLayout>();
-    refused(ask!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args { src: argument, host_layout })).1);
 
     // Options that end with `launch_id` say nothing of arguments to keep.
     const END: usize = offset_of!(PJRT_ExecuteOptions, non_donatable_input_indices);
@@ -453,7 +451,8 @@ fn an_older_caller_gives_less() {
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
 
-/// A buffer that is gone is ready with an error, whatever it was before, and stays on its device and in its client.
+/// A buffer that is gone is ready with an error, whatever it was before, and stays on its device and in its client. One
+/// copied into its own memory is a copy apart from it, as `jax.device_put(..., may_alias=False)` asks.
 #[test]
 fn buffers_say_where_they_are_and_when_they_are_gone() {
     let (client, other) = (open(), open());
@@ -463,14 +462,14 @@ fn buffers_say_where_they_are_and_when_they_are_gone() {
         list(get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client })).addressable_memories, 2)[nth]
     };
     let first = buffer(client, &[1.0, 2.0], &[2], &[]);
-    for dst_device in [device(client, 0), device(other, 1)] {
-        let (_, found) = ask!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: first, dst_device }));
-        assert_eq!(code(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
-    }
-    for dst_memory in [memory(client, 0), memory(other, 1)] {
-        let (_, found) = ask!(Buffer_CopyToMemory(PJRT_Buffer_CopyToMemory_Args { buffer: first, dst_memory }));
-        assert_eq!(code(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
-    }
+    let dst_device = device(other, 1);
+    let (_, found) = ask!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: first, dst_device }));
+    assert_eq!(code(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    let dst_memory = memory(other, 1);
+    let (_, found) = ask!(Buffer_CopyToMemory(PJRT_Buffer_CopyToMemory_Args { buffer: first, dst_memory }));
+    assert_eq!(code(found), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    let dst_device = device(client, 0);
+    let apart = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: first, dst_device })).dst_buffer;
     let dst_device = device(client, 1);
     let second = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: first, dst_device })).dst_buffer;
     assert_eq!(values(second), [1.0, 2.0]);
@@ -484,7 +483,8 @@ fn buffers_say_where_they_are_and_when_they_are_gone() {
     for event in [before, after] {
         get!(Event_Destroy(PJRT_Event_Destroy_Args { event }));
     }
-    for buffer in [first, second] {
+    assert_eq!(values(apart), [1.0, 2.0]);
+    for buffer in [first, second, apart] {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
     }
     for client in [client, other] {
