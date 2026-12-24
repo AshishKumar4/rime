@@ -92,7 +92,7 @@ impl Maker<'_> {
             return value;
         }
         let to: Vec<u64> = order.iter().map(|dim| dims[*dim]).collect();
-        self.op(Op::Transpose { dims: order }, &[value], element, &to)
+        self.op(Op::transpose(order, &dims), &[value], element, &to)
     }
 
     /// `value` with its dimension `dim` from `start` to `end`.

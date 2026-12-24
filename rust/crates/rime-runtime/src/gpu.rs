@@ -84,6 +84,12 @@ impl Gpu {
         self.workspace.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The bytes its graphs' shared workspace has mapped now, where they share one: as many as the largest of them
+    /// needs, apart from the pool.
+    pub fn workspace_bytes(&self) -> Option<u64> {
+        self.shared_workspace().map(|workspace| workspace.mapped() as u64)
+    }
+
     pub fn context(&self) -> &Arc<Context> {
         &self.context
     }

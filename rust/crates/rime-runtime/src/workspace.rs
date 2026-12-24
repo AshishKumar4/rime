@@ -149,6 +149,13 @@ fn mapped(held: &Held) -> usize {
     held.pieces.iter().map(|(_, bytes)| bytes).sum()
 }
 
+impl Workspace {
+    /// The bytes it has mapped now.
+    pub(crate) fn mapped(&self) -> usize {
+        mapped(&lock(&self.held))
+    }
+}
+
 impl Drop for Workspace {
     fn drop(&mut self) {
         let mut held = std::mem::take(self.held.get_mut().unwrap_or_else(PoisonError::into_inner));
