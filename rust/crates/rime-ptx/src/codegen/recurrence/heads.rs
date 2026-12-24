@@ -16,6 +16,11 @@ pub(super) fn pointer(name: &str) -> PtxParam {
     PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) }
 }
 
+/// A launch's u32 scalar parameter (its batch, `p_batch`, or tokens, `p_seq`).
+pub(super) fn scalar(name: &str) -> PtxParam {
+    PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) }
+}
+
 /// The batch (`B`, the first operand's first dim) and tokens (`T`, its second) every chunk launch reads.
 pub(super) const EQ_B: DimConstraint = DimConstraint::EqArgDim { arg: 0, dim: 0 };
 pub(super) const EQ_T: DimConstraint = DimConstraint::EqArgDim { arg: 0, dim: 1 };

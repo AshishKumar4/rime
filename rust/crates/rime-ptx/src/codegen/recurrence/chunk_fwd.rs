@@ -19,7 +19,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::ir::{
-    GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode, align_up,
+    GeneratedKernel, MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     checked_align_up, emit_tcgen05_local_row_map,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -32,7 +32,7 @@ use crate::codegen::recurrence::chunk_bwd::{
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, chunk_states, decay_operand, emit_batch_rows, emit_heads, emit_row_address, head_state,
-    leading_operand, pointer, token_operand, token_stride, token_vector, value_head_rows,
+    leading_operand, pointer, scalar, token_operand, token_stride, token_vector, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -333,7 +333,6 @@ fn planned_chunk_launch(
         if req.has_state_out { "_hf" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
     );
-    let scalar = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) };
     params.extend(["p_batch", "p_seq"].map(scalar));
     let (args, rets) = (arg_specs.len() as u8, ret_specs.len() as u8);
     let mut param_roles: Vec<FormalParamRole> = (0..args).map(FormalParamRole::DeviceArg).collect();
