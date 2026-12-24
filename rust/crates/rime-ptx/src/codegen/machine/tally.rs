@@ -4,17 +4,20 @@
 //! part's capacities for): the distinct global bytes it reads and writes, those it reads before writing them (what may
 //! come from DRAM), the shared-memory bytes the threads and the asynchronous agents move, the bytes tensor copies read,
 //! and the tensor cores' multiply-adds by the width of their inputs. The work is the program's own: padded tiles'
-//! products and every byte it moves count.
+//! products and every byte it moves count. Each count is of what the machine sees move, so it is at most what
+//! nvgpu-lean counts: the shared bytes `tcgen05.cp` moves into tensor memory are not counted.
 //!
-//! Each count is of what the machine sees move, so it is at most what nvgpu-lean counts and the bound it gives holds:
-//! the shared bytes `tcgen05.cp` moves into tensor memory are not counted.
+//! Beside it, what Little's law asks of the plain global loads (`ld.global`): each 32-byte sector one of them is the
+//! first of the launch to read leaves an L2 slice for its SM, and its warp holds the load in flight until it reads what
+//! the load brings. So the sectors plain loads read first, and the most sectors one CTA's warps have in flight, bound
+//! how fast the loads can go whatever the memory's bandwidth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::values::{LANES, lanes};
 use super::BUFFER_SHIFT;
+use super::values::{LANES, lanes};
 
-/// What a launch did (`NV.Bounds.Work`).
+/// What a launch did (`NV.Bounds.Work`), and what its plain loads keep in flight.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmittedWork {
     /// Distinct global bytes read, and written.
@@ -27,6 +30,21 @@ pub struct EmittedWork {
     pub tma_bytes: u64,
     /// Multiply-adds by the bits of an input element.
     pub macs: BTreeMap<u32, u64>,
+    /// The 32-byte sectors a plain global load is the first of the launch to read.
+    pub load_sectors: u64,
+    /// The most sectors of plain global loads one CTA has in flight: over its warps, the most each issued that it had
+    /// not read the results of.
+    pub load_sectors_in_flight: u64,
+}
+
+/// How a request touches global memory (`NV.Bounds.Count.add`): an atomic reads what it changes; a reduction, like a
+/// store, only writes; a plain load is a thread's own, an asynchronous copy's an agent's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Global {
+    Load,
+    Copy,
+    Store,
+    Atomic,
 }
 
 /// Where a tensor map's elements lie in its buffer (`TmaTiledSpec`): `dims` elements along each dimension, innermost
@@ -45,18 +63,32 @@ pub(crate) struct MapGeometry {
 /// Bits of one page of byte sets, a byte each.
 const PAGE_WORDS: usize = 64;
 const PAGE_BYTES: u64 = PAGE_WORDS as u64 * 64;
+/// What one L2 trip brings an SM.
+pub(crate) const SECTOR_BYTES: u64 = 32;
+const PAGE_SECTORS: usize = (PAGE_BYTES / SECTOR_BYTES) as usize;
 
-/// The bytes of one page that the launch read and wrote.
+/// The bytes of one page that the launch read and wrote, and its sectors read.
 #[derive(Debug, Clone)]
 struct Page {
     read: [u64; PAGE_WORDS],
     written: [u64; PAGE_WORDS],
+    sectors: [u64; PAGE_SECTORS / 64],
+}
+
+/// A warp's plain global loads in flight: sectors by the load, their sum, and the most that sum came to.
+#[derive(Debug, Default)]
+struct Flight {
+    loads: BTreeMap<usize, u64>,
+    sectors: u64,
+    most: u64,
 }
 
 /// The counting of one launch's work, its clusters one after another.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
     work: EmittedWork,
+    /// Of the cluster running, by CTA and warp.
+    flights: BTreeMap<(usize, usize), Flight>,
     /// By buffer and page.
     pages: BTreeMap<(usize, u64), Box<Page>>,
     /// By the index of the parameter that is the map.
@@ -72,27 +104,70 @@ impl Tally {
         self.work
     }
 
-    /// `bytes` at global address `at` are read, written, or both, as a lane's request does.
-    pub(crate) fn global(&mut self, at: u64, bytes: u64, (reads, writes): (bool, bool)) {
+    /// `bytes` at global address `at` are requested.
+    pub(crate) fn global(&mut self, at: u64, bytes: u64, how: Global) {
         let Some(buffer) = (at >> BUFFER_SHIFT).checked_sub(1) else { return };
         let offset = at & ((1 << BUFFER_SHIFT) - 1);
-        self.span(buffer as usize, offset..offset + bytes, (reads, writes));
+        self.span(buffer as usize, offset..offset + bytes, how);
     }
 
     /// The lanes of `mask` request `bytes` each at the addresses `at` has for them.
-    pub(crate) fn requests(&mut self, mask: u32, at: &[u64; LANES], bytes: u64, access: (bool, bool)) {
+    pub(crate) fn requests(&mut self, mask: u32, at: &[u64; LANES], bytes: u64, how: Global) {
         for lane in lanes(mask) {
-            self.global(at[lane], bytes, access);
+            self.global(at[lane], bytes, how);
         }
     }
 
-    fn span(&mut self, buffer: usize, span: std::ops::Range<u64>, (reads, writes): (bool, bool)) {
+    /// Warp `warp` loads `bytes` a lane at the addresses `at` from the load at `pc`, whose sectors go in flight.
+    pub(crate) fn plain_load(&mut self, warp: (usize, usize), pc: usize, at: &[u64], bytes: u64) {
+        let sectors: BTreeSet<u64> =
+            at.iter().flat_map(|at| at / SECTOR_BYTES..(at + bytes).div_ceil(SECTOR_BYTES)).collect();
+        for at in at {
+            self.global(*at, bytes, Global::Load);
+        }
+        let flight = self.flights.entry(warp).or_default();
+        *flight.loads.entry(pc).or_default() += sectors.len() as u64;
+        flight.sectors += sectors.len() as u64;
+        flight.most = flight.most.max(flight.sectors);
+    }
+
+    /// Warp `warp` reads what the load at `pc` brought: every issue of it has landed.
+    pub(crate) fn load_read(&mut self, warp: (usize, usize), pc: usize) {
+        if let Some(flight) = self.flights.get_mut(&warp)
+            && let Some(sectors) = flight.loads.remove(&pc)
+        {
+            flight.sectors -= sectors;
+        }
+    }
+
+    /// The cluster ran: each of its CTAs had at most its warps' most in flight at once.
+    pub(crate) fn cluster_ran(&mut self) {
+        let mut ctas: BTreeMap<usize, u64> = BTreeMap::new();
+        for ((c, _), flight) in std::mem::take(&mut self.flights) {
+            *ctas.entry(c).or_default() += flight.most;
+        }
+        let most = ctas.into_values().max().unwrap_or(0);
+        self.work.load_sectors_in_flight = self.work.load_sectors_in_flight.max(most);
+    }
+
+    fn span(&mut self, buffer: usize, span: std::ops::Range<u64>, how: Global) {
+        let reads = matches!(how, Global::Load | Global::Copy | Global::Atomic);
+        let writes = matches!(how, Global::Store | Global::Atomic);
         let mut at = span.start;
         while at < span.end {
             let page = self.pages.entry((buffer, at / PAGE_BYTES)).or_insert_with(|| {
-                Box::new(Page { read: [0; PAGE_WORDS], written: [0; PAGE_WORDS] })
+                Box::new(Page { read: [0; PAGE_WORDS], written: [0; PAGE_WORDS], sectors: [0; PAGE_SECTORS / 64] })
             });
             let end = span.end.min((at / PAGE_BYTES + 1) * PAGE_BYTES);
+            if reads {
+                for sector in (at % PAGE_BYTES) / SECTOR_BYTES..((end - 1) % PAGE_BYTES) / SECTOR_BYTES + 1 {
+                    let (word, bit) = (sector as usize / 64, sector % 64);
+                    if page.sectors[word] >> bit & 1 == 0 && how == Global::Load {
+                        self.work.load_sectors += 1;
+                    }
+                    page.sectors[word] |= 1 << bit;
+                }
+            }
             while at < end {
                 let bit = at % 64;
                 let count = (64 - bit).min(end - at);
@@ -125,7 +200,8 @@ impl Tally {
     /// memory: each of its rows within the map's dimensions is read.
     pub(crate) fn tensor_copy(&mut self, param: usize, coords: &[i64], box_bytes: u64) -> Result<(), String> {
         self.work.shared_bytes += box_bytes;
-        let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?.clone();
+        let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
+        let map = map.clone();
         // The row's elements within the innermost dimension.
         let first = coords[0].max(0);
         let last = (coords[0] + i64::from(map.boxes[0])).min(map.dims[0] as i64);
@@ -150,7 +226,7 @@ impl Tally {
             }
             if inside {
                 self.work.tma_bytes += row.end - row.start;
-                self.span(map.buffer, place + row.start..place + row.end, (true, false));
+                self.span(map.buffer, place + row.start..place + row.end, Global::Copy);
             }
         }
         Ok(())

@@ -42,7 +42,7 @@ pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
 use numbers::Numbers;
 pub use tally::EmittedWork;
-pub(crate) use tally::{MapGeometry, Tally};
+pub(crate) use tally::{Global, MapGeometry, Tally};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
@@ -2076,6 +2076,9 @@ impl<'a> Machine<'a> {
             if machine.ctas.iter().all(|c| c.warps.iter().all(|w| w.live == 0)) {
                 machine.check_exit()?;
                 machine.finish();
+                if let Some(tally) = machine.tally.as_deref_mut() {
+                    tally.cluster_ran();
+                }
                 return Ok(Some(machine.followers.on));
             }
             if !progress {
@@ -2243,6 +2246,9 @@ impl<'a> Machine<'a> {
         let mut moved = false;
         loop {
             self.note_visit(w, mask, pc);
+            if self.tally.is_some() {
+                self.note_flight((c, w), mask, pc);
+            }
             let warp = &mut self.ctas[c].warps[w];
             warp.steps += 1;
             if warp.steps > RUNAWAY_STEPS {
@@ -5248,6 +5254,25 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// The lanes `mask` of warp `(c, w)` come to the instruction at `pc`: each plain global load whose register it reads
+    /// has landed (`Tally::load_read`).
+    fn note_flight(&mut self, (c, w): (usize, usize), mask: u32, pc: usize) {
+        let program = self.program;
+        let op = &program.ops[pc];
+        let lane = mask.trailing_zeros() as usize;
+        let read: Vec<usize> = op
+            .uses
+            .iter()
+            .map(|reg| self.ctas[c].warps[w].regs.get(*reg, lane))
+            .filter(|val| program.is_loaded(*val))
+            .map(|val| val.by as usize - 1)
+            .collect();
+        let Some(tally) = self.tally.as_deref_mut() else { return };
+        for load in read {
+            tally.load_read((c, w), load);
+        }
+    }
+
     fn global_load(
         &mut self,
         (c, w): (usize, usize),
@@ -5272,7 +5297,8 @@ impl<'a> Machine<'a> {
         {
             ragged(self, reach.buffer);
             if let Some(tally) = self.tally.as_deref_mut() {
-                tally.requests(mask, &reach.at, total.into(), (true, false));
+                let at: Vec<u64> = lanes(mask).map(|lane| reach.at[lane]).collect();
+                tally.plain_load((c, w), pc, &at, total.into());
             }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
@@ -5292,16 +5318,18 @@ impl<'a> Machine<'a> {
         } else {
             self.part_ways((c, w), mask, addr);
             let base_reg = reg_of(&addr.base);
+            let mut loaded_at = Vec::new();
             for lane in lanes(mask) {
                 let from = self.global_addr((c, w, lane), addr);
                 let place = self.check_global_access(base_reg, from, total, total, false, false)?;
                 if let Some((buffer, _)) = place {
                     ragged(self, buffer);
-                    if let Some(tally) = self.tally.as_deref_mut() {
-                        tally.global(from.bits, total.into(), (true, false));
-                    }
+                    loaded_at.push(from.bits);
                 }
                 at[lane] = place.map(|_| from.bits);
+            }
+            if let Some(tally) = self.tally.as_deref_mut() {
+                tally.plain_load((c, w), pc, &loaded_at, total.into());
             }
         }
         if !words || lanes(mask).all(|lane| at[lane].is_none()) {
@@ -5333,8 +5361,10 @@ impl<'a> Machine<'a> {
             _ => return Err("is no store".into()),
         };
         let total = bytes * src.len() as u32;
-        // An atomic reads what it changes; a reduction, like a store, only writes (`NV.Bounds.Count.add`).
-        let reads = matches!(op.inst, PtxInst::AtomGlobalCas { .. } | PtxInst::AtomGlobalAddU32 { .. });
+        let how = match op.inst {
+            PtxInst::AtomGlobalCas { .. } | PtxInst::AtomGlobalAddU32 { .. } => Global::Atomic,
+            _ => Global::Store,
+        };
         // Of reductions, only sums of floats have vectors.
         let vectors = !adds || self.launch.vector_reductions && matches!(op.inst, PtxInst::RedGlobal { op: RedOp::AddF32, .. });
         let scalar = src.len() == 1 && vectors;
@@ -5347,7 +5377,7 @@ impl<'a> Machine<'a> {
         });
         if let Some(reach) = reach {
             if let Some(tally) = self.tally.as_deref_mut() {
-                tally.requests(mask, &reach.at, total.into(), (reads, true));
+                tally.requests(mask, &reach.at, total.into(), how);
             }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
@@ -5372,7 +5402,7 @@ impl<'a> Machine<'a> {
             }
             let at = self.global_addr(place, addr);
             if let Some(tally) = self.tally.as_deref_mut().filter(|_| at.is_known()) {
-                tally.global(at.bits, total.into(), (reads, true));
+                tally.global(at.bits, total.into(), how);
             }
             if adds {
                 self.check_global_aligned(at, total)?;
@@ -5531,7 +5561,7 @@ impl<'a> Machine<'a> {
         }
         if let (Some(reach), Some(size)) = (&reach, size) {
             if let Some(tally) = self.tally.as_deref_mut() {
-                tally.requests(mask, &reach.at, size.1.into(), (true, false));
+                tally.requests(mask, &reach.at, size.1.into(), Global::Copy);
             }
             self.note_move(reach.buffer, 16);
             if self.launch.buffers[reach.buffer].is_scratch {
@@ -5551,7 +5581,7 @@ impl<'a> Machine<'a> {
                 if bytes.is_known() && bytes.bits > 0 {
                     self.check_global_access(src_base_reg, from, 16, bytes.bits as u32, false, false)?;
                     if let Some(tally) = self.tally.as_deref_mut().filter(|_| from.is_known()) {
-                        tally.global(from.bits, bytes.bits, (true, false));
+                        tally.global(from.bits, bytes.bits, Global::Copy);
                     }
                 } else if !bytes.is_known() {
                     if self.may_scratch.get(src_base_reg as usize) == Some(&true) {

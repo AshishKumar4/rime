@@ -2138,6 +2138,82 @@ mod tests {
         }
     }
 
+    /// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread
+    /// all before its stores (`together`) or each just before the store of what it brings.
+    fn copied(ctas: u32, per: u32, together: bool) -> EmittedWork {
+        let floats = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(1),
+            dims: [
+                DimConstraint::Fixed(128 * per * ctas),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let mut abi = row_of_floats(ctas);
+        (abi.arg_specs, abi.ret_specs) = (vec![floats], vec![floats]);
+        let load = |i: u32| format!("ld.global.f32 %f{i}, [%rd3+{}];", 512 * i);
+        let store = |i: u32| format!("st.global.f32 [%rd4+{}], %f{i};", 512 * i);
+        let moves: Vec<String> = if together {
+            (0..per).map(load).chain((0..per).map(store)).collect()
+        } else {
+            (0..per).flat_map(|i| [load(i), store(i)]).collect()
+        };
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, %ctaid.x;
+             mad.lo.u32 %r2, %r1, {}, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             {}
+             ret;",
+            128 * per,
+            moves.join("\n")
+        );
+        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+        let kernel = PtxKernel {
+            name: "copied".into(),
+            params: vec![param("in"), param("out")],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        };
+        let floats = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [u64::from(128 * per * ctas), 0, 0, 0, 0] };
+        emitted_work(&kernel, &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[]).expect("a launch")
+    }
+
+    /// A warp holds a plain load in flight until it reads what the load brings: loads issued before any of their
+    /// results is read are in flight together, a load read at once is alone (Little's law's concurrency).
+    #[test]
+    fn loads_are_in_flight_until_their_warp_reads_them() {
+        for together in [false, true] {
+            let work = copied(2, 4, together);
+            // Each warp's load of a float a lane is 4 sectors; 4 warps a CTA.
+            assert_eq!(work.load_sectors, 2 * 4 * 16, "{together}");
+            assert_eq!(work.load_sectors_in_flight, if together { 4 * 16 } else { 16 }, "{together}");
+            assert_eq!((work.read_bytes, work.write_bytes), (2 * 4 * 512, 2 * 4 * 512), "{together}");
+        }
+    }
+
+    /// The same copy, as many bytes over as many CTAs: bound by the L2 where each thread's loads go out together, by its
+    /// loads in flight where each waits for the last, as row 20063's stager did.
+    #[test]
+    fn a_launch_that_waits_on_each_load_is_refused() {
+        use crate::codegen::floor::{LaunchShape, emitted_floor, work_binds};
+        let shape = LaunchShape { ctas: 296, threads: 128, smem_bytes: 8192 };
+        let floor = |together: bool| emitted_floor(TargetSm::Sm100a, &copied(296, 8, together), shape).unwrap();
+        assert_eq!(work_binds(&floor(true)), Ok(()));
+        let refused = work_binds(&floor(false)).expect_err("its loads wait one at a time");
+        assert!(refused.contains("in flight"), "{refused}");
+    }
+
     fn turning_backward(target_sm: TargetSm, mask: AttentionMask) -> GeneratedKernel {
         emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "turns".into(),
