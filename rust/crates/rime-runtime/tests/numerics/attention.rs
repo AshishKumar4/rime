@@ -3,7 +3,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
-    AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
+    AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
@@ -706,7 +706,8 @@ fn surface_spec(
         mask: AttentionMask::Full,
         softcap,
         gqa_ratio: (call.heads / call.kv_heads) as u32,
-        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, call.width as u32),
+        // The swizzle of the tiles' rows, whose columns pass a narrower head (`checked_tile_cols`).
+        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, checked_tile_cols(MmaDType::Bf16, call.width as u32).unwrap()),
         surface: AttentionSurface { heads: call.heads as u32, ..surface },
         kv_splits: 1,
         packed_heads: 1,
@@ -881,6 +882,8 @@ fn attention_takes_its_whole_surface() {
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), None);
     // Query and key heads 192 wide over values of 128, as DeepSeek's latent heads train.
     let latent = (Call { width: 192, value_width: 128, ..call }, Bias::Separable, None, None, None, None);
+    // Heads 72 wide, as DiT-XL's 1152 over 16 heads: tiles of 80 columns, the 8 past each head zeros.
+    let dit = (Call { width: 72, value_width: 72, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), None, None);
     let bhsd = Call { layout: AttentionLayout::Bhsd, ..call };
     let cases = [
         (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), None),
@@ -888,7 +891,7 @@ fn attention_takes_its_whole_surface() {
         (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
         (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent]) {
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent, dit]) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);
@@ -1310,6 +1313,9 @@ fn mla_heads(d: usize, dv: usize) {
 /// packs a key head's 8), each row its own number of keys. Its own rows, causal; rows the batch rows choose, three
 /// queries each with sinks of each query and a carried state, split and merged; head-major pages of 64 keys with spans
 /// and sinks of each head; pages of 16 keys split; pages of one key that it gathers, the values the keys' leading half.
+/// Under a bias of each query head that the packed rows each read their own of: a band from each query's origin with
+/// spans, sinks of each query and a cap (a speculative verify's); a key's over pages; a dense one over the cache's whole
+/// reach, which rows of their own lengths walk, split.
 #[test]
 fn decoding_reads_every_cache_on_the_forward() {
     const B: usize = 2;
@@ -1330,6 +1336,9 @@ fn decoding_reads_every_cache_on_the_forward() {
         splits: u32,
         values_in_key: bool,
         codes: Option<Codes>,
+        bias: Option<Bias>,
+        cap: Option<f32>,
+        width: usize,
     }
     let base = Case {
         what: "",
@@ -1344,6 +1353,9 @@ fn decoding_reads_every_cache_on_the_forward() {
         splits: 1,
         values_in_key: false,
         codes: None,
+        bias: None,
+        cap: None,
+        width: HEAD_DIM,
     };
     let (s8_token, e4m3_blocks, e5m2_token) = (
         Codes { kind: CodeKind::S8, scales: CodeScales::Token },
@@ -1387,13 +1399,28 @@ fn decoding_reads_every_cache_on_the_forward() {
             codes: Some(s8_token),
             ..base
         },
+        Case {
+            what: "band, sinks of each query, capped",
+            queries: 4,
+            spans: true,
+            sinks: Some(Sinks::Query),
+            bias: Some(Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false }),
+            cap: Some(20.0),
+            ..base
+        },
+        Case { what: "a key's bias over pages of 16", pages: Some(Pages { size: 16, head_major: true }), bias: Some(Bias::Key { rows: false, heads: true }), ..base },
+        Case { what: "a dense bias, split", queries: 2, causal: true, splits: 2, bias: Some(Bias::Dense { rows: true, heads: false }), ..base },
+        // Heads 72 wide (DiT-XL's), whose tiles' 8 columns past each head the loads fill with zeros.
+        Case { what: "heads 72 wide over pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), width: 72, ..base },
+        Case { what: "heads 72 wide, split", queries: 3, causal: true, splits: 2, width: 72, ..base },
     ];
     let (gpu, mut stream, target_sm) = device();
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
     let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
     let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap();
     for case in cases {
-        let (t, d) = (case.queries, HEAD_DIM);
+        let (t, d) = (case.queries, case.width);
+        let scale = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
         let dv = if case.values_in_key { d / 2 } else { d };
         let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
         let q = filled(B * t * HQ * d, 3);
@@ -1478,15 +1505,17 @@ fn decoding_reads_every_cache_on_the_forward() {
             }
         };
         let (k_wide, v_wide) = (wide(&k), wide(&v));
+        let bias = case.bias.map(|bias| BiasCase::new(bias, call));
+        let bias_of = |row: usize, head: usize, query: usize, key: usize| bias.as_ref().map_or(0.0, |bias| bias.of(row, head, query, key));
         let reference = Reference {
             call,
             sees: &sees,
             initial: &initial,
             values: if case.values_in_key { &k_wide } else { &v_wide },
             value_heads_width: if case.values_in_key { d } else { dv },
-            bias: &|_, _, _, _| 0.0,
+            bias: &bias_of,
             fill: None,
-            cap: None,
+            cap: case.cap.map(f64::from),
             drop: &|_, _, _, _| 1.0,
             scales: &|_, _, _, _| 1.0,
             rounds: None,
@@ -1601,6 +1630,9 @@ fn decoding_reads_every_cache_on_the_forward() {
                 });
             }
         }
+        if let Some(bias) = &bias {
+            args.extend(bias.operands(&gpu, &mut stream));
+        }
         // A split call's starts join at the merge.
         let mut starting: Vec<Tensor> = Vec::new();
         match case.sinks {
@@ -1634,9 +1666,11 @@ fn decoding_reads_every_cache_on_the_forward() {
             seq_kv: CAP as u32,
             num_q_heads: HQ as u32,
             num_kv_heads: HKV as u32,
+            head_dim: d as u32,
             value_dim: dv as u32,
             page_size: case.pages.map_or(0, |pages| pages.size),
             mask: if case.causal { AttentionMask::Causal } else { AttentionMask::Full },
+            softcap: case.cap.is_some(),
             requested_splits: case.splits,
             batch: B as u32,
             // A cache of codes lands them in each stage too.
@@ -1658,8 +1692,10 @@ fn decoding_reads_every_cache_on_the_forward() {
             carried: case.carried.filter(|_| !split),
             cache: Some(KeyCache { pages: case.pages, sources: case.sources, partials: split, codes: case.codes }),
             values_in_key: case.values_in_key,
+            bias: case.bias,
             ..AttentionSurface::default()
         };
+        let scalars: Vec<Scalar> = [scale].into_iter().chain(case.cap.map(Scalar::F32)).collect();
         let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
         .unwrap_or_else(|e| panic!("{}: {e}", case.what));
         let refs: Vec<&Tensor> = args.iter().collect();
@@ -1667,7 +1703,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             let splits = plan.kv_splits as usize;
             let parts = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits, dv])).unwrap();
             let part_sums = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits])).unwrap();
-            stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &[scale_log2e()]).unwrap()).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &scalars).unwrap()).unwrap();
             let merge = emit_decode_merge_ptx(DecodeMergeSpec {
                 target_sm,
                 io_dtype: ReductionIoDType::Bf16,
@@ -1690,7 +1726,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         } else {
             let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B, t, HQ, dv])).unwrap();
             let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B, HQ, t])).unwrap();
-            stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &[scale_log2e()]).unwrap()).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &scalars).unwrap()).unwrap();
             (values(&mut stream, &output), values(&mut stream, &lse))
         };
         let want = if split { out.clone() } else { laid(call, &out, dv) };
