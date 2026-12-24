@@ -191,7 +191,8 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
     (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false) ∨
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
     (is_bwd = true → block_kv = block_q) ∧
-    (family ≠ .HopperWgmmaTma → block_kv ≤ 128))
+    (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
+    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
     (ha : a = 8 ∨ a = 16 ∨ a = 32 ∨ a = 64)
@@ -1441,13 +1442,15 @@ private theorem derive_prefill_tmem_spec
           exact ⟨hr.1, hr.2.2.1, hr.2.1, by omega, fun h => by cases h⟩
 
 @[step]
-private theorem warpgroups_hold_spec (is_hopper is_bwd : Bool) (rows : Std.U32) :
-    codegen.attention.plan.warpgroups_hold is_hopper is_bwd rows ⦃ r =>
-      r = true → rows.val = 64 ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
+private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
+    codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide rows ⦃ r =>
+      r = true → (rows.val = 64 ∧ (is_bwd = true → wide = false)) ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
         (rows.val = 32 ∧ is_bwd = true ∧ is_hopper = false) ⦄ := by
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
-  · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
+  · simp only [h64, ↓reduceIte]
+    cases is_hopper <;> cases is_bwd <;> cases wide <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok] <;>
+      decide
   · simp only [h64, ↓reduceIte]
     by_cases h128 : rows = 128#u32
     · simp only [h128, ↓reduceIte]
@@ -1732,7 +1735,19 @@ private theorem validate_prefill_tiles_spec
       simp only [bind_ok, ↓reduceIte]
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        apply WP.spec_bind (warpgroups_hold_spec _ is_bwd local_q)
+        -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
+        apply WP.spec_bind (Pₘ := fun (w : Bool) => w = true ↔ (128 < head_dim.val ∨ 128 < value_dim.val))
+        · by_cases hh : head_dim > 128#u32
+          · simp only [hh, ↓reduceIte, WP.spec_ok, true_iff]
+            exact Or.inl (by scalar_tac)
+          · simp only [hh, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
+            constructor
+            · intro hv; exact Or.inr (by scalar_tac)
+            · rintro (hd | hv)
+              · exact absurd hd (by scalar_tac)
+              · scalar_tac
+        intro wide hwide
+        apply WP.spec_bind (warpgroups_hold_spec _ is_bwd wide local_q)
         intro holds hholds
         cases holds
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -1758,8 +1773,8 @@ private theorem validate_prefill_tiles_spec
                     have h256 : (256#u32 : U32).val = 256 := by decide
                     rw [h256] at hr
                     refine ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1,
-                      hr.2.2.2.2.2, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_⟩⟩
-                    · rcases hq_ok with h | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
+                      hr.2.2.2.2.2, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_, (fun h => by cases h)⟩⟩
+                    · rcases hq_ok with ⟨h, _⟩ | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
                       · exact Or.inl h
                       · first | exact absurd hh (by decide) | exact Or.inr (Or.inl ⟨h, rfl, hb⟩)
                       · exact absurd hb (by decide)
@@ -1779,12 +1794,16 @@ private theorem validate_prefill_tiles_spec
                 have h256 : (256#u32 : U32).val = 256 := by decide
                 rw [h256] at hr
                 obtain ⟨hd16, hd256, hdm, hv16, hv256, hvm⟩ := hr
-                rcases hq_ok with h | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
-                · exact ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
-                    (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega⟩⟩
+                rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
+                · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
+                    (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
+                  have hw' := hwide.mpr hw
+                  rw [hnw rfl] at hw'
+                  cases hw'
                 · exact absurd hb (by decide)
                 · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
-                    (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega⟩⟩
+                    (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega,
+                      fun _ _ => h⟩⟩
                   intro hhop
                   simp at hh hhop
             · simp only [↓reduceIte, WP.spec_ok]
