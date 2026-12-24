@@ -226,6 +226,7 @@ fn products_of_groups_are_exact() {
         target_sm,
         req,
         b_kn: false,
+        b_parts: 1,
         epilogue_scales: GemmEpilogueScales::default(),
         input_tiled_scales: false,
         round_pre_act: false,

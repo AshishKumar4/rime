@@ -388,6 +388,9 @@ impl Nccl {
                         "ncclAlltoAll",
                         (self.all_to_all)(from, to, count, element, handle, stream),
                     ),
+                    Kind::RaggedAllToAll => {
+                        unreachable!("a ragged all-to-all is no call of NCCL's: see `Step::ragged_all_to_all`")
+                    }
                     Kind::Permute(_) => {
                         // Grouped as they are, no rank waits for one to get before it gives. One may be both.
                         let gives = peers.gives.map(|peer| {

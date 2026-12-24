@@ -17,7 +17,7 @@ use crate::exchange::{Exchange, Kind, Peers, Room, together};
 use crate::kernel::{Code, Launch};
 use crate::number::Number;
 use crate::options::Options;
-use crate::program::{Along, Body, Function, Param};
+use crate::program::{Along, Body, Function, Param, Space};
 use crate::sharding::{Axis, Dim, Sharding};
 
 pub(crate) const B200: DeviceTarget = DeviceTarget {
@@ -146,6 +146,7 @@ fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &
         Kind::ReduceScatter { by, .. } => part(&reduced(*by)),
         Kind::AllToAll { .. } => all.iter().flat_map(|bytes| part(bytes)).collect(),
         Kind::Permute(_) => what.givers(group)[place].map_or_else(|| vec![0; size], |giver| all[giver].to_vec()),
+        Kind::RaggedAllToAll => unreachable!("a ragged all-to-all is not of each operand by itself"),
     };
     assert_eq!(found.len(), size, "{what:?}");
     Ok(found)
@@ -165,11 +166,17 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
-            Action::Exchange(what, elements) => {
+            Action::Exchange(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
-                for ((element, mine), to) in elements.iter().zip(&ins).zip(writes) {
-                    memory[*to] = exchange(what, *element, mine, memory[*to].len(), peer)?;
+                if what.kind == Kind::RaggedAllToAll {
+                    let of: Vec<&Shape> = shapes.iter().collect();
+                    let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
+                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins)?;
+                    continue;
+                }
+                for ((shape, mine), to) in shapes.iter().zip(&ins).zip(writes) {
+                    memory[*to] = exchange(what, shape.element, mine, memory[*to].len(), peer)?;
                 }
             }
             Action::Launch(kernel) => {
@@ -298,7 +305,7 @@ fn split_along(rank: usize, dim: usize, axes: &[Axis]) -> Sharding {
 
 impl Maker {
     pub(crate) fn new(seed: u64) -> Self {
-        let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new() };
+        let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new(), spaces: Vec::new() };
         let program = Program {
             name: "made".into(),
             values: Vec::new(),
@@ -358,6 +365,7 @@ impl Maker {
     pub(crate) fn returns(&mut self, results: &[Value]) -> Program {
         self.program.bodies[0].results = results.to_vec();
         self.program.functions[0].results = vec![None; results.len()];
+        self.program.functions[0].spaces = vec![Space::Device; results.len()];
         self.program.clone().checked().expect("a program that fits together")
     }
 
