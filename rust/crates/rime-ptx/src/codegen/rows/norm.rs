@@ -33,28 +33,17 @@ use crate::codegen::rows::primitives::{
 };
 use crate::codegen::tma::BufferDType;
 
-/// Per-operand storage dtypes, optional pre-computed sum-of-squares total, and element-program
-/// hooks extending [`RowNormSpec`] without altering its Aeneas-extracted hardware plan struct.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RowNormOperands<'a> {
-    /// Forward `y` / backward `dy` storage dtype (`None` defaults to `spec.io_dtype`).
+/// Copyable operand-width and supplied-total modifiers for [`RowNormSpec`] used by cost pricing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RowNormPriceOpts {
     pub out_dtype: Option<ReductionIoDType>,
-    /// Weight (`scale`) & bias storage dtype (`None` defaults to `spec.io_dtype`).
     pub weight_dtype: Option<ReductionIoDType>,
-    /// Gate (`gate` & `dgate`) storage dtype (`None` defaults to `spec.io_dtype`).
     pub gate_dtype: Option<ReductionIoDType>,
-    /// Residual branch (`branch`) storage dtype (`None` defaults to `spec.io_dtype`).
     pub branch_dtype: Option<ReductionIoDType>,
-    /// Forward only: caller supplies pre-computed per-row `sum(x^2)` (`f32[R]`), skipping Pass 1.
     pub has_total: bool,
-    /// Forward activation epilogue (`1`-lane `y_pre -> y`) or backward epilogue derivative
-    /// (`1`-lane `y_pre -> f'(y_pre)` multiplied into `dy`).
-    pub epilogue_hook: Option<&'a Program>,
-    /// Backward only: post-`dx` element program absorbing residual cotangent sums (`hook=`).
-    pub cotangent_hook: Option<&'a Program>,
 }
 
-impl RowNormOperands<'_> {
+impl RowNormPriceOpts {
     pub const fn out_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
         match self.out_dtype {
             Some(dt) => dt,
@@ -81,6 +70,55 @@ impl RowNormOperands<'_> {
             Some(dt) => dt,
             None => spec.io_dtype,
         }
+    }
+}
+
+/// Per-operand storage dtypes, optional pre-computed sum-of-squares total, and element-program
+/// hooks extending [`RowNormSpec`] without altering its Aeneas-extracted hardware plan struct.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RowNormOperands<'a> {
+    /// Forward `y` / backward `dy` storage dtype (`None` defaults to `spec.io_dtype`).
+    pub out_dtype: Option<ReductionIoDType>,
+    /// Weight (`scale`) & bias storage dtype (`None` defaults to `spec.io_dtype`).
+    pub weight_dtype: Option<ReductionIoDType>,
+    /// Gate (`gate` & `dgate`) storage dtype (`None` defaults to `spec.io_dtype`).
+    pub gate_dtype: Option<ReductionIoDType>,
+    /// Residual branch (`branch`) storage dtype (`None` defaults to `spec.io_dtype`).
+    pub branch_dtype: Option<ReductionIoDType>,
+    /// Forward only: caller supplies pre-computed per-row `sum(x^2)` (`f32[R]`), skipping Pass 1.
+    pub has_total: bool,
+    /// Forward activation epilogue (`1`-lane `y_pre -> y`) or backward epilogue derivative
+    /// (`1`-lane `y_pre -> f'(y_pre)` multiplied into `dy`).
+    pub epilogue_hook: Option<&'a Program>,
+    /// Backward only: post-`dx` element program absorbing residual cotangent sums (`hook=`).
+    pub cotangent_hook: Option<&'a Program>,
+}
+
+impl RowNormOperands<'_> {
+    pub const fn price_opts(self) -> RowNormPriceOpts {
+        RowNormPriceOpts {
+            out_dtype: self.out_dtype,
+            weight_dtype: self.weight_dtype,
+            gate_dtype: self.gate_dtype,
+            branch_dtype: self.branch_dtype,
+            has_total: self.has_total,
+        }
+    }
+
+    pub const fn out_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
+        self.price_opts().out_dtype(spec)
+    }
+
+    pub const fn weight_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
+        self.price_opts().weight_dtype(spec)
+    }
+
+    pub const fn gate_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
+        self.price_opts().gate_dtype(spec)
+    }
+
+    pub const fn branch_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
+        self.price_opts().branch_dtype(spec)
     }
 
     fn legalize_dtype(self, spec: RowNormSpec) -> ReductionIoDType {
@@ -335,7 +373,8 @@ fn emit_fwd_norm_elem(
         body.push(format!("mul.f32 {val_reg}, {val_reg}, %f_m;"));
     } else {
         body.push(format!("mul.f32 {val_reg}, {val_reg}, %f_mult;"));
-        if spec.after_cast || spec.gate_form.is_rounded() {
+        // Dew `norm_swiglu.py:725-733` rounds `x * mult` before `* w` only when weighted.
+        if spec.has_weight && (spec.after_cast || spec.gate_form.is_rounded()) {
             emit_round_to_io_f32(body, val_reg, out_dtype);
         }
         if let Some(w) = w_reg {
@@ -579,8 +618,10 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if can_vec_p2 {
             body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_y_row;".into());
         }
-        if has_stream && can_vec_p1 {
+        if has_stream && (can_vec_p1 || can_vec_p2) {
             body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_stream_row;".into());
+        }
+        if has_stream && can_vec_p1 {
             body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_branch_row;".into());
         }
         if is_gated && ((spec.gate_form.is_gate_first() && can_vec_p1) || can_vec_p2) {
@@ -1595,6 +1636,11 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         } else {
             body.push("mov.f32 %f_xhat, %f_xhat_raw;".into());
         }
+        // Preserve unrounded `x * mult` for unweighted epilogues (Dew `norm_swiglu.py:791-796`
+        // rounds `product` only when weighted), while keeping `%f_xhat` rounded for `dw`/`dgate`.
+        if ops.epilogue_hook.is_some() && !spec.has_weight {
+            body.push("mov.f32 %f_ypre, %f_xhat;".into());
+        }
         if spec.after_cast || spec.gate_form.is_rounded() {
             emit_round_to_io_f32(body, "%f_xhat", out_dtype);
         }
@@ -1604,8 +1650,6 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                 body.push("mul.f32 %f_ypre, %f_val, %f_ypre;".into());
             } else if spec.has_weight {
                 body.push("mul.f32 %f_ypre, %f_xhat, %f_w;".into());
-            } else {
-                body.push("mov.f32 %f_ypre, %f_xhat;".into());
             }
             if has_ep_bias {
                 if w_bytes == io_bytes {
@@ -1729,10 +1773,10 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             body.push("fma.rn.f32 %f_dx, %f_neg_m, %f_inv, %f_dx;".into());
         } else if spec.inverse_rounded {
             body.push("mul.f32 %f_dx, %f_m, %f_mult;".into());
-            emit_round_to_io_f32(&mut body, "%f_dx", spec.io_dtype);
+            emit_round_to_io_f32(&mut body, "%f_dx", out_dtype);
             body.push("add.f32 %f_std, %f_val, %f_val;".into());
             body.push("mul.f32 %f_std, %f_std, %f_corr;".into());
-            emit_round_to_io_f32(&mut body, "%f_std", spec.io_dtype);
+            emit_round_to_io_f32(&mut body, "%f_std", out_dtype);
             body.push("add.f32 %f_dx, %f_dx, %f_std;".into());
         } else {
             body.push("mul.f32 %f_dx, %f_m, %f_mult;".into());

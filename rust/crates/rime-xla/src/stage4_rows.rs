@@ -22,7 +22,8 @@ use rime_ptx::codegen::rows::{
     GateActivation, GateForm, GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec,
     MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel,
     PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec,
-    RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, RowSpecError, SinkhornSpec,
+    RowNormEpilogue, RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec, RowSpecError,
+    SinkhornSpec,
     StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx_with_facts,
     emit_chunked_prefix_scan_ptx_with_facts, emit_gated_read_ptx_with_facts,
     emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_hooked,
@@ -270,68 +271,6 @@ fn collapsed_hook_out_tag(out: CollapsedHookOut) -> u8 {
     }
 }
 
-fn build_collapsed_hook_outs(
-    tags: &[u8],
-    program: &Program,
-    streams: u32,
-) -> Result<Vec<CollapsedHookOut>, String> {
-    if tags.is_empty() || streams == 0 {
-        return Err("mhc_collapsed_norm hook_outs must be non-empty with streams > 0".into());
-    }
-    let mut outs = Vec::with_capacity(tags.len());
-    let mut offset = 0usize;
-    let s_usize = streams as usize;
-    for &tag in tags {
-        let count = match tag {
-            0 => 1,
-            1 | 2 => s_usize,
-            other => return Err(format!("unknown CollapsedHookOut tag {other}")),
-        };
-        let Some(slice) = program.outputs().get(offset..offset + count) else {
-            return Err("mhc_collapsed_norm hook_outs exceeds program outputs".into());
-        };
-        let dt = slice[0].dtype;
-        if slice.iter().any(|o| o.dtype != dt) {
-            return Err(
-                "mhc_collapsed_norm parted/rowsums hook outputs must share one dtype".into(),
-            );
-        }
-        outs.push(match tag {
-            0 => CollapsedHookOut::Row(dt),
-            1 => CollapsedHookOut::Parted(dt),
-            2 => CollapsedHookOut::RowSums(dt),
-            _ => unreachable!(),
-        });
-        offset += count;
-    }
-    if offset != program.outputs().len() {
-        return Err("mhc_collapsed_norm hook_outs does not cover all program outputs".into());
-    }
-    Ok(outs)
-}
-
-fn parse_collapsed_hook_outs_attr(
-    spec_str: &str,
-    program: &Program,
-    streams: u32,
-) -> Result<Vec<CollapsedHookOut>, String> {
-    let mut tags = Vec::new();
-    for raw in spec_str.split(',') {
-        let tok = raw.trim();
-        if tok.is_empty() {
-            return Err("empty entry in mhc_collapsed_norm hook_outs".into());
-        }
-        let tag = match tok {
-            "row" => 0,
-            "parted" => 1,
-            "rowsums" => 2,
-            other => return Err(format!("unsupported mhc_collapsed_norm hook_out {other:?}")),
-        };
-        tags.push(tag);
-    }
-    build_collapsed_hook_outs(&tags, program, streams)
-}
-
 /// Canonical serialized Stage 4 `rows` kernel plan carried inside `backend_config` (`"RXS4"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4RowsPlan {
@@ -493,7 +432,16 @@ impl Stage4RowsPlan {
         let op1 = operands.get(1);
         let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
             match self {
-                Self::RowNorm { spec, backward, .. } if spec.threads_per_block == 0 => {
+                Self::RowNorm {
+                    spec,
+                    backward,
+                    out_dtype,
+                    weight_dtype,
+                    gate_dtype,
+                    branch_dtype,
+                    has_total,
+                    ..
+                } if spec.threads_per_block == 0 => {
                     let fixed_ctas = if *backward && (spec.has_weight || spec.has_bias) {
                         let partial_idx = 1
                             + usize::from(spec.gate_form.is_gated())
@@ -503,7 +451,18 @@ impl Stage4RowsPlan {
                         None
                     };
                     Some((
-                        RowPriceSpec::RowNorm { spec: *spec, backward: *backward, fixed_ctas },
+                        RowPriceSpec::RowNorm {
+                            spec: *spec,
+                            backward: *backward,
+                            fixed_ctas,
+                            opts: RowNormPriceOpts {
+                                out_dtype: *out_dtype,
+                                weight_dtype: *weight_dtype,
+                                gate_dtype: *gate_dtype,
+                                branch_dtype: *branch_dtype,
+                                has_total: *has_total,
+                            },
+                        },
                         dim_u32(op0, 0)?,
                         dim_u32(op0, 1)?,
                     ))
@@ -536,10 +495,18 @@ impl Stage4RowsPlan {
                     dim_u32(op0, 0)?,
                     spec.dim.saturating_mul(spec.dim),
                 )),
-                Self::MixedSources { spec, .. } if spec.threads_per_block == 0 => Some((
-                    RowPriceSpec::MixedSources(*spec),
+                Self::MixedSources { spec, opts, .. } if spec.threads_per_block == 0 => {
+                    let div = spec.sources.saturating_sub(u32::from(opts.last_partial)).max(1);
+                    Some((
+                        RowPriceSpec::MixedSources(*spec, *opts),
+                        dim_u32(op0, 0)?,
+                        div_u32(op0, 1, div)?,
+                    ))
+                }
+                Self::GatedRead { spec, .. } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::GatedRead(*spec),
                     dim_u32(op0, 0)?,
-                    div_u32(op0, 1, spec.sources)?,
+                    div_u32(op0, 1, spec.ways)?,
                 )),
                 Self::BlockQuantize { spec, .. } if spec.threads_per_block == 0 => {
                     let (rows, raw_cols) = if spec.batched {
@@ -1454,7 +1421,7 @@ impl Stage4RowsPlan {
                         for _ in 0..n_outs {
                             tags.push(cur.read_u8()?);
                         }
-                        let outs = build_collapsed_hook_outs(&tags, &prog, streams)
+                        let outs = CollapsedHookOut::from_tags(&tags, &prog, streams)
                             .map_err(XlaError::Wire)?;
                         Some((prog, outs))
                     } else {
@@ -1904,7 +1871,7 @@ impl Stage4RowsPlan {
                     for _ in 0..n_outs {
                         tags.push(cur.read_u8()?);
                     }
-                    let outs = build_collapsed_hook_outs(&tags, &prog, ways)
+                    let outs = CollapsedHookOut::from_tags(&tags, &prog, ways)
                         .map_err(XlaError::Wire)?;
                     Some((prog, outs))
                 } else {
@@ -2226,7 +2193,7 @@ fn build_rows_plan(
                             )));
                         }
                     };
-                    let outs = match parse_collapsed_hook_outs_attr(outs_str, &prog, streams) {
+                    let outs = match CollapsedHookOut::parse_list(outs_str, &prog, streams) {
                         Ok(o) => o,
                         Err(reason) => return Ok(Err(reason)),
                     };
@@ -2483,7 +2450,7 @@ fn build_rows_plan(
                         Ok(p) => p,
                         Err(err) => return Ok(Err(format!("invalid gated_read hook program: {err}"))),
                     };
-                    let outs = match parse_collapsed_hook_outs_attr(outs_str, &prog, ways) {
+                    let outs = match CollapsedHookOut::parse_list(outs_str, &prog, ways) {
                         Ok(o) => o,
                         Err(reason) => return Ok(Err(reason)),
                     };
@@ -5099,7 +5066,7 @@ mod tests {
             ],
             vec![
                 tensor(Dtype::Bf16, &[8, 256], false),
-                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
             ],
             ms_attrs_fwd,
         );
@@ -5126,7 +5093,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[8, 256], false),
                 tensor(Dtype::Bf16, &[8, 256], false),
                 tensor(Dtype::Bf16, &[8, 256], false),
-                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
             ],
             vec![
                 tensor(Dtype::Bf16, &[8, 3 * 256], false),
@@ -5139,9 +5106,34 @@ mod tests {
             ],
             std::mem::take(&mut ms_attrs_bwd),
         );
+        // Single-partial shifted BF16 (sources=1, last_partial=true, arg0 is query [R, D]) with
+        // CM02 auto-thread selection (`threads_per_block` omitted = 0).
+        let sp_compiled = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("mixture".into())),
+                ("sources", AttrValue::I64(1)),
+                ("scaled", AttrValue::Bool(true)),
+                ("shifted", AttrValue::Bool(true)),
+                ("last_partial", AttrValue::Bool(true)),
+                ("emit_stream", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(sp_compiled.block[0] >= 32);
 
-        // R3: gated_read forward + interleaved backward (with other + with parted cotangent hook).
-        let _ = plan_and_compile(
+        // R3: gated_read forward + interleaved backward (with other + with parted cotangent hook)
+        // exercising CM02 thread ranking (`threads_per_block` omitted = 0).
+        let gr_fwd_compiled = plan_and_compile(
             COMPOSITE_GATED_READ,
             vec![
                 tensor(Dtype::Bf16, &[16, 4 * 256], false),
@@ -5154,6 +5146,7 @@ mod tests {
                 ("run_cols", AttrValue::I64(16)),
             ],
         );
+        assert!(gr_fwd_compiled.block[0] >= 32);
         let _ = plan_and_compile(
             COMPOSITE_GATED_READ,
             vec![

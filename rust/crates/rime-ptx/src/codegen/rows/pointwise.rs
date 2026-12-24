@@ -2444,30 +2444,23 @@ pub struct MixedSourcesOptions {
     /// `round_io(state - anchor)`. `p_sources` holds the `N - 1` explicit sources (omitted when
     /// `N == 1`), and `p_state [R, D]` + `p_anchor [R, D]` (`io_dtype`) are passed as inputs.
     pub last_partial: bool,
-    /// Forward: also emit the start-weighed stream `sum_s starts[s] * v_s` (`f32[R, D]`).
-    /// Backward: also accept its cotangent `d_stream [R, D]` (`f32[R, D]`).
+    /// Forward: also emit the start-weighed stream `sum_s starts[s] * v_s` (`io_dtype` when
+    /// `shifted`, else `f32`, `[R, D]`). Backward: accept its cotangent `d_stream` in that dtype.
     pub emit_stream: bool,
 }
 
-/// Emits fused LoopRes+ multi-source depth read (`anchored` or `mixture`):
-/// computes per-source squares and query dots in Pass 1, exact RMS-scaled softmax / anchored
-/// `n * softmax` shares in SMEM, and weighted departure (+ optional shifted state add) in Pass 2.
-pub fn emit_mixed_sources_ptx(spec: MixedSourcesSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
-    emit_mixed_sources_ptx_with_options(spec, MixedSourcesOptions::default(), facts)
-}
-
-fn plan_mixed_sources_inner(
+/// Validates [`MixedSourcesSpec`] together with [`MixedSourcesOptions`] (sizing backward SMEM
+/// tables when `opts.backward` is set).
+pub(crate) fn validate_mixed_sources_plan_with_options(
     spec: MixedSourcesSpec,
     opts: MixedSourcesOptions,
     facts: NvidiaTargetFacts,
-) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
+) -> Result<RowLaunchPlan, RowSpecError> {
     let mut plan = validate_mixed_sources_spec(spec, facts)?;
-    let n_src = spec.sources;
-    let explicit_n = if opts.last_partial { n_src - 1 } else { n_src };
     if opts.backward {
         // Reserve 8 * N * 4 bytes (sc, sh, inv, dot, dsh, dvdot, alpha, beta/dstrdot) 128B-aligned.
-        let raw_extra = n_src
+        let raw_extra = spec
+            .sources
             .checked_mul(32)
             .ok_or(RowSpecError::SmemBudgetInsufficient)?;
         let extra = crate::codegen::ir::checked_align_up(raw_extra, 128)
@@ -2486,6 +2479,25 @@ fn plan_mixed_sources_inner(
             && plan.threads_per_block * 2 <= facts.resident_threads;
         plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
     }
+    Ok(plan)
+}
+
+/// Emits fused LoopRes+ multi-source depth read (`anchored` or `mixture`):
+/// computes per-source squares and query dots in Pass 1, exact RMS-scaled softmax / anchored
+/// `n * softmax` shares in SMEM, and weighted departure (+ optional shifted state add) in Pass 2.
+pub fn emit_mixed_sources_ptx(spec: MixedSourcesSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_mixed_sources_ptx_with_options(spec, MixedSourcesOptions::default(), facts)
+}
+
+fn plan_mixed_sources_inner(
+    spec: MixedSourcesSpec,
+    opts: MixedSourcesOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
+    let plan = validate_mixed_sources_plan_with_options(spec, opts, facts)?;
+    let n_src = spec.sources;
+    let explicit_n = if opts.last_partial { n_src - 1 } else { n_src };
     let is_anchored = matches!(spec.kind, MixedSourcesKind::Anchored);
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
@@ -2627,10 +2639,10 @@ fn plan_mixed_sources_inner(
             param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
+                dtype_mask: out_mask,
                 rank: Some(2),
                 dims: [eq_r, cols_dim, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
+                same_dtype_as_arg: if spec.shifted { io_same } else { None },
             });
         }
     } else {
@@ -2650,10 +2662,10 @@ fn plan_mixed_sources_inner(
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             scalar_rules.push(ScalarParamRule::Any);
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
+                dtype_mask: dout_mask,
                 rank: Some(2),
                 dims: [eq_r, cols_dim, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
+                same_dtype_as_arg: if spec.shifted { io_same } else { None },
             });
         }
         // Backward cotangent outputs.
@@ -2942,22 +2954,16 @@ pub fn emit_mixed_sources_ptx_with_options(
         body.push("add.u64 %rd_anch_row, %rd_anch, %rd_row_off;".into());
     }
     if !opts.backward {
-        if spec.shifted {
-            body.push("add.u64 %rd_out_row, %rd_out, %rd_row_off;".into());
-        } else {
-            body.push("add.u64 %rd_out_row, %rd_out, %rd_row_f_off;".into());
-        }
+        let out_row_off = if spec.shifted { "%rd_row_off" } else { "%rd_row_f_off" };
+        body.push(format!("add.u64 %rd_out_row, %rd_out, {out_row_off};"));
         if opts.emit_stream {
-            body.push("add.u64 %rd_strout_row, %rd_strout, %rd_row_f_off;".into());
+            body.push(format!("add.u64 %rd_strout_row, %rd_strout, {out_row_off};"));
         }
     } else {
-        if spec.shifted {
-            body.push("add.u64 %rd_dout_row, %rd_dout, %rd_row_off;".into());
-        } else {
-            body.push("add.u64 %rd_dout_row, %rd_dout, %rd_row_f_off;".into());
-        }
+        let dout_row_off = if spec.shifted { "%rd_row_off" } else { "%rd_row_f_off" };
+        body.push(format!("add.u64 %rd_dout_row, %rd_dout, {dout_row_off};"));
         if opts.emit_stream {
-            body.push("add.u64 %rd_dstr_row, %rd_dstr, %rd_row_f_off;".into());
+            body.push(format!("add.u64 %rd_dstr_row, %rd_dstr, {dout_row_off};"));
         }
         if explicit_n > 0 {
             body.push("add.u64 %rd_dsrc_row, %rd_dsrc, %rd_src_off;".into());
@@ -3038,7 +3044,12 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.push("add.f32 %f_bs, %f_om, %f_bs; fma.rn.f32 %f_acc3, %f_tmp, %f_bs, %f_acc3;".into());
         }
         if opts.emit_stream {
-            body.push("add.u64 %rd_ptr, %rd_dstr_row, %rd_fcoff; ld.global.f32 %f_ds, [%rd_ptr];".into());
+            if spec.shifted {
+                body.push("add.u64 %rd_ptr, %rd_dstr_row, %rd_coff;".into());
+                emit_scalar_load_to_f32(&mut body, "%f_ds", "%rd_ptr", spec.io_dtype);
+            } else {
+                body.push("add.u64 %rd_ptr, %rd_dstr_row, %rd_fcoff; ld.global.f32 %f_ds, [%rd_ptr];".into());
+            }
             body.push("fma.rn.f32 %f_acc4, %f_ds, %f_v, %f_acc4;".into());
         }
     }
@@ -3107,20 +3118,24 @@ pub fn emit_mixed_sources_ptx_with_options(
     }
     body.push("add.u32 %r_s, %r_s, 1; bra L_she; L_shee:".into());
     if is_anchored {
+        // Dew `mixed_sources.py:992`: preserve exact unit shares at equal scores (`total == count`)
+        // so fast reciprocal rounding cannot create non-zero departure.
+        body.push("setp.eq.f32 %p_vld, %f_sum, %f_vcnt;".into());
         if spec.accurate {
-            body.push("div.rn.f32 %f_sum, %f_sum, %f_vcnt;".into());
+            body.push("div.rn.f32 %f_scale, %f_vcnt, %f_sum;".into());
         } else {
-            body.push("rcp.approx.ftz.f32 %f_tmp, %f_vcnt; mul.f32 %f_sum, %f_sum, %f_tmp;".into());
+            body.push("rcp.approx.ftz.f32 %f_tmp, %f_sum; mul.f32 %f_scale, %f_vcnt, %f_tmp;".into());
         }
+        body.push("selp.f32 %f_scale, 0f3f800000, %f_scale, %p_vld;".into());
+    } else if spec.accurate {
+        body.push("div.rn.f32 %f_scale, 0f3f800000, %f_sum;".into());
+    } else {
+        body.push("rcp.approx.ftz.f32 %f_scale, %f_sum;".into());
     }
     body.push("mov.u32 %r_s, 0;".into());
     body.push(format!("L_shn: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_shne;"));
     body.push("shl.b32 %r_off, %r_s, 2; add.u32 %r_saddr, %r_sh_base, %r_off; ld.shared.f32 %f_sc, [%r_saddr];".into());
-    if spec.accurate {
-        body.push("div.rn.f32 %f_sc, %f_sc, %f_sum;".into());
-    } else {
-        body.push("rcp.approx.ftz.f32 %f_tmp, %f_sum; mul.f32 %f_sc, %f_sc, %f_tmp;".into());
-    }
+    body.push("mul.f32 %f_sc, %f_sc, %f_scale;".into());
     body.push("st.shared.f32 [%r_saddr], %f_sc; add.u32 %r_s, %r_s, 1; bra L_shn; L_shne:".into());
 
     if opts.backward {
@@ -3212,7 +3227,12 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.push("add.u64 %rd_ptr, %rd_out_row, %rd_fcoff; st.global.f32 [%rd_ptr], %f_acc0;".into());
         }
         if opts.emit_stream {
-            body.push("add.u64 %rd_ptr, %rd_strout_row, %rd_fcoff; st.global.f32 [%rd_ptr], %f_acc1;".into());
+            if spec.shifted {
+                body.push("add.u64 %rd_ptr, %rd_strout_row, %rd_coff;".into());
+                emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc1", spec.io_dtype);
+            } else {
+                body.push("add.u64 %rd_ptr, %rd_strout_row, %rd_fcoff; st.global.f32 [%rd_ptr], %f_acc1;".into());
+            }
         }
     } else {
         if spec.shifted {
@@ -3223,7 +3243,12 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
         body.push("add.u64 %rd_ptr, %rd_q_row, %rd_fcoff; ld.global.f32 %f_q, [%rd_ptr];".into());
         if opts.emit_stream {
-            body.push("add.u64 %rd_ptr, %rd_dstr_row, %rd_fcoff; ld.global.f32 %f_ds, [%rd_ptr];".into());
+            if spec.shifted {
+                body.push("add.u64 %rd_ptr, %rd_dstr_row, %rd_coff;".into());
+                emit_scalar_load_to_f32(&mut body, "%f_ds", "%rd_ptr", spec.io_dtype);
+            } else {
+                body.push("add.u64 %rd_ptr, %rd_dstr_row, %rd_fcoff; ld.global.f32 %f_ds, [%rd_ptr];".into());
+            }
         }
         body.push("mov.f32 %f_dq, 0f00000000; mov.u32 %r_s, 0;".into());
         body.push(format!("L_ms_b2: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_b2e;"));
@@ -3304,7 +3329,7 @@ pub fn emit_mixed_sources_ptx_with_options(
             &[
                 "%f_eps", "%f_cols", "%f_fac", "%f_acc0", "%f_acc1", "%f_acc2", "%f_acc3", "%f_acc4",
                 "%f_v", "%f_q", "%f_do", "%f_bs", "%f_ds", "%f_sq", "%f_dot", "%f_dv", "%f_dsh",
-                "%f_dsd", "%f_inv", "%f_sc", "%f_tmp", "%f_max", "%f_sum", "%f_vcnt", "%f_om",
+                "%f_dsd", "%f_inv", "%f_sc", "%f_scale", "%f_tmp", "%f_max", "%f_sum", "%f_vcnt", "%f_om",
                 "%f_bar", "%f_dsc", "%f_al", "%f_bt", "%f_dq", "%f_shfl", "%f_wacc",
             ],
         ),

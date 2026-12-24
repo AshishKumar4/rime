@@ -2524,6 +2524,8 @@ def codegen_emit_gated_read_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2048,
+    hook: str | None = None,
+    hook_outs: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_block_quantize_ptx(
     target_sm: str,

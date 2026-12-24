@@ -26,6 +26,8 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::ir::MmaDType;
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::rows::gated_read::{GatedReadSpec, validate_gated_read_spec};
+use crate::codegen::rows::norm::RowNormPriceOpts;
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
@@ -33,9 +35,12 @@ use crate::codegen::rows::plan::{
     RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
     TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
     validate_block_quant_spec, validate_chunked_prefix_scan_spec, validate_gather_row_spec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
-    validate_router_spec, validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
+    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_router_spec,
+    validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
+};
+use crate::codegen::rows::pointwise::{
+    MixedSourcesOptions, validate_mixed_sources_plan_with_options,
 };
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
@@ -454,12 +459,18 @@ pub fn cheapest_attention_request(
 /// Rime's calibrated `"rows"` quote (`rime_facts::quote::quote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowPriceSpec {
-    RowNorm { spec: RowNormSpec, backward: bool, fixed_ctas: Option<u32> },
+    RowNorm {
+        spec: RowNormSpec,
+        backward: bool,
+        fixed_ctas: Option<u32>,
+        opts: RowNormPriceOpts,
+    },
     Swiglu(SwigluSpec),
     MhcCollapsedNorm(MhcCollapsedNormSpec),
     MhcStreamMix(MhcStreamMixSpec),
     Sinkhorn(SinkhornSpec),
-    MixedSources(MixedSourcesSpec),
+    MixedSources(MixedSourcesSpec, MixedSourcesOptions),
+    GatedRead(GatedReadSpec),
     BlockQuantize(BlockQuantizeSpec),
     Router(RouterSpec),
     GatherRow(GatherRowSpec),
@@ -477,7 +488,8 @@ impl RowPriceSpec {
             Self::MhcCollapsedNorm(spec) => spec.threads_per_block,
             Self::MhcStreamMix(spec) => spec.threads_per_block,
             Self::Sinkhorn(spec) => spec.threads_per_block,
-            Self::MixedSources(spec) => spec.threads_per_block,
+            Self::MixedSources(spec, _) => spec.threads_per_block,
+            Self::GatedRead(spec) => spec.threads_per_block,
             Self::BlockQuantize(spec) => spec.threads_per_block,
             Self::Router(spec) => spec.threads_per_block,
             Self::GatherRow(spec) => spec.threads_per_block,
@@ -490,10 +502,11 @@ impl RowPriceSpec {
     /// Copy of this spec with `threads_per_block` set to `threads`.
     pub const fn with_threads(self, threads: u32) -> Self {
         match self {
-            Self::RowNorm { spec, backward, fixed_ctas } => Self::RowNorm {
+            Self::RowNorm { spec, backward, fixed_ctas, opts } => Self::RowNorm {
                 spec: RowNormSpec { threads_per_block: threads, ..spec },
                 backward,
                 fixed_ctas,
+                opts,
             },
             Self::Swiglu(spec) => Self::Swiglu(SwigluSpec { threads_per_block: threads, ..spec }),
             Self::MhcCollapsedNorm(spec) => {
@@ -503,9 +516,10 @@ impl RowPriceSpec {
                 Self::MhcStreamMix(MhcStreamMixSpec { threads_per_block: threads, ..spec })
             }
             Self::Sinkhorn(spec) => Self::Sinkhorn(SinkhornSpec { threads_per_block: threads, ..spec }),
-            Self::MixedSources(spec) => {
-                Self::MixedSources(MixedSourcesSpec { threads_per_block: threads, ..spec })
+            Self::MixedSources(spec, opts) => {
+                Self::MixedSources(MixedSourcesSpec { threads_per_block: threads, ..spec }, opts)
             }
+            Self::GatedRead(spec) => Self::GatedRead(GatedReadSpec { threads_per_block: threads, ..spec }),
             Self::BlockQuantize(spec) => {
                 Self::BlockQuantize(BlockQuantizeSpec { threads_per_block: threads, ..spec })
             }
@@ -565,69 +579,93 @@ fn row_launch_work(
     let warp_reduce_smem = |ctas: f64, warps: u32, passes: f64| ctas * f64::from(warps) * 16.0 * passes;
 
     match spec {
-        RowPriceSpec::RowNorm { spec, backward, fixed_ctas } => {
+        RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts } => {
             let base = validate_row_norm_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
+            let y_elem = f64::from(opts.out_dtype(spec).element_bytes());
+            let w_elem = f64::from(opts.weight_dtype(spec).element_bytes());
+            let g_elem = f64::from(opts.gate_dtype(spec).element_bytes());
+            let br_elem = f64::from(opts.branch_dtype(spec).element_bytes());
             let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
             let is_gated = spec.gate_form.is_gated();
             let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
-            let red_count = if is_ln { 2.0 } else { 1.0 };
+            let red_count = if !backward && opts.has_total {
+                0.0
+            } else if is_ln {
+                2.0
+            } else {
+                1.0
+            };
             if !backward {
                 let out_elem = match spec.epilogue {
-                    RowNormEpilogue::Plain => elem,
+                    RowNormEpilogue::Plain => y_elem,
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1.0,
                     RowNormEpilogue::StatsOnly => 0.0,
                 };
                 let res_reads = match spec.residual {
                     ResidualMode::None => 0.0,
-                    ResidualMode::Add => elems * elem,
+                    ResidualMode::Add => elems * br_elem,
                     ResidualMode::Injected => {
-                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * elem + r * 4.0
+                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * br_elem + r * 4.0
                     }
                 };
                 let reads = elems * elem
                     + res_reads
-                    + if spec.has_weight { f64::from(spec.weight_period) * c * elem } else { 0.0 }
-                    + if spec.has_bias { f64::from(spec.weight_period) * c * elem } else { 0.0 }
-                    + if is_gated { elems * elem } else { 0.0 };
+                    + if spec.has_weight { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
+                    + if spec.has_bias { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
+                    + if is_gated { elems * g_elem } else { 0.0 }
+                    + if opts.has_total { r * 4.0 } else { 0.0 };
                 let writes = elems * out_elem
                     + if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) { r * 4.0 } else { 0.0 }
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
                     + r * if is_ln { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
-                let reread = if is_stats_only {
+                let reread = if is_stats_only || opts.has_total {
                     0.0
                 } else {
                     match base.cache_tier {
-                        RowCacheTier::Streaming => elems * elem * if spec.gate_form.is_gate_first() { 2.0 } else { 1.0 },
+                        RowCacheTier::Streaming => {
+                            elems * elem + if spec.gate_form.is_gate_first() { elems * g_elem } else { 0.0 }
+                        }
                         RowCacheTier::SmemStaged { .. } => 0.0,
                     }
                 };
-                let l2_bytes = device_bytes + reread + if spec.has_weight { elems * elem } else { 0.0 };
-                let stage_traffic = match base.cache_tier {
-                    RowCacheTier::SmemStaged { stage_bytes } => r * f64::from(stage_bytes) * 2.0,
-                    RowCacheTier::Streaming => 0.0,
+                let l2_bytes = device_bytes + reread + if spec.has_weight { elems * w_elem } else { 0.0 };
+                let (stage_traffic, smem_bytes) = if opts.has_total {
+                    (0.0, base.reduce_scratch_bytes)
+                } else {
+                    let st = match base.cache_tier {
+                        RowCacheTier::SmemStaged { stage_bytes } => r * f64::from(stage_bytes) * 2.0,
+                        RowCacheTier::Streaming => 0.0,
+                    };
+                    (st, base.total_smem_bytes)
                 };
+                let narrow_terms = f64::from(u8::from(elem < 4.0))
+                    + f64::from(u8::from(out_elem > 0.0 && out_elem < 4.0))
+                    + f64::from(u8::from(is_gated && g_elem < 4.0))
+                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0))
+                    + f64::from(u8::from(!matches!(spec.residual, ResidualMode::None) && br_elem < 4.0));
                 let work = Work {
                     device_bytes,
                     l2_bytes,
                     shared_bytes: warp_reduce_smem(r, base.warps_per_block, red_count) + stage_traffic,
                     operations: elems
-                        * (if is_ln { 7.0 } else { 4.0 }
-                            + if is_gated { 5.0 } else { 0.0 }
+                        * (if opts.has_total {
+                            2.0
+                        } else if is_ln {
+                            7.0
+                        } else {
+                            4.0
+                        } + if is_gated { 5.0 } else { 0.0 }
                             + if !matches!(spec.residual, ResidualMode::None) { 2.0 } else { 0.0 }),
                     exponentials: if is_gated { elems } else { 0.0 },
-                    conversions: if elem < 4.0 {
-                        elems * (2.0 + f64::from(u8::from(is_gated)) + f64::from(u8::from(spec.has_weight)))
-                    } else {
-                        0.0
-                    },
+                    conversions: elems * narrow_terms,
                     shuffles: warp_reduce_shuffles(r, base.threads_per_block, red_count),
                     whole_reductions: r * red_count,
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, i64::from(rows), base.threads_per_block, base.total_smem_bytes, 0))
+                Ok((work, i64::from(rows), base.threads_per_block, smem_bytes, 0))
             } else {
                 if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
                     return Err(RowSpecError::InvalidBlockQuantConfig);
@@ -651,13 +689,14 @@ fn row_launch_work(
                     i64::from(rows)
                 };
                 let has_inject = matches!(spec.residual, ResidualMode::Injected);
-                let reads = (if is_stats_only { 1.0 } else { 2.0 }) * elems * elem
+                let reads = elems * elem
+                    + if is_stats_only { 0.0 } else { elems * y_elem }
                     + r * if is_ln || is_stats_only { 8.0 } else { 4.0 }
-                    + if spec.has_weight { f64::from(spec.weight_period) * c * elem } else { 0.0 }
-                    + if is_gated { elems * elem } else { 0.0 }
+                    + if spec.has_weight { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
+                    + if is_gated { elems * g_elem } else { 0.0 }
                     + if spec.has_stream_cotangent { elems * elem } else { 0.0 }
                     + if has_inject {
-                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * elem
+                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * br_elem
                     } else {
                         0.0
                     };
@@ -669,7 +708,7 @@ fn row_launch_work(
                     _ => (r * partial_f * c * 8.0, 0.0),
                 };
                 let writes = elems * elem
-                    + if is_gated { elems * elem } else { 0.0 }
+                    + if is_gated { elems * g_elem } else { 0.0 }
                     + if has_inject { r * 4.0 } else { 0.0 }
                     + partial_gmem;
                 let device_bytes = reads + writes;
@@ -677,20 +716,22 @@ fn row_launch_work(
                     + if is_stats_only {
                         0.0
                     } else {
-                        (2.0 + f64::from(u8::from(is_gated)) + f64::from(u8::from(spec.has_weight))) * elems * elem
+                        elems * (elem + y_elem)
+                            + if is_gated { elems * g_elem } else { 0.0 }
+                            + if spec.has_weight { elems * w_elem } else { 0.0 }
                     };
                 let passes = (if is_stats_only { 0.0 } else { red_count }) + f64::from(u8::from(has_inject));
+                let narrow_terms = f64::from(u8::from(elem < 4.0)) * 2.0
+                    + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
+                    + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
+                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
                 let work = Work {
                     device_bytes,
                     l2_bytes,
                     shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + partial_smem,
                     operations: elems * (if is_ln { 12.0 } else { 8.0 } + if is_gated { 8.0 } else { 0.0 }),
                     exponentials: if is_gated { 2.0 * elems } else { 0.0 },
-                    conversions: if elem < 4.0 {
-                        elems * (4.0 + 2.0 * f64::from(u8::from(is_gated)))
-                    } else {
-                        0.0
-                    },
+                    conversions: elems * narrow_terms,
                     shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
                     whole_reductions: r * passes,
                     kernels: 1.0,
@@ -853,41 +894,104 @@ fn row_launch_work(
             let programs = i64::from(rows.div_ceil(plan.threads_per_block));
             Ok((work, programs, plan.threads_per_block, plan.smem_bytes, live_regs))
         }
-        RowPriceSpec::MixedSources(spec) => {
-            let plan = validate_mixed_sources_spec(spec, *facts)?;
+        RowPriceSpec::MixedSources(spec, opts) => {
+            let plan = validate_mixed_sources_plan_with_options(spec, opts, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let s = f64::from(spec.sources);
+            let explicit_s = f64::from(spec.sources - u32::from(opts.last_partial));
             let is_anchored = matches!(spec.kind, crate::codegen::rows::plan::MixedSourcesKind::Anchored);
             let out_elem = if spec.shifted { elem } else { 4.0 };
-            let reads = elems * elem * s
+            let has_state = spec.shifted || opts.last_partial;
+            let src_io_tensors = explicit_s + f64::from(u8::from(has_state)) + f64::from(u8::from(opts.last_partial));
+            let base_reads = elems * elem * src_io_tensors
                 + elems * 4.0 // p_query: f32[R, D]
                 + s * 4.0 // p_starts: f32[S]
                 + if is_anchored { elems * 4.0 * s } else { 0.0 } // p_bias: f32[R, S*D]
                 + if spec.has_known { r * s * 4.0 } else { 0.0 }
-                + if spec.has_valid { s * 4.0 } else { 0.0 }
-                + if spec.shifted { elems * elem } else { 0.0 }; // p_state: io[R, D]
-            let device_bytes = reads + elems * out_elem;
-            // Pass 1 loops over every source performing 2 block reductions (`ms_sq`, `ms_dt`)
-            // and reading `p_query` per source; Pass 2 re-reads `p_sources`.
-            let passes = 2.0 * s;
-            let l2_reread = elems * elem * s + elems * 4.0 * (s - 1.0).max(0.0);
+                + if spec.has_valid { s * 4.0 } else { 0.0 };
+            let (device_bytes, l2_reread, passes, ops, smem_tables, narrow_elems) = if !opts.backward {
+                let writes = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
+                let db = base_reads + writes;
+                let reread = elems * elem * src_io_tensors + elems * 4.0 * (s - 1.0).max(0.0);
+                let conv = if elem < 4.0 {
+                    elems * (src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
+                } else {
+                    0.0
+                };
+                (db, reread, 2.0 * s, elems * (4.0 * s + 2.0), r * s * 16.0, conv)
+            } else {
+                let cot_reads = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
+                let writes = elems * elem * src_io_tensors
+                    + elems * 4.0 // d_query
+                    + r * s * 4.0 // d_starts_row
+                    + if is_anchored { elems * 4.0 * s } else { 0.0 } // d_bias
+                    + if spec.has_known { r * s * 4.0 } else { 0.0 }; // d_known
+                let db = base_reads + cot_reads + writes;
+                let reread = elems * elem * src_io_tensors
+                    + elems * 4.0 * s
+                    + if is_anchored { elems * 4.0 * s } else { 0.0 }
+                    + cot_reads * s;
+                let red_per_s = 3.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream));
+                let conv = if elem < 4.0 {
+                    elems * (2.0 * src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
+                } else {
+                    0.0
+                };
+                (db, reread, red_per_s * s, elems * (9.0 * s + 4.0), r * s * 64.0, conv)
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes + l2_reread,
-                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + r * s * 16.0,
-                operations: elems * (4.0 * s + 2.0),
+                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + smem_tables,
+                operations: ops,
                 exponentials: r * s,
-                conversions: if elem < 4.0 {
-                    elems * (s + if spec.shifted { 2.0 } else { 0.0 })
-                } else {
-                    0.0
-                },
+                conversions: narrow_elems,
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
                 whole_reductions: r * passes,
                 kernels: 1.0,
                 ..Work::default()
             };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+        }
+        RowPriceSpec::GatedRead(spec) => {
+            let plan = validate_gated_read_spec(spec, None, *facts)?;
+            let w = f64::from(spec.ways);
+            let io_e = f64::from(spec.io_dtype.element_bytes());
+            let up_e = f64::from(spec.up_dtype.element_bytes());
+            let out_e = f64::from(spec.out_dtype.element_bytes());
+            let (device_bytes, ops, exps, narrow) = if !spec.backward {
+                let db = elems * (w * (up_e + io_e) + out_e);
+                let conv = elems
+                    * (w * (f64::from(u8::from(up_e < 4.0)) + f64::from(u8::from(io_e < 4.0)))
+                        + f64::from(u8::from(out_e < 4.0)));
+                (db, elems * (5.0 * w + 1.0), elems * w, conv)
+            } else {
+                let db = elems
+                    * (2.0 * w * (up_e + io_e)
+                        + out_e
+                        + if spec.has_other { w * io_e } else { 0.0 });
+                let conv = elems
+                    * (w * (2.0 * f64::from(u8::from(up_e < 4.0))
+                        + (2.0 + f64::from(u8::from(spec.has_other))) * f64::from(u8::from(io_e < 4.0)))
+                        + f64::from(u8::from(out_e < 4.0)));
+                (
+                    db,
+                    elems * (9.0 * w + 1.0),
+                    elems * w * if spec.accurate { 2.0 } else { 1.0 },
+                    conv,
+                )
+            };
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes,
+                shared_bytes: 0.0,
+                operations: ops,
+                exponentials: exps,
+                conversions: narrow,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
         }
         RowPriceSpec::BlockQuantize(spec) => {
             let threads = validate_block_quant_spec(spec, *facts)?;
@@ -1412,8 +1516,26 @@ mod tests {
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let mut cases = vec![
-                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: false, fixed_ctas: None }, 2048, 4096),
-                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: true, fixed_ctas: None }, 2048, 4096),
+                (
+                    RowPriceSpec::RowNorm {
+                        spec: rms_norm_spec(sm, 4096),
+                        backward: false,
+                        fixed_ctas: None,
+                        opts: RowNormPriceOpts::default(),
+                    },
+                    2048,
+                    4096,
+                ),
+                (
+                    RowPriceSpec::RowNorm {
+                        spec: rms_norm_spec(sm, 4096),
+                        backward: true,
+                        fixed_ctas: None,
+                        opts: RowNormPriceOpts::default(),
+                    },
+                    2048,
+                    4096,
+                ),
                 (RowPriceSpec::Swiglu(swiglu_spec(sm, 8192, false)), 2048, 8192),
                 (RowPriceSpec::Swiglu(swiglu_spec(sm, 8192, true)), 2048, 8192),
                 (
@@ -1464,22 +1586,43 @@ mod tests {
                     4096,
                 ),
                 (
-                    RowPriceSpec::MixedSources(MixedSourcesSpec {
+                    RowPriceSpec::MixedSources(
+                        MixedSourcesSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::Bf16,
+                            kind: crate::codegen::rows::plan::MixedSourcesKind::Mixture,
+                            sources: 4,
+                            scaled: true,
+                            has_known: false,
+                            has_valid: false,
+                            shifted: false,
+                            accurate: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                            row_width_hint: 4096,
+                        },
+                        MixedSourcesOptions::default(),
+                    ),
+                    1024,
+                    4096,
+                ),
+                (
+                    RowPriceSpec::GatedRead(GatedReadSpec {
                         target_sm: sm,
                         io_dtype: ReductionIoDType::Bf16,
-                        kind: crate::codegen::rows::plan::MixedSourcesKind::Mixture,
-                        sources: 4,
-                        scaled: true,
-                        has_known: false,
-                        has_valid: false,
-                        shifted: false,
+                        up_dtype: ReductionIoDType::Bf16,
+                        out_dtype: ReductionIoDType::Bf16,
+                        ways: 4,
+                        run_cols: 16,
+                        backward: true,
+                        has_other: true,
                         accurate: false,
                         uses_pdl: false,
                         threads_per_block: 0,
-                        row_width_hint: 4096,
+                        row_width_hint: 2048,
                     }),
                     1024,
-                    4096,
+                    2048,
                 ),
                 (
                     RowPriceSpec::Router(RouterSpec {
@@ -1646,11 +1789,35 @@ mod tests {
             shifted: true,
             ..ms_plain
         };
-        let (w_plain, ..) = row_launch_work(RowPriceSpec::MixedSources(ms_plain), 16, 256, &sm103).unwrap();
-        let (w_anch, ..) = row_launch_work(RowPriceSpec::MixedSources(ms_anch), 16, 256, &sm103).unwrap();
+        let (w_plain, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(ms_plain, MixedSourcesOptions::default()),
+            16,
+            256,
+            &sm103,
+        )
+        .unwrap();
+        let (w_anch, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(ms_anch, MixedSourcesOptions::default()),
+            16,
+            256,
+            &sm103,
+        )
+        .unwrap();
+        let (w_bwd, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(
+                ms_anch,
+                MixedSourcesOptions { backward: true, last_partial: true, emit_stream: true },
+            ),
+            16,
+            256,
+            &sm103,
+        )
+        .unwrap();
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
         assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");
+        assert!(w_bwd.device_bytes > w_anch.device_bytes, "backward+partial+stream must exceed forward bytes");
+        assert!(w_bwd.whole_reductions > w_anch.whole_reductions);
 
         // 3. Router models p_scores writes, E + optional K exps, and cached vs uncached L2 traffic.
         let rt = RouterSpec {

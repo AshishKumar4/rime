@@ -73,7 +73,7 @@ impl GatedReadSpec {
     }
 }
 
-fn validate_gated_read_spec(
+pub(crate) fn validate_gated_read_spec(
     spec: GatedReadSpec,
     cotangent: Option<(&Program, &[CollapsedHookOut])>,
     facts: NvidiaTargetFacts,
@@ -405,6 +405,7 @@ pub fn emit_gated_read_ptx_with_facts(
         body.push("cvt.u64.u32 %rd_in_run, %r_in_run;".into());
     }
 
+    let contiguous = run_cols == 0;
     if !spec.backward {
         body.push("mov.f32 %f_acc, 0f00000000; mov.u32 %r_s, 0;".into());
         body.push(format!("L_fs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_fse;"));
@@ -415,100 +416,134 @@ pub fn emit_gated_read_ptx_with_facts(
         body.push("cvt.u64.u32 %rd_s64, %r_s; mul.lo.u64 %rd_tmp, %rd_s64, %rd_d_io;".into());
         body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
         emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
-        body.push("fma.rn.f32 %f_acc, %f_g, %f_st, %f_acc;".into());
+        if contiguous {
+            // Dew `gated_read.py:156-162` + `activations.py:89-91`: round `logistic(up)` to
+            // `up_dtype`, multiply in `out_dtype = result_type(up, streams)`, then sum in f32.
+            emit_round_to_io_f32(&mut body, "%f_g", spec.up_dtype);
+            body.push("mul.f32 %f_prod, %f_g, %f_st;".into());
+            emit_round_to_io_f32(&mut body, "%f_prod", spec.out_dtype);
+            body.push("add.f32 %f_acc, %f_acc, %f_prod;".into());
+        } else {
+            body.push("fma.rn.f32 %f_acc, %f_g, %f_st, %f_acc;".into());
+        }
         body.push("add.u32 %r_s, %r_s, 1; bra L_fs; L_fse:".into());
         body.push(format!("mul.f32 %f_acc, %f_acc, {inv_ways_hex};"));
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_cout;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
-    } else if let Some((prog, outs)) = cotangent {
-        body.push("add.u64 %rd_ptr, %rd_dr_row, %rd_cout;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_dr", "%rd_ptr", spec.out_dtype);
-        body.push(format!("mul.f32 %f_sc, %f_dr, {inv_ways_hex};"));
-        let lane_names: Vec<String> = (0..ways).map(|s| format!("%f_ds{s}")).collect();
-        for s in 0..ways {
-            body.push(format!("mov.u32 %r_s, {s};"));
-            emit_up_off(&mut body, "%r_s");
-            body.push("add.u64 %rd_ptr, %rd_up_row, %rd_uoff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_up", "%rd_ptr", spec.up_dtype);
-            emit_gate_act_f32(&mut body, "%f_up", "%f_g", Some("%f_gp"), GateActivation::Sigmoid, spec.accurate);
-            body.push(format!("mul.lo.u64 %rd_tmp, %rd_d_io, {s};"));
-            body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
-            body.push("mul.f32 %f_dup, %f_sc, %f_st; mul.f32 %f_dup, %f_dup, %f_gp;".into());
-            body.push("add.u64 %rd_ptr, %rd_dup_row, %rd_uoff;".into());
-            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dup", spec.up_dtype);
-            let dst = &lane_names[s as usize];
-            body.push(format!("mul.f32 {dst}, %f_sc, %f_g;"));
-            if spec.has_other {
-                body.push("add.u64 %rd_ptr, %rd_oth_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
-                emit_scalar_load_to_f32(&mut body, "%f_oth", "%rd_ptr", spec.io_dtype);
-                body.push(format!("add.f32 {dst}, {dst}, %f_oth;"));
-            }
-            emit_round_to_io_f32(&mut body, dst, spec.io_dtype);
-        }
-        let lane_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
-        let hook_regs = emit_program_at(
-            &mut body,
-            prog,
-            RowHookRole::Cotangent,
-            &lane_refs,
-            "%r_row",
-            "%r_col",
-            "%r_rows",
-            "%r_cols",
-            spec.accurate,
-        );
-        let mut cursor = 0usize;
-        for (out_idx, out_kind) in outs.iter().enumerate() {
-            match *out_kind {
-                CollapsedHookOut::Row(dt) => {
-                    emit_store_row_output(&mut body, out_idx, &hook_regs[cursor], dt, "%r_row", "%r_col", "%r_cols");
-                    cursor += 1;
-                }
-                CollapsedHookOut::Parted(dt) => {
-                    for s in 0..ways {
-                        emit_store_parted_output(
-                            &mut body,
-                            out_idx,
-                            &hook_regs[cursor + s as usize],
-                            dt,
-                            "%r_row",
-                            s,
-                            ways,
-                            "%r_col",
-                            "%r_cols",
-                        );
-                    }
-                    cursor += ways as usize;
-                }
-                CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
-            }
-        }
     } else {
         body.push("add.u64 %rd_ptr, %rd_dr_row, %rd_cout;".into());
         emit_scalar_load_to_f32(&mut body, "%f_dr", "%rd_ptr", spec.out_dtype);
         body.push(format!("mul.f32 %f_sc, %f_dr, {inv_ways_hex};"));
-        body.push("mov.u32 %r_s, 0;".into());
-        body.push(format!("L_bs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_bse;"));
-        emit_up_off(&mut body, "%r_s");
-        body.push("add.u64 %rd_ptr, %rd_up_row, %rd_uoff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_up", "%rd_ptr", spec.up_dtype);
-        emit_gate_act_f32(&mut body, "%f_up", "%f_g", Some("%f_gp"), GateActivation::Sigmoid, spec.accurate);
-        body.push("cvt.u64.u32 %rd_s64, %r_s; mul.lo.u64 %rd_tmp, %rd_s64, %rd_d_io;".into());
-        body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
-        body.push("mul.f32 %f_dup, %f_sc, %f_st; mul.f32 %f_dup, %f_dup, %f_gp;".into());
-        body.push("add.u64 %rd_ptr, %rd_dup_row, %rd_uoff;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dup", spec.up_dtype);
-        body.push("mul.f32 %f_dst, %f_sc, %f_g;".into());
-        if spec.has_other {
-            body.push("add.u64 %rd_ptr, %rd_oth_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_oth", "%rd_ptr", spec.io_dtype);
-            body.push("add.f32 %f_dst, %f_dst, %f_oth;".into());
+        if contiguous {
+            // Transpose of `prod.astype(f32)` in Dew `gated_read.py:162,183` rounds `d_read / ways`
+            // to `out_dtype` before pulling back through `logistic(up) * stream`.
+            emit_round_to_io_f32(&mut body, "%f_sc", spec.out_dtype);
         }
-        body.push("add.u64 %rd_ptr, %rd_dst_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dst", spec.io_dtype);
-        body.push("add.u32 %r_s, %r_s, 1; bra L_bs; L_bse:".into());
+        let emit_bwd_stream = |body: &mut Vec<String>, dst_reg: &str, round_for_hook: bool| {
+            body.push("add.u64 %rd_ptr, %rd_up_row, %rd_uoff;".into());
+            emit_scalar_load_to_f32(body, "%f_up", "%rd_ptr", spec.up_dtype);
+            emit_gate_act_f32(body, "%f_up", "%f_g", Some("%f_gp"), GateActivation::Sigmoid, spec.accurate);
+            body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
+            emit_scalar_load_to_f32(body, "%f_st", "%rd_ptr", spec.io_dtype);
+            if contiguous {
+                // Contiguous VJP (`gated_read.py:183` + `tangents.py:295-300`):
+                // `g_r = round_up(sig(up))`, `d_g = round_up(round_out(d_prod * stream))`,
+                // `d_up = round_up(d_g * slope_f32)`, `d_stream = round_io(round_out(d_prod * g_r))`.
+                emit_round_to_io_f32(body, "%f_g", spec.up_dtype);
+                body.push("mul.f32 %f_dup, %f_sc, %f_st;".into());
+                emit_round_to_io_f32(body, "%f_dup", spec.out_dtype);
+                if spec.up_dtype != spec.out_dtype {
+                    emit_round_to_io_f32(body, "%f_dup", spec.up_dtype);
+                }
+                body.push("mul.f32 %f_dup, %f_dup, %f_gp;".into());
+                body.push("add.u64 %rd_ptr, %rd_dup_row, %rd_uoff;".into());
+                emit_scalar_store_from_f32(body, "%rd_ptr", "%f_dup", spec.up_dtype);
+                body.push(format!("mul.f32 {dst_reg}, %f_sc, %f_g;"));
+                emit_round_to_io_f32(body, dst_reg, spec.out_dtype);
+                if spec.io_dtype != spec.out_dtype {
+                    emit_round_to_io_f32(body, dst_reg, spec.io_dtype);
+                }
+                if spec.has_other {
+                    body.push("add.u64 %rd_ptr, %rd_oth_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
+                    emit_scalar_load_to_f32(body, "%f_oth", "%rd_ptr", spec.io_dtype);
+                    body.push(format!("add.f32 {dst_reg}, {dst_reg}, %f_oth;"));
+                    if round_for_hook {
+                        emit_round_to_io_f32(body, dst_reg, spec.io_dtype);
+                    }
+                }
+            } else {
+                // Interleaved `read_reverse` (`gated_read.py:277-282`): unrounded FP32 math, rounded once.
+                body.push("mul.f32 %f_dup, %f_sc, %f_st; mul.f32 %f_dup, %f_dup, %f_gp;".into());
+                body.push("add.u64 %rd_ptr, %rd_dup_row, %rd_uoff;".into());
+                emit_scalar_store_from_f32(body, "%rd_ptr", "%f_dup", spec.up_dtype);
+                body.push(format!("mul.f32 {dst_reg}, %f_sc, %f_g;"));
+                if spec.has_other {
+                    body.push("add.u64 %rd_ptr, %rd_oth_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
+                    emit_scalar_load_to_f32(body, "%f_oth", "%rd_ptr", spec.io_dtype);
+                    body.push(format!("add.f32 {dst_reg}, {dst_reg}, %f_oth;"));
+                }
+                if round_for_hook {
+                    emit_round_to_io_f32(body, dst_reg, spec.io_dtype);
+                }
+            }
+        };
+
+        if let Some((prog, outs)) = cotangent {
+            let lane_names: Vec<String> = (0..ways).map(|s| format!("%f_ds{s}")).collect();
+            for s in 0..ways {
+                body.push(format!("mov.u32 %r_s, {s};"));
+                emit_up_off(&mut body, "%r_s");
+                body.push(format!("mul.lo.u64 %rd_tmp, %rd_d_io, {s};"));
+                emit_bwd_stream(&mut body, &lane_names[s as usize], true);
+            }
+            let lane_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+            let hook_regs = emit_program_at(
+                &mut body,
+                prog,
+                RowHookRole::Cotangent,
+                &lane_refs,
+                "%r_row",
+                "%r_col",
+                "%r_rows",
+                "%r_cols",
+                spec.accurate,
+            );
+            let mut cursor = 0usize;
+            for (out_idx, out_kind) in outs.iter().enumerate() {
+                match *out_kind {
+                    CollapsedHookOut::Row(dt) => {
+                        emit_store_row_output(&mut body, out_idx, &hook_regs[cursor], dt, "%r_row", "%r_col", "%r_cols");
+                        cursor += 1;
+                    }
+                    CollapsedHookOut::Parted(dt) => {
+                        for s in 0..ways {
+                            emit_store_parted_output(
+                                &mut body,
+                                out_idx,
+                                &hook_regs[cursor + s as usize],
+                                dt,
+                                "%r_row",
+                                s,
+                                ways,
+                                "%r_col",
+                                "%r_cols",
+                            );
+                        }
+                        cursor += ways as usize;
+                    }
+                    CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
+                }
+            }
+        } else {
+            body.push("mov.u32 %r_s, 0;".into());
+            body.push(format!("L_bs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_bse;"));
+            emit_up_off(&mut body, "%r_s");
+            body.push("cvt.u64.u32 %rd_s64, %r_s; mul.lo.u64 %rd_tmp, %rd_s64, %rd_d_io;".into());
+            emit_bwd_stream(&mut body, "%f_dst", false);
+            body.push("add.u64 %rd_ptr, %rd_dst_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dst", spec.io_dtype);
+            body.push("add.u32 %r_s, %r_s, 1; bra L_bs; L_bse:".into());
+        }
     }
     body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_col;"));
 
@@ -520,7 +555,7 @@ pub fn emit_gated_read_ptx_with_facts(
     body.push("ret;".into());
 
     let mut f32_regs: Vec<String> = vec![
-        "%f_acc", "%f_up", "%f_g", "%f_gp", "%f_st", "%f_dr", "%f_sc", "%f_dup", "%f_dst", "%f_oth",
+        "%f_acc", "%f_prod", "%f_up", "%f_g", "%f_gp", "%f_st", "%f_dr", "%f_sc", "%f_dup", "%f_dst", "%f_oth",
         "%f_sig_tmp", "%f_one_m_sig",
     ]
     .into_iter()

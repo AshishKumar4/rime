@@ -74,8 +74,8 @@ use rime_ptx::codegen::reduction::{
 };
 use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
+    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, CollapsedHookOut, GateActivation,
+    GateForm, GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
     MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode,
     RouterSpec, RowCacheTier, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
     RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout,
@@ -1346,6 +1346,11 @@ fn codegen_emit_row_norm_ptx<'py>(
         Some(text) => Some(Program::parse(text).map_err(|e| val_err(format!("invalid hook: {e}")))?),
         None => None,
     };
+    if !backward && ep_prog.is_some() && cot_prog.is_some() {
+        return Err(val_err(
+            "forward row norm accepts at most one of epilogue_hook or hook",
+        ));
+    }
     let ops = RowNormOperands {
         out_dtype: out_dtype.map(parse_io_dtype).transpose()?,
         weight_dtype: weight_dtype.map(parse_io_dtype).transpose()?,
@@ -1635,6 +1640,8 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2048,
+    hook=None,
+    hook_outs=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_gated_read_ptx<'py>(
@@ -1651,10 +1658,26 @@ fn codegen_emit_gated_read_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    hook: Option<&str>,
+    hook_outs: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let io_dt = parse_io_dtype(io_dtype)?;
+    let cotangent = match (hook, hook_outs) {
+        (None, None) => None,
+        (None, Some(_)) => return Err(val_err("gated_read hook_outs requires hook")),
+        (Some(_), None) => return Err(val_err("gated_read hook requires hook_outs")),
+        (Some(_), Some(_)) if !backward => {
+            return Err(val_err("gated_read cotangent hook is valid on backward only"));
+        }
+        (Some(text), Some(outs_str)) => {
+            let prog = Program::parse(text)
+                .map_err(|e| val_err(format!("invalid gated_read hook: {e}")))?;
+            let outs = CollapsedHookOut::parse_list(outs_str, &prog, ways).map_err(val_err)?;
+            Some((prog, outs))
+        }
+    };
     let spec = GatedReadSpec {
         target_sm: sm,
         io_dtype: io_dt,
@@ -1669,8 +1692,12 @@ fn codegen_emit_gated_read_ptx<'py>(
         threads_per_block,
         row_width_hint,
     };
-    let generated = emit_gated_read_ptx_with_facts(spec, None, facts)
-        .map_err(|err| emit_err("gated read", err))?;
+    let generated = emit_gated_read_ptx_with_facts(
+        spec,
+        cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+        facts,
+    )
+    .map_err(|err| emit_err("gated read", err))?;
     kernel_to_py(py, &generated)
 }
 

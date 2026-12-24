@@ -34,7 +34,7 @@ pub use gated_read::{
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
-    RowNormOperands, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
+    RowNormOperands, RowNormPriceOpts, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
     emit_row_norm_bwd_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_operands,
     plan_row_norm_bwd_hooked, plan_row_norm_bwd_with_facts, plan_row_norm_bwd_with_operands,

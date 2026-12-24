@@ -239,6 +239,141 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
     assert_near("epilogue bwd dx", &values(&mut stream, &dx_out), &want_dx, 2e-2);
     assert_near("epilogue bwd hook_out", &values(&mut stream, &hook_out), &want_hook, 2e-2);
     assert_near("epilogue bwd dw", &got_dw, &want_dw, 2e-2);
+
+    // 3. R1.1: inverse_rounded backward with F32 x and BF16 dy rounds both direct and correction
+    //    terms to `out_dtype` (BF16) before joining (Dew norm_swiglu.py:821-824,868).
+    let ir_cols = 64usize;
+    let ir_x: Vec<f32> = (0..ir_cols).map(|c| if c % 2 == 0 { 1.00390625 } else { 0.99609375 }).collect();
+    let ir_dy: Vec<f32> = (0..ir_cols).map(|c| bf16_round(if c == 0 { 1.5 } else { 0.5 })).collect();
+    let ir_sq: f32 = ir_x.iter().map(|&v| v * v).sum();
+    let ir_msq = ir_sq / ir_cols as f32 + eps;
+    let ir_inv = ir_msq.sqrt().recip();
+    let ir_mult = bf16_round(ir_inv);
+    let ir_red: f32 = ir_x.iter().zip(&ir_dy).map(|(&x, &dy)| bf16_round(dy * x)).sum();
+    let ir_corr = bf16_round(ir_red) * (-0.5 * (ir_inv / ir_msq)) / (ir_cols as f32);
+    let want_ir_dx: Vec<f32> = ir_x
+        .iter()
+        .zip(&ir_dy)
+        .map(|(&x, &dy)| bf16_round(dy * ir_mult) + bf16_round((2.0 * x) * ir_corr))
+        .collect();
+    let ir_spec = RowNormSpec {
+        io_dtype: ReductionIoDType::F32,
+        has_weight: false,
+        weight_offset: false,
+        inverse_rounded: true,
+        row_width_hint: ir_cols as u32,
+        ..spec
+    };
+    let ir_ops = RowNormOperands {
+        out_dtype: Some(ReductionIoDType::Bf16),
+        ..Default::default()
+    };
+    let k_ir_bwd = load(&gpu, &emit_row_norm_bwd_ptx_with_operands(ir_spec, ir_ops, facts).unwrap());
+    let d_ir_x = upload_f32(&gpu, &mut stream, &[1, ir_cols as u64], &ir_x);
+    let d_ir_dy = upload(&gpu, &mut stream, &[1, ir_cols as u64], &ir_dy);
+    let d_ir_msq = upload_f32(&gpu, &mut stream, &[1], &[ir_msq]);
+    let r_ir_dx = gpu.zeros(&mut stream, BufferDType::F32, &[1, ir_cols as u64]).unwrap();
+    stream
+        .run(k_ir_bwd.launch(&[&d_ir_x, &d_ir_dy, &d_ir_msq], &[&r_ir_dx], &[]).unwrap())
+        .unwrap();
+    let got_ir_dx = values(&mut stream, &r_ir_dx);
+    for (c, (&got, &want)) in got_ir_dx.iter().zip(&want_ir_dx).enumerate() {
+        assert!(
+            (got - want).abs() <= 1e-5,
+            "R1.1 inverse_rounded F32-x/BF16-dy mismatch at c={c}: got={got} want={want}"
+        );
+    }
+
+    // 4. R1.2: unweighted `after_cast` + `silu` epilogue must NOT round `x * mult` before epilogue
+    //    (Dew norm_swiglu.py:725-733,791-796).
+    let uw_cols = 64usize;
+    let uw_x: Vec<f32> = (0..uw_cols).map(|c| if c == 0 { 1.0 } else { 0.25 }).collect();
+    let uw_dy = vec![1.0f32; uw_cols];
+    let uw_spec = RowNormSpec {
+        io_dtype: ReductionIoDType::F32,
+        has_weight: false,
+        weight_offset: false,
+        after_cast: true,
+        row_width_hint: uw_cols as u32,
+        ..spec
+    };
+    let uw_fwd_ops = RowNormOperands {
+        out_dtype: Some(ReductionIoDType::F32),
+        epilogue_hook: Some(&fwd_ep),
+        ..Default::default()
+    };
+    let uw_bwd_ops = RowNormOperands {
+        out_dtype: Some(ReductionIoDType::F32),
+        epilogue_hook: Some(&bwd_ep),
+        ..Default::default()
+    };
+    let uw_fwd_bf16_ops = RowNormOperands {
+        out_dtype: Some(ReductionIoDType::Bf16),
+        epilogue_hook: Some(&fwd_ep),
+        ..Default::default()
+    };
+    let uw_bwd_bf16_ops = RowNormOperands {
+        out_dtype: Some(ReductionIoDType::Bf16),
+        epilogue_hook: Some(&bwd_ep),
+        ..Default::default()
+    };
+    let d_uw_x = upload_f32(&gpu, &mut stream, &[1, uw_cols as u64], &uw_x);
+    let d_uw_dy_f32 = upload_f32(&gpu, &mut stream, &[1, uw_cols as u64], &uw_dy);
+    let d_uw_dy_bf16 = upload(&gpu, &mut stream, &[1, uw_cols as u64], &uw_dy);
+    let k_uw_f32 = load(&gpu, &emit_row_norm_fwd_ptx_with_operands(uw_spec, uw_fwd_ops, facts).unwrap());
+    let k_uw_bf16 = load(&gpu, &emit_row_norm_fwd_ptx_with_operands(uw_spec, uw_fwd_bf16_ops, facts).unwrap());
+    let y_uw_f32 = gpu.zeros(&mut stream, BufferDType::F32, &[1, uw_cols as u64]).unwrap();
+    let m_uw_f32 = gpu.zeros(&mut stream, BufferDType::F32, &[1]).unwrap();
+    let y_uw_bf16 = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, uw_cols as u64]).unwrap();
+    let m_uw_bf16 = gpu.zeros(&mut stream, BufferDType::F32, &[1]).unwrap();
+    stream.run(k_uw_f32.launch(&[&d_uw_x], &[&y_uw_f32, &m_uw_f32], &[Scalar::F32(eps)]).unwrap()).unwrap();
+    stream.run(k_uw_bf16.launch(&[&d_uw_x], &[&y_uw_bf16, &m_uw_bf16], &[Scalar::F32(eps)]).unwrap()).unwrap();
+    // F32 out vs BF16 out: since `x*inv` is unrounded before `silu`, `bf16(y_f32) == y_bf16`
+    // and both backward `dx` values (with identical `dy=1.0`) must agree!
+    let k_uw_bwd_f32 = load(&gpu, &emit_row_norm_bwd_ptx_with_operands(uw_spec, uw_bwd_ops, facts).unwrap());
+    let k_uw_bwd_bf16 = load(&gpu, &emit_row_norm_bwd_ptx_with_operands(uw_spec, uw_bwd_bf16_ops, facts).unwrap());
+    let dx_uw_f32 = gpu.zeros(&mut stream, BufferDType::F32, &[1, uw_cols as u64]).unwrap();
+    let dx_uw_bf16 = gpu.zeros(&mut stream, BufferDType::F32, &[1, uw_cols as u64]).unwrap();
+    stream.run(k_uw_bwd_f32.launch(&[&d_uw_x, &d_uw_dy_f32, &m_uw_f32], &[&dx_uw_f32], &[]).unwrap()).unwrap();
+    stream.run(k_uw_bwd_bf16.launch(&[&d_uw_x, &d_uw_dy_bf16, &m_uw_bf16], &[&dx_uw_bf16], &[]).unwrap()).unwrap();
+    let got_uw_f32 = values(&mut stream, &dx_uw_f32);
+    let got_uw_bf16 = values(&mut stream, &dx_uw_bf16);
+    for (c, (&a, &b)) in got_uw_f32.iter().zip(&got_uw_bf16).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-6,
+            "R1.2 unweighted after_cast epilogue bwd diverged at c={c}: f32_out={a} bf16_out={b}"
+        );
+    }
+
+    // 5. R1.3: F32 x+output with BF16 branch and unaligned row stride (`cols=65`, `Streaming` tier)
+    //    exercises `can_vec_p1=false, can_vec_p2=true` reading `%rd_stream_row` without misalign fault.
+    let st_rows = 2usize;
+    let st_cols = 65usize;
+    let st_x = synth(st_rows * st_cols, 7, 1.0);
+    let st_br: Vec<f32> = synth(st_rows * st_cols, 8, 0.5).into_iter().map(bf16_round).collect();
+    let st_spec = RowNormSpec {
+        io_dtype: ReductionIoDType::F32,
+        residual: ResidualMode::Add,
+        has_weight: false,
+        weight_offset: false,
+        row_width_hint: 65536, // forces Streaming tier (stage_cap=0) so Pass 2 reads `%rd_stream_row`
+        ..spec
+    };
+    let st_ops = RowNormOperands {
+        branch_dtype: Some(ReductionIoDType::Bf16),
+        ..Default::default()
+    };
+    let k_st = load(&gpu, &emit_row_norm_fwd_ptx_with_operands(st_spec, st_ops, facts).unwrap());
+    let d_st_x = upload_f32(&gpu, &mut stream, &[st_rows as u64, st_cols as u64], &st_x);
+    let d_st_br = upload(&gpu, &mut stream, &[st_rows as u64, st_cols as u64], &st_br);
+    let y_st = gpu.zeros(&mut stream, BufferDType::F32, &[st_rows as u64, st_cols as u64]).unwrap();
+    let s_st = gpu.zeros(&mut stream, BufferDType::F32, &[st_rows as u64, st_cols as u64]).unwrap();
+    let m_st = gpu.zeros(&mut stream, BufferDType::F32, &[st_rows as u64]).unwrap();
+    stream
+        .run(k_st.launch(&[&d_st_x, &d_st_br], &[&y_st, &s_st, &m_st], &[Scalar::F32(eps)]).unwrap())
+        .unwrap();
+    let want_s_st: Vec<f64> = st_x.iter().zip(&st_br).map(|(&a, &b)| f64::from(a + b)).collect();
+    assert_near("R1.3 unaligned F32+BF16 stream", &values(&mut stream, &s_st), &want_s_st, 1e-5);
 }
 
 #[test]
@@ -447,6 +582,136 @@ fn mixed_sources_partial_stream_and_backward_match_truth() {
         rel_err < 2e-4,
         "mixed_sources backward VJP mismatch: got={got_vjp} fd={fd_vjp} rel={rel_err}"
     );
+
+    // R2.1: Shifted BF16 single-partial (`sources=1, last_partial=true, shifted=true, emit_stream=true`)
+    // casts BOTH `out`/`d_out` and `stream_out`/`d_stream` to BF16 (Dew mixed_sources.py:662,1021).
+    let sp_rows = 2usize;
+    let sp_cols = 64usize;
+    let sp_q = synth(sp_rows * sp_cols, 41, 0.5);
+    let sp_starts = vec![0.75_f32];
+    let sp_state: Vec<f32> = synth(sp_rows * sp_cols, 42, 1.1).into_iter().map(bf16_round).collect();
+    let sp_anch: Vec<f32> = synth(sp_rows * sp_cols, 43, 0.7).into_iter().map(bf16_round).collect();
+    let sp_dout: Vec<f32> = synth(sp_rows * sp_cols, 44, 0.6).into_iter().map(bf16_round).collect();
+    let sp_dstr: Vec<f32> = synth(sp_rows * sp_cols, 45, 0.4).into_iter().map(bf16_round).collect();
+    let sp_spec = MixedSourcesSpec {
+        target_sm: target,
+        io_dtype: ReductionIoDType::Bf16,
+        kind: MixedSourcesKind::Mixture,
+        sources: 1,
+        scaled: true,
+        has_known: false,
+        has_valid: false,
+        shifted: true,
+        accurate: true,
+        uses_pdl: false,
+        threads_per_block: 64,
+        row_width_hint: sp_cols as u32,
+    };
+    let d_sp_q = upload_f32(&gpu, &mut stream, &[sp_rows as u64, sp_cols as u64], &sp_q);
+    let d_sp_st = upload_f32(&gpu, &mut stream, &[1], &sp_starts);
+    let d_sp_state = upload(&gpu, &mut stream, &[sp_rows as u64, sp_cols as u64], &sp_state);
+    let d_sp_anch = upload(&gpu, &mut stream, &[sp_rows as u64, sp_cols as u64], &sp_anch);
+    let d_sp_dout = upload(&gpu, &mut stream, &[sp_rows as u64, sp_cols as u64], &sp_dout);
+    let d_sp_dstr = upload(&gpu, &mut stream, &[sp_rows as u64, sp_cols as u64], &sp_dstr);
+    let k_sp_fwd = load(&gpu, &emit_mixed_sources_ptx_with_options(sp_spec, fwd_opts, facts).unwrap());
+    let sp_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[sp_rows as u64, sp_cols as u64]).unwrap();
+    let sp_str = gpu.zeros(&mut stream, BufferDType::Bf16, &[sp_rows as u64, sp_cols as u64]).unwrap();
+    stream
+        .run(
+            k_sp_fwd
+                .launch(&[&d_sp_q, &d_sp_st, &d_sp_state, &d_sp_anch], &[&sp_out, &sp_str], &[Scalar::F32(eps)])
+                .unwrap(),
+        )
+        .unwrap();
+    let want_sp_out: Vec<f64> = (0..sp_rows * sp_cols)
+        .map(|i| {
+            let v = bf16_round(sp_state[i] - sp_anch[i]);
+            f64::from(bf16_round(sp_state[i] + (1.0 - sp_starts[0]) * v))
+        })
+        .collect();
+    let want_sp_str: Vec<f64> = (0..sp_rows * sp_cols)
+        .map(|i| f64::from(bf16_round(sp_starts[0] * bf16_round(sp_state[i] - sp_anch[i]))))
+        .collect();
+    assert_near("R2.1 single-partial bf16 out", &values(&mut stream, &sp_out), &want_sp_out, 1e-5);
+    assert_near("R2.1 single-partial bf16 stream", &values(&mut stream, &sp_str), &want_sp_str, 1e-5);
+
+    let k_sp_bwd = load(&gpu, &emit_mixed_sources_ptx_with_options(sp_spec, bwd_opts, facts).unwrap());
+    let sp_dq = gpu.zeros(&mut stream, BufferDType::F32, &[sp_rows as u64, sp_cols as u64]).unwrap();
+    let sp_dst = gpu.zeros(&mut stream, BufferDType::F32, &[sp_rows as u64, 1]).unwrap();
+    let sp_dstate = gpu.zeros(&mut stream, BufferDType::Bf16, &[sp_rows as u64, sp_cols as u64]).unwrap();
+    let sp_danch = gpu.zeros(&mut stream, BufferDType::Bf16, &[sp_rows as u64, sp_cols as u64]).unwrap();
+    stream
+        .run(
+            k_sp_bwd
+                .launch(
+                    &[&d_sp_q, &d_sp_st, &d_sp_state, &d_sp_anch, &d_sp_dout, &d_sp_dstr],
+                    &[&sp_dq, &sp_dst, &sp_dstate, &sp_danch],
+                    &[Scalar::F32(eps)],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+    // Single-source softmax has share=1, d_score=0, so dv = dout*(1 - starts[0]) + dstr*starts[0],
+    // d_state = dout + dv, d_anchor = -dv.
+    let want_sp_dstate: Vec<f64> = (0..sp_rows * sp_cols)
+        .map(|i| {
+            let dv = sp_dout[i] * (1.0 - sp_starts[0]) + sp_dstr[i] * sp_starts[0];
+            f64::from(bf16_round(sp_dout[i] + dv))
+        })
+        .collect();
+    let want_sp_danch: Vec<f64> = (0..sp_rows * sp_cols)
+        .map(|i| {
+            let dv = sp_dout[i] * (1.0 - sp_starts[0]) + sp_dstr[i] * sp_starts[0];
+            f64::from(bf16_round(-dv))
+        })
+        .collect();
+    assert_near("R2.1 single-partial bf16 d_state", &values(&mut stream, &sp_dstate), &want_sp_dstate, 1e-2);
+    assert_near("R2.1 single-partial bf16 d_anchor", &values(&mut stream, &sp_danch), &want_sp_danch, 1e-2);
+
+    // R2.2: Fast anchored equal scores with 41 valid sources -> exact unit shares & zero departure
+    // (Dew mixed_sources.py:992 `total == count` guard).
+    let eq_n = 48usize;
+    let eq_cols = 32usize;
+    let eq_src = synth(eq_n * eq_cols, 46, 1.0);
+    let eq_q = vec![0.0f32; eq_cols];
+    let eq_starts = vec![0.25f32; eq_n];
+    let eq_bias = vec![0.0f32; eq_n * eq_cols];
+    let eq_valid: Vec<f32> = (0..eq_n).map(|s| if s < 41 { 1.0 } else { 0.0 }).collect();
+    let eq_spec = MixedSourcesSpec {
+        target_sm: target,
+        io_dtype: ReductionIoDType::F32,
+        kind: MixedSourcesKind::Anchored,
+        sources: eq_n as u32,
+        scaled: true,
+        has_known: false,
+        has_valid: true,
+        shifted: false,
+        accurate: false, // fast path: reciprocal rounding would break without `total == count`
+        uses_pdl: false,
+        threads_per_block: 64,
+        row_width_hint: eq_cols as u32,
+    };
+    let k_eq = load(
+        &gpu,
+        &emit_mixed_sources_ptx_with_options(eq_spec, MixedSourcesOptions::default(), facts).unwrap(),
+    );
+    let d_eq_src = upload_f32(&gpu, &mut stream, &[1, (eq_n * eq_cols) as u64], &eq_src);
+    let d_eq_q = upload_f32(&gpu, &mut stream, &[1, eq_cols as u64], &eq_q);
+    let d_eq_st = upload_f32(&gpu, &mut stream, &[eq_n as u64], &eq_starts);
+    let d_eq_bias = upload_f32(&gpu, &mut stream, &[1, (eq_n * eq_cols) as u64], &eq_bias);
+    let d_eq_val = upload_f32(&gpu, &mut stream, &[eq_n as u64], &eq_valid);
+    let eq_out = gpu.zeros(&mut stream, BufferDType::F32, &[1, eq_cols as u64]).unwrap();
+    stream
+        .run(
+            k_eq.launch(&[&d_eq_src, &d_eq_q, &d_eq_st, &d_eq_bias, &d_eq_val], &[&eq_out], &[Scalar::F32(eps)])
+                .unwrap(),
+        )
+        .unwrap();
+    let got_eq = values(&mut stream, &eq_out);
+    assert!(
+        got_eq.iter().all(|&v| v == 0.0),
+        "R2.2 fast anchored 41-valid equal scores must give exact 0 departure, got {got_eq:?}"
+    );
 }
 
 #[test]
@@ -564,4 +829,74 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
     assert_near("gated_read bwd d_streams", &values(&mut stream, &r_dst), &want_dst, 2e-2);
     assert_near("gated_read hooked d_up", &values(&mut stream, &r_dup2), &want_dup, 2e-2);
     assert_near("gated_read hooked d_streams", &values(&mut stream, &r_hk), &want_dst, 2e-2);
+
+    // R3 contiguous (`run_cols=0`) vs interleaved (`run_cols=16`) exact Dew rounding contrast:
+    // Dew `gated_read.py:156-162,183` rounds `logistic(up)` to `up.dtype` and `g * stream` to
+    // `result_type(up, streams)` before summing (and differentiates those casts), whereas
+    // interleaved `_arithmetic` (`:277-282`) intentionally computes in unrounded FP32.
+    // Witness: BF16 ways=2, up=(1.0, 0.0), streams=(1.0, -1.4609375), d_read=3.0.
+    let c_cols = 16usize;
+    let mut c_up = vec![0.0f32; 2 * c_cols];
+    let mut c_st = vec![0.0f32; 2 * c_cols];
+    let mut il_up = vec![0.0f32; 2 * c_cols];
+    for c in 0..c_cols {
+        c_up[c] = 1.0;
+        c_up[c_cols + c] = 0.0;
+        c_st[c] = 1.0;
+        c_st[c_cols + c] = -1.4609375;
+        // Interleaved run_cols=16 with cols=16 has identical layout to contiguous!
+        il_up[c] = 1.0;
+        il_up[c_cols + c] = 0.0;
+    }
+    let c_dr = vec![3.0f32; c_cols];
+    let d_c_up = upload(&gpu, &mut stream, &[1, (2 * c_cols) as u64], &c_up);
+    let d_c_st = upload(&gpu, &mut stream, &[1, (2 * c_cols) as u64], &c_st);
+    let d_c_dr = upload(&gpu, &mut stream, &[1, c_cols as u64], &c_dr);
+    let d_il_up = upload(&gpu, &mut stream, &[1, (2 * c_cols) as u64], &il_up);
+
+    let contig_fwd_spec = GatedReadSpec {
+        ways: 2,
+        run_cols: 0,
+        backward: false,
+        has_other: false,
+        row_width_hint: c_cols as u32,
+        ..fwd_spec
+    };
+    let contig_bwd_spec = GatedReadSpec { backward: true, ..contig_fwd_spec };
+    let il_fwd_spec = GatedReadSpec { run_cols: c_cols as u32, ..contig_fwd_spec };
+    let il_bwd_spec = GatedReadSpec { run_cols: c_cols as u32, ..contig_bwd_spec };
+
+    let k_cf = load(&gpu, &emit_gated_read_ptx_with_facts(contig_fwd_spec, None, facts).unwrap());
+    let k_cb = load(&gpu, &emit_gated_read_ptx_with_facts(contig_bwd_spec, None, facts).unwrap());
+    let k_if = load(&gpu, &emit_gated_read_ptx_with_facts(il_fwd_spec, None, facts).unwrap());
+    let k_ib = load(&gpu, &emit_gated_read_ptx_with_facts(il_bwd_spec, None, facts).unwrap());
+
+    let c_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, c_cols as u64]).unwrap();
+    let i_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, c_cols as u64]).unwrap();
+    let c_dup = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, (2 * c_cols) as u64]).unwrap();
+    let c_dst = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, (2 * c_cols) as u64]).unwrap();
+    let i_dup = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, (2 * c_cols) as u64]).unwrap();
+    let i_dst = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, (2 * c_cols) as u64]).unwrap();
+    stream.run(k_cf.launch(&[&d_c_up, &d_c_st], &[&c_out], &[]).unwrap()).unwrap();
+    stream.run(k_if.launch(&[&d_il_up, &d_c_st], &[&i_out], &[]).unwrap()).unwrap();
+    stream.run(k_cb.launch(&[&d_c_up, &d_c_st, &d_c_dr], &[&c_dup, &c_dst], &[]).unwrap()).unwrap();
+    stream.run(k_ib.launch(&[&d_il_up, &d_c_st, &d_c_dr], &[&i_dup, &i_dst], &[]).unwrap()).unwrap();
+
+    let got_c_out = values(&mut stream, &c_out);
+    let got_i_out = values(&mut stream, &i_out);
+    let got_c_dst = values(&mut stream, &c_dst);
+    let got_i_dst = values(&mut stream, &i_dst);
+    let got_c_dup = values(&mut stream, &c_dup);
+    // Contiguous forward gives EXACT 0.0 (`bf16(sig(1)) = 0.73046875`, `0.5 * -1.4609375 = -0.73046875`).
+    assert_eq!(got_c_out[0], 0.0, "contiguous gated_read forward must match Dew _tile exact 0.0");
+    // Interleaved unrounded FP32 gives ~0.000295 (`bf16` = 0.00029563904).
+    assert!(got_i_out[0] > 2e-4, "interleaved gated_read forward should remain unrounded FP32, got {}", got_i_out[0]);
+    // Contiguous VJP uses rounded `g_r = 0.73046875`: `bf16(1.5 * 0.73046875) = 1.09375`,
+    // whereas interleaved `_arithmetic` uses unrounded `sig(1.0) = 0.7310586`: `bf16(1.5 * 0.7310586) = 1.1015625`.
+    assert_eq!(got_c_dst[0], 1.09375, "contiguous gated_read bwd d_streams must use rounded logistic(up)");
+    assert_eq!(got_i_dst[0], 1.1015625, "interleaved gated_read bwd d_streams must use FP32 logistic(up)");
+    let sig1 = 1.0f32 / (1.0 + (-1.0f32).exp());
+    let slope1 = sig1 * (1.0f32 / (1.0 + 1.0f32.exp()));
+    let want_c_dup0 = bf16_round(bf16_round(1.5 * 1.0) * slope1);
+    assert_eq!(got_c_dup[0], want_c_dup0, "contiguous gated_read bwd d_up must match Dew VJP");
 }
