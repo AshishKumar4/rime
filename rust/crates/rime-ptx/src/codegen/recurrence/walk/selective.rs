@@ -13,6 +13,7 @@
 //! (the step's gradient through its softplus, `sigmoid(dt + bias)`), which the caller sums over the spans.
 
 use super::*;
+use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, emit_softplus};
 use crate::codegen::recurrence::lanes::emit_mask_ptr;
 
 /// A selective walk's values a token of its turn, a thread's registers at its walk back's peak: its step, its write
@@ -60,10 +61,8 @@ pub(super) fn smem_bytes(layout: &WalkLayout, states: u32, backward: bool, stage
     }
 }
 
-/// `-log2(e)`, a logistic's `exp(-z) = 2^(-z log2 e)`.
-const NEG_LOG2_E_BITS: u32 = 0xbfb8_aa3b;
-/// `ln(2)`, a `lg2`'s natural logarithm and the rates' `A = A log2(e) ln(2)`.
-const LN_2_BITS: u32 = 0x3f31_7218;
+/// A decay's and the step's exponential, the hardware's (mamba_ssm's `exp2f` of a scaled argument).
+const EX2: &str = "ex2.approx.ftz.f32";
 const ONE: &str = "0f3f800000";
 const ZERO: &str = "0f00000000";
 
@@ -106,24 +105,6 @@ fn emit_halving(body: &mut Vec<String>, values: &[String], offsets: &[u32]) -> V
         }
     }
     held
-}
-
-/// `dst = softplus(src)`, `src` kept: `max(src, 0) + log1p(e)` of `e = exp(-|src|)` in `(0, 1]`, the `log1p` as `ln(1 +
-/// e) e / ((1 + e) - 1)`, which undoes the rounding of `1 + e`, or `e` where it rounds to one.
-fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str) {
-    body.push(format!("abs.f32 %f_t0, {src};"));
-    body.push(format!("mul.f32 %f_t0, %f_t0, 0f{NEG_LOG2_E_BITS:08x};"));
-    body.push("ex2.approx.ftz.f32 %f_t0, %f_t0;".into());
-    body.push(format!("add.f32 %f_t1, %f_t0, {ONE};"));
-    body.push("lg2.approx.ftz.f32 %f_t2, %f_t1;".into());
-    body.push(format!("mul.f32 %f_t2, %f_t2, 0f{LN_2_BITS:08x};"));
-    body.push(format!("sub.f32 %f_t3, %f_t1, {ONE};"));
-    body.push("div.approx.f32 %f_t3, %f_t0, %f_t3;".into());
-    body.push("mul.f32 %f_t2, %f_t2, %f_t3;".into());
-    body.push(format!("setp.eq.f32 %p_w, %f_t1, {ONE};"));
-    body.push("selp.f32 %f_t2, %f_t0, %f_t2, %p_w;".into());
-    body.push(format!("max.f32 %f_t0, {src}, {ZERO};"));
-    body.push(format!("add.f32 {dst}, %f_t0, %f_t2;"));
 }
 
 impl WalkBody<'_> {
@@ -191,7 +172,7 @@ impl WalkBody<'_> {
             emit_lanes_load(body, std::slice::from_ref(&step), spec.gate_dtype, &live);
             if self.biased() {
                 body.push(format!("add.f32 %f_z, {step}, %f_bias;"));
-                emit_softplus(body, "%f_z", &step);
+                emit_softplus(body, "%f_z", &step, EX2);
             }
             body.push(format!("@!{inside} mov.f32 {step}, {ZERO};"));
             if writes {
@@ -218,7 +199,7 @@ impl WalkBody<'_> {
     /// `dst`: token `i`'s decay of state `n`, `exp(delta_t A_n)`, zero where it opens a document.
     fn emit_decay(&self, body: &mut Vec<String>, dst: &str, n: u32, i: u32) {
         body.push(format!("mul.f32 {dst}, %f_dl{i}, %f_A0_{n};"));
-        body.push(format!("ex2.approx.ftz.f32 {dst}, {dst};"));
+        body.push(format!("{EX2} {dst}, {dst};"));
         if self.spec.has_starts {
             body.push(format!("@%p_f{i} mov.f32 {dst}, {ZERO};"));
         }
@@ -505,11 +486,13 @@ impl WalkBody<'_> {
                     self.emit_staged(body, 0, n, first, &self.b_names(first, chunk));
                     self.emit_staged(body, 1, n, first, &self.c_names(first, chunk));
                     for i in (first..first + chunk).rev() {
+                        // The token's state as the replay formed it: the next token's entering one, or the
+                        // turn's last.
+                        let held = if i + 1 < turn { format!("%f_hp{}", i + 1) } else { "%f_hr".to_string() };
                         body.push(format!("fma.rn.f32 %f_qt, %f_dy{i}, %f_c{i}, {q};"));
                         body.push(format!("mul.f32 %f_ah, %f_a{i}, %f_hp{i};"));
-                        body.push(format!("fma.rn.f32 %f_ht, %f_u{i}, %f_b{i}, %f_ah;"));
                         body.push(format!("mul.f32 %f_kv{i}, %f_qt, %f_u{i};"));
-                        body.push(format!("mul.f32 %f_vc, %f_dy{i}, %f_ht;"));
+                        body.push(format!("mul.f32 %f_vc, %f_dy{i}, {held};"));
                         body.push("mul.f32 %f_dg, %f_qt, %f_ah;".into());
                         body.push(format!("fma.rn.f32 %f_s1_{i}, %f_qt, %f_b{i}, %f_s1_{i};"));
                         body.push(format!("fma.rn.f32 %f_s2_{i}, {rate}, %f_dg, %f_s2_{i};"));
@@ -566,10 +549,7 @@ impl WalkBody<'_> {
                 emit_token_ptr(body, Part::Gates.register(), "%r_t", channels, "%rd_c", spec.gate_dtype.element_bytes());
                 emit_lanes_load(body, &["%f_t0".to_string()], spec.gate_dtype, &live);
                 body.push("add.f32 %f_t0, %f_t0, %f_bias;".into());
-                body.push(format!("mul.f32 %f_t0, %f_t0, 0f{NEG_LOG2_E_BITS:08x};"));
-                body.push("ex2.approx.ftz.f32 %f_t0, %f_t0;".into());
-                body.push(format!("add.f32 %f_t0, %f_t0, {ONE};"));
-                body.push("rcp.approx.ftz.f32 %f_t0, %f_t0;".into());
+                emit_sigmoid(body, "%f_t0", EX2);
                 body.push("mul.f32 %f_z, %f_z, %f_t0;".into());
                 body.push(format!("@!{live} mov.f32 %f_z, {ZERO};"));
                 body.push("add.f32 %f_dbias, %f_dbias, %f_z;".into());
@@ -677,8 +657,8 @@ impl WalkBody<'_> {
         }
         f32_.extend(
             [
-                "%f_D", "%f_bias", "%f_dD", "%f_dbias", "%f_e", "%f_x", "%f_z", "%f_t0", "%f_t1", "%f_t2", "%f_t3",
-                "%f_qt", "%f_ah", "%f_ht", "%f_vc", "%f_dg", "%f_send", "%f_recv", "%f_sum", "%f_v", "%f_hr",
+                "%f_D", "%f_bias", "%f_dD", "%f_dbias", "%f_e", "%f_x", "%f_z", "%f_t0", "%f_qt", "%f_ah",
+                "%f_vc", "%f_dg", "%f_send", "%f_recv", "%f_sum", "%f_v", "%f_hr",
             ]
             .map(String::from),
         );
@@ -690,7 +670,8 @@ impl WalkBody<'_> {
         u32_.extend(names("%r_ss", transfers));
         f32_.extend(names("%f_st", transfers));
         pred.extend(names("%p_b", 5));
-        pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_w", "%p_red"].map(String::from));
+        pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_gl", "%p_red"].map(String::from));
+        f32_.extend(GATE_LAW_F32.map(String::from));
         u32_.extend(
             ["%r_smem", "%r_lane", "%r_warp", "%r_red", "%r_e", "%r_a", "%r_x", "%r_y", "%r_n", "%r_o", "%r_i"]
                 .map(String::from),

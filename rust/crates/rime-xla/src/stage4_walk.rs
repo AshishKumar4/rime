@@ -32,7 +32,7 @@ use crate::stage4_bridge::{
     device_facts, emission_failure, emit_reason, finalize_stage4_compile_launches, finalize_stage4_plan_launches,
     io_dtype_from_u8, io_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype,
 };
-use crate::wire::{CompileKernelRequest, Dtype, RegionPlanRequest, ScratchBufferSpec, TensorDesc};
+use crate::wire::{CompileKernelRequest, RegionPlanRequest, ScratchBufferSpec};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 pub use crate::schema::{
@@ -128,36 +128,38 @@ impl WalkPlan {
     }
 }
 
-/// The walk `req` asks for on `target_sm`, its operands and results checked against the composite's contract
-/// (its operands alone where it states no results, `inferred`); `Err` a reason to decline it. `g`'s width names
-/// the channels a log decay serves (`ChannelWalkSpec::gate_group`); `span_tokens` the tokens of the spans its
-/// entering states (`entering [B, spans, C]`) lie at, zero those the walk's layout on the target derives, the plan
-/// pinned at the layout's (`ChannelWalkSpec::span_tokens`).
-fn build_walk_plan(
-    req: &RegionPlanRequest,
-    target_sm: TargetSm,
-    inferred: bool,
-) -> Result<Result<WalkPlan, String>, XlaError> {
-    if matches!(req.composite_name.as_str(), COMPOSITE_SELECTIVE_SCAN | COMPOSITE_SELECTIVE_SCAN_BWD) {
-        return build_selective_plan(req, target_sm, inferred);
-    }
-    let backward = req.composite_name == COMPOSITE_DIAGONAL_SCAN_BWD;
-    let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
+/// The walk `req` asks for on `target_sm`, `Err` a reason to decline it: its spec from what the composite's
+/// operands state (their count, dtypes and shapes) and its attributes, the span at `span_tokens` where stated
+/// (another target's layout, whole turns of this one's) or the layout's on the target. Every operand's and
+/// result's shape the launches' ABIs check (`finalize_stage4_plan_launches`).
+///
+/// The diagonal recurrence's `g`'s width names the channels a log decay serves (`ChannelWalkSpec::gate_group`).
+/// A selective scan's `A [C, N]` names its states, its B its rows' dtype, its `biased` attribute its bias operand.
+fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Result<WalkPlan, String>, XlaError> {
+    let name = req.composite_name.as_str();
+    let selective = matches!(name, COMPOSITE_SELECTIVE_SCAN | COMPOSITE_SELECTIVE_SCAN_BWD);
+    let backward = matches!(name, COMPOSITE_DIAGONAL_SCAN_BWD | COMPOSITE_SELECTIVE_SCAN_BWD);
+    let mut attrs = AttrMap::build(name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let span_tokens = attrs.take_u32("span_tokens", 0)?;
+    let biased = selective && attrs.take_bool("biased", false)?;
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    let tokened = if backward { [5, 6] } else { [3, 4] };
-    let Some(has_starts) = tokened.iter().position(|count| *count == req.operands.len()).map(|at| at == 1) else {
-        return Ok(Err(format!("{} takes {} or {} operands, not {}", req.composite_name, tokened[0], tokened[1], req.operands.len())));
+    // The operands before the starts: `x`, `g` and the entering state, a selective scan's rates, rows, skip and
+    // bias among them, and the backward's two cotangents after.
+    let fixed = if selective { 7 + usize::from(biased) } else { 3 } + if backward { 2 } else { 0 };
+    let has_starts = match req.operands.len() {
+        n if n == fixed => false,
+        n if n == fixed + 1 => true,
+        n => return Ok(Err(format!("{name} takes {fixed} or {} operands, not {n}", fixed + 1))),
     };
     let (x, g) = (&req.operands[0], &req.operands[1]);
     let (Some(io_dtype), Some(gate_dtype)) = (wire_dtype_to_io_dtype(x.dtype), wire_dtype_to_io_dtype(g.dtype)) else {
-        return Ok(Err(format!("{}: unsupported x or g dtype", req.composite_name)));
+        return Ok(Err(format!("{name}: unsupported x or g dtype")));
     };
     if x.dims.len() != 3 || g.dims.len() != 3 {
-        return Ok(Err(format!("{}: x and g must be [B, T, C] and [B, T, C / G]", req.composite_name)));
+        return Ok(Err(format!("{name}: x and g must be [B, T, C] and [B, T, C / G]")));
     }
     let (Ok(batch), Ok(seq_len), Ok(channels), Ok(decays)) = (
         positive_u32_dim(x.dims[0], "batch"),
@@ -165,14 +167,26 @@ fn build_walk_plan(
         positive_u32_dim(x.dims[2], "channels"),
         positive_u32_dim(g.dims[2], "decays"),
     ) else {
-        return Ok(Err(format!("{}: dimensions exceed u32 or are zero", req.composite_name)));
+        return Ok(Err(format!("{name}: dimensions exceed u32 or are zero")));
     };
     if !channels.is_multiple_of(decays) {
-        return Ok(Err(format!("{}: {decays} decays serve no whole group of {channels} channels", req.composite_name)));
+        return Ok(Err(format!("{name}: {decays} decays serve no whole group of {channels} channels")));
     }
+    let kind = if selective {
+        let (rates, rows) = (&req.operands[2], &req.operands[3]);
+        let Some(rows_dtype) = wire_dtype_to_io_dtype(rows.dtype) else {
+            return Ok(Err(format!("{name}: unsupported B dtype")));
+        };
+        let Some(Ok(states)) = (rates.dims.len() == 2).then(|| positive_u32_dim(rates.dims[1], "states")) else {
+            return Ok(Err(format!("{name}: A must be [C, N]")));
+        };
+        WalkKind::Selective { states, biased, rows_dtype }
+    } else {
+        WalkKind::Diagonal
+    };
     let mut spec = ChannelWalkSpec {
         target_sm,
-        kind: WalkKind::Diagonal,
+        kind,
         io_dtype,
         gate_dtype,
         gate_group: channels / decays,
@@ -184,154 +198,11 @@ fn build_walk_plan(
         span_tokens,
     };
     let (max_smem_bytes, sm_count) = (req.target.smem_per_block_optin, req.target.sm_count);
-    let layout = match device_facts(target_sm, max_smem_bytes, sm_count)
+    match device_facts(target_sm, max_smem_bytes, sm_count)
         .and_then(|facts| derive_walk_layout(&spec, facts, false).map_err(|reason| format!("{reason:?}")))
     {
-        Ok(layout) => layout,
-        Err(reason) => return Ok(Err(format!("{}: span_tokens {span_tokens}: {reason}", req.composite_name))),
-    };
-    spec.span_tokens = layout.tokens;
-    let tokens = |dtype: Dtype, width: u64| TensorDesc {
-        dtype,
-        dims: vec![x.dims[0], x.dims[1], width],
-        minor_to_major: Vec::new(),
-    };
-    let row = TensorDesc { dtype: Dtype::F32, dims: vec![x.dims[0], x.dims[2]], minor_to_major: Vec::new() };
-    let entering = TensorDesc {
-        dtype: Dtype::F32,
-        dims: vec![x.dims[0], u64::from(layout.spans), x.dims[2]],
-        minor_to_major: Vec::new(),
-    };
-    let mut operands = vec![tokens(x.dtype, x.dims[2]), tokens(g.dtype, g.dims[2])];
-    operands.push(if backward { entering.clone() } else { row.clone() });
-    if has_starts {
-        operands.push(TensorDesc { dtype: Dtype::S32, dims: vec![x.dims[0], x.dims[1]], minor_to_major: Vec::new() });
-    }
-    let results = if backward {
-        operands.extend([tokens(x.dtype, x.dims[2]), row.clone()]);
-        vec![tokens(x.dtype, x.dims[2]), tokens(g.dtype, x.dims[2]), row]
-    } else {
-        vec![tokens(x.dtype, x.dims[2]), row, entering]
-    };
-    let shaped = |given: &[TensorDesc], wanted: &[TensorDesc]| {
-        given.len() == wanted.len() && given.iter().zip(wanted).all(|(g, w)| g.dtype == w.dtype && g.dims == w.dims)
-    };
-    if !shaped(&req.operands, &operands) || !(inferred || shaped(&req.results, &results)) {
-        return Ok(Err(format!(
-            "{}: operands and results must be x [B, T, C], g [B, T, C / G], {}{}{} and {}",
-            req.composite_name,
-            if backward { "entering [B, spans, C] f32" } else { "state [B, C] f32" },
-            if has_starts { ", starts [B, T] s32" } else { "" },
-            if backward { ", dy [B, T, C] in x's dtype, dfinal [B, C] f32" } else { "" },
-            if backward { "dx, dg [B, T, C], dstate" } else { "y, final, entering [B, spans, C] f32" }
-        )));
-    }
-    Ok(Ok(WalkPlan { spec, backward, max_smem_bytes, sm_count }))
-}
-
-/// The selective scan `req` asks for on `target_sm` (`build_walk_plan`'s): `x`'s dtype its outputs', `dt`'s its
-/// step's gradient's, B's its rows' (C's the same), `A [C, N]` its states; whether it packs documents its operands'
-/// count past those its `biased` attribute names.
-fn build_selective_plan(
-    req: &RegionPlanRequest,
-    target_sm: TargetSm,
-    inferred: bool,
-) -> Result<Result<WalkPlan, String>, XlaError> {
-    let name = req.composite_name.as_str();
-    let backward = name == COMPOSITE_SELECTIVE_SCAN_BWD;
-    let mut attrs = AttrMap::build(name, &req.attrs)?;
-    let uses_pdl = attrs.take_bool("uses_pdl", false)?;
-    let span_tokens = attrs.take_u32("span_tokens", 0)?;
-    let biased = attrs.take_bool("biased", false)?;
-    if let Err(reason) = attrs.ensure_empty() {
-        return Ok(Err(reason));
-    }
-    let fixed = 7 + usize::from(biased) + if backward { 2 } else { 0 };
-    let has_starts = match req.operands.len() {
-        n if n == fixed => false,
-        n if n == fixed + 1 => true,
-        n => return Ok(Err(format!("{name} takes {fixed} or {} operands, not {n}", fixed + 1))),
-    };
-    let (x, dt, rates, rows) = (&req.operands[0], &req.operands[1], &req.operands[2], &req.operands[3]);
-    let dtypes = (wire_dtype_to_io_dtype(x.dtype), wire_dtype_to_io_dtype(dt.dtype), wire_dtype_to_io_dtype(rows.dtype));
-    let (Some(io_dtype), Some(gate_dtype), Some(rows_dtype)) = dtypes else {
-        return Ok(Err(format!("{name}: unsupported x, dt or B dtype")));
-    };
-    if x.dims.len() != 3 || rates.dims.len() != 2 {
-        return Ok(Err(format!("{name}: x must be [B, T, C] and A [C, N]")));
-    }
-    let (Ok(batch), Ok(seq_len), Ok(channels), Ok(states)) = (
-        positive_u32_dim(x.dims[0], "batch"),
-        positive_u32_dim(x.dims[1], "seq_len"),
-        positive_u32_dim(x.dims[2], "channels"),
-        positive_u32_dim(rates.dims[1], "states"),
-    ) else {
-        return Ok(Err(format!("{name}: dimensions exceed u32 or are zero")));
-    };
-    let mut spec = ChannelWalkSpec {
-        target_sm,
-        kind: WalkKind::Selective { states, biased, rows_dtype },
-        io_dtype,
-        gate_dtype,
-        gate_group: 1,
-        batch,
-        seq_len,
-        channels,
-        has_starts,
-        uses_pdl,
-        span_tokens,
-    };
-    let (max_smem_bytes, sm_count) = (req.target.smem_per_block_optin, req.target.sm_count);
-    let layout = match device_facts(target_sm, max_smem_bytes, sm_count)
-        .and_then(|facts| derive_walk_layout(&spec, facts, false).map_err(|reason| format!("{reason:?}")))
-    {
-        Ok(layout) => layout,
+        Ok(layout) => spec.span_tokens = layout.tokens,
         Err(reason) => return Ok(Err(format!("{name}: span_tokens {span_tokens}: {reason}"))),
-    };
-    spec.span_tokens = layout.tokens;
-    let desc = |dtype: Dtype, dims: &[u64]| TensorDesc { dtype, dims: dims.to_vec(), minor_to_major: Vec::new() };
-    let (b, t, c, n, spans) = (x.dims[0], x.dims[1], x.dims[2], rates.dims[1], u64::from(layout.spans));
-    let tokens = |dtype: Dtype| desc(dtype, &[b, t, c]);
-    let laid_rows = desc(rows.dtype, &[b, t, n]);
-    let (cells, spanned) = (desc(Dtype::F32, &[b, c, n]), desc(Dtype::F32, &[b, spans, c, n]));
-    let (channel, shares) = (desc(Dtype::F32, &[c]), desc(Dtype::F32, &[b, spans, c]));
-    let mut operands = vec![
-        tokens(x.dtype),
-        tokens(dt.dtype),
-        desc(Dtype::F32, &[c, n]),
-        laid_rows.clone(),
-        laid_rows.clone(),
-        channel.clone(),
-        if backward { spanned.clone() } else { cells.clone() },
-    ];
-    operands.extend(biased.then(|| channel.clone()));
-    operands.extend(has_starts.then(|| desc(Dtype::S32, &[b, t])));
-    let results = if backward {
-        operands.extend([tokens(x.dtype), cells.clone()]);
-        let mut results =
-            vec![tokens(x.dtype), tokens(dt.dtype), spanned, laid_rows.clone(), laid_rows, shares.clone(), cells];
-        results.extend(biased.then_some(shares));
-        results
-    } else {
-        vec![tokens(x.dtype), cells, spanned]
-    };
-    let shaped = |given: &[TensorDesc], wanted: &[TensorDesc]| {
-        given.len() == wanted.len() && given.iter().zip(wanted).all(|(g, w)| g.dtype == w.dtype && g.dims == w.dims)
-    };
-    if !shaped(&req.operands, &operands) || !(inferred || shaped(&req.results, &results)) {
-        return Ok(Err(format!(
-            "{name}: operands must be x [B, T, C], dt [B, T, C], A [C, N] f32, B and C [B, T, N] of one dtype, \
-             D [C] f32, {}{}{}{} and its results {}",
-            if backward { "entering [B, spans, C, N] f32" } else { "state [B, C, N] f32" },
-            if biased { ", bias [C] f32" } else { "" },
-            if has_starts { ", starts [B, T] s32" } else { "" },
-            if backward { ", dy [B, T, C] in x's dtype, dfinal [B, C, N] f32" } else { "" },
-            if backward {
-                "dx, ddt, dA [B, spans, C, N], dB, dC, dD [B, spans, C], dstate and, biased, dbias [B, spans, C]"
-            } else {
-                "y, final [B, C, N] and entering [B, spans, C, N] f32"
-            }
-        )));
     }
     Ok(Ok(WalkPlan { spec, backward, max_smem_bytes, sm_count }))
 }
@@ -359,7 +230,7 @@ pub(crate) fn plan_stage4_walk_composite_detailed(
     if req.has_inplace_accumulator {
         return Ok(PlanResult::declined(format!("{} aliases no operand", req.composite_name)));
     }
-    let plan = match build_walk_plan(req, target_sm, results_optional && req.results.is_empty())? {
+    let plan = match build_walk_plan(req, target_sm)? {
         Ok(plan) => plan,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -432,7 +303,7 @@ mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
-    use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, KernelArgBinding};
+    use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, Dtype, KernelArgBinding, TensorDesc};
     use rime_ptx::codegen::reduction::ReductionIoDType;
 
     fn b300() -> DeviceTarget {
@@ -563,8 +434,8 @@ mod tests {
         let spanned = tensor(Dtype::F32, &[rows, spans, channels, states]);
         let (channel, shares) = (tensor(Dtype::F32, &[channels]), tensor(Dtype::F32, &[rows, spans, channels]));
         let starts = tensor(Dtype::S32, &[rows, length]);
-        let head =
-            [tokens.clone(), tokens.clone(), tensor(Dtype::F32, &[channels, states]), laid.clone(), laid.clone(), channel.clone()];
+        let rates = tensor(Dtype::F32, &[channels, states]);
+        let head = [tokens.clone(), tokens.clone(), rates, laid.clone(), laid.clone(), channel.clone()];
         let attrs = vec![
             ("span_tokens".into(), AttrValue::I64(i64::from(layout.tokens))),
             ("biased".into(), AttrValue::Bool(true)),
