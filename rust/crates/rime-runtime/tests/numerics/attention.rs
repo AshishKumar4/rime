@@ -871,8 +871,8 @@ fn attention_takes_its_whole_surface() {
         (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
     let hopper = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::HopperWgmmaTma);
-    let wide = [qwen, latent].into_iter().filter(|_| !hopper);
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(wide) {
+    let wide_calls = [qwen, latent].into_iter().filter(|_| !hopper);
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(wide_calls) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);
