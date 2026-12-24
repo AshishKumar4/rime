@@ -108,15 +108,19 @@ impl Dtype {
 
 /// How a side operand spans one of the element's coordinates: one value for every coordinate, one for each
 /// run of `span` of them (`Block(1)`, one for each: `coordinate / span`), one for each place in a period
-/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams), or the
+/// that repeats along them (`Periodic(period)`: `coordinate % period`, a weight tiled across streams), the
 /// `at`-th of the `count` values each run of `span` of them holds (`Member`: `[coordinate / span, at]`, two
-/// dimensions, a run's record of several words, as a packed operand's group's base and escapes).
+/// dimensions, a run's record of several words, as a packed operand's group's base and escapes), a fixed slot
+/// `at` of `count` independent of the coordinate (`Slot { at, count }`: extent `Fixed(count)`), or contiguous
+/// part `at` of `count` along the axis (`Part { at, count }`: `at * extent + coordinate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
     Broadcast,
     Block(u16),
     Periodic(u16),
     Member { span: u16, at: u16, count: u16 },
+    Slot { at: u16, count: u16 },
+    Part { at: u16, count: u16 },
 }
 
 impl Axis {
@@ -129,11 +133,13 @@ impl Axis {
             Self::Block(span) => format!("/{span}"),
             Self::Periodic(period) => format!("%{period}"),
             Self::Member { span, at, count } => format!("@{span}.{at}.{count}"),
+            Self::Slot { at, count } => format!("#{at}/{count}"),
+            Self::Part { at, count } => format!("+{at}/{count}"),
         }
     }
 
     /// Whether it names coordinates at all, as its canonical text does (`parse`): runs and periods of some, a
-    /// run's member among its values.
+    /// run's member among its values, and slots/parts with `count > 1` and `at < count`.
     pub const fn valid(self) -> bool {
         match self {
             Self::Broadcast => true,
@@ -141,6 +147,7 @@ impl Axis {
             // A period of one is every coordinate's place 0: a broadcast, which names itself so.
             Self::Periodic(period) => period > 1,
             Self::Member { span, at, count } => span > 0 && at < count,
+            Self::Slot { at, count } | Self::Part { at, count } => count > 1 && at < count,
         }
     }
 
@@ -148,13 +155,13 @@ impl Axis {
     const fn rank(self) -> usize {
         match self {
             Self::Broadcast => 0,
-            Self::Block(_) | Self::Periodic(_) => 1,
+            Self::Block(_) | Self::Periodic(_) | Self::Slot { .. } | Self::Part { .. } => 1,
             Self::Member { .. } => 2,
         }
     }
 
     /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's,
-    /// `@span.at.count` a run's member.
+    /// `@span.at.count` a run's member, `#at/count` a fixed slot's, `+at/count` a contiguous part's.
     pub fn parse(tag: &str) -> Result<Self, HookError> {
         let number = |text: &str| text.parse::<u16>().ok().filter(|count| *count > 1);
         let member = |text: &str| {
@@ -162,19 +169,29 @@ impl Axis {
             let [span, at, count] = fields[..] else { return None };
             Some(Self::Member { span, at, count }).filter(|axis| axis.valid())
         };
+        let pair = |text: &str| {
+            let (at, count) = text.split_once('/')?;
+            let (at, count) = (at.parse::<u16>().ok()?, count.parse::<u16>().ok()?);
+            (count > 1 && at < count).then_some((at, count))
+        };
         match tag {
             "-" => Ok(Self::Broadcast),
             "*" => Ok(Self::EACH),
-            _ => match (
-                tag.strip_prefix('/').and_then(number),
-                tag.strip_prefix('%').and_then(number),
-                tag.strip_prefix('@').and_then(member),
-            ) {
-                (Some(span), _, _) => Ok(Self::Block(span)),
-                (_, Some(period), _) => Ok(Self::Periodic(period)),
-                (_, _, Some(member)) => Ok(member),
-                _ => Err(HookError::Unreadable),
-            },
+            _ => {
+                if let Some(span) = tag.strip_prefix('/').and_then(number) {
+                    Ok(Self::Block(span))
+                } else if let Some(period) = tag.strip_prefix('%').and_then(number) {
+                    Ok(Self::Periodic(period))
+                } else if let Some(m) = tag.strip_prefix('@').and_then(member) {
+                    Ok(m)
+                } else if let Some((at, count)) = tag.strip_prefix('#').and_then(pair) {
+                    Ok(Self::Slot { at, count })
+                } else if let Some((at, count)) = tag.strip_prefix('+').and_then(pair) {
+                    Ok(Self::Part { at, count })
+                } else {
+                    Err(HookError::Unreadable)
+                }
+            }
         }
     }
 }
@@ -247,6 +264,26 @@ impl Extent {
             1 => Some(self.whole()),
             span => Some(DimConstraint::CeilDivArgDim { arg, dim, div: self.div.checked_mul(span)? }),
         }
+    }
+
+    /// `count` contiguous parts of this extent (`count * (arg_dim / div)`), reduced by `gcd(count, div)`.
+    pub const fn parts(self, count: u16) -> Option<DimConstraint> {
+        if count == 0 || self.div == 0 {
+            return None;
+        }
+        let (mut a, mut b) = (count, self.div);
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        let (mul, div) = (count / a, self.div / a);
+        let (arg, dim) = (self.arg, self.dim);
+        Some(match (mul, div) {
+            (1, 1) => DimConstraint::EqArgDim { arg, dim },
+            (1, d) => DimConstraint::DivArgDim { arg, dim, div: d },
+            (m, d) => DimConstraint::MulDivArgDim { arg, dim, mul: m, div: d },
+        })
     }
 }
 
@@ -618,6 +655,10 @@ impl Program {
                             spanned.push(extent.runs(span)?);
                             spanned.push(DimConstraint::Fixed(u32::from(count)));
                         }
+                        Axis::Slot { count, .. } => {
+                            spanned.push(DimConstraint::Fixed(u32::from(count)))
+                        }
+                        Axis::Part { count, .. } => spanned.push(extent.parts(count)?),
                     }
                 }
                 if spanned.is_empty() {
@@ -1176,5 +1217,73 @@ mod tests {
         );
         assert_eq!(specs[1].dtype_mask, dtype_bit(BufferDType::U8));
         assert_eq!(Program::parse(&program.canonical()).unwrap(), program);
+    }
+
+    #[test]
+    fn slot_and_part_axes_round_trip_and_derive_side_specs() {
+        assert!(Axis::Slot { at: 0, count: 4 }.valid());
+        assert!(Axis::Part { at: 3, count: 4 }.valid());
+        assert!(!Axis::Slot { at: 4, count: 4 }.valid());
+        assert!(!Axis::Slot { at: 0, count: 1 }.valid());
+        assert!(!Axis::Part { at: 2, count: 2 }.valid());
+        assert!(!Axis::Part { at: 0, count: 1 }.valid());
+        assert_eq!(Axis::parse("#2/4"), Ok(Axis::Slot { at: 2, count: 4 }));
+        assert_eq!(Axis::parse("+3/4"), Ok(Axis::Part { at: 3, count: 4 }));
+        assert!(Axis::parse("#4/4").is_err());
+        assert!(Axis::parse("+0/1").is_err());
+
+        let mut b = Builder::new(0);
+        let rate = b
+            .side(
+                Dtype::F32,
+                Index {
+                    group: false,
+                    row: Axis::EACH,
+                    col: Axis::Slot { at: 1, count: 4 },
+                },
+            )
+            .unwrap();
+        let stream = b
+            .side(
+                Dtype::Bf16,
+                Index {
+                    group: false,
+                    row: Axis::EACH,
+                    col: Axis::Part { at: 1, count: 4 },
+                },
+            )
+            .unwrap();
+        let prod = b.binary(Binary::Mul, rate, stream).unwrap();
+        b.output(prod, Dtype::F32).unwrap();
+        let program = b.finish().unwrap();
+        assert_eq!(Program::parse(&program.canonical()).unwrap(), program);
+
+        let specs = program
+            .side_specs(Extent::of(0, 0), Extent::of(1, 1), DimConstraint::AnyPos)
+            .unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].rank, Some(2));
+        assert_eq!(specs[0].dims[0], DimConstraint::EqArgDim { arg: 0, dim: 0 });
+        assert_eq!(specs[0].dims[1], DimConstraint::Fixed(4));
+        assert_eq!(specs[1].rank, Some(2));
+        assert_eq!(specs[1].dims[0], DimConstraint::EqArgDim { arg: 0, dim: 0 });
+        assert_eq!(
+            specs[1].dims[1],
+            DimConstraint::MulDivArgDim {
+                arg: 1,
+                dim: 1,
+                mul: 4,
+                div: 1
+            }
+        );
+
+        let specs_div = program
+            .side_specs(
+                Extent::of(0, 0),
+                Extent { arg: 0, dim: 1, div: 4 },
+                DimConstraint::AnyPos,
+            )
+            .unwrap();
+        assert_eq!(specs_div[1].dims[1], DimConstraint::EqArgDim { arg: 0, dim: 1 });
     }
 }

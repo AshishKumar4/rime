@@ -284,6 +284,7 @@ mod tests {
             attrs: vec![
                 ("layout".into(), AttrValue::Str("packed".into())),
                 ("backward".into(), AttrValue::Bool(false)),
+                ("threads_per_block".into(), AttrValue::I64(128)),
             ],
             has_inplace_accumulator: false,
         };

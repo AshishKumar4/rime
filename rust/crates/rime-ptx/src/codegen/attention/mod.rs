@@ -297,6 +297,16 @@ impl AttentionCodegenSpec {
         )
     }
 
+    /// The heads a forward's grid counts in its third axis, beside the splits of the keys: `[B, S, H, D]`'s query heads,
+    /// or key heads where a tile packs a group's query heads; none of `[BH, S, D]`, whose second axis holds them.
+    pub(super) fn grid_heads(&self) -> u32 {
+        match (self.surface.layout, self.packed_heads > 1) {
+            (AttentionLayout::Bhsd, _) => 1,
+            (AttentionLayout::Bshd, true) => self.surface.heads / self.gqa_ratio,
+            (AttentionLayout::Bshd, false) => self.surface.heads,
+        }
+    }
+
     /// The queries of a tile: its rows, over the heads it packs.
     pub(super) fn tile_tokens(&self) -> u32 {
         self.block_q / self.packed_heads.max(1)
@@ -425,10 +435,10 @@ impl AttentionCodegenSpec {
             let v_swz = effective_local_swizzle(self.dtype, local_dv, self.swizzle);
             check_tma_swizzle_row(self.target_sm, self.dtype, local_dv, v_swz)?;
         }
-        // A delta call's walk stages neither `P` nor `dS`, which make no gradient here: where a thread holds two rows,
-        // their tiles close the layout (`bwd`), which it leaves out.
+        // A delta call's walk stages neither `P` nor `dS`, which make no gradient here: its threads keep `P` in registers,
+        // or Blackwell's in tensor memory beside `dP`, and the tiles that close the layout (`bwd`) are left out.
         let smem_bytes =
-            if self.surface.delta && !is_blackwell_dc { res.smem_bytes - 2 * bwd::products_tile_bytes(self) } else { res.smem_bytes };
+            if self.surface.delta { res.smem_bytes - 2 * bwd::products_tile_bytes(self) } else { res.smem_bytes };
         // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
         let tile_m = if is_blackwell_dc && !is_bwd {
             self.block_q / blackwell_prefill_consumers(local_q)
@@ -512,6 +522,11 @@ pub fn plan_attention_with_facts(
     {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
+    // A forward's grid holds the heads (key heads where a tile packs a group's) times the splits of the keys in its third
+    // axis, within CUDA's.
+    if forward && u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) > u64::from(CUDA_MAX_GRID_YZ) {
+        return Err(AttentionPlanError::InvalidSplitCount.into());
+    }
     // A tile packs whole groups of a key head's query heads, of the rows a model's projections lay out, by itself; a cache
     // and splits belong to a forward, whose partials take no fill's tail.
     let packed = spec.packed_heads.max(1);
@@ -569,6 +584,8 @@ pub fn plan_attention_with_facts(
         || surface.deterministic && forward
         // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
         // gradient that CTAs of several rows, heads or key tiles share has no order.
+        // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
+        // (`bwd::emit_ordered_columns`), and of CTAs only in their turns.
         || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
@@ -1212,7 +1229,7 @@ fn build_attention_formal_abi(
         let packed = spec.packed_heads.max(1);
         let groups = gqa / packed;
         let (x_div, x_mul) = if packed > 1 { (spec.tile_tokens(), groups) } else { (spec.block_q, plan.cta_group_size) };
-        let z_heads = if !tokens { 1 } else if packed > 1 { kv_heads } else { heads };
+        let z_heads = spec.grid_heads();
         (
             [
                 GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: x_div, mul: x_mul },

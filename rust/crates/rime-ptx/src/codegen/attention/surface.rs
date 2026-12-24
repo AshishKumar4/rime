@@ -115,6 +115,13 @@ pub enum Bias {
 }
 
 impl Bias {
+    /// Whether its gradient sums the logits' gradients of each key over the rows, which a CTA's warps each add their part
+    /// of into the same word (`emit_bias_grad_columns`; in order where the call is deterministic,
+    /// `bwd::emit_ordered_columns`): a key's bias, and a separable bias's columns.
+    pub(super) const fn grads_sum_columns(self) -> bool {
+        matches!(self, Self::Key { .. } | Self::Separable)
+    }
+
     /// Whether CTAs of different batch rows, heads or tiles of keys add into one place of its gradient: a term shared by
     /// the rows or heads, or a band's shared by the queries (whose column `k - origin` keys of several tiles reach).
     pub(super) fn grads_meet_across_ctas(self) -> bool {
@@ -384,7 +391,6 @@ impl AttentionCodegenSpec {
         self.surface.heads / self.gqa_ratio
     }
 
-    /// Whether some operand gives each batch row its own: its index is then needed.
     /// Whether a delta call forms `D` over the backward's walk (`AttentionSurface::delta_products`), reading no `O`.
     pub(super) fn delta_walks(&self) -> bool {
         self.surface.delta && self.surface.delta_products
@@ -397,14 +403,19 @@ impl AttentionCodegenSpec {
         self.surface.cache.is_none()
     }
 
+    /// Whether some operand gives each batch row its own: its index is then needed. Rotations' tables of each batch row
+    /// are such operands.
     pub(super) fn reads_rows(&self) -> bool {
         let s = &self.surface;
+        let row_tables = s.query_prologue.and_then(|prologue| prologue.rope).is_some_and(|rope| rope.rows)
+            || s.rope_pullback.is_some_and(|back| back.rope.rows);
         s.layout == AttentionLayout::Bshd
             || s.spans.is_some()
             || s.starts_with_state()
             || s.cache.is_some()
             || s.bias.is_some()
             || s.dropout.is_some()
+            || row_tables
     }
 
     /// The mask that decides which tiles a CTA walks: every one where a fill gives hidden keys a logit.
@@ -617,6 +628,13 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             u64s.extend(["%rd_dbias", "%rd_dbias_k"].map(String::from));
             f32s.extend(["%f_g", "%f_gsum", "%f_gshfl", "%f_gsend", "%f_gkeep"].map(String::from));
             b32s.extend(["%r_gsh_in", "%r_gsh_out", "%r_gcol"].map(String::from));
+            // A deterministic call's sums of each column, a tile's, until its warps add them in order
+            // (`bwd::emit_ordered_columns`).
+            if spec.surface.deterministic && bias_sums_columns(spec) {
+                f32s.extend((0..spec.block_kv / 4).map(|i| format!("%f_gcol{i}")));
+                b32s.extend(["%r_gc_w", "%r_gc_at"].map(String::from));
+                preds.push("%p_gc".into());
+            }
             preds.extend(["%p_lead", "%p_lead_row", "%p_bias_v", "%p_bias_s", "%p_g16", "%p_g8", "%p_g4"].map(String::from));
             // The phase of a row of a dense bias or a band and its windows' terms (`emit_bias_grad_points`).
             preds.extend(["%p_bias_n", "%p_bias_h0", "%p_bias_h1", "%p_bias_h2", "%p_bias_h3"].map(String::from));
@@ -1490,7 +1508,7 @@ pub(super) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSp
 /// Whether the bias's gradient sums the logits' gradients of each key over the rows (a key's, a separable bias's
 /// columns).
 pub(super) fn bias_sums_columns(spec: &AttentionCodegenSpec) -> bool {
-    spec.surface.bias_grads && matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable))
+    spec.surface.bias_grads && spec.surface.bias.is_some_and(Bias::grads_sum_columns)
 }
 
 /// Whether the bias's gradient sums the logits' gradients of each row over the keys (a separable bias's rows).
@@ -1665,8 +1683,8 @@ pub(super) fn emit_lane_columns(body: &mut Vec<String>) {
 /// Sums `g0` to `g7` of bank `g`, the logits' gradients of the eight keys from `kv_first` where each lane of the warp
 /// holds a row, over the warp's 32 rows: each exchange sends the half of the columns a lane's partner keeps, so a
 /// fourth lane ends with column `(lane >> 2) & 7` ([`emit_lane_columns`]), which it adds into the gradient of a key's
-/// bias or a separable bias's columns. Leaves `g` spent.
-pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str) {
+/// bias or a separable bias's columns, or keeps in `keep` for a deterministic call to add in order. Leaves `g` spent.
+pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str, keep: Option<&str>) {
     for (lane, half) in [(16u32, 4u32), (8, 2), (4, 1)] {
         for j in 0..half {
             let (low, high) = (format!("{g}{j}"), format!("{g}{}", j + half));
@@ -1682,6 +1700,10 @@ pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: 
     }
     let sum = format!("{g}0");
     emit_lane_sum(body, &sum, &[2, 1]);
+    if let Some(keep) = keep {
+        body.push(format!("mov.f32 {keep}, {sum};"));
+        return;
+    }
     body.push(format!("add.u32 %r_bias_c, {kv_first}, %r_gcol;"));
     emit_bias_grad_column(body, "%r_bias_c", &sum, "%p_lead");
 }
@@ -2383,14 +2405,15 @@ pub(super) fn emit_query_prologue(
     let (first, last) = match prologue.rope {
         Some(rope) => {
             let half = rope.rotary_dim / 2;
-            let batch = match spec.surface.layout {
-                AttentionLayout::Bshd => "%r_batch".to_string(),
-                AttentionLayout::Bhsd => {
-                    body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
-                    "%r_pl_b".to_string()
-                }
-            };
+            // Tables of each batch row take the query's batch row.
             if rope.rows {
+                let batch = match spec.surface.layout {
+                    AttentionLayout::Bshd => "%r_batch".to_string(),
+                    AttentionLayout::Bhsd => {
+                        body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
+                        "%r_pl_b".to_string()
+                    }
+                };
                 body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
             } else {
                 body.push(format!("mov.u32 %r_pl_t, {};", row.tok));

@@ -44,7 +44,7 @@ use crate::codegen::gemm::plan::{
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
 };
 use crate::codegen::gemm::ring::{
-    build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
+    Arrival, Ring, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::gemm::staging::{
     Coords, FETCH_LANES, Fragment, ReadTile, SETTLE_THREADS, Staging, emit_issue_read_tile, emit_read_fragment,
@@ -1630,6 +1630,7 @@ fn build_gmm_mma_sync(
     let warp_n_bytes = warp_n * atom_bytes_w;
 
     let mut body = Vec::with_capacity(440);
+    let mut rings = Vec::new();
     body.push("// Stage 4 Ampere/Ada/SM120 MoE ragged grouped GEMM (gmm)".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -2104,46 +2105,27 @@ fn build_gmm_mma_sync(
             );
         }
     };
+    // The ring of the warpgroup that copies (`ws_cp`) or the TMA producer's beside the one that multiplies.
+    let ws_ring = WsRing {
+        stages,
+        stride: stage_stride,
+        full: "%r_bars",
+        empty: "%r_ebars",
+        wait: wait_parity,
+        arrive,
+    };
     if w_uses_tma || ws_cp {
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push("L_WS_CK:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push("@%p_kdone bra L_WS_CK_DONE;".into());
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_fbar, %r_bars, %r_boff;".into());
-        body.push("L_WS_SPIN_F:".into());
-        body.push(format!("{wait_parity} %p_wait, [%r_fbar], %r_par;"));
-        body.push("@!%p_wait bra L_WS_SPIN_F;".into());
-        emit_compute_stage(&mut body, "%r_kidx", "%r_sbase");
-        if !ws_cp {
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        body.push("bar.sync 1, 128;".into());
-        body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
-        body.push("add.u32 %r_fbar, %r_ebars, %r_boff;".into());
-        body.push(format!("{arrive} [%r_fbar];"));
-        body.push("L_WS_SKIP_E:".into());
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("bra L_WS_CK;".into());
-        body.push("L_WS_CK_DONE:".into());
+        rings.push(ws_ring.consume(&mut body, !ws_cp, emit_compute_stage));
     } else {
-        emit_pipelined_mma_sync_k_loop(
+        rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
-            true,
-            false,
-            "%r_bars",
             stage_stride,
             ("%r_kt", hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k))),
             "GM",
             &mut issue_stage,
             emit_compute_stage,
-        );
+        )));
     }
 
     // Ragged-bounded epilogue (`row < gend && col < ldo`).
@@ -2262,8 +2244,7 @@ fn build_gmm_mma_sync(
         body.push("mov.u32 %r_g, 0;".into());
         body.push("mov.u32 %r_gtile_base, 0;".into());
         body.push("mov.u32 %r_my_tile, %r_cx;".into());
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_par, 0;".into());
+        WsRing::start(&mut body);
         body.push("L_CPG_LOOP:".into());
         body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
         body.push("@%p_gdone bra L_EXIT;".into());
@@ -2295,27 +2276,8 @@ fn build_gmm_mma_sync(
         emit_planar_snake_coords(&mut body, "%r_ltile", "%r_gtm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
         body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push("L_CPK_LOOP:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push("@%p_kdone bra L_CPT_NEXT;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_pbar, %r_ebars, %r_boff;".into());
-        body.push("xor.b32 %r_epar, %r_par, 1;".into());
-        body.push("L_CP_SPIN_E:".into());
-        body.push(format!("{wait_parity} %p_wait, [%r_pbar], %r_epar;"));
-        body.push("@!%p_wait bra L_CP_SPIN_E;".into());
-        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
-        issue_stage(&mut body, "%r_kidx", "%r_psbase", "%r_pbar", "CP");
-        body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
-        body.push(format!("{copies_arrive} [%r_pbar];"));
-        body.push(format!("{arrive} [%r_pbar];"));
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("bra L_CPK_LOOP;".into());
+        let copy = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| issue_stage(body, kidx, psbase, pbar, "CP");
+        rings.push(ws_ring.produce(&mut body, ("CP", "L_CPK_LOOP", "L_CPT_NEXT"), Arrival::Copies(copies_arrive), copy));
         body.push("L_CPT_NEXT:".into());
         body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
         body.push("bra L_CPT_LOOP;".into());
@@ -2340,8 +2302,7 @@ fn build_gmm_mma_sync(
         body.push("mov.u32 %r_g, 0;".into());
         body.push("mov.u32 %r_gtile_base, 0;".into());
         body.push("mov.u32 %r_my_tile, %r_cx;".into());
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_par, 0;".into());
+        WsRing::start(&mut body);
         body.push("L_PG_LOOP:".into());
         body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
         body.push("@%p_gdone bra L_EXIT;".into());
@@ -2370,56 +2331,35 @@ fn build_gmm_mma_sync(
         emit_planar_snake_coords(&mut body, "%r_ltile", "%r_gtm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
         body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push("L_PK_LOOP:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push("@%p_kdone bra L_PT_NEXT;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_pbar, %r_ebars, %r_boff;".into());
-        body.push("xor.b32 %r_epar, %r_par, 1;".into());
-        body.push("L_P_SPIN_E:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_pbar], %r_epar;"
-                .into(),
-        );
-        body.push("@!%p_wait bra L_P_SPIN_E;".into());
-        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {tx_bytes};"
-        ));
         let tma_k_step = if req.dtype.is_block_scaled_fp4() {
             tile_k / 2
         } else {
             tile_k
         };
-        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
-        emit_gmm_tma_atoms(
-            &mut body,
-            req.dtype,
-            plan.swizzle,
-            tile_k,
-            tile_m,
-            tile_n,
-            (a_uses_tma, w_uses_tma),
-            "%r_psbase",
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
-            gw,
-            "%r_ldo",
-            "%r_pbar",
-            a_region,
-            if is_gated { 4 } else { 0 },
-            None,
-        );
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("bra L_PK_LOOP;".into());
+        let load_tma = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| {
+            body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tma_k_step};"));
+            emit_gmm_tma_atoms(
+                body,
+                req.dtype,
+                plan.swizzle,
+                tile_k,
+                tile_m,
+                tile_n,
+                (a_uses_tma, w_uses_tma),
+                psbase,
+                "%r_bbase",
+                "%r_kcoord",
+                "%r_arow",
+                "%r_bcol",
+                gw,
+                "%r_ldo",
+                pbar,
+                a_region,
+                if is_gated { 4 } else { 0 },
+                None,
+            );
+        };
+        rings.push(ws_ring.produce(&mut body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
         body.push("L_PT_NEXT:".into());
         body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
         body.push("bra L_PT_LOOP;".into());
@@ -2436,8 +2376,7 @@ fn build_gmm_mma_sync(
             body.push("mov.u32 %r_g, 0;".into());
             body.push("mov.u32 %r_gtile_base, 0;".into());
             body.push("mov.u32 %r_my_tile, %r_cx;".into());
-            body.push("mov.u32 %r_stage, 0;".into());
-            body.push("mov.u32 %r_par, 0;".into());
+            WsRing::start(&mut body);
             body.push("L_AG_LOOP:".into());
             body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
             body.push("@%p_gdone bra L_EXIT;".into());
@@ -2465,50 +2404,30 @@ fn build_gmm_mma_sync(
             body.push("sub.u32 %r_ltile, %r_my_tile, %r_gtile_base;".into());
             emit_planar_snake_coords(&mut body, "%r_ltile", "%r_gtm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
             body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
-            body.push("mov.u32 %r_kidx, 0;".into());
-            body.push("L_AK_LOOP:".into());
-            body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-            body.push("@%p_kdone bra L_AT_NEXT;".into());
-            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-            body.push("add.u32 %r_pbar, %r_ebars, %r_boff;".into());
-            body.push("xor.b32 %r_epar, %r_par, 1;".into());
-            body.push("L_A_SPIN_E:".into());
-            body.push(
-                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_pbar], %r_epar;"
-                    .into(),
-            );
-            body.push("@!%p_wait bra L_A_SPIN_E;".into());
-            body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
-            body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_rowmajor_tile_to_smem(
-                &mut body,
-                req.dtype,
-                tile_m,
-                tile_k,
-                64,
-                "%r_psbase",
-                0,
-                "%rd_a",
-                "%r_kbytes",
-                "%r_koff",
-                TileRowSource::Gathered {
-                    base_row: "%r_arow",
-                    row_lim: "%r_gend",
-                    gather_ptr: "%rd_gath",
-                    m_src: "%r_M_src",
-                },
-                false,
-                "GMA",
-            );
-            body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
-            body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];".into());
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pbar];".into());
-            body.push("add.u32 %r_stage, %r_stage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-            body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-            body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-            body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-            body.push("bra L_AK_LOOP;".into());
+            let gathered = |body: &mut Vec<String>, kidx: &str, psbase: &str, _pbar: &str| {
+                body.push(format!("mul.lo.u32 %r_koff, {kidx}, {row_bytes};"));
+                emit_stage_rowmajor_tile_to_smem(
+                    body,
+                    req.dtype,
+                    tile_m,
+                    tile_k,
+                    64,
+                    psbase,
+                    0,
+                    "%rd_a",
+                    "%r_kbytes",
+                    "%r_koff",
+                    TileRowSource::Gathered {
+                        base_row: "%r_arow",
+                        row_lim: "%r_gend",
+                        gather_ptr: "%rd_gath",
+                        m_src: "%r_M_src",
+                    },
+                    false,
+                    "GMA",
+                );
+            };
+            rings.push(ws_ring.produce(&mut body, ("A", "L_AK_LOOP", "L_AT_NEXT"), Arrival::Copies(copies_arrive), gathered));
             body.push("L_AT_NEXT:".into());
             body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
             body.push("bra L_AT_LOOP;".into());
@@ -2611,7 +2530,7 @@ fn build_gmm_mma_sync(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
@@ -2731,6 +2650,7 @@ fn build_gmm_weight_only_mxfp8(
     };
 
     let mut body = Vec::with_capacity(512);
+    let mut rings = Vec::new();
     body.push("// Stage 4 Skinny BLOCK_M=16 W8A16 OCP MXFP8 grouped GEMM (mxfp8_w)".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -2861,12 +2781,9 @@ fn build_gmm_weight_only_mxfp8(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
-    emit_pipelined_mma_sync_k_loop(
+    rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
         &mut body,
         stages,
-        true,
-        false,
-        "%r_bars",
         stage_stride,
         ("%r_kt", None),
         "WM",
@@ -3017,7 +2934,7 @@ fn build_gmm_weight_only_mxfp8(
                 }
             }
         },
-    );
+    )));
 
     // Ragged-bounded epilogue (`row < gend && col < ldo`).
     body.push("add.u32 %r_gr0, %r_arow, %r_grp;".into());
@@ -3166,7 +3083,7 @@ fn build_gmm_weight_only_mxfp8(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
