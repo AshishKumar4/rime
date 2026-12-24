@@ -601,16 +601,49 @@ def guarantees : List Guarantee := [
     domain := "every 32-bit instruction descriptor: M, N and majors as nvgpu-lean's IDesc.decode reads them, and for the block-scaled kinds as every descriptor IDesc.decodeScaled accepts" },
   -- What instructions make of their operands (`codegen::semantics`), as nvgpu-lean's semantics says.
   { entry := `rime_ptx.codegen.semantics.int_add, proof := `Rime.Ptx.Semantics.int_add_refines
-    domain := "every width up to 64, unsigned scalar type and pair of words: NV.PTX.Sem.Int.add unsaturated"
+    domain := "every scalar integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.add unsaturated"
     trusts := [`core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.int_sub, proof := `Rime.Ptx.Semantics.int_sub_refines
-    domain := "every width up to 64, unsigned scalar type and pair of words: NV.PTX.Sem.Int.sub unsaturated"
+    domain := "every scalar integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.sub unsaturated"
     trusts := [`core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.mul_lo, proof := `Rime.Ptx.Semantics.mul_lo_refines
-    domain := "every width up to 64, unsigned type of that width and pair of words: NV.PTX.Sem.Int.mul .lo" },
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.mul .lo" },
   { entry := `rime_ptx.codegen.semantics.mad_lo, proof := `Rime.Ptx.Semantics.mad_lo_refines
-    domain := "every width up to 64, unsigned type of that width and three words: NV.PTX.Sem.Int.mad .lo unsaturated"
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and three words: NV.PTX.Sem.Int.mad .lo unsaturated"
     trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_neg, proof := `Rime.Ptx.Semantics.int_neg_refines
+    domain := "every scalar integer type of 8, 16, 32 or 64 bits, signed or not, and word: NV.PTX.Sem.Int.neg"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.shl, proof := `Rime.Ptx.Semantics.shl_refines
+    domain := "every integer width of 8, 16, 32 or 64 bits, word and 32-bit amount: NV.PTX.Sem.Int.shl" },
+  { entry := `rime_ptx.codegen.semantics.int_compare, proof := `Rime.Ptx.Semantics.int_compare_refines
+    domain := "every comparison, integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.cmp" },
+  { entry := `rime_ptx.codegen.semantics.int_min_max, proof := `Rime.Ptx.Semantics.int_min_max_refines
+    domain := "every scalar integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.min and .max unclamped"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_abs, proof := `Rime.Ptx.Semantics.int_abs_refines
+    domain := "every signed scalar integer type of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.abs"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_div, proof := `Rime.Ptx.Semantics.int_div_refines
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words whose divisor reads other than zero: NV.PTX.Sem.Int.div"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_rem, proof := `Rime.Ptx.Semantics.int_rem_refines
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words whose divisor reads other than zero: NV.PTX.Sem.Int.rem"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.shr, proof := `Rime.Ptx.Semantics.shr_refines
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, word and 32-bit amount: NV.PTX.Sem.Int.shr"
+    trusts := [`core.num.I128.div_euclid, `core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.not, proof := `Rime.Ptx.Semantics.not_refines
+    domain := "every integer width of 8, 16, 32 or 64 bits and word: not, ~~~a written to the width" },
+  { entry := `rime_ptx.codegen.semantics.select, proof := `Rime.Ptx.Semantics.select_refines
+    domain := "every predicate word and pair of words: selp" },
+  { entry := `rime_ptx.codegen.semantics.extended, proof := `Rime.Ptx.Semantics.extended_refines
+    domain := "every integer width of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.sext"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.funnel, proof := `Rime.Ptx.Semantics.funnel_refines
+    domain := "every pair of 32-bit words and 32-bit amount: NV.PTX.Sem.Int.shf .r .clamp" },
+  { entry := `rime_ptx.codegen.semantics.popc, proof := `Rime.Ptx.Semantics.popc_refines
+    domain := "every integer width of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.popc of the width's bits" },
   { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
     domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
   { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,

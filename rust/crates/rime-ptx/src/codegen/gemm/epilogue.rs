@@ -1671,11 +1671,12 @@ pub fn emit_quadlane_block_quantize_store(
 /// Emits coalesced in-kernel zero-fill (or zero-accumulator epilogue when `residual`/`accumulate`
 /// is active) for unrouted `GroupedGmm` rows `[0, offsets[0]) ∪ [offsets[G], M_out)`. Each lies at the
 /// row the call scatters it to where it scatters its rows (`grouped::GroupedCall::scatter`); where an epilogue
-/// program runs (`hooked`), no program runs there: the output is zero, or the output it accumulates into,
-/// and each further output zero (`Hooked::store_zeros`).
+/// program runs (`hooked`), it runs there at a zero sum (each lane of a gated pair's zero), its group the
+/// nearest one's: the first's before the groups, the last's past them, as the product's rows then the program
+/// over them read it (a side of one value a group the last group's at a row past them).
 ///
 /// Zero-cost early exit (`unrouted == 0`) when every output row belongs to a group.
-/// Uses scratch registers `%r_ps0..%r_ps5`, `%r_gcol`, `%p_ps0`, `%f0`, plus
+/// Uses scratch registers `%r_ps0..%r_ps6`, `%r_gcol`, `%p_ps0`, `%f0`, plus
 /// `emit_epilogue_elem_f32` / `emit_epilogue_store_f32` scratch registers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_gmm_unrouted_tail_fill(
@@ -1721,6 +1722,10 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
     body.push("sub.u32 %r_ps4, %r_ps3, %r_ps0;".into());
     body.push("add.u32 %r_ps4, %r_ps4, %r_ps1;".into());
     body.push("selp.u32 %r_ps4, %r_ps3, %r_ps4, %p_ps0;".into());
+    if hooked.is_some() {
+        body.push("sub.u32 %r_ps6, %r_G, 1;".into());
+        body.push("selp.u32 %r_ps6, 0, %r_ps6, %p_ps0;".into());
+    }
     let stored = emit_scattered_row(body, scatter, "%r_ps4", None, "%r_srow");
     if scatter {
         // A row scattered where the output has none stores nothing.
@@ -1752,18 +1757,20 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
         }
         None => {}
         Some(hooked) => {
-            if let Some(acc_in) = acc_in_ptr {
-                emit_accumulated(body, "%f0", req.output_dtype, acc_in, stored, "%r_gcol", "%r_ldo");
-            }
+            let lanes = vec!["%f0"; usize::from(hooked.program.lanes())];
             let element = Element {
                 row: "%r_ps4",
                 col: "%r_gcol",
                 stored,
-                group: None,
+                group: Some("%r_ps6"),
                 rows: "%r_M_out",
                 cols: "%r_ldo",
             };
-            hooked.store_zeros(body, element);
+            let out = hooked.element(body, &lanes, element, req.accurate);
+            body.push(format!("mov.f32 %f0, {out};"));
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, "%f0", req.output_dtype, acc_in, stored, "%r_gcol", "%r_ldo");
+            }
         }
     }
     emit_epilogue_store_f32(
