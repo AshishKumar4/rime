@@ -9680,7 +9680,7 @@ def codegen.attention.plan.derive_vector_decode_plan
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::checked_tile_cols]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2166:0-2168:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2172:0-2174:1
     Visibility: public -/
 def codegen.attention.plan.checked_tile_cols
   (dtype : codegen.ir.MmaDType) (width : Std.U32) :
@@ -9693,7 +9693,7 @@ def codegen.attention.plan.checked_tile_cols
   codegen.ir.checked_align_up width i1
 
 /-- [rime_ptx::codegen::attention::plan::tiled_request]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2173:0-2182:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2179:0-2188:1 -/
 def codegen.attention.plan.tiled_request
   (req : codegen.attention.plan.AttentionPlanRequest) :
   Result (core.result.Result codegen.attention.plan.AttentionPlanRequest
@@ -9728,8 +9728,22 @@ def codegen.attention.plan.tiled_request
     ok (core.result.Result.Err
       codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
 
+/-- [rime_ptx::codegen::attention::plan::decodes_on_forward]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2162:0-2167:1 -/
+def codegen.attention.plan.decodes_on_forward
+  (family : codegen.legalize.NvidiaIsaFamily)
+  (tiled : core.result.Result codegen.attention.plan.AttentionPlanRequest
+  codegen.attention.plan.AttentionPlanError) :
+  Result Bool
+  := do
+  match tiled with
+  | core.result.Result.Ok tiled1 =>
+    codegen.attention.plan.decode_runs_on_forward family tiled1.dtype
+      tiled1.head_dim tiled1.value_dim
+  | core.result.Result.Err _ => ok false
+
 /-- [rime_ptx::codegen::attention::plan::derive_attention_plan]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2125:0-2161:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2125:0-2158:1
     Visibility: public -/
 def codegen.attention.plan.derive_attention_plan
   (req : codegen.attention.plan.AttentionPlanRequest)
@@ -9742,21 +9756,14 @@ def codegen.attention.plan.derive_attention_plan
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let tiled ← codegen.attention.plan.tiled_request req
-    let (facts1, on_forward) ←
-      match tiled with
-      | core.result.Result.Ok tiled1 =>
-        do
-        let on_forward1 ←
-          codegen.attention.plan.decode_runs_on_forward facts.family
-            tiled1.dtype tiled1.head_dim tiled1.value_dim
-        ok (facts, on_forward1)
-      | core.result.Result.Err _ => ok (facts, false)
+    let on_forward ←
+      codegen.attention.plan.decodes_on_forward facts.family tiled
     match req.kind with
     | codegen.attention.plan.AttentionScheduleKind.PrefillForward =>
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch tiled
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
-        codegen.attention.plan.plan_attention_prefill val1 facts1 val
+        codegen.attention.plan.plan_attention_prefill val1 facts val
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
@@ -9765,7 +9772,7 @@ def codegen.attention.plan.derive_attention_plan
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch tiled
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
-        codegen.attention.plan.plan_attention_prefill val1 facts1 val
+        codegen.attention.plan.plan_attention_prefill val1 facts val
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
@@ -9776,12 +9783,12 @@ def codegen.attention.plan.derive_attention_plan
         let cf1 ← core.result.Result.Insts.CoreOpsTry.branch tiled
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
-          codegen.attention.plan.plan_decode_forward val1 facts1 val
+          codegen.attention.plan.plan_decode_forward val1 facts val
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
             codegen.attention.plan.AttentionPlanError) residual
-      else codegen.attention.plan.plan_attention_decode req facts1 val
+      else codegen.attention.plan.plan_attention_decode req facts val
     | codegen.attention.plan.AttentionScheduleKind.DecodeMerge =>
       if on_forward
       then
@@ -9796,11 +9803,11 @@ def codegen.attention.plan.derive_attention_plan
                   kind :=
                     codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv,
                   has_sinks := false
-              } facts1 val
+              } facts val
           let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r1
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
-            codegen.attention.plan.plan_decode_merge req facts1 val
+            codegen.attention.plan.plan_decode_merge req facts val
               val2.kv_splits
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -9810,23 +9817,23 @@ def codegen.attention.plan.derive_attention_plan
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
             codegen.attention.plan.AttentionPlanError) residual
-      else codegen.attention.plan.plan_attention_decode req facts1 val
+      else codegen.attention.plan.plan_attention_decode req facts val
     | codegen.attention.plan.AttentionScheduleKind.DecodeDirect =>
       if on_forward
       then
         let cf1 ← core.result.Result.Insts.CoreOpsTry.branch tiled
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
-          codegen.attention.plan.plan_decode_forward val1 facts1 val
+          codegen.attention.plan.plan_decode_forward val1 facts val
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
             codegen.attention.plan.AttentionPlanError) residual
-      else codegen.attention.plan.plan_attention_decode req facts1 val
+      else codegen.attention.plan.plan_attention_decode req facts val
     | codegen.attention.plan.AttentionScheduleKind.QsaForward =>
-      codegen.attention.plan.plan_attention_qsa req facts1 val
+      codegen.attention.plan.plan_attention_qsa req facts val
     | codegen.attention.plan.AttentionScheduleKind.QsaBackward =>
-      codegen.attention.plan.plan_attention_qsa req facts1 val
+      codegen.attention.plan.plan_attention_qsa req facts val
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
