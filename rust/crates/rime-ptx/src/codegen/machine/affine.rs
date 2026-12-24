@@ -926,8 +926,10 @@ impl CheckCtx<'_> {
                             return false;
                         }
                         // 1. Direct lattice containment against any single completed prior
-                        // loop/span (every iteration `0..w.trip` finished before `k = 0`).
-                        let lattice_hit = same_coeff.iter().any(|w| {
+                        // loop/span (every iteration `0..w.trip` finished before `k = 0`), a loop's
+                        // lattice joined by the single writes at its adjacent points (`joined_lattice`).
+                        let lattice_hit = same_coeff.iter().map(|w| joined_lattice(*w, &same_coeff)).any(|w| {
+                            let w = &w;
                             if w.k_stride == 0 {
                                 w.base <= hull_span.base
                                     && hull_span.base + hull_span.width <= w.base + w.width
@@ -2297,6 +2299,33 @@ fn try_summarize_fixed_loop(
     Ok(Some((post_regs, info.loop_exit)))
 }
 
+/// A completed loop's lattice `w` joined by the single completed writes (`k_stride == 0`) at its adjacent
+/// points, before its first and past its last: the iteration the top level ran before summarizing the rest of
+/// the loop at its first back edge is such a point, so a later read walking the whole lattice (a reverse walk
+/// over a forward walk's checkpoints) proves against it whole. Each joined point is a write this thread
+/// completed, so the joined lattice holds only written bytes.
+fn joined_lattice(w: LoopSpan, spans: &[LoopSpan]) -> LoopSpan {
+    if w.k_stride == 0 {
+        return w;
+    }
+    let written = |at: i128| {
+        spans.iter().any(|s| s.k_stride == 0 && s.coeff == w.coeff && s.base <= at && at + w.width <= s.base + s.width)
+    };
+    let mut joined = w;
+    while let Some(before) = joined.base.checked_sub(joined.k_stride)
+        && written(before)
+    {
+        joined.base = before;
+        joined.trip += 1;
+    }
+    while let Some(after) = joined.k_stride.checked_mul(joined.trip).and_then(|span| joined.base.checked_add(span))
+        && written(after)
+    {
+        joined.trip += 1;
+    }
+    joined
+}
+
 /// Collapses single-iteration and loop-summarized must-writes across all threads of cluster 0 into
 /// 3D `AffineSpan`s, merging thread-strided and thread-contiguous fixed-trip loops into exact
 /// contiguous footprints when consecutive iterations meet or overlap across the merged cluster body.
@@ -2882,6 +2911,59 @@ mod tests {
         let aligns_w = run_affine(&while_loop, [4, 2, 1], 128, total_bytes, false, true)
             .expect("while 6000-trip loop must certify");
         assert_eq!(aligns_w.get(&1), Some(&16));
+    }
+
+    /// A forward walk's checkpoints, a thread's 4 bytes of every 8 a turn (no turn's writes contiguous with the
+    /// next's), read back by a reverse walk down to the first turn: `first` the forward walk's first turn,
+    /// `trip` its last plus one.
+    fn checkpoints_read_back(first: u32, trip: u32) -> Vec<String> {
+        let program = format!(
+            "ld.param.u64 %rd_s, [p_scratch];
+             mov.u32 %r_tid, %tid.x;
+             cvt.u64.u32 %rd_t, %r_tid;
+             shl.b64 %rd_t, %rd_t, 3;
+             add.u64 %rd_base, %rd_s, %rd_t;
+             mov.f32 %f0, 0f3F800000;
+             mov.u32 %r_k, {first};
+             L_F:
+             mul.wide.u32 %rd_k, %r_k, 256;
+             add.u64 %rd_ptr, %rd_base, %rd_k;
+             st.global.f32 [%rd_ptr], %f0;
+             add.u32 %r_k, %r_k, 1;
+             setp.lt.u32 %p_more, %r_k, {trip};
+             @%p_more bra L_F;
+             mov.u32 %r_k, {last};
+             L_B:
+             mul.wide.u32 %rd_k, %r_k, 256;
+             add.u64 %rd_ptr, %rd_base, %rd_k;
+             ld.global.f32 %f1, [%rd_ptr];
+             setp.eq.u32 %p_done, %r_k, 0;
+             @%p_done bra L_BE;
+             sub.u32 %r_k, %r_k, 1;
+             bra L_B;
+             L_BE:
+             ret;",
+            last = trip - 1
+        );
+        program.lines().map(|line| line.trim().to_string()).collect()
+    }
+
+    #[test]
+    fn a_reverse_walk_over_a_forward_walks_checkpoints_summarizes_to_the_first_turn() {
+        // 50,000 turns a walk, 32 threads: stepped turn by turn the reverse walk alone runs 350,000 steps a
+        // thread, past MAX_STEPS. Its reads reach the forward walk's first turn, which the top level ran before
+        // summarizing the rest: the forward walk's lattice joined by that turn's write proves them whole.
+        let trip = 50_000;
+        let lines = checkpoints_read_back(0, trip);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        run_affine(&lines, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
+            .expect("a reverse walk over every checkpoint the forward walk wrote must certify");
+
+        // The forward walk from its second turn writes no first checkpoint: the reverse walk's last read is of
+        // bytes nothing wrote, and the joined lattice holds none of them.
+        let lines = checkpoints_read_back(1, 100);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert!(run_affine(&lines, [1, 1, 1], 32, 100 * 256, false, false).is_err());
     }
 
     #[test]
