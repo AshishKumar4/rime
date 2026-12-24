@@ -24,7 +24,7 @@ use rime_xla::wire::DeviceTarget;
 use crate::Error;
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::{definition, flat, rename};
-use crate::frames::visit;
+use crate::frames::{visit, within};
 use crate::options::Options;
 use crate::number::Element;
 use crate::program::{Composite, Literal, Node, Op, Program, Shape};
@@ -216,25 +216,7 @@ fn numbered(order: &[u32], devices: u32) -> Vec<u32> {
 /// still name, so that nothing is done to those twice, or said of the program as it no longer is. Each comes before those
 /// within it.
 fn live(program: &Program) -> Vec<usize> {
-    within(program, program.main().body)
-}
-
-/// `body`, then each body within it, each before those within it.
-fn within(program: &Program, body: usize) -> Vec<usize> {
-    let (mut found, mut open, mut seen) = (Vec::new(), vec![body], BTreeSet::new());
-    while let Some(body) = open.pop() {
-        if !seen.insert(body) {
-            continue;
-        }
-        found.push(body);
-        for node in &program.bodies[body].nodes {
-            open.extend(node.op.bodies());
-            if let Op::Composite(Composite { function, .. }) = node.op {
-                open.push(program.functions[function].body);
-            }
-        }
-    }
-    found
+    within(program, &[program.main().body])
 }
 
 /// Has what devices do in `body`, and within it, be done by those that play them: `plays` has, by device, the one that
@@ -246,7 +228,7 @@ fn play(program: &mut Program, body: usize, plays: &[u32]) {
     plays.iter().enumerate().for_each(|(device, player)| played[*player as usize] = device as u32);
     let table: Vec<u8> = played.iter().flat_map(|device| device.to_le_bytes()).collect();
     let player = |device: &mut u32| *device = plays[*device as usize];
-    for body in within(program, body) {
+    for body in within(program, &[body]) {
         let mut nodes = Vec::with_capacity(program.bodies[body].nodes.len());
         for mut node in std::mem::take(&mut program.bodies[body].nodes) {
             match &mut node.op {
