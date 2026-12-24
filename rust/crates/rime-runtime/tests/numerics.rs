@@ -15,12 +15,13 @@ mod sorting;
 
 use std::time::{Duration, Instant};
 
+use common::ranks::{Rank, on_ranks};
 use common::{CLUSTERED, SPLIT_K, epilogue, gemm, image, load, rmsnorm};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::loops::{self, Binary, Buffer, Index, Loops, Node, Part, Store, Ty};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::cuda_core::{DriverError, sys};
-use rime_runtime::{BufferDType, Gpu, Kernel, RuntimeError, Scalar, Step, Stream, Tensor};
+use rime_runtime::{BufferDType, Gpu, Kernel, Ragged, RuntimeError, Scalar, Step, Stream, Tensor};
 
 /// A GEMM whose rows start an odd number of elements apart, so that threads load them and not TMA.
 const STAGED: [u64; 3] = [256, 128, 129];
@@ -82,6 +83,98 @@ fn assert_near(what: &str, got: &[f32], want: &[f64], share: f64) {
         let off = (f64::from(*got) - want).abs();
         assert!(off <= share * largest, "{what}: element {at} is {got}, not {want}, of at most {largest}");
     }
+}
+
+/// Each rank's updates of its rows land in the result of the rank each is for, where the update says, written into the
+/// others' memory between two collectives: as many ranks as there are devices, up to four, one alone its own only peer.
+/// Rows of sixteen bytes are moved sixteen at a time, of twelve four, and of five one; their offsets and sizes are
+/// integers of four bytes with a sign, two without, and eight.
+#[test]
+fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
+    const EACH: usize = 2;
+    let devices = rime_runtime::cuda_core::Context::device_count().unwrap();
+    let ranks = usize::try_from(devices).unwrap().clamp(1, 4);
+    let (rows, landing, updates) = (4, 16, ranks * EACH);
+    let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
+    let size = |d: usize, i: usize| ((d + i) % 3) as i32;
+    let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
+    // Once, and in a loop of three turns run twice, where its devices meet each turn of each run.
+    let kinds = [(16_usize, 4, true, None), (12, 2, false, None), (5, 8, true, Some(3))];
+    for (row_bytes, index_bytes, signed, turns) in kinds {
+        let index = rime_runtime::Index { bytes: index_bytes, signed };
+        let byte = |d: usize, at: usize| (d * 64 + at % 61) as u8;
+        let mut want = vec![vec![0xee_u8; landing * row_bytes]; ranks];
+        for (to, want) in want.iter_mut().enumerate() {
+            for from in 0..ranks {
+                for i in to * EACH..(to + 1) * EACH {
+                    let (first, into) = (start(from, i) as usize * row_bytes, land(from, i) as usize * row_bytes);
+                    for at in 0..size(from, i) as usize * row_bytes {
+                        want[into + at] = byte(from, first + at);
+                    }
+                }
+            }
+        }
+        let found = on_ranks(ranks, |mut rank| {
+            let d = rank.number;
+            let among = (ranks > 1).then(|| rank.world());
+            let bytes = |rank: &mut Rank, data: &[u8]| {
+                rank.gpu.from_host(&mut rank.stream, BufferDType::U8, &[data.len() as u64], data).unwrap()
+            };
+            let operand = bytes(&mut rank, &(0..rows * row_bytes).map(|at| byte(d, at)).collect::<Vec<u8>>());
+            let output = bytes(&mut rank, &vec![0xee; landing * row_bytes]);
+            let result = bytes(&mut rank, &vec![0; landing * row_bytes]);
+            let indices = |rank: &mut Rank, of: &dyn Fn(usize, usize) -> i32| {
+                let numbers: Vec<u8> = (0..updates)
+                    .flat_map(|i| i64::from(of(d, i)).to_le_bytes()[..usize::from(index_bytes)].to_vec())
+                    .collect();
+                bytes(rank, &numbers)
+            };
+            let offsets = [indices(&mut rank, &start), indices(&mut rank, &size), indices(&mut rank, &land)];
+            let mut step = Step::new();
+            let ragged = Ragged {
+                operand: step.tensor(&operand),
+                output: step.tensor(&output),
+                offsets: [step.tensor(&offsets[0]), step.tensor(&offsets[1]), step.tensor(&offsets[2])],
+                indices: [index; 3],
+                result: step.tensor(&result),
+                row_bytes: row_bytes as u64,
+            };
+            match turns {
+                None => step.ragged_all_to_all(among.as_ref(), ragged).unwrap(),
+                Some(turns) => step.repeat(turns, |step| step.ragged_all_to_all(among.as_ref(), ragged)).unwrap(),
+            }
+            let mut graph = rank.compile(step).unwrap();
+            for _ in 0..turns.map_or(1, |_| 2) {
+                rank.replay(&mut graph);
+            }
+            result.to_host::<u8>(&mut rank.stream).unwrap()
+        });
+        assert_eq!(found, want, "rows of {row_bytes} bytes among {ranks} ranks, in {turns:?} turns");
+    }
+}
+
+/// All-reduces in a loop of a fixed number of turns, as a model's layers run them, on as many devices as there are,
+/// with the NCCL there is: where it calls the host, as an emulator's does or one reaching another machine, the loop
+/// is written out.
+#[test]
+fn ranks_add_up_their_words_in_each_turn_of_a_loop() {
+    let devices = rime_runtime::cuda_core::Context::device_count().unwrap();
+    let ranks = usize::try_from(devices).unwrap().clamp(2, 4);
+    let found = on_ranks(ranks, |mut rank| {
+        let world = rank.world();
+        let sum = rank.words(&[u32::try_from(rank.number).unwrap() + 1]);
+        let mut step = Step::new();
+        let sum_ = step.tensor(&sum);
+        let add = rime_runtime::Collective::AllReduce(rime_runtime::Reduction::Sum);
+        step.repeat(3, |step| step.collective(&world, add, &[(sum_, sum_)])).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        rank.read(&sum)
+    });
+    // Each turn adds every rank's, which are alike after the first.
+    let ranks_ = u32::try_from(ranks).unwrap();
+    let all = (1..=ranks_).sum::<u32>() * ranks_.pow(2);
+    assert_eq!(found, vec![vec![all]; ranks]);
 }
 
 #[test]

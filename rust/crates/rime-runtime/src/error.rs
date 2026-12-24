@@ -39,8 +39,8 @@ pub enum RuntimeError {
     )]
     OwnWord,
     #[error(
-        "NCCL runs a collective of a loop with {0}, which CUDA allows in no loop. It needs one to reach another \
-         machine. A loop of a fixed number of turns can be written out, by adding what is in it that many times"
+        "NCCL runs a collective of a loop whose turns its data decides with {0}, which CUDA allows in no loop of a \
+         graph: NCCL makes one where it reaches another machine. A loop of a fixed number of turns is written out"
     )]
     Loop(&'static str),
     #[error(transparent)]

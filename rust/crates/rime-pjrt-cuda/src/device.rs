@@ -14,11 +14,11 @@ use rime_pjrt::client::{Event, Held, Loaded, Memory, Run};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
-use rime_pjrt::program::Binary;
+use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
-use rime_runtime::{Collective, Communicator, CommunicatorId, Kernel as LoadedKernel, Reduction, Value};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -50,6 +50,8 @@ struct Device {
     gpu: Gpu,
     /// What it is called.
     kind: String,
+    /// What of its memory was free when it was opened, read once so that what programs are compiled to fit stays.
+    limit: u64,
     work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
     ends: Ends,
@@ -92,6 +94,7 @@ impl Device {
         let gpu = Gpu::open(ordinal)?;
         Ok(Self {
             kind: gpu.context().device_name()?,
+            limit: gpu.free_memory()?,
             work: Arc::new(Mutex::new(gpu.stream()?)),
             reads: Mutex::new(gpu.stream()?),
             ends: Ends::new(ordinal)?,
@@ -151,9 +154,14 @@ impl Cuda {
                 devices[other].kind, devices[0].kind
             )));
         }
-        // The driver, code and what other programs hold take some, which nobody can say beforehand.
-        let whole: Vec<u64> = devices.iter().map(|device| device.gpu.total_memory()).collect::<Result<_, _>>().map_err(failed)?;
-        let memory = whole.into_iter().min().map(|bytes| bytes - bytes / 16);
+        // What programs are compiled to fit, and the most this process's tensors may have: of each device what was
+        // free when it was opened, up to fifteen sixteenths of it, as the driver and code take some once programs load.
+        let mut memory = None;
+        for device in &devices {
+            let whole = device.gpu.total_memory().map_err(failed)?;
+            let most = device.limit.min(whole - whole / 16);
+            memory = Some(memory.map_or(most, |least: u64| least.min(most)));
+        }
         let target = Target { device: Some(first), devices: (0..count as i64).collect(), memory, ..Target::default() };
         Ok(Self { target, devices, order: Arc::default() })
     }
@@ -182,16 +190,23 @@ impl Backend for Cuda {
     }
 
     /// What the driver says is free of the device, of all it has, and what a program can have of it.
+    /// This process's tensors' memory, which its pool holds, of what they may have: what programs are compiled to fit.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
-        let gpu = &self.device(device)?.gpu;
-        let (whole, free) = (gpu.total_memory().map_err(failed)?, gpu.free_memory().map_err(failed)?);
-        Ok(Some(Held { in_use: whole - free, limit: self.target.memory.unwrap_or(whole) }))
+        let device = self.device(device)?;
+        let held = device.gpu.pool_held().map_err(failed)?;
+        let limit = self.target.memory.unwrap_or(device.limit);
+        let pool = Some((held.reserved, held.reserved_most));
+        Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool }))
     }
 
-    fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
+    fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
         let device = Arc::clone(self.device(device)?);
+        let dims = [bytes as u64];
         // CUDA has no memory of no bytes.
-        let tensor = (bytes > 0).then(|| device.gpu.zeros(&mut lock(&device.work), BufferDType::U8, &[bytes as u64]));
+        let tensor = (bytes > 0).then(|| match space {
+            Space::Device => device.gpu.zeros(&mut lock(&device.work), BufferDType::U8, &dims),
+            Space::PinnedHost => device.gpu.pinned(BufferDType::U8, &dims),
+        });
         let tensor = tensor.transpose().map_err(failed)?;
         Ok(Arc::new(CudaMemory { tensor, device }))
     }
@@ -435,9 +450,14 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
-                Action::Exchange(what, elements) => {
-                    let pairs = elements.iter().zip(operation.reads.iter().zip(&operation.writes));
-                    let pairs = pairs.filter_map(|(of, (from, to))| Some((*of, [(*from, values[*from]?), (*to, values[*to]?)])));
+                Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {
+                    self.ragged(step, what, operation, shapes, values)?;
+                }
+                Action::Exchange(what, shapes) => {
+                    let pairs = shapes.iter().zip(operation.reads.iter().zip(&operation.writes));
+                    let pairs = pairs.filter_map(|(of, (from, to))| {
+                        Some((of.element, [(*from, values[*from]?), (*to, values[*to]?)]))
+                    });
                     let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
@@ -492,6 +512,41 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Adds a ragged all-to-all of `operation`'s rows into its result: its operands are the rows, the output where none
+    /// land, and the updates' offsets, sizes and landings, then the sizes this device receives, each of the shape
+    /// `shapes` says, as the program has it: the tensor it is in memory may be of other dimensions and type.
+    fn ragged(
+        &self,
+        step: &mut Step,
+        what: &Exchange,
+        operation: &Operation,
+        shapes: &[Shape],
+        values: &[Option<Value>],
+    ) -> Result<(), RuntimeError> {
+        // The sizes each device receives are its senders' to say, which the kernel reads where they write.
+        let (&[operand, output, starts, sizes, lands, _received], &[result]) = (&operation.reads[..], &operation.writes[..])
+        else {
+            return Err(RuntimeError::Collective(format!("a ragged all-to-all of {operation:?}")));
+        };
+        // Of no bytes, it is nothing; of rows of no bytes, it is its output, which no device sends rows into.
+        let (Some(output), Some(result)) = (values[output], values[result]) else {
+            return Ok(());
+        };
+        let Some(rows) = values[operand] else {
+            return step.copy(output, result);
+        };
+        let rows_of = &shapes[0];
+        let row_bytes = rows_of.dims[1..].iter().product::<u64>() * rows_of.element.bytes() as u64;
+        let offsets = |tensor: usize| -> Result<Value, RuntimeError> {
+            values[tensor].ok_or_else(|| RuntimeError::Collective("a ragged all-to-all of no updates".into()))
+        };
+        let offsets = [offsets(starts)?, offsets(sizes)?, offsets(lands)?];
+        let index = |shape: &Shape| Index { bytes: shape.element.bytes() as u8, signed: shape.element.is_signed() };
+        let indices = [index(&shapes[2]), index(&shapes[3]), index(&shapes[4])];
+        let among = self.joined.get(what.group(self.own));
+        step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, indices, result, row_bytes })
+    }
+
     /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes, and by what both are
     /// of.
     fn exchange(
@@ -506,6 +561,9 @@ impl Writer<'_> {
             Kind::AllGather { .. } => Some(Collective::AllGather),
             Kind::AllToAll { .. } => Some(Collective::AllToAll),
             Kind::Permute(_) => None,
+            Kind::RaggedAllToAll => {
+                return Err(RuntimeError::Collective("a ragged all-to-all is not of each tensor by itself".into()));
+            }
         };
         let reduces = matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. });
         let mut seen = Vec::with_capacity(pairs.len());
@@ -757,7 +815,7 @@ mod tests {
             let part = |device: i32| [first + 2 * device, first + 2 * device + 1];
             let given = |device: i32| {
                 let bytes: Vec<u8> = part(device).iter().flat_map(|val| val.to_le_bytes()).collect();
-                client.buffer(device.into(), Shape { element: Element::S32, dims: vec![2] }, &bytes).expect("a buffer")
+                client.buffer(device.into(), Space::Device, Shape { element: Element::S32, dims: vec![2] }, &bytes).expect("a buffer")
             };
             let given: Vec<Buffer> = (0..4).map(given).collect();
             let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
@@ -782,12 +840,127 @@ mod tests {
         });
     }
 
+    /// What needs devices that run, as nvgpu-lean's do and the stand-in for CUDA does not: programs whose kernels must
+    /// run, and the host's pinned memory.
+    mod running {
+        use super::*;
+
+        /// A tensor's memory is the process's, of the device's that it may have, until it lets go: the pool's, which
+        /// keeps it for the process's next.
+        #[test]
+        #[ignore = "it needs a device whose memory a pool holds, as nvgpu-lean's"]
+        fn a_tensors_memory_is_held_by_the_process_of_what_it_may_have() {
+            const BYTES: usize = 1 << 24;
+            let cuda = Cuda::open().expect("a device");
+            let before = cuda.memory(0).expect("statistics").expect("of a device");
+            let memory = cuda.allocate(0, Space::Device, BYTES).expect("memory");
+            memory.write(&vec![1; BYTES]).expect("an event").wait().expect("a write");
+            let held = cuda.memory(0).expect("statistics").expect("of a device");
+            let pool = held.pool.expect("its pool's");
+            assert!(held.in_use >= before.in_use + BYTES as u64, "{before:?} then {held:?}");
+            assert!(held.peak >= Some(held.in_use) && pool.0 >= held.in_use && pool.1 >= pool.0, "{held:?}");
+            assert!(held.limit >= held.in_use, "{held:?}");
+        }
+
+        /// JAX's memory kinds on a device: a program takes a tensor in the host's pinned memory, which the device
+        /// reaches, moves it to the device's own, doubles it there, and gives it back in the host's.
+        #[test]
+        #[ignore = "it needs a device that maps the host's memory, as nvgpu-lean's do"]
+        fn a_program_takes_and_gives_tensors_in_the_hosts_pinned_memory() {
+            let program = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../rime-pjrt/tests/fixtures/pinned.generic.mlir"));
+            let client = Client::new(Box::new(Cuda::open().expect("a device")));
+            let program = client.compile(program.as_bytes(), &[]).expect("a program");
+            let words = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|val| val.to_le_bytes()).collect() };
+            let shape = Shape { element: Element::F32, dims: vec![3] };
+            let given = client.buffer(0, Space::PinnedHost, shape, &words(&[1.0, 2.0, 3.0])).expect("a buffer");
+            let (results, end) = program.execute(&[&given], &[]).expect("a run").remove(0);
+            end.wait().expect("results");
+            let mut bytes = vec![0; 12];
+            results[0].read(0, &mut bytes).expect("its bytes");
+            assert_eq!((results[0].space(), bytes), (Space::PinnedHost, words(&[2.0, 4.0, 6.0])));
+        }
+
+        /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows
+        /// land in the output of the device each is for, where the update says. The stand-in computes no kernels, which
+        /// write the rows; nvgpu-lean's devices do.
+        #[test]
+        #[ignore = "it needs four devices that run kernels, as nvgpu-lean's do"]
+        fn four_devices_land_ragged_rows_where_they_say() {
+            const EACH: usize = 2;
+            let (rows, landing, updates) = (4_usize, 16_usize, 4 * EACH);
+            let (part, out, index) = ("tensor<4x2xi32>", "tensor<16x2xi32>", "tensor<8xi32>");
+            let (all_rows, all_out, all_index) = ("tensor<16x2xi32>", "tensor<64x2xi32>", "tensor<32xi32>");
+            let split = |rank: usize| if rank == 2 { "<@mesh, [{\"d\"}, {}]>" } else { "<@mesh, [{\"d\"}]>" };
+            let given = [2, 2, 1, 1, 1, 1].map(split).join(", ");
+            let program = format!(
+                "\"builtin.module\"() ({{
+                   \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
+                   \"func.func\"() <{{sym_name = \"main\", function_type = ({all_rows}, {all_out}, {all_index}, {all_index}, \
+                     {all_index}, {all_index}) -> ({all_out})}}> ({{
+                     ^bb0(%r: {all_rows}, %o: {all_out}, %a: {all_index}, %b: {all_index}, %c: {all_index}, %d: {all_index}):
+                     %y = \"sdy.manual_computation\"(%r, %o, %a, %b, %c, %d) <{{
+                       in_shardings = #sdy.sharding_per_value<[{given}]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
+                       out_shardings = #sdy.sharding_per_value<[{landed}]>}}> ({{
+                       ^bb0(%rp: {part}, %op: {out}, %ap: {index}, %bp: {index}, %cp: {index}, %dp: {index}):
+                       %z = \"stablehlo.custom_call\"(%rp, %op, %ap, %bp, %cp, %dp) <{{api_version = 4 : i32,
+                         backend_config = {{channel_id = 1 : i64, replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}},
+                         call_target_name = \"ragged_all_to_all\"}}> : ({part}, {out}, {index}, {index}, {index}, {index}) -> {out}
+                       \"sdy.return\"(%z) : ({out}) -> ()
+                     }}) : ({all_rows}, {all_out}, {all_index}, {all_index}, {all_index}, {all_index}) -> {all_out}
+                     \"func.return\"(%y) : ({all_out}) -> ()
+                   }}) : () -> ()
+                 }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()",
+                landed = split(2),
+            );
+            let client = Client::new(Box::new(Cuda::open().expect("devices")));
+            let options = [0x1a, 7, 0x28, 4, 0x60, 1, 0x90, 1, 1];
+            let program = client.compile(program.as_bytes(), &options).expect("a program");
+            let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
+            let size = |d: usize, i: usize| ((d + i) % 3) as i32;
+            let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
+            let received = |d: usize, i: usize| size(i / EACH, d * EACH + i % EACH);
+            let row = |d: usize, r: usize| [(100 * d + 10 * r) as i32, (100 * d + 10 * r + 1) as i32];
+            let words = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
+            let buffer = |device: usize, dims: &[u64], numbers: &[i32]| {
+                let shape = Shape { element: Element::S32, dims: dims.to_vec() };
+                client.buffer(device as i64, Space::Device, shape, &words(numbers)).expect("a buffer")
+            };
+            let indices = |device: usize, of: &dyn Fn(usize, usize) -> i32| {
+                buffer(device, &[updates as u64], &(0..updates).map(|i| of(device, i)).collect::<Vec<i32>>())
+            };
+            let mut given: Vec<Buffer> = Vec::new();
+            for device in 0..4 {
+                given.push(buffer(device, &[rows as u64, 2], &(0..rows).flat_map(|r| row(device, r)).collect::<Vec<i32>>()));
+                given.push(buffer(device, &[landing as u64, 2], &vec![-1; landing * 2]));
+                for of in [&start as &dyn Fn(usize, usize) -> i32, &size, &land, &received] {
+                    given.push(indices(device, of));
+                }
+            }
+            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
+            for (to, (results, end)) in ended.into_iter().enumerate() {
+                end.wait().expect("results");
+                let mut want = vec![-1; landing * 2];
+                for from in 0..4 {
+                    for i in to * EACH..(to + 1) * EACH {
+                        for r in 0..size(from, i) as usize {
+                            let at = (land(from, i) as usize + r) * 2;
+                            want[at..at + 2].copy_from_slice(&row(from, start(from, i) as usize + r));
+                        }
+                    }
+                }
+                let mut bytes = vec![0; results[0].shape().bytes()];
+                results[0].read(0, &mut bytes).expect("its bytes");
+                assert_eq!(bytes, words(&want), "device {to}");
+            }
+        }
+    }
+
     /// On whichever device the process sees. Another stream is refused memory that this one still holds.
     #[test]
     fn what_has_ended_holds_no_memory() {
         let cuda = Cuda::open().expect("a device");
         let device = &cuda.devices[0];
-        let memory = cuda.allocate(0, 4).expect("memory");
+        let memory = cuda.allocate(0, Space::Device, 4).expect("memory");
         memory.write(&[1; 4]).expect("an event").wait().expect("a write");
         let tensor = memory.as_any().downcast_ref::<CudaMemory>().and_then(|memory| memory.tensor.as_ref());
         let mut other = device.gpu.stream().expect("a stream");

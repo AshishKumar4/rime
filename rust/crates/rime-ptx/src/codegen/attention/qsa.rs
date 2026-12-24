@@ -145,19 +145,19 @@ pub fn plan_qsa_attention_fwd_with_facts(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any],
+            dims: [d_any, d_any, DimConstraint::Fixed(h_q.into()), DimConstraint::Fixed(dqk.into()), d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv), eq_dqk, d_any],
+            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv.into()), eq_dqk, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv), DimConstraint::Fixed(dv), d_any],
+            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv.into()), DimConstraint::Fixed(dv.into()), d_any],
             same_dtype_as_arg: Some(0),
         },
     ];
@@ -367,7 +367,7 @@ pub fn plan_qsa_attention_bwd_with_facts(
     let eq_dqk = DimConstraint::EqArgDim { arg: 0, dim: 3 };
     let eq_skv = DimConstraint::EqArgDim { arg: 1, dim: 1 };
     let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 3 };
-    let hkv_dim = DimConstraint::Fixed(h_kv);
+    let hkv_dim = DimConstraint::Fixed(h_kv.into());
 
     let mut params = vec![
         PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -378,9 +378,9 @@ pub fn plan_qsa_attention_bwd_with_facts(
         PtxParam { name: "p_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q.into()), DimConstraint::Fixed(dqk.into()), d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, d_any, hkv_dim, eq_dqk, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv.into()), d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_hq, eq_sq, d_any, d_any], same_dtype_as_arg: None },

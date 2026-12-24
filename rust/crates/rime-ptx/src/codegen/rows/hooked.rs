@@ -358,7 +358,7 @@ pub(crate) fn declare_collapsed_cotangent_outputs(
             CollapsedHookOut::Parted(_) => cols
                 .parts(streams_u16)
                 .ok_or(RowSpecError::InvalidStreamCount)?,
-            CollapsedHookOut::RowSums(_) => DimConstraint::Fixed(streams),
+            CollapsedHookOut::RowSums(_) => DimConstraint::Fixed(streams.into()),
         };
         tables.ret_specs.push(FormalBufferSpec {
             dtype_mask: dtype_bit(out.dtype().buffer()),

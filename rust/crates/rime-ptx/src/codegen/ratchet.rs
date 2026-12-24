@@ -52,4 +52,5 @@ pub enum Emitter {
     PrefixScan,
     Loops,
     Sort,
+    PackedBits,
 }

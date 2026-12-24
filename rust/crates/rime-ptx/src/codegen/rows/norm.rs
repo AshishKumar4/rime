@@ -1141,7 +1141,7 @@ fn build_norm_fwd_abi_and_params(
     let wb_spec = if spec.weight_period == 1 {
         FormalBufferSpec { dtype_mask: weight_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
     } else {
-        FormalBufferSpec { dtype_mask: weight_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
+        FormalBufferSpec { dtype_mask: weight_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period.into()), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
     };
     if spec.has_weight {
         params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -2013,7 +2013,7 @@ fn build_norm_bwd_abi_and_params(
     let wb_spec = if spec.weight_period == 1 {
         FormalBufferSpec { dtype_mask: weight_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
     } else {
-        FormalBufferSpec { dtype_mask: weight_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
+        FormalBufferSpec { dtype_mask: weight_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period.into()), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: w_same }
     };
     if spec.has_weight {
         params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });

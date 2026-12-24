@@ -599,7 +599,7 @@ fn plan_mhc_collapsed_norm_inner(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(2),
-            dims: [d_any, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any],
+            dims: [d_any, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         let r_ext = Extent::of(0, 0);
@@ -656,7 +656,7 @@ fn plan_mhc_collapsed_norm_inner(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(2),
-            dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any],
+            dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         (Extent::of(0, 0), Extent { arg: 0, dim: 1, div: s_u16 }, Some(0))
@@ -732,7 +732,7 @@ fn plan_mhc_collapsed_norm_inner(
         params.push(PtxParam { name: "p_dpre".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any], same_dtype_as_arg: None });
 
         if spec.has_weight {
             let idx = ret_specs.len() as u8;
@@ -1484,8 +1484,8 @@ fn plan_mhc_stream_mix_inner(
             ],
             vec![
                 FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss), d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
                 FormalBufferSpec { dtype_mask: branch_mask, rank: Some(2), dims: [eq_r, div_d, d_any, d_any, d_any], same_dtype_as_arg: branch_same },
             ],
             vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_sd, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
@@ -1511,8 +1511,8 @@ fn plan_mhc_stream_mix_inner(
             ],
             vec![
                 FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss), d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
             ],
             vec![
                 FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_sd, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
@@ -1762,7 +1762,7 @@ fn plan_sinkhorn_inner(
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let d_any = DimConstraint::AnyPos;
     let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let fix_hh = DimConstraint::Fixed(hh);
+    let fix_hh = DimConstraint::Fixed(hh.into());
 
     let (params, arg_specs, ret_specs, param_roles, scalar_rules) = if !spec.backward {
         (
@@ -2559,7 +2559,7 @@ fn plan_mixed_sources_inner(
     arg_specs.push(FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(1),
-        dims: [DimConstraint::Fixed(n_src), d_any, d_any, d_any, d_any],
+        dims: [DimConstraint::Fixed(n_src.into()), d_any, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     });
 
@@ -2581,7 +2581,7 @@ fn plan_mixed_sources_inner(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(2),
-            dims: [eq_r, DimConstraint::Fixed(n_src), d_any, d_any, d_any],
+            dims: [eq_r, DimConstraint::Fixed(n_src.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
     }
@@ -2592,7 +2592,7 @@ fn plan_mixed_sources_inner(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(1),
-            dims: [DimConstraint::Fixed(n_src), d_any, d_any, d_any, d_any],
+            dims: [DimConstraint::Fixed(n_src.into()), d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
     }
@@ -2695,7 +2695,7 @@ fn plan_mixed_sources_inner(
         ret_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(2),
-            dims: [eq_r, DimConstraint::Fixed(n_src), d_any, d_any, d_any],
+            dims: [eq_r, DimConstraint::Fixed(n_src.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         if is_anchored {
@@ -2716,7 +2716,7 @@ fn plan_mixed_sources_inner(
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(2),
-                dims: [eq_r, DimConstraint::Fixed(n_src), d_any, d_any, d_any],
+                dims: [eq_r, DimConstraint::Fixed(n_src.into()), d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
         }
