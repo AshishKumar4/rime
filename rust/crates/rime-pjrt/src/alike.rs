@@ -6,11 +6,10 @@
 //! its condition is shown to be the same for all devices that meet in it, by what it is computed from.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::Error;
-use crate::eval::{self, Bytes};
-use crate::exchange::{Kind, Peers};
+use crate::eval::{self, Alone, Bytes};
+use crate::exchange::Kind;
 use crate::frames::{Doing, Frame, Turns, Work};
 use crate::number::Element;
 use crate::program::{Node, Op, Program, Value};
@@ -76,18 +75,6 @@ struct Alike<'p> {
     refused: &'p mut BTreeSet<String>,
 }
 
-/// A device by itself.
-struct Alone(u32);
-
-impl Peers for Alone {
-    fn own(&self) -> u32 {
-        self.0
-    }
-
-    fn gather(&self, _: &[u32], _: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
-        Err(Error::internal("an exchange is not known before it is made"))
-    }
-}
 
 impl Alike<'_> {
     fn all(&self) -> Groups {

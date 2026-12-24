@@ -1268,6 +1268,40 @@ fn a_pool_written_between_transposes_of_an_axis_of_one_is_written_in_place() {
     assert!(compiled.plan.bytes < 2 * 33 * 16 * 32 * 4, "{}", compiled.plan.bytes);
 }
 
+/// What constants alone make is made before the program runs, and an operation alike to one before it is that one: a
+/// program that computes the start of two updates twice, each of constants that add up, launches as many kernels as one
+/// that computes it once of their sum, and both compute as by their definition.
+#[test]
+fn what_constants_make_and_what_is_computed_again_cost_no_launches() {
+    let program = |once: bool| {
+        let mut maker = Maker::new(1);
+        let [x, y] = [0; 2].map(|_| maker.param(Element::F32, &[8, 16]));
+        let (row, at) = (maker.param(Element::F32, &[1, 16]), maker.param(Element::S32, &[]));
+        let scalar = (Element::S32, &[][..]);
+        let mut start = |maker: &mut Maker| {
+            let seven = if once {
+                maker.splat(0, Element::S32, &[], 7)
+            } else {
+                let [three, four] = [3, 4].map(|val| maker.splat(0, Element::S32, &[], val));
+                maker.op(0, Op::Binary(Binary::Add), &[three, four], scalar)
+            };
+            maker.op(0, Op::Binary(Binary::Add), &[at, seven], scalar)
+        };
+        let first = start(&mut maker);
+        let second = if once { first } else { start(&mut maker) };
+        let zero = maker.splat(0, Element::S32, &[], 0);
+        let [a, b] = [(x, first), (y, second)]
+            .map(|(into, at)| maker.op(0, Op::DynamicUpdateSlice, &[into, row, at, zero], (Element::F32, &[8, 16])));
+        maker.returns(&[a, b])
+    };
+    let launches = |once: bool| {
+        let (compiled, found, want) = both(&program(once), &mut Random(4));
+        assert!(found == want);
+        count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
+    };
+    assert_eq!(launches(false), launches(true));
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };
