@@ -934,7 +934,14 @@ fn small_floats_convert_as_their_bits_say() {
         }
         let program = maker.returns(&found);
         let (_, found, want) = both(&program, &mut maker.random);
-        assert!(found == want, "{small}");
+        for (nth, (found, want)) in found[0].iter().zip(&want[0]).enumerate() {
+            let size = program.values[program.bodies[0].results[nth]].element.bytes();
+            let apart: Vec<_> = (found.chunks(size).zip(want.chunks(size)).enumerate())
+                .filter(|(_, (found, want))| found != want)
+                .take(8)
+                .collect();
+            assert!(apart.is_empty(), "{small}, result {nth}: (element, (found, wanted)) {apart:x?}");
+        }
     }
 }
 
