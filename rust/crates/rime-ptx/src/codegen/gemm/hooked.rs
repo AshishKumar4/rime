@@ -13,8 +13,10 @@ use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
     GemmScaleMode, RawOperand,
 };
-use crate::codegen::hooks::emit::{KEPT, Site, defect, emit, emit_store, emit_stored_address};
-use crate::codegen::hooks::{Dtype, Extent, Kind, Program};
+use crate::codegen::hooks::emit::{
+    KEPT, Run, Site, defect, emit_store, emit_stored_address, emit_where, held_over, register,
+};
+use crate::codegen::hooks::{Dtype, Extent, Kind, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::tma::BufferDType;
@@ -541,12 +543,46 @@ impl<'a> Hooked<'a> {
         accurate: bool,
         kept: Option<Kept>,
     ) -> String {
+        self.made(body, lanes, element, accurate, kept, |_| true)
+    }
+
+    /// Which of the program's nodes take one value at every element of `run` (`emit::held_over`).
+    pub fn held(&self, run: Run) -> Vec<bool> {
+        held_over(self.program, run)
+    }
+
+    /// The nodes `held` names (`Hooked::held`) at `element`, its run's first, run once: their registers keep
+    /// them for `element_held` at each element of the run.
+    pub fn hold(&self, body: &mut Vec<String>, lanes: &[&str], element: Element<'_>, accurate: bool, held: &[bool]) {
+        let made = self.at_site(lanes, element, accurate, |site| emit_where(body, self.program, site, |at| held[at]));
+        if let Err(error) = made {
+            defect(body, &error.to_string());
+        }
+    }
+
+    /// `element` at an element of a run whose held nodes `hold` ran: the rest of the program, reading theirs.
+    pub fn element_held(
+        &self,
+        body: &mut Vec<String>,
+        lanes: &[&str],
+        element: Element<'_>,
+        accurate: bool,
+        held: &[bool],
+    ) -> String {
+        self.made(body, lanes, element, accurate, None, |at| !held[at])
+    }
+
+    /// The register `value`'s node writes (`emit::register`).
+    pub fn register(&self, value: Value) -> String {
+        register(self.program, value)
+    }
+
+    /// `then` at the site of `element`: its lanes `lanes` and the program's sides at their registers.
+    fn at_site<T>(&self, lanes: &[&str], element: Element<'_>, accurate: bool, then: impl FnOnce(&Site<'_>) -> T) -> T {
         let (_, register) = self.role.sides();
-        let sides: Vec<String> = (0..self.program.sides().len())
-            .map(|side| format!("{register}{side}"))
-            .collect();
+        let sides: Vec<String> = (0..self.program.sides().len()).map(|side| format!("{register}{side}")).collect();
         let sides: Vec<&str> = sides.iter().map(String::as_str).collect();
-        let site = Site {
+        then(&Site {
             lanes,
             row: element.row,
             col: element.col,
@@ -555,8 +591,22 @@ impl<'a> Hooked<'a> {
             cols: element.cols,
             sides: &sides,
             accurate,
-        };
-        let outputs = match emit(body, self.program, &site) {
+        })
+    }
+
+    /// The program's nodes `wanted` names at `element`, every output past the first stored or kept
+    /// (`element_kept`), the first's register returned.
+    fn made(
+        &self,
+        body: &mut Vec<String>,
+        lanes: &[&str],
+        element: Element<'_>,
+        accurate: bool,
+        kept: Option<Kept>,
+        wanted: impl Fn(usize) -> bool,
+    ) -> String {
+        let made = self.at_site(lanes, element, accurate, |site| emit_where(body, self.program, site, wanted));
+        let outputs = match made {
             Ok(outputs) => outputs,
             Err(error) => {
                 defect(body, &error.to_string());

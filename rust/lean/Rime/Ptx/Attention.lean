@@ -559,6 +559,11 @@ def outputDeltaSmem (dtype : codegen.ir.MmaDType) (bq bkv dv : Nat) : Nat :=
 def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=
   is_bwd && !makes.query_grads && makes.delta_of_output
 
+/-- Whether a call walks its keys' tiles on its grid (`check_prefill_caps`): a backward's, but a delta of the output
+alone runs on a forward's grid of its queries' tiles. -/
+def walksKeys (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=
+  is_bwd && !deltaOfOutput is_bwd makes
+
 private def PrefillCandOk
     (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask) (keeps : Bool) (staged : Nat)
@@ -685,7 +690,10 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
         p.block_q.val p.block_kv.val p.value_dim.val p.stages.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .PrefillBackward →
     req.page_size.val = 0 ∧
-    req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647 ∧
+    (req.makes.query_grads = false → mmaElemBits req.dtype ≠ 8) ∧
+    (if deltaOfOutput true req.makes then req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647
+     else req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ∧
+    (deltaOfOutput true req.makes → p.stages.val = 1) ∧
     PrefillFamilyTilesOk facts.family true p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
     (if deltaOfOutput true req.makes then outputDeltaSmem req.dtype p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
      else
@@ -2340,6 +2348,24 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 exact ⟨hsm, by decide, by decide, fun h => nomatch h⟩
 
+/-- Whether a call is a delta of the output alone (`delta_of_output`), as `deltaOfOutput` has it. -/
+@[step]
+private theorem delta_of_output_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) :
+    codegen.attention.plan.delta_of_output is_bwd makes ⦃ b => b = deltaOfOutput is_bwd makes ⦄ := by
+  unfold codegen.attention.plan.delta_of_output deltaOfOutput
+  rcases makes with ⟨_, q, d⟩
+  cases is_bwd <;> cases q <;> cases d <;> simp
+
+/-- A delta call of either form takes the 16-bit passes, none of 8 bits (`makes_take`). -/
+@[step]
+private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes)
+    (dtype : codegen.ir.MmaDType) :
+    codegen.attention.plan.makes_take is_bwd makes dtype ⦃ b =>
+      b = true → is_bwd = true → makes.query_grads = false → mmaElemBits dtype ≠ 8 ⦄ := by
+  unfold codegen.attention.plan.makes_take codegen.attention.plan.passes_take
+  rcases makes with ⟨_, q, _⟩
+  cases is_bwd <;> cases q <;> cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
+
 @[step]
 private theorem try_prefill_candidate_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -2395,74 +2421,59 @@ private theorem try_prefill_candidate_spec
           · simp only [htpx, ↓reduceIte, WP.spec_ok, PrefillCandOk]
             exact ⟨hrv, hsm, by scalar_tac, h128, h384, by scalar_tac, by scalar_tac, h512, hbw⟩
     have hbkv : block_kv.val ≤ 256 := hrv.2.1
-    cases is_bwd
-    · -- A forward: every gradient, unread.
-      simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-      step as ⟨one_tile, hone⟩
-      apply WP.spec_bind
-        (derive_prefill_resources_spec
-          { family := facts.family, is_bwd := false, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-            one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps, staged_key_bytes := staged } rfl)
-      intro rr hrr
-      cases rr with
-      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-      | Ok res =>
-        simp only [attn_try_branch_ok, bind_ok]
-        apply hchecks res (by simpa [deltaOfOutput] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
-        intro hb
-        obtain ⟨h32, _, hf⟩ := hrr.2.2.2.2 hb
-        exact ⟨h32, fun h => absurd h (by decide), fun _ => hone ▸ hf rfl⟩
-    · simp only [↓reduceIte]
-      cases hq : makes.query_grads
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases ho : makes.delta_of_output
-        · -- A delta walk: no products tiles.
-          simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-          step as ⟨one_tile, hone⟩
-          apply WP.spec_bind
-            (derive_prefill_resources_spec
-              { family := facts.family, is_bwd := true, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-                one_tile, key_grads := makes.key_grads, query_grads := false, keeps_probabilities := keeps,
-                staged_key_bytes := staged } rfl)
-          intro rr hrr
-          cases rr with
-          | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-          | Ok res =>
-            simp only [attn_try_branch_ok, bind_ok]
-            apply hchecks res (by simpa [deltaOfOutput, hq, ho] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
-            intro hb
-            obtain ⟨h32, hbc, _⟩ := hrr.2.2.2.2 hb
-            exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq, ho] using hbc rfl, fun h => absurd h (by decide)⟩
-        · -- A delta of the output: its own kernel.
-          simp only [↓reduceIte]
-          apply WP.spec_bind (output_delta_resources_spec facts.family dtype block_q block_kv value_dim)
-          intro rr hrr
-          cases rr with
-          | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-          | Ok res =>
-            simp only [attn_try_branch_ok, bind_ok]
-            obtain ⟨hsm, hthr, h512, hbw⟩ := hrr
-            apply hchecks res (by simpa [deltaOfOutput, hq, ho] using hsm) (by omega) (by omega) h512
-            intro hb
-            obtain ⟨h32, hmin⟩ := hbw hb
-            exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq, ho] using hmin (by omega), fun h => absurd h (by decide)⟩
-      · -- The queries' gradient, and the keys' where asked.
-        simp only [↓reduceIte, bind_ok]
+    step as ⟨b, hb⟩
+    cases b
+    · -- A forward's every gradient, unread, or what a backward walk makes: the tiles of its own walk.
+      cases is_bwd
+      · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+        step as ⟨one_tile, hone⟩
+        apply WP.spec_bind
+          (derive_prefill_resources_spec
+            { family := facts.family, is_bwd := false, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
+              one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps, staged_key_bytes := staged } rfl)
+        intro rr hrr
+        cases rr with
+        | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok res =>
+          simp only [attn_try_branch_ok, bind_ok]
+          apply hchecks res (by simpa [deltaOfOutput] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
+          intro hbw
+          obtain ⟨h32, _, hf⟩ := hrr.2.2.2.2 hbw
+          exact ⟨h32, fun h => absurd h (by decide), fun _ => hone ▸ hf rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
         step as ⟨one_tile, hone⟩
         apply WP.spec_bind
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := true, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-              one_tile, key_grads := makes.key_grads, query_grads := true, keeps_probabilities := keeps,
+              one_tile, key_grads := makes.key_grads, query_grads := makes.query_grads, keeps_probabilities := keeps,
               staged_key_bytes := staged } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
         | Ok res =>
           simp only [attn_try_branch_ok, bind_ok]
-          apply hchecks res (by simpa [deltaOfOutput, hq] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
-          intro hb
-          obtain ⟨h32, hbc, _⟩ := hrr.2.2.2.2 hb
-          exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq] using hbc rfl, fun h => absurd h (by decide)⟩
+          apply hchecks res (by rw [← hb]; simpa using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
+          intro hbw
+          obtain ⟨h32, hbc, _⟩ := hrr.2.2.2.2 hbw
+          exact ⟨h32, fun _ => by rw [← hb]; simpa using hbc rfl, fun h => absurd h (by decide)⟩
+    · -- A delta of the output alone: its own kernel's resources.
+      have hbwd : is_bwd = true := by
+        cases is_bwd
+        · simp [deltaOfOutput] at hb
+        · rfl
+      subst hbwd
+      simp only [↓reduceIte]
+      apply WP.spec_bind (output_delta_resources_spec facts.family dtype block_q block_kv value_dim)
+      intro rr hrr
+      cases rr with
+      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok res =>
+        simp only [attn_try_branch_ok, bind_ok]
+        obtain ⟨hsm, hthr, h512, hbw⟩ := hrr
+        apply hchecks res (by rw [← hb]; simpa using hsm) (by omega) (by omega) h512
+        intro hb'
+        obtain ⟨h32, hmin⟩ := hbw hb'
+        exact ⟨h32, fun _ => by rw [← hb]; simpa using hmin (by omega), fun h => absurd h (by decide)⟩
 
 @[step]
 private theorem pick_prefill_kv_spec
@@ -2495,11 +2506,19 @@ private theorem pick_prefill_kv_spec
           cases r2 with
           | Ok res => simp only [WP.spec_ok]; exact hr2
           | Err _ => simp only [WP.spec_ok]
-    · simp only [↓reduceIte]
+    · -- A backward's square tile, or 64 keys where the square does not fit and the family takes them.
+      simp only [↓reduceIte]
       step as ⟨r, hr⟩
       cases r with
-      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-      | Ok res => simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]; exact hr
+      | Ok res => simp only [WP.spec_ok]; exact hr
+      | Err _ =>
+        by_cases h64 : block_q = 64#u32
+        · simp only [h64, ↓reduceIte, WP.spec_ok]
+        · simp only [h64, ↓reduceIte]
+          step as ⟨r1, hr1⟩
+          cases r1 with
+          | Ok res => simp only [WP.spec_ok]; exact hr1
+          | Err _ => simp only [WP.spec_ok]
 
 @[step]
 private theorem pick_prefill_rows_spec
@@ -2599,8 +2618,11 @@ private theorem check_prefill_caps_spec
       | .Err _ => True
       | .Ok _ =>
         req.page_size.val = 0 ∧
-        (is_bwd = false → req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647) ∧
-        (is_bwd = true → req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ⦄ := by
+        (is_bwd = true → req.makes.query_grads = false → mmaElemBits req.dtype ≠ 8) ∧
+        (walksKeys is_bwd req.makes = false →
+          req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647) ∧
+        (walksKeys is_bwd req.makes = true →
+          req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ⦄ := by
   unfold codegen.attention.plan.check_prefill_caps
   have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
     simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
@@ -2613,10 +2635,23 @@ private theorem check_prefill_caps_spec
     by_cases hsp : req.requested_splits > 1#u32
     · simp only [hsp, ↓reduceIte, WP.spec_ok]
     · simp only [hsp, ↓reduceIte]
+      -- A delta call of either form takes the 16-bit passes; a delta of the output runs on a forward's grid.
+      step as ⟨bt, hbt⟩
+      cases bt
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      simp only [↓reduceIte]
+      have hdt := hbt rfl
+      apply WP.spec_bind (Pₘ := fun (w : Bool) => w = walksKeys is_bwd req.makes)
+      · cases is_bwd
+        · simp [walksKeys]
+        · simp only [↓reduceIte]
+          step as ⟨b1, hb1⟩
+          simp [walksKeys, hb1]
+      intro walks hwalks
       have hgy :
-          (if is_bwd = true then ok req.num_kv_heads else ok req.num_q_heads) ⦃ h =>
-            h = (if is_bwd = true then req.num_kv_heads else req.num_q_heads) ⦄ := by
-        cases is_bwd <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          (if walks = true then ok req.num_kv_heads else ok req.num_q_heads) ⦃ h =>
+            h = (if walks = true then req.num_kv_heads else req.num_q_heads) ⦄ := by
+        cases walks <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       apply WP.spec_bind hgy
       intro grid_y_heads hgy_eq
       simp only [lift, bind_ok]
@@ -2636,9 +2671,9 @@ private theorem check_prefill_caps_spec
           have hle : grid_y.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
           rw [hgrid_y, h1, h2] at hle; omega
         have hseq :
-            (if is_bwd = true then ok req.seq_kv else ok req.seq_q) ⦃ s =>
-              s = (if is_bwd = true then req.seq_kv else req.seq_q) ⦄ := by
-          cases is_bwd <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            (if walks = true then ok req.seq_kv else ok req.seq_q) ⦃ s =>
+              s = (if walks = true then req.seq_kv else req.seq_q) ⦄ := by
+          cases walks <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         apply WP.spec_bind hseq
         intro seq_axis hseq_eq
         by_cases hsgt : seq_axis > codegen.attention.plan.CUDA_MAX_GRID_X
@@ -2647,13 +2682,15 @@ private theorem check_prefill_caps_spec
           have hs_le : seq_axis.val ≤ 2147483647 := by
             have : seq_axis.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
             omega
-          refine ⟨hpg0, ?_, ?_⟩
+          refine ⟨hpg0, hdt, ?_, ?_⟩
           · intro hf
+            rw [← hwalks] at hf
             rw [hf] at hgy_eq hseq_eq
             simp only [Bool.false_eq_true, ↓reduceIte] at hgy_eq hseq_eq
             rw [hgy_eq] at hgy_le; rw [hseq_eq] at hs_le
             exact ⟨hgy_le, hs_le⟩
           · intro ht
+            rw [← hwalks] at ht
             rw [ht] at hgy_eq hseq_eq
             simp only [↓reduceIte] at hgy_eq hseq_eq
             rw [hgy_eq] at hgy_le; rw [hseq_eq] at hs_le
@@ -3789,30 +3826,39 @@ private theorem pick_prefill_staged_spec
     codegen.attention.plan.pick_prefill_staged req facts is_bwd rows ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => 1 ≤ t.1.val ∧
+      | .Ok t => 1 ≤ t.1.val ∧ (deltaOfOutput is_bwd req.makes = true → t.1.val = 1) ∧
           PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_staged
+  -- A delta of the output has no ring: one stage, which the loop never lowers.
+  step as ⟨ringless, hring⟩
   apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaTargetFacts × Std.U32) =>
-    p.1 = facts ∧ 1 ≤ p.2.val)
-  · by_cases h : req.requested_stages > 0#u32
-    · simp only [h, ↓reduceIte, WP.spec_ok]
-      exact ⟨trivial, by scalar_tac⟩
-    · simp only [h, ↓reduceIte]
-      step as ⟨s, h1, h3⟩
-      exact h1
-  rintro ⟨facts1, stages⟩ ⟨hf, h1⟩
-  dsimp only [uncurry] at hf h1 ⊢
+    p.1 = facts ∧ 1 ≤ p.2.val ∧ (deltaOfOutput is_bwd req.makes = true → p.2.val = 1))
+  · cases ringless
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hno : deltaOfOutput is_bwd req.makes = false := hring.symm
+      by_cases h : req.requested_stages > 0#u32
+      · rw [ite_eq_left h, WP.spec_ok]
+        have h1 : 1 ≤ req.requested_stages.val := by clear hno hring; scalar_tac
+        exact ⟨rfl, h1, fun hd => absurd (hno.symm.trans hd) (by decide)⟩
+      · rw [ite_eq_right h]
+        step as ⟨s, h1, h3⟩
+        exact ⟨h1, fun hd => absurd (hno.symm.trans hd) (by decide)⟩
+    · simp only [↓reduceIte, WP.spec_ok]
+      exact ⟨trivial, by decide, fun _ => by decide⟩
+  rintro ⟨facts1, stages⟩ ⟨hf, h1, hone⟩
+  dsimp only [uncurry] at hf h1 hone ⊢
   subst hf
   unfold codegen.attention.plan.pick_prefill_staged_loop
-  apply loop.spec_decr_nat (fun (s : Std.U32) => s.val) (fun s => 1 ≤ s.val)
-  · intro s hs1
+  apply loop.spec_decr_nat (fun (s : Std.U32) => s.val)
+    (fun s => 1 ≤ s.val ∧ (deltaOfOutput is_bwd req.makes = true → s.val = 1))
+  · intro s ⟨hs1, hsone⟩
     unfold codegen.attention.plan.pick_prefill_staged_loop.body
     apply WP.spec_bind (pick_prefill_for_stages_spec req facts1 is_bwd rows s hfwd)
     intro r hr
     cases r with
     | Ok t =>
       obtain ⟨bq, bkv, res⟩ := t
-      exact (WP.spec_ok _).mpr ⟨hs1, hr⟩
+      exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
     | Err e =>
       dsimp only
       split
@@ -3820,10 +3866,13 @@ private theorem pick_prefill_staged_spec
       · split
         · simp only [WP.spec_ok]
         · rename_i h
-          have : 1 < s.val := by scalar_tac
+          have hgt : 1 < s.val := by scalar_tac
           step as ⟨s1, hs1'⟩
-          exact ⟨by omega, by omega⟩
-  · exact h1
+          have hinv1 : 1 ≤ s1.val := by omega
+          have hinv2 : deltaOfOutput is_bwd req.makes = true → s1.val = 1 := fun hd => by have := hsone hd; omega
+          have hdec : s1.val < s.val := by omega
+          exact ⟨hinv1, hinv2, hdec⟩
+  · exact ⟨h1, hone⟩
 
 /-- A prefill tile has the stages asked for, or one to three, at least one, and is a legal candidate with them: of the
 rows asked for, or a backward's square of 64 or else 32, or a forward's as its family has it. -/
@@ -3834,7 +3883,7 @@ private theorem pick_prefill_spec
     codegen.attention.plan.pick_prefill req facts is_bwd ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => 1 ≤ t.1.val ∧
+      | .Ok t => 1 ≤ t.1.val ∧ (deltaOfOutput is_bwd req.makes = true → t.1.val = 1) ∧
           PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill
   by_cases hreq : req.requested_block_q > 0#u32
@@ -3919,7 +3968,11 @@ private theorem pick_decode_key_tile_spec
             tile_req.head_dim tile_req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_decode_key_tile
   split
-  · exact pick_prefill_spec tile_req facts false
+  · apply WP.spec_mono (pick_prefill_spec tile_req facts false)
+    intro r hr
+    cases r with
+    | Err _ => trivial
+    | Ok _ => exact ⟨hr.1, hr.2.2⟩
   · have hstart :
         (if page_size >= 8#u32 then
            do
@@ -3962,7 +4015,11 @@ private theorem pick_decode_key_tile_spec
                 PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.makes t.2.1 t.2.2.1
                   tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
           · split
-            · exact pick_prefill_spec _ facts false
+            · apply WP.spec_mono (pick_prefill_spec _ facts false)
+              intro r hr
+              cases r with
+              | Err _ => trivial
+              | Ok _ => exact ⟨hr.1, hr.2.2⟩
             · exact (WP.spec_ok _).mpr hinv
           · intro found1 hfound1
             cases found1 with
@@ -3980,7 +4037,12 @@ private theorem pick_decode_key_tile_spec
     · intro found hfound
       cases found with
       | Ok t => exact (WP.spec_ok _).mpr hfound
-      | Err _ => exact pick_prefill_spec tile_req facts false
+      | Err _ =>
+        apply WP.spec_mono (pick_prefill_spec tile_req facts false)
+        intro r hr
+        cases r with
+        | Err _ => trivial
+        | Ok _ => exact ⟨hr.1, hr.2.2⟩
 
 /-- A decode's tile has one warpgroup's rows or two (`decode_rows`). -/
 @[step]
@@ -4300,14 +4362,14 @@ private theorem plan_attention_prefill_spec
   | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
   | Ok _ =>
     simp only [attn_try_branch_ok, bind_ok]
-    obtain ⟨hpg0, hgf, hgb⟩ := hrc
+    obtain ⟨hpg0, hdt, hgf, hgb⟩ := hrc
     have hnot_ds : req.kind ≠ .DecodeSplitKv := by rcases hkind with h | h <;> simp [h]
     have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
     have hnot_dd : req.kind ≠ .DecodeDirect := by rcases hkind with h | h <;> simp [h]
     have hnot_qf : req.kind ≠ .QsaForward := by rcases hkind with h | h <;> simp [h]
     have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
     have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
-        1 ≤ st.val →
+        1 ≤ st.val → (deltaOfOutput is_bwd req.makes = true → st.val = 1) →
         PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes bq bkv req.head_dim req.value_dim st res →
         (do
           let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
@@ -4321,7 +4383,7 @@ private theorem plan_attention_prefill_spec
                tmem_columns := res.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
                swizzle } : codegen.attention.plan.AttentionLaunchPlan))) ⦃ r =>
           match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-      intro st bq bkv res hst1 hcand
+      intro st bq bkv res hst1 hst_one hcand
       apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
       intro swizzle _
       simp only [WP.spec_ok, AttentionPlanOk]
@@ -4345,15 +4407,22 @@ private theorem plan_attention_prefill_spec
           cases h : is_bwd with
           | false => rfl
           | true => have := hisbwd_iff.mp h; rw [hpf] at this; cases this
-        obtain ⟨hg1, hg2⟩ := hgf hf
+        obtain ⟨hg1, hg2⟩ := hgf (by simp [walksKeys, hf])
         rw [hf] at htiles hsm_min
         refine ⟨hpg0, hg1, hg2, htiles, by simpa [deltaOfOutput] using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, _, hcf⟩ := htm_bw hbw
         exact ⟨hc32, by simpa [hf] using hcf hf⟩
       · have ht : is_bwd = true := hisbwd_iff.mpr hpb
-        obtain ⟨hg1, hg2⟩ := hgb ht
-        rw [ht] at htiles hsm_min
-        refine ⟨hpg0, hg1, hg2, htiles, by simpa using hsm_min, fun hbw => ?_⟩
+        -- A delta of the output runs on a forward's grid, of one stage; a delta call of either form takes no 8 bits.
+        have hgrid : (if deltaOfOutput true req.makes then req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647
+            else req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) := by
+          cases hd : deltaOfOutput true req.makes
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            exact hgb (by simp [walksKeys, ht, hd])
+          · simp only [↓reduceIte]
+            exact hgf (by simp [walksKeys, ht, hd])
+        rw [ht] at htiles hsm_min hst_one
+        refine ⟨hpg0, fun hq => hdt ht hq, hgrid, hst_one, htiles, by simpa using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
         exact ⟨hc32, by simpa [ht] using hcb ht⟩
     step as ⟨r1, hr1⟩
@@ -4362,7 +4431,7 @@ private theorem plan_attention_prefill_spec
     | Ok t =>
       obtain ⟨st, bq, bkv, res⟩ := t
       simp only [attn_try_branch_ok, bind_ok]
-      exact hmk st bq bkv res hr1.1 hr1.2
+      exact hmk st bq bkv res hr1.1 hr1.2.1 hr1.2.2
 
 /-- `derive_attention_plan` never panics and certifies every GQA, paged-KV, split-KV, direct-decode,
 tensor-core QSA, CUDA grid, per-family tile legality, thread, layout-size SMEM lower/upper, TMEM,
