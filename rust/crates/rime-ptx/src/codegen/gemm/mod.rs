@@ -2189,7 +2189,8 @@ mod tests {
             assert_eq!(plan_t.splits > 1, splits);
             let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
             req: tgmm_req,
-            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            b_kn: false,
+            b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             let valid_t_binds = vec![
                 Kpb::DeviceArg(0),
@@ -2305,7 +2306,8 @@ mod tests {
         assert!(plan_sp.splits >= 2);
         let tgmm_sp = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: split_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert_eq!(tgmm_sp.formal_abi.zeroed_ret_indices, vec![0]);
         let sp_binds = vec![
@@ -2368,7 +2370,8 @@ mod tests {
         let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
         let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let gmm_binds = vec![
             Kpb::DeviceArg(0),
@@ -2433,7 +2436,7 @@ mod tests {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let plan = derive_gemm_plan(req, facts).unwrap();
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
-        let k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         let tma_a = derive_tma_2d_descriptor(
             128, 256, true, box_m, plan.tile_k, MmaDType::NvFp4, TargetSm::Sm100a, plan.swizzle,
         )
@@ -2541,7 +2544,7 @@ mod tests {
                 uses_pdl: false,
                 ..base
             };
-            let kern = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let kern = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             let a_vals: Vec<f32> = (0..m * k_dim)
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 19) as f32 - 9.0) * 0.125)))
                 .collect();
@@ -2595,7 +2598,8 @@ mod tests {
         let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
         let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let a_zero = vec![0.0f32; 16 * k_dim];
         let w_vals: Vec<f32> = (0..2 * 32 * k_dim)
@@ -2661,7 +2665,8 @@ mod tests {
         };
         let kern_res = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm89,
         req: res_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let a_vals: Vec<f32> = (0..m * k_dim)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
@@ -2714,7 +2719,8 @@ mod tests {
         };
         let kern_acc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm89,
         req: acc_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let acc_binds = vec![
             Kpb::DeviceArg(0),
@@ -2785,7 +2791,9 @@ mod tests {
         let plan = derive_gemm_plan(req, facts).unwrap();
         let splits = plan.splits as usize;
         assert!(splits >= 2, "expected split-K tgmm, got splits={splits}");
-        let kern = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let kern = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        // Its cotangent one buffer: no kernel gradient takes B in parts.
+        assert!(emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 2, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
         assert!(kern.formal_abi.zeroed_ret_indices.is_empty());
         assert_eq!(kern.formal_abi.allowed_aliases.len(), 1);
         assert!(kern.formal_abi.allowed_aliases[0].required);
@@ -2953,6 +2961,7 @@ mod tests {
                         target_sm: TargetSm::Sm100a,
                         req,
                         b_kn: false,
+                        b_parts: 1,
                         epilogue_scales: GemmEpilogueScales::default(),
                         input_tiled_scales: false,
                         round_pre_act: false,
@@ -3082,6 +3091,7 @@ mod tests {
                     target_sm: TargetSm::Sm100a,
                     req,
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -3205,6 +3215,7 @@ mod tests {
                         target_sm: TargetSm::Sm100a,
                         req,
                         b_kn: false,
+                        b_parts: 1,
                         epilogue_scales: GemmEpilogueScales::default(),
                         input_tiled_scales: false,
                         round_pre_act: false,
@@ -3331,7 +3342,7 @@ mod tests {
             uses_pdl: false,
             ..base
         },
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         for (tag, b_mat) in [("const_halves", &b_const), ("distinct_halves", &b_dist)] {
             let res = run_ptx_grid(
@@ -3381,7 +3392,8 @@ mod tests {
         let plan_gsw = derive_gemm_plan(gmm_sw_req, facts80).unwrap();
         let gmm_sw = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_sw_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let res_g = run_ptx_grid(
             &gmm_sw.ptx_text,
@@ -3429,7 +3441,7 @@ mod tests {
         let plan_bw = derive_gemm_plan(bw_req, facts100).unwrap();
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan_bw, bw_req.epilogue);
         assert_eq!((box_m, box_n), (128, 12));
-        let bw_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: bw_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let bw_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: bw_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         let tma_a = derive_tma_2d_descriptor(
             128, 64, true, box_m, plan_bw.tile_k, MmaDType::Bf16, TargetSm::Sm100a, plan_bw.swizzle,
         )
@@ -3547,7 +3559,7 @@ mod tests {
         let h_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let h_plan = derive_gemm_plan(h_req, h_facts).unwrap();
         assert_eq!(h_plan.cluster_ctas, 1);
-        let h_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm90a, req: h_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let h_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm90a, req: h_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         let (hbox_m, hbox_n) = derive_gemm_tma_box_mn(h_plan, h_req.epilogue);
         let htma_a = derive_tma_2d_descriptor(
             256, 192, true, hbox_m, h_plan.tile_k, MmaDType::Bf16, TargetSm::Sm90a, h_plan.swizzle,
@@ -3674,7 +3686,7 @@ mod tests {
             uses_pdl: false,
             ..base
         },
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let acc_args = [buf2(Bt::Bf16, 128, 64), buf2(Bt::Bf16, 256, 64), buf2(Bt::F32, 128, 256)];
         let acc_rets = [buf2(Bt::F32, 128, 256)];
@@ -3722,7 +3734,7 @@ mod tests {
         };
         let p_sw_mx = derive_gemm_plan(s120_sw_mx, s120_facts).unwrap();
         assert_eq!((p_sw_mx.tile_m, p_sw_mx.tile_n), (32, 128));
-        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_sw_mx, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_sw_mx, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // - sm_100a BF16 256x64x64 SwiGLU -> MXFP8 auto-selects 1-CTA (128, 64) (32-col segment).
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
@@ -3737,7 +3749,7 @@ mod tests {
         };
         let p_b200_sw = derive_gemm_plan(b200_sw_mx, b200).unwrap();
         assert_eq!((p_b200_sw.tile_m, p_b200_sw.tile_n, p_b200_sw.cluster_ctas), (128, 64, 1));
-        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: b200_sw_mx, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: b200_sw_mx, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // - Lone requested_tile_n=64 on 512^3 sm_103a is honored (not dropped!).
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
@@ -3772,7 +3784,7 @@ mod tests {
             };
             assert_eq!(kernel(plan65), kernel(plan64));
             assert!(plan64.uses_tma && !plan65.uses_tma);
-            let k65 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm, req: req65, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let k65 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm, req: req65, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(!k65.uses_tma);
             validate_stage4_launch_against_abi(
                 &k65.formal_abi,
@@ -3839,7 +3851,7 @@ mod tests {
             uses_pdl: false,
             ..base
         },
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert_eq!(sm89_fp8.plan.ptx_version, (8, 4));
         assert_eq!(sm89_fp8.module.ptx_version, (8, 4));
@@ -3871,7 +3883,7 @@ mod tests {
         assert!(p_gmm3.uses_tma && p_gmm3.tmem_columns > 0);
         assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, gather_mode: GemmGatherMode::GatheredSteps, groups: 4, uses_pdl: false, ..base }, b200).is_err());
         assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedTgmm, gather_mode: GemmGatherMode::GatheredRows, groups: 4, uses_pdl: false, ..base }, b200).is_err());
-        assert!(emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, uses_pdl: false, ..base }, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
+        assert!(emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, uses_pdl: false, ..base }, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
 
         // 5. Planner/emitter parity: SM120 step128 512x256x256, SM100 MXFP8 M=64, H100 grouped, TGMM non-Plain.
         let s120_req = GemmPlanRequest {
@@ -3885,7 +3897,7 @@ mod tests {
         };
         let s120_plan = derive_gemm_plan(s120_req, s120_facts).unwrap();
         assert_eq!((s120_plan.tile_m, s120_plan.tile_n, s120_plan.tile_k), (64, 64, 128));
-        let s120_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let s120_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         assert_eq!(s120_k.smem_bytes, s120_plan.smem_bytes);
         let (sbox_m, sbox_n) = derive_gemm_tma_box_mn(s120_plan, s120_req.epilogue);
         let stma_a = derive_tma_2d_descriptor(
@@ -3935,7 +3947,7 @@ mod tests {
         };
         let mx_plan = derive_gemm_plan(mx_req, b200).unwrap();
         assert_eq!((mx_plan.tile_m, mx_plan.tile_n, mx_plan.tmem_turns, mx_plan.tmem_columns), (128, 128, 2, 512));
-        let mx_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: mx_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let mx_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: mx_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         assert_eq!(mx_k.tmem_columns, mx_plan.tmem_columns);
 
         let hg_req = GemmPlanRequest {
@@ -3948,7 +3960,7 @@ mod tests {
             ..base
         };
         let hg_plan = derive_gemm_plan(hg_req, h_facts).unwrap();
-        let hg_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: hg_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        let hg_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: hg_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         assert_eq!(hg_plan.threads_per_block, 384);
         assert_eq!(hg_k.threads_per_block, hg_plan.threads_per_block);
         assert_eq!(hg_k.smem_bytes, hg_plan.smem_bytes);
@@ -3963,7 +3975,7 @@ mod tests {
             ..base
         };
         assert!(derive_gemm_plan(bad_tgmm, h_facts).is_err());
-        assert!(emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: bad_tgmm, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
+        assert!(emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: bad_tgmm, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
     }
 
     #[test]
@@ -3997,7 +4009,7 @@ mod tests {
                         ..base
                     };
                     assert_eq!(derive_gemm_plan(req, facts), Err(GemmPlanError::InvalidDimensions));
-                    assert!(emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
+                    assert!(emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
                 }
             }
         }
@@ -4083,6 +4095,7 @@ mod tests {
                     target_sm: TargetSm::Sm100a,
                     req: mxfp8_tgmm_req,
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -4103,6 +4116,7 @@ mod tests {
                     ..mxfp8_tgmm_req
                 },
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -4144,7 +4158,8 @@ mod tests {
             assert!(plan.tmem_columns >= 128);
             let kern = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a,
             req,
-            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            b_kn: false,
+            b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             assert!(!kern.uses_tma);
             assert_eq!(kern.tmem_columns, plan.tmem_columns);
@@ -4284,7 +4299,7 @@ mod tests {
         };
         let p_n24 = derive_gemm_plan(req_n24, b300).unwrap();
         assert_eq!((p_n24.tile_m, p_n24.tile_n, p_n24.cluster_ctas, p_n24.uses_cta_group_2), (128, 24, 1, false));
-        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n24, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n24, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // 3b. `sm_103a` BF16 512x384x64 SwiGLU -> MXFP8, lone `requested_tile_n=192` -> 1-CTA `(128, 192)` (96-col seg).
         let req_n192 = GemmPlanRequest {
@@ -4299,7 +4314,7 @@ mod tests {
         };
         let p_n192 = derive_gemm_plan(req_n192, b300).unwrap();
         assert_eq!((p_n192.tile_m, p_n192.tile_n, p_n192.cluster_ctas, p_n192.uses_cta_group_2), (128, 192, 1, false));
-        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n192, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_n192, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // 3c. `sm_120a` F8E4M3 step128 512x256x256, lone `requested_tile_m=128` -> `(128, 32)` fitting area 4096.
         let req_m128 = GemmPlanRequest {
@@ -4314,7 +4329,7 @@ mod tests {
         };
         let p_m128 = derive_gemm_plan(req_m128, sm120).unwrap();
         assert_eq!((p_m128.tile_m, p_m128.tile_n, p_m128.tile_k), (128, 32, 128));
-        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: req_m128, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: req_m128, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
 
         // 3d. `sm_120a` BF16 512x512x512, lone `requested_tile_n=256` -> `(96, 256)` fitting area 24576;
         //     unsatisfiable lone `requested_tile_m=256` on `step128 + SwiGLU` still rejects cleanly.
@@ -4459,7 +4474,8 @@ mod tests {
         assert_eq!((bs_nv_plan.tmem_turns, bs_nv_plan.tmem_columns), (1, 256));
         let bs_nv_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a,
         req: bs_nv_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let decode_ue4m3 = |byte: u8| -> f64 {
             let exp = (byte >> 3) & 0xF;
@@ -4566,7 +4582,7 @@ mod tests {
             ..base
         };
         assert_eq!(derive_gemm_plan(bs_mx_req, b200).unwrap().tile_n, 192);
-        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: bs_mx_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: bs_mx_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
         let step_192 = GemmPlanRequest {
             dtype: MmaDType::F8E4M3,
             scale_mode: GemmScaleMode::StepScales1x128,
@@ -5011,7 +5027,8 @@ mod tests {
         assert!(p_bw_gmm.tmem_columns > 0 && p_bw_gmm.tmem_turns == 2 && p_bw_gmm.uses_tma);
         let k_bw_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
         req: gmm_gath_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(k_bw_gmm.ptx_text.contains("tcgen05.mma.cta_group::1"));
         assert!(k_bw_gmm.ptx_text.contains("cp.async.bulk.tensor.3d."));
@@ -5065,7 +5082,8 @@ mod tests {
         let p_h_gmm = derive_gemm_plan(gmm_h_req, h100).unwrap();
         let k_h_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a,
         req: gmm_h_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(k_h_gmm.ptx_text.contains("wgmma.mma_async"));
         assert_eq!(k_h_gmm.formal_abi.tma_expectations.len(), 2);
@@ -5134,12 +5152,14 @@ mod tests {
         };
         let k_bw_tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
         req: tgmm_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(k_bw_tgmm.tmem_columns > 0 && k_bw_tgmm.ptx_text.contains("tcgen05.mma.cta_group::1"));
         let k_h_tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm90a,
         req: tgmm_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(k_h_tgmm.ptx_text.contains("wgmma.mma_async"));
 
@@ -5165,7 +5185,8 @@ mod tests {
         };
         let k_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: geglu_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let off_bytes: Vec<u8> = [0i32, m as i32].iter().flat_map(|v| v.to_le_bytes()).collect();
         let res = run_ptx_grid(
@@ -6281,6 +6302,7 @@ mod tests {
                 target_sm: TargetSm::Sm80,
                 req,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -6351,7 +6373,7 @@ mod tests {
             req.requested_tile_m = 64;
             req.requested_tile_n = 128;
             req.requested_tile_k = 32;
-            let k_geglu = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let k_geglu = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             let mut a = vec![0.0f32; 64 * 64];
             let mut b = vec![0.0f32; 128 * 64];
             a[0] = 1.0;
@@ -6405,7 +6427,7 @@ mod tests {
             req48.requested_tile_k = 64;
             let p48 = derive_gemm_plan(req48, facts103).unwrap();
             assert!(!p48.uses_tma && p48.swizzle == SwizzleMode::None && p48.tmem_columns > 0);
-            let k48 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req48, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let k48 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req48, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(!k48.uses_tma && k48.formal_abi.tma_expectations.is_empty());
             // Execute it in `ptx_eval` against f64 truth.
             let mut a48 = vec![0.0f32; 64 * 64];
@@ -6444,7 +6466,7 @@ mod tests {
             // Same shape on GroupedGmm and LinearCe.
             let g48 = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 2, persistent: true, ..req48 },
-            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(!g48.uses_tma && g48.tmem_columns > 0);
             let l48 = emit_linear_ce_fwd_ptx(LinearCeSpec {
                 target_sm: TargetSm::Sm103a,
@@ -6458,7 +6480,7 @@ mod tests {
             // Contrast: `tile_n=192` keeps legal `B64` TMA descriptor contract (`64B` atoms).
             let k192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { n: 192, requested_tile_n: 192, ..req48 },
-            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(k192.uses_tma && k192.formal_abi.tma_expectations.len() == 2);
             for exp in &k192.formal_abi.tma_expectations {
                 assert_eq!(exp.swizzle, crate::codegen::tma::TmaSwizzle::B64);
@@ -6491,7 +6513,7 @@ mod tests {
             g_req.n = 256;
             g_req.k = 65;
             g_req.groups = 2;
-            let kg = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a, req: g_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let kg = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a, req: g_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(!kg.uses_tma && kg.tmem_columns > 0);
             let mut l_req = base_stage4_req();
             l_req.kind = GemmKernelKind::LinearCe;
@@ -6669,11 +6691,128 @@ mod tests {
             assert_eq!(plan.tmem_turns, 2);
             assert_eq!(plan.tmem_columns, 512);
             assert_eq!(plan.uses_clc, clc);
-            let emitted = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let emitted = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             if clc {
                 assert!(emitted.ptx_text.contains(
                     "clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128"
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_gated_pairs_halves_in_two_buffers_multiply_as_their_gated_product_behavioral_ptx_eval() {
+        // A gated pair's gates and values each their own B (`b_parts = 2`): on Blackwell, Hopper and Ampere, B
+        // as [N, K] or [K, N], loaded by TMA (K 64) or copied (K 37, or an N-minor part's rows of 36 columns,
+        // rows TMA cannot load though the parts' 72 side by side could be), the product is each output
+        // column's gate times its value's, each half read from its own buffer.
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+
+        let m = 64usize;
+        let value = |i: usize, salt: usize| bf16_to_f32(f32_to_bf16((((i * salt + 1) % 13) as f32 - 6.0) * 0.125));
+        for target_sm in [TargetSm::Sm100a, TargetSm::Sm90a, TargetSm::Sm80] {
+            for (b_kn, half) in [(false, 32usize), (true, 32), (true, 36)] {
+                for k in [64usize, 37] {
+                    let req = GemmPlanRequest {
+                        epilogue: GemmEpilogue::SwigluPacked,
+                        output_dtype: GemmOutputDType::F32,
+                        m: m as u32,
+                        n: 2 * half as u32,
+                        k: k as u32,
+                        persistent: false,
+                        uses_pdl: false,
+                        requested_tile_m: 64,
+                        requested_tile_n: 64,
+                        ..base_stage4_req()
+                    };
+                    let what = format!("{target_sm:?} b_kn {b_kn} half {half} k {k}");
+                    let spec = Stage4GemmSpec {
+                        target_sm,
+                        req,
+                        b_kn,
+                        b_parts: 2,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    };
+                    let kernel = emit_stage4_gemm_ptx(spec).unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                    // A, the gates and the values as they lie: the kernel's ABI takes them (a TMA-loaded part's
+                    // rows its stride's, which the emulator's maps do not check).
+                    let (rows, cols) = if b_kn { (k, half) } else { (half, k) };
+                    let bf16 = crate::codegen::tma::BufferDType::Bf16;
+                    crate::codegen::abi::check_operands_and_grid_against_abi(
+                        &kernel.formal_abi,
+                        &[
+                            buf2(bf16, m as u64, k as u64),
+                            buf2(bf16, rows as u64, cols as u64),
+                            buf2(bf16, rows as u64, cols as u64),
+                        ],
+                    )
+                    .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                    let a: Vec<f32> = (0..m * k).map(|i| value(i, 7)).collect();
+                    let gates: Vec<f32> = (0..half * k).map(|i| value(i, 11)).collect();
+                    let ups: Vec<f32> = (0..half * k).map(|i| value(i, 5)).collect();
+                    // Row `n` of a part at depth `kk`, as the part lies.
+                    let at = |part: &[f32], n: usize, kk: usize| {
+                        if b_kn { part[kk * half + n] } else { part[n * k + kk] }
+                    };
+                    let tma = |buf: usize, param: usize, rows: usize, cols: usize| {
+                        let expected = kernel.formal_abi.tma_expectations.iter()
+                            .find(|expected| usize::from(expected.param_index) == param)
+                            .unwrap_or_else(|| panic!("{what}: no map for parameter {param}"));
+                        ParamVal::Tma2d {
+                            buf,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: expected.box_dim[1],
+                            box_cols: expected.box_dim[0],
+                            elem_bytes: 2,
+                        }
+                    };
+                    let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
+                        .map(|(index, param)| {
+                            let bound = match param.name.as_str() {
+                                "tmap_a" => tma(0, index, m, k),
+                                "tmap_b" => tma(1, index, rows, cols),
+                                "tmap_b1" => tma(2, index, rows, cols),
+                                "p_a" => ParamVal::Buf(0),
+                                "p_b" => ParamVal::Buf(1),
+                                "p_b1" => ParamVal::Buf(2),
+                                "p_out" => ParamVal::Buf(3),
+                                "p_m" => ParamVal::U32(m as u32),
+                                "p_n" => ParamVal::U32(half as u32),
+                                "p_k" => ParamVal::U32(k as u32),
+                                other => panic!("{what}: unexpected parameter {other}"),
+                            };
+                            (param.name.as_str(), bound)
+                        })
+                        .collect();
+                    let result = run_ptx_grid(
+                        &kernel.ptx_text,
+                        [2, 1],
+                        kernel.threads_per_block,
+                        kernel.smem_bytes,
+                        &params,
+                        vec![bf16_bytes(&a), bf16_bytes(&gates), bf16_bytes(&ups), vec![0u8; m * half * 4]],
+                    );
+                    let out = read_f32s(&result.buffers[3]);
+                    for r in 0..m {
+                        for c in 0..half {
+                            let (mut g, mut u) = (0.0f64, 0.0f64);
+                            for kk in 0..k {
+                                let av = f64::from(a[r * k + kk]);
+                                g += av * f64::from(at(&gates, c, kk));
+                                u += av * f64::from(at(&ups, c, kk));
+                            }
+                            let want = g / (1.0 + (-g).exp()) * u;
+                            let got = f64::from(out[r * half + c]);
+                            assert!(
+                                (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                                "{what}: ({r}, {c}) got {got}, want {want}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -6704,7 +6843,8 @@ mod tests {
             };
             let k_bw = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a,
             req,
-            b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            b_kn: true,
+            b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             assert!(k_bw.uses_tma, "Blackwell KN BF16 must use MN-major TMA");
             assert!(k_bw.module.kernels[0].name.contains("_kn"));
@@ -6796,7 +6936,8 @@ mod tests {
         };
         let k_h = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm90a,
         req: h_req,
-        b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: true,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(k_h.uses_tma && k_h.ptx_text.contains(", 1, 1, 1, 0, 1;"));
         let ha_exp = k_h.formal_abi.tma_expectations[0];
@@ -6871,7 +7012,8 @@ mod tests {
         };
         let k_odd = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a,
         req: odd_n_req,
-        b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: true,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(!k_odd.uses_tma && k_odd.tmem_columns > 0);
         let oa: Vec<f32> = (0..19 * 37)
@@ -6926,7 +7068,8 @@ mod tests {
         };
         let k_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
-        b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: true,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let ga: Vec<f32> = (0..10 * 32)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.125)))
@@ -7024,7 +7167,8 @@ mod tests {
         };
         let k_sw = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a,
         req: sw_req,
-        b_kn: false, epilogue_scales: scales, input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: scales, input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert!(k_sw.module.kernels[0].name.contains("_sc7"));
         let a_vals: Vec<f32> = (0..64 * 64)
@@ -7118,7 +7262,8 @@ mod tests {
         };
         let k_b = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80,
         req: bias_req,
-        b_kn: true, epilogue_scales: scales, input_tiled_scales: false, round_pre_act: false })
+        b_kn: true,
+        b_parts: 1, epilogue_scales: scales, input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let ba: Vec<f32> = (0..16 * 32)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 2) % 9) as f32 - 4.0) * 0.25)))
@@ -7204,7 +7349,7 @@ mod tests {
                 ..base
             };
             assert_eq!(
-                derive_gemm_plan_for_layout(req, facts, true, GemmReads::NONE),
+                derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE),
                 Err(GemmPlanError::TileUnsupportedOnFamily)
             );
             assert!(
@@ -7212,6 +7357,7 @@ mod tests {
                     target_sm: sm,
                     req,
                     b_kn: true,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -7234,6 +7380,7 @@ mod tests {
             target_sm: TargetSm::Sm103a,
             req: sk_req,
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -7247,6 +7394,7 @@ mod tests {
             target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { output_dtype: GemmOutputDType::Bf16, ..sk_req },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -7267,7 +7415,7 @@ mod tests {
         };
         for uses_clc in [true, false] {
             let req = GemmPlanRequest { uses_clc, ..kn17_clc };
-            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, true, GemmReads::NONE).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, (true, 1), GemmReads::NONE).unwrap();
             // TMA loads A, whose K is even, and not B.
             assert!(plan.uses_tma && !plan.b_uses_tma && swizzle.is_some());
             assert!(plan.uses_clc == uses_clc && plan.tmem_columns > 0);
@@ -7275,6 +7423,7 @@ mod tests {
                 target_sm: TargetSm::Sm103a,
                 req,
                 b_kn: true,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -7301,12 +7450,13 @@ mod tests {
                 ..base
             };
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, true, GemmReads::NONE).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE).unwrap();
             assert!(!plan.uses_tma && !plan.b_uses_tma && swizzle.is_none() && plan.stages >= 2);
             emit_grouped_gmm_ptx(GroupedGemmSpec {
                 target_sm,
                 req,
                 b_kn: true,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -7528,6 +7678,7 @@ mod tests {
                         ..base
                     },
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -7622,6 +7773,7 @@ mod tests {
                         ..base
                     },
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -7745,6 +7897,7 @@ mod tests {
                 ..base
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -7849,6 +8002,7 @@ mod tests {
             target_sm,
             req,
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -7931,6 +8085,7 @@ mod tests {
                     ..base
                 },
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -8021,6 +8176,7 @@ mod tests {
                     ..base
                 },
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -8114,6 +8270,7 @@ mod tests {
                                 ..base
                             },
                             b_kn: false,
+                            b_parts: 1,
                             epilogue_scales: GemmEpilogueScales::default(),
                             input_tiled_scales: false,
                             round_pre_act: false,
@@ -8249,6 +8406,7 @@ mod tests {
                             ..base
                         },
                         b_kn: false,
+                        b_parts: 1,
                         epilogue_scales: GemmEpilogueScales::default(),
                         input_tiled_scales: false,
                         round_pre_act: false,
@@ -8363,6 +8521,7 @@ mod tests {
                 target_sm: TargetSm::Sm80,
                 req,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -8470,6 +8629,7 @@ mod tests {
                 target_sm: TargetSm::Sm80,
                 req,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -8571,6 +8731,7 @@ mod tests {
                         ..base
                     },
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -8671,6 +8832,7 @@ mod tests {
                         ..base
                     },
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -8740,12 +8902,14 @@ mod tests {
         };
 
         // Row 19717: a routed product of E4M3 rows and matrices, each 128-deep step's sums scaled by its rows'
-        // scales (`[K / 128, M_src]`) and each matrix's columns' (`[G, K / 128, N]`), on Hopper's consumer, Ada's
-        // mma.sync stages and Blackwell's tcgen05 epilogue.
+        // scales (`[K / 128, M_src]`) and each matrix's columns' (`[G, K / 128, N]`, or one each 128 columns,
+        // `[G, K / 128, ceil(N / 128)]`: blockwise FP8's 128×128 weight blocks, `input_tiled_scales`), on Hopper's
+        // consumer, Ada's mma.sync stages and Blackwell's tcgen05 epilogue.
         let base = base_stage4_req();
         let (m_out, n, k, groups) = (24u32, 16u32, 256u32, 2u32);
         let steps = (k / 128) as usize;
-        for target_sm in [TargetSm::Sm90a, TargetSm::Sm89, TargetSm::Sm100a] {
+        for (target_sm, tiled) in [TargetSm::Sm90a, TargetSm::Sm89, TargetSm::Sm100a].into_iter().flat_map(|sm| [(sm, false), (sm, true)]) {
+            let columns = if tiled { n.div_ceil(128) } else { n } as usize;
             let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             facts.multiprocessors = 2;
             let kernel = emit_grouped_gmm_ptx_called(
@@ -8765,8 +8929,9 @@ mod tests {
                         ..base
                     },
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
+                    input_tiled_scales: tiled,
                     round_pre_act: false,
                 },
                 facts,
@@ -8781,7 +8946,7 @@ mod tests {
             let w: Vec<u8> =
                 (0..(groups * n * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 5 + 2) % 9) as f32 - 4.0)).collect();
             let sfa: Vec<f32> = (0..steps * m_out as usize).map(|i| 0.25 + (i % 7) as f32 * 0.125).collect();
-            let sfb: Vec<f32> = (0..groups as usize * steps * n as usize).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
+            let sfb: Vec<f32> = (0..groups as usize * steps * columns).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
             let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
             let mut params = vec![
                 ("p_a", ParamVal::Buf(0)),
@@ -8826,11 +8991,15 @@ mod tests {
                                         * f64::from(e4m3fn_to_f32(w[(g * n as usize + c) * k as usize + depth]))
                                 })
                                 .sum();
-                            sum * f64::from(sfa[step * m_out as usize + r]) * f64::from(sfb[(g * steps + step) * n as usize + c])
+                            let column = if tiled { c / 128 } else { c };
+                            sum * f64::from(sfa[step * m_out as usize + r]) * f64::from(sfb[(g * steps + step) * columns + column])
                         })
                         .sum();
                     let got = f64::from(out[r * n as usize + c]);
-                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{target_sm:?} ({r}, {c}): {got} != {want}");
+                    assert!(
+                        (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                        "{target_sm:?} tiled {tiled} ({r}, {c}): {got} != {want}"
+                    );
                 }
             }
         }
@@ -8876,6 +9045,7 @@ mod tests {
                         ..base
                     },
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -8990,6 +9160,7 @@ mod tests {
                     ..base
                 },
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -9119,6 +9290,7 @@ mod tests {
                 ..base
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -9262,6 +9434,7 @@ mod tests {
                     ..base
                 },
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -9349,6 +9522,7 @@ mod tests {
             target_sm: TargetSm::Sm80,
             req: dense_req,
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: true,
@@ -9359,6 +9533,7 @@ mod tests {
             target_sm: TargetSm::Sm80,
             req: dense_req,
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -9398,6 +9573,7 @@ mod tests {
                 ..dense_req
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: true,
@@ -9437,6 +9613,7 @@ mod tests {
             target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { epilogue: GemmEpilogue::Plain, ..dense_req },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: true,
@@ -9452,6 +9629,7 @@ mod tests {
                 ..dense_req
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: true,
@@ -9468,6 +9646,7 @@ mod tests {
                 ..dense_req
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: true,
@@ -9513,6 +9692,7 @@ mod tests {
                 target_sm: TargetSm::Sm100a,
                 req,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -9607,6 +9787,7 @@ mod tests {
                 target_sm: TargetSm::Sm100a,
                 req: mx_req,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
@@ -9760,6 +9941,7 @@ mod tests {
                     target_sm,
                     req,
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
@@ -9880,6 +10062,7 @@ mod tests {
                 requested_splits: 0,
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -9898,6 +10081,7 @@ mod tests {
                 ..dense_spec.req
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -9919,6 +10103,7 @@ mod tests {
                 ..dense_spec.req
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -10108,6 +10293,7 @@ mod tests {
                 requested_splits: 0,
             },
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -10222,13 +10408,14 @@ mod tests {
         };
         let read_b = Hooks { b: Some(Read { stored: Stored::Elements(MmaDType::Tf32), program: &doubled }), ..Hooks::default() };
         assert!(plan_stage4_gemm_hooked(sm80_dense, sm80_facts, read_b).is_ok());
-        assert!(unfit(plan_stage4_gemm_hooked(Stage4GemmSpec { b_kn: true, ..sm80_dense }, sm80_facts, read_b)));
+        assert!(unfit(plan_stage4_gemm_hooked(Stage4GemmSpec { b_kn: true, b_parts: 1, ..sm80_dense }, sm80_facts, read_b)));
         let sm90_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let sm90_dense = Stage4GemmSpec { target_sm: TargetSm::Sm90a, ..plain_dense };
         assert!(plan_stage4_gemm_hooked(sm90_dense, sm90_facts, read_b).is_ok());
         let tf32_kn = Stage4GemmSpec {
             req: GemmPlanRequest { dtype: MmaDType::Tf32, output_dtype: GemmOutputDType::F32, ..sm90_dense.req },
             b_kn: true,
+            b_parts: 1,
             ..sm90_dense
         };
         let tf32 = {
