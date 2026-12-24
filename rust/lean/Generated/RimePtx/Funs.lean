@@ -128,7 +128,7 @@ def rime_facts.TargetSm.supports_tma
   | rime_facts.TargetSm.Tpu7x => ok false
 
 /-- [rime_schedule::plan::floor_pow2_u32]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 20:0-20:38
+    Source: 'crates/rime-schedule/src/plan.rs', lines 23:0-23:38
     Name pattern: [rime_schedule::plan::floor_pow2_u32] -/
 @[rust_fun "rime_schedule::plan::floor_pow2_u32"]
 def rime_schedule.plan.floor_pow2_u32 (x : Std.U32) : Result Std.U32 := do
@@ -140,7 +140,7 @@ def rime_schedule.plan.floor_pow2_u32 (x : Std.U32) : Result Std.U32 := do
     1#u32 <<< i1
 
 /-- [rime_schedule::plan::at_least_one]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 114:0-114:36
+    Source: 'crates/rime-schedule/src/plan.rs', lines 117:0-117:36
     Name pattern: [rime_schedule::plan::at_least_one] -/
 @[rust_fun "rime_schedule::plan::at_least_one"]
 def rime_schedule.plan.at_least_one (n : Std.U32) : Result Std.U32 := do
@@ -149,7 +149,7 @@ def rime_schedule.plan.at_least_one (n : Std.U32) : Result Std.U32 := do
   else ok 1#u32
 
 /-- [rime_schedule::plan::band_within]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 119:0-119:57
+    Source: 'crates/rime-schedule/src/plan.rs', lines 122:0-122:57
     Name pattern: [rime_schedule::plan::band_within] -/
 @[rust_fun "rime_schedule::plan::band_within"]
 def rime_schedule.plan.band_within
@@ -162,7 +162,7 @@ def rime_schedule.plan.band_within
   rime_schedule.plan.floor_pow2_u32 cap1
 
 /-- [rime_schedule::plan::snake_band]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 127:0-135:8
+    Source: 'crates/rime-schedule/src/plan.rs', lines 130:0-138:8
     Name pattern: [rime_schedule::plan::snake_band]
     Visibility: public -/
 @[rust_fun "rime_schedule::plan::snake_band"]

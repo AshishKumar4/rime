@@ -271,7 +271,7 @@ structure ir.TargetCapabilities where
   supports_cta_group_2 : Bool
 
 /-- [rime_schedule::plan::DerivedTile]
-    Source: 'crates/rime-schedule/src/plan.rs', lines 985:0-991:1
+    Source: 'crates/rime-schedule/src/plan.rs', lines 988:0-994:1
     Visibility: public -/
 structure plan.DerivedTile where
   tile_m : Std.U32
