@@ -27,12 +27,14 @@ use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFa
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
-    GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ResidualMode, RouterSpec, RowCacheTier,
-    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError, SinkhornSpec,
-    StreamMixKind, SwigluSpec, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan, validate_block_quant_spec,
-    validate_chunked_prefix_scan_spec, validate_gather_row_spec, validate_mhc_collapsed_spec,
-    validate_mhc_stream_mix_spec, validate_mixed_sources_spec, validate_router_spec, validate_row_chain_spec,
-    validate_row_norm_spec, validate_sinkhorn_spec, validate_swiglu_spec, validate_top_k_mask_spec,
+    GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
+    ResidualMode, RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
+    RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
+    TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
+    validate_block_quant_spec, validate_chunked_prefix_scan_spec, validate_gather_row_spec,
+    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
+    validate_router_spec, validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
+    validate_swiglu_spec, validate_top_k_mask_spec,
 };
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
@@ -48,6 +50,7 @@ fn score_launch<F, E>(
     family: &str,
     work: Work,
     (programs, resident, threads, shared): (i64, i64, u32, u32),
+    live_regs: u32,
     scorer: F,
 ) -> Result<f64, IsaLegalityError>
 where
@@ -58,20 +61,26 @@ where
     let analytic = launch_seconds(&work, programs, &target, resident, warps, None);
     let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
     let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
-    let launch = LaunchFeatureInput { work, programs, resident, warps, live_regs: 0.0, shared_bytes_cta: shared.into() };
+    let launch = LaunchFeatureInput {
+        work,
+        programs,
+        resident,
+        warps,
+        live_regs: f64::from(live_regs),
+        shared_bytes_cta: shared.into(),
+    };
     scorer(sku, family, &[launch], analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
 }
 
 /// What one launch of `work` over `programs` CTAs of `threads` threads and `shared` bytes each, `resident` to a
-/// multiprocessor, is quoted at on `facts`' device, for a kernel `family`. Live registers are not modelled here, and
-/// are none to the calibration, as for the receipts whose launches did not say.
+/// multiprocessor, is quoted at on `facts`' device, for a kernel `family`.
 fn quoted(
     facts: &NvidiaTargetFacts,
     family: &str,
     work: Work,
     geometry: (i64, i64, u32, u32),
 ) -> Result<f64, IsaLegalityError> {
-    score_launch(facts, family, work, geometry, quote)
+    score_launch(facts, family, work, geometry, 0, quote)
 }
 
 /// Within-group candidate rank key (lower is better) for selecting among candidates of one kernel `family`.
@@ -81,7 +90,7 @@ fn ranked(
     work: Work,
     geometry: (i64, i64, u32, u32),
 ) -> Result<f64, IsaLegalityError> {
-    score_launch(facts, family, work, geometry, rank_key)
+    score_launch(facts, family, work, geometry, 0, rank_key)
 }
 
 /// The tensor-core work of `flops` products of `dtype`.
@@ -430,7 +439,7 @@ pub fn cheapest_attention_request(
 /// Rime's calibrated `"rows"` quote (`rime_facts::quote::quote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowPriceSpec {
-    RowNorm { spec: RowNormSpec, backward: bool },
+    RowNorm { spec: RowNormSpec, backward: bool, fixed_ctas: Option<u32> },
     Swiglu(SwigluSpec),
     MhcCollapsedNorm(MhcCollapsedNormSpec),
     MhcStreamMix(MhcStreamMixSpec),
@@ -466,9 +475,10 @@ impl RowPriceSpec {
     /// Copy of this spec with `threads_per_block` set to `threads`.
     pub const fn with_threads(self, threads: u32) -> Self {
         match self {
-            Self::RowNorm { spec, backward } => Self::RowNorm {
+            Self::RowNorm { spec, backward, fixed_ctas } => Self::RowNorm {
                 spec: RowNormSpec { threads_per_block: threads, ..spec },
                 backward,
+                fixed_ctas,
             },
             Self::Swiglu(spec) => Self::Swiglu(SwigluSpec { threads_per_block: threads, ..spec }),
             Self::MhcCollapsedNorm(spec) => {
@@ -495,26 +505,37 @@ impl RowPriceSpec {
     }
 }
 
-/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory, and the catalog SM block ceiling.
-fn rows_resident(facts: &NvidiaTargetFacts, threads: u32, smem_bytes: u32) -> Result<i64, IsaLegalityError> {
+/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory, live registers,
+/// and the catalog SM block ceiling.
+fn rows_resident(
+    facts: &NvidiaTargetFacts,
+    threads: u32,
+    smem_bytes: u32,
+    live_regs: u32,
+) -> Result<i64, IsaLegalityError> {
     let target = priced_target(facts)?;
     let by_threads = i64::from(facts.resident_threads / threads.max(1));
     let by_memory = facts.max_smem_bytes.checked_div(smem_bytes).map_or(i64::MAX, i64::from);
+    let by_regs = if live_regs > 0 {
+        i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
+    } else {
+        i64::MAX
+    };
     let by_blocks = target
         .spec()
         .architecture()
         .multiprocessor
         .map_or(i64::MAX, |mp| mp.resident_blocks.max(1));
-    Ok(by_threads.min(by_memory).min(by_blocks).max(1))
+    Ok(by_threads.min(by_memory).min(by_regs).min(by_blocks).max(1))
 }
 
-/// Validates `spec` against `facts` and returns its `(Work, programs, threads, shared_bytes)` for `(rows, cols)`.
+/// Validates `spec` against `facts` and returns `(Work, programs, threads, shared_bytes, live_regs)` for `(rows, cols)`.
 fn row_launch_work(
     spec: RowPriceSpec,
     rows: u32,
     cols: u32,
     facts: &NvidiaTargetFacts,
-) -> Result<(Work, i64, u32, u32), RowSpecError> {
+) -> Result<(Work, i64, u32, u32, u32), RowSpecError> {
     if rows == 0 {
         return Err(RowSpecError::ZeroRows);
     }
@@ -529,7 +550,7 @@ fn row_launch_work(
     let warp_reduce_smem = |ctas: f64, warps: u32, passes: f64| ctas * f64::from(warps) * 16.0 * passes;
 
     match spec {
-        RowPriceSpec::RowNorm { spec, backward } => {
+        RowPriceSpec::RowNorm { spec, backward, fixed_ctas } => {
             let base = validate_row_norm_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
@@ -585,7 +606,7 @@ fn row_launch_work(
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, i64::from(rows), base.threads_per_block, base.total_smem_bytes))
+                Ok((work, i64::from(rows), base.threads_per_block, base.total_smem_bytes, 0))
             } else {
                 if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
                     return Err(RowSpecError::InvalidBlockQuantConfig);
@@ -600,7 +621,11 @@ fn row_launch_work(
                     *facts,
                 )?;
                 let programs = if partial_rows > 0 {
-                    i64::from(derive_persistent_ctas(rows, plan.warps_per_block, spec.weight_period, *facts)?)
+                    if let Some(ctas) = fixed_ctas.filter(|&c| c > 0) {
+                        i64::from(ctas)
+                    } else {
+                        i64::from(derive_persistent_ctas(rows, plan.warps_per_block, spec.weight_period, *facts)?)
+                    }
                 } else {
                     i64::from(rows)
                 };
@@ -646,7 +671,7 @@ fn row_launch_work(
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes))
+                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
             }
         }
         RowPriceSpec::Swiglu(spec) => {
@@ -677,7 +702,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
         }
         RowPriceSpec::MhcCollapsedNorm(spec) => {
             let plan = validate_mhc_collapsed_spec(spec, *facts)?;
@@ -724,7 +749,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes))
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
         }
         RowPriceSpec::MhcStreamMix(spec) => {
             let plan = validate_mhc_stream_mix_spec(spec, *facts)?;
@@ -739,16 +764,18 @@ fn row_launch_work(
             } else {
                 elems * (elem * 3.0 * s + br_elem * 2.0) + 2.0 * (rates + mix)
             };
+            let shared_bytes = r * f64::from(plan.stage_smem_bytes) + elems * s * (s + 1.0) * 4.0;
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
+                shared_bytes,
                 operations: elems * (2.0 * s * s + (extra + 2.0) * s),
                 conversions: (if elem < 4.0 { elems * 2.0 * s } else { 0.0 })
                     + (if br_elem < 4.0 { elems } else { 0.0 }),
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.stage_smem_bytes, 0))
         }
         RowPriceSpec::Sinkhorn(spec) => {
             let plan = validate_sinkhorn_spec(spec, *facts)?;
@@ -785,27 +812,57 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
+            let live_regs = if plan.working_in_regs {
+                let hh_u32 = spec.dim.saturating_mul(spec.dim);
+                let work_floats = if spec.backward {
+                    SINKHORN_WORKING_MATRICES
+                        .saturating_mul(hh_u32)
+                        .saturating_add(spec.dim.saturating_mul(2))
+                } else {
+                    hh_u32
+                };
+                work_floats.saturating_add(ROW_CONTROL_REGISTERS)
+            } else {
+                ROW_CONTROL_REGISTERS
+            };
             let programs = i64::from(rows.div_ceil(plan.threads_per_block));
-            Ok((work, programs, plan.threads_per_block, plan.smem_bytes))
+            Ok((work, programs, plan.threads_per_block, plan.smem_bytes, live_regs))
         }
         RowPriceSpec::MixedSources(spec) => {
             let plan = validate_mixed_sources_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let s = f64::from(spec.sources);
-            let device_bytes = elems * elem * (s + 1.0) + r * s * 4.0;
-            let passes = if spec.scaled { 2.0 } else { 1.0 };
+            let is_anchored = matches!(spec.kind, crate::codegen::rows::plan::MixedSourcesKind::Anchored);
+            let out_elem = if spec.shifted { elem } else { 4.0 };
+            let reads = elems * elem * s
+                + elems * 4.0 // p_query: f32[R, D]
+                + s * 4.0 // p_starts: f32[S]
+                + if is_anchored { elems * 4.0 * s } else { 0.0 } // p_bias: f32[R, S*D]
+                + if spec.has_known { r * s * 4.0 } else { 0.0 }
+                + if spec.has_valid { s * 4.0 } else { 0.0 }
+                + if spec.shifted { elems * elem } else { 0.0 }; // p_state: io[R, D]
+            let device_bytes = reads + elems * out_elem;
+            // Pass 1 loops over every source performing 2 block reductions (`ms_sq`, `ms_dt`)
+            // and reading `p_query` per source; Pass 2 re-reads `p_sources`.
+            let passes = 2.0 * s;
+            let l2_reread = elems * elem * s + elems * 4.0 * (s - 1.0).max(0.0);
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes + if spec.scaled { elems * elem * s } else { 0.0 },
+                l2_bytes: device_bytes + l2_reread,
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + r * s * 16.0,
-                operations: elems * (3.0 * s + 2.0),
-                conversions: if elem < 4.0 { elems * (s + 1.0) } else { 0.0 },
+                operations: elems * (4.0 * s + 2.0),
+                exponentials: r * s,
+                conversions: if elem < 4.0 {
+                    elems * (s + if spec.shifted { 2.0 } else { 0.0 })
+                } else {
+                    0.0
+                },
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
                 whole_reductions: r * passes,
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
         }
         RowPriceSpec::BlockQuantize(spec) => {
             let threads = validate_block_quant_spec(spec, *facts)?;
@@ -838,24 +895,34 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, threads, shared))
+            Ok((work, programs, threads, shared, 0))
         }
         RowPriceSpec::Router(spec) => {
             let plan = validate_router_spec(spec, *facts)?;
             let k = f64::from(spec.top_k);
-            let device_bytes = elems * 4.0 + r * k * 8.0 + if spec.emit_counts { c * 4.0 } else { 0.0 };
+            // Reads `p_logits` (`elems * 4`), writes `p_scores` (`elems * 4`), `p_weights` & `p_indices` (`r * k * 8`),
+            // and optionally zeroes/updates `p_counts`.
+            let device_bytes = elems * 8.0
+                + r * k * 8.0
+                + if spec.emit_counts { c * 4.0 + r * k * 8.0 } else { 0.0 };
+            let cached = u64::from(cols) <= u64::from(plan.threads_per_block) * 8;
+            let l2_reread = if cached {
+                0.0
+            } else {
+                elems * 4.0 * (2.0 + k) + if spec.renormalize { r * k * 4.0 } else { 0.0 }
+            };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes + elems * 4.0 * k.min(4.0),
+                l2_bytes: device_bytes + l2_reread,
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, k + 2.0) + r * k * 8.0,
                 operations: elems * (k + 4.0),
-                exponentials: r * k,
+                exponentials: elems + if spec.renormalize { r * k } else { 0.0 },
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, k + 2.0),
                 whole_reductions: r * (k + 2.0),
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
@@ -886,7 +953,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
         }
         RowPriceSpec::RowChain(spec) => {
             let plan = validate_row_chain_spec(spec, *facts)?;
@@ -923,7 +990,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
         }
         RowPriceSpec::TopKMask(spec) => {
             let plan = validate_top_k_mask_spec(spec, *facts)?;
@@ -946,7 +1013,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes))
+            let live_regs = if radix { TOPK_RADIX_REGISTERS } else { 0 };
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::ChunkedPrefixScan(spec) => {
             let plan = validate_chunked_prefix_scan_spec(spec, *facts)?;
@@ -971,7 +1039,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes))
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
         }
     }
 }
@@ -984,9 +1052,10 @@ pub fn row_plan_seconds(
     cols: u32,
     facts: &NvidiaTargetFacts,
 ) -> Result<f64, RowSpecError> {
-    let (work, programs, threads, shared) = row_launch_work(spec, rows, cols, facts)?;
-    let resident = rows_resident(facts, threads, shared).map_err(RowSpecError::Legalize)?;
-    quoted(facts, "rows", work, (programs, resident, threads, shared)).map_err(RowSpecError::Legalize)
+    let (work, programs, threads, shared, live_regs) = row_launch_work(spec, rows, cols, facts)?;
+    let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
+    score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, quote)
+        .map_err(RowSpecError::Legalize)
 }
 
 /// Within-group candidate rank key for `spec` on `(rows, cols)` on `facts`' device, through
@@ -997,9 +1066,10 @@ pub fn row_plan_rank_key(
     cols: u32,
     facts: &NvidiaTargetFacts,
 ) -> Result<f64, RowSpecError> {
-    let (work, programs, threads, shared) = row_launch_work(spec, rows, cols, facts)?;
-    let resident = rows_resident(facts, threads, shared).map_err(RowSpecError::Legalize)?;
-    ranked(facts, "rows", work, (programs, resident, threads, shared)).map_err(RowSpecError::Legalize)
+    let (work, programs, threads, shared, live_regs) = row_launch_work(spec, rows, cols, facts)?;
+    let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
+    score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, rank_key)
+        .map_err(RowSpecError::Legalize)
 }
 
 /// `spec` with the legal `threads_per_block` whose `"rows"` [`rank_key`] is lowest. A nonzero
@@ -1015,9 +1085,9 @@ pub fn cheapest_row_spec(
         let _ = row_plan_rank_key(spec, rows, cols, facts)?;
         return Ok(spec);
     }
-    let own = row_launch_work(spec, rows, cols, facts).and_then(|(work, programs, threads, shared)| {
-        let resident = rows_resident(facts, threads, shared).map_err(RowSpecError::Legalize)?;
-        let key = ranked(facts, "rows", work, (programs, resident, threads, shared))
+    let own = row_launch_work(spec, rows, cols, facts).and_then(|(work, programs, threads, shared, live_regs)| {
+        let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
+        let key = score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, rank_key)
             .map_err(RowSpecError::Legalize)?;
         Ok((threads, key))
     });
@@ -1029,6 +1099,9 @@ pub fn cheapest_row_spec(
     let candidates: Vec<u32> = match spec {
         RowPriceSpec::Sinkhorn(_) => (1..=max_warps).collect(),
         RowPriceSpec::BlockQuantize(bq) if bq.dual_orientation => vec![4],
+        // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
+        // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
+        RowPriceSpec::ChunkedPrefixScan(_) => Vec::new(),
         _ => [1u32, 2, 4, 8, 16, 32]
             .into_iter()
             .filter(|w| *w <= max_warps)
@@ -1097,12 +1170,12 @@ mod tests {
     fn no_legal_tile_is_cheaper_than_the_cheapest() {
         for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            let price = |req| {
+            let rank = |req| {
                 let plan = derive_gemm_plan(req, facts).ok()?;
-                gemm_plan_seconds(&req, &plan, &facts).unwrap()
+                gemm_plan_rank_key(&req, &plan, &facts).unwrap()
             };
             for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {
-                let least = price(cheapest_gemm_request(request(m, n, k), &facts).unwrap()).unwrap();
+                let least = rank(cheapest_gemm_request(request(m, n, k), &facts).unwrap()).unwrap();
                 for requested_tile_m in [0, 64, 128, 256] {
                     for requested_tile_n in [0, 64, 128, 192, 256] {
                         for requested_tile_k in [0, 32, 64, 128] {
@@ -1112,7 +1185,7 @@ mod tests {
                                 requested_tile_k,
                                 ..request(m, n, k)
                             };
-                            assert!(price(req).is_none_or(|other| other >= least), "{sm:?} {req:?}");
+                            assert!(rank(req).is_none_or(|other| other >= least), "{sm:?} {req:?}");
                         }
                     }
                 }
@@ -1189,17 +1262,17 @@ mod tests {
     fn no_legal_attention_tile_is_cheaper_than_the_cheapest() {
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            let price = |req| {
+            let rank = |req| {
                 let plan = derive_attention_plan(req, facts).ok()?;
-                attention_plan_seconds(&req, &plan, &facts).unwrap()
+                attention_plan_rank_key(&req, &plan, &facts).unwrap()
             };
             for (seq, head_dim, mask) in [(4096, 128, AttentionMask::Causal), (1000, 64, AttentionMask::Full)] {
                 let req = prefill(seq, head_dim, mask);
-                let least = price(cheapest_attention_request(req, &facts).unwrap()).unwrap();
+                let least = rank(cheapest_attention_request(req, &facts).unwrap()).unwrap();
                 for requested_block_q in [0, 64, 128, 256] {
                     for requested_block_kv in [0, 32, 64, 128, 256] {
                         let tile = AttentionPlanRequest { requested_block_q, requested_block_kv, ..req };
-                        assert!(price(tile).is_none_or(|other| other >= least), "{sm:?} {tile:?}");
+                        assert!(rank(tile).is_none_or(|other| other >= least), "{sm:?} {tile:?}");
                     }
                 }
                 // What is asked for stays.
@@ -1277,8 +1350,8 @@ mod tests {
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let mut cases = vec![
-                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: false }, 2048, 4096),
-                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: true }, 2048, 4096),
+                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: false, fixed_ctas: None }, 2048, 4096),
+                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: true, fixed_ctas: None }, 2048, 4096),
                 (RowPriceSpec::Swiglu(swiglu_spec(sm, 8192, false)), 2048, 8192),
                 (RowPriceSpec::Swiglu(swiglu_spec(sm, 8192, true)), 2048, 8192),
                 (
@@ -1449,21 +1522,140 @@ mod tests {
             for (spec, rows, cols) in cases {
                 let best = cheapest_row_spec(spec, rows, cols, &facts).unwrap();
                 assert!(best.requested_threads() > 0 && best.requested_threads().is_multiple_of(32));
-                let least = row_plan_seconds(best, rows, cols, &facts).unwrap();
+                let least = row_plan_rank_key(best, rows, cols, &facts).unwrap();
                 assert!(least.is_finite() && least > 0.0, "{sm:?} {spec:?}: {least}");
-                for warps in [1u32, 2, 4, 8, 16, 32] {
-                    let cand = spec.with_threads(warps * 32);
-                    if let Ok(other) = row_plan_seconds(cand, rows, cols, &facts) {
-                        assert!(other >= least, "{sm:?} {cand:?}: {other} < {least}");
+                if matches!(spec, RowPriceSpec::ChunkedPrefixScan(_)) {
+                    assert_eq!(best.requested_threads(), 256, "ChunkedPrefixScan must preserve default 256-thread chunk size");
+                } else {
+                    for warps in [1u32, 2, 4, 8, 16, 32] {
+                        let cand = spec.with_threads(warps * 32);
+                        if let Ok(other) = row_plan_rank_key(cand, rows, cols, &facts) {
+                            assert!(other >= least, "{sm:?} {cand:?}: {other} < {least}");
+                        }
                     }
                 }
                 // A pinned thread count stays.
                 let pinned = spec.with_threads(64);
-                if row_plan_seconds(pinned, rows, cols, &facts).is_ok() {
+                if row_plan_rank_key(pinned, rows, cols, &facts).is_ok() {
                     assert_eq!(cheapest_row_spec(pinned, rows, cols, &facts).unwrap().requested_threads(), 64);
                 }
             }
         }
+    }
+
+    #[test]
+    fn rows_cost_features_match_emitted_geometry_and_prefix_scan_preserves_chunks() {
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. MhcStreamMix S=128 uses plan.stage_smem_bytes (66,048 B), not 0 SMEM.
+        let mix_spec = MhcStreamMixSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            branch_dtype: ReductionIoDType::Bf16,
+            kind: StreamMixKind::MhcResidualMix,
+            streams: 128,
+            backward: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 64,
+        };
+        let mix_plan = validate_mhc_stream_mix_spec(mix_spec, sm103).unwrap();
+        let (_, _, _, mix_smem, _) = row_launch_work(RowPriceSpec::MhcStreamMix(mix_spec), 64, 64, &sm103).unwrap();
+        assert_eq!(mix_smem, mix_plan.stage_smem_bytes);
+        assert_eq!(mix_smem, 66_048);
+
+        // 2. MixedSources anchored+shifted accounts for query, state, bias, and 2 reductions per source.
+        let ms_plain = MixedSourcesSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            kind: crate::codegen::rows::plan::MixedSourcesKind::Mixture,
+            sources: 4,
+            scaled: false,
+            has_known: false,
+            has_valid: false,
+            shifted: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 256,
+        };
+        let ms_anch = MixedSourcesSpec {
+            kind: crate::codegen::rows::plan::MixedSourcesKind::Anchored,
+            shifted: true,
+            ..ms_plain
+        };
+        let (w_plain, ..) = row_launch_work(RowPriceSpec::MixedSources(ms_plain), 16, 256, &sm103).unwrap();
+        let (w_anch, ..) = row_launch_work(RowPriceSpec::MixedSources(ms_anch), 16, 256, &sm103).unwrap();
+        assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
+        assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
+        assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");
+
+        // 3. Router models p_scores writes, E + optional K exps, and cached vs uncached L2 traffic.
+        let rt = RouterSpec {
+            target_sm: TargetSm::Sm103a,
+            top_k: 8,
+            renormalize: true,
+            emit_counts: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let (w_cached, ..) = row_launch_work(RowPriceSpec::Router(rt), 1024, 1024, &sm103).unwrap();
+        let (w_uncached, ..) = row_launch_work(RowPriceSpec::Router(rt), 1024, 1025, &sm103).unwrap();
+        assert!(w_cached.device_bytes >= 1024.0 * 1024.0 * 8.0);
+        assert_eq!(w_cached.exponentials, 1024.0 * (1024.0 + 8.0));
+        assert_eq!(w_cached.l2_bytes, w_cached.device_bytes);
+        assert!(w_uncached.l2_bytes > w_uncached.device_bytes * 4.0);
+
+        // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048.
+        let scan = RowPriceSpec::ChunkedPrefixScan(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm103a,
+            op: crate::codegen::rows::plan::PrefixScanOp::Add,
+            exclusive: false,
+            reverse: false,
+            emit_chunk_totals: false,
+            has_carry_in: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+        });
+        assert_eq!(cheapest_row_spec(scan, 16, 2048, &sm103).unwrap().requested_threads(), 256);
+
+        // 5. Register-bounded residency: SM103 H12 fwd Sinkhorn t=256 (192 regs -> 1 CTA/SM),
+        //    TopK radix (80 regs), and backward RowNorm honors explicit fixed_ctas.
+        let sink_h12 = RowPriceSpec::Sinkhorn(SinkhornSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 12,
+            iters: 20,
+            backward: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 256,
+        });
+        let (_, _, s_threads, s_smem, s_regs) = row_launch_work(sink_h12, 1024, 144, &sm103).unwrap();
+        assert_eq!(s_regs, 144 + ROW_CONTROL_REGISTERS);
+        assert_eq!(rows_resident(&sm103, s_threads, s_smem, s_regs).unwrap(), 1);
+        let topk_radix = RowPriceSpec::TopKMask(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 2048,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: true,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 256,
+        });
+        let (_, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
+        assert_eq!(tk_regs, TOPK_RADIX_REGISTERS);
+        assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 3);
+        let bwd_fixed = RowPriceSpec::RowNorm {
+            spec: rms_norm_spec(TargetSm::Sm103a, 4096),
+            backward: true,
+            fixed_ctas: Some(64),
+        };
+        let (_, bwd_progs, ..) = row_launch_work(bwd_fixed, 2048, 4096, &sm103).unwrap();
+        assert_eq!(bwd_progs, 64);
     }
 
     #[test]
@@ -1473,14 +1665,14 @@ mod tests {
         let swiglu = RowPriceSpec::Swiglu(swiglu_spec(TargetSm::Sm90a, 8192, false));
         let chosen = cheapest_row_spec(swiglu, 4096, 8192, &h100).unwrap();
         let price = row_plan_seconds(chosen, 4096, 8192, &h100).unwrap();
-        let (work, programs, threads, shared) = row_launch_work(chosen, 4096, 8192, &h100).unwrap();
-        let resident = rows_resident(&h100, threads, shared).unwrap();
+        let (work, programs, threads, shared, live_regs) = row_launch_work(chosen, 4096, 8192, &h100).unwrap();
+        let resident = rows_resident(&h100, threads, shared, live_regs).unwrap();
         let launch = LaunchFeatureInput {
             work,
             programs: programs.unsigned_abs(),
             resident: resident.unsigned_abs(),
             warps: f64::from(threads) / 32.0,
-            live_regs: 0.0,
+            live_regs: f64::from(live_regs),
             shared_bytes_cta: shared.into(),
         };
         let sku = sku_of(TargetSm::Sm90a).unwrap();

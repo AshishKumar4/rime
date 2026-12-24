@@ -396,8 +396,8 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
     body.push("selp.u32 %r_vbytes, %r_vbytes, 0, %p_vec;".into());
     body.push(format!("shr.u32 %r_vcol, %r_vbytes, {};", if elem_bytes == 4 { 2 } else { 1 }));
     if stage_cap > 0 {
-        body.push(format!("mul.lo.u32 %r_saddr, %r_cols, {stage_elem_bytes};"));
-        body.push(format!("setp.le.u32 %p_smem, %r_saddr, {stage_cap};"));
+        let max_staged_cols = stage_cap / stage_elem_bytes;
+        body.push(format!("setp.le.u32 %p_smem, %r_cols, {max_staged_cols};"));
     } else {
         body.push("setp.lt.u32 %p_smem, %r_cols, 0;".into());
     }
@@ -1039,9 +1039,9 @@ pub fn emit_row_norm_bwd_ptx_hooked(
         if spec.has_bias {
             body.push("add.u64 %rd_db_row, %rd_db, %rd_ptr;".into());
         }
-        body.push(format!("mul.lo.u32 %r_row_bytes, %r_cols, {};", partial_rows * 4));
         if stage_cap > 0 {
-            body.push(format!("setp.le.u32 %p_smem, %r_row_bytes, {stage_cap};"));
+            let max_staged_cols = stage_cap / (partial_rows * 4);
+            body.push(format!("setp.le.u32 %p_smem, %r_cols, {max_staged_cols};"));
         } else {
             body.push("setp.lt.u32 %p_smem, %r_cols, 0;".into());
         }
