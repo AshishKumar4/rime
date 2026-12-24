@@ -1732,7 +1732,7 @@ mod tests {
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
-        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, AttentionScheduleKind, AttentionSurface,
+        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, AttentionSurface,
         QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
@@ -4389,6 +4389,8 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
         emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")

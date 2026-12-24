@@ -29,7 +29,7 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest,
+    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
@@ -402,6 +402,7 @@ fn codegen_emit_attention_ptx<'py>(
             pages: (page_size > 0).then_some(Pages { size: page_size, head_major: head_major_pages }),
             sources,
             partials,
+            codes: None,
         }),
         values_in_key,
         accurate,
@@ -1285,6 +1286,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     let epi = match epilogue {
         "plain" => RowNormEpilogue::Plain,
         "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
+        "stats_only" => RowNormEpilogue::StatsOnly,
         other => return Err(val_err(format!("unknown RowNormEpilogue {other:?}"))),
     };
     let spec = RowNormSpec {
@@ -2474,6 +2476,8 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     requested_stages=0,
     requested_splits=0,
     keeps_probabilities=false,
+    dq_only=false,
+    delta_form=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_attention_launch<'py>(
@@ -2501,9 +2505,19 @@ fn codegen_plan_attention_launch<'py>(
     requested_stages: u32,
     requested_splits: u32,
     keeps_probabilities: bool,
+    dq_only: bool,
+    delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
+    // gradient alone or every gradient.
+    let makes = match delta_form {
+        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false },
+        Some("products") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false },
+        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true },
+        Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
+    };
     let req = AttentionPlanRequest {
         kind: parse_attention_schedule_kind(kind)?,
         dtype: parse_mma_dtype(dtype)?,
@@ -2526,6 +2540,8 @@ fn codegen_plan_attention_launch<'py>(
         requested_stages,
         requested_splits,
         keeps_probabilities,
+        staged_key_bytes: 0,
+        makes,
     };
     let plan =
         derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2635,6 +2651,8 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_stages: 0,
             requested_splits,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         },
         kv_head_major_pages,
     };
@@ -2669,6 +2687,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
                     pages: (page_size > 0).then_some(Pages { size: page_size, head_major: kv_head_major_pages }),
                     sources: false,
                     partials: !direct,
+                    codes: None,
                 }),
                 accurate,
                 ..AttentionSurface::default()
@@ -2768,6 +2787,8 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         },
     };
     let generated = if backward {
@@ -3547,6 +3568,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     let spec = ChunkRecurrenceBwdSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
+        requested_key_heads: 0,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3583,7 +3605,9 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 }
 
 /// Emits a delta rule's chunked launch (`stage="wu"` the WY form, `"h"` the states with `V_new`, `"o"` the output,
-/// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it.
+/// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
+/// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
+/// key_heads` value heads; None, the values').
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3602,6 +3626,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     uses_pdl=false,
     requested_chunk_size=0,
     requested_value_block=0,
+    key_heads=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -3621,6 +3646,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     uses_pdl: bool,
     requested_chunk_size: u32,
     requested_value_block: u32,
+    key_heads: Option<u32>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -3632,6 +3658,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     let spec = ChunkRecurrenceBwdSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
+        requested_key_heads: key_heads.unwrap_or(num_heads),
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),
