@@ -3203,8 +3203,10 @@ fn build_blackwell_tcgen05_attn_kernel(
     body.extend([
         "mad.lo.u32 %r_bar, %r_b, 8, %r_sbar;".into(),
     ]);
-    // A row's ids of the tile's keys, while its scores are still made: the 128 loads would otherwise meet the 128 scores.
+    // A row's ids of the tile's keys and its keys' terms, while its scores are still made: the loads of each key would
+    // otherwise meet the row's every score.
     surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
+    surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
     wait(&mut body, "%r_bar", "%r_round", "SM_S", false);
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
@@ -3220,7 +3222,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
         surface::emit_scales(body, spec, "0", "%r_kv_tok", sr);
         emit_forward_softcap(body, spec, sr);
-        surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
+        if surface::key_terms_ahead(spec) {
+            surface::emit_key_bias_ahead(body, spec, "0", col, sr);
+        } else {
+            surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
+        }
         if masked {
             let row = surface::query_row(spec, "0");
             emit_score_mask_pred(body, spec, (&row.tok, &row.pos), "%r_kv_tok");
@@ -3596,6 +3602,10 @@ fn build_blackwell_tcgen05_attn_kernel(
     u32s.push("%r_q_r0");
     let u64s = ["%rd_smem", "%rd_tmap_q", "%rd_tmap_k", "%rd_tmap_v", "%rd_tmp", "%rd_lse", "%rd_out", "%rd_off", "%rd_peer_bar"];
     let mut reg_decls = surface::surface_registers(spec, &["0"]);
+    if surface::key_terms_ahead(spec) {
+        let terms: Vec<String> = ["%r_kb_at".to_string(), "%r_kb_col".into()].into_iter().chain((0..spec.bit_words()).map(|w| format!("%r_kb{w}"))).collect();
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &terms.iter().map(String::as_str).collect::<Vec<_>>()));
+    }
     reg_decls.extend(key_load_registers(spec, &[preds.as_slice(), u32s.as_slice(), u64s.as_slice()].concat()));
     reg_decls.extend(value_part_registers(spec));
     reg_decls.extend([
