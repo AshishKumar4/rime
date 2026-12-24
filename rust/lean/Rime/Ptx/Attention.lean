@@ -4277,7 +4277,8 @@ private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPla
 packed queries. -/
 private theorem decode_tile_request_spec (req : codegen.attention.plan.AttentionPlanRequest) (rows packed : Std.U32) :
     codegen.attention.plan.decode_tile_request req rows packed ⦃ t =>
-      ∃ s, t = { req with kind := .PrefillForward, seq_q := s, mask := .Full, page_size := 0#u32,
+      ∃ s, t = { req with
+        kind := .PrefillForward, seq_q := s, mask := .Full, page_size := 0#u32,
         requested_block_q := rows, requested_splits := 1#u32 } ⦄ := by
   unfold codegen.attention.plan.decode_tile_request
   step as ⟨s, _⟩
