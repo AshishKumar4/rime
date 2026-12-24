@@ -29,7 +29,7 @@ They count what the tiles multiply, not what an emitted kernel issues (a cut til
 
 namespace Rime.AttentionWork
 
-open Aeneas Aeneas.Std rime_ptx
+open Aeneas Aeneas.Std Result rime_ptx
 
 /-- The tiles of `b` that cover `n`. -/
 def tiles (n b : ℕ) : ℕ := (n + b - 1) / b
