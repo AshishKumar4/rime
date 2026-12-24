@@ -2232,7 +2232,7 @@ mod tests {
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
                 // Without Shardy's own operations, what each device does is hidden in calls that nothing here knows.
-                let split = matches!(*name, "manual" | "sharded");
+                let split = matches!(*name, "manual" | "quantized" | "sharded");
                 assert_eq!(unknown.is_empty(), !split || form != "1.9.0.plain.mlirbc", "{name}.{form}: {unknown:?}");
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }

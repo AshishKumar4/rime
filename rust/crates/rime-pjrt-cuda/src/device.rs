@@ -910,7 +910,7 @@ mod tests {
                 let mut bytes = vec![0; 4 * 16 * 16 * 4];
                 results[0].read(0, &mut bytes).expect("its bytes");
                 assert_eq!(hosted, 1);
-                bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().expect("a word"))).collect()
+                bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect()
             };
             let (found, want) = (run(&device), run(&defined));
             for (found, want) in found.iter().zip(&want) {
