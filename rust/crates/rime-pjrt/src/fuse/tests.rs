@@ -17,7 +17,7 @@ use crate::exchange::{Exchange, Kind, Peers, Room, together};
 use crate::kernel::{Code, Launch};
 use crate::number::Number;
 use crate::options::Options;
-use crate::program::{Along, Body, Function, Param};
+use crate::program::{Along, Body, Function, Param, Space};
 use crate::sharding::{Axis, Dim, Sharding};
 
 pub(crate) const B200: DeviceTarget = DeviceTarget {
@@ -365,6 +365,7 @@ impl Maker {
     pub(crate) fn returns(&mut self, results: &[Value]) -> Program {
         self.program.bodies[0].results = results.to_vec();
         self.program.functions[0].results = vec![None; results.len()];
+        self.program.functions[0].spaces = vec![Space::Device; results.len()];
         self.program.clone().checked().expect("a program that fits together")
     }
 
