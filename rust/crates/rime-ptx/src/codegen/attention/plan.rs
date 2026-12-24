@@ -1488,11 +1488,12 @@ const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) ->
 }
 
 /// Whether a backward's heads in `dtype` are wider than its warps' gradients take whole, which column groups then take
-/// (`derive_prefill_resources`, `warpgroups_hold`): past 128 columns, or 64 of TF32, whose products take twice the steps
-/// of `K` (8 columns a step) and so twice the operand loads beside the same accumulators (heads 128 wide spill).
+/// (`derive_prefill_resources`, `warpgroups_hold`): past 128 columns, or 32 of TF32, whose products take twice the steps
+/// of `K` (8 columns a step) and so twice the operand loads beside the same accumulators (heads 128 wide spill, and TF32
+/// heads 64 wide in 64 rows: 255 registers and a stack under ptxas for sm_100a).
 pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     let widest = match dtype {
-        MmaDType::Tf32 => 64,
+        MmaDType::Tf32 => 32,
         _ => 128,
     };
     head_dim > widest || value_dim > widest
