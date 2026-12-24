@@ -263,23 +263,23 @@ fn encode_attrs(w: &mut WireWriter, attrs: &[(String, AttrVal)]) -> Result<(), X
         w.write_str(k)?;
         match v {
             AttrVal::Bool(b) => {
-                w.write_u8(1);
+                w.write_u8(0);
                 w.write_bool(*b);
             }
             AttrVal::I64(i) => {
-                w.write_u8(2);
+                w.write_u8(1);
                 w.write_i64(*i);
             }
             AttrVal::F64(f) => {
-                w.write_u8(3);
+                w.write_u8(2);
                 w.write_f64(*f);
             }
             AttrVal::Str(s) => {
-                w.write_u8(4);
+                w.write_u8(3);
                 w.write_str(s)?;
             }
             AttrVal::I64List(xs) => {
-                w.write_u8(5);
+                w.write_u8(4);
                 w.write_u32(u32::try_from(xs.len()).map_err(|_| XlaError::Wire("attr list overflow".into()))?);
                 for &x in xs {
                     w.write_i64(x);
@@ -296,11 +296,11 @@ fn decode_attrs(r: &mut WireReader<'_>) -> Result<Vec<(String, AttrVal)>, XlaErr
     for _ in 0..n {
         let k = r.read_str("attr key")?;
         let v = match r.read_u8()? {
-            1 => AttrVal::Bool(r.read_bool()?),
-            2 => AttrVal::I64(r.read_i64()?),
-            3 => AttrVal::F64(r.read_f64()?),
-            4 => AttrVal::Str(r.read_str("attr str")?),
-            5 => {
+            0 => AttrVal::Bool(r.read_bool()?),
+            1 => AttrVal::I64(r.read_i64()?),
+            2 => AttrVal::F64(r.read_f64()?),
+            3 => AttrVal::Str(r.read_str("attr str")?),
+            4 => {
                 let len = r.read_bounded_count(MAX_ATTR_LIST_LEN, 8, "attr i64 list")?;
                 let mut xs = Vec::with_capacity(len);
                 for _ in 0..len {
@@ -708,7 +708,32 @@ mod tests {
         let (_, nwb) = g.push_node(Op::Binary(BinaryOp::Add), vec![nw[0], bb[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
         let (_, ln_y) = g.push_node(Op::Convert, vec![nwb[0]], vec![Shape::new(FusionDtype::Bf16, [64, 256])]);
 
-        g.outputs = vec![y[0], ln_y[0]];
+        // Also include plain HLO Scaled Dot-Product Attention (`softmax(0.125 * (Q @ K^T)) @ V`).
+        let (_, q) = g.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256, 64])]);
+        let (_, k) = g.push_node(Op::Parameter(8), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256, 64])]);
+        let (_, v) = g.push_node(Op::Parameter(9), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 256, 64])]);
+        let (_, qk) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+            vec![q[0], k[0]],
+            vec![Shape::new(FusionDtype::F32, [4, 256, 256])],
+        );
+        let (_, cscale) = g.push_node(Op::Constant(ScalarConst::from_f32(0.125)), vec![], vec![Shape::new(FusionDtype::F32, [])]);
+        let (_, sc) = g.push_node(Op::Binary(BinaryOp::Mul), vec![qk[0], cscale[0]], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, smax) = g.push_node(Op::Reduce { dims: vec![2], kind: ReduceKind::Max }, vec![sc[0]], vec![Shape::new(FusionDtype::F32, [4, 256])]);
+        let (_, smax_b) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![smax[0]], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![sc[0], smax_b[0]], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, ssum) = g.push_node(Op::Reduce { dims: vec![2], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(FusionDtype::F32, [4, 256])]);
+        let (_, ssum_b) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![ssum[0]], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(FusionDtype::Bf16, [4, 256, 256])]);
+        let (_, attn_o) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![1] }),
+            vec![probs16[0], v[0]],
+            vec![Shape::new(FusionDtype::F32, [4, 256, 64])],
+        );
+
+        g.outputs = vec![y[0], ln_y[0], attn_o[0]];
 
         let target = sm103_target();
         let req = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: g };
@@ -718,9 +743,9 @@ mod tests {
         let resp_bytes = resp.encode().expect("encode RXGR");
         let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
 
-        assert_eq!(resp_rt.plan.replacements.len(), 2);
+        assert_eq!(resp_rt.plan.replacements.len(), 3);
         let names: Vec<&str> = resp_rt.plan.replacements.iter().map(|r| r.composite_name.as_str()).collect();
-        assert_eq!(names, vec!["rime.gemm", "rime.row_norm_fwd"]);
+        assert_eq!(names, vec!["rime.gemm", "rime.row_norm_fwd", "rime.attention"]);
 
         // Feed every replacement straight into Stage 5 `plan_region` + `compile_kernel` -> real PTX!
         for rep in &resp_rt.plan.replacements {

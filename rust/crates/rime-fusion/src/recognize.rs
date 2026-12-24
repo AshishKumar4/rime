@@ -14,6 +14,10 @@
 
 use std::collections::HashSet;
 
+use rime_ptx::codegen::attention::AttentionMask;
+use rime_ptx::codegen::attention::plan::{
+    AttentionPlanRequest, AttentionScheduleKind, GRADIENTS_MADE, derive_attention_plan,
+};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
     GateActivation, GateForm, ResidualMode, RowNormEpilogue, RowNormKind, RowNormSpec, SwigluLayout,
@@ -36,6 +40,20 @@ pub fn recognize_all(
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
+    // 0. Scaled Dot-Product Attention anchored on the PV `Dot` (before generic product fusion).
+    for node in &graph.nodes {
+        if claimed.contains(&node.id) {
+            continue;
+        }
+        if matches!(node.op, Op::Dot(_))
+            && let Some(rep) = try_recognize_attention(graph, index, target, options, claimed, node.id)
+        {
+            for &nid in &rep.replaced_nodes {
+                claimed.insert(nid);
+            }
+            out.push(rep);
+        }
+    }
     // 1. RMSNorm / LayerNorm anchored on `Rsqrt`.
     for node in &graph.nodes {
         if claimed.contains(&node.id) {
@@ -313,6 +331,21 @@ fn try_recognize_rmsnorm(
     let io_dtype = x_shape.dtype.to_row_io_dtype()?;
     let grid = TileGrid::from_shape(x_shape)?;
 
+    // Unwrap optional `x_io = stream_in + branch` residual add (`residual = "add"`).
+    let (base_x, branch_val, residual_add_node, residual_mode) = match index.producer_of(x_io) {
+        Some((aid, _))
+            if !claimed.contains(&aid)
+                && matches!(graph.node(aid).op, Op::Binary(BinaryOp::Add))
+                && graph.node(aid).operands.len() == 2
+                && graph.value_shape(graph.node(aid).operands[0]) == x_shape
+                && graph.value_shape(graph.node(aid).operands[1]) == x_shape =>
+        {
+            let an = graph.node(aid);
+            (an.operands[0], Some(an.operands[1]), Some(aid), ResidualMode::Add)
+        }
+        _ => (x_io, None, None, ResidualMode::None),
+    };
+
     // Step 5: follow `rsqrt_val` (through optional Broadcast/Reshape) to `normed = x_f32 * rsqrt`.
     let (bcast_nodes, rsqrt_bcast) = unwrap_single_broadcast_chain(graph, index, rsqrt_val, &grid);
     let norm_mul_id = index.users_of(rsqrt_bcast).iter().copied().find(|&u| {
@@ -327,21 +360,25 @@ fn try_recognize_rmsnorm(
         .into_iter()
         .collect();
     region.extend(bcast_nodes);
-    if let Some(u) = x_upcast_node {
-        // Include upcast only if no external node consumes `x_f32`.
-        if !index.escapes(x_f32, &region) {
-            region.insert(u);
-        }
+    if let Some(u) = x_upcast_node
+        && !index.escapes(x_f32, &region)
+    {
+        region.insert(u);
+    }
+    if let Some(aid) = residual_add_node {
+        region.insert(aid);
     }
 
-    // Step 6: check optional weight multiply `normed * w` and optional downcast to `x_shape.dtype`.
+    // Step 6: check optional weight multiply `normed * w` (or `normed * (1 + w)` -> `weight_offset`)
+    // and optional downcast to `x_shape.dtype`.
     let (mut cur_val, mut anchor_id) = (norm_mul_res, norm_mul_id);
     let mut weight_val: Option<ValueId> = None;
+    let mut weight_offset = false;
     let mut after_cast = false;
 
     // Case A: downcast BEFORE weight multiply (`after_cast = true`).
     if let Some((cast_id, cast_res)) = single_downcast_user(graph, index, claimed, cur_val, x_shape.dtype) {
-        if let Some((w_mul_id, w_val, w_res, extra_nodes)) =
+        if let Some((w_mul_id, w_val, w_off, w_res, extra_nodes)) =
             single_weight_mul_user(graph, index, claimed, cast_res, &grid, x_shape.dtype)
         {
             region.insert(cast_id);
@@ -350,13 +387,14 @@ fn try_recognize_rmsnorm(
             cur_val = w_res;
             anchor_id = w_mul_id;
             weight_val = Some(w_val);
+            weight_offset = w_off;
             after_cast = true;
         } else {
             region.insert(cast_id);
             cur_val = cast_res;
             anchor_id = cast_id;
         }
-    } else if let Some((w_mul_id, w_val, w_res, extra_nodes)) =
+    } else if let Some((w_mul_id, w_val, w_off, w_res, extra_nodes)) =
         single_weight_mul_user(graph, index, claimed, cur_val, &grid, x_shape.dtype)
     {
         // Case B: weight multiply in f32, followed by optional downcast (`after_cast = false`).
@@ -365,6 +403,7 @@ fn try_recognize_rmsnorm(
         cur_val = w_res;
         anchor_id = w_mul_id;
         weight_val = Some(w_val);
+        weight_offset = w_off;
         if let Some((cast_id, cast_res)) = single_downcast_user(graph, index, claimed, cur_val, x_shape.dtype) {
             region.insert(cast_id);
             cur_val = cast_res;
@@ -377,14 +416,19 @@ fn try_recognize_rmsnorm(
         return None;
     }
 
-    // Ensure no internal value (other than `out_val` or `mean_sq_val` if kept as stat0) escapes.
+    // Ensure no internal value (other than `out_val`, `x_io` stream_out, or `mean_sq_val` stat0) escapes.
     let mut keep_stat0 = false;
+    let mut keep_stream = false;
     for &nid in &region {
         if claimed.contains(&nid) {
             return None;
         }
         let r = graph.node(nid).results[0];
         if r == out_val {
+            continue;
+        }
+        if residual_add_node == Some(nid) && r == x_io && index.escapes(r, &region) {
+            keep_stream = true;
             continue;
         }
         if r == mean_sq_val && index.escapes(r, &region) {
@@ -401,13 +445,13 @@ fn try_recognize_rmsnorm(
         target_sm: target.target_sm,
         kind: RowNormKind::RmsNorm,
         io_dtype,
-        residual: ResidualMode::None,
+        residual: residual_mode,
         gate_form: GateForm::None,
         gate_activation: GateActivation::Silu,
         epilogue: RowNormEpilogue::Plain,
         has_weight: weight_val.is_some(),
         has_bias: false,
-        weight_offset: false,
+        weight_offset,
         after_cast,
         inverse_rounded: false,
         weight_first: false,
@@ -423,19 +467,27 @@ fn try_recognize_rmsnorm(
         return None;
     }
 
-    let mut operands = vec![SlotShape::bound(x_io, x_shape.dtype, vec![grid.rows, grid.cols])];
+    let mut operands = vec![SlotShape::bound(base_x, x_shape.dtype, vec![grid.rows, grid.cols])];
     if let Some(w) = weight_val {
         operands.push(SlotShape::bound(w, graph.value_shape(w).dtype, vec![grid.cols]));
+    }
+    if let Some(br) = branch_val {
+        operands.push(SlotShape::bound(br, x_shape.dtype, vec![grid.rows, grid.cols]));
+    }
+    let mut results = vec![SlotShape::bound(out_val, x_shape.dtype, vec![grid.rows, grid.cols])];
+    if residual_mode == ResidualMode::Add {
+        results.push(if keep_stream {
+            SlotShape::bound(x_io, x_shape.dtype, vec![grid.rows, grid.cols])
+        } else {
+            SlotShape::auxiliary(x_shape.dtype, vec![grid.rows, grid.cols])
+        });
     }
     let stat0_slot = if keep_stat0 {
         SlotShape::bound(mean_sq_val, Dtype::F32, vec![grid.rows])
     } else {
         SlotShape::auxiliary(Dtype::F32, vec![grid.rows])
     };
-    let results = vec![
-        SlotShape::bound(out_val, x_shape.dtype, vec![grid.rows, grid.cols]),
-        stat0_slot,
-    ];
+    results.push(stat0_slot);
 
     let mut replaced_nodes: Vec<NodeId> = region.into_iter().collect();
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
@@ -450,10 +502,18 @@ fn try_recognize_rmsnorm(
         composite_name: "rime.row_norm_fwd".to_owned(),
         attrs: vec![
             ("kind".to_owned(), AttrVal::Str("rmsnorm".to_owned())),
-            ("residual".to_owned(), AttrVal::Str("none".to_owned())),
+            (
+                "residual".to_owned(),
+                AttrVal::Str(match residual_mode {
+                    ResidualMode::Add => "add",
+                    _ => "none",
+                }
+                .to_owned()),
+            ),
             ("gate_form".to_owned(), AttrVal::Str("none".to_owned())),
             ("epilogue".to_owned(), AttrVal::Str("plain".to_owned())),
             ("has_weight".to_owned(), AttrVal::Bool(weight_val.is_some())),
+            ("weight_offset".to_owned(), AttrVal::Bool(weight_offset)),
             ("after_cast".to_owned(), AttrVal::Bool(after_cast)),
             ("eps".to_owned(), AttrVal::F64(eps_f64)),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
@@ -579,7 +639,7 @@ fn try_recognize_layernorm(
     let mut weight_val: Option<ValueId> = None;
     let mut bias_val: Option<ValueId> = None;
 
-    if let Some((w_mul_id, w_val, w_res, extra_nodes)) =
+    if let Some((w_mul_id, w_val, false, w_res, extra_nodes)) =
         single_weight_mul_user(graph, index, claimed, cur_val, &grid, x_shape.dtype)
     {
         region.insert(w_mul_id);
@@ -1077,7 +1137,7 @@ fn single_weight_mul_user(
     v: ValueId,
     grid: &TileGrid,
     io_dtype: Dtype,
-) -> Option<(NodeId, ValueId, ValueId, Vec<NodeId>)> {
+) -> Option<(NodeId, ValueId, bool, ValueId, Vec<NodeId>)> {
     let users = index.users_of(v);
     if users.len() != 1 || index.is_graph_output(v) {
         return None;
@@ -1088,10 +1148,11 @@ fn single_weight_mul_user(
     }
     let node = graph.node(u);
     let other = if node.operands[0] == v { node.operands[1] } else { node.operands[0] };
-    // Unwrap broadcast + optional f32 upcast on 1D weight `[cols]`.
+    // Unwrap broadcast, optional `1 + w` / `w + 1` offset, and optional f32 upcast on 1D weight `[cols]`.
     let mut extra = Vec::new();
     let mut cur = other;
-    for _ in 0..3 {
+    let mut weight_offset = false;
+    for _ in 0..4 {
         if let Some((pid, _)) = index.producer_of(cur)
             && !claimed.contains(&pid)
         {
@@ -1109,6 +1170,21 @@ fn single_weight_mul_user(
                         continue;
                     }
                 }
+                Op::Binary(BinaryOp::Add) if !weight_offset && graph.node(pid).operands.len() == 2 => {
+                    let pn = graph.node(pid);
+                    if index.scalar_const(graph, pn.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
+                        extra.push(pid);
+                        cur = pn.operands[1];
+                        weight_offset = true;
+                        continue;
+                    }
+                    if index.scalar_const(graph, pn.operands[1]).and_then(|c| c.as_f64()) == Some(1.0) {
+                        extra.push(pid);
+                        cur = pn.operands[0];
+                        weight_offset = true;
+                        continue;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1116,11 +1192,245 @@ fn single_weight_mul_user(
     }
     let w_shape = graph.value_shape(cur);
     if w_shape.dims.as_slice() == [grid.cols] && w_shape.dtype == io_dtype {
-        // Keep only private broadcast/cast helpers in `extra`.
+        // Keep only private broadcast/cast/offset helpers in `extra`.
         let extra_set: HashSet<NodeId> = extra.iter().copied().chain([u]).collect();
         extra.retain(|&nid| !index.escapes(graph.node(nid).results[0], &extra_set));
-        Some((u, cur, node.results[0], extra))
+        Some((u, cur, weight_offset, node.results[0], extra))
     } else {
         None
     }
+}
+
+/// Recognizes plain HLO unmasked scaled dot-product attention `softmax(scale * (Q @ K^T)) @ V`
+/// on `[BH, S, D]` or `[B, H, S, D]` into `rime.attention(direction="forward", mask="none")`.
+fn try_recognize_attention(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    claimed: &HashSet<NodeId>,
+    pv_dot_id: NodeId,
+) -> Option<Replacement> {
+    let pv = graph.node(pv_dot_id);
+    let Op::Dot(pv_dims) = &pv.op else {
+        return None;
+    };
+    if pv.operands.len() != 2 || pv.results.len() != 1 {
+        return None;
+    }
+    let probs_val = pv.operands[0];
+    let v_val = pv.operands[1];
+    let out_val = pv.results[0];
+    let v_shape = graph.value_shape(v_val);
+    let probs_shape = graph.value_shape(probs_val);
+    let rank = v_shape.rank();
+    if !(rank == 3 || rank == 4) || probs_shape.rank() != rank {
+        return None;
+    }
+    let batch_axes: Vec<usize> = (0..rank - 2).collect();
+    if pv_dims.lhs_batch != batch_axes
+        || pv_dims.rhs_batch != batch_axes
+        || pv_dims.lhs_contract.as_slice() != [rank - 1]
+        || pv_dims.rhs_contract.as_slice() != [rank - 2]
+    {
+        return None;
+    }
+    let mma_dtype = v_shape.dtype.to_mma_dtype()?;
+    if !matches!(mma_dtype, rime_ptx::codegen::ir::MmaDType::Bf16 | rime_ptx::codegen::ir::MmaDType::F16) {
+        return None;
+    }
+
+    // Unwrap optional probs cast (`f32 -> bf16/f16`).
+    let (probs_f32, probs_cast) = match index.producer_of(probs_val) {
+        Some((cid, _)) if !claimed.contains(&cid) && matches!(graph.node(cid).op, Op::Convert) => {
+            (graph.node(cid).operands[0], Some(cid))
+        }
+        _ => (probs_val, None),
+    };
+
+    // Match `probs_f32 = exp_scores / broadcast(sum_exp)` where `sum_exp = Reduce(Sum, last)(exp_scores)`.
+    let (div_id, _) = index.producer_of(probs_f32)?;
+    if claimed.contains(&div_id) {
+        return None;
+    }
+    let div = graph.node(div_id);
+    if !matches!(div.op, Op::Binary(BinaryOp::Div)) || div.operands.len() != 2 {
+        return None;
+    }
+    let exp_val = div.operands[0];
+    let (sum_bcast_nodes, sum_val) = unwrap_producer_broadcast_chain(graph, index, claimed, div.operands[1]);
+    let (sum_red_id, sum_in, _) = match_last_axis_sum(graph, index, claimed, sum_val)?;
+    if sum_in != exp_val {
+        return None;
+    }
+
+    // Match `exp_val = Exp(scores - broadcast(max_scores))` where `max_scores = Reduce(Max, last)(scores)`.
+    let (exp_id, _) = index.producer_of(exp_val)?;
+    if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
+        return None;
+    }
+    let shifted_val = graph.node(exp_id).operands[0];
+    let (sub_id, _) = index.producer_of(shifted_val)?;
+    if claimed.contains(&sub_id) || !matches!(graph.node(sub_id).op, Op::Binary(BinaryOp::Sub)) {
+        return None;
+    }
+    let scores_val = graph.node(sub_id).operands[0];
+    let (max_bcast_nodes, max_val) =
+        unwrap_producer_broadcast_chain(graph, index, claimed, graph.node(sub_id).operands[1]);
+    let (max_red_id, _) = index.producer_of(max_val)?;
+    if claimed.contains(&max_red_id) {
+        return None;
+    }
+    let max_red = graph.node(max_red_id);
+    let Op::Reduce { dims: max_dims, kind: ReduceKind::Max } = &max_red.op else {
+        return None;
+    };
+    if max_dims.as_slice() != [rank - 1] || max_red.operands.first() != Some(&scores_val) {
+        return None;
+    }
+
+    // Match optional scalar `scale * (Q @ K^T)` or bare `Q @ K^T` (`scale = 1.0`).
+    let (qk_val, scale_f64, scale_node) = match index.producer_of(scores_val) {
+        Some((sid, _)) if !claimed.contains(&sid) && matches!(graph.node(sid).op, Op::Binary(BinaryOp::Mul)) => {
+            let sn = graph.node(sid);
+            if let Some(c) = index.scalar_const(graph, sn.operands[1]).and_then(|c| c.as_f64()) {
+                (sn.operands[0], c, Some(sid))
+            } else if let Some(c) = index.scalar_const(graph, sn.operands[0]).and_then(|c| c.as_f64()) {
+                (sn.operands[1], c, Some(sid))
+            } else {
+                (scores_val, 1.0, None)
+            }
+        }
+        _ => (scores_val, 1.0, None),
+    };
+    if !scale_f64.is_finite() || scale_f64 <= 0.0 {
+        return None;
+    }
+
+    // Match `qk_val = Dot(Q, K)` contracting last axis of both Q and K.
+    let (qk_dot_id, _) = index.producer_of(qk_val)?;
+    if claimed.contains(&qk_dot_id) {
+        return None;
+    }
+    let qk = graph.node(qk_dot_id);
+    let Op::Dot(qk_dims) = &qk.op else {
+        return None;
+    };
+    if qk.operands.len() != 2
+        || qk_dims.lhs_batch != batch_axes
+        || qk_dims.rhs_batch != batch_axes
+        || qk_dims.lhs_contract.as_slice() != [rank - 1]
+        || qk_dims.rhs_contract.as_slice() != [rank - 1]
+    {
+        return None;
+    }
+    let (q_val, k_val) = (qk.operands[0], qk.operands[1]);
+    let (q_shape, k_shape) = (graph.value_shape(q_val), graph.value_shape(k_val));
+    if q_shape.dtype != v_shape.dtype || k_shape.dtype != v_shape.dtype {
+        return None;
+    }
+    if q_shape.rank() != rank || k_shape.rank() != rank {
+        return None;
+    }
+    if q_shape.dims[..rank - 2] != v_shape.dims[..rank - 2]
+        || k_shape.dims[..rank - 2] != v_shape.dims[..rank - 2]
+    {
+        return None;
+    }
+    let (batch, heads) = if rank == 4 {
+        (q_shape.dims[0], q_shape.dims[1])
+    } else {
+        (1, q_shape.dims[0])
+    };
+    let bh = batch.checked_mul(heads)?;
+    let seq_q = q_shape.dims[rank - 2];
+    let seq_kv = k_shape.dims[rank - 2];
+    let head_dim = q_shape.dims[rank - 1];
+    let value_dim = v_shape.dims[rank - 1];
+    if k_shape.dims[rank - 1] != head_dim || v_shape.dims[rank - 2] != seq_kv || head_dim != value_dim {
+        return None;
+    }
+
+    let mut region: HashSet<NodeId> = [
+        pv_dot_id, div_id, sum_red_id, exp_id, sub_id, max_red_id, qk_dot_id,
+    ]
+    .into_iter()
+    .collect();
+    region.extend(sum_bcast_nodes);
+    region.extend(max_bcast_nodes);
+    if let Some(c) = probs_cast {
+        region.insert(c);
+    }
+    if let Some(s) = scale_node {
+        region.insert(s);
+    }
+
+    for &nid in &region {
+        if claimed.contains(&nid) {
+            return None;
+        }
+        let r = graph.node(nid).results[0];
+        if r != out_val && index.escapes(r, &region) {
+            return None;
+        }
+    }
+
+    let req = AttentionPlanRequest {
+        kind: AttentionScheduleKind::PrefillForward,
+        dtype: mma_dtype,
+        batch: u32::try_from(batch).ok()?,
+        seq_q: u32::try_from(seq_q).ok()?,
+        seq_kv: u32::try_from(seq_kv).ok()?,
+        num_q_heads: u32::try_from(heads).ok()?,
+        num_kv_heads: u32::try_from(heads).ok()?,
+        head_dim: u32::try_from(head_dim).ok()?,
+        value_dim: u32::try_from(value_dim).ok()?,
+        page_size: 0,
+        mask: AttentionMask::None,
+        softcap: false,
+        has_sinks: false,
+        has_doc_ids: false,
+        accurate: options.accurate,
+        uses_pdl: false,
+        keeps_probabilities: false,
+        staged_key_bytes: 0,
+        makes: GRADIENTS_MADE,
+        requested_block_q: 0,
+        requested_block_kv: 0,
+        requested_stages: 0,
+        requested_splits: 0,
+    };
+    if derive_attention_plan(req, target).is_err() {
+        return None;
+    }
+
+    let mut replaced_nodes: Vec<NodeId> = region.into_iter().collect();
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    let scores_bytes = bh.saturating_mul(seq_q).saturating_mul(seq_kv).saturating_mul(4);
+    let bw = crate::dram_bytes_per_sec(target);
+    let estimated_saved_seconds = (2.0 * scores_bytes as f64) / bw;
+
+    Some(Replacement {
+        anchor: pv_dot_id,
+        replaced_nodes,
+        composite_name: "rime.attention".to_owned(),
+        attrs: vec![
+            ("direction".to_owned(), AttrVal::Str("forward".to_owned())),
+            ("mask".to_owned(), AttrVal::Str("none".to_owned())),
+            ("scale".to_owned(), AttrVal::F64(scale_f64)),
+            ("head_dim".to_owned(), AttrVal::I64(head_dim as i64)),
+            ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
+        ],
+        operands: vec![
+            SlotShape::bound(q_val, q_shape.dtype, vec![bh, seq_q, head_dim]),
+            SlotShape::bound(k_val, k_shape.dtype, vec![bh, seq_kv, head_dim]),
+            SlotShape::bound(v_val, v_shape.dtype, vec![bh, seq_kv, value_dim]),
+        ],
+        results: vec![
+            SlotShape::bound(out_val, graph.value_shape(out_val).dtype, vec![bh, seq_q, value_dim]),
+            SlotShape::auxiliary(Dtype::F32, vec![bh, seq_q]),
+            SlotShape::auxiliary(Dtype::F32, vec![bh, seq_q]),
+        ],
+        estimated_saved_seconds,
+    })
 }
