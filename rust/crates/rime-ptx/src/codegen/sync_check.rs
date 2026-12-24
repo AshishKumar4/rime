@@ -1026,6 +1026,10 @@ mod tests {
         (parsed(&body), vec![consumer, producer])
     }
 
+    /// A stage of a step, given its index, its slot's base and (a load's) its barrier's register.
+    type Load = fn(&mut Vec<String>, &str, &str, &str);
+    type Copy = fn(&mut Vec<String>, &str, &str);
+
     fn tma_load(body: &mut Vec<String>, _kidx: &str, _sbase: &str, _bar: &str) {
         body.push(TMA_LOAD.to_owned());
     }
@@ -1061,8 +1065,7 @@ mod tests {
         body.extend(["@%p_tile bra L_C_TILE;", "bra L_EXIT;", "L_PROD:", "@%p_settle bra L_SETTLE;"].map(String::from));
         WsRing::start(&mut body);
         body.push("L_F_TILE:".to_owned());
-        let fetched: Fetched<fn(&mut Vec<String>, &str, &str, &str)> =
-            if beside { Fetched::BesideTma { bytes: 4096, load: tma_load } } else { Fetched::Alone };
+        let fetched: Fetched<Load> = if beside { Fetched::BesideTma { bytes: 4096, load: tma_load } } else { Fetched::Alone };
         let fetch = ring.fetch_staged(&mut body, ("F", "L_FK", "L_F_NEXT"), raw, fetched, |body, _kidx, sbase| {
             body.push(format!("cp.async.cg.shared.global [{sbase}+64], [%rd_a], 16;"));
             body.push("st.shared.u32 [%r_sg_tmp], %r_sg_start;".to_owned());
@@ -1070,7 +1073,7 @@ mod tests {
         body.extend(["L_F_NEXT:", "@%p_tile bra L_F_TILE;", "bra L_EXIT;", "L_SETTLE:"].map(String::from));
         WsRing::start(&mut body);
         body.push("L_S_TILE:".to_owned());
-        let copies: Option<fn(&mut Vec<String>, &str, &str)> = copied.then_some(gathered);
+        let copies: Option<Copy> = copied.then_some(gathered);
         let settle = ring.settle_staged(&mut body, ("S", "L_SK", "L_S_NEXT"), raw, copies, |body, _kidx, _sbase| {
             body.push("ld.shared.b32 %r_sg_w0, [%r_sg_slot];".to_owned());
             body.push("st.shared.b32 [%r_sg_place], %r_sg_w0;".to_owned());
