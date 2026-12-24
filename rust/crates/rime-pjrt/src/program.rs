@@ -1249,7 +1249,9 @@ impl Builder {
             };
             Ok((name.clone(), setting))
         };
-        items.iter().map(setting).collect()
+        // XLA's annotations of the call (`mhlo.frontend_attributes`), which JAX writes among the attributes of a
+        // composite of its own (`chlo.top_k`), say nothing of what it computes.
+        items.iter().filter(|(name, _)| name != "mhlo.frontend_attributes").map(setting).collect()
     }
 
     fn slice(&self, op: OpId, from: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
@@ -2033,6 +2035,34 @@ fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// XLA's annotations that JAX writes among a composite's attributes (a `chlo.top_k` traced under an annotation's
+    /// scope) are not the composite's: the program reads, and its composite holds what it computes by alone.
+    #[test]
+    fn annotations_among_a_composites_attributes_are_not_its_own() {
+        let ty = "tensor<4xf32>";
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({ty}) -> {ty}}}> ({{
+                 ^bb0(%x: {ty}):
+                 %y = \"stablehlo.composite\"(%x) <{{composite_attributes = {{k = 2 : i64,
+                   mhlo.frontend_attributes = {{output_dims = \"[[[[0,0]]]]\"}}}}, decomposition = @negated,
+                   name = \"chlo.negated\"}}> : ({ty}) -> {ty}
+                 \"func.return\"(%y) : ({ty}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"negated\", sym_visibility = \"private\", function_type = ({ty}) -> {ty}}}> ({{
+                 ^bb0(%x: {ty}):
+                 %n = \"stablehlo.negate\"(%x) : ({ty}) -> {ty}
+                 \"func.return\"(%n) : ({ty}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let composites: Vec<&Vec<(String, Setting)>> = program.bodies.iter().flat_map(|body| &body.nodes)
+            .filter_map(|node| match &node.op { Op::Composite(found) => Some(&found.attrs), _ => None })
+            .collect();
+        assert_eq!(composites, [&vec![("k".to_owned(), Setting::Integer(2))]]);
+    }
 
     #[test]
     fn exported_programs_are_understood() {

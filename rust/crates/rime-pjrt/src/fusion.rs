@@ -1,0 +1,519 @@
+//! What Rime's recognition (`rime_fusion`) finds of its kernels in a device's plain operations: each region it finds
+//! that one of Rime's kernels takes, at its shapes on the device (`kernel::stored_by_rows` of the planner's plan),
+//! becomes a composite of that kernel's, whose definition is the region itself. Recognition is Rime's own, shared with
+//! XLA's pass; this only reads a program as its graph and writes the composites back.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use rime_fusion::RewriteOptions;
+use rime_fusion::ir::{
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Graph, Op as Fused, ReduceKind, Replacement, ScalarConst,
+    Shape as Dims, UnaryOp, ValueId,
+};
+use rime_xla::fusion_wire::rewrite_graph_admitted_with;
+use rime_xla::schema::COMPOSITE_VERSION;
+use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
+
+use crate::Error;
+use crate::kernel::{on_tensor_cores, stored_by_rows};
+use crate::number::{Element, Number};
+use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Param, Program, Setting, Shape, Unary, Value};
+
+/// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`.
+pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
+    for body in running(program) {
+        let read = Read::of(program, body);
+        let admitted = |_: &Replacement, plan: &RegionPlanResponse| stored_by_rows(plan);
+        let plan = rewrite_graph_admitted_with(&read.graph, *device, &RewriteOptions::default(), admitted)
+            .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+        if plan.replacements.is_empty() {
+            continue;
+        }
+        let mut spliced = Vec::with_capacity(plan.replacements.len());
+        for found in &plan.replacements {
+            spliced.extend(read.splice(program, found)?);
+        }
+        let removed: HashSet<usize> = spliced.iter().flat_map(|splice| splice.removed.iter().copied()).collect();
+        let mut at: HashMap<usize, Vec<Node>> = spliced.into_iter().map(|splice| (splice.at, splice.nodes)).collect();
+        let old = std::mem::take(&mut program.bodies[body].nodes);
+        let mut nodes = Vec::with_capacity(old.len());
+        for (nth, node) in old.into_iter().enumerate() {
+            if !removed.contains(&nth) {
+                nodes.push(node);
+            }
+            nodes.extend(at.remove(&nth).into_iter().flatten());
+        }
+        program.bodies[body].nodes = in_order(&program.bodies[body].args, nodes)?;
+    }
+    Ok(())
+}
+
+/// The bodies a device runs as code, from the main one: those of loops, branches, calls and of what devices do by
+/// themselves; not a composite's definition, nor the bodies an operation applies (a reduction's, a sort's).
+fn running(program: &Program) -> Vec<usize> {
+    let mut found = vec![program.main().body];
+    let mut next = 0;
+    while next < found.len() {
+        let mut more = Vec::new();
+        for node in &program.bodies[found[next]].nodes {
+            match &node.op {
+                Op::While { condition, body } => more.extend([*condition, *body]),
+                Op::Manual { body, .. } => more.push(*body),
+                Op::Case { bodies } => more.extend(bodies),
+                Op::Call { function } => more.push(program.functions[*function].body),
+                _ => {}
+            }
+        }
+        found.extend(more.into_iter().filter(|body| !found.contains(body)).collect::<Vec<_>>());
+        next += 1;
+    }
+    found
+}
+
+/// A body as recognition reads it: its graph, and the value and node of the body each of the graph's is.
+struct Read {
+    body: usize,
+    graph: Graph,
+    values: Vec<Value>,
+    /// The place in the body of each of the graph's nodes; none for one standing for a value from around it.
+    nodes: Vec<Option<usize>>,
+}
+
+/// A replacement as the body takes it: the nodes it removes, and those that come in place of the last of them.
+struct Splice {
+    at: usize,
+    removed: Vec<usize>,
+    nodes: Vec<Node>,
+}
+
+impl Read {
+    fn of(program: &Program, body: usize) -> Self {
+        let mut read = Self { body, graph: Graph::default(), values: Vec::new(), nodes: Vec::new() };
+        let mut ids: HashMap<Value, ValueId> = HashMap::new();
+        let mut constants: HashMap<Value, ScalarConst> = HashMap::new();
+        let Body { args, nodes, results } = &program.bodies[body];
+        for value in args {
+            read.parameter(program, &mut ids, *value);
+        }
+        for (nth, node) in nodes.iter().enumerate() {
+            for value in node.operands.iter().chain(&node.captures) {
+                read.parameter(program, &mut ids, *value);
+            }
+            let op = fused(program, node, &constants);
+            if let (Fused::Constant(scalar), [value]) = (&op, &node.results[..]) {
+                constants.insert(*value, *scalar);
+            }
+            // A reduction is of its one operand, its start the sum's (or bound's) own; anything else's every value counts.
+            let operands: Vec<Value> = match op {
+                Fused::Reduce { .. } => node.operands[..1].to_vec(),
+                Fused::Opaque { .. } => node.operands.iter().chain(&node.captures).copied().collect(),
+                _ => node.operands.clone(),
+            };
+            let operands = operands.iter().map(|value| ids[value]).collect();
+            let shapes = node.results.iter().map(|value| dims(&program.values[*value])).collect();
+            let (_, found) = read.graph.push_node(op, operands, shapes);
+            for (value, id) in node.results.iter().zip(found) {
+                ids.insert(*value, id);
+                read.values.push(*value);
+            }
+            read.nodes.push(Some(nth));
+        }
+        // A result may be a value from around the body that nothing in it reads, as a branch that returns its input is.
+        for value in results {
+            read.parameter(program, &mut ids, *value);
+        }
+        read.graph.outputs = results.iter().map(|value| ids[value]).collect();
+        read
+    }
+
+    /// Has `value` stand for itself in the graph where it is not there yet: an argument, or a value from around the body.
+    fn parameter(&mut self, program: &Program, ids: &mut HashMap<Value, ValueId>, value: Value) {
+        if ids.contains_key(&value) {
+            return;
+        }
+        let nth = u32::try_from(ids.len()).expect("fewer values than a u32 counts");
+        let (_, found) = self.graph.push_node(Fused::Parameter(nth), Vec::new(), vec![dims(&program.values[value])]);
+        ids.insert(value, found[0]);
+        self.values.push(value);
+        self.nodes.push(None);
+    }
+
+    /// `found` as the body takes it: its composite in place of the nodes it removes, its operands and results reshaped
+    /// where the composite has them otherwise, and its definition those nodes, each result it has of no value zeros.
+    fn splice(&self, program: &mut Program, found: &Replacement) -> Result<Option<Splice>, Error> {
+        let broken = |why: &str| Error::internal(format!("Rime's recognition of {}: {why}", found.composite_name));
+        let removed: Option<Vec<usize>> = found.replaced_nodes.iter().map(|node| self.nodes[node.0 as usize]).collect();
+        let mut removed = removed.ok_or_else(|| broken("it replaces a value from around the body"))?;
+        removed.sort_unstable();
+        let at = *removed.last().ok_or_else(|| broken("it replaces nothing"))?;
+        let mut before = Vec::new();
+        let mut operands = Vec::with_capacity(found.operands.len());
+        for slot in &found.operands {
+            let value = self.values[slot.value.ok_or_else(|| broken("an operand of no value"))?.0 as usize];
+            let shape = program.values[value].clone();
+            if element(slot.dtype) != Some(shape.element) {
+                return Err(broken("an operand of another type than its value's"));
+            }
+            if shape.dims == slot.composite_dims {
+                operands.push(value);
+            } else {
+                let reshaped = fresh(program, Shape { element: shape.element, dims: slot.composite_dims.clone() });
+                before.push(node(Op::Reshape, vec![value], vec![reshaped]));
+                operands.push(reshaped);
+            }
+        }
+        // Its definition reads its operands as its arguments, and makes again of them what else the nodes it removes
+        // read around them: constants, and what a prologue they share with others computes. Where something they read
+        // is made of nothing it has, it has no definition of its own, and the nodes stay as they are.
+        let body = &program.bodies[self.body];
+        let maker: HashMap<Value, usize> = body.nodes.iter().enumerate()
+            .flat_map(|(nth, node)| node.results.iter().map(move |value| (*value, nth))).collect();
+        let bound: HashSet<Value> = found.operands.iter().filter_map(|slot| slot.value).map(|id| self.values[id.0 as usize]).collect();
+        let mut taken: HashSet<usize> = removed.iter().copied().collect();
+        let mut left: Vec<Value> = removed.iter().flat_map(|nth| body.nodes[*nth].operands.iter().chain(&body.nodes[*nth].captures)).copied().collect();
+        while let Some(value) = left.pop() {
+            if bound.contains(&value) {
+                continue;
+            }
+            let Some(&nth) = maker.get(&value) else {
+                return Ok(None);
+            };
+            if taken.contains(&nth) {
+                continue;
+            }
+            if !node_alone(&body.nodes[nth]) {
+                return Ok(None);
+            }
+            taken.insert(nth);
+            left.extend(body.nodes[nth].operands.iter().copied());
+        }
+        let mut order: Vec<usize> = taken.into_iter().collect();
+        order.sort_unstable();
+        let mut inside: Vec<Node> = order.iter().map(|nth| body.nodes[*nth].clone()).collect();
+        // Each operand read as its argument, reshaped back where the composite has it otherwise.
+        let mut own: HashMap<Value, Value> = HashMap::new();
+        let mut prelude = Vec::new();
+        let mut args = Vec::with_capacity(operands.len());
+        for (slot, operand) in found.operands.iter().zip(&operands) {
+            let shape = program.values[*operand].clone();
+            let arg = fresh(program, shape);
+            args.push(arg);
+            let value = self.values[slot.value.ok_or_else(|| broken("an operand of no value"))?.0 as usize];
+            if own.contains_key(&value) {
+                continue;
+            }
+            if value == *operand {
+                own.insert(value, arg);
+            } else {
+                let shape = program.values[value].clone();
+                let back = fresh(program, shape);
+                prelude.push(node(Op::Reshape, vec![arg], vec![back]));
+                own.insert(value, back);
+            }
+        }
+        for value in inside.iter_mut().flat_map(|node| node.results.iter_mut()) {
+            let shape = program.values[*value].clone();
+            let renamed = fresh(program, shape);
+            own.insert(std::mem::replace(value, renamed), renamed);
+        }
+        for value in inside.iter_mut().flat_map(|node| node.operands.iter_mut().chain(node.captures.iter_mut())) {
+            *value = own.get(value).copied().unwrap_or(*value);
+        }
+        prelude.append(&mut inside);
+        let mut inside = prelude;
+        let mine = |value: Value| own.get(&value).copied().ok_or_else(|| broken("a result it does not make"));
+        let (mut results, mut after, mut defined) = (Vec::new(), Vec::new(), Vec::new());
+        for slot in &found.results {
+            let element = element(slot.dtype).ok_or_else(|| broken("a result of a type no program has"))?;
+            let shape = Shape { element, dims: slot.composite_dims.clone() };
+            match slot.value.map(|value| self.values[value.0 as usize]) {
+                Some(value) if program.values[value].dims == slot.composite_dims => {
+                    results.push(value);
+                    defined.push(mine(value)?);
+                }
+                Some(value) => {
+                    let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
+                    after.push(node(Op::Reshape, vec![made], vec![value]));
+                    inside.push(node(Op::Reshape, vec![mine(value)?], vec![reshaped]));
+                    results.push(made);
+                    defined.push(reshaped);
+                }
+                // A result nothing reads, which the kernel writes and its definition has as zeros.
+                None => {
+                    let made = fresh(program, shape.clone());
+                    let zero = fresh(program, Shape { element, dims: Vec::new() });
+                    let zeros = fresh(program, shape);
+                    let literal = Literal { bytes: vec![0; element.bytes()], splat: true };
+                    inside.push(node(Op::Constant(literal), Vec::new(), vec![zero]));
+                    inside.push(node(Op::Broadcast { dims: Vec::new() }, vec![zero], vec![zeros]));
+                    results.push(made);
+                    defined.push(zeros);
+                }
+            }
+        }
+        program.bodies.push(Body { args, nodes: inside, results: defined });
+        let (params, sharded) = (vec![Param::default(); found.operands.len()], vec![None; found.results.len()]);
+        let name = found.composite_name.clone();
+        program.functions.push(Function { name: name.clone(), body: program.bodies.len() - 1, params, results: sharded });
+        let attrs = found.attrs.iter().map(|(name, value)| (name.clone(), setting(value))).collect();
+        let composite = Composite { name, version: COMPOSITE_VERSION, attrs, function: program.functions.len() - 1 };
+        let mut nodes = before;
+        nodes.push(node(Op::Composite(composite), operands, results));
+        nodes.append(&mut after);
+        Ok(Some(Splice { at, removed, nodes }))
+    }
+}
+
+/// A new value of `shape`.
+fn fresh(program: &mut Program, shape: Shape) -> Value {
+    program.values.push(shape);
+    program.values.len() - 1
+}
+
+fn node(op: Op, operands: Vec<Value>, results: Vec<Value>) -> Node {
+    Node { op, operands, results, captures: Vec::new() }
+}
+
+/// `nodes` in an order in which each comes after what it reads, as near the one they had as that lets them be.
+fn in_order(args: &[Value], nodes: Vec<Node>) -> Result<Vec<Node>, Error> {
+    let mut maker: HashMap<Value, usize> = HashMap::new();
+    for (nth, node) in nodes.iter().enumerate() {
+        maker.extend(node.results.iter().map(|value| (*value, nth)));
+    }
+    // What each waits for of the others, and who waits for each.
+    let mut waits = vec![0usize; nodes.len()];
+    let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (nth, node) in nodes.iter().enumerate() {
+        let mut makers: Vec<usize> = node.operands.iter().chain(&node.captures)
+            .filter(|value| !args.contains(value)).filter_map(|value| maker.get(value).copied()).collect();
+        makers.sort_unstable();
+        makers.dedup();
+        waits[nth] = makers.len();
+        makers.into_iter().for_each(|by| waiting[by].push(nth));
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..nodes.len()).filter(|nth| waits[*nth] == 0).map(Reverse).collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(Reverse(nth)) = ready.pop() {
+        order.push(nth);
+        for next in std::mem::take(&mut waiting[nth]) {
+            waits[next] -= 1;
+            if waits[next] == 0 {
+                ready.push(Reverse(next));
+            }
+        }
+    }
+    if order.len() < nodes.len() {
+        return Err(Error::internal("Rime's recognition left a body whose nodes wait for each other"));
+    }
+    let mut nodes: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
+    Ok(order.into_iter().filter_map(|nth| nodes[nth].take()).collect())
+}
+
+/// Whether `node` computes from its operands alone, so a definition may make its result again: no body, nothing
+/// shared between devices, nothing it does but compute.
+fn node_alone(node: &Node) -> bool {
+    node.captures.is_empty()
+        && matches!(
+            node.op,
+            Op::Constant(_) | Op::Iota { .. } | Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp
+                | Op::Convert | Op::Bitcast | Op::Broadcast { .. } | Op::Reshape | Op::Transpose { .. } | Op::Slice { .. }
+                | Op::Concatenate { .. }
+        )
+}
+
+/// `shape` as recognition reads it; one of a type it has none of is a byte array, which only opaque nodes read.
+fn dims(shape: &Shape) -> Dims {
+    Dims::new(dtype(shape.element).unwrap_or(Dtype::U8), shape.dims.clone())
+}
+
+const fn dtype(element: Element) -> Option<Dtype> {
+    Some(match element {
+        Element::Bf16 => Dtype::Bf16,
+        Element::F16 => Dtype::F16,
+        Element::F32 => Dtype::F32,
+        Element::F64 => Dtype::F64,
+        Element::F8E4M3FN => Dtype::F8E4M3Fn,
+        Element::F8E5M2 => Dtype::F8E5M2,
+        Element::F8E8M0FNU => Dtype::F8E8M0Fnu,
+        Element::S8 => Dtype::S8,
+        Element::S32 => Dtype::S32,
+        Element::U32 => Dtype::U32,
+        Element::S64 => Dtype::S64,
+        Element::U64 => Dtype::U64,
+        Element::Pred => Dtype::Pred,
+        Element::U8 => Dtype::U8,
+        _ => return None,
+    })
+}
+
+const fn element(dtype: Dtype) -> Option<Element> {
+    Some(match dtype {
+        Dtype::Bf16 => Element::Bf16,
+        Dtype::F16 => Element::F16,
+        Dtype::F32 => Element::F32,
+        Dtype::F64 => Element::F64,
+        Dtype::F8E4M3Fn => Element::F8E4M3FN,
+        Dtype::F8E5M2 => Element::F8E5M2,
+        Dtype::F8E8M0Fnu => Element::F8E8M0FNU,
+        Dtype::S8 => Element::S8,
+        Dtype::S32 => Element::S32,
+        Dtype::U32 => Element::U32,
+        Dtype::S64 => Element::S64,
+        Dtype::U64 => Element::U64,
+        Dtype::Pred => Element::Pred,
+        Dtype::U8 => Element::U8,
+    })
+}
+
+fn setting(value: &AttrVal) -> Setting {
+    match value {
+        AttrVal::Bool(value) => Setting::Bool(*value),
+        AttrVal::I64(value) => Setting::Integer(*value),
+        AttrVal::F64(value) => Setting::Float(*value),
+        AttrVal::Str(value) => Setting::Text(value.clone()),
+        AttrVal::I64List(value) => Setting::Integers(value.clone()),
+    }
+}
+
+fn attr(setting: &Setting) -> AttrVal {
+    match setting {
+        Setting::Bool(value) => AttrVal::Bool(*value),
+        Setting::Integer(value) => AttrVal::I64(*value),
+        Setting::Float(value) => AttrVal::F64(*value),
+        Setting::Text(value) => AttrVal::Str(value.clone()),
+        Setting::Integers(value) => AttrVal::I64List(value.clone()),
+    }
+}
+
+/// The one number of a splat literal of `element`.
+fn scalar(element: Element, literal: &Literal) -> Option<ScalarConst> {
+    if !literal.splat {
+        return None;
+    }
+    let number = Number::read(element, &literal.bytes);
+    Some(match element {
+        Element::F32 => ScalarConst::F32((number.float() as f32).to_bits()),
+        Element::F64 => ScalarConst::F64(number.float().to_bits()),
+        Element::Bf16 | Element::F16 => ScalarConst::from_f32(number.float() as f32),
+        Element::Pred => ScalarConst::Bool(number.integer(element) != 0),
+        _ if element.is_integer() => ScalarConst::I64(i64::try_from(number.integer(element)).ok()?),
+        _ => return None,
+    })
+}
+
+/// What recognition reads `node` as: its operation where recognition has it and its types are ones it reads, else an
+/// opaque one, which nothing is fused across.
+fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>) -> Fused {
+    let shape = |value: &Value| &program.values[*value];
+    let typed = node.operands.iter().chain(&node.results).all(|value| dtype(shape(value).element).is_some());
+    let opaque = |name: &str| Fused::Opaque { opcode: name.to_owned() };
+    if !typed {
+        return opaque("untyped");
+    }
+    let found = match &node.op {
+        Op::Constant(literal) => scalar(shape(&node.results[0]).element, literal).map(Fused::Constant),
+        Op::Iota { dim } => Some(Fused::Iota { dim: *dim }),
+        Op::Unary(unary) => unary_op(*unary).map(Fused::Unary),
+        Op::Binary(binary) => binary_op(*binary).map(Fused::Binary),
+        Op::Compare(compare) => Some(Fused::Compare(compare_op(*compare))),
+        Op::Select => Some(Fused::Select),
+        Op::Clamp => Some(Fused::Clamp),
+        Op::Convert => Some(Fused::Convert),
+        Op::Bitcast => Some(Fused::Bitcast),
+        Op::Reshape => Some(Fused::Reshape),
+        Op::Broadcast { dims } => Some(Fused::Broadcast { dims: dims.clone() }),
+        Op::Transpose { dims } => Some(Fused::Transpose { perm: dims.clone() }),
+        Op::Concatenate { dim } => Some(Fused::Concatenate { dim: *dim }),
+        Op::Slice { start, stride } => {
+            let to = &shape(&node.results[0]).dims;
+            let limits = start.iter().zip(stride).zip(to).map(|((start, stride), size)| start + size.saturating_sub(1) * stride + 1);
+            Some(Fused::Slice { starts: start.clone(), limits: limits.collect(), strides: stride.clone() })
+        }
+        // A product recognition fuses is one Rime's kernels compute as this one asks (`on_tensor_cores`).
+        Op::Dot(dot) => match (&node.operands[..], &node.results[..]) {
+            ([a, b], [to]) if on_tensor_cores(dot, shape(a), shape(b), shape(to)) => {
+                let (lhs_batch, rhs_batch) = dot.batch.iter().copied().unzip();
+                let (lhs_contract, rhs_contract) = dot.contract.iter().copied().unzip();
+                Some(Fused::Dot(DotDims { lhs_batch, rhs_batch, lhs_contract, rhs_contract }))
+            }
+            _ => None,
+        },
+        Op::Reduce { dims, body } => match (&node.operands[..], &node.results[..]) {
+            ([_, start], [_]) => reduction(&program.bodies[*body], constants.get(start)).map(|kind| Fused::Reduce { dims: dims.clone(), kind }),
+            _ => None,
+        },
+        Op::Composite(Composite { name, version, attrs, .. }) if node.captures.is_empty() => {
+            Some(Fused::Composite { name: name.clone(), version: *version, attrs: attrs.iter().map(|(name, value)| (name.clone(), attr(value))).collect() })
+        }
+        _ => None,
+    };
+    found.unwrap_or_else(|| opaque("opaque"))
+}
+
+/// What a reduction of `body` from `start` is, where it is a sum, product or bound from that one's identity.
+fn reduction(body: &Body, start: Option<&ScalarConst>) -> Option<ReduceKind> {
+    let ([node], [a, b], [result]) = (&body.nodes[..], &body.args[..], &body.results[..]) else {
+        return None;
+    };
+    let reads_both = node.operands.len() == 2 && node.operands.contains(a) && node.operands.contains(b);
+    if !reads_both || node.results[..] != [*result] {
+        return None;
+    }
+    let start = start?.as_f64()?;
+    match node.op {
+        Op::Binary(Binary::Add) if start == 0.0 => Some(ReduceKind::Sum),
+        Op::Binary(Binary::Multiply) if start == 1.0 => Some(ReduceKind::Prod),
+        Op::Binary(Binary::Maximum) if start == f64::NEG_INFINITY => Some(ReduceKind::Max),
+        Op::Binary(Binary::Minimum) if start == f64::INFINITY => Some(ReduceKind::Min),
+        _ => None,
+    }
+}
+
+const fn unary_op(unary: Unary) -> Option<UnaryOp> {
+    Some(match unary {
+        Unary::Abs => UnaryOp::Abs,
+        Unary::Ceil => UnaryOp::Ceil,
+        Unary::Exp => UnaryOp::Exp,
+        Unary::Exp2 => UnaryOp::Exp2,
+        Unary::Floor => UnaryOp::Floor,
+        Unary::Log => UnaryOp::Log,
+        Unary::Log2 => UnaryOp::Log2,
+        Unary::Logistic => UnaryOp::Sigmoid,
+        Unary::Negate => UnaryOp::Neg,
+        Unary::Not => UnaryOp::Not,
+        Unary::RoundEven => UnaryOp::RoundEven,
+        Unary::Rsqrt => UnaryOp::Rsqrt,
+        Unary::Sqrt => UnaryOp::Sqrt,
+        Unary::Tanh => UnaryOp::Tanh,
+        _ => return None,
+    })
+}
+
+const fn binary_op(binary: Binary) -> Option<BinaryOp> {
+    Some(match binary {
+        Binary::Add => BinaryOp::Add,
+        Binary::And => BinaryOp::And,
+        Binary::Divide => BinaryOp::Div,
+        Binary::Maximum => BinaryOp::Max,
+        Binary::Minimum => BinaryOp::Min,
+        Binary::Multiply => BinaryOp::Mul,
+        Binary::Or => BinaryOp::Or,
+        Binary::ShiftLeft => BinaryOp::Shl,
+        Binary::ShiftRightLogical => BinaryOp::Shr,
+        Binary::Subtract => BinaryOp::Sub,
+        Binary::Xor => BinaryOp::Xor,
+        _ => return None,
+    })
+}
+
+const fn compare_op(compare: Compare) -> CompareOp {
+    match compare {
+        Compare::Eq => CompareOp::Eq,
+        Compare::Ne => CompareOp::Ne,
+        Compare::Ge => CompareOp::Ge,
+        Compare::Gt => CompareOp::Gt,
+        Compare::Le => CompareOp::Le,
+        Compare::Lt => CompareOp::Lt,
+    }
+}

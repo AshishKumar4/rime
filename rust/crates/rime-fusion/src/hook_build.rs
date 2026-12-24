@@ -42,7 +42,29 @@ pub(crate) fn collect_forward_elementwise_region(
     anchor_id: NodeId,
     seed_val: ValueId,
     grid: &TileGrid,
-    max_nodes: usize,
+    allow_op: impl Fn(&Op) -> bool,
+    include_escaping_seed: bool,
+) -> Option<ForwardElementwiseRegion> {
+    collect_forward_elementwise_region_matching(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        seed_val,
+        |sh| grid.matches_element_grid(sh),
+        allow_op,
+        include_escaping_seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_forward_elementwise_region_matching(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    seed_val: ValueId,
+    shape_matches: impl Fn(&Shape) -> bool,
     allow_op: impl Fn(&Op) -> bool,
     include_escaping_seed: bool,
 ) -> Option<ForwardElementwiseRegion> {
@@ -56,9 +78,6 @@ pub(crate) fn collect_forward_elementwise_region(
     }
 
     while let Some(cand_id) = frontier.pop_front() {
-        if region_nodes.len() >= max_nodes {
-            break;
-        }
         if claimed.contains(&cand_id) || region_set.contains(&cand_id) {
             continue;
         }
@@ -67,7 +86,7 @@ pub(crate) fn collect_forward_elementwise_region(
             continue;
         }
         let res = cand.results[0];
-        if !grid.matches_element_grid(graph.value_shape(res)) {
+        if !shape_matches(graph.value_shape(res)) {
             continue;
         }
 
@@ -169,12 +188,35 @@ impl TileGrid {
         }
         false
     }
+
+    /// True if `shape` has the exact same row-major `[rows, streams * cols]` layout, either
+    /// flattened (`[rows, S*C]` / `[*row_dims, S*C]`) or explicitly parted (`[*lead, S, C]` with
+    /// `prod(lead) == rows`).
+    pub fn matches_parted_grid(&self, shape: &Shape, streams: u32) -> bool {
+        if self.matches_element_grid(shape) {
+            return true;
+        }
+        let s_u64 = u64::from(streams);
+        if streams == 0 || !self.cols.is_multiple_of(s_u64) || shape.dims.len() < 2 {
+            return false;
+        }
+        let c = self.cols / s_u64;
+        let rank = shape.dims.len();
+        if shape.dims[rank - 1] != c || shape.dims[rank - 2] != s_u64 {
+            return false;
+        }
+        shape.dims[..rank - 2]
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            == Some(self.rows)
+    }
 }
 
 /// Unwraps lossless float widening casts (`bf16 -> f32`, `f16 -> f32`), since `hooks::Builder::read`
 /// always widens BF16/F16 side buffers to F32 in registers bit-identically.
 fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
-    for _ in 0..4 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(v) {
         if let Some((nid, _)) = index.producer_of(v)
             && matches!(graph.node(nid).op, Op::Convert)
             && let Some(&src) = graph.node(nid).operands.first()
@@ -195,8 +237,12 @@ fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> V
 /// that keep the exact same element count and linear order, plus lossless float widening casts.
 /// Never strips a permuting broadcast (e.g. `[128, 2]` `dims=[1, 0]` -> `[2, 128]`).
 fn unwrap_unit_shape_and_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
-    for _ in 0..6 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    loop {
         v = unwrap_lossless_widen(graph, index, v);
+        if !seen.insert(v) {
+            break;
+        }
         if let Some((nid, _)) = index.producer_of(v) {
             let node = graph.node(nid);
             match &node.op {
@@ -529,6 +575,346 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     None
 }
 
+fn emit_elementwise_op(
+    builder: &mut Builder,
+    graph: &Graph,
+    node: &crate::ir::Node,
+    res_dtype: Dtype,
+    resolve: &mut impl FnMut(&mut Builder, ValueId) -> Option<HookVal>,
+) -> Option<HookVal> {
+    match &node.op {
+        Op::Convert => {
+            let a = resolve(builder, node.operands[0])?;
+            let src_dt = graph.value_shape(node.operands[0]).dtype;
+            if res_dtype == src_dt || res_dtype == Dtype::F32 {
+                Some(a)
+            } else {
+                let hdt = res_dtype.to_hook_dtype()?;
+                if matches!(hdt, HookDtype::Bf16 | HookDtype::F16 | HookDtype::F8E4M3 | HookDtype::F8E5M2) {
+                    builder.round(hdt, a).ok()
+                } else {
+                    None
+                }
+            }
+        }
+        Op::Unary(u) => {
+            let a = resolve(builder, node.operands[0])?;
+            let out = match u {
+                UnaryOp::Not => builder.not(a).ok()?,
+                _ => builder.unary(map_unary(*u)?, a).ok()?,
+            };
+            maybe_round_io(builder, out, res_dtype)
+        }
+        Op::Binary(b) => {
+            let a = resolve(builder, node.operands[0])?;
+            let b_val = resolve(builder, node.operands[1])?;
+            let out = match b {
+                BinaryOp::And => builder.logic(Logic::And, a, b_val).ok()?,
+                BinaryOp::Or => builder.logic(Logic::Or, a, b_val).ok()?,
+                _ => builder.binary(map_binary(*b)?, a, b_val).ok()?,
+            };
+            maybe_round_io(builder, out, res_dtype)
+        }
+        Op::Compare(c) => {
+            let a = resolve(builder, node.operands[0])?;
+            let b_val = resolve(builder, node.operands[1])?;
+            builder.compare(map_compare(*c), a, b_val).ok()
+        }
+        Op::Select => {
+            let p = resolve(builder, node.operands[0])?;
+            let t = resolve(builder, node.operands[1])?;
+            let f = resolve(builder, node.operands[2])?;
+            builder.select(p, t, f).ok()
+        }
+        Op::Clamp => {
+            let lo = resolve(builder, node.operands[0])?;
+            let x = resolve(builder, node.operands[1])?;
+            let hi = resolve(builder, node.operands[2])?;
+            let above = builder.binary(Binary::Max, x, lo).ok()?;
+            let clamped = builder.binary(Binary::Min, above, hi).ok()?;
+            maybe_round_io(builder, clamped, res_dtype)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a side operand `v` for stream `stream_idx` of a `streams`-parted hook over
+/// `parted_grid` (`[R, S * C]` with row width `C = parted_grid.cols / streams`).
+fn resolve_parted_side_index(
+    graph: &Graph,
+    index: &GraphIndex,
+    v: ValueId,
+    parted_grid: &TileGrid,
+    streams: u32,
+    stream_idx: u32,
+) -> Option<(ValueId, Index, Vec<u64>)> {
+    let s_u64 = u64::from(streams);
+    if streams == 0 || !parted_grid.cols.is_multiple_of(s_u64) {
+        return None;
+    }
+    let cols = parted_grid.cols / s_u64;
+    let s_u16 = u16::try_from(stream_idx).ok()?;
+    let count_u16 = u16::try_from(streams).ok()?;
+
+    let cur = unwrap_unit_shape_and_widen(graph, index, v);
+    let cur_sh = graph.value_shape(cur);
+
+    // Check explicit broadcast into a parted grid (`[R, S*C]` or `[row_dims..., S, C]`).
+    if let Some((pid, _)) = index.producer_of(cur)
+        && let Op::Broadcast { dims } = &graph.node(pid).op
+        && parted_grid.matches_parted_grid(cur_sh, streams)
+    {
+        let raw_src = graph.node(pid).operands[0];
+        let src = unwrap_unit_shape_and_widen(graph, index, raw_src);
+        let src_sh = graph.value_shape(src);
+        if src_sh.dims.is_empty() || src_sh.dims.iter().all(|&d| d == 1) {
+            return Some((src, Index::SCALAR, vec![1]));
+        }
+        // Check broadcast directly into `[row_dims..., S, C]` (explicit stream & column axes).
+        if cur_sh.rank() >= 2
+            && cur_sh.dims[cur_sh.rank() - 1] == cols
+            && cur_sh.dims[cur_sh.rank() - 2] == s_u64
+        {
+            let row_rank = cur_sh.rank() - 2;
+            let s_axis = row_rank;
+            let c_axis = row_rank + 1;
+            let mut row_present = vec![false; row_rank];
+            let mut spans_s = false;
+            let mut spans_c = false;
+            let mut prev_dst: Option<usize> = None;
+            let mut ok = true;
+            for (src_axis, &dst_axis) in dims.iter().enumerate() {
+                let d = match src_sh.dims.get(src_axis).copied() {
+                    Some(d) => d,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                };
+                if d == 1 {
+                    continue;
+                }
+                if prev_dst.is_some_and(|prev| dst_axis <= prev) {
+                    ok = false;
+                    break;
+                }
+                prev_dst = Some(dst_axis);
+                if dst_axis == c_axis && d == cols {
+                    spans_c = true;
+                } else if dst_axis == s_axis && d == s_u64 {
+                    spans_s = true;
+                } else if dst_axis < row_rank && d == cur_sh.dims[dst_axis] {
+                    row_present[dst_axis] = true;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let all_non_unit_rows: Vec<usize> =
+                    (0..row_rank).filter(|&a| cur_sh.dims[a] > 1).collect();
+                let active_rows: Vec<usize> =
+                    (0..row_rank).filter(|&a| row_present[a] && cur_sh.dims[a] > 1).collect();
+                let row_axis = if active_rows.is_empty() {
+                    Some((Axis::Broadcast, None))
+                } else if active_rows == all_non_unit_rows {
+                    Some((Axis::EACH, Some(parted_grid.rows)))
+                } else {
+                    None
+                };
+                if let Some((r_ax, r_dim)) = row_axis {
+                    let col_mapping = match (spans_s, spans_c) {
+                        (false, false) => Some((Axis::Broadcast, None)),
+                        (false, true) => Some((Axis::EACH, Some(cols))),
+                        (true, false) => Some((
+                            if streams == 1 {
+                                Axis::Broadcast
+                            } else {
+                                Axis::Slot { at: s_u16, count: count_u16 }
+                            },
+                            if streams == 1 { None } else { Some(s_u64) },
+                        )),
+                        (true, true) => Some((
+                            if streams == 1 {
+                                Axis::EACH
+                            } else {
+                                Axis::Part { at: s_u16, count: count_u16 }
+                            },
+                            Some(parted_grid.cols),
+                        )),
+                    };
+                    if let Some((c_ax, c_dim)) = col_mapping {
+                        let abi_dims = match (r_dim, c_dim) {
+                            (None, None) => vec![1],
+                            (Some(r), None) => vec![r],
+                            (None, Some(c)) => vec![c],
+                            (Some(r), Some(c)) => vec![r, c],
+                        };
+                        return Some((
+                            src,
+                            Index { group: false, row: r_ax, col: c_ax },
+                            abi_dims,
+                        ));
+                    }
+                }
+            }
+        }
+        // Broadcast of `[R]` along all non-row axes into `[R, S*C]`.
+        if cur_sh.rank() == 2
+            && cur_sh.dims == [parted_grid.rows, parted_grid.cols]
+            && dims.as_slice() == [0]
+            && src_sh.dims.as_slice() == [parted_grid.rows]
+        {
+            return Some((src, Index::ROW, vec![parted_grid.rows]));
+        }
+    }
+
+    if cur_sh.dims.is_empty() || cur_sh.dims.iter().all(|&d| d == 1) {
+        return Some((cur, Index::SCALAR, vec![1]));
+    }
+    if parted_grid.matches_parted_grid(cur_sh, streams) {
+        let col_ax = if streams == 1 {
+            Axis::EACH
+        } else {
+            Axis::Part { at: s_u16, count: count_u16 }
+        };
+        return Some((
+            cur,
+            Index { group: false, row: Axis::EACH, col: col_ax },
+            vec![parted_grid.rows, parted_grid.cols],
+        ));
+    }
+    None
+}
+
+/// Compiles `nodes` (elementwise/reshape consumers over `parted_grid` `[R, S * C]`) into a
+/// `streams`-lane `hooks::Program` for `rime.mhc_collapsed_norm(backward=true)` where lane `s`
+/// carries stream `s` of `seed_val` and every output in `output_values` is emitted as `S`
+/// consecutive `Parted` program outputs.
+pub fn compile_parted_hook_subgraph(
+    graph: &Graph,
+    index: &GraphIndex,
+    parted_grid: &TileGrid,
+    streams: u32,
+    seed_val: ValueId,
+    nodes: &[NodeId],
+    output_values: &[ValueId],
+) -> Option<CompiledHook> {
+    if streams == 0 || output_values.is_empty() {
+        return None;
+    }
+    let streams_u8 = u8::try_from(streams).ok()?;
+    let mut builder = Builder::new(streams_u8);
+    let mut side_map: HashMap<(ValueId, Index), u8> = HashMap::new();
+    let mut sides: Vec<SlotShape> = Vec::new();
+    let mut envs: Vec<HashMap<ValueId, HookVal>> = Vec::with_capacity(streams as usize);
+
+    for s in 0..streams {
+        let mut env: HashMap<ValueId, HookVal> = HashMap::new();
+        let lane_hv = builder.lane(u8::try_from(s).ok()?).ok()?;
+        env.insert(seed_val, lane_hv);
+
+        let resolve_for_stream =
+            |builder: &mut Builder,
+             v: ValueId,
+             env: &mut HashMap<ValueId, HookVal>,
+             side_map: &mut HashMap<(ValueId, Index), u8>,
+             sides: &mut Vec<SlotShape>|
+             -> Option<HookVal> {
+                if let Some(&hv) = env.get(&v) {
+                    return Some(hv);
+                }
+                if let Some(c) = index.scalar_const(graph, v) {
+                    let bits = c.as_f32_bits()?;
+                    let hv = builder.constant_bits(bits).ok()?;
+                    env.insert(v, hv);
+                    return Some(hv);
+                }
+                let (src, side_idx, abi_dims) =
+                    resolve_parted_side_index(graph, index, v, parted_grid, streams, s)?;
+                let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
+                let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
+                    existing
+                } else {
+                    let id = builder.declare(hook_dt, side_idx).ok()?;
+                    side_map.insert((src, side_idx), id);
+                    sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
+                    id
+                };
+                let hv = builder.read(side_id).ok()?;
+                env.insert(v, hv);
+                Some(hv)
+            };
+
+        for &nid in nodes {
+            let node = graph.node(nid);
+            if node.results.len() != 1 {
+                return None;
+            }
+            let res = node.results[0];
+            let res_shape = graph.value_shape(res);
+            match &node.op {
+                Op::Reshape => {
+                    if !parted_grid.matches_parted_grid(res_shape, streams) {
+                        return None;
+                    }
+                    let a = resolve_for_stream(
+                        &mut builder,
+                        node.operands[0],
+                        &mut env,
+                        &mut side_map,
+                        &mut sides,
+                    )?;
+                    env.insert(res, a);
+                    continue;
+                }
+                Op::Broadcast { .. } => {
+                    let a = resolve_for_stream(&mut builder, res, &mut env, &mut side_map, &mut sides)?;
+                    env.insert(res, a);
+                    continue;
+                }
+                Op::Constant(c) => {
+                    let bits = c.as_f32_bits()?;
+                    let hv = builder.constant_bits(bits).ok()?;
+                    env.insert(res, hv);
+                    continue;
+                }
+                _ => {}
+            }
+            if !parted_grid.matches_parted_grid(res_shape, streams) {
+                return None;
+            }
+            let hv = emit_elementwise_op(
+                &mut builder,
+                graph,
+                node,
+                res_shape.dtype,
+                &mut |b, op_v| resolve_for_stream(b, op_v, &mut env, &mut side_map, &mut sides),
+            )?;
+            env.insert(res, hv);
+        }
+        envs.push(env);
+    }
+
+    let mut outputs = Vec::with_capacity(output_values.len());
+    for &out_v in output_values {
+        let out_shape = graph.value_shape(out_v);
+        let hdt = out_shape.dtype.to_hook_dtype()?;
+        for env in &envs {
+            let hv = *env.get(&out_v)?;
+            builder.output(hv, hdt).ok()?;
+        }
+        outputs.push(SlotShape::bound(
+            out_v,
+            out_shape.dtype,
+            vec![parted_grid.rows, parted_grid.cols],
+        ));
+    }
+
+    let program = builder.finish().ok()?;
+    Some(CompiledHook { program, sides, outputs })
+}
+
 /// Compiles `nodes` (in topological order, all elementwise/broadcast/reshape over `grid`) with
 /// `lane_seeds` mapped to `hooks::Builder::lane(0..N)` and `output_values` written as the hook's
 /// outputs (each with its own `Dtype`).
@@ -635,61 +1021,13 @@ pub fn compile_hook_subgraph(
             return None;
         }
 
-        let hv = match &node.op {
-            Op::Convert => {
-                let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let dst_dt = res_shape.dtype;
-                let src_dt = graph.value_shape(node.operands[0]).dtype;
-                if dst_dt == src_dt || dst_dt == Dtype::F32 {
-                    a
-                } else {
-                    let hdt = dst_dt.to_hook_dtype()?;
-                    if matches!(hdt, HookDtype::Bf16 | HookDtype::F16 | HookDtype::F8E4M3 | HookDtype::F8E5M2) {
-                        builder.round(hdt, a).ok()?
-                    } else {
-                        return None;
-                    }
-                }
-            }
-            Op::Unary(u) => {
-                let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let out = match u {
-                    UnaryOp::Not => builder.not(a).ok()?,
-                    _ => builder.unary(map_unary(*u)?, a).ok()?,
-                };
-                maybe_round_io(&mut builder, out, res_shape.dtype)?
-            }
-            Op::Binary(b) => {
-                let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let b_val = resolve_operand(node.operands[1], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let out = match b {
-                    BinaryOp::And => builder.logic(Logic::And, a, b_val).ok()?,
-                    BinaryOp::Or => builder.logic(Logic::Or, a, b_val).ok()?,
-                    _ => builder.binary(map_binary(*b)?, a, b_val).ok()?,
-                };
-                maybe_round_io(&mut builder, out, res_shape.dtype)?
-            }
-            Op::Compare(c) => {
-                let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let b_val = resolve_operand(node.operands[1], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                builder.compare(map_compare(*c), a, b_val).ok()?
-            }
-            Op::Select => {
-                let p = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let t = resolve_operand(node.operands[1], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let f = resolve_operand(node.operands[2], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                builder.select(p, t, f).ok()?
-            }
-            Op::Clamp => {
-                let lo = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let x = resolve_operand(node.operands[1], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let hi = resolve_operand(node.operands[2], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                let above = builder.binary(Binary::Max, x, lo).ok()?;
-                let clamped = builder.binary(Binary::Min, above, hi).ok()?;
-                maybe_round_io(&mut builder, clamped, res_shape.dtype)?
-            }
-            _ => return None,
-        };
+        let hv = emit_elementwise_op(
+            &mut builder,
+            graph,
+            node,
+            res_shape.dtype,
+            &mut |b, op_v| resolve_operand(op_v, b, &mut env, &mut side_map, &mut sides),
+        )?;
         env.insert(res, hv);
     }
 

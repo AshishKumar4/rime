@@ -631,7 +631,7 @@ fn order(program: &Program, grid: &Grid) -> Vec<usize> {
     };
     let main = program.main();
     main.params.iter().filter_map(|param| param.sharding.as_ref()).for_each(&mut add);
-    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+    for node in super::live(program).into_iter().flat_map(|body| &program.bodies[body].nodes) {
         match &node.op {
             Op::Constrain(sharding) => add(sharding),
             Op::Manual { inputs, outputs, .. } => inputs.iter().chain(outputs).for_each(&mut add),

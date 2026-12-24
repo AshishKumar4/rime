@@ -220,7 +220,9 @@ const SWIZZLE_NAMES: &[&str] = &["none", "b32", "32", "b64", "64", "b128", "128"
 const DECAY_NAMES: &[&str] = &["none", "per_head", "per_key_dim"];
 const MASK_NAMES: &[&str] = &["full", "causal", "sliding_window"];
 const CONV_ORDER_NAMES: &[&str] = &["qkv", "vqk", "kqv", "qvk", "kvq", "vkq"];
-const STAGED_READOUT_NAMES: &[&str] = &["after", "before", "apart"];
+/// The state a query reads: after its token's update, before it, or apart from its own write (a staged step's) or
+/// its group's (a chunk's, `ranks`).
+const READOUT_NAMES: &[&str] = &["after", "before", "apart"];
 const STEP_GATES_NAMES: &[&str] = &["given", "law", "rated"];
 const GEMM_SCALE_MODES: &[&str] = &[
     "none", "unscaled", "step_scales", "step_scales_1x128", "step128",
@@ -430,67 +432,9 @@ const REDUCTION_ATTRS: &[AttrSpec] = &[
     opt_u32("row_width_hint", 0),
 ];
 
-const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
-    req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
-    opt_str_none("delta_form", &["output", "products"]),
-    req_str("mask", MASK_NAMES),
-    opt_u32_inferred("window_size"),
-    req_f64("scale"),
-    opt_bool("softcap", false),
-    opt_f64_none("softcap_val"),
-    opt_u32("block_q", 0),
-    opt_u32("block_kv", 0),
-    opt_u32("head_dim", 0),
-    opt_u32("value_dim", 0),
-    opt_u32("stages", 0),
-    opt_u32("cluster_ctas", 1),
-    opt_bool("allow_nonportable_cluster", false),
-    opt_bool("uses_cta_group_2", false),
-    opt_u32("gqa_ratio", 0),
-    opt_str_none("swizzle", SWIZZLE_NAMES),
-    opt_str("layout", "bhsd", &["bhsd", "bshd"]),
-    opt_u32("heads", 0),
-    opt_bool("spans", false),
-    opt_u32("runs", 1),
-    opt_bool("ids", false),
-    opt_bool("bits", false),
-    opt_str_none("sinks", &["head", "query"]),
-    opt_str_none("initial", &["carried", "carried_values"]),
-    opt_str("values", "value", &["value", "key"]),
-    opt_bool("accurate", false),
-    opt_str("grads", "all", &["all", "dq"]),
-    opt_str_none("bias", &["key", "dense", "separable", "band"]),
-    opt_bool("bias_grads", false),
-    opt_f64_none("fill"),
-    opt_f64_none("dropout"),
-    opt_bool("drop_queries", false),
-    opt_bool("drop_keys", false),
-    opt_bool("query_scales", false),
-    opt_bool("key_scales", false),
-    opt_f64_none("rounds"),
-    // The edges (`stage4_families::parse_attention_edges`): the output's gate, the queries' prologue, the pullback of
-    // their rotations, and a deterministic backward.
-    opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
-    opt_f64_none("output_scale"),
-    opt_bool("keeps_ungated", false),
-    opt_bool("query_norm", false),
-    opt_f64_none("query_norm_eps"),
-    opt_bool("key_norm", false),
-    opt_str_none("rope", &["half", "interleaved"]),
-    opt_str_none("rope_span", &["leading", "trailing"]),
-    opt_u32("rotary_dim", 0),
-    opt_bool_inferred("query_rope"),
-    opt_bool_inferred("key_rope"),
-    opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
-    opt_bool("keeps_prologued", false),
-    opt_bool("deterministic", false),
-    opt_bool("uses_pdl", false),
-];
-
-/// The attributes of a decode on the prefill forward (`stage4_families::decode_on_forward`) or the vector kernels: the
-/// cache (its pages, rows the batch rows choose, values in the keys, codes), the surface `rime.attention` takes, and the
-/// split call's own after them.
-macro_rules! decode_attrs {
+/// Shared attention attributes carried by `rime.attention` prefill/backward and both decode calls,
+/// extended with each call's own deltas.
+macro_rules! attention_attrs {
     ($($own:expr),* $(,)?) => {
         &[
             req_str("mask", MASK_NAMES),
@@ -498,15 +442,7 @@ macro_rules! decode_attrs {
             req_f64("scale"),
             opt_bool("softcap", false),
             opt_f64_none("softcap_val"),
-            opt_u32("page_size", 0),
-            opt_bool("kv_head_major_pages", false),
-            opt_bool("sources", false),
-            opt_bool("has_sinks", false),
-            opt_u32("requested_block_kv", 0),
             opt_u32("value_dim", 0),
-            opt_str("values", "value", &["value", "key"]),
-            opt_str_none("codes", &["s8", "e4m3", "e5m2"]),
-            opt_str_none("kv_scales", &["token", "block32"]),
             opt_str("layout", "bhsd", &["bhsd", "bshd"]),
             opt_u32("heads", 0),
             opt_bool("spans", false),
@@ -515,6 +451,8 @@ macro_rules! decode_attrs {
             opt_bool("bits", false),
             opt_str_none("sinks", &["head", "query"]),
             opt_str_none("initial", &["carried", "carried_values"]),
+            opt_str("values", "value", &["value", "key"]),
+            opt_bool("accurate", false),
             opt_str("grads", "all", &["all", "dq"]),
             opt_str_none("bias", &["key", "dense", "separable", "band"]),
             opt_bool("bias_grads", false),
@@ -541,10 +479,41 @@ macro_rules! decode_attrs {
             opt_str_none("prologue_order", &["norm_rope", "rope_norm"]),
             opt_bool("keeps_prologued", false),
             opt_bool("deterministic", false),
-            opt_bool("accurate", false),
             opt_bool("uses_pdl", false),
             $($own,)*
         ]
+    };
+}
+
+const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = attention_attrs!(
+    req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
+    opt_str_none("delta_form", &["output", "products"]),
+    opt_u32("block_q", 0),
+    opt_u32("block_kv", 0),
+    opt_u32("head_dim", 0),
+    opt_u32("stages", 0),
+    opt_u32("cluster_ctas", 1),
+    opt_bool("allow_nonportable_cluster", false),
+    opt_bool("uses_cta_group_2", false),
+    opt_u32("gqa_ratio", 0),
+    opt_str_none("swizzle", SWIZZLE_NAMES),
+);
+
+/// The attributes of a decode on the prefill forward (`stage4_families::decode_on_forward`) or the vector kernels: the
+/// cache (its pages, rows the batch rows choose, values in the keys, codes), the surface `rime.attention` takes, and the
+/// split call's own after them.
+macro_rules! decode_attrs {
+    ($($own:expr),* $(,)?) => {
+        attention_attrs!(
+            opt_u32("page_size", 0),
+            opt_bool("kv_head_major_pages", false),
+            opt_bool("sources", false),
+            opt_bool("has_sinks", false),
+            opt_u32("requested_block_kv", 0),
+            opt_str_none("codes", &["s8", "e4m3", "e5m2"]),
+            opt_str_none("kv_scales", &["token", "block32"]),
+            $($own,)*
+        )
     };
 }
 
@@ -577,101 +546,49 @@ const QSA_ATTENTION_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-const GEMM_DENSE_ATTRS: &[AttrSpec] = &[
-    opt_str_none("hook", &[]),
-    opt_str_none("prologue_a", &[]),
-    opt_str_none("prologue_b", &[]),
-    opt_str_none("prologue_a_packing", &[]),
-    opt_str_none("prologue_b_packing", &[]),
-    opt_bool("first", false),
-    opt_bool("scatter", false),
-    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
-    opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
-    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
-    opt_str("epilogue", "plain", GEMM_EPILOGUES),
-    opt_str("gather_mode", "none", GEMM_GATHER_MODES),
-    opt_bool_inferred("accumulate"),
-    opt_bool("tiled_scales", false),
-    opt_bool("persistent", true),
-    opt_bool("uses_clc", false),
-    opt_u32("requested_tile_m", 0),
-    opt_u32("requested_tile_n", 0),
-    opt_u32("requested_tile_k", 0),
-    opt_u32("requested_stages", 0),
-    opt_u32("requested_splits", 0),
-    opt_str("b_layout", "nk", &["nk", "kn"]),
-    opt_bool("has_a_tensor_scale", false),
-    opt_bool("has_b_tensor_scale", false),
-    opt_bool("has_b_column_scales", false),
-    opt_bool("has_out_tensor_scale_buf", false),
-    opt_f64_none("out_tensor_scale"),
-    opt_bool("round_pre_act", false),
-    opt_bool("accurate", false),
-    opt_bool("uses_pdl", false),
-];
+/// Shared GEMM attributes across dense, grouped GMM, and grouped TGMM calls, extended with per-form deltas.
+macro_rules! gemm_attrs {
+    ($($own:expr),* $(,)?) => {
+        &[
+            opt_str_none("hook", &[]),
+            opt_str_none("prologue_a", &[]),
+            opt_str_none("prologue_b", &[]),
+            opt_str_none("prologue_a_packing", &[]),
+            opt_str_none("prologue_b_packing", &[]),
+            opt_bool("first", false),
+            opt_bool("scatter", false),
+            opt_str("scale_mode", "none", GEMM_SCALE_MODES),
+            opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
+            opt_str_none("output_dtype", GEMM_OUT_DTYPES),
+            opt_str("epilogue", "plain", GEMM_EPILOGUES),
+            opt_str("gather_mode", "none", GEMM_GATHER_MODES),
+            opt_bool_inferred("accumulate"),
+            opt_bool("tiled_scales", false),
+            opt_bool("persistent", true),
+            opt_bool("uses_clc", false),
+            opt_u32("requested_tile_m", 0),
+            opt_u32("requested_tile_n", 0),
+            opt_u32("requested_tile_k", 0),
+            opt_u32("requested_stages", 0),
+            opt_str("b_layout", "nk", &["nk", "kn"]),
+            opt_bool("has_a_tensor_scale", false),
+            opt_bool("has_b_tensor_scale", false),
+            opt_bool("has_b_column_scales", false),
+            opt_bool("has_out_tensor_scale_buf", false),
+            opt_bool("round_pre_act", false),
+            opt_bool("accurate", false),
+            opt_bool("uses_pdl", false),
+            $($own,)*
+        ]
+    };
+}
 
-const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = &[
-    opt_str_none("hook", &[]),
-    opt_str_none("prologue_a", &[]),
-    opt_str_none("prologue_b", &[]),
-    opt_str_none("prologue_a_packing", &[]),
-    opt_str_none("prologue_b_packing", &[]),
-    opt_bool("first", false),
-    opt_bool("scatter", false),
-    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
-    opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
-    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
-    opt_str("epilogue", "plain", GEMM_EPILOGUES),
-    opt_str("gather_mode", "none", GEMM_GATHER_MODES),
-    opt_bool_inferred("accumulate"),
-    opt_bool("tiled_scales", false),
-    opt_bool("persistent", true),
-    opt_bool("uses_clc", false),
-    opt_u32("requested_tile_m", 0),
-    opt_u32("requested_tile_n", 0),
-    opt_u32("requested_tile_k", 0),
-    opt_u32("requested_stages", 0),
-    opt_str("b_layout", "nk", &["nk", "kn"]),
-    opt_bool("has_a_tensor_scale", false),
-    opt_bool("has_b_tensor_scale", false),
-    opt_bool("has_b_column_scales", false),
-    opt_bool("has_out_tensor_scale_buf", false),
-    opt_bool("round_pre_act", false),
-    opt_bool("accurate", false),
-    opt_bool("uses_pdl", false),
-];
+const GEMM_DENSE_ATTRS: &[AttrSpec] =
+    gemm_attrs!(opt_u32("requested_splits", 0), opt_f64_none("out_tensor_scale"));
 
-const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = &[
-    opt_str_none("hook", &[]),
-    opt_str_none("prologue_a", &[]),
-    opt_str_none("prologue_b", &[]),
-    opt_str_none("prologue_a_packing", &[]),
-    opt_str_none("prologue_b_packing", &[]),
-    opt_bool("first", false),
-    opt_bool("scatter", false),
-    opt_str("scale_mode", "none", GEMM_SCALE_MODES),
-    opt_str_none("input_dtype", &["nvfp4", "mxfp4"]),
-    opt_str_none("output_dtype", GEMM_OUT_DTYPES),
-    opt_str("epilogue", "plain", GEMM_EPILOGUES),
-    opt_str("gather_mode", "none", GEMM_GATHER_MODES),
-    opt_bool_inferred("accumulate"),
-    opt_bool("tiled_scales", false),
-    opt_bool("persistent", true),
-    opt_bool("uses_clc", false),
-    opt_u32("requested_tile_m", 0),
-    opt_u32("requested_tile_n", 0),
-    opt_u32("requested_tile_k", 0),
-    opt_u32("requested_stages", 0),
-    opt_u32("requested_splits", 0),
-    opt_str("b_layout", "nk", &["nk", "kn"]),
-    opt_bool("has_a_tensor_scale", false),
-    opt_bool("has_b_tensor_scale", false),
-    opt_bool("has_b_column_scales", false),
-    opt_bool("has_out_tensor_scale_buf", false),
-    opt_bool("round_pre_act", false),
-    opt_bool("accurate", false),
-    opt_bool("uses_pdl", false),
-];
+const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!();
+
+const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_u32("requested_splits", 0));
 
 const SPLITK_GEMV_ATTRS: &[AttrSpec] = &[
     opt_str_none("prologue_b", &[]),
@@ -799,7 +716,7 @@ const RECURRENCE_STEP_STAGED_ATTRS: &[AttrSpec] = &[
     opt_bool("has_write_gate", false),
     opt_bool("has_own", false),
     opt_bool("norm_rounded", false),
-    opt_str("readout", "after", STAGED_READOUT_NAMES),
+    opt_str("readout", "after", READOUT_NAMES),
     opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
     opt_str("conv_order", "vqk", CONV_ORDER_NAMES),
     opt_u32("key_heads", 0),
@@ -828,7 +745,8 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// The states' gradient's walk's attributes: the decay and rule, the final state's gradient, the chunk size and value
 /// block a caller asks for, a packed row's chunk table and a forked call's table of memories (`slots_given`,
 /// `slots_held`: its forks table after the chunk table, its given memories' gradient in the entering state's place
-/// and its held ones' after its results).
+/// and its held ones' after its results) and its documents' entry writes' gradients (`slots_entries`, after the
+/// held ones').
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -838,30 +756,39 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
+    opt_u32("slots_entries", 0),
+    opt_str("readout", "after", READOUT_NAMES),
+    opt_u32("ranks", 1),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
-/// The delta rule's chunked forward launches' and its WY form's backward's attributes: the decay, the states
-/// launch's entering and final states, the chunk size and value block a caller asks for, and a packed row's chunk
-/// table (`has_chunks`, the launch's last operand).
-const RECURRENCE_CHUNK_FWD_ATTRS: &[AttrSpec] = &[
+/// The output launch's attributes: the decay, the chunk size and value block a caller asks for, a packed row's chunk
+/// table (`has_chunks`, the launch's last operand) and the state its queries read (`readout`, apart from each group
+/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`).
+const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
     opt_bool("has_chunks", false),
+    opt_str("readout", "after", READOUT_NAMES),
+    opt_u32("ranks", 1),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
-/// The states' launch's attributes: the chunked forward's and a forked call's table of memories (`slots_given`,
-/// `slots_held`: its given memories in the entering state's place, its forks table after the chunk table and its held
-/// memories after its results).
+/// The states' launch's attributes: the chunked forward's, the rule (`delta_rule`: the delta rule's `W` and `V_new`,
+/// the linear rule's values as they come, its write gate scaling its decayed keys where `has_write_gate`) and a forked
+/// call's table of memories (`slots_given`, `slots_held`: its given memories in the entering state's place, its forks
+/// table after the chunk table and its held memories after its results) and its documents' entry writes
+/// (`slots_entries`, an operand after the forks table).
 const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
+    opt_bool("delta_rule", true),
+    opt_bool("has_write_gate", false),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
     opt_u32("requested_chunk_size", 0),
@@ -869,6 +796,7 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
+    opt_u32("slots_entries", 0),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -893,6 +821,8 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
     opt_bool("has_chunks", false),
+    opt_str("readout", "after", READOUT_NAMES),
+    opt_u32("ranks", 1),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1593,7 +1523,13 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
         ],
-        results: &[req_slot("dh_chunks"), req_slot("dh0"), req_slot("dv_new"), opt_slot("dheld", "slots_held > 0")],
+        results: &[
+            req_slot("dh_chunks"),
+            req_slot("dh0"),
+            req_slot("dv_new"),
+            opt_slot("dheld", "slots_held > 0"),
+            opt_slot("dentries", "slots_entries > 0"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
@@ -1640,16 +1576,18 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         attrs: RECURRENCE_CHUNK_H_ATTRS,
         operands: &[
             req_slot("k"),
-            req_slot("w"),
+            opt_slot("w", "delta_rule"),
             req_slot("u"),
+            opt_slot("beta", "has_write_gate"),
             opt_slot("decay", "decay != none"),
             opt_slot("h0", "has_state_in"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
+            opt_slot("entries", "slots_entries > 0"),
         ],
         results: &[
             req_slot("h_chunks"),
-            req_slot("v_new"),
+            opt_slot("v_new", "delta_rule"),
             opt_slot("h_final", "has_state_out"),
             opt_slot("held", "slots_held > 0"),
         ],
@@ -1658,7 +1596,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_O,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        attrs: RECURRENCE_CHUNK_O_ATTRS,
         operands: &[
             req_slot("q"),
             req_slot("k"),
