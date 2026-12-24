@@ -468,12 +468,22 @@ fn try_fuse_matmul(
         replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
 
         // Verify CM02 cost gate strictly over ACTUALLY REMOVED nodes (never crediting kept shared
-        // prologue nodes, and accounting for replayed shared prologue side traffic).
+        // prologue nodes, accounting for eliminated standalone kernel launches and standalone
+        // epilogue output writes vs replayed shared prologue side traffic).
         let mut saved_seconds = 0.0;
         if options.use_cost_gate && (ca.is_some() || cb.is_some() || ce.is_some()) {
             let mut eliminated_bytes = 0u64;
-            if ce.is_some() && !index.escapes(mm.out_val, &replaced_set) {
-                eliminated_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
+            let mut extra_unfused_bytes = 0u64;
+            if ce.is_some() {
+                if !index.escapes(mm.out_val, &replaced_set) {
+                    // Unfused epilogue reads `mm.out_val` and writes `primary_out_val`, while
+                    // `bare_s` already charged writing `mm.out_val` and `fused_s` charges writing
+                    // `primary_out_val`.
+                    extra_unfused_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0)
+                        + graph.value_shape(primary_out_val).byte_size().unwrap_or(0);
+                } else {
+                    extra_unfused_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
+                }
             }
             for &nid in &replaced_nodes {
                 if nid == dot_id {
@@ -485,8 +495,9 @@ fn try_fuse_matmul(
                     }
                 }
             }
-            // Account for extra traffic when a kept shared prologue is replayed inside the GEMM
-            // (reading `root_val` + its side buffers in addition to the surviving standalone op).
+            // Count eliminated standalone kernel launches: 1 for an absorbed epilogue, plus 1 for
+            // each prologue whose nodes are all removed (0 if any prologue node had to be kept).
+            let mut eliminated_kernels: usize = usize::from(ce.is_some());
             let mut replayed_bytes = 0u64;
             for pro in [ca, cb].into_iter().flatten() {
                 let any_kept = pro.all_nodes.iter().any(|n| keep.contains(n));
@@ -497,11 +508,16 @@ fn try_fuse_matmul(
                             replayed_bytes += graph.value_shape(sv).byte_size().unwrap_or(0);
                         }
                     }
+                } else {
+                    eliminated_kernels += 1;
                 }
             }
             let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
-            let mem_delta_s =
-                (2.0 * eliminated_bytes as f64 - replayed_bytes as f64) / bw_bytes_per_s;
+            let launch_s = crate::kernel_launch_seconds(target);
+            let unfused_extra_s = (eliminated_kernels as f64) * launch_s
+                + (2.0 * eliminated_bytes as f64 + extra_unfused_bytes as f64
+                    - replayed_bytes as f64)
+                    / bw_bytes_per_s;
 
             let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
                 .unwrap_or(GemmOutputDType::Bf16);
@@ -514,7 +530,7 @@ fn try_fuse_matmul(
                     let bare_lp = bare_planned.launch_plan.as_ref()?;
                     let fused_s = gemm_plan_seconds(&req, fused_lp, &target).ok()??;
                     let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
-                    Some((bare_s + mem_delta_s) - fused_s)
+                    Some((bare_s + unfused_extra_s) - fused_s)
                 });
             let Some(quoted_saved) = quoted else {
                 continue;

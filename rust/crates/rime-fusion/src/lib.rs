@@ -34,6 +34,19 @@ pub(crate) fn dram_bytes_per_sec(facts: NvidiaTargetFacts) -> f64 {
         .unwrap_or(1.5e12)
 }
 
+/// Returns the catalog per-kernel launch/step overhead (seconds) for `facts.target_sm`.
+pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
+    target_for_sm(facts.target_sm)
+        .ok()
+        .and_then(|spec| {
+            spec.launch_seconds()
+                .or_else(|| spec.kernel_step_seconds())
+                .or_else(|| spec.step_seconds())
+        })
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .unwrap_or(0.0)
+}
+
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
 #[derive(Debug, Clone)]
 pub struct RewriteOptions {
