@@ -761,7 +761,9 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).
 ///
 /// Uses `%r_bcol_u` as the N-coordinate scratch register and leaves `k_reg` unmodified so callers
-/// can run A's K-atom TMA loop immediately afterward.
+/// can run A's K-atom TMA loop immediately afterward. A gated pair's values are read from `up_map` at
+/// `up_cols` columns past the gates' (the same B's `ldo`, or none of the values' own map where B lies in
+/// two parts).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_tma_kn_b_atoms(
     body: &mut Vec<String>,
@@ -774,7 +776,7 @@ pub fn emit_tma_kn_b_atoms(
     n_reg: &str,
     k_reg: &str,
     g_reg: Option<&str>,
-    ldo_reg: &str,
+    (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
 ) {
@@ -791,10 +793,11 @@ pub fn emit_tma_kn_b_atoms(
     let segments = if is_gated { 2u32 } else { 1u32 };
 
     for seg in 0..segments {
+        let map = if seg == 0 { tmap_reg } else { up_map };
         if seg == 0 {
             body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
         } else {
-            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {ldo_reg};"));
+            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
         }
         for atom in 0..b_seg_atoms {
             if atom > 0 {
@@ -808,11 +811,11 @@ pub fn emit_tma_kn_b_atoms(
             };
             if let Some(g) = g_reg {
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{%r_bcol_u, {k_reg}, {g}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}, {g}}}], [{bar_reg}];"
                 ));
             } else {
                 body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{%r_bcol_u, {k_reg}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}}}], [{bar_reg}];"
                 ));
             }
         }
@@ -1028,20 +1031,29 @@ pub enum TileRowSource<'a> {
     /// SwiGLU concatenated-halves B layout (`B[0..ldo]` = gate, `B[ldo..2*ldo]` = up) split into
     /// two warp halves (`warp_n = tile_rows / 2`, `warp_half = warp_n / 2`):
     /// within each warp half `w ∈ {0, 1}`, rows `0..warp_half` read `gate[base_out_col + w*warp_half + r]`
-    /// and rows `warp_half..warp_n` read `up[ldo + base_out_col + w*warp_half + r]`.
+    /// and rows `warp_half..warp_n` read `up[ldo + base_out_col + w*warp_half + r]`; or, where the values lie
+    /// in a buffer of their own (`up`, the 64-bit register with its address: B in two parts), the gates'
+    /// own rows `base_out_col + w*warp_half + r` of it.
     SwigluHalves {
         base_out_col: &'a str,
         ldo: &'a str,
+        up: Option<&'a str>,
         warp_n: u32,
     },
 }
 
+/// Puts in `lr_reg` the row of the operand that tile row `lr_reg` is (`row_src`), and whether there is one
+/// (and `%p_k_in` holds) in `%p_r_in`; where the caller reads the row from the operand at `base`, returns the
+/// 64-bit register holding the address of row 0 of the buffer that row lies in: `base`, or `%rd_ep_ptr` set
+/// to a gated pair's values' own buffer where the row is a value's there (`TileRowSource::SwigluHalves::up`),
+/// which the caller reads the row from before it writes `%rd_ep_ptr` again.
 pub(crate) fn emit_resolve_tile_row(
     body: &mut Vec<String>,
     row_src: TileRowSource<'_>,
     lr_reg: &str,
     pfx_lbl: &str,
-) {
+    base: Option<&str>,
+) -> Option<String> {
     match row_src {
         TileRowSource::Direct { base_row, row_lim } => {
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
@@ -1073,6 +1085,7 @@ pub(crate) fn emit_resolve_tile_row(
         TileRowSource::SwigluHalves {
             base_out_col,
             ldo,
+            up,
             warp_n,
         } => {
             let warp_half = warp_n / 2;
@@ -1088,13 +1101,29 @@ pub(crate) fn emit_resolve_tile_row(
                 "mad.lo.u32 {lr_reg}, %r_src_row, {warp_half}, {lr_reg};"
             ));
             body.push(format!("add.u32 {lr_reg}, {base_out_col}, {lr_reg};"));
-            body.push(format!("add.u32 %r_remk, {lr_reg}, {ldo};"));
-            body.push(format!("selp.u32 %r_src_row, %r_remk, {lr_reg}, %p_r_in;"));
+            // A value's row: `ldo` rows on in the same B, or the gate's own in the values' buffer, its row
+            // base `%rd_ep_ptr` (`up`).
+            let row_base = match (up, base) {
+                (Some(up), base) => {
+                    if let Some(base) = base {
+                        body.push(format!("selp.b64 %rd_ep_ptr, {up}, {base}, %p_r_in;"));
+                    }
+                    body.push(format!("mov.u32 %r_src_row, {lr_reg};"));
+                    base.map(|_| "%rd_ep_ptr".to_string())
+                }
+                (None, base) => {
+                    body.push(format!("add.u32 %r_remk, {lr_reg}, {ldo};"));
+                    body.push(format!("selp.u32 %r_src_row, %r_remk, {lr_reg}, %p_r_in;"));
+                    base.map(str::to_string)
+                }
+            };
             body.push(format!("setp.lt.u32 %p_r_in, {lr_reg}, {ldo};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
+            return row_base;
         }
     }
+    base.map(str::to_string)
 }
 
 /// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
@@ -1132,6 +1161,11 @@ pub fn emit_stage_rowmajor_tile_to_smem(
 
     body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
     body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
+    // A gated pair's values in their own buffer are read 16 bytes at a time only where it too is aligned.
+    if let TileRowSource::SwigluHalves { up: Some(up), .. } = row_src {
+        body.push(format!("cvt.u32.u64 %r_lr, {up};"));
+        body.push("or.b32 %r_remk, %r_remk, %r_lr;".into());
+    }
     body.push("and.b32 %r_remk, %r_remk, 15;".into());
     body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
     body.push(format!("@%p_v bra L_SCAL_{tag};"));
@@ -1172,7 +1206,8 @@ pub fn emit_stage_rowmajor_tile_to_smem(
             }
             body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
             body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_{path}R_{tag}_{v}"));
+            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_{path}R_{tag}_{v}"), Some(gptr))
+                .unwrap_or_default();
             if !core_matrix_layout {
                 if smem_off == 0 {
                     body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
@@ -1185,9 +1220,9 @@ pub fn emit_stage_rowmajor_tile_to_smem(
             body.push("min.u32 %r_remk, %r_remk, 16;".into());
             body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
             body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+            body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {row_base};"));
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-            body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+            body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
             if whole {
                 body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
             } else {
@@ -1262,17 +1297,18 @@ pub fn emit_stage_kn_b_tile_to_smem(
     }
     body.push(format!("add.u32 %r_lc, %r_lc, {k_start_reg};"));
     body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_reg};"));
-    emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_KNR_{tag}"));
+    let row_base =
+        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_KNR_{tag}"), Some(gptr)).unwrap_or_default();
     body.push("mov.u32 %r_cvt, 0;".into());
     body.push("mov.u16 %uh0, 0;".into());
     body.push(format!("@!%p_r_in bra L_KNS_{tag};"));
     body.push(format!("mul.wide.u32 %rd_ep_off, %r_lc, {n_reg};"));
-    body.push("cvt.u64.u32 %rd_ep_ptr, %r_lr;".into());
-    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
     if elem_shift > 0 {
         body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
     }
-    body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+    body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {row_base};"));
+    body.push(format!("mul.wide.u32 %rd_ep_ptr, %r_lr, {elem_bytes};"));
+    body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
     match elem_bytes {
         4 => body.push("ld.global.u32 %r_cvt, [%rd_ep_ptr];".into()),
         2 => body.push("ld.global.u16 %uh0, [%rd_ep_ptr];".into()),

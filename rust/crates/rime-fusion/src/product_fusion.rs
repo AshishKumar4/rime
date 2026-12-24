@@ -225,6 +225,7 @@ fn try_fuse_matmul(
             target_sm: target.target_sm,
             req,
             b_kn: mm.b_kn,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,

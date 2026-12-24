@@ -2066,6 +2066,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         target_sm: sm,
         req,
         b_kn,
+        b_parts: 1,
         epilogue_scales: GemmEpilogueScales {
             has_a_tensor_scale,
             has_b_tensor_scale,
@@ -2159,6 +2160,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn,
+        b_parts: 1,
         epilogue_scales: GemmEpilogueScales {
             has_a_tensor_scale,
             has_b_tensor_scale,
@@ -2247,6 +2249,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
             target_sm: sm,
             req,
             b_kn: false,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales {
                 has_a_tensor_scale,
                 has_b_tensor_scale,

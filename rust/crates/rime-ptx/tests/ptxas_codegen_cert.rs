@@ -1823,7 +1823,8 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         };
         let dense = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
         req: base_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_dense_persist_bias_res",
@@ -2683,6 +2684,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     target_sm: sm,
                     req,
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,

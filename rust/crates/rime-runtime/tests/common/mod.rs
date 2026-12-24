@@ -87,6 +87,7 @@ pub fn gemm_of(target_sm: TargetSm, req: GemmPlanRequest) -> GeneratedKernel {
         target_sm,
         req,
         b_kn: false,
+        b_parts: 1,
         epilogue_scales: GemmEpilogueScales::default(),
         input_tiled_scales: false,
         round_pre_act: false,

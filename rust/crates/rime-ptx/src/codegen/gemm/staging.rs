@@ -141,7 +141,8 @@ fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
         PtxRegDecl::bank(PtxType::U32, "%r_sg_no", 256 / FETCH_LANES),
         PtxRegDecl::bank(PtxType::B32, "%r_sg_w", 5),
         PtxRegDecl::bank(PtxType::B32, "%r_sg_o", 4),
-        PtxRegDecl::named(PtxType::U64, &["%rd_sg_at", "%rd_sg_off"]),
+        // A fetched row's address, its offset, and its buffer's row 0 (`StagedRows::row_base`).
+        PtxRegDecl::named(PtxType::U64, &["%rd_sg_at", "%rd_sg_off", "%rd_sg_row"]),
         // The operands of a kernel that runs one tile: a product's two, or one A and three B.
         PtxRegDecl::bank(PtxType::U64, "%rd_sg_base", 4),
     ]);
@@ -203,6 +204,16 @@ pub(crate) fn at(register: &str, offset: u32) -> String {
 }
 
 impl StagedRows<'_> {
+    /// The 64-bit register holding the address of row 0 of the buffer a fetched row lies in (`emit_which_row`
+    /// sets it): the operand's, or a gated pair's values' own buffer where the row is a value's there
+    /// (`TileRowSource::SwigluHalves::up`).
+    fn row_base(&self) -> &str {
+        match self.from.rows {
+            TileRowSource::SwigluHalves { up: Some(_), .. } => "%rd_sg_row",
+            _ => self.from.base,
+        }
+    }
+
     /// Offset in the stage of the notes: for each row, the byte of its first piece where it starts.
     const fn notes(&self) -> u32 {
         self.raw + self.rows * raw_row_bytes(self.row_bytes)
@@ -239,8 +250,9 @@ impl StagedRows<'_> {
                 body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
                 body.push(format!("mov.u32 %r_sg_src, %r_sg_no{i};"));
             }
-            TileRowSource::SwigluHalves { base_out_col, ldo, warp_n } => {
-                // Each `warp_n` rows are `warp_n / 2` gates, then the values they multiply, `ldo` rows on.
+            TileRowSource::SwigluHalves { base_out_col, ldo, up, warp_n } => {
+                // Each `warp_n` rows are `warp_n / 2` gates, then the values they multiply: `ldo` rows on, or
+                // the gates' own rows of the values' buffer (`up`), which the row is read from (`row_base`).
                 let half = warp_n / 2;
                 body.push(format!("div.u32 %r_sg_tmp, %r_sg_row, {warp_n};"));
                 body.push(format!("rem.u32 %r_sg_src, %r_sg_row, {warp_n};"));
@@ -250,8 +262,13 @@ impl StagedRows<'_> {
                 body.push(format!("mad.lo.u32 %r_sg_src, %r_sg_tmp, {half}, %r_sg_src;"));
                 body.push(format!("add.u32 %r_sg_src, %r_sg_src, {base_out_col};"));
                 body.push(format!("setp.lt.u32 %p_sg_in, %r_sg_src, {ldo};"));
-                body.push(format!("add.u32 %r_sg_left, %r_sg_src, {ldo};"));
-                body.push("selp.u32 %r_sg_src, %r_sg_left, %r_sg_src, %p_sg_ok;".into());
+                match up {
+                    Some(up) => body.push(format!("selp.b64 %rd_sg_row, {up}, {}, %p_sg_ok;", self.from.base)),
+                    None => {
+                        body.push(format!("add.u32 %r_sg_left, %r_sg_src, {ldo};"));
+                        body.push("selp.u32 %r_sg_src, %r_sg_left, %r_sg_src, %p_sg_ok;".into());
+                    }
+                }
             }
         }
         body.push("selp.u32 %r_sg_src, %r_sg_src, 0, %p_sg_in;".into());
@@ -277,7 +294,7 @@ impl StagedRows<'_> {
             body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
             body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
             body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
-            body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.from.base));
+            body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
             body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
             body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
             body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
@@ -322,7 +339,7 @@ impl StagedRows<'_> {
     /// byte `%r_sg_start`, and what there is of it ends at `%r_sg_n`.
     fn emit_first_piece(&self, body: &mut Vec<String>, i: u32, copy: &str) {
         let tag = self.tag;
-        body.push(format!("setp.lt.u64 %p_sg_ok, %rd_sg_at, {};", self.from.base));
+        body.push(format!("setp.lt.u64 %p_sg_ok, %rd_sg_at, {};", self.row_base()));
         body.push(format!("@!%p_sg_ok {copy}"));
         body.push(format!("@!%p_sg_ok bra L_PIECE_{tag}_{i};"));
         for word in 0..4 {
@@ -1135,7 +1152,7 @@ pub(crate) fn emit_read_fragment(
             body.push(format!("add.u32 %r_fr_raw{j}, %r_fr_raw{j}, {};", tile.raw));
         }
         body.push("setp.eq.u32 %p_k_in, %r_lr, %r_lr;".into());
-        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_FR_{tag}_{j}"));
+        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_FR_{tag}_{j}"), None);
         body.push(format!("mov.u32 %r_fr_row{j}, %r_lr;"));
         body.push(format!("selp.u32 %r_fr_in{j}, 1, 0, %p_r_in;"));
     }
@@ -1502,7 +1519,7 @@ impl<'a> Staging<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_n_minor(
         &mut self,
-        base: &'a str,
+        (base, up): (&'a str, Option<&'a str>),
         columns: u32,
         gated: bool,
         at: u32,
@@ -1517,6 +1534,11 @@ impl<'a> Staging<'a> {
         };
         let width = columns / halves.len() as u32;
         for (i, &(first, tag)) in halves.iter().enumerate() {
+            // A gated pair's values from their own buffer (`up`) at the gates' own columns, else `half` on in B.
+            let (base, first) = match up.filter(|_| i == 1) {
+                Some(up) => (up, "%r_sg_nfirst"),
+                None => (base, first),
+            };
             let rows = TileRowSource::Direct { base_row: "%r_sg_krow", row_lim: self.k };
             let from = GlobalRows { base, stride: "%r_sg_nstride", first, rows };
             let (at, settle) = if let Some(swizzle) = n_minor {
@@ -1839,7 +1861,7 @@ mod tests {
             m_src: "%r_M",
         };
         // The gate is rows 0..45 and the values 45..90.
-        let halves = TileRowSource::SwigluHalves { base_out_col: "%r_first", ldo: "45", warp_n: 32 };
+        let halves = TileRowSource::SwigluHalves { base_out_col: "%r_first", ldo: "45", up: None, warp_n: 32 };
         let row_of = |source: usize, row: u32| -> Option<u32> {
             let row = match source {
                 0 => (32 + row < M).then_some(32 + row),
@@ -2125,7 +2147,7 @@ mod tests {
                 let at = AT;
                 let size = at + columns * tile_k * elem;
                 let mut staging = Staging::new(dtype, tile_k, "%r_K", Some("%r_N"), 1, false, size);
-                staging.add_n_minor("%rd_op", columns, gated, at, n_minor, k_minor, None);
+                staging.add_n_minor(("%rd_op", None), columns, gated, at, n_minor, k_minor, None);
                 let got = stage(&staging, step, half, size, &bytes, &[0]);
                 for column in 0..columns {
                     for k in 0..tile_k {
@@ -2227,6 +2249,7 @@ mod tests {
                             target_sm,
                             req,
                             b_kn,
+                            b_parts: 1,
                             epilogue_scales,
                             input_tiled_scales: false,
                             round_pre_act: false,
@@ -2236,6 +2259,7 @@ mod tests {
                             target_sm,
                             req,
                             b_kn,
+                            b_parts: 1,
                             epilogue_scales,
                             input_tiled_scales: false,
                             round_pre_act: false,

@@ -282,6 +282,9 @@ pub struct Stage4GemmPlan {
     /// `store_logits` attribute.
     pub store_logits: bool,
     pub b_kn: bool,
+    /// The buffers B lies in side by side (`Stage4GemmSpec::b_parts`), its composite's `b_parts` attribute: its
+    /// operands B's parts in order, after A.
+    pub b_parts: u8,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
     /// The element programs a dense or grouped GEMM runs (`PlanHooks`).
@@ -691,6 +694,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: self.b_kn,
+                    b_parts: self.b_parts,
                     epilogue_scales: self.epilogue_scales,
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: self.round_pre_act,
@@ -702,6 +706,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: self.b_kn,
+                    b_parts: self.b_parts,
                     epilogue_scales: self.epilogue_scales,
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: self.round_pre_act,
@@ -713,6 +718,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: false,
+                    b_parts: 1,
                     epilogue_scales: self.epilogue_scales,
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: false,
@@ -848,8 +854,13 @@ impl Stage4GemmPlan {
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
         ) && self.req.requested_splits != 0;
-        let has_v016_ext =
-            self.input_tiled_scales || gemm_rpa || gemm_splits || !self.hooks.is_empty() || self.first || self.scatter;
+        let has_v016_ext = self.input_tiled_scales
+            || gemm_rpa
+            || gemm_splits
+            || !self.hooks.is_empty()
+            || self.first
+            || self.scatter
+            || self.b_parts != 1;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
             out.push(self.epilogue_scales.to_mask());
@@ -874,6 +885,10 @@ impl Stage4GemmPlan {
                 for (stored, program) in [&self.hooks.a, &self.hooks.b].into_iter().flatten() {
                     encode_stored(&mut out, *stored);
                     encode_hook_program(&mut out, program)?;
+                }
+                // B's parts, past the programs, where it lies in more than one.
+                if self.b_parts != 1 {
+                    out.push(self.b_parts);
                 }
             }
         }
@@ -934,6 +949,7 @@ impl Stage4GemmPlan {
         let mut hooks = PlanHooks::default();
         let mut first = false;
         let mut scatter = false;
+        let mut b_parts = 1;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -945,7 +961,8 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 {
+                // No flag where B's parts alone follow.
+                if flags == 0 && cur.remaining() != 1 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
@@ -990,6 +1007,12 @@ impl Stage4GemmPlan {
                     if (flags & bit) != 0 {
                         let stored = decode_stored(&mut cur)?;
                         *read = Some((stored, decode_hook_program(&mut cur)?));
+                    }
+                }
+                if cur.remaining() > 0 {
+                    b_parts = cur.read_u8()?;
+                    if b_parts < 2 {
+                        return Err(XlaError::Wire(format!("non-canonical Stage4GemmPlan b_parts {b_parts}")));
                     }
                 }
                 (flags & 0x01) != 0
@@ -1041,6 +1064,7 @@ impl Stage4GemmPlan {
             keep_oob_logsumexp,
             store_logits,
             b_kn,
+            b_parts,
             epilogue_scales,
             input_tiled_scales,
             hooks,
@@ -1299,6 +1323,21 @@ fn build_gemm_plan(
                     )));
                 }
             };
+            // B in parts side by side (`Stage4GemmPlan::b_parts`), each its own operand after A, alike: the
+            // operands past them `past` on.
+            let b_parts = match u8::try_from(attrs.take_u32("b_parts", 1)?) {
+                Ok(1) => 1,
+                Ok(2) if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => 2,
+                _ => return Ok(Err("b_parts is 1, or 2 halves of rime.gemm's or rime.grouped_gmm's gated B".into())),
+            };
+            let past = usize::from(b_parts) - 1;
+            if b_parts == 2
+                && req.operands.get(2).is_none_or(|part| {
+                    part.dims != req.operands[1].dims || part.dtype != req.operands[1].dtype
+                })
+            {
+                return Ok(Err("B's second part lies as its first, of its shape and type".into()));
+            }
 
             let (m, n, k, groups) = match kind {
                 GemmKernelKind::Dense => {
@@ -1321,11 +1360,12 @@ fn build_gemm_plan(
                     } else {
                         req.operands[0].dims[1]
                     };
+                    // The product's columns: B's rows, its parts' side by side.
                     let b_n_raw = if b_kn {
                         req.operands[1].dims[1]
                     } else {
                         req.operands[1].dims[0]
-                    };
+                    } * u64::from(b_parts);
                     let (Ok(m), Ok(n), Ok(k)) = (
                         positive_u32_dim(req.operands[0].dims[0], "M"),
                         positive_u32_dim(b_n_raw, "N"),
@@ -1338,7 +1378,7 @@ fn build_gemm_plan(
                 GemmKernelKind::GroupedGmm => {
                     if req.operands[0].dims.len() != 2
                         || req.operands[1].dims.len() != 3
-                        || req.operands[2].dims.len() != 1
+                        || req.operands.get(2 + past).is_none_or(|offsets| offsets.dims.len() != 1)
                     {
                         return Err(XlaError::InvalidContract {
                             composite: req.composite_name.clone(),
@@ -1353,7 +1393,7 @@ fn build_gemm_plan(
                     let is_w_mx = matches!(scale_mode, GemmScaleMode::WeightOnlyMxFp8);
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
                     // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two.
-                    let gather_op_idx = if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
+                    let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
                     } else if is_w_mx {
                         4usize
@@ -1397,12 +1437,12 @@ fn build_gemm_plan(
                         req.operands[1].dims[2]
                     } else {
                         req.operands[1].dims[1]
-                    };
+                    } * u64::from(b_parts);
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
                         // A bank's matrices from `first` on: the call's groups are its offsets' (`GroupedCall`).
                         positive_u32_dim(
-                            if first { req.operands[2].dims[0].saturating_sub(1) } else { req.operands[1].dims[0] },
+                            if first { req.operands[2 + past].dims[0].saturating_sub(1) } else { req.operands[1].dims[0] },
                             "G",
                         ),
                         positive_u32_dim(w_n_raw, "N"),
@@ -1502,7 +1542,7 @@ fn build_gemm_plan(
                 scale_mode,
                 GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
             );
-            let scale_op_idx = if matches!(kind, GemmKernelKind::Dense) { 2usize } else { 3usize };
+            let scale_op_idx = past + if matches!(kind, GemmKernelKind::Dense) { 2usize } else { 3usize };
             let input_tiled_scales = is_bs_in
                 && req.operands.get(scale_op_idx).is_some_and(|s| s.dims.len() == 4);
             let out_tiled_scales = if output_dtype.is_block_quant() {
@@ -1568,6 +1608,7 @@ fn build_gemm_plan(
                 keep_oob_logsumexp: false,
                 store_logits: false,
                 b_kn,
+                b_parts,
                 epilogue_scales,
                 input_tiled_scales,
                 hooks,
@@ -1786,6 +1827,7 @@ fn build_gemm_plan(
                 keep_oob_logsumexp: false,
                 store_logits: false,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
@@ -1935,6 +1977,7 @@ fn build_gemm_plan(
                 keep_oob_logsumexp: false,
                 store_logits: false,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
@@ -2020,6 +2063,7 @@ fn build_gemm_plan(
                 keep_oob_logsumexp: false,
                 store_logits,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),
@@ -2087,6 +2131,7 @@ fn build_gemm_plan(
                 keep_oob_logsumexp,
                 store_logits: false,
                 b_kn: false,
+                b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 hooks: PlanHooks::default(),

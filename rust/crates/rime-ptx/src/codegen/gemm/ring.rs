@@ -35,7 +35,9 @@ use crate::codegen::gemm::grouped::{
     tgmm_element,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
-use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
+use crate::codegen::gemm::persistent::{
+    Stage4GemmSpec, b_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
+};;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     block_scale_sf_slots, block_scale_smem_bytes_per_stage,
@@ -1383,6 +1385,8 @@ struct WsTcgen05Config {
     input_tiled_scales: bool,
     round_pre_act: bool,
     b_kn: bool,
+    /// The buffers B lies in side by side (`Stage4GemmSpec::b_parts`): a gated pair's values apart in `2`.
+    b_parts: u8,
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
@@ -1466,7 +1470,7 @@ fn build_ws_tcgen05_kernel(
         req.dtype,
         plan.tile_k,
         "%r_K",
-        cfg.b_kn.then_some("%r_N"),
+        cfg.b_kn.then_some(b_rows(cfg.b_parts)),
         stages,
         has_tma_producer,
         a_bytes + b_bytes + scale_bytes,
@@ -1485,11 +1489,13 @@ fn build_ws_tcgen05_kernel(
     }
     if !b_uses_tma {
         let base = if is_gmm { "%rd_wg" } else { "%rd_b" };
+        // A gated pair's values (a group's matrix of them) where they lie apart from its gates (`b_parts`).
+        let up = (cfg.b_parts == 2).then_some(if is_gmm { "%rd_wg1" } else { "%rd_b1" });
         if cfg.b_kn {
-            staging.add_n_minor(base, local_n, is_swiglu, a_bytes, cfg.b_kn_swz, plan.swizzle, b_read);
+            staging.add_n_minor((base, up), local_n, is_swiglu, a_bytes, cfg.b_kn_swz, plan.swizzle, b_read);
         } else {
             let rows = if is_swiglu {
-                TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n: local_n }
+                TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up, warp_n: local_n }
             } else {
                 TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
             };
@@ -1598,6 +1604,7 @@ fn build_ws_tcgen05_kernel(
         body.push("ld.param.u64 %rd_b, [p_b];".into());
         body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
     }
+    emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
     if is_block_scaled_in || has_step_scales {
         body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
         body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
@@ -1646,11 +1653,7 @@ fn build_ws_tcgen05_kernel(
             body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
         }
     }
-    if is_swiglu {
-        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
-    } else {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-    }
+    emit_gated_rows(&mut body, is_swiglu, cfg.b_parts);
     if !a_uses_tma || !b_uses_tma {
         let k_elem_shift = match req.dtype {
             MmaDType::Tf32 => 2u32,
@@ -1673,7 +1676,8 @@ fn build_ws_tcgen05_kernel(
                 }
                 None => "%r_kbytes",
             };
-            body.push(format!("mul.wide.u32 %rd_w_stride, %r_N, {w_row};"));
+            // A group's matrix: B's rows, or a part's where B lies in two (`b_parts`).
+            body.push(format!("mul.wide.u32 %rd_w_stride, {}, {w_row};", b_rows(cfg.b_parts)));
         }
     }
     staging.emit_setup(&mut body);
@@ -1937,6 +1941,9 @@ fn build_ws_tcgen05_kernel(
                 body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
                 body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
                 body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
+                if cfg.b_parts == 2 {
+                    body.push("add.u64 %rd_wg1, %rd_w1, %rd_ep_off;".into());
+                }
             }
             if setup_sfb_ptr && is_block_scaled_in {
                 if cfg.input_tiled_scales {
@@ -2207,7 +2214,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_arow",
                 "%r_bcol",
                 gw,
-                "%r_ldo",
+                tma_up(cfg.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
                 "%r_bar",
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
@@ -2227,7 +2234,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_kcoord",
                 "%r_arow",
                 "%r_bcol",
-                "%r_ldo",
+                tma_up(cfg.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
                 "%r_bar",
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
@@ -2944,6 +2951,8 @@ fn build_ws_tcgen05_kernel(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_w", "%rd_a", "%rd_b", "%rd_w", "%rd_wg",
+                // B's second part (`b_parts`): its map, its address, a group's matrix of it.
+                "%rd_tmap_b1", "%rd_tmap_w1", "%rd_b1", "%rd_w1", "%rd_wg1",
                 "%rd_w_stride", "%rd_off", "%rd_gath", "%rd_sfa", "%rd_sfb", "%rd_sfb_all",
                 "%rd_bias", "%rd_bias_all", "%rd_res", "%rd_acc_in", "%rd_b_col_s",
                 "%rd_b_col_all", "%rd_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
@@ -3007,6 +3016,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
             input_tiled_scales: spec.input_tiled_scales,
             round_pre_act: spec.round_pre_act,
             b_kn: spec.b_kn,
+            b_parts: spec.b_parts,
             b_kn_swz,
             is_gmm: false,
             dense_split_k,
@@ -3035,6 +3045,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             input_tiled_scales: spec.input_tiled_scales,
             round_pre_act: spec.round_pre_act,
             b_kn: spec.b_kn,
+            b_parts: spec.b_parts,
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
@@ -3419,7 +3430,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             "%r_kcoord",
             "%r_my_nbase",
             "%r_my_kbase",
-            "%r_K",
+            ("%rd_tmap_b", "%r_K"),
             "%r_bar",
             a_bytes,
             0,
