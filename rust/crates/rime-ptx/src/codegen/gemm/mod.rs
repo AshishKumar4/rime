@@ -2861,6 +2861,33 @@ mod tests {
         }
     }
 
+    /// A `tgmm` kernel's operand parameters: `dY` `[rows[0], n]` (buffer 0) and `X` `[rows[1], k]` (buffer 1),
+    /// each element `elem_bytes`, each its TMA map where the kernel loads it by TMA as it lies
+    /// (`TgmmLoads::MnMajor`, its expectations' boxes), else its address.
+    fn tgmm_operands(
+        kernel: &GeneratedKernel,
+        rows: [usize; 2],
+        [n, k]: [usize; 2],
+        elem_bytes: u32,
+    ) -> Vec<(&'static str, crate::codegen::machine::launch::ParamVal)> {
+        use crate::codegen::machine::launch::ParamVal;
+
+        match kernel.formal_abi.tma_expectations.as_slice() {
+            [a, b] => {
+                let map = |buf: usize, rows: usize, cols: usize, dims: [u32; 5]| ParamVal::Tma2d {
+                    buf,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    box_rows: dims[1],
+                    box_cols: dims[0],
+                    elem_bytes,
+                };
+                vec![("tmap_a", map(0, rows[0], n, a.box_dim)), ("tmap_b", map(1, rows[1], k, b.box_dim))]
+            }
+            _ => vec![("p_dy", ParamVal::Buf(0)), ("p_x", ParamVal::Buf(1))],
+        }
+    }
+
     #[test]
     fn a_blackwell_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
         // Row 20063: an unscaled `tgmm` whose rows `dY [T, N]` and `X [T, K]` lie whole 16-byte pieces apart loads
@@ -2910,30 +2937,24 @@ mod tests {
             let boxes = [kern.formal_abi.tma_expectations[0].box_dim, kern.formal_abi.tma_expectations[1].box_dim];
             assert_eq!([boxes[0][1], boxes[1][1]], [tile_k, tile_k], "{n_dim}x{k_dim}: {boxes:?}");
             let (dy, x) = (draw(m_tok * n_dim, 1), draw(m_tok * k_dim, 2));
-            let map = |buf: usize, cols: usize, dims: [u32; 5]| ParamVal::Tma2d {
-                buf,
-                rows: m_tok as u32,
-                cols: cols as u32,
-                box_rows: dims[1],
-                box_cols: dims[0],
-                elem_bytes: 2,
-            };
             let res = run_ptx_cluster_grid(
                 &kern.ptx_text,
                 ([plan.active_ctas, 1], plan.cluster_ctas),
                 kern.threads_per_block,
                 kern.smem_bytes,
                 &[
-                    ("tmap_a", map(0, n_dim, boxes[0])),
-                    ("tmap_b", map(1, k_dim, boxes[1])),
-                    ("p_offsets", ParamVal::Buf(2)),
-                    ("p_dw", ParamVal::Buf(3)),
-                    ("p_groups", ParamVal::U32(groups as u32)),
-                    ("p_n", ParamVal::U32(n_dim as u32)),
-                    ("p_k", ParamVal::U32(k_dim as u32)),
-                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
-                    ("p_m_src", ParamVal::U32(m_tok as u32)),
-                ],
+                    &tgmm_operands(&kern, [m_tok; 2], [n_dim, k_dim], 2)[..],
+                    &[
+                        ("p_offsets", ParamVal::Buf(2)),
+                        ("p_dw", ParamVal::Buf(3)),
+                        ("p_groups", ParamVal::U32(groups as u32)),
+                        ("p_n", ParamVal::U32(n_dim as u32)),
+                        ("p_k", ParamVal::U32(k_dim as u32)),
+                        ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                        ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ][..],
+                ]
+                .concat(),
                 vec![
                     bf16_bytes(&dy),
                     bf16_bytes(&x),
@@ -3005,30 +3026,24 @@ mod tests {
             let boxes = [kern.formal_abi.tma_expectations[0].box_dim, kern.formal_abi.tma_expectations[1].box_dim];
             assert_eq!([boxes[0][1], boxes[1][1]], [tile_k, tile_k], "{n_dim}x{k_dim}: {boxes:?}");
             let (dy, x) = (draw(m_tok * n_dim, 1), draw(m_tok * k_dim, 2));
-            let map = |buf: usize, cols: usize, dims: [u32; 5]| ParamVal::Tma2d {
-                buf,
-                rows: m_tok as u32,
-                cols: cols as u32,
-                box_rows: dims[1],
-                box_cols: dims[0],
-                elem_bytes: 2,
-            };
             let res = run_ptx_grid(
                 &kern.ptx_text,
                 [plan.active_ctas, 1],
                 kern.threads_per_block,
                 kern.smem_bytes,
                 &[
-                    ("tmap_a", map(0, n_dim, boxes[0])),
-                    ("tmap_b", map(1, k_dim, boxes[1])),
-                    ("p_offsets", ParamVal::Buf(2)),
-                    ("p_dw", ParamVal::Buf(3)),
-                    ("p_groups", ParamVal::U32(groups as u32)),
-                    ("p_n", ParamVal::U32(n_dim as u32)),
-                    ("p_k", ParamVal::U32(k_dim as u32)),
-                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
-                    ("p_m_src", ParamVal::U32(m_tok as u32)),
-                ],
+                    &tgmm_operands(&kern, [m_tok; 2], [n_dim, k_dim], 2)[..],
+                    &[
+                        ("p_offsets", ParamVal::Buf(2)),
+                        ("p_dw", ParamVal::Buf(3)),
+                        ("p_groups", ParamVal::U32(groups as u32)),
+                        ("p_n", ParamVal::U32(n_dim as u32)),
+                        ("p_k", ParamVal::U32(k_dim as u32)),
+                        ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                        ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ][..],
+                ]
+                .concat(),
                 vec![
                     bf16_bytes(&dy),
                     bf16_bytes(&x),
@@ -7890,9 +7905,8 @@ mod tests {
                 kernel.threads_per_block,
                 kernel.smem_bytes,
                 &[
-                    ("p_dy", ParamVal::Buf(0)),
-                    ("p_x", ParamVal::Buf(1)),
-                    ("p_offsets", ParamVal::Buf(2)),
+                    &tgmm_operands(&kernel, [m_tok, m_tok], [n, k], 2)[..],
+                    &[("p_offsets", ParamVal::Buf(2)),
                     ("p_dw", ParamVal::Buf(3)),
                     ("p_groups", ParamVal::U32(groups as u32)),
                     ("p_n", ParamVal::U32(n as u32)),
@@ -7900,8 +7914,9 @@ mod tests {
                     ("p_m_tok", ParamVal::U32(m_tok as u32)),
                     ("p_m_src", ParamVal::U32(m_tok as u32)),
                     ("p_hook_s0", ParamVal::Buf(4)),
-                    ("p_hook_s1", ParamVal::Buf(5)),
-                ],
+                    ("p_hook_s1", ParamVal::Buf(5))][..],
+                ]
+                .concat(),
                 vec![
                     bf16_bytes(&dy),
                     bf16_bytes(&x),
@@ -9049,9 +9064,8 @@ mod tests {
                 kernel.threads_per_block,
                 kernel.smem_bytes,
                 &[
-                    ("p_dy", ParamVal::Buf(0)),
-                    ("p_x", ParamVal::Buf(1)),
-                    ("p_offsets", ParamVal::Buf(2)),
+                    &tgmm_operands(&kernel, [m_tok as usize; 2], [n as usize, k as usize], 1)[..],
+                    &[("p_offsets", ParamVal::Buf(2)),
                     ("p_dw", ParamVal::Buf(3)),
                     ("p_groups", ParamVal::U32(groups)),
                     ("p_n", ParamVal::U32(n)),
@@ -9059,8 +9073,9 @@ mod tests {
                     ("p_m_tok", ParamVal::U32(m_tok)),
                     ("p_m_src", ParamVal::U32(m_tok)),
                     ("p_sfa", ParamVal::Buf(4)),
-                    ("p_sfb", ParamVal::Buf(5)),
-                ],
+                    ("p_sfb", ParamVal::Buf(5))][..],
+                ]
+                .concat(),
                 vec![dy.clone(), x.clone(), offsets, f32_bytes(&vec![0.0; (groups * n * k) as usize]), f32_bytes(&sfa), f32_bytes(&sfb)],
             );
             let dw = read_f32s(&res.buffers[3]);
