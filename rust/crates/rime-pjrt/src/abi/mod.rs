@@ -32,7 +32,7 @@ use types::*;
 use rime_xla::wire::DeviceTarget;
 
 use crate::client::{Backend, Buffer, Client, Event, Executable, Held, strided};
-use crate::program::Shape;
+use crate::program::{Shape, Space};
 use crate::sharding::Split;
 use crate::{Code, Element, Error};
 
@@ -278,8 +278,8 @@ struct DeviceHandle {
     nth: usize,
     kind: String,
     text: String,
-    /// The one memory it has.
-    memories: [*mut PJRT_Memory; 1],
+    /// Its memories, one of each space (`Space::ALL`), its own first.
+    memories: [*mut PJRT_Memory; 2],
     /// What it says of itself by name, whose texts `_capability` holds.
     attributes: Vec<PJRT_NamedValue>,
     _capability: String,
@@ -325,6 +325,7 @@ struct MemoryHandle {
     devices: [*mut PJRT_Device; 1],
     client: Arc<Client>,
     id: i64,
+    space: Space,
     /// By the address of the key.
     attached: Mutex<HashMap<usize, Attached>>,
 }
@@ -341,7 +342,7 @@ struct LoadedHandle {
     executable: Arc<Executable>,
     /// Its devices in the order the program numbers them, with their memories and those numbers.
     devices: Vec<*mut PJRT_Device>,
-    memories: Vec<*mut PJRT_Memory>,
+    memories: Vec<[*mut PJRT_Memory; 2]>,
     numbers: Vec<PJRT_LogicalDeviceIds>,
 }
 
@@ -368,9 +369,9 @@ struct ExecutableHandle {
     /// The extents of all results one after the other, and how many each has.
     dims: Vec<i64>,
     ranks: Vec<usize>,
-    /// As many as there are arguments or results.
-    kinds: Vec<*const c_char>,
-    kind_sizes: Vec<usize>,
+    /// The memory kind of each argument, and of each result.
+    kinds: [Vec<*const c_char>; 2],
+    kind_sizes: [Vec<usize>; 2],
     input_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
     output_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
     input_shardings: Shardings,
@@ -406,8 +407,6 @@ fn let_go(Attached(data, destructor): Attached) {
         unsafe { destructor(data) };
     }
 }
-
-const MEMORY_KIND: &str = "device";
 
 static MEMORY_FUNCTIONS: Constant<PJRT_Memory_FunctionTable> = Constant(PJRT_Memory_FunctionTable {
     struct_size: size_of::<PJRT_Memory_FunctionTable>(),
@@ -447,40 +446,54 @@ impl ClientHandle {
             Self { name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client) };
         for (nth, id) in handle.client.devices().iter().enumerate() {
             let kind = handle.client.backend().kind(*id).to_owned();
-            let base =
-                PJRT_Memory { vtable: &raw const MEMORY_FUNCTIONS.0, local_device_id: nth as i32, memory_kind_id: 0 };
-            let memory = Box::into_raw(Box::new(MemoryHandle {
-                base,
-                text: format!("{}:{id} {MEMORY_KIND}", handle.name),
-                devices: [null_mut()],
-                client: Arc::clone(&handle.client),
-                id: *id,
-                attached: Mutex::default(),
-            }));
+            let memories: [*mut MemoryHandle; 2] = Space::ALL.map(|space| {
+                let local_device_id = nth as i32;
+                let base = PJRT_Memory { vtable: &raw const MEMORY_FUNCTIONS.0, local_device_id, memory_kind_id: space as i32 };
+                Box::into_raw(Box::new(MemoryHandle {
+                    base,
+                    text: format!("{}:{id} {}", handle.name, space.name()),
+                    devices: [null_mut()],
+                    client: Arc::clone(&handle.client),
+                    id: *id,
+                    space,
+                    attached: Mutex::default(),
+                }))
+            });
             let text = format!("{}:{id}", handle.name);
             let client = Arc::clone(&handle.client);
             let target = handle.client.backend().target().device.as_ref();
             let capability = target.map_or_else(String::new, |target| format!("{}.{}", target.sm_major, target.sm_minor));
             let attributes = attributes(target, &capability);
-            let memories = [memory.cast()];
-            let device =
-                DeviceHandle { client, id: *id, nth, kind, text, memories, attributes, _capability: capability };
+            let device = DeviceHandle {
+                client,
+                id: *id,
+                nth,
+                kind,
+                text,
+                memories: memories.map(<*mut MemoryHandle>::cast),
+                attributes,
+                _capability: capability,
+            };
             let device: *mut PJRT_Device = Box::into_raw(Box::new(device)).cast();
-            // SAFETY: the memory was just made, and nothing else has it yet.
-            unsafe { (*memory).devices = [device] };
+            for memory in memories {
+                // SAFETY: the memory was just made, and nothing else has it yet.
+                unsafe { (*memory).devices = [device] };
+                handle.memories.push(memory.cast());
+            }
             handle.devices.push(device);
             // A device is its own description.
             handle.descriptions.push(device.cast());
-            handle.memories.push(memory.cast());
         }
         handle
     }
 
-    /// The handles of the device and memory of `device`.
-    fn place(&self, device: i64) -> Result<(*mut PJRT_Device, *mut PJRT_Memory), Error> {
+    /// The handles of `device` and of its memories.
+    fn place(&self, device: i64) -> Result<(*mut PJRT_Device, [*mut PJRT_Memory; 2]), Error> {
         let nth = self.client.devices().iter().position(|known| *known == device);
         let nth = nth.ok_or_else(|| Error::not_found(format!("there is no device {device}")))?;
-        Ok((self.devices[nth], self.memories[nth]))
+        // Each device's, one of each space, one device after another.
+        let memories = std::array::from_fn(|space| self.memories[nth * Space::ALL.len() + space]);
+        Ok((self.devices[nth], memories))
     }
 
     /// The handle of `executable`, one of this client's, on its devices.
@@ -495,7 +508,9 @@ impl ClientHandle {
 }
 
 impl BufferHandle {
-    fn give(buffer: Buffer, (device, memory): (*mut PJRT_Device, *mut PJRT_Memory)) -> *mut PJRT_Buffer {
+    /// Its handle on `device`, in whichever of `memories` it is in.
+    fn give(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
+        let memory = memories[buffer.space() as usize];
         let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
         let minor_to_major = (0..dims.len() as i64).rev().collect();
         Box::into_raw(Box::new(Self { buffer, device, memory, dims, minor_to_major })).cast()
@@ -517,14 +532,15 @@ impl ExecutableHandle {
         let compiled = executable.compiled();
         let outputs = executable.outputs();
         let layout = |shape: &Shape| give_layout(shape.dims.len());
-        let count = compiled.inputs.len().max(outputs.len());
+        let (inputs, outputs_in) = executable.spaces();
+        let kinds = [&inputs[..], outputs_in].map(|spaces| spaces.iter().map(|space| space.name()).collect::<Vec<_>>());
         Self {
             code_bytes: executable.code_bytes(),
             types: outputs.iter().map(|shape| shape.element.code()).collect(),
             dims: outputs.iter().flat_map(|shape| &shape.dims).map(|size| *size as i64).collect(),
             ranks: outputs.iter().map(|shape| shape.dims.len()).collect(),
-            kinds: vec![MEMORY_KIND.as_ptr().cast(); count],
-            kind_sizes: vec![MEMORY_KIND.len(); count],
+            kinds: kinds.clone().map(|names| names.iter().map(|name| name.as_ptr().cast()).collect()),
+            kind_sizes: kinds.map(|names| names.iter().map(|name| name.len()).collect()),
             input_layouts: compiled.inputs.iter().map(|input| layout(&compiled.tensors[*input].shape)).collect(),
             output_layouts: outputs.iter().map(layout).collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
@@ -716,12 +732,12 @@ functions! {
 
     fn client_buffer_from_host(args: PJRT_Client_BufferFromHostBuffer_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        let (of, device) = if (*args).memory.is_null() {
+        let (of, device, space) = if (*args).memory.is_null() {
             let device: &DeviceHandle = behind((*args).device)?;
-            (&device.client, device.id)
+            (&device.client, device.id, Space::Device)
         } else {
             let memory: &MemoryHandle = behind((*args).memory)?;
-            (&memory.client, memory.id)
+            (&memory.client, memory.id, memory.space)
         };
         if !Arc::ptr_eq(of, &client.client) {
             return Err(Error::invalid("a buffer is to be made on a device of another client"));
@@ -755,7 +771,7 @@ functions! {
             })?;
             &held
         };
-        let buffer = client.client.buffer(device, Shape { element, dims }, content)?;
+        let buffer = client.client.buffer(device, space, Shape { element, dims }, content)?;
         drop(held);
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
         // The content was copied, so the caller's is no longer needed.
@@ -865,7 +881,8 @@ functions! {
     }
 
     fn memory_kind(args: PJRT_Memory_Kind_Args) {
-        ((*args).kind, (*args).kind_size) = (MEMORY_KIND.as_ptr().cast(), MEMORY_KIND.len());
+        let kind = behind::<_, MemoryHandle>((*args).memory)?.space.name();
+        ((*args).kind, (*args).kind_size) = (kind.as_ptr().cast(), kind.len());
     }
 
     fn memory_kind_id(args: PJRT_Memory_Kind_Id_Args) {
@@ -1084,14 +1101,14 @@ functions! {
 
     fn executable_output_memories(args: PJRT_Executable_OutputMemoryKinds_Args) {
         let executable: &ExecutableHandle = behind((*args).executable)?;
-        (*args).num_outputs = executable.types.len();
-        ((*args).memory_kinds, (*args).memory_kind_sizes) = (executable.kinds.as_ptr(), executable.kind_sizes.as_ptr());
+        (*args).num_outputs = executable.kinds[1].len();
+        ((*args).memory_kinds, (*args).memory_kind_sizes) = (executable.kinds[1].as_ptr(), executable.kind_sizes[1].as_ptr());
     }
 
     fn executable_parameter_memories(args: PJRT_Executable_ParameterMemoryKinds_Args) {
         let executable: &ExecutableHandle = behind((*args).executable)?;
-        (*args).num_parameters = executable.input_layouts.len();
-        ((*args).memory_kinds, (*args).memory_kind_sizes) = (executable.kinds.as_ptr(), executable.kind_sizes.as_ptr());
+        (*args).num_parameters = executable.kinds[0].len();
+        ((*args).memory_kinds, (*args).memory_kind_sizes) = (executable.kinds[0].as_ptr(), executable.kind_sizes[0].as_ptr());
     }
 
     fn executable_fingerprint(args: PJRT_Executable_Fingerprint_Args) {
@@ -1209,14 +1226,14 @@ functions! {
 
     fn buffer_copy_to_device(args: PJRT_Buffer_CopyToDevice_Args) {
         let device: &DeviceHandle = behind((*args).dst_device)?;
-        let place = ((*args).dst_device, device.memories[0]);
-        (*args).dst_buffer = copy(behind((*args).buffer)?, (&device.client, device.id), place)?;
+        let place = ((*args).dst_device, device.memories);
+        (*args).dst_buffer = copy(behind((*args).buffer)?, (&device.client, device.id, Space::Device), place)?;
     }
 
     fn buffer_copy_to_memory(args: PJRT_Buffer_CopyToMemory_Args) {
         let memory: &MemoryHandle = behind((*args).dst_memory)?;
-        let place = (memory.devices[0], (*args).dst_memory);
-        (*args).dst_buffer = copy(behind((*args).buffer)?, (&memory.client, memory.id), place)?;
+        let place = (memory.devices[0], behind::<_, DeviceHandle>(memory.devices[0])?.memories);
+        (*args).dst_buffer = copy(behind((*args).buffer)?, (&memory.client, memory.id, memory.space), place)?;
     }
 
     fn buffer_to_host(args: PJRT_Buffer_ToHostBuffer_Args) {
@@ -1337,13 +1354,13 @@ fn code(code: PJRT_Error_Code) -> Result<Code, Error> {
 
 fn copy(
     from: &BufferHandle,
-    (client, device): (&Client, i64),
-    place: (*mut PJRT_Device, *mut PJRT_Memory),
+    (client, device, space): (&Client, i64, Space),
+    place: (*mut PJRT_Device, [*mut PJRT_Memory; 2]),
 ) -> Result<*mut PJRT_Buffer, Error> {
     if !from.buffer.is_of(client) {
         return Err(Error::invalid("a buffer is to be copied to another client"));
     }
-    Ok(BufferHandle::give(from.buffer.copy_to(device)?, place))
+    Ok(BufferHandle::give(from.buffer.copy_to(device, space)?, place))
 }
 
 /// Adds `value` to a protocol buffer message, seven bits in each byte.

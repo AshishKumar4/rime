@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::options::Options;
-use crate::program::{Program, Shape};
+use crate::program::{Program, Shape, Space};
 use crate::{Element, Error, serial};
 
 /// What runs compiled programs.
@@ -20,8 +20,8 @@ pub trait Backend: Send + Sync {
     fn kind(&self, device: i64) -> &str;
     /// How much of `device`'s memory is held, where its backend can say.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
-    /// `bytes` bytes on `device`, holding anything.
-    fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
+    /// `bytes` bytes of `device`'s memory `space`, holding anything.
+    fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
     /// Makes `compiled` ready to run on as many devices as it is for.
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
 }
@@ -223,9 +223,9 @@ impl Client {
         Ok(Executable { backend, compiled, devices, code, loaded: Mutex::new(Some(loaded)) })
     }
 
-    /// A tensor on `device` with these elements, in row-major order.
-    pub fn buffer(&self, device: i64, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
-        Buffer::holding(&self.backend, device, shape, bytes)
+    /// A tensor in `device`'s memory `space` with these elements, in row-major order.
+    pub fn buffer(&self, device: i64, space: Space, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
+        Buffer::holding(&self.backend, (device, space), shape, bytes)
     }
 }
 
@@ -234,6 +234,8 @@ pub struct Buffer {
     backend: Arc<dyn Backend>,
     shape: Shape,
     device: i64,
+    /// Which of the device's memories it is in.
+    space: Space,
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
     memory: RwLock<Option<Arc<dyn Memory>>>,
     ready: Event,
@@ -244,18 +246,24 @@ fn deleted() -> Error {
 }
 
 impl Buffer {
-    fn new(backend: &Arc<dyn Backend>, shape: Shape, device: i64, memory: Arc<dyn Memory>, ready: Event) -> Self {
-        Self { backend: Arc::clone(backend), shape, device, memory: RwLock::new(Some(memory)), ready }
+    fn new(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        memory: Arc<dyn Memory>,
+        ready: Event,
+    ) -> Self {
+        Self { backend: Arc::clone(backend), shape, device, space, memory: RwLock::new(Some(memory)), ready }
     }
 
-    fn holding(backend: &Arc<dyn Backend>, device: i64, shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
+    fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != shape.bytes() {
             let (given, wanted) = (bytes.len(), shape.bytes());
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
-        let memory = backend.allocate(device, bytes.len())?;
+        let memory = backend.allocate(device, space, bytes.len())?;
         let ready = memory.write(bytes)?;
-        Ok(Self::new(backend, shape, device, memory, ready))
+        Ok(Self::new(backend, shape, (device, space), memory, ready))
     }
 
     /// Whether `client` made it.
@@ -269,6 +277,10 @@ impl Buffer {
 
     pub const fn device(&self) -> i64 {
         self.device
+    }
+
+    pub const fn space(&self) -> Space {
+        self.space
     }
 
     /// Over when it holds its elements, and an error at once if it no longer does.
@@ -296,14 +308,15 @@ impl Buffer {
         memory.as_ref().ok_or_else(deleted)?.read(at, into)
     }
 
-    /// Another tensor with the same elements, on another device of its client.
-    pub fn copy_to(&self, device: i64) -> Result<Self, Error> {
-        if device == self.device {
-            return Err(Error::invalid(format!("the buffer is on device {device} already")));
+    /// Another tensor with the same elements, in another memory of its client: another device's, or another of its
+    /// device's.
+    pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
+        if (device, space) == (self.device, self.space) {
+            return Err(Error::invalid(format!("the buffer is in device {device}'s {} memory already", space.name())));
         }
         let mut bytes = crate::eval::zeroed(self.shape.bytes())?;
         self.read(0, &mut bytes)?;
-        Self::holding(&self.backend, device, self.shape.clone(), &bytes)
+        Self::holding(&self.backend, (device, space), self.shape.clone(), &bytes)
     }
 }
 
@@ -352,6 +365,12 @@ impl Executable {
     /// The shapes of its results, as each device has them.
     pub fn outputs(&self) -> &[Shape] {
         &self.compiled.results
+    }
+
+    /// The memory each argument is to be in, and each result is in.
+    pub fn spaces(&self) -> (Vec<Space>, &[Space]) {
+        let main = self.compiled.program.main();
+        (main.params.iter().map(|param| param.space).collect(), &main.spaces)
     }
 
     /// Runs it on `args`, those of each device one after the other. An argument whose memory a result takes over is gone
@@ -418,9 +437,10 @@ impl Executable {
         for nth in kept {
             let mut bytes = crate::eval::zeroed(memory[nth].len())?;
             memory[nth].read(0, &mut bytes)?;
-            memory[nth] = self.backend.allocate(of(nth).1, bytes.len())?;
+            memory[nth] = self.backend.allocate(of(nth).1, args[nth].space, bytes.len())?;
             ready[nth] = memory[nth].write(&bytes)?;
         }
+        let spaces = &self.compiled.program.main().spaces;
         let mut runs = Vec::with_capacity(self.devices.len());
         for (nth, device) in self.devices.iter().enumerate() {
             let own = nth * inputs.len()..(nth + 1) * inputs.len();
@@ -430,8 +450,8 @@ impl Executable {
                 alias.iter().for_each(|result| over[*result] = Some(Arc::clone(memory)));
             }
             let mut outputs = Vec::with_capacity(over.len());
-            for (over, shape) in over.into_iter().zip(shapes) {
-                outputs.push(over.map_or_else(|| self.backend.allocate(*device, shape.bytes()), Ok)?);
+            for ((over, shape), space) in over.into_iter().zip(shapes).zip(spaces) {
+                outputs.push(over.map_or_else(|| self.backend.allocate(*device, *space, shape.bytes()), Ok)?);
             }
             let after = ready[own].iter().filter(|event| event.outcome().is_none_or(|over| over.is_err()));
             runs.push(Run { inputs, outputs, after: after.cloned().collect() });
@@ -442,9 +462,10 @@ impl Executable {
         let ends = loaded.run(runs)?;
         drop((reading, taking));
         let results = outputs.into_iter().zip(ends).zip(&self.devices).map(|((outputs, end), device)| {
-            let results = outputs.into_iter().zip(shapes);
-            let results = results
-                .map(|(memory, shape)| Buffer::new(&self.backend, shape.clone(), *device, memory, end.clone()));
+            let results = outputs.into_iter().zip(shapes).zip(spaces);
+            let results = results.map(|((memory, shape), space)| {
+                Buffer::new(&self.backend, shape.clone(), (*device, *space), memory, end.clone())
+            });
             (results.collect(), end.clone())
         });
         Ok(results.collect())
@@ -499,7 +520,7 @@ mod tests {
     fn floats(client: &Client, dims: &[u64], values: &[f32]) -> Buffer {
         let bytes: Vec<u8> = values.iter().flat_map(|val| val.to_le_bytes()).collect();
         let shape = Shape { element: Element::F32, dims: dims.to_vec() };
-        client.buffer(client.devices()[0], shape, &bytes).expect("a buffer")
+        client.buffer(client.devices()[0], Space::Device, shape, &bytes).expect("a buffer")
     }
 
     fn numbers(buffer: &Buffer) -> Vec<f64> {
@@ -528,7 +549,7 @@ mod tests {
         assert_eq!(run("add_one", &[&floats(&client, &[3], &[1.0, 2.5, -1.0])]), [[2.0, 3.5, 0.0]]);
 
         let x: Vec<f32> = (0..20).map(|i| (i as f32 * 7.0) % 11.0 - 5.0).collect();
-        let start = client.buffer(0, Shape { element: Element::S32, dims: vec![] }, &1i32.to_le_bytes()).expect("one");
+        let start = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &1i32.to_le_bytes()).expect("one");
         let found = run("shapes", &[&floats(&client, &[4, 5], &x), &start]);
         // Rows 1 and 2, columns 0 to 2, twice, the second time upside down; padded, turned, and every third taken.
         let slice = [[x[5], x[6], x[7]], [x[10], x[11], x[12]]];
@@ -543,7 +564,7 @@ mod tests {
         let updated = |i: usize| if i / 5 < 2 && (1..4).contains(&(i % 5)) { slice[i / 5][i % 5 - 1] } else { x[i] };
         assert_eq!(found[3], (0..20).map(|i| updated(i).into()).collect::<Vec<f64>>());
 
-        let three = client.buffer(0, Shape { element: Element::S32, dims: vec![] }, &3i32.to_le_bytes()).expect("three");
+        let three = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &3i32.to_le_bytes()).expect("three");
         assert_eq!(run("loop", &[&three]), [[(0..5).fold(3, |c, i| c * 2 + i).into()]]);
         assert_eq!(
             run("consts", &[&floats(&client, &[2, 2], &[1.0; 4])]),
@@ -716,7 +737,7 @@ mod tests {
         let program = client.compile(module.as_bytes(), &[]).expect("a program");
         let (x, y) = (floats(&client, &[2], &[1.0, 2.0]), floats(&client, &[2], &[3.0, 4.0]));
         let run = |flag: u8| -> Vec<Vec<f64>> {
-            let flag = client.buffer(0, Shape { element: Element::Pred, dims: vec![] }, &[flag]).expect("a flag");
+            let flag = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[flag]).expect("a flag");
             self::run(&program, &[&flag, &x, &y], &[]).expect("results").iter().map(numbers).collect()
         };
         assert_eq!(run(1), [[1.0, 2.0], [3.0, 4.0], [-3.0, -4.0]]);
@@ -753,6 +774,24 @@ mod tests {
         assert_eq!(found, [[7.0, 7.0], [-1.0, -2.0], [1.0, 2.0], [-1.0, -2.0]]);
     }
 
+    /// JAX's memory kinds: a program whose argument and result are in the host's pinned memory, which it moves to the
+    /// device's and back as it says, takes a tensor there and gives one there, and either moves to the device's own.
+    #[test]
+    fn a_program_takes_and_gives_tensors_in_the_hosts_pinned_memory() {
+        let client = client();
+        let program = crate::fixtures::read("pinned.generic.mlir");
+        let program = client.compile(&program, &[]).expect("a program");
+        assert_eq!(program.spaces(), (vec![Space::PinnedHost], &[Space::PinnedHost][..]));
+        let bytes: Vec<u8> = [1.0f32, 2.0, 3.0].iter().flat_map(|val| val.to_le_bytes()).collect();
+        let shape = Shape { element: Element::F32, dims: vec![3] };
+        let given = client.buffer(0, Space::PinnedHost, shape, &bytes).expect("a buffer");
+        let (results, end) = program.execute(&[&given], &[]).expect("a run").remove(0);
+        end.wait().expect("results");
+        assert_eq!((results[0].space(), numbers(&results[0])), (Space::PinnedHost, vec![2.0, 4.0, 6.0]));
+        let back = results[0].copy_to(0, Space::Device).expect("a copy");
+        assert_eq!((back.space(), numbers(&back)), (Space::Device, vec![2.0, 4.0, 6.0]));
+    }
+
     #[test]
     fn what_cannot_run_says_why() {
         let client = client();
@@ -766,9 +805,9 @@ mod tests {
         let good = floats(&client, &[3], &[0.0; 3]);
         assert!(program.execute(&[], &[]).is_err());
         assert!(program.execute(&[&floats(&client, &[4], &[0.0; 4])], &[]).is_err());
-        let elsewhere = good.copy_to(client.devices()[1]).expect("a copy");
+        let elsewhere = good.copy_to(client.devices()[1], Space::Device).expect("a copy");
         assert!(program.execute(&[&elsewhere], &[]).is_err());
-        assert!(good.copy_to(good.device()).is_err());
+        assert!(good.copy_to(good.device(), good.space()).is_err());
         let other = self::client();
         assert!(program.execute(&[&floats(&other, &[3], &[0.0; 3])], &[]).is_err());
         good.delete();

@@ -126,18 +126,41 @@ fn devices_and_memories_are_there_until_the_client_is_not() {
     let devices = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
     let memories = get!(Client_AddressableMemories(PJRT_Client_AddressableMemories_Args { client }));
     let memories = list(memories.addressable_memories, memories.num_addressable_memories);
-    for (device, memory) in list(devices.devices, devices.num_devices).iter().zip(memories) {
+    // Each device's own memory, then the host's pinned memory it reaches, which a buffer is put in by its handle.
+    for (device, theirs) in list(devices.devices, devices.num_devices).iter().zip(memories.chunks(Space::ALL.len())) {
         let own = get!(Device_AddressableMemories(PJRT_Device_AddressableMemories_Args { device: *device }));
-        assert_eq!(list(own.memories, own.num_memories), [*memory]);
-        let by = get!(Memory_AddressableByDevices(PJRT_Memory_AddressableByDevices_Args { memory: *memory }));
-        assert_eq!(list(by.devices, by.num_devices), [*device]);
+        assert_eq!(list(own.memories, own.num_memories), theirs);
+        let first = get!(Device_DefaultMemory(PJRT_Device_DefaultMemory_Args { device: *device }));
+        assert_eq!(first.memory, theirs[0]);
+        for (memory, space) in theirs.iter().zip(Space::ALL) {
+            let by = get!(Memory_AddressableByDevices(PJRT_Memory_AddressableByDevices_Args { memory: *memory }));
+            assert_eq!(list(by.devices, by.num_devices), [*device]);
+            let kind = get!(Memory_Kind(PJRT_Memory_Kind_Args { memory: *memory }));
+            assert_eq!(string(kind.kind, kind.kind_size), space.name());
+        }
         let description = get!(Device_GetDescription(PJRT_Device_GetDescription_Args { device: *device }));
         let named = get!(DeviceDescription_ToString(PJRT_DeviceDescription_ToString_Args {
             device_description: description.device_description,
         }));
         assert!(string(named.to_string, named.to_string_size).starts_with("rime_host:"));
-        let named = get!(Memory_ToString(PJRT_Memory_ToString_Args { memory: *memory }));
-        assert!(string(named.to_string, named.to_string_size).ends_with(MEMORY_KIND));
+        let held = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+            client,
+            data: [1.0f32, 2.0].as_ptr().cast(),
+            type_: Element::F32.code(),
+            dims: [2i64].as_ptr(),
+            num_dims: 1,
+            host_buffer_semantics: PJRT_HostBufferSemantics_kImmutableOnlyDuringCall,
+            memory: theirs[1],
+        }));
+        let there = get!(Buffer_Memory(PJRT_Buffer_Memory_Args { buffer: held.buffer }));
+        assert_eq!((there.memory, values(held.buffer)), (theirs[1], vec![1.0, 2.0]));
+        let moved = get!(Buffer_CopyToMemory(PJRT_Buffer_CopyToMemory_Args { buffer: held.buffer, dst_memory: theirs[0] }));
+        let there = get!(Buffer_Memory(PJRT_Buffer_Memory_Args { buffer: moved.dst_buffer }));
+        assert_eq!((there.memory, values(moved.dst_buffer)), (theirs[0], vec![1.0, 2.0]));
+        for buffer in [held.buffer, moved.dst_buffer] {
+            get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+        }
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: held.done_with_host_buffer }));
     }
 
     unsafe extern "C" fn count(data: *mut c_void) {
@@ -226,7 +249,7 @@ fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     let dims = get!(Executable_OutputDimensions(PJRT_Executable_OutputDimensions_Args { executable }));
     assert_eq!((list(dims.dim_sizes, 1), list(dims.dims, 1)), (&[1][..], &[3][..]));
     let kinds = get!(Executable_OutputMemoryKinds(PJRT_Executable_OutputMemoryKinds_Args { executable }));
-    assert_eq!(string(list(kinds.memory_kinds, 1)[0], list(kinds.memory_kind_sizes, 1)[0]), MEMORY_KIND);
+    assert_eq!(string(list(kinds.memory_kinds, 1)[0], list(kinds.memory_kind_sizes, 1)[0]), Space::Device.name());
     let mut copy = vec![0u8; code.len()];
     program.code = null_mut();
     get!(Executable_OptimizedProgram(PJRT_Executable_OptimizedProgram_Args {

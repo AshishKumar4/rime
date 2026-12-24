@@ -25,7 +25,7 @@ use crate::kernel::{Code, Kernel, Launch};
 use crate::number::Element;
 use crate::program::{
     Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Param, Program, Scatter, Setting,
-    Shape, Unary,
+    Shape, Space, Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -449,8 +449,9 @@ fields!(Bound { tensors, bytes });
 
 fields!(Program { name, values, functions, main, bodies, replicas, partitions });
 fields!(Shape { element, dims });
-fields!(Function { name, body, params, results });
-fields!(Param { alias, donor, sharding });
+fields!(Function { name, body, params, results, spaces });
+fields!(Param { alias, donor, sharding, space });
+variants!(Space { 0 => Device, 1 => PinnedHost });
 fields!(Body { args, nodes, results });
 fields!(Node { op, operands, results, captures });
 fields!(Literal { bytes, splat });

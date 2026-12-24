@@ -223,6 +223,23 @@ impl Gpu {
         Ok(tensor)
     }
 
+    /// A tensor of zeros in the host's memory, pinned and mapped into the device's addresses, which its kernels and
+    /// copies reach as they do its own (CUDA's unified addressing).
+    pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
+        let (contract, bytes) = contract(dtype, dims)?;
+        self.context.bind_to_thread()?;
+        let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: self.context.clone() };
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
+        // SAFETY: the context is current, and the driver writes one pointer.
+        unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }.result()?;
+        // SAFETY: the driver gave `bytes` bytes there, mapped, which nothing else has yet.
+        unsafe {
+            std::ptr::write_bytes(memory.host.cast::<u8>(), 0, bytes);
+            sys::cuMemHostGetDevicePointer_v2(&mut memory.address, memory.host, 0).result()?;
+        }
+        Tensor::new(contract, RawDeviceBuffer::foreign(Arc::new(memory), bytes))
+    }
+
     /// Memory `stream` has yet to allocate. The caller writes it on `stream` before anyone sees it,
     /// and that submission keeps other streams off it until then.
     fn allocate(
@@ -264,6 +281,44 @@ unsafe impl DeviceAllocation for PoolMemory {
     }
     fn context(&self) -> Arc<Context> {
         self.stream.context().clone()
+    }
+}
+
+/// The host's memory, pinned and mapped into a device's addresses at `address`: see [`Gpu::pinned`].
+struct PinnedMemory {
+    host: *mut c_void,
+    address: sys::CUdeviceptr,
+    bytes: usize,
+    context: Arc<Context>,
+}
+
+// SAFETY: the driver lets any thread use and free host memory it allocated.
+unsafe impl Send for PinnedMemory {}
+// SAFETY: as above; nothing here changes it but through the device's work.
+unsafe impl Sync for PinnedMemory {}
+
+// SAFETY: it owns `bytes` bytes at `address`, of its context, until it is dropped.
+unsafe impl DeviceAllocation for PinnedMemory {
+    fn device_ptr(&self) -> sys::CUdeviceptr {
+        self.address
+    }
+    fn len_bytes(&self) -> usize {
+        self.bytes
+    }
+    fn context(&self) -> Arc<Context> {
+        self.context.clone()
+    }
+}
+
+impl Drop for PinnedMemory {
+    /// Once nothing holds it, which a submission that uses it does until the device is done with it.
+    fn drop(&mut self) {
+        if self.host.is_null() {
+            return;
+        }
+        // SAFETY: the driver allocated it, and nothing else has it now.
+        let freed = unsafe { sys::cuMemFreeHost(self.host) };
+        self.context.record_err(freed.result());
     }
 }
 

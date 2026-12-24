@@ -14,7 +14,7 @@ use rime_pjrt::client::{Event, Held, Loaded, Memory, Run};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
-use rime_pjrt::program::{Binary, Shape};
+use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
@@ -188,10 +188,14 @@ impl Backend for Cuda {
         Ok(Some(Held { in_use: whole - free, limit: self.target.memory.unwrap_or(whole) }))
     }
 
-    fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
+    fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
         let device = Arc::clone(self.device(device)?);
+        let dims = [bytes as u64];
         // CUDA has no memory of no bytes.
-        let tensor = (bytes > 0).then(|| device.gpu.zeros(&mut lock(&device.work), BufferDType::U8, &[bytes as u64]));
+        let tensor = (bytes > 0).then(|| match space {
+            Space::Device => device.gpu.zeros(&mut lock(&device.work), BufferDType::U8, &dims),
+            Space::PinnedHost => device.gpu.pinned(BufferDType::U8, &dims),
+        });
         let tensor = tensor.transpose().map_err(failed)?;
         Ok(Arc::new(CudaMemory { tensor, device }))
     }
@@ -800,7 +804,7 @@ mod tests {
             let part = |device: i32| [first + 2 * device, first + 2 * device + 1];
             let given = |device: i32| {
                 let bytes: Vec<u8> = part(device).iter().flat_map(|val| val.to_le_bytes()).collect();
-                client.buffer(device.into(), Shape { element: Element::S32, dims: vec![2] }, &bytes).expect("a buffer")
+                client.buffer(device.into(), Space::Device, Shape { element: Element::S32, dims: vec![2] }, &bytes).expect("a buffer")
             };
             let given: Vec<Buffer> = (0..4).map(given).collect();
             let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
@@ -825,9 +829,28 @@ mod tests {
         });
     }
 
-    /// Programs whose kernels must run, as nvgpu-lean's devices run them and the stand-in for CUDA does not.
-    mod kernels {
+    /// What needs devices that run, as nvgpu-lean's do and the stand-in for CUDA does not: programs whose kernels must
+    /// run, and the host's pinned memory.
+    mod running {
         use super::*;
+
+        /// JAX's memory kinds on a device: a program takes a tensor in the host's pinned memory, which the device
+        /// reaches, moves it to the device's own, doubles it there, and gives it back in the host's.
+        #[test]
+        #[ignore = "it needs a device that maps the host's memory, as nvgpu-lean's do"]
+        fn a_program_takes_and_gives_tensors_in_the_hosts_pinned_memory() {
+            let program = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../rime-pjrt/tests/fixtures/pinned.generic.mlir"));
+            let client = Client::new(Box::new(Cuda::open().expect("a device")));
+            let program = client.compile(program.as_bytes(), &[]).expect("a program");
+            let words = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|val| val.to_le_bytes()).collect() };
+            let shape = Shape { element: Element::F32, dims: vec![3] };
+            let given = client.buffer(0, Space::PinnedHost, shape, &words(&[1.0, 2.0, 3.0])).expect("a buffer");
+            let (results, end) = program.execute(&[&given], &[]).expect("a run").remove(0);
+            end.wait().expect("results");
+            let mut bytes = vec![0; 12];
+            results[0].read(0, &mut bytes).expect("its bytes");
+            assert_eq!((results[0].space(), bytes), (Space::PinnedHost, words(&[2.0, 4.0, 6.0])));
+        }
 
         /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows
         /// land in the output of the device each is for, where the update says. The stand-in computes no kernels, which
@@ -872,7 +895,7 @@ mod tests {
             let words = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
             let buffer = |device: usize, dims: &[u64], numbers: &[i32]| {
                 let shape = Shape { element: Element::S32, dims: dims.to_vec() };
-                client.buffer(device as i64, shape, &words(numbers)).expect("a buffer")
+                client.buffer(device as i64, Space::Device, shape, &words(numbers)).expect("a buffer")
             };
             let indices = |device: usize, of: &dyn Fn(usize, usize) -> i32| {
                 buffer(device, &[updates as u64], &(0..updates).map(|i| of(device, i)).collect::<Vec<i32>>())
@@ -909,7 +932,7 @@ mod tests {
     fn what_has_ended_holds_no_memory() {
         let cuda = Cuda::open().expect("a device");
         let device = &cuda.devices[0];
-        let memory = cuda.allocate(0, 4).expect("memory");
+        let memory = cuda.allocate(0, Space::Device, 4).expect("memory");
         memory.write(&[1; 4]).expect("an event").wait().expect("a write");
         let tensor = memory.as_any().downcast_ref::<CudaMemory>().and_then(|memory| memory.tensor.as_ref());
         let mut other = device.gpu.stream().expect("a stream");

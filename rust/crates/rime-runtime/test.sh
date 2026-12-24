@@ -19,5 +19,5 @@ export LD_LIBRARY_PATH="$driver${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cargo test --locked --lib --test launch
 cargo test --locked --doc
 # The PJRT plugin on several devices. The stand-in runs no kernels, so its tests are of programs that need none: those
-# whose kernels must run (`kernels`) run on nvgpu-lean's devices.
-cargo test --locked --manifest-path ../rime-pjrt-cuda/Cargo.toml --lib -- --ignored --skip kernels::
+# that need devices that run (`running`) run on nvgpu-lean's devices.
+cargo test --locked --manifest-path ../rime-pjrt-cuda/Cargo.toml --lib -- --ignored --skip running::

@@ -305,7 +305,7 @@ fn split_along(rank: usize, dim: usize, axes: &[Axis]) -> Sharding {
 
 impl Maker {
     pub(crate) fn new(seed: u64) -> Self {
-        let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new() };
+        let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new(), spaces: Vec::new() };
         let program = Program {
             name: "made".into(),
             values: Vec::new(),
