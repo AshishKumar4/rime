@@ -74,7 +74,8 @@ struct Wanted {
 
 /// Whether tensor cores multiply the operands of product `dot`, of shapes `a` and `b`, into `to`: floats of 16 bits,
 /// whose products are exact in what sums them, as any precision asks, or of 32 bits that it lets round to TF32, into
-/// floats of 16 or 32 bits.
+/// floats of 16 or 32 bits; matrices of more than one row and column, as a product of a matrix and a vector reads
+/// each element once, and is as fast as it is read, folded in loops.
 pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bool {
     let operands = a.element == b.element
         && match a.element {
@@ -82,7 +83,11 @@ pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bo
             Element::F32 => dot.tf32,
             _ => false,
         };
-    operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32) && [a, b].iter().all(|shape| shape.count() > 0)
+    let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
+    let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
+    let matrices = size(a, &rows) > 1 && size(b, &columns) > 1;
+    let types = operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
+    types && matrices && [a, b].iter().all(|shape| shape.count() > 0)
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read

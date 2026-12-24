@@ -138,7 +138,7 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
     // Loops that gather for their next turns hold two turns' worth: where that does not fit, they stay as they are. Where
     // that does not fit either, what was gathered whole before a loop is gathered in each turn.
-    let mut least: Option<Compiled> = None;
+    let mut least: Option<u64> = None;
     for hoist in [true, false] {
         let local = partition(&program, options, target.device.as_ref(), hoist)?;
         let hoists = local.hoists;
@@ -155,16 +155,16 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
             if fits(&compiled) {
                 return Ok(compiled);
             }
-            if least.as_ref().is_none_or(|least| compiled.bytes() < least.bytes()) {
-                least = Some(compiled);
-            }
+            least = Some(least.map_or(compiled.bytes(), |least| least.min(compiled.bytes())));
         }
         // Only what was exchanged once before a loop could take less memory in each turn instead.
         if target.device.is_none() || !hoists {
             break;
         }
     }
-    least.ok_or_else(|| Error::internal("no program was compiled"))
+    // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
+    let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
+    Err(Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have")))
 }
 
 /// [`compile`] once the program is what each device does.
