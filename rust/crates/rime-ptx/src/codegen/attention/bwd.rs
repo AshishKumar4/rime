@@ -2137,7 +2137,7 @@ fn emit_two_row_gradient_writes(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     grid: WarpGrid,
-    (dk, dv): (&[(u32, u32)], &[(u32, u32)]),
+    (dk, dv): (&ColumnParts, &ColumnParts),
     tag: &str,
 ) {
     if spec.surface.dq_only {
@@ -2576,6 +2576,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         body: body.into(),
     }
 }
+
+/// The parts of a product's columns that a warp grid's column groups take, `(first, len)` each (`WarpGrid::parts`).
+type ColumnParts = [(u32, u32)];
 
 /// How a backward CTA's warps cover a product: `rows` warps of 16 rows each in every one of `cols` column groups, warp
 /// `w` at row `w % rows` (`%r_wrow`) of column group `w / rows` (`%r_wcol`), each column group taking a part of the
