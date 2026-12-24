@@ -50,6 +50,7 @@ impl JsonVal {
 }
 
 struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -57,6 +58,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            text: input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -115,51 +117,47 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+            // What stands before a quote or a backslash, taken whole: either is a character of its own.
+            let start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(|b| !matches!(b, b'"' | b'\\')) {
+                self.pos += 1;
+            }
+            out.push_str(self.text.get(start..self.pos).ok_or_else(|| {
+                FactsError::InvalidJson(format!("a character split by an escape at offset {start}"))
+            })?);
+            let Some(&b) = self.bytes.get(self.pos) else { break };
             self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err(FactsError::InvalidJson("unterminated string escape".into()));
+            if b == b'"' {
+                return Ok(out);
+            }
+            if self.pos >= self.bytes.len() {
+                return Err(FactsError::InvalidJson("unterminated string escape".into()));
+            }
+            let esc = self.bytes[self.pos];
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000c}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    if self.pos + 4 > self.bytes.len() {
+                        return Err(FactsError::InvalidJson("short \\u escape".into()));
                     }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err(FactsError::InvalidJson("short \\u escape".into()));
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
-                            self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                            }
-                        }
-                        other => out.push(other as char),
-                    }
-                }
-                ch if ch < 0x80 => out.push(ch as char),
-                _ => {
-                    let start = self.pos - 1;
-                    while self.pos < self.bytes.len() && (self.bytes[self.pos] & 0xC0) == 0x80 {
-                        self.pos += 1;
-                    }
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                         .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
-                    out.push_str(s);
+                    let code = u32::from_str_radix(hex, 16)
+                        .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
+                    self.pos += 4;
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
                 }
+                other => out.push(other as char),
             }
         }
         Err(FactsError::InvalidJson("unterminated string".into()))
@@ -179,8 +177,7 @@ impl<'a> JsonParser<'a> {
         {
             self.pos += 1;
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
+        let slice = &self.text[start..self.pos];
         let val: f64 = slice
             .parse()
             .map_err(|e| FactsError::InvalidJson(format!("bad number {slice:?}: {e}")))?;
