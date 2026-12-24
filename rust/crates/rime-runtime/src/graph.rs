@@ -327,6 +327,7 @@ pub(crate) struct Run {
     pieces: Vec<Piece>,
     /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after them as
     /// what NCCL keeps for them may be theirs.
+    #[expect(dead_code, reason = "held, for its drop")]
     captured: Vec<Captured>,
 }
 
@@ -372,8 +373,8 @@ impl Run {
                         unsafe { self.run(body, stream) }?;
                     }
                 }
-                // SAFETY: as above, and the word is the step's, which its graphs write.
                 Piece::Loop { until: Turned::Zero(flag), body } => {
+                    // SAFETY: as above, and the word is the step's, which its graphs write.
                     while unsafe { word(*flag, stream) }? != 0 {
                         // SAFETY: as above.
                         unsafe { self.run(body, stream) }?;
