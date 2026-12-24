@@ -29,7 +29,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_xla::plan::driver_ptx_supports_target]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 106:0-122:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 107:0-123:1
     Visibility: public -/
 def plan.driver_ptx_supports_target
   (target : rime_facts.TargetSm) (driver_ptx_major : Std.U16)

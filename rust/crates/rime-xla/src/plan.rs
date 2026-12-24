@@ -79,6 +79,7 @@ fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<Plan
         CompositeFamily::ChannelWalk => {
             crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
         }
+        CompositeFamily::BitPacking => crate::stage4_bits::plan_stage4_bits_composite_detailed(req, results_optional),
     }
 }
 

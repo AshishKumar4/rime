@@ -69,7 +69,11 @@ pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 
 // Stage 4 channel walks.
 pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
+pub const COMPOSITE_PACKED_BITS: &str = "rime.packed_bits";
+pub const COMPOSITE_PACKED_SLOT_BITS: &str = "rime.packed_slot_bits";
 pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
+pub const COMPOSITE_SELECTIVE_SCAN: &str = "rime.selective_scan";
+pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
 
 /// Dispatch family owning planning and compilation for a `stablehlo.composite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +87,7 @@ pub enum CompositeFamily {
     RecurrenceChunked,
     RecurrenceStep,
     ChannelWalk,
+    BitPacking,
 }
 
 impl CompositeFamily {
@@ -97,6 +102,7 @@ impl CompositeFamily {
             Self::RecurrenceChunked => "recurrence_chunked",
             Self::RecurrenceStep => "recurrence_step",
             Self::ChannelWalk => "channel_walk",
+            Self::BitPacking => "bit_packing",
         }
     }
 }
@@ -863,6 +869,12 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
 ];
 
 const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false)];
+/// A selective scan's: the channel walk's, and whether its step is `softplus(dt + bias)` of a `bias` operand.
+const SELECTIVE_SCAN_ATTRS: &[AttrSpec] =
+    &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false), opt_bool("biased", false)];
+
+/// QSA's packing: whether it launches as its grid's dependent.
+const PACKED_BITS_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
@@ -1698,6 +1710,76 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("dfinal"),
         ],
         results: &[req_slot("dx"), req_slot("dg"), req_slot("dstate")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SELECTIVE_SCAN,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: SELECTIVE_SCAN_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("dt"),
+            req_slot("A"),
+            req_slot("B"),
+            req_slot("C"),
+            req_slot("D"),
+            req_slot("state"),
+            opt_slot("bias", "biased"),
+            opt_slot("starts", "packed documents"),
+        ],
+        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SELECTIVE_SCAN_BWD,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: SELECTIVE_SCAN_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("dt"),
+            req_slot("A"),
+            req_slot("B"),
+            req_slot("C"),
+            req_slot("D"),
+            req_slot("entering"),
+            opt_slot("bias", "biased"),
+            opt_slot("starts", "packed documents"),
+            req_slot("dy"),
+            req_slot("dfinal"),
+        ],
+        results: &[
+            req_slot("dx"),
+            req_slot("ddt"),
+            req_slot("dA"),
+            req_slot("dB"),
+            req_slot("dC"),
+            req_slot("dD"),
+            req_slot("dstate"),
+            opt_slot("dbias", "biased"),
+        ],
+    },
+    // --- QSA's selection packed as bits: what a call states is its operands' count ---
+    CompositeSchema {
+        name: COMPOSITE_PACKED_BITS,
+        family: CompositeFamily::BitPacking,
+        version: COMPOSITE_VERSION,
+        attrs: PACKED_BITS_ATTRS,
+        operands: &[
+            req_slot("chosen"),
+            req_slot("entry"),
+            opt_slot("own", "three or five operands"),
+            opt_slot("query_ids", "four or five operands"),
+            opt_slot("key_ids", "four or five operands"),
+        ],
+        results: &[req_slot("words")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_PACKED_SLOT_BITS,
+        family: CompositeFamily::BitPacking,
+        version: COMPOSITE_VERSION,
+        attrs: PACKED_BITS_ATTRS,
+        operands: &[req_slot("slots"), req_slot("count"), req_slot("query_ids"), req_slot("key_ids")],
+        results: &[req_slot("words")],
     },
 ];
 

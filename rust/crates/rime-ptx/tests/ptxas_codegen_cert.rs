@@ -725,29 +725,30 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-        // Packed documents by their ids on a Blackwell tile of 128 keys, a row's every score in registers beside the
-        // document bits of its keys (Dew's packed bf16 heads of 64, row 20043).
+        // On a Blackwell tile of 128 keys, a row's every score in registers beside what each key adds: packed documents'
+        // bits of its keys (Dew's packed bf16 heads of 64, row 20043), and a key's and a separable bias's terms.
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) && !g2 {
-            let label = format!("{label}_documents_128x128");
-            let surface = AttentionSurface {
-                layout: AttentionLayout::Bshd,
-                heads: 2,
-                spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                ..AttentionSurface::default()
-            };
-            let spec = AttentionCodegenSpec {
-                symbol: format!("rime_{label}"),
-                block_kv: 128,
-                head_dim: 64,
-                value_dim: 64,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                surface,
-                ..spec.clone()
-            };
-            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            let base = AttentionSurface { layout: AttentionLayout::Bshd, heads: 2, ..AttentionSurface::default() };
+            for (form, surface) in [
+                ("documents", AttentionSurface { spans: Some(KeySpans { runs: 1, ids: true, bits: false }), ..base }),
+                ("key_bias", AttentionSurface { bias: Some(Bias::Key { rows: false, heads: true }), ..base }),
+                ("separable_bias", AttentionSurface { bias: Some(Bias::Separable), ..base }),
+            ] {
+                let label = format!("{label}_{form}_128x128");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    block_kv: 128,
+                    head_dim: 64,
+                    value_dim: 64,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    gqa_ratio: 1,
+                    surface,
+                    ..spec.clone()
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
         }
         // Decoding on the forward over a cache, its tiles packing a key head's 8 query heads (`[B, T, H, D]`): rows that the
         // batch rows choose with spans, sinks of each query and a carried state, split; pages of 64 keys head-major that
@@ -3733,6 +3734,38 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+    }
+    // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
+    for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (own, documents) in [(false, false), (true, true)] {
+            let spec = rime_ptx::codegen::attention::bits::PackedBitsSpec {
+                target_sm: sm,
+                rows: 2,
+                queries: 4096,
+                entries: 256,
+                words: 128,
+                own,
+                documents,
+                uses_pdl: false,
+            };
+            let bits = rime_ptx::codegen::attention::bits::emit_packed_bits_ptx(spec).unwrap();
+            let label = format!("packed_bits_{sm:?}{}", if documents { "_own_docs" } else { "" });
+            check_clean_cubin(&label, &bits, sm, &bits.module.kernels[0].name, ptxas, &scratch, &mut report);
+        }
+        let slots = rime_ptx::codegen::attention::bits::PackedSlotBitsSpec {
+            target_sm: sm,
+            rows: 2,
+            queries: 4096,
+            kept: 64,
+            keys: 4000,
+            uses_pdl: false,
+        };
+        let bits = rime_ptx::codegen::attention::bits::emit_packed_slot_bits_ptx(slots).unwrap();
+        let label = format!("packed_slot_bits_{sm:?}");
+        check_clean_cubin(&label, &bits, sm, &bits.module.kernels[0].name, ptxas, &scratch, &mut report);
     }
     report
 }
