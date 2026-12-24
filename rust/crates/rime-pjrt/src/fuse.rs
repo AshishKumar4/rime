@@ -552,9 +552,9 @@ impl Fuser<'_> {
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
-/// that neither they nor anything after them makes what it reads, where one kernel has buffers for both. Loops that
-/// update a tensor where it is stay where they are, as the memory they update is only theirs once whatever reads it
-/// before has.
+/// that neither they nor anything after them makes what it reads, where one kernel has buffers for both, and no exchange
+/// is between them, which what comes after it hides. Loops that update a tensor where it is stay where they are, as the
+/// memory they update is only theirs once whatever reads it before has.
 fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
     // A value that has the bytes of another is made where that is.
     let is = |mut value: Value| {
@@ -572,7 +572,8 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
         if matches!(&next.doing, Doing::Loops(loops) if loops.in_place.is_empty()) {
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
-                if waits(before, &next) {
+                let exchanges = matches!(before.doing, Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Loop { .. });
+                if exchanges || waits(before, &next) {
                     break;
                 }
                 if matches!(&before.doing, Doing::Loops(loops) if loops.in_place.is_empty()) && fit_beside(before, &next) {
