@@ -129,7 +129,8 @@ const WALK_SCALARS: u32 = 40;
 /// multiprocessors at that residency, each whole turns, or the spans of `spec.span_tokens` where it states them
 /// (another target's layout, whose turns are this one's: they read the family's register file, not its count).
 /// A selective scan's thread holds one channel, its states its registers' bulk, and one turn serves both
-/// directions: the most tokens, a power of two, whose values its walk back holds beside them (`selective::turn`).
+/// directions: the most tokens, a power of two no longer than the call, whose values its walk back holds beside
+/// them (`selective::turn`).
 pub fn derive_walk_layout(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -159,7 +160,8 @@ pub fn derive_walk_layout(
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     let (forward_turn, turn, registers) = if selective {
-        let turn = selective::turn(spec.width(), facts);
+        // No longer than the call's tokens, a power of two: a decode step's turn its one token.
+        let turn = selective::turn(spec.width(), facts).min(length.checked_next_power_of_two().unwrap_or(1 << 31));
         (turn, turn, selective::registers(spec.width(), turn))
     } else {
         // A thread's share of the register file at three eighths of the multiprocessor's resident threads (the
@@ -959,7 +961,7 @@ impl WalkBody<'_> {
     fn emit_row_ptr(&self, body: &mut Vec<String>, base: &str) {
         body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.spec.channels));
         body.push("add.u64 %rd_el, %rd_el, %rd_c;".into());
-        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, {base};", 4 * cells));
+        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, {base};", 4 * self.spec.width()));
     }
 
     /// `%rd_sp`: the thread's lanes of row `row` (an immediate) of the program's `rows` rows in `scratch`, laid as
