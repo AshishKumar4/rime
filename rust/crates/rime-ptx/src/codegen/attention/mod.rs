@@ -4218,6 +4218,8 @@ fn build_mma_sync_attn_kernel(
     // the part's first on: an unswizzled map's atoms, up to a box's 256 columns, may hold a part's first column inside.
     let places_part = shares && spec.value_parts() > 1 && uses_tma;
     let key_layout = TileLayout::of(spec, (spec.head_dim, spec.swizzle, spec.block_kv, uses_tma));
+    // A stage's values from its keys at `tiles`: the keys' tile itself where each load places its own column.
+    let values_of = |tiles: &str| if places_part { format!("mov.u32 %r_v_addr, {tiles};") } else { values_at(spec, "%r_v_addr", tiles, kv_tile_bytes) };
     let qk_steps = (spec.head_dim / mk).max(1);
     let pv_steps = (spec.block_kv / mk).max(1);
     let s_groups = (spec.block_kv / 8).max(2);
@@ -4396,7 +4398,7 @@ fn build_mma_sync_attn_kernel(
     // The first walk loads the keys alone.
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
         position(body, tile, "%r_load_kv");
-        body.push(values_at(spec, "%r_v_addr", "%r_sbase", kv_tile_bytes));
+        body.push(values_of("%r_sbase"));
         if keys_by_tma {
             if rounds {
                 body.extend([
@@ -4507,8 +4509,7 @@ fn build_mma_sync_attn_kernel(
         position(body, "%r_kidx", "%r_kv");
         // The stage's tiles, or with codes the one set.
         let tiles = if codes.is_some() { "%r_kv_smem" } else { "%r_sbase" };
-        let values = if places_part { format!("mov.u32 %r_v_addr, {tiles};") } else { values_at(spec, "%r_v_addr", tiles, kv_tile_bytes) };
-        body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values]);
+        body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values_of(tiles)]);
         // The stage's codes, landed and seen by every thread, into its tiles, before any product reads them.
         if let Some(codes) = &codes {
             codes::emit_code_convert(
