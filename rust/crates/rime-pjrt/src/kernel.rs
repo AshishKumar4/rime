@@ -14,7 +14,8 @@ use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
-    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, ScratchZeroRegion, TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
+    TensorDesc,
 };
 
 use crate::Error;
@@ -233,6 +234,11 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     }
 }
 
+/// Whether `plan` keeps every tensor stored by rows, as they are here.
+pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
+    plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
+}
+
 /// What Rime has for an operation.
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
@@ -291,10 +297,7 @@ impl Kernel {
             PlanOutcome::Declined(why) => return because(&why),
         };
         let RegionPlanRequest { operands, results, target, .. } = request;
-        let as_they_are = |layouts: &[Vec<u32>], tensors: &[TensorDesc]| {
-            layouts.iter().zip(tensors).all(|(layout, tensor)| *layout == tensor.minor_to_major)
-        };
-        if !as_they_are(&plan.operand_layouts, &operands) || !as_they_are(&plan.result_layouts, &results) {
+        if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.

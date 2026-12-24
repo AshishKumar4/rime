@@ -207,7 +207,9 @@ fn each_way(
 
 /// [`compile`] once the program is what each device does.
 pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
+    // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order.
     if let Some(device) = &target.device {
+        crate::fusion::recognize(&mut local.program, device)?;
         for_kernels(&mut local.program, device)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());

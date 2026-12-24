@@ -14,6 +14,7 @@ doctest = false
 rime-algebra = { path = "../rime-algebra" }
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
+rime-fusion = { path = "../rime-fusion" }
 rime-graph = { path = "../rime-graph" }
 rime-ptx = { path = "../rime-ptx" }
 rime-xla = { path = "../rime-xla" }
