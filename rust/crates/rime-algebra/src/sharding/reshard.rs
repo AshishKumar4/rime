@@ -1,16 +1,12 @@
 //! Self-verifying collective reshard planner with ordered suffix-stack ownership semantics,
 //! exact A* minimum-communication planning (including legal temporary placements and multi-axis
-//! ordered suffixes), and unconditional symbolic + concrete per-rank shard-offset verification
+//! ordered suffixes), and unconditional symbolic mixed-radix shard-offset verification
 //! (`rime_algebra::sharding::reshard`).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use super::{DeviceMesh, ShardingError, ShardingSpec};
-
-/// Maximum device count for full concrete per-rank `[lo, hi)` interval replay verification in
-/// addition to unconditional exact symbolic suffix-stack verification.
-const CONCRETE_VERIFY_MAX_DEVICES: u64 = 256;
 
 /// One explicit collective or local transition step emitted by [`plan_reshard`].
 ///
@@ -201,23 +197,6 @@ fn apply_collective_ordered(
     spec.validate(mesh, shape)
 }
 
-/// Enumerates all device coordinates in a mesh (`total_devices <= CONCRETE_VERIFY_MAX_DEVICES`).
-fn enumerate_coords(mesh: &DeviceMesh) -> Vec<BTreeMap<String, u64>> {
-    let mut coords = vec![BTreeMap::new()];
-    for (name, size) in mesh.axes() {
-        let mut next = Vec::with_capacity(coords.len() * (*size as usize));
-        for base in &coords {
-            for r in 0..u64::from(*size) {
-                let mut c = base.clone();
-                c.insert(name.clone(), r);
-                next.push(c);
-            }
-        }
-        coords = next;
-    }
-    coords
-}
-
 /// Symbolic mixed-radix affine interval descriptor `lo(c) = sum (c[a] * stride), len = extent`
 /// along one dimension. Verifies contiguous offset equivalence across ALL ranks for ANY mesh size
 /// (no 256-device cap!) in `O(|ops| + rank * |axes|)` time.
@@ -348,130 +327,6 @@ fn verify_symbolic_shard_offsets(
         return Err(ShardingError::VerificationFailed(format!(
             "symbolic mixed-radix shard offsets {cur:?} != target {expected:?}"
         )));
-    }
-    Ok(())
-}
-
-/// Concrete per-rank contiguous interval replay verifier (additional cross-check for meshes with
-/// `<= CONCRETE_VERIFY_MAX_DEVICES` devices; unconditional proof for all meshes is provided by
-/// [`verify_symbolic_shard_offsets`]).
-fn verify_concrete_shard_offsets(
-    mesh: &DeviceMesh,
-    global_shape: &[u64],
-    src: &ShardingSpec,
-    target: &ShardingSpec,
-    ops: &[CollectiveOp],
-) -> Result<(), ShardingError> {
-    if mesh.total_devices() > CONCRETE_VERIFY_MAX_DEVICES {
-        return Ok(());
-    }
-    let coords = enumerate_coords(mesh);
-    let rank = global_shape.len();
-    // Map full coordinate vector -> per-dim owned [lo, hi) range.
-    let mut state: BTreeMap<BTreeMap<String, u64>, Vec<(u64, u64)>> = BTreeMap::new();
-    for c in &coords {
-        let mut ranges = Vec::with_capacity(rank);
-        for d in 0..rank {
-            ranges.push(src.owned_range(mesh, global_shape, d, c)?);
-        }
-        state.insert(c.clone(), ranges);
-    }
-
-    let split_dim_by_axis = |st: &mut BTreeMap<BTreeMap<String, u64>, Vec<(u64, u64)>>,
-                             dim: usize,
-                             axis: &str|
-     -> Result<(), ShardingError> {
-        let sz = u64::from(mesh.axis_size(axis).ok_or_else(|| {
-            ShardingError::VerificationFailed(format!("unknown axis {axis:?}"))
-        })?);
-        for (c, ranges) in st.iter_mut() {
-            let (lo, hi) = ranges[dim];
-            let len = hi - lo;
-            if !len.is_multiple_of(sz) {
-                return Err(ShardingError::VerificationFailed(format!(
-                    "concrete split on dim {dim} len {len} not divisible by {axis}={sz}"
-                )));
-            }
-            let piece = len / sz;
-            let r = c[axis];
-            ranges[dim] = (lo + r * piece, lo + (r + 1) * piece);
-        }
-        Ok(())
-    };
-
-    let concat_dim_by_axis = |st: &mut BTreeMap<BTreeMap<String, u64>, Vec<(u64, u64)>>,
-                              dim: usize,
-                              axis: &str|
-     -> Result<(), ShardingError> {
-        let sz = u64::from(mesh.axis_size(axis).ok_or_else(|| {
-            ShardingError::VerificationFailed(format!("unknown axis {axis:?}"))
-        })?);
-        let snapshot = st.clone();
-        for (c, ranges) in st.iter_mut() {
-            let mut probe = c.clone();
-            probe.insert(axis.to_owned(), 0);
-            let (lo0, mut prev_hi) = snapshot[&probe][dim];
-            let piece0 = prev_hi - lo0;
-            for r in 1..sz {
-                probe.insert(axis.to_owned(), r);
-                let (lo_r, hi_r) = snapshot[&probe][dim];
-                if lo_r != prev_hi || hi_r - lo_r != piece0 {
-                    return Err(ShardingError::VerificationFailed(format!(
-                        "non-contiguous gather along dim {dim} axis {axis:?}: [{lo0},{prev_hi}) vs [{lo_r},{hi_r})"
-                    )));
-                }
-                prev_hi = hi_r;
-            }
-            ranges[dim] = (lo0, prev_hi);
-        }
-        Ok(())
-    };
-
-    for op in ops {
-        match op {
-            CollectiveOp::LocalSlice { axes, slice_dim }
-            | CollectiveOp::ReduceScatter {
-                axes,
-                scatter_dim: slice_dim,
-                ..
-            } => {
-                for a in axes {
-                    split_dim_by_axis(&mut state, *slice_dim, a)?;
-                }
-            }
-            CollectiveOp::AllGather { axes, gather_dim, .. } => {
-                for a in axes.iter().rev() {
-                    concat_dim_by_axis(&mut state, *gather_dim, a)?;
-                }
-            }
-            CollectiveOp::AllToAll {
-                axes,
-                concat_dim,
-                split_dim,
-                ..
-            } => {
-                for a in axes.iter().rev() {
-                    concat_dim_by_axis(&mut state, *concat_dim, a)?;
-                }
-                for a in axes {
-                    split_dim_by_axis(&mut state, *split_dim, a)?;
-                }
-            }
-            CollectiveOp::AllReduce { .. } | CollectiveOp::MarkReduced { .. } => {}
-        }
-    }
-
-    for c in &coords {
-        let got = &state[c];
-        for (d, &(lo, hi)) in got.iter().enumerate() {
-            let expected = target.owned_range(mesh, global_shape, d, c)?;
-            if (lo, hi) != expected {
-                return Err(ShardingError::VerificationFailed(format!(
-                    "rank {c:?} dim {d} owns [{lo},{hi}), expected [{},{})",
-                    expected.0, expected.1
-                )));
-            }
-        }
     }
     Ok(())
 }
@@ -788,8 +643,8 @@ fn plan_reshard_astar(
 /// Plans the minimum-communication legal ordered collective sequence transforming `src` into `dst`
 /// on `mesh` via exact A* shortest-path search over legal ordered-suffix `ReduceScatter`,
 /// `AllToAll` (including temporary placements and multi-axis suffixes), `AllGather`, `AllReduce`,
-/// and zero-cost `LocalSlice` transitions, then verifies both ordered suffix legality and
-/// unconditional symbolic + concrete shard offsets.
+/// and zero-cost `LocalSlice` transitions, then verifies ordered suffix legality and unconditional
+/// symbolic shard offsets.
 pub fn plan_reshard(
     mesh: &DeviceMesh,
     global_shape: &[u64],
@@ -884,10 +739,8 @@ pub fn plan_reshard(
         )));
     }
 
-    // Unconditional symbolic mixed-radix offset verification for ANY mesh size, plus concrete
-    // per-rank replay cross-check on <= 256-device meshes.
+    // Unconditional symbolic mixed-radix offset verification for ANY mesh size.
     verify_symbolic_shard_offsets(mesh, global_shape, &orig_canon, &target, &ops)?;
-    verify_concrete_shard_offsets(mesh, global_shape, &orig_canon, &target, &ops)?;
 
     let total_comm_bytes_per_device = u64::try_from(total_comm)
         .map_err(|_| ShardingError::InvalidSpec("total comm bytes exceed u64::MAX".into()))?;
@@ -895,4 +748,195 @@ pub fn plan_reshard(
         ops,
         total_comm_bytes_per_device,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enumerate_coords(mesh: &DeviceMesh) -> Vec<BTreeMap<String, u64>> {
+        let mut coords = vec![BTreeMap::new()];
+        for (name, size) in mesh.axes() {
+            let mut next = Vec::with_capacity(coords.len() * (*size as usize));
+            for base in &coords {
+                for r in 0..u64::from(*size) {
+                    let mut c = base.clone();
+                    c.insert(name.clone(), r);
+                    next.push(c);
+                }
+            }
+            coords = next;
+        }
+        coords
+    }
+
+    /// Differential per-rank concrete `[lo, hi)` interval replay oracle checking that every
+    /// collective sequence accepted by `verify_symbolic_shard_offsets` produces exact per-device
+    /// contiguous shard ranges matching `target.owned_range`.
+    fn verify_concrete_shard_offsets(
+        mesh: &DeviceMesh,
+        global_shape: &[u64],
+        src: &ShardingSpec,
+        target: &ShardingSpec,
+        ops: &[CollectiveOp],
+    ) -> Result<(), ShardingError> {
+        let coords = enumerate_coords(mesh);
+        let rank = global_shape.len();
+        let mut state: BTreeMap<BTreeMap<String, u64>, Vec<(u64, u64)>> = BTreeMap::new();
+        for c in &coords {
+            let mut ranges = Vec::with_capacity(rank);
+            for d in 0..rank {
+                ranges.push(src.owned_range(mesh, global_shape, d, c)?);
+            }
+            state.insert(c.clone(), ranges);
+        }
+
+        let split_dim_by_axis = |st: &mut BTreeMap<BTreeMap<String, u64>, Vec<(u64, u64)>>,
+                                 dim: usize,
+                                 axis: &str|
+         -> Result<(), ShardingError> {
+            let sz = u64::from(mesh.axis_size(axis).ok_or_else(|| {
+                ShardingError::VerificationFailed(format!("unknown axis {axis:?}"))
+            })?);
+            for (c, ranges) in st.iter_mut() {
+                let (lo, hi) = ranges[dim];
+                let len = hi - lo;
+                if !len.is_multiple_of(sz) {
+                    return Err(ShardingError::VerificationFailed(format!(
+                        "concrete split on dim {dim} len {len} not divisible by {axis}={sz}"
+                    )));
+                }
+                let piece = len / sz;
+                let r = c[axis];
+                ranges[dim] = (lo + r * piece, lo + (r + 1) * piece);
+            }
+            Ok(())
+        };
+
+        let concat_dim_by_axis = |st: &mut BTreeMap<BTreeMap<String, u64>, Vec<(u64, u64)>>,
+                                  dim: usize,
+                                  axis: &str|
+         -> Result<(), ShardingError> {
+            let sz = u64::from(mesh.axis_size(axis).ok_or_else(|| {
+                ShardingError::VerificationFailed(format!("unknown axis {axis:?}"))
+            })?);
+            let snapshot = st.clone();
+            for (c, ranges) in st.iter_mut() {
+                let mut probe = c.clone();
+                probe.insert(axis.to_owned(), 0);
+                let (lo0, mut prev_hi) = snapshot[&probe][dim];
+                let piece0 = prev_hi - lo0;
+                for r in 1..sz {
+                    probe.insert(axis.to_owned(), r);
+                    let (lo_r, hi_r) = snapshot[&probe][dim];
+                    if lo_r != prev_hi || hi_r - lo_r != piece0 {
+                        return Err(ShardingError::VerificationFailed(format!(
+                            "non-contiguous gather along dim {dim} axis {axis:?}: [{lo0},{prev_hi}) vs [{lo_r},{hi_r})"
+                        )));
+                    }
+                    prev_hi = hi_r;
+                }
+                ranges[dim] = (lo0, prev_hi);
+            }
+            Ok(())
+        };
+
+        for op in ops {
+            match op {
+                CollectiveOp::LocalSlice { axes, slice_dim }
+                | CollectiveOp::ReduceScatter {
+                    axes,
+                    scatter_dim: slice_dim,
+                    ..
+                } => {
+                    for a in axes {
+                        split_dim_by_axis(&mut state, *slice_dim, a)?;
+                    }
+                }
+                CollectiveOp::AllGather { axes, gather_dim, .. } => {
+                    for a in axes.iter().rev() {
+                        concat_dim_by_axis(&mut state, *gather_dim, a)?;
+                    }
+                }
+                CollectiveOp::AllToAll {
+                    axes,
+                    concat_dim,
+                    split_dim,
+                    ..
+                } => {
+                    for a in axes.iter().rev() {
+                        concat_dim_by_axis(&mut state, *concat_dim, a)?;
+                    }
+                    for a in axes {
+                        split_dim_by_axis(&mut state, *split_dim, a)?;
+                    }
+                }
+                CollectiveOp::AllReduce { .. } | CollectiveOp::MarkReduced { .. } => {}
+            }
+        }
+
+        for c in &coords {
+            let got = &state[c];
+            for (d, &(lo, hi)) in got.iter().enumerate() {
+                let expected = target.owned_range(mesh, global_shape, d, c)?;
+                if (lo, hi) != expected {
+                    return Err(ShardingError::VerificationFailed(format!(
+                        "rank {c:?} dim {d} owns [{lo},{hi}), expected [{},{})",
+                        expected.0, expected.1
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mk_spec(dims: &[&[&str]], unreduced: &[&str], reduced: &[&str]) -> ShardingSpec {
+        ShardingSpec {
+            dims: dims
+                .iter()
+                .map(|d| d.iter().map(|s| (*s).to_owned()).collect())
+                .collect(),
+            unreduced: unreduced.iter().map(|s| (*s).to_owned()).collect(),
+            reduced: reduced.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn symbolic_verifier_matches_concrete_rank_replay_across_meshes() {
+        let mesh = DeviceMesh::new(vec![
+            ("dp".into(), 2),
+            ("fsdp".into(), 2),
+            ("tp".into(), 4),
+        ])
+        .unwrap();
+        let cases: &[(&[u64], ShardingSpec, ShardingSpec)] = &[
+            (
+                &[32, 64],
+                mk_spec(&[&["dp", "fsdp"], &["tp"]], &[], &[]),
+                mk_spec(&[&["tp", "dp"], &["fsdp"]], &[], &[]),
+            ),
+            (
+                &[32, 64],
+                mk_spec(&[&["dp"], &[]], &["fsdp", "tp"], &[]),
+                mk_spec(&[&["dp", "fsdp"], &["tp"]], &[], &[]),
+            ),
+            (
+                &[32, 64, 16],
+                mk_spec(&[&["dp"], &["fsdp"], &["tp"]], &[], &[]),
+                mk_spec(&[&["tp"], &["dp"], &["fsdp"]], &[], &[]),
+            ),
+            (
+                &[32, 64],
+                mk_spec(&[&["dp", "tp"], &[]], &[], &["fsdp"]),
+                mk_spec(&[&["fsdp"], &["dp"]], &[], &["tp"]),
+            ),
+        ];
+        for (shape, src, dst) in cases {
+            let plan = plan_reshard(&mesh, shape, 2, src, dst).expect("plan_reshard");
+            let src_c = src.canonical(&mesh).unwrap();
+            let dst_c = dst.canonical(&mesh).unwrap();
+            verify_concrete_shard_offsets(&mesh, shape, &src_c, &dst_c, &plan.ops)
+                .expect("concrete per-rank oracle agrees with symbolic verifier");
+        }
+    }
 }
