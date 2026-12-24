@@ -1136,12 +1136,11 @@ pub fn emit_stage_rowmajor_tile_to_smem(
 }
 
 /// How a staged tile's pieces are copied (`emit_stage_rows`): 16 bytes at a time by `cp.async` where every piece
-/// starts at a multiple of 16 bytes, which the launch tells (`Either`), or known so as the kernel is made, its ABI
-/// stating it (`Whole`), or element by element (`Elements`).
+/// starts at a multiple of 16 bytes, which the launch tells (its operand's start and its rows' length, `Either`),
+/// or element by element (`Elements`: rows no ABI holds to whole pieces).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Copies {
     Either,
-    Whole,
     Elements,
 }
 
@@ -1172,7 +1171,6 @@ pub(crate) fn emit_stage_rows(
 
     let paths: &[bool] = match copies {
         Copies::Either => &[true, false],
-        Copies::Whole => &[true],
         Copies::Elements => &[false],
     };
     if copies == Copies::Either {
@@ -1277,8 +1275,8 @@ pub(crate) struct NMinorB {
     pub(crate) tile_n: u32,
     /// A warp's columns of the tile.
     pub(crate) warp_n: u32,
-    /// Whether B's rows are whole 16-byte pieces (N a multiple of 8), copied 16 bytes at a time and so stated by the
-    /// kernel's ABI (`n_rule`); else element by element.
+    /// Whether B's rows are whole 16-byte pieces (N a multiple of 8, as the kernel's ABI states, `n_rule`), copied
+    /// 16 bytes at a time where the operand starts on one (a view may start past one); else element by element.
     pub(crate) aligned: bool,
 }
 
@@ -1347,7 +1345,7 @@ impl NMinorB {
             ("%r_nb_row", "%r_nb_col"),
             TileRowSource::Direct { base_row: k_start, row_lim: k },
             StageLayout::Swizzled { mask: self.mask() },
-            if self.aligned { Copies::Whole } else { Copies::Elements },
+            if self.aligned { Copies::Either } else { Copies::Elements },
             tag,
         );
     }
