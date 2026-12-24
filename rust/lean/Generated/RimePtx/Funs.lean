@@ -29930,6 +29930,372 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
             })
     | core.result.Result.Err _ => ok r
 
+/-- [rime_ptx::codegen::semantics::length]: loop body 0:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 232:4-238:5 -/
+@[rust_loop_body]
+def codegen.semantics.length_loop.body
+  (left : Std.U128) (found : Std.U32) («by» : Std.U32) :
+  Result (ControlFlow (Std.U128 × Std.U32 × Std.U32) (Std.U128 × Std.U32))
+  := do
+  if «by» > 0#u32
+  then
+    let i ← 1#u128 <<< «by»
+    let (left1, found1) ←
+      if left >= i
+      then
+        do
+        let left2 ← left / i
+        let found2 ← found + «by»
+        ok (left2, found2)
+      else ok (left, found)
+    let by1 ← «by» / 2#u32
+    ok (cont (left1, found1, by1))
+  else ok (done (left, found))
+
+/-- [rime_ptx::codegen::semantics::length]: loop 0:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 232:4-238:5 -/
+@[rust_loop]
+def codegen.semantics.length_loop
+  (left : Std.U128) (found : Std.U32) («by» : Std.U32) :
+  Result (Std.U128 × Std.U32)
+  := do
+  loop
+    (fun (left1, found1, by1) => codegen.semantics.length_loop.body left1
+      found1 by1)
+    (left, found, «by»)
+
+/-- [rime_ptx::codegen::semantics::length]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 229:0-240:1 -/
+def codegen.semantics.length (val : Std.U128) : Result Std.U32 := do
+  let (left, found) ← codegen.semantics.length_loop val 0#u32 64#u32
+  let i ← lift (UScalar.cast .U32 left)
+  found + i
+
+/-- [rime_ptx::codegen::semantics::holds]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 424:0-433:1 -/
+def codegen.semantics.holds
+  («by» : codegen.semantics.Comparison) (a : Std.I128) (b : Std.I128) :
+  Result Bool
+  := do
+  match «by» with
+  | codegen.semantics.Comparison.Eq => ok (a = b)
+  | codegen.semantics.Comparison.Ne => ok (a != b)
+  | codegen.semantics.Comparison.Lt => ok (a < b)
+  | codegen.semantics.Comparison.Le => ok (a <= b)
+  | codegen.semantics.Comparison.Gt => ok (a > b)
+  | codegen.semantics.Comparison.Ge => ok (a >= b)
+
+/-- [rime_ptx::codegen::semantics::number]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 513:0-516:1 -/
+def codegen.semantics.number
+  (signed : Bool) (width : Std.U32) (a : Std.U64) : Result Std.I128 := do
+  let i ← lift (UScalar.hcast .I128 a)
+  let i1 ← 1#i128 <<< width
+  let val ← i % i1
+  if signed
+  then
+    let i2 ← width - 1#u32
+    let i3 ← 1#i128 <<< i2
+    if val >= i3
+    then val - i1
+    else ok val
+  else ok val
+
+/-- [rime_ptx::codegen::semantics::wrapped]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 519:0-521:1 -/
+def codegen.semantics.wrapped
+  (width : Std.U32) (val : Std.I128) : Result Std.U64 := do
+  let i ← 1#i128 <<< width
+  let i1 ← core.num.I128.rem_euclid val i
+  ok (IScalar.hcast .U64 i1)
+
+/-- [rime_ptx::codegen::semantics::int_add]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 523:0-525:1
+    Visibility: public -/
+def codegen.semantics.int_add
+  (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.number false width a
+  let i1 ← codegen.semantics.number false width b
+  let i2 ← i + i1
+  codegen.semantics.wrapped width i2
+
+/-- [rime_ptx::codegen::semantics::int_sub]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 527:0-529:1
+    Visibility: public -/
+def codegen.semantics.int_sub
+  (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.number false width a
+  let i1 ← codegen.semantics.number false width b
+  let i2 ← i - i1
+  codegen.semantics.wrapped width i2
+
+/-- [rime_ptx::codegen::semantics::int_neg]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 531:0-533:1
+    Visibility: public -/
+def codegen.semantics.int_neg
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.number false width a
+  let i1 ← -. i
+  codegen.semantics.wrapped width i1
+
+/-- [rime_ptx::codegen::semantics::int_abs]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 535:0-538:1
+    Visibility: public -/
+def codegen.semantics.int_abs
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let val ← codegen.semantics.number true width a
+  let val1 ← if val < 0#i128
+               then -. val
+               else ok val
+  codegen.semantics.wrapped width val1
+
+/-- [rime_ptx::codegen::semantics::mul_lo]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 541:0-544:1
+    Visibility: public -/
+def codegen.semantics.mul_lo
+  (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let i ← lift (UScalar.cast .U128 a)
+  let i1 ← 1#u128 <<< width
+  let i2 ← i % i1
+  let i3 ← lift (UScalar.cast .U128 b)
+  let i4 ← i3 % i1
+  let all ← i2 * i4
+  let i5 ← all % i1
+  ok (UScalar.cast .U64 i5)
+
+/-- [rime_ptx::codegen::semantics::mul_hi]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 547:0-550:1
+    Visibility: public -/
+def codegen.semantics.mul_hi
+  (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let i ← lift (UScalar.cast .U128 a)
+  let i1 ← 1#u128 <<< width
+  let i2 ← i % i1
+  let i3 ← lift (UScalar.cast .U128 b)
+  let i4 ← i3 % i1
+  let all ← i2 * i4
+  let i5 ← all / i1
+  ok (UScalar.cast .U64 i5)
+
+/-- [rime_ptx::codegen::semantics::mul_wide]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 553:0-555:1
+    Visibility: public -/
+def codegen.semantics.mul_wide
+  (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let i ← 1#u64 <<< 32#i32
+  let i1 ← a % i
+  let i2 ← b % i
+  i1 * i2
+
+/-- [rime_ptx::codegen::semantics::mad_lo]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 557:0-559:1
+    Visibility: public -/
+def codegen.semantics.mad_lo
+  (width : Std.U32) (a : Std.U64) (b : Std.U64) (c : Std.U64) :
+  Result Std.U64
+  := do
+  let i ← codegen.semantics.mul_lo width a b
+  codegen.semantics.int_add width i c
+
+/-- [rime_ptx::codegen::semantics::int_div]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 562:0-565:1
+    Visibility: public -/
+def codegen.semantics.int_div
+  (signed : Bool) (width : Std.U32) (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let «by» ← codegen.semantics.number signed width b
+  if «by» = 0#i128
+  then codegen.semantics.wrapped width (-1)#i128
+  else
+    let i ← codegen.semantics.number signed width a
+    let i1 ← i / «by»
+    codegen.semantics.wrapped width i1
+
+/-- [rime_ptx::codegen::semantics::int_rem]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 568:0-571:1
+    Visibility: public -/
+def codegen.semantics.int_rem
+  (signed : Bool) (width : Std.U32) (a : Std.U64) (b : Std.U64) :
+  Result Std.U64
+  := do
+  let val ← codegen.semantics.number signed width a
+  let «by» ← codegen.semantics.number signed width b
+  let val1 ← if «by» = 0#i128
+               then ok val
+               else val % «by»
+  codegen.semantics.wrapped width val1
+
+/-- [rime_ptx::codegen::semantics::int_min_max]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 573:0-576:1
+    Visibility: public -/
+def codegen.semantics.int_min_max
+  (signed : Bool) (larger : Bool) (width : Std.U32) (a : Std.U64) (b : Std.U64)
+  :
+  Result Std.U64
+  := do
+  let x ← codegen.semantics.number signed width a
+  let y ← codegen.semantics.number signed width b
+  let x1 ← if (x < y) != larger
+             then ok x
+             else ok y
+  codegen.semantics.wrapped width x1
+
+/-- [rime_ptx::codegen::semantics::int_compare]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 578:0-580:1
+    Visibility: public -/
+def codegen.semantics.int_compare
+  («by» : codegen.semantics.Comparison) (signed : Bool) (width : Std.U32)
+  (a : Std.U64) (b : Std.U64) :
+  Result Bool
+  := do
+  let i ← codegen.semantics.number signed width a
+  let i1 ← codegen.semantics.number signed width b
+  codegen.semantics.holds «by» i i1
+
+/-- [rime_ptx::codegen::semantics::shl]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 583:0-586:1
+    Visibility: public -/
+def codegen.semantics.shl
+  (width : Std.U32) (a : Std.U64) («by» : Std.U64) : Result Std.U64 := do
+  let i ← 1#u64 <<< 32#i32
+  let by1 ← «by» % i
+  let i1 ← lift (UScalar.cast .U64 width)
+  if by1 >= i1
+  then ok 0#u64
+  else
+    let i2 ← lift (UScalar.cast .U128 a)
+    let i3 ← 1#u128 <<< by1
+    let i4 ← i2 * i3
+    let i5 ← 1#u128 <<< width
+    let i6 ← i4 % i5
+    ok (UScalar.cast .U64 i6)
+
+/-- [rime_ptx::codegen::semantics::shr]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 589:0-593:1
+    Visibility: public -/
+def codegen.semantics.shr
+  (signed : Bool) (width : Std.U32) (a : Std.U64) («by» : Std.U64) :
+  Result Std.U64
+  := do
+  let i ← 1#u64 <<< 32#i32
+  let by1 ← «by» % i
+  let i1 ← lift (UScalar.cast .U64 width)
+  let by2 ← if by1 > i1
+              then ok (UScalar.cast .U64 width)
+              else ok by1
+  let i2 ← codegen.semantics.number signed width a
+  let i3 ← 1#i128 <<< by2
+  let i4 ← core.num.I128.div_euclid i2 i3
+  codegen.semantics.wrapped width i4
+
+/-- [rime_ptx::codegen::semantics::low]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 596:0-598:1
+    Visibility: public -/
+def codegen.semantics.low
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let i ← lift (UScalar.cast .U128 a)
+  let i1 ← 1#u128 <<< width
+  let i2 ← i % i1
+  ok (UScalar.cast .U64 i2)
+
+/-- [rime_ptx::codegen::semantics::extended]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 601:0-603:1
+    Visibility: public -/
+def codegen.semantics.extended
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.number true width a
+  codegen.semantics.wrapped 64#u32 i
+
+/-- [rime_ptx::codegen::semantics::joined]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 606:0-608:1
+    Visibility: public -/
+def codegen.semantics.joined
+  (width : Std.U32) (high : Std.U64) (low : Std.U64) : Result Std.U64 := do
+  let i ← 1#u64 <<< width
+  let i1 ← high % i
+  let i2 ← i1 * i
+  let i3 ← low % i
+  i2 + i3
+
+/-- [rime_ptx::codegen::semantics::not]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 610:0-612:1
+    Visibility: public -/
+def codegen.semantics.not
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.low width core.num.U64.MAX
+  let i1 ← codegen.semantics.low width a
+  i - i1
+
+/-- [rime_ptx::codegen::semantics::select]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 614:0-616:1
+    Visibility: public -/
+def codegen.semantics.select
+  (first : Bool) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  if first
+  then ok a
+  else ok b
+
+/-- [rime_ptx::codegen::semantics::funnel]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 619:0-623:1
+    Visibility: public -/
+def codegen.semantics.funnel
+  (low : Std.U64) (high : Std.U64) («by» : Std.U64) : Result Std.U64 := do
+  let all ← codegen.semantics.joined 32#u32 high low
+  let i ← 1#u64 <<< 32#i32
+  let by1 ← «by» % i
+  let by2 ← if by1 > 32#u64
+              then ok 32#u64
+              else ok by1
+  let i1 ← 1#u64 <<< by2
+  let i2 ← all / i1
+  i2 % i
+
+/-- [rime_ptx::codegen::semantics::clz]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 625:0-627:1
+    Visibility: public -/
+def codegen.semantics.clz
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let i ← codegen.semantics.low width a
+  let i1 ← lift (UScalar.cast .U128 i)
+  let i2 ← codegen.semantics.length i1
+  let i3 ← width - i2
+  ok (UScalar.cast .U64 i3)
+
+/-- [rime_ptx::codegen::semantics::popc]: loop body 0:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 631:4-634:5
+    Visibility: public -/
+@[rust_loop_body]
+def codegen.semantics.popc_loop.body
+  (left : Std.U64) (ones : Std.U64) :
+  Result (ControlFlow (Std.U64 × Std.U64) Std.U64)
+  := do
+  if left > 0#u64
+  then
+    let i ← left % 2#u64
+    let ones1 ← ones + i
+    let left1 ← left / 2#u64
+    ok (cont (left1, ones1))
+  else ok (done ones)
+
+/-- [rime_ptx::codegen::semantics::popc]: loop 0:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 631:4-634:5
+    Visibility: public -/
+@[rust_loop]
+def codegen.semantics.popc_loop
+  (left : Std.U64) (ones : Std.U64) : Result Std.U64 := do
+  loop
+    (fun (left1, ones1) => codegen.semantics.popc_loop.body left1 ones1)
+    (left, ones)
+
+/-- [rime_ptx::codegen::semantics::popc]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 629:0-636:1
+    Visibility: public -/
+def codegen.semantics.popc
+  (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
+  let left ← codegen.semantics.low width a
+  codegen.semantics.popc_loop left 0#u64
+
 /-- [rime_ptx::codegen::tma::TMA_SPEC_WIRE_BYTES]
     Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 30:0-30:43
     Visibility: public -/
