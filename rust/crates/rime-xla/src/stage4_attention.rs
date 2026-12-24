@@ -512,6 +512,11 @@ fn build_attention_plan(
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let accurate = attrs.take_bool("accurate", false)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    // The products' precision as JAX states it: the vector kernels multiply in fp32, its highest, either way.
+    match attrs.take_str("precision")? {
+        None | Some("default" | "highest") => {}
+        Some(other) => return Ok(Err(format!("unsupported attention precision {other:?}: \"default\" or \"highest\""))),
+    }
 
     let plan = match req.composite_name.as_str() {
         COMPOSITE_ATTENTION_DECODE_SPLIT_KV | COMPOSITE_ATTENTION_DECODE_DIRECT => {
