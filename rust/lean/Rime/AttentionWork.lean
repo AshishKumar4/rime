@@ -98,7 +98,6 @@ theorem tiled_macs_gap (heads seq dim bq bkv : ℕ) (hseq : 0 < seq) :
   refine hcast.trans (le_of_eq ?_)
   push_cast
   field_simp
-  ring
 
 /-- **The gap holds of every forward plan Rime derives**: `derive_attention_plan`'s tiles have positive extents
 (`AttentionPlanOk`), so they form every score, and the forward's multiply-adds are within the tiles' gap of NV's. -/
