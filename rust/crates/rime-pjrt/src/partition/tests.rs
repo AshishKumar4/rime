@@ -11,7 +11,7 @@ use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
 use crate::options::{Options, Which};
 use crate::program::{
-    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Unary, Value,
+    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Space, Unary, Value,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -327,7 +327,7 @@ fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
             let tensor = maker.program.bodies[inner].args[0];
             let found = maker.op(inner, op, &[tensor], (Element::S32, &[16]));
             maker.program.bodies[inner].results = vec![found];
-            let function = Function { name: "played".into(), body: inner, params: vec![Default::default()], results: vec![None] };
+            let function = Function { name: "played".into(), body: inner, params: vec![Default::default()], results: vec![None], spaces: vec![Space::Device] };
             maker.program.functions.push(function);
             let composite = Composite { name: "played".into(), version: 1, attrs: Vec::new(), function: 1 };
             maker.op(0, Op::Composite(composite), &[x], (Element::S32, &[16]))
@@ -837,7 +837,7 @@ fn composites_stay_whole_where_devices_have_whole_rows() {
         let inside = maker.program.bodies[body].args[0];
         let sum = maker.reduce(body, inside, &[1], Binary::Add, 0);
         maker.program.bodies[body].results = vec![sum];
-        let function = Function { name: "sums".into(), body, params: vec![Default::default()], results: vec![None] };
+        let function = Function { name: "sums".into(), body, params: vec![Default::default()], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
         let composite = Composite { name: "sums".into(), version: 1, attrs: Vec::new(), function: 1 };
         let sums = maker.op(0, Op::Composite(composite), &[x], (Element::S32, &[8]));
@@ -931,7 +931,7 @@ fn a_composite_can_branch_on_what_is_around_it() {
         maker.program.bodies[ways[1]].results = vec![negated];
         let chosen = maker.op(body, Op::Case { bodies: ways.to_vec() }, &[which_way], of);
         maker.program.bodies[body].results = vec![chosen];
-        let function = Function { name: "ways".into(), body, params: vec![Default::default(); 2], results: vec![None] };
+        let function = Function { name: "ways".into(), body, params: vec![Default::default(); 2], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
         let composite = Composite { name: "ways".into(), version: 1, attrs: Vec::new(), function: 1 };
         let found = maker.op(0, Op::Composite(composite), &[which, x], of);
@@ -962,7 +962,7 @@ fn a_composite_in_another_is_split_with_it() {
     let square = maker.op(outer, Op::Binary(Binary::Multiply), &[sums, sums], (Element::S32, &[16]));
     maker.program.bodies[outer].results = vec![square];
     for (name, body) in [("inner", inner), ("outer", outer)] {
-        let function = Function { name: name.into(), body, params: vec![Default::default()], results: vec![None] };
+        let function = Function { name: name.into(), body, params: vec![Default::default()], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
     }
     let found = maker.op(0, composite(2), &[x], (Element::S32, &[16]));
@@ -999,7 +999,7 @@ fn a_composite_can_go_over_devices() {
     let ways = [0; 2].map(|_| maker.body(&[]));
     for (nth, body) in [(1, inner), (2, outer)] {
         let count = maker.program.bodies[body].args.len();
-        let function = Function { name: format!("of {nth}"), body, params: vec![Default::default(); count], results: vec![None] };
+        let function = Function { name: format!("of {nth}"), body, params: vec![Default::default(); count], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
     }
     let composite = |function| Op::Composite(Composite { name: "sums".into(), version: 1, attrs: Vec::new(), function });
