@@ -1472,7 +1472,7 @@ fn build_ws_tcgen05_kernel(
     );
     // Operands read through programs (`hooked::Read`): A's rows span `M_src` (M where dense), B's its N.
     let a_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
-    let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some("%r_g"), req.accurate);
+    let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some(("%r_g", gw)), req.accurate);
     if !a_uses_tma && !a_copied {
         let row_lim = if is_gmm { "%r_gend" } else { "%r_M" };
         let rows = if has_gather {

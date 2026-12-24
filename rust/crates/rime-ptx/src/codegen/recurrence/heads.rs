@@ -125,18 +125,26 @@ pub(super) enum Column<'a> {
     At(u32),
 }
 
-/// `%rd_ptr`, the address of `col` (`Column`, a 16-bit element's) of row `row` of `base`'s rows `row_bytes` apart:
-/// the row's place in 64 bits, rows of many heads' tokens lying further apart than a u32 reaches (`[B, T, H, D]`).
-pub(super) fn emit_row_address(body: &mut Vec<String>, base: &str, row: &str, row_bytes: u64, col: Column<'_>) {
+/// `%rd_ptr`, the address of `col` (`Column`, an element of `element` bytes) of row `row` of `base`'s rows
+/// `row_bytes` apart: the row's place in 64 bits, rows of many heads' tokens lying further apart than a u32 reaches
+/// (`[B, T, H, D]`).
+pub(super) fn emit_row_address(
+    body: &mut Vec<String>,
+    base: &str,
+    row: &str,
+    row_bytes: u64,
+    col: Column<'_>,
+    element: u32,
+) {
     body.push(format!("cvt.u64.u32 %rd_off, {row};"));
     body.push(format!("mul.lo.u64 %rd_off, %rd_off, {row_bytes};"));
     body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
     match col {
         Column::Of(register) => {
-            body.push(format!("mul.wide.u32 %rd_off, {register}, 2;"));
+            body.push(format!("mul.wide.u32 %rd_off, {register}, {element};"));
             body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
         }
         Column::At(0) => {}
-        Column::At(at) => body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(at) * 2)),
+        Column::At(at) => body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(at) * u64::from(element))),
     }
 }
