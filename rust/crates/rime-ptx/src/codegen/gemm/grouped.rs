@@ -2622,7 +2622,8 @@ fn emit_promote_mma_sync_step(
                 body.push(format!("mov.f32 {scale}, 0f00000000;"));
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push(format!("@!%p_col_ok bra {label};"));
-                body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+                let col = emit_step_scale_column(body, "%r_gcol", tiled);
+                body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
                 body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
                 body.push(format!("ld.global.f32 {scale}, [%rd_ep_ptr];"));
                 body.push(format!("{label}:"));
@@ -3880,8 +3881,7 @@ fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
             body.push("mov.f32 %f_cs, 0f00000000;".into());
             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_K;".into());
             body.push(format!("@!%p_col_ok bra {label};"));
-            let col = emit_step_scale_column(body, "%r_gcol", tiled);
-            body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
+            body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
             body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
             body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
             body.push(format!("{label}:"));
