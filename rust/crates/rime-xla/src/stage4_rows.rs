@@ -5013,9 +5013,29 @@ mod tests {
         );
 
         // R1c: element-program epilogue on fwd (`hook=`) + epilogue derivative & cotangent hooks on bwd.
-        let fwd_ep = "h1 l1;lane 0;silu 0;o 1 f32";
-        let bwd_ep = "h1 l1;lane 0;sig 0;o 1 f32";
-        let bwd_cot = "h1 l1;s bf16 * *;lane 0;side 0;add 0 1;o 2 bf16";
+        let (fwd_ep, bwd_ep, bwd_cot) = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Index, Unary};
+            let mut f = Builder::new(1);
+            let fy = f.lane(0).unwrap();
+            let fo = f.unary(Unary::Silu, fy).unwrap();
+            f.output(fo, HookDtype::F32).unwrap();
+            let mut bp = Builder::new(1);
+            let by = bp.lane(0).unwrap();
+            let bs = bp.unary(Unary::Sigmoid, by).unwrap();
+            bp.output(bs, HookDtype::F32).unwrap();
+            let mut bc = Builder::new(1);
+            let dx = bc.lane(0).unwrap();
+            let side = bc
+                .side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH })
+                .unwrap();
+            let sum = bc.binary(Binary::Add, dx, side).unwrap();
+            bc.output(sum, HookDtype::Bf16).unwrap();
+            (
+                f.build().unwrap().canonical(),
+                bp.build().unwrap().canonical(),
+                bc.build().unwrap().canonical(),
+            )
+        };
         let _ = plan_and_compile(
             COMPOSITE_ROW_NORM_FWD,
             vec![
@@ -5029,7 +5049,7 @@ mod tests {
             vec![
                 ("kind", AttrValue::Str("rmsnorm".into())),
                 ("has_weight", AttrValue::Bool(true)),
-                ("hook", AttrValue::Str(fwd_ep.into())),
+                ("hook", AttrValue::Str(fwd_ep)),
             ],
         );
         let _ = plan_and_compile(
@@ -5049,8 +5069,8 @@ mod tests {
             vec![
                 ("kind", AttrValue::Str("rmsnorm".into())),
                 ("has_weight", AttrValue::Bool(true)),
-                ("epilogue_hook", AttrValue::Str(bwd_ep.into())),
-                ("hook", AttrValue::Str(bwd_cot.into())),
+                ("epilogue_hook", AttrValue::Str(bwd_ep)),
+                ("hook", AttrValue::Str(bwd_cot)),
             ],
         );
 
@@ -5153,13 +5173,31 @@ mod tests {
                 ("has_other", AttrValue::Bool(true)),
             ],
         );
-        let gr_hook = "h1 l4;s bf16 * 4*;lane 0;side 0 0;add 0 1;lane 1;side 0 1;add 3 4;lane 2;side 0 2;add 6 7;lane 3;side 0 3;add 9 10;o 2 bf16;o 5 bf16;o 8 bf16;o 11 bf16";
+        let gr_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Index};
+            let mut b = Builder::new(4);
+            for s in 0..4u16 {
+                let lane = b.lane(s as u8).unwrap();
+                let side = b
+                    .side(
+                        HookDtype::Bf16,
+                        Index { group: false, row: Axis::EACH, col: Axis::Part { at: s, count: 4 } },
+                    )
+                    .unwrap();
+                let sum = b.binary(Binary::Add, lane, side).unwrap();
+                b.output(sum, HookDtype::Bf16).unwrap();
+            }
+            b.build().unwrap().canonical()
+        };
         let _ = plan_and_compile(
             COMPOSITE_GATED_READ,
             vec![
                 tensor(Dtype::Bf16, &[16, 4 * 256], false),
                 tensor(Dtype::Bf16, &[16, 4 * 256], false),
                 tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
                 tensor(Dtype::Bf16, &[16, 4 * 256], false),
             ],
             vec![
@@ -5170,7 +5208,7 @@ mod tests {
                 ("ways", AttrValue::I64(4)),
                 ("backward", AttrValue::Bool(true)),
                 ("run_cols", AttrValue::I64(16)),
-                ("hook", AttrValue::Str(gr_hook.into())),
+                ("hook", AttrValue::Str(gr_hook)),
                 ("hook_outs", AttrValue::Str("parted".into())),
             ],
         );

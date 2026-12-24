@@ -2893,7 +2893,7 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.push("ld.param.u64 %rd_dstate, [p_dstate]; cvta.to.global.u64 %rd_dstate, %rd_dstate;".into());
         }
         if opts.last_partial {
-            body.push("ld.param.u64 %rd_danch, [p_danchor]; cvta.to.global.u64 %rd_danch, %rd_danchor;".into());
+            body.push("ld.param.u64 %rd_danch, [p_danchor]; cvta.to.global.u64 %rd_danch, %rd_danch;".into());
         }
     }
     body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols]; ld.param.f32 %f_eps, [p_eps];".into());

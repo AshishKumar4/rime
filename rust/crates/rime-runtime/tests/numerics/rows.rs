@@ -3,7 +3,7 @@
 //! - R2: `MixedSourcesOptions` (`backward`, `last_partial` `Partial(state, anchor)`, `emit_stream`, `shifted`)
 //! - R3: `GatedReadSpec` (forward + interleaved `run_cols` backward with `other` and `parted` cotangent hook)
 
-use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
+use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
@@ -129,12 +129,33 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
 
     // 2. Forward activation epilogue (`silu`) + backward epilogue derivative + cotangent hook (`+ res`).
     // silu'(y) = sig(y) * (1 + y * (1 - sig(y)))
-    let fwd_ep = Program::parse("h1 l1;lane 0;silu 0;o 1 f32").unwrap();
-    let bwd_ep = Program::parse(
-        "h1 l1;lane 0;sig 0;c 1.0;sub 2 1;mul 0 3;add 2 4;mul 1 5;o 6 f32",
-    )
-    .unwrap();
-    let bwd_cot = Program::parse("h1 l1;s bf16 * *;lane 0;side 0;add 0 1;o 2 bf16").unwrap();
+    let fwd_ep = {
+        let mut b = Builder::new(1);
+        let y = b.lane(0).unwrap();
+        let o = b.unary(Unary::Silu, y).unwrap();
+        b.output(o, HookDtype::F32).unwrap();
+        b.build().unwrap()
+    };
+    let bwd_ep = {
+        let mut b = Builder::new(1);
+        let y = b.lane(0).unwrap();
+        let s = b.unary(Unary::Sigmoid, y).unwrap();
+        let one = b.constant(1.0).unwrap();
+        let oms = b.binary(Binary::Sub, one, s).unwrap();
+        let y_oms = b.binary(Binary::Mul, y, oms).unwrap();
+        let fac = b.binary(Binary::Add, one, y_oms).unwrap();
+        let slope = b.binary(Binary::Mul, s, fac).unwrap();
+        b.output(slope, HookDtype::F32).unwrap();
+        b.build().unwrap()
+    };
+    let bwd_cot = {
+        let mut b = Builder::new(1);
+        let dx = b.lane(0).unwrap();
+        let side = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH }).unwrap();
+        let sum = b.binary(Binary::Add, dx, side).unwrap();
+        b.output(sum, HookDtype::Bf16).unwrap();
+        b.build().unwrap()
+    };
 
     let k_ep_fwd = load(
         &gpu,
@@ -477,10 +498,25 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         .run(k_bwd.launch(&[&d_up, &d_st, &d_dr, &d_oth], &[&r_dup, &r_dst], &[]).unwrap())
         .unwrap();
 
-    let hook = Program::parse(
-        "h1 l4;s bf16 * 4*;lane 0;side 0 0;add 0 1;lane 1;side 0 1;add 3 4;lane 2;side 0 2;add 6 7;lane 3;side 0 3;add 9 10;o 2 bf16;o 5 bf16;o 8 bf16;o 11 bf16",
-    )
-    .unwrap();
+    let hook = {
+        let mut b = Builder::new(ways as u8);
+        for s in 0..ways as u16 {
+            let lane = b.lane(s as u8).unwrap();
+            let side = b
+                .side(
+                    HookDtype::Bf16,
+                    Index {
+                        group: false,
+                        row: Axis::EACH,
+                        col: Axis::Part { at: s, count: ways as u16 },
+                    },
+                )
+                .unwrap();
+            let sum = b.binary(Binary::Add, lane, side).unwrap();
+            b.output(sum, HookDtype::Bf16).unwrap();
+        }
+        b.build().unwrap()
+    };
     let outs = [CollapsedHookOut::Parted(HookDtype::Bf16)];
     let k_bwd_hk = load(
         &gpu,
@@ -494,7 +530,11 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
     let r_dup2 = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
     let r_hk = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
     stream
-        .run(k_bwd_hk.launch(&[&d_up, &d_st, &d_dr, &d_oth], &[&r_dup2, &r_hk], &[]).unwrap())
+        .run(
+            k_bwd_hk
+                .launch(&[&d_up, &d_st, &d_dr, &d_oth, &d_oth, &d_oth, &d_oth], &[&r_dup2, &r_hk], &[])
+                .unwrap(),
+        )
         .unwrap();
 
     let mut want_out = vec![0.0f64; rows * cols];
