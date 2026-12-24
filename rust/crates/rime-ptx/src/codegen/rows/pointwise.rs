@@ -6,7 +6,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::hooks::{Dtype as HookDtype, Extent};
+use crate::codegen::hooks::Extent;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -934,17 +934,6 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
     body.push("cvt.rn.f32.u32 %f_cols, %r_cols;".into());
     body.push(format!("mul.wide.u32 %rd_d_bytes, %r_cols, {elem_bytes};"));
 
-    let emit_round_hook_out = |body: &mut Vec<String>, reg: &str, dtype: HookDtype| match dtype {
-        HookDtype::Bf16 => emit_round_to_io_f32(body, reg, ReductionIoDType::Bf16),
-        HookDtype::F16 => emit_round_to_io_f32(body, reg, ReductionIoDType::F16),
-        HookDtype::F32
-        | HookDtype::F8E4M3
-        | HookDtype::F8E5M2
-        | HookDtype::Pred
-        | HookDtype::U8
-        | HookDtype::U32 => {}
-    };
-
     let emit_collapse_col = |body: &mut Vec<String>, tag: &str, save_streams: bool| {
         body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
         body.push("mov.f32 %f_val, 0f00000000;".into());
@@ -961,8 +950,7 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
                 spec.accurate,
             );
             for (s, (s_reg, out_spec)) in formed_regs.iter().zip(fp.outputs()).enumerate() {
-                body.push(format!("mov.f32 %f_sv, {s_reg};"));
-                emit_round_hook_out(body, "%f_sv", out_spec.dtype);
+                crate::codegen::hooks::emit::emit_round(body, out_spec.dtype, s_reg, "%f_sv");
                 if save_streams {
                     body.push(format!("mov.f32 %f_hsv{s}, %f_sv;"));
                 }
@@ -1003,9 +991,9 @@ pub fn emit_mhc_collapsed_norm_ptx_hooked(
 
     if !spec.backward {
         body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
-        body.push(format!("mul.lo.u32 %r_row_bytes, %r_cols, {elem_bytes};"));
         if stage_cap > 0 {
-            body.push(format!("setp.le.u32 %p_smem, %r_row_bytes, {stage_cap};"));
+            let max_staged_cols = stage_cap / elem_bytes;
+            body.push(format!("setp.le.u32 %p_smem, %r_cols, {max_staged_cols};"));
         } else {
             body.push("setp.lt.u32 %p_smem, %r_cols, 0;".into());
         }
