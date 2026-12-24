@@ -62,6 +62,35 @@ pub struct KeyCache {
     /// partial outputs `[BH, Sq, splits, Dv]` and their statistics `[BH, Sq, splits]`; else the output in the queries'
     /// type and the statistics.
     pub partials: bool,
+    /// The codes the cache holds its keys and values in, which the loader takes exactly into the queries' type, with
+    /// their scales after the table or sources (`Codes`); else keys and values in the queries' type.
+    pub codes: Option<Codes>,
+}
+
+/// A cache's keys and values as codes of `kind`, and the scales that bring them back (`scales`): two operands, the keys'
+/// then the values', laid out head-major whatever the codes' layout, `[Hkv, P, size]` for a pool of pages and
+/// `[R, Hkv, Skv]` for rows (a value in the keys takes its key's, which both operands hold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Codes {
+    pub kind: CodeKind,
+    pub scales: CodeScales,
+}
+
+/// What a code is: a byte of an `int8` (on the wire, `u8`), an `e4m3` (`f8e4m3fn`) or an `e5m2` (`f8e5m2`, the high byte
+/// of its `f16`). Each is exact in `bf16` and `f16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeKind {
+    S8,
+    E4m3,
+    E5m2,
+}
+
+/// A code's scale: `f32` of its token (`Token`, its key's or value's every column alike), or an `e8m0` exponent byte of
+/// each 32 of its token's columns (`Block32`, `u8 [.., D / 32]` after the token's place: `2^(byte - 127)`, `0xFF` NaN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeScales {
+    Token,
+    Block32,
 }
 
 /// A pool of pages of `size` keys: `[Hkv, P, size, D]` (`head_major`), else `[P, size, Hkv, D]`.
@@ -260,7 +289,8 @@ pub struct AttentionSurface {
     pub delta: bool,
     /// A delta call's `D` by the backward's walk, `Σ P z dP` of its exact probabilities, which reads no `O` (a dropout's
     /// always; a gate's pullback is the output form's): every key tile's products again, for rows whose keys carry little
-    /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`.
+    /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`. A carried state's part of `D`
+    /// (`⟨dO, acc⟩ e^(m - ln 2 LSE)`) comes in with the other terms the call adds into.
     pub delta_products: bool,
     /// Forward (or a split call's merge): the output's gate.
     pub gate: Option<Gate>,
@@ -325,6 +355,26 @@ impl AttentionSurface {
     pub fn quantized(&self) -> bool {
         self.query_scales || self.key_scales || self.rounds.is_some()
     }
+
+    /// The codes of a cache that holds them.
+    pub fn codes(&self) -> Option<Codes> {
+        self.cache.and_then(|cache| cache.codes)
+    }
+
+    /// The bytes each key of a cache of codes lands in its stage (`AttentionPlanRequest::staged_key_bytes`), its heads
+    /// `head_dim` and its values `value_dim` wide: its key's codes, its value's unless the keys hold them, and the two
+    /// scales of each (`CodeScales`); 0 without codes.
+    pub fn staged_key_bytes(&self, head_dim: u32, value_dim: u32) -> u32 {
+        let Some(codes) = self.codes() else {
+            return 0;
+        };
+        let values = if self.values_in_key { 0 } else { value_dim };
+        let scales = match codes.scales {
+            CodeScales::Token => 8,
+            CodeScales::Block32 => (head_dim + value_dim) / 32,
+        };
+        head_dim + values + scales
+    }
 }
 
 /// `log2(e)` as an `f32` immediate.
@@ -339,7 +389,7 @@ pub(super) enum Side {
 
 impl AttentionCodegenSpec {
     /// Key heads of a batch row, where an operand reads batch rows (whose heads are then whole groups of them).
-    fn kv_heads(&self) -> u32 {
+    pub(super) fn kv_heads(&self) -> u32 {
         self.surface.heads / self.gqa_ratio
     }
 
@@ -382,8 +432,12 @@ impl AttentionCodegenSpec {
 
     /// Whether a cache's tiles of keys gather their rows one at a time: from pages that no box of a tensor map places,
     /// of fewer than 8 keys or not lined up with the tiles.
+    /// Whether the loader gathers a cache's rows by their addresses: those that no box of a tensor map places, and every
+    /// cache of codes, which lands its rows past the stage's tiles before the loader takes them in (`codes`).
     pub(super) fn gathers_keys(&self) -> bool {
-        self.surface.cache.and_then(|cache| cache.pages).is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
+        self.surface.cache.is_some_and(|cache| {
+            cache.codes.is_some() || cache.pages.is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
+        })
     }
 
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
@@ -415,6 +469,9 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
         Some(KeyCache { pages: Some(_), .. }) => params.push(pointer("ptr_page_table")),
         Some(KeyCache { sources: true, .. }) => params.push(pointer("ptr_sources")),
         _ => {}
+    }
+    if spec.surface.codes().is_some() {
+        params.extend([pointer("ptr_key_code_scales"), pointer("ptr_value_code_scales")]);
     }
     match spec.surface.bias {
         Some(Bias::Key { .. } | Bias::Dense { .. }) => params.push(pointer("ptr_bias")),
@@ -653,12 +710,15 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.spans.is_some() || spec.surface.starts_with_state() {
         preds.push("%p_sf_in".into());
     }
-    if spec.surface.accurate && spec.softcap {
-        // The cap's exact form (`emit_softcap_from_z_f32`), whose scratch a backward has already.
-        preds.push("%p_tmp".into());
-        if spec.direction == AttentionDirection::Forward {
-            f32s.extend(["%f_sc_z", "%f_sc_e", "%f_sc_den", "%f_t"].map(String::from));
+    // The cap's scratch (`emit_softcap_z`, `emit_softcap_from_z_f32`), which a backward has already; its exact form's sign.
+    if spec.softcap && spec.direction == AttentionDirection::Forward {
+        f32s.extend(["%f_sc_z", "%f_t"].map(String::from));
+        if spec.surface.accurate {
+            f32s.extend(["%f_sc_e", "%f_sc_den"].map(String::from));
         }
+    }
+    if spec.surface.accurate && spec.softcap {
+        preds.push("%p_tmp".into());
     }
     let named = |ty: PtxType, names: &[String]| {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();

@@ -1740,6 +1740,8 @@ mod plan_only_tests {
             requested_stages: 0,
             requested_splits: 2,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: crate::codegen::attention::GRADIENTS_MADE,
         };
         let split_spec = FlashDecodeSpec {
             target_sm: sm,
