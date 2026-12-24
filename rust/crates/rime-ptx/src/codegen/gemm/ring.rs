@@ -47,6 +47,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::sync_check::{CONSUMERS, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
@@ -94,18 +95,6 @@ pub const fn derive_drain_chunk_cols_capped(tile_n: u32, max_cols: u32) -> u32 {
 /// Derives the default epilogue TMEM drain chunk width (`<= 32` columns, exact divisor of `tile_n`).
 pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
     derive_drain_chunk_cols_capped(tile_n, 32)
-}
-
-/// What a Mode B ring printed, which its kernel's body checks its sync ops against (`sync_check`): the labels its
-/// `tag` names, its depth (`stages`, once the launch's steps cap it), its slots' `stride`, the register holding the
-/// launch's K steps (`kt`), and whether its loop refills slots past those its prologue filled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RingSkeleton {
-    pub tag: String,
-    pub stages: u32,
-    pub stride: u32,
-    pub kt: String,
-    pub refills: bool,
 }
 
 /// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage `cp.async` ring K-loop (Ampere/Ada and skinny
@@ -226,48 +215,6 @@ pub(crate) enum Arrival<'a> {
     Transactions(u32),
     /// Its threads' `cp.async` copies each arrive once they land (the spelling given, `.noinc`), then each thread does.
     Copies(&'a str),
-}
-
-/// The consumers of a warp-specialized ring: the multiplying warpgroup's 128 threads, which meet at named barrier 1
-/// before thread 0 (`%p_t0`) frees the slot for them.
-pub(crate) const CONSUMERS: (u32, u32) = (1, 128);
-
-/// One side of a warp-specialized ring as printed, which its kernel's body checks its sync ops against
-/// (`sync_check`): its ring, and what the side does each step.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WsSide {
-    pub stages: u32,
-    pub stride: u32,
-    pub full: String,
-    pub empty: String,
-    pub wait: String,
-    pub arrive: String,
-    pub role: WsRole,
-}
-
-/// What a side of a warp-specialized ring does each step.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WsRole {
-    /// Waits for its slot's full barrier, multiplies, and frees the slot (after a proxy fence where TMA writes it,
-    /// `async_writes`), its loop `L_WS_CK`.
-    Consumer { async_writes: bool },
-    /// Waits for its slot's empty barrier, writes its stage and completes the full one as `arrival` says (its owned
-    /// spellings), its loop `k_loop` leaving to `done` and its spin `L_<role>_SPIN_E`.
-    Producer { role: String, k_loop: String, done: String, arrival: OwnedArrival },
-}
-
-/// [`Arrival`], owned by the side it describes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum OwnedArrival {
-    Transactions(u32),
-    Copies(String),
-}
-
-/// Every ring a kernel prints, each as its engine knows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Ring {
-    Pipelined(RingSkeleton),
-    WarpSpecialized(WsSide),
 }
 
 impl WsRing<'_> {
