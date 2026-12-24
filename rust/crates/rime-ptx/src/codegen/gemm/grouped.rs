@@ -3407,6 +3407,26 @@ pub(crate) fn emit_tgmm_tile_header(
     }
 }
 
+/// The value a `tgmm` stores at its output's element `[%r_g, row, col]` from its sums `reg`: the call's
+/// epilogue program's first output where it has one (`hooked`, its group `%r_g`, its sides over `[G, N, K]`,
+/// every further output stored at the element), else `reg` itself.
+pub(crate) fn tgmm_element(
+    body: &mut Vec<String>,
+    hooked: Option<&Hooked<'_>>,
+    reg: &str,
+    row: &str,
+    col: &str,
+    accurate: bool,
+) -> String {
+    match hooked {
+        Some(hooked) => {
+            let element = Element { row, col, stored: row, group: Some("%r_g"), rows: "%r_N", cols: "%r_K" };
+            hooked.element(body, &[reg], element, accurate)
+        }
+        None => reg.to_string(),
+    }
+}
+
 /// Emits shared `tgmm` per-element store into `dW[g, n, k]`:
 /// - `splits > 1`: in-kernel `red.global.add.f32` directly into pre-zeroed or in-place-aliased
 ///   `dW[g, n, k]` (never loads `acc_in`, avoiding double-addition when `accumulate == true`).
@@ -3456,8 +3476,9 @@ fn build_tgmm_blackwell(
     uses_tma: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
-    build_ws_tcgen05_tgmm_kernel(spec, plan, uses_tma, kernel_name, params)
+    build_ws_tcgen05_tgmm_kernel(spec, plan, uses_tma, kernel_name, params, hooks)
 }
 
 /// Hopper (`sm_90a`) cooperative core-matrix transpose + `wgmma.mma_async` split-K `tgmm`.
@@ -3466,8 +3487,10 @@ fn build_tgmm_hopper(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     let req = spec.req;
+    let hooked = hooks.epilogue();
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
     let splits = plan.splits.max(1);
     let tile_m = plan.tile_m;
@@ -3512,6 +3535,7 @@ fn build_tgmm_hopper(
         body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
     }
     body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    hooks.loads(&mut body);
     body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
@@ -3675,8 +3699,9 @@ fn build_tgmm_hopper(
             emit_apply_epilogue_input_scales_f32(
                 &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
             );
+            let out = tgmm_element(&mut body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
             emit_tgmm_store_elem(
-                &mut body, &reg, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
+                &mut body, &out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
             );
             body.push(format!("{tag}:"));
         }
@@ -3861,8 +3886,10 @@ fn build_tgmm_mma_sync(
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     let req = spec.req;
+    let hooked = hooks.epilogue();
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
     let splits = plan.splits.max(1);
     let tile_m = plan.tile_m;
@@ -3911,6 +3938,7 @@ fn build_tgmm_mma_sync(
         body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
     }
     body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    hooks.loads(&mut body);
     body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
@@ -4096,8 +4124,9 @@ fn build_tgmm_mma_sync(
                 emit_apply_epilogue_input_scales_f32(
                     &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                 );
+                let out = tgmm_element(&mut body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
                 emit_tgmm_store_elem(
-                    &mut body, &reg, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
+                    &mut body, &out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
                 );
                 body.push(format!("{tag}:"));
             }
@@ -4213,6 +4242,33 @@ pub fn plan_grouped_tgmm_with_facts(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    plan_grouped_tgmm_called(spec, facts, Hooks::default())
+}
+
+/// `spec` as a `tgmm` call of `hooks` plans it: its rows summed in one part (`requested_splits = 1`) where an
+/// epilogue program reads each whole sum, else as asked.
+fn tgmm_summed_whole(spec: GroupedGemmSpec, hooks: Hooks<'_>) -> GroupedGemmSpec {
+    match hooks.epilogue {
+        Some(_) => GroupedGemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec },
+        None => spec,
+    }
+}
+
+/// `plan_grouped_tgmm_with_facts` of a call storing its sums through an epilogue program (`hooks.epilogue`,
+/// its lane each element's sum, its sides over the output's `[G, N, K]`, its group the element's, its one
+/// output the element stored): the program reads the whole sum, so the call's rows are summed in one part
+/// (`tgmm_summed_whole`).
+pub fn plan_grouped_tgmm_called(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    // An operand's program is a product's; an epilogue's further outputs lie `[rows, cols]`, one group's.
+    if hooks.a.is_some() || hooks.b.is_some() || hooks.epilogue.is_some_and(|program| program.outputs().len() > 1) {
+        return Err(GemmPlanError::ProgramUnfit.into());
+    }
+    let spec = tgmm_summed_whole(spec, hooks);
+    hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     let is_block_scaled_in = matches!(
         spec.req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
@@ -4252,7 +4308,7 @@ pub fn plan_grouped_tgmm_with_facts(
         String::new()
     };
     let kernel_name = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -4262,6 +4318,7 @@ pub fn plan_grouped_tgmm_with_facts(
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         sc_tag,
         if req.uses_pdl { "_pdl" } else { "" },
+        hooks.tag(),
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
@@ -4274,17 +4331,11 @@ pub fn plan_grouped_tgmm_with_facts(
     let f32_mask = dtype_bit(BufferDType::F32);
     let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
     let d_any = DimConstraint::AnyPos;
-    let (eq_dy_n, eq_x_k) = if is_block_scaled_in {
-        (
-            DimConstraint::EqArgDim { arg: 0, dim: 0 },
-            DimConstraint::EqArgDim { arg: 1, dim: 0 },
-        )
-    } else {
-        (
-            DimConstraint::EqArgDim { arg: 0, dim: 1 },
-            DimConstraint::EqArgDim { arg: 1, dim: 1 },
-        )
-    };
+    // The output's rows are A's columns and its columns B's: dimension 0 of block-scaled codes laid transposed
+    // (`[N, M]`, `[K, M]`), else dimension 1.
+    let dim = u8::from(!is_block_scaled_in);
+    let (rows, cols) = (Extent::of(0, dim), Extent::of(1, dim));
+    let (eq_dy_n, eq_x_k) = (rows.whole(), cols.whole());
 
     let mut params = Vec::with_capacity(14);
     let mut param_roles = Vec::with_capacity(14);
@@ -4483,7 +4534,7 @@ pub fn plan_grouped_tgmm_with_facts(
         });
     }
 
-    let ret_specs = vec![FormalBufferSpec {
+    let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
         rank: Some(3),
         dims: [
@@ -4539,6 +4590,19 @@ pub fn plan_grouped_tgmm_with_facts(
         ]);
     }
 
+    if let Some(hooked) = hooks.epilogue() {
+        // The element program's sides and further outputs over the output's `[G, N, K]`: its rows A's columns,
+        // its columns B's, its groups the offsets' count less one.
+        let mut declared = Declared {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        let groups = DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 };
+        hooked.declare(&mut declared, Extents { rows, cols, groups })?;
+    }
     let zeroed_ret_indices = if splits > 1 && !req.accumulate {
         vec![0]
     } else {
@@ -4586,7 +4650,18 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    let planned = plan_grouped_tgmm_with_facts(spec, facts)?;
+    emit_grouped_tgmm_ptx_called(spec, facts, Hooks::default())
+}
+
+/// `emit_grouped_tgmm_ptx_with_facts` of a call storing its sums through an epilogue program
+/// (`plan_grouped_tgmm_called`).
+pub fn emit_grouped_tgmm_ptx_called(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_grouped_tgmm_called(spec, facts, hooks)?;
+    let spec = tgmm_summed_whole(spec, hooks);
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
@@ -4597,13 +4672,13 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
     let uses_tma = is_block_scaled_in && plan.uses_tma;
     let kernel = match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_tgmm_blackwell(spec, plan, uses_tma, planned.kernel_name, planned.params)
+            build_tgmm_blackwell(spec, plan, uses_tma, planned.kernel_name, planned.params, hooks)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            build_tgmm_hopper(spec, plan, planned.kernel_name, planned.params)
+            build_tgmm_hopper(spec, plan, planned.kernel_name, planned.params, hooks)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_tgmm_mma_sync(spec, plan, planned.kernel_name, planned.params)
+            build_tgmm_mma_sync(spec, plan, planned.kernel_name, planned.params, hooks)
         }
     };
     certify_kernel(

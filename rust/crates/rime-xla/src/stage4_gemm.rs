@@ -10,10 +10,10 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
-    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx_with_facts,
+    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx_called,
     emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
     emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_ptx_hooked,
-    plan_grouped_gmm_called, plan_grouped_tgmm_with_facts, plan_linear_ce_fwd_with_facts,
+    plan_grouped_gmm_called, plan_grouped_tgmm_called, plan_linear_ce_fwd_with_facts,
     plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked, plan_splitk_gemv_merge_with_facts,
     plan_stage4_gemm_hooked, validate_gemm_round_pre_act,
 };
@@ -422,8 +422,19 @@ impl Stage4GemmPlan {
         let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
             && self.hooks.epilogue.is_none()
             && self.hooks.a.is_none();
-        if !self.hooks.is_empty() && !gemv_read && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
-            return Err("a GEMM hook program runs in rime.gemm and rime.grouped_gmm, W's alone in rime.splitk_gemv".into());
+        let tgmm_epilogue = matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
+            && self.hooks.a.is_none()
+            && self.hooks.b.is_none();
+        if !self.hooks.is_empty()
+            && !gemv_read
+            && !tgmm_epilogue
+            && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        {
+            return Err(
+                "a GEMM hook program runs in rime.gemm and rime.grouped_gmm, an epilogue's in rime.grouped_tgmm, W's \
+                 alone in rime.splitk_gemv"
+                    .into(),
+            );
         }
         validate_out_tensor_scale(
             self.req.kind,
@@ -690,14 +701,17 @@ impl Stage4GemmPlan {
                 },
                 GroupedCall { hooks: self.hooks.hooks(), first: self.first, scatter: self.scatter },
             ),
-            GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(GroupedGemmSpec {
-                target_sm: self.target_sm,
-                req: self.req,
-                b_kn: false,
-                epilogue_scales: self.epilogue_scales,
-                input_tiled_scales: self.input_tiled_scales,
-                round_pre_act: false,
-            }),
+            GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
+                GroupedGemmSpec {
+                    target_sm: self.target_sm,
+                    req: self.req,
+                    b_kn: false,
+                    epilogue_scales: self.epilogue_scales,
+                    input_tiled_scales: self.input_tiled_scales,
+                    round_pre_act: false,
+                },
+                self.hooks.hooks(),
+            ),
             GemmKernelKind::SplitKGemv => Stage4GemmKernelSpec::SplitKGemv(
                 SplitKGemvSpec {
                     target_sm: self.target_sm,
@@ -738,7 +752,7 @@ impl Stage4GemmPlan {
         let res = match spec {
             Stage4GemmKernelSpec::Dense(s, hooks) => plan_stage4_gemm_hooked(s, facts, hooks),
             Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
-            Stage4GemmKernelSpec::GroupedTgmm(s) => plan_grouped_tgmm_with_facts(s, facts),
+            Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => plan_grouped_tgmm_called(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemv(s, hooks) => {
                 plan_splitk_gemv_hooked(s, facts, hooks).map_err(EmitError::Plan)
             }
@@ -758,7 +772,7 @@ impl Stage4GemmPlan {
         let res = match spec {
             Stage4GemmKernelSpec::Dense(s, hooks) => emit_stage4_gemm_ptx_hooked(s, facts, hooks),
             Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
-            Stage4GemmKernelSpec::GroupedTgmm(s) => emit_grouped_tgmm_ptx_with_facts(s, facts),
+            Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => emit_grouped_tgmm_ptx_called(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemv(s, hooks) => emit_splitk_gemv_ptx_hooked(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemvMerge(s) => {
                 emit_splitk_gemv_merge_ptx_with_facts(s, facts)
@@ -1105,13 +1119,22 @@ fn build_gemm_plan(
             let mut programs = [None, None, None];
             for (program, name) in programs.iter_mut().zip(["hook", "prologue_a", "prologue_b"]) {
                 *program = match attrs.take_str(name)? {
-                    Some(text) if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => {
+                    // A kernel gradient's epilogue program, at each element of its `[G, N, K]` output.
+                    Some(text)
+                        if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+                            || (name == "hook" && matches!(kind, GemmKernelKind::GroupedTgmm)) =>
+                    {
                         match Program::parse(text) {
                             Ok(parsed) => Some(parsed),
                             Err(error) => return Ok(Err(format!("unreadable GEMM {name} program: {error}"))),
                         }
                     }
-                    Some(_) => return Ok(Err(format!("a GEMM {name} program runs in rime.gemm and rime.grouped_gmm"))),
+                    Some(_) => {
+                        return Ok(Err(format!(
+                            "a GEMM {name} program runs in rime.gemm and rime.grouped_gmm (an epilogue's in rime.grouped_tgmm \
+                             too)"
+                        )));
+                    }
                     None => None,
                 };
             }
@@ -2070,7 +2093,7 @@ fn build_gemm_plan(
 enum Stage4GemmKernelSpec<'a> {
     Dense(Stage4GemmSpec, Hooks<'a>),
     GroupedGmm(GroupedGemmSpec, GroupedCall<'a>),
-    GroupedTgmm(GroupedGemmSpec),
+    GroupedTgmm(GroupedGemmSpec, Hooks<'a>),
     SplitKGemv(SplitKGemvSpec, Hooks<'a>),
     SplitKGemvMerge(SplitKGemvSpec),
     LinearCe(LinearCeSpec),

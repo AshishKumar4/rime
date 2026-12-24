@@ -32,6 +32,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_load_scatter,
     emit_scattered_row, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
+    tgmm_element,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_tma_2d_atoms_stage4};
@@ -3054,8 +3055,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     uses_tma: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
+    hooks: Hooks<'_>,
 ) -> PtxKernel {
     let req = spec.req;
+    let hooked = hooks.epilogue();
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
     // Blockwise FP8 (`StepScales1x128`): each slice of rows summed into its own turn of TMEM, then added into the
     // epilogue's sums (`%f_acc*`) times its step's scales of each output row and column (`sfa[step][n]`,
@@ -3174,6 +3177,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
     }
     body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    hooks.loads(&mut body);
     body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
@@ -3808,7 +3812,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     emit_tgmm_init(&mut body);
 
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
-    let needs_elem = spec.epilogue_scales.has_input_scales() || (req.accumulate && splits == 1);
+    let needs_elem =
+        spec.epilogue_scales.has_input_scales() || (req.accumulate && splits == 1) || hooked.is_some();
     let chunk = derive_drain_chunk_cols_capped(tile_n, if needs_elem { 16 } else { 32 });
     let n_chunks = tile_n / chunk;
     let side_eb = epilogue_side_elem_bytes(req.output_dtype);
@@ -3841,7 +3846,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("@!%p_kempty bra L_EP_NONEMPTY;".into());
         body.push("@!%p_row_ok bra L_EP_NEXT;".into());
         body.push("mov.u32 %r_ch, 0;".into());
-        let tz_can_v4 = match req.output_dtype {
+        // An epilogue program stores its value of each zero sum, element by element.
+        let tz_can_v4 = hooked.is_none() && match req.output_dtype {
             GemmOutputDType::F32 => tile_n.is_multiple_of(4),
             GemmOutputDType::Bf16 | GemmOutputDType::F16 => !req.accumulate && tile_n.is_multiple_of(8),
             GemmOutputDType::F8E4M3 => !req.accumulate && tile_n.is_multiple_of(16),
@@ -3906,6 +3912,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_K;".into());
         body.push("@!%p_col_ok bra L_EP_NEXT;".into());
         body.push("mov.f32 %f0, 0f00000000;".into());
+        let out = tgmm_element(&mut body, hooked.as_ref(), "%f0", "%r_grow", "%r_c1", req.accurate);
+        if out != "%f0" {
+            body.push(format!("mov.f32 %f0, {out};"));
+        }
         if req.accumulate {
             if side_eb > 1 {
                 body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {side_eb};"));
@@ -3913,7 +3923,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 body.push("cvt.u64.u32 %rd_ep_off, %r_c1;".into());
             }
             body.push("add.u64 %rd_ep_ptr, %rd_acc_g, %rd_ep_off;".into());
-            emit_epilogue_load_f32(&mut body, "%f0", "%rd_ep_ptr", req.output_dtype);
+            emit_epilogue_load_f32(&mut body, "%f_ep_tmp", "%rd_ep_ptr", req.output_dtype);
+            body.push("add.f32 %f0, %f0, %f_ep_tmp;".into());
         }
         emit_epilogue_store_f32(&mut body, "%f0", req.output_dtype, "%rd_dw_g", "%r_grow", "%r_c1", "%r_K");
         body.push("add.u32 %r_ch, %r_ch, 1;".into());
@@ -3984,6 +3995,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_{tag}M_{i};"));
                 emit_apply_epilogue_input_scales_f32(body, reg, "%r_c1", spec.epilogue_scales, b_col_ptr);
+                let out = tgmm_element(body, hooked.as_ref(), reg, "%r_grow", "%r_c1", req.accurate);
+                if out != *reg {
+                    body.push(format!("mov.f32 {reg}, {out};"));
+                }
                 if req.accumulate && splits == 1 {
                     if side_eb > 1 {
                         body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {side_eb};"));

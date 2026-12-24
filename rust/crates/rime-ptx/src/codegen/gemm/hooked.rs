@@ -289,7 +289,7 @@ impl<'a> Hooks<'a> {
             return Err(GemmPlanError::ProgramUnfit);
         }
         let grouped = match req.kind {
-            GemmKernelKind::GroupedGmm => true,
+            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => true,
             GemmKernelKind::SplitKGemv => req.groups > 1 || req.gather_mode == GemmGatherMode::GatheredRows,
             _ => false,
         };

@@ -37,8 +37,9 @@ pub use epilogue::{
 };
 pub use grouped::{
     GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_gmm_ptx_with_facts,
-    emit_grouped_tgmm_ptx, emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts, plan_grouped_gmm_called,
-    plan_grouped_gmm_with_facts, plan_grouped_tgmm_with_facts,
+    emit_grouped_tgmm_ptx, emit_grouped_tgmm_ptx_called, emit_grouped_tgmm_ptx_overwrite,
+    emit_grouped_tgmm_ptx_with_facts, plan_grouped_gmm_called, plan_grouped_gmm_with_facts, plan_grouped_tgmm_called,
+    plan_grouped_tgmm_with_facts,
 };
 pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
@@ -7457,6 +7458,105 @@ mod tests {
         );
         let got_mg = crate::codegen::machine::launch::read_bf16s(&res_mg.buffers[1]);
         assert_eq!(got_mg[0], 0.46484375f32, "splitk_gemv_merge post-act BF16 round");
+    }
+
+    #[test]
+    fn a_kernel_gradients_element_program_stores_each_groups_sums_narrow_behavioral_ptx_eval() {
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid, s32_bytes,
+        };
+
+        // Each group's `dW[g] = dYᵀ X` over its rows, times its group's scale plus its group's bias of each
+        // column, stored in bf16: the program at each element of `[G, N, K]` reading its group, the middle
+        // group's rows none (its sums zero, the program still its own), on Ada's mma.sync, Hopper's wgmma and
+        // Blackwell's tcgen05 kernel gradients.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let scale = b.side(Dtype::F32, Index { group: true, ..Index::SCALAR }).unwrap();
+        let bias = b.side(Dtype::F32, Index { group: true, ..Index::COL }).unwrap();
+        let scaled = b.binary(Binary::Mul, acc, scale).unwrap();
+        let out = b.binary(Binary::Add, scaled, bias).unwrap();
+        b.output(out, Dtype::Bf16).unwrap();
+        let program = b.finish().unwrap();
+
+        let base = base_stage4_req();
+        let (m_tok, n, k, groups) = (40usize, 32usize, 64usize, 3usize);
+        let offsets = [0i32, 24, 24, 40];
+        let dy: Vec<f32> = (0..m_tok * n).map(|i| bf16_to_f32(f32_to_bf16(((i * 3 + 1) % 7) as f32 - 3.0))).collect();
+        let x: Vec<f32> = (0..m_tok * k).map(|i| bf16_to_f32(f32_to_bf16(((i * 5 + 2) % 9) as f32 - 4.0))).collect();
+        let scales = [0.5f32, 2.0, 0.25];
+        let bias: Vec<f32> = (0..groups * k).map(|i| (i % 13) as f32 * 0.5 - 3.0).collect();
+        let want: Vec<f32> = (0..groups * n * k)
+            .map(|at| {
+                let (g, row, col) = (at / (n * k), (at / k) % n, at % k);
+                let rows = offsets[g] as usize..offsets[g + 1] as usize;
+                let sum: f32 = rows.map(|t| dy[t * n + row] * x[t * k + col]).sum();
+                bf16_to_f32(f32_to_bf16(sum * scales[g] + bias[g * k + col]))
+            })
+            .collect();
+        for target_sm in [TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let kernel = emit_grouped_tgmm_ptx_called(
+                GroupedGemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedTgmm,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: GemmEpilogue::Plain,
+                        m: m_tok as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        groups: groups as u32,
+                        accumulate: false,
+                        uses_pdl: false,
+                        accurate: true,
+                        ..base
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                Hooks { epilogue: Some(&program), ..Hooks::default() },
+            )
+            .unwrap();
+            assert!(kernel.formal_abi.zeroed_ret_indices.is_empty(), "{target_sm:?}: a program reads whole sums");
+            let grid_x = match kernel.formal_abi.grid_rules[0] {
+                crate::codegen::abi::GridDimRule::Fixed(count) => count,
+                _ => 1,
+            };
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid_x, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("p_dy", ParamVal::Buf(0)),
+                    ("p_x", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_dw", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ("p_hook_s0", ParamVal::Buf(4)),
+                    ("p_hook_s1", ParamVal::Buf(5)),
+                ],
+                vec![
+                    bf16_bytes(&dy),
+                    bf16_bytes(&x),
+                    s32_bytes(&offsets),
+                    vec![0xFFu8; 2 * groups * n * k],
+                    f32_bytes(&scales),
+                    f32_bytes(&bias),
+                ],
+            );
+            assert_eq!(read_bf16s(&res.buffers[3]), want, "{target_sm:?}");
+        }
     }
 
     #[test]
