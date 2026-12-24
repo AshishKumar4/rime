@@ -426,10 +426,11 @@ impl ContractedDag {
         let mut slots: Vec<usize> = Vec::new();
         let mut before: Vec<DagVertex> = Vec::new();
         let mut after: Vec<DagVertex> = Vec::new();
-        for pos in check.min_rep_ord..=max_p {
-            let Some(v) = self.by_ord[pos] else {
+        for (off, entry) in self.by_ord[check.min_rep_ord..=max_p].iter().enumerate() {
+            let Some(v) = *entry else {
                 continue;
             };
+            let pos = check.min_rep_ord + off;
             slots.push(pos);
             match v {
                 DagVertex::Single(nid) if rep_set.contains(&nid) => {}
