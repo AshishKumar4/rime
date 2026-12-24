@@ -895,6 +895,49 @@ fn small_floats_have_their_places() {
     }
 }
 
+/// Small floats convert to and from others as the reference has them: each of a type to floats of 32 and 16 bits, to the
+/// other type and back, and floats of 32 and 64 bits and integers that round to one, are halfway between two, are too
+/// large or too small for any, or are no number. One of 64 bits that is a little past halfway is not rounded twice.
+#[test]
+fn small_floats_convert_as_their_bits_say() {
+    let floats = [
+        0.0, -0.0, 1.0, -3.3, 0.1, 448.0, 463.9, 464.0, 480.0, 1e9, 57344.0, 61439.0, 61440.0, 2f64.powi(-9),
+        2f64.powi(-10), 1.5 * 2f64.powi(-10), 2f64.powi(-16), 2f64.powi(-17), 2f64.powi(-6), 1e-8, 1e-40,
+        1.0625, 1.0625 + 2f64.powi(-40), f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN,
+    ];
+    let integers = [0, 1, -7, 17, 448, 449, 100_000, i64::from(i32::MIN), i64::from(i32::MAX), i64::MAX];
+    for (small, other) in [(Element::F8E4M3FN, Element::F8E5M2), (Element::F8E5M2, Element::F8E4M3FN)] {
+        let mut maker = Maker::new(1);
+        let all = maker.op(0, Op::Iota { dim: 0 }, &[], (Element::U8, &[256]));
+        let all = maker.op(0, Op::Bitcast, &[all], (small, &[256]));
+        let mut found = [Element::F32, Element::F16, Element::Bf16, Element::S32, other]
+            .map(|element| maker.op(0, Op::Convert, &[all], (element, &[256])))
+            .to_vec();
+        found.push(maker.op(0, Op::Convert, &[found[0]], (small, &[256])));
+        for element in [Element::F32, Element::F64, Element::Bf16] {
+            let mut bytes = vec![0; element.bytes() * floats.len()];
+            for (val, bytes) in floats.iter().zip(bytes.chunks_exact_mut(element.bytes())) {
+                Number::Float(*val).write(element, bytes);
+            }
+            let count = floats.len() as u64;
+            let given = maker.op(0, Op::Constant(Literal { bytes, splat: false }), &[], (element, &[count]));
+            found.push(maker.op(0, Op::Convert, &[given], (small, &[count])));
+        }
+        for element in [Element::S32, Element::S64] {
+            let mut bytes = vec![0; element.bytes() * integers.len()];
+            for (val, bytes) in integers.iter().zip(bytes.chunks_exact_mut(element.bytes())) {
+                Number::Int(*val).write(element, bytes);
+            }
+            let count = integers.len() as u64;
+            let given = maker.op(0, Op::Constant(Literal { bytes, splat: false }), &[], (element, &[count]));
+            found.push(maker.op(0, Op::Convert, &[given], (small, &[count])));
+        }
+        let program = maker.returns(&found);
+        let (_, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{small}");
+    }
+}
+
 /// The bytes of floats below zero, taken for integers, are in the memory of the floats and in another order.
 #[test]
 fn what_devices_reduce_is_of_the_type_that_they_reduce_it_as() {
