@@ -1248,8 +1248,18 @@ ptxas: &Path, version: Version) -> Report {
     }
     // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
     // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
-    // map's past its tensor, a copy's of no bytes) and no store writes back.
-    for (sm, width) in [(TargetSm::Sm80, 72), (TargetSm::Sm90a, 72), (TargetSm::Sm100a, 72), (TargetSm::Sm120a, 72), (TargetSm::Sm90a, 8), (TargetSm::Sm100a, 8)] {
+    // map's past its tensor, a copy's of no bytes) and no store writes back; and fp32 operands on Blackwell
+    // (`kind::tf32`, its probabilities a column of tensor memory each), heads 128 and 72 wide.
+    for (sm, width, dtype) in [
+        (TargetSm::Sm80, 72, MmaDType::Bf16),
+        (TargetSm::Sm90a, 72, MmaDType::Bf16),
+        (TargetSm::Sm100a, 72, MmaDType::Bf16),
+        (TargetSm::Sm120a, 72, MmaDType::Bf16),
+        (TargetSm::Sm90a, 8, MmaDType::Bf16),
+        (TargetSm::Sm100a, 8, MmaDType::Bf16),
+        (TargetSm::Sm100a, 128, MmaDType::Tf32),
+        (TargetSm::Sm103a, 72, MmaDType::Tf32),
+    ] {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
@@ -1257,10 +1267,15 @@ ptxas: &Path, version: Version) -> Report {
             (AttentionDirection::Forward, AttentionScheduleKind::PrefillForward),
             (AttentionDirection::BackwardDkvDq, AttentionScheduleKind::PrefillBackward),
         ] {
-            let label = format!("attn_{}_d{width}_{}", if kind == AttentionScheduleKind::PrefillForward { "fwd" } else { "bwd" }, sm.ptx_arch_name().unwrap_or("sm"));
+            let label = format!(
+                "attn_{}_{}_d{width}_{}",
+                if kind == AttentionScheduleKind::PrefillForward { "fwd" } else { "bwd" },
+                dtype.ptx_elem(),
+                sm.ptx_arch_name().unwrap_or("sm")
+            );
             let request = AttentionPlanRequest {
                 kind,
-                dtype: MmaDType::Bf16,
+                dtype,
                 batch: 1,
                 seq_q: 1024,
                 seq_kv: 1024,
@@ -1289,7 +1304,7 @@ ptxas: &Path, version: Version) -> Report {
                 symbol: format!("rime_{label}"),
                 target_sm: sm,
                 direction,
-                dtype: MmaDType::Bf16,
+                dtype,
                 block_q: plan.block_q,
                 block_kv: plan.block_kv,
                 head_dim: width,

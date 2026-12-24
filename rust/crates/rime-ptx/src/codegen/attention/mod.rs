@@ -2013,7 +2013,8 @@ fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: 
                 });
             }
         };
-        if !spec.narrow_output() {
+        // An output in fp32 (of a `tf32` call's queries' type) stores as the accumulators hold it.
+        if !spec.narrow_output() || spec.dtype == MmaDType::Tf32 {
             put(body, "f32", regs);
             return;
         }
@@ -3669,7 +3670,14 @@ fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32, word: u32) ->
             }
             4
         }
-        MmaDType::Tf32 | MmaDType::NvFp4 | MmaDType::MxFp4 => unreachable!("rejected in to_isa_request"),
+        // `kind::tf32` reads each fp32's leading 19 bits, a column of tensor memory each.
+        MmaDType::Tf32 => {
+            for i in 0..16 {
+                body.push(format!("mov.b32 %r_p{}, %f_s{};", word + i, base + i));
+            }
+            16
+        }
+        MmaDType::NvFp4 | MmaDType::MxFp4 => unreachable!("rejected in to_isa_request"),
     }
 }
 

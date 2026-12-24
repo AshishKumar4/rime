@@ -122,9 +122,9 @@ pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
 }
 
 /// Whether a call's passes of 16-bit elements, the delta's, the gate's, the query prologue's and the rotations'
-/// pullback's loads and stores, take `dtype`: every type but those of 8 bits.
+/// pullback's loads and stores, take `dtype`: the 16-bit types.
 pub const fn passes_take(dtype: MmaDType) -> bool {
-    dtype.element_bits() != 8
+    dtype.element_bits() == 16
 }
 
 /// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no queries' gradient),
@@ -1484,7 +1484,8 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
     let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     if is_blackwell_dc {
-        if dtype.is_block_scaled_fp4() || matches!(dtype, MmaDType::Tf32) {
+        // `kind::tf32` takes fp32 operands, its probabilities a column of tensor memory each.
+        if dtype.is_block_scaled_fp4() {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
         if !blackwell_rows_hold(local_q, is_bwd, uses_cta_group_2) {
