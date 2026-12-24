@@ -15,7 +15,7 @@
 
 use crate::codegen::gemm::epilogue::{emit_slot_release, emit_tmem_barrier};
 use crate::codegen::gemm::plan::GemmLaunchPlan;
-use crate::codegen::gemm::ring::{Arrival, WsRing};
+use crate::codegen::gemm::ring::{Arrival, Fetched, WsRing};
 use crate::codegen::gemm::staging::{FETCH_LANES, Staging};
 use crate::codegen::ir::{PtxRegDecl, PtxType};
 use crate::codegen::sync_check::Ring;
@@ -302,56 +302,40 @@ pub(crate) fn emit_split_ring(
     emit_spin(body, "L_SPIN_DONE", bars.done, "0");
 }
 
-/// Emits what the producer warpgroup of a Hopper kernel that runs one tile does: thread 0 walks the ring `ws` (the
-/// engine's, `WsRing::produce`), each step's TMA loads issued by `load` (given the step, the slot's base and its full
-/// barrier) once the consumers free the slot, completing the `bytes` of transactions it expects; the side it walked
-/// is returned for the ring check. Where TMA cannot load the operands, `staging` has them all: warp 0 fetches their
-/// rows, and warps 2 and 3 put them in their place, on barriers of their own (no side returned). Threads that are
-/// done leave through `L_PROD_EXIT`.
+/// Emits what the producer warpgroup of a Hopper kernel that runs one tile does, walking the ring `ws` (the engine's):
+/// thread 0 issues each step's TMA loads by `load` (given the step, the slot's base and its full barrier) once the
+/// consumers free the slot, completing the `bytes` of transactions it expects (`WsRing::produce`). Where TMA cannot load
+/// the operands, `staging` has them all: the fetching warp copies their rows to its raw slots (`WsRing::fetch_staged`),
+/// and warps 2 and 3 move them into the stages (`WsRing::settle_staged`). The sides it walked are returned for the ring
+/// check. Threads that are done leave through `L_PROD_EXIT`.
 pub(crate) fn emit_producer(
     body: &mut Vec<String>,
-    ring: StepRing<'_>,
     staging: &Staging<'_>,
     (ws, bytes): (WsRing<'_>, u32),
     load: EmitIssue<'_>,
-) -> Option<Ring> {
+) -> Vec<Ring> {
     if staging.is_empty() {
         body.push("@!%p_t0 bra L_PROD_EXIT;".into());
         WsRing::start(body);
-        return Some(ws.produce(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), Arrival::Transactions(bytes), load));
+        return vec![ws.produce(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), Arrival::Transactions(bytes), load)];
     }
+    let raw = staging.raw_slots();
     body.push(format!("setp.lt.u32 %p_wrap, %r_tid, {FETCH_LANES};"));
     body.push("@%p_wrap bra L_PROD;".into());
     body.push("setp.lt.u32 %p_wrap, %r_tid, 64;".into());
     body.push("@%p_wrap bra L_PROD_EXIT;".into());
     body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-    emit_settler(body, ring, staging, ("%r_full_bars", "%r_empty_bars"), "L_PROD_EXIT");
+    WsRing::start(body);
+    let settle = ws.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_PROD_EXIT"), raw, |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+        staging.emit_moves(body, sbase, "%r_sg_tid", None);
+    });
     body.push("L_PROD:".into());
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_epar, 0;".into());
-    body.push("mov.u32 %r_kidx, 0;".into());
-    body.push("L_PROD_K:".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
-    body.push("@%p_kdone bra L_PROD_EXIT;".into());
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-    body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
-    body.push(format!("setp.lt.u32 %p_pre, %r_kidx, {};", ring.stages));
-    body.push("@%p_pre bra L_STAGE_FREE;".into());
-    let free_bar = emit_free_bar(body, staging, "%r_ebar");
-    emit_spin(body, "L_SPIN_EMPTY", free_bar, "%r_epar");
-    body.push("L_STAGE_FREE:".into());
-    ring.emit_stage_address(body);
-    staging.emit_fetch(body, "%r_kidx", ("0", "0"), "%r_sbase", "%r_tid");
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push(format!("setp.ge.u32 %p_not_pre, %r_kidx, {};", ring.stages));
-    body.push("and.pred %p_flip, %p_wrap, %p_not_pre;".into());
-    body.push("@%p_flip xor.b32 %r_epar, %r_epar, 1;".into());
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_PROD_K;".into());
-    None
+    WsRing::start(body);
+    let fetch = ws.fetch_staged(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), raw, Fetched::<EmitIssue<'_>>::Alone,
+        |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+            staging.emit_copies(body, kidx, ("0", "0"), sbase, "%r_tid");
+        });
+    vec![fetch, settle]
 }
 
 /// The groups of `cp.async` copies a thread may leave on their way when it waits for all but its last `pending`:

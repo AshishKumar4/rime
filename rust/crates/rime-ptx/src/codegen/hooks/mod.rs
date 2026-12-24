@@ -448,6 +448,31 @@ pub enum HookError {
     Unreadable,
 }
 
+/// What every finite value of a program's value is (`Program::bf16_headroom`): a whole number below
+/// `2^digits` times a power of two of at least `2^least`, below `2^bound` in magnitude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Grid {
+    digits: u32,
+    least: i32,
+    bound: i32,
+}
+
+impl Grid {
+    /// A nonzero finite FP32 constant's.
+    fn of(constant: f32) -> Option<Self> {
+        if !constant.is_finite() || constant == 0.0 {
+            return None;
+        }
+        let bits = constant.to_bits();
+        let (exponent, fraction) = ((bits >> 23) & 0xFF, bits & 0x7F_FFFF);
+        let (whole, least) = if exponent == 0 { (fraction, -149) } else { (fraction | 0x80_0000, exponent as i32 - 150) };
+        let zeros = whole.trailing_zeros();
+        let digits = u32::BITS - (whole >> zeros).leading_zeros();
+        let least = least + zeros as i32;
+        Some(Self { digits, least, bound: least + digits as i32 })
+    }
+}
+
 /// An entrywise program, canonical as its `Builder` made it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Program {
@@ -510,6 +535,112 @@ impl Program {
             Node::Round(rounded, value) if value == read => rounded == dtype,
             _ => !operands(node).contains(&read),
         }) && self.outputs.iter().all(|output| output.value != read)
+    }
+
+    /// The bits `value` takes where lane `lane` holds the unsigned `code`, bit for bit as the family's PTX makes
+    /// them: none where its node reads anything else (a side, a coordinate, another lane) or makes what the host
+    /// does not reproduce exactly (an approximate function, a division, a rounding to a narrower type, a NaN). A
+    /// packed operand's codes are few, so these name every value a function of the code alone takes
+    /// (`is_e2m1`).
+    pub fn at_code(&self, value: Value, lane: u8, code: u32) -> Option<u32> {
+        let mut made: Vec<Option<u32>> = Vec::with_capacity(value.index() + 1);
+        for node in &self.nodes[..=value.index()] {
+            let of = |operand: Value| made[operand.index()];
+            let float = |operand: Value| of(operand).map(f32::from_bits);
+            let unsigned = |operand: Value| self.kind(operand) == Kind::U32;
+            let bits = match *node {
+                Node::Lane(at) if at == lane => Some(code),
+                Node::Integer(bits) | Node::Constant(bits) => Some(bits),
+                Node::Bits(op, a, b) => of(a).zip(of(b)).map(|(a, b)| match op {
+                    Bits::And => a & b,
+                    Bits::Or => a | b,
+                    Bits::Xor => a ^ b,
+                    Bits::Shl => a.checked_shl(b).unwrap_or(0),
+                    Bits::Shr => a.checked_shr(b).unwrap_or(0),
+                    Bits::Add => a.wrapping_add(b),
+                    Bits::Sub => a.wrapping_sub(b),
+                    Bits::Mul => a.wrapping_mul(b),
+                }),
+                Node::Convert(op, a) => of(a).map(|a| match op {
+                    Convert::FromBits | Convert::ToBits => a,
+                    Convert::ToF32 => (a as f32).to_bits(),
+                    Convert::ToU32 => f32::from_bits(a) as u32,
+                }),
+                Node::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul), a, b) => float(a)
+                    .zip(float(b))
+                    .map(|(a, b)| match op {
+                        Binary::Add => a + b,
+                        Binary::Sub => a - b,
+                        _ => a * b,
+                    })
+                    .filter(|made| !made.is_nan())
+                    .map(f32::to_bits),
+                Node::Compare(op, a, b) if unsigned(a) => of(a).zip(of(b)).map(|(a, b)| {
+                    u32::from(match op {
+                        Compare::Lt => a < b,
+                        Compare::Le => a <= b,
+                        Compare::Gt => a > b,
+                        Compare::Ge => a >= b,
+                        Compare::Eq => a == b,
+                        Compare::Ne => a != b,
+                    })
+                }),
+                Node::Compare(op, a, b) => float(a).zip(float(b)).map(|(a, b)| {
+                    u32::from(match op {
+                        Compare::Lt => a < b,
+                        Compare::Le => a <= b,
+                        Compare::Gt => a > b,
+                        Compare::Ge => a >= b,
+                        Compare::Eq => a == b,
+                        Compare::Ne => a.is_nan() || b.is_nan() || a != b,
+                    })
+                }),
+                Node::Logic(op, a, b) => of(a).zip(of(b)).map(|(a, b)| match op {
+                    Logic::And => a & b,
+                    Logic::Or => a | b,
+                }),
+                Node::Not(a) => of(a).map(|a| 1 - a),
+                Node::Select(p, a, b) => of(p).and_then(|p| if p != 0 { of(a) } else { of(b) }),
+                _ => None,
+            };
+            made.push(bits);
+        }
+        made[value.index()]
+    }
+
+    /// Whether `value` is the FP32 value of lane `lane`'s 4-bit code read as OCP's E2M1 (FP4: a sign, two bits
+    /// of exponent and one of mantissa), bit for bit at each of the 16 codes, -0 at code 8.
+    pub fn is_e2m1(&self, value: Value, lane: u8) -> bool {
+        const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+        self.kind(value) == Kind::F32
+            && (0_u32..16).all(|code| self.at_code(value, lane, code) == Some(E2M1[code as usize].to_bits()))
+    }
+
+    /// The largest power of two every value `value` takes can be raised by and stay a finite BF16 number,
+    /// exactly, as its node makes it: a side of a type each of whose values BF16 holds (E4M3, E5M2, BF16), an FP32
+    /// constant, or a product of such, whose significant digits and exponents add. None where a value may not
+    /// be a BF16 number, or where how it is made states nothing of its digits.
+    pub fn bf16_headroom(&self, value: Value) -> Option<i32> {
+        let grid = self.grid(value)?;
+        (grid.digits <= 8 && grid.least >= -133 && grid.bound <= 128).then_some(128 - grid.bound)
+    }
+
+    /// The digits and exponents of every finite value `value` takes, by how its node makes it (`bf16_headroom`).
+    fn grid(&self, value: Value) -> Option<Grid> {
+        match self.nodes[value.index()] {
+            Node::Side(side) => match self.sides[usize::from(side)].dtype {
+                Dtype::F8E4M3 => Some(Grid { digits: 4, least: -9, bound: 9 }),
+                Dtype::F8E5M2 => Some(Grid { digits: 3, least: -16, bound: 16 }),
+                Dtype::Bf16 => Some(Grid { digits: 8, least: -133, bound: 128 }),
+                _ => None,
+            },
+            Node::Constant(bits) => Grid::of(f32::from_bits(bits)),
+            Node::Binary(Binary::Mul, a, b) => {
+                let (a, b) = (self.grid(a)?, self.grid(b)?);
+                Some(Grid { digits: a.digits + b.digits, least: a.least + b.least, bound: a.bound + b.bound })
+            }
+            _ => None,
+        }
     }
 
     /// The canonical text: its identity on the wire and in a kernel's digest, read back by `parse`.
