@@ -26743,7 +26743,7 @@ def codegen.rows.plan.GateForm.is_gate_first
   | codegen.rows.plan.GateForm.GateFirstRounded => ok true
 
 /-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::SwigluSpec}::is_mixed]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 249:4-256:5
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 253:4-260:5
     Visibility: public -/
 def codegen.rows.plan.SwigluSpec.is_mixed
   (self : codegen.rows.plan.SwigluSpec) : Result Bool := do
@@ -26767,7 +26767,7 @@ def codegen.rows.plan.SwigluSpec.is_mixed
   ok (¬ b)
 
 /-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::SwigluSpec}::out_dtype]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 260:4-266:5
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 264:4-270:5
     Visibility: public -/
 def codegen.rows.plan.SwigluSpec.out_dtype
   (self : codegen.rows.plan.SwigluSpec) :
@@ -26779,25 +26779,25 @@ def codegen.rows.plan.SwigluSpec.out_dtype
   else ok self.io_dtype
 
 /-- [rime_ptx::codegen::rows::plan::BLOCK_QUANT_DUAL_SMEM_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 357:0-357:50
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 361:0-361:50
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES : Std.U32 := 4352#u32
 
 /-- [rime_ptx::codegen::rows::plan::TOPK_RADIX_WORKSPACE_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 360:0-360:49
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 364:0-364:49
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 8448#u32
 
 /-- [rime_ptx::codegen::rows::plan::TOPK_RADIX_REGISTERS]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 362:0-362:41
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 366:0-366:41
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.TOPK_RADIX_REGISTERS : Std.U32 := 80#u32
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_warps]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 434:0-473:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 438:0-477:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_warps
   (width_hint : Std.U32) (gated : Bool) (requested_threads : Std.U32)
@@ -26862,7 +26862,7 @@ def codegen.rows.plan.derive_row_warps
       else ok (core.result.Result.Ok max_warps)
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_launch_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 483:0-536:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 487:0-540:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_launch_plan
   (io_dtype : codegen.reduction.ReductionIoDType) (width_hint : Std.U32)
@@ -26976,7 +26976,7 @@ def codegen.rows.plan.derive_row_launch_plan
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::derive_persistent_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 540:0-575:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 544:0-579:1
     Visibility: public -/
 def codegen.rows.plan.derive_persistent_ctas
   (rows : Std.U32) (warps : Std.U32) (period : Std.U32)
@@ -27042,7 +27042,7 @@ def codegen.rows.plan.derive_persistent_ctas
                 codegen.rows.plan.RowSpecError.ZeroRows)
 
 /-- [rime_ptx::codegen::rows::plan::derive_sinkhorn_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 604:0-712:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 608:0-716:1
     Visibility: public -/
 def codegen.rows.plan.derive_sinkhorn_plan
   (dim : Std.U32) (iters : Std.U32) (backward : Bool) (warps : Std.U32)
@@ -27581,7 +27581,7 @@ def codegen.rows.plan.derive_sinkhorn_plan
                                 })
 
 /-- [rime_ptx::codegen::rows::plan::norm_stage_rows_count]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 714:0-720:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 718:0-724:1 -/
 def codegen.rows.plan.norm_stage_rows_count
   (gate_form : codegen.rows.plan.GateForm)
   (io_dtype : codegen.reduction.ReductionIoDType) :
@@ -27600,8 +27600,56 @@ def codegen.rows.plan.norm_stage_rows_count
     else ok 2#u32
   else ok 1#u32
 
+/-- [rime_ptx::codegen::rows::plan::norm_epilogue_staged_rows]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 726:0-754:1 -/
+def codegen.rows.plan.norm_epilogue_staged_rows
+  (spec : codegen.rows.plan.RowNormSpec)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
+  Result (core.result.Result Std.U32 codegen.rows.plan.RowSpecError)
+  := do
+  match spec.epilogue with
+  | codegen.rows.plan.RowNormEpilogue.Plain =>
+    let i ←
+      codegen.rows.plan.norm_stage_rows_count spec.gate_form spec.io_dtype
+    ok (core.result.Result.Ok i)
+  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+    if facts.supports_fp8
+    then
+      let i ←
+        codegen.rows.plan.norm_stage_rows_count spec.gate_form spec.io_dtype
+      ok (core.result.Result.Ok i)
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+  | codegen.rows.plan.RowNormEpilogue.StatsOnly =>
+    let b ←
+      match spec.kind with
+      | codegen.rows.plan.RowNormKind.RmsNorm => ok true
+      | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+    if b
+    then
+      if spec.has_weight
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+      else
+        if spec.has_bias
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+        else
+          let b1 ← codegen.rows.plan.GateForm.is_gated spec.gate_form
+          if b1
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else ok (core.result.Result.Ok 0#u32)
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+
 /-- [rime_ptx::codegen::rows::plan::validate_row_norm_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 723:0-752:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 757:0-785:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_norm_spec
   (spec : codegen.rows.plan.RowNormSpec)
@@ -27636,11 +27684,14 @@ def codegen.rows.plan.validate_row_norm_spec
                 | codegen.rows.plan.RowNormKind.LayerNorm => ok false
               if b2
               then
-                let b3 ←
+                let (rm, b3) ←
                   match spec.residual with
-                  | codegen.rows.plan.ResidualMode.None => ok false
-                  | codegen.rows.plan.ResidualMode.Add => ok false
-                  | codegen.rows.plan.ResidualMode.Injected => ok true
+                  | codegen.rows.plan.ResidualMode.None =>
+                    ok (codegen.rows.plan.ResidualMode.None, false)
+                  | codegen.rows.plan.ResidualMode.Add =>
+                    ok (codegen.rows.plan.ResidualMode.Add, false)
+                  | codegen.rows.plan.ResidualMode.Injected =>
+                    ok (codegen.rows.plan.ResidualMode.Injected, true)
                 if b3
                 then
                   if spec.inject_group_size = 0#u32
@@ -27648,66 +27699,38 @@ def codegen.rows.plan.validate_row_norm_spec
                     ok (core.result.Result.Err
                       codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
                   else
-                    let b4 ←
-                      match spec.epilogue with
-                      | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                      | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                        ok true
-                    if b4
-                    then
-                      if facts.supports_fp8
-                      then
-                        let staged_rows ←
-                          codegen.rows.plan.norm_stage_rows_count
-                            spec.gate_form spec.io_dtype
-                        codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                          spec.row_width_hint staged_rows b1
-                          spec.threads_per_block facts
-                      else
-                        ok (core.result.Result.Err
-                          codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                    else
-                      let staged_rows ←
-                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                          spec.io_dtype
+                    let r ←
+                      codegen.rows.plan.norm_epilogue_staged_rows
+                        { spec with kind := rnk, residual := rm } facts
+                    match r with
+                    | core.result.Result.Ok rows =>
                       codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                        spec.row_width_hint staged_rows b1
-                        spec.threads_per_block facts
+                        spec.row_width_hint rows b1 spec.threads_per_block
+                        facts
+                    | core.result.Result.Err err =>
+                      ok (core.result.Result.Err err)
                 else
-                  let b4 ←
-                    match spec.epilogue with
-                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                      ok true
-                  if b4
-                  then
-                    if facts.supports_fp8
-                    then
-                      let staged_rows ←
-                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                          spec.io_dtype
-                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                        spec.row_width_hint staged_rows b1
-                        spec.threads_per_block facts
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                  else
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
+                  let r ←
+                    codegen.rows.plan.norm_epilogue_staged_rows
+                      { spec with kind := rnk, residual := rm } facts
+                  match r with
+                  | core.result.Result.Ok rows =>
                     codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b1 spec.threads_per_block
-                      facts
+                      spec.row_width_hint rows b1 spec.threads_per_block facts
+                  | core.result.Result.Err err =>
+                    ok (core.result.Result.Err err)
               else
                 ok (core.result.Result.Err
                   codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
             else
-              let b2 ←
+              let (rm, b2) ←
                 match spec.residual with
-                | codegen.rows.plan.ResidualMode.None => ok false
-                | codegen.rows.plan.ResidualMode.Add => ok false
-                | codegen.rows.plan.ResidualMode.Injected => ok true
+                | codegen.rows.plan.ResidualMode.None =>
+                  ok (codegen.rows.plan.ResidualMode.None, false)
+                | codegen.rows.plan.ResidualMode.Add =>
+                  ok (codegen.rows.plan.ResidualMode.Add, false)
+                | codegen.rows.plan.ResidualMode.Injected =>
+                  ok (codegen.rows.plan.ResidualMode.Injected, true)
               if b2
               then
                 if spec.inject_group_size = 0#u32
@@ -27715,57 +27738,24 @@ def codegen.rows.plan.validate_row_norm_spec
                   ok (core.result.Result.Err
                     codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
                 else
-                  let b3 ←
-                    match spec.epilogue with
-                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                      ok true
-                  if b3
-                  then
-                    if facts.supports_fp8
-                    then
-                      let staged_rows ←
-                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                          spec.io_dtype
-                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                        spec.row_width_hint staged_rows b1
-                        spec.threads_per_block facts
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                  else
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
+                  let r ←
+                    codegen.rows.plan.norm_epilogue_staged_rows
+                      { spec with kind := rnk, residual := rm } facts
+                  match r with
+                  | core.result.Result.Ok rows =>
                     codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b1 spec.threads_per_block
-                      facts
+                      spec.row_width_hint rows b1 spec.threads_per_block facts
+                  | core.result.Result.Err err =>
+                    ok (core.result.Result.Err err)
               else
-                let b3 ←
-                  match spec.epilogue with
-                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                    ok true
-                if b3
-                then
-                  if facts.supports_fp8
-                  then
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
-                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b1 spec.threads_per_block
-                      facts
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                else
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
+                let r ←
+                  codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with kind := rnk, residual := rm } facts
+                match r with
+                | core.result.Result.Ok rows =>
                   codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b1 spec.threads_per_block
-                    facts
+                    spec.row_width_hint rows b1 spec.threads_per_block facts
+                | core.result.Result.Err err => ok (core.result.Result.Err err)
           else
             ok (core.result.Result.Err
               codegen.rows.plan.RowSpecError.BiasRequiresLayerNorm)
@@ -27773,17 +27763,22 @@ def codegen.rows.plan.validate_row_norm_spec
           let b ← codegen.rows.plan.GateForm.is_gated spec.gate_form
           if b
           then
-            let b1 ←
+            let (rnk, b1) ←
               match spec.kind with
-              | codegen.rows.plan.RowNormKind.RmsNorm => ok true
-              | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+              | codegen.rows.plan.RowNormKind.RmsNorm =>
+                ok (codegen.rows.plan.RowNormKind.RmsNorm, true)
+              | codegen.rows.plan.RowNormKind.LayerNorm =>
+                ok (codegen.rows.plan.RowNormKind.LayerNorm, false)
             if b1
             then
-              let b2 ←
+              let (rm, b2) ←
                 match spec.residual with
-                | codegen.rows.plan.ResidualMode.None => ok false
-                | codegen.rows.plan.ResidualMode.Add => ok false
-                | codegen.rows.plan.ResidualMode.Injected => ok true
+                | codegen.rows.plan.ResidualMode.None =>
+                  ok (codegen.rows.plan.ResidualMode.None, false)
+                | codegen.rows.plan.ResidualMode.Add =>
+                  ok (codegen.rows.plan.ResidualMode.Add, false)
+                | codegen.rows.plan.ResidualMode.Injected =>
+                  ok (codegen.rows.plan.ResidualMode.Injected, true)
               if b2
               then
                 if spec.inject_group_size = 0#u32
@@ -27791,66 +27786,36 @@ def codegen.rows.plan.validate_row_norm_spec
                   ok (core.result.Result.Err
                     codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
                 else
-                  let b3 ←
-                    match spec.epilogue with
-                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                      ok true
-                  if b3
-                  then
-                    if facts.supports_fp8
-                    then
-                      let staged_rows ←
-                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                          spec.io_dtype
-                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                        spec.row_width_hint staged_rows b
-                        spec.threads_per_block facts
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                  else
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
+                  let r ←
+                    codegen.rows.plan.norm_epilogue_staged_rows
+                      { spec with kind := rnk, residual := rm } facts
+                  match r with
+                  | core.result.Result.Ok rows =>
                     codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b spec.threads_per_block
-                      facts
+                      spec.row_width_hint rows b spec.threads_per_block facts
+                  | core.result.Result.Err err =>
+                    ok (core.result.Result.Err err)
               else
-                let b3 ←
-                  match spec.epilogue with
-                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                    ok true
-                if b3
-                then
-                  if facts.supports_fp8
-                  then
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
-                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b spec.threads_per_block
-                      facts
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                else
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
+                let r ←
+                  codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with kind := rnk, residual := rm } facts
+                match r with
+                | core.result.Result.Ok rows =>
                   codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b spec.threads_per_block
-                    facts
+                    spec.row_width_hint rows b spec.threads_per_block facts
+                | core.result.Result.Err err => ok (core.result.Result.Err err)
             else
               ok (core.result.Result.Err
                 codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
           else
-            let b1 ←
+            let (rm, b1) ←
               match spec.residual with
-              | codegen.rows.plan.ResidualMode.None => ok false
-              | codegen.rows.plan.ResidualMode.Add => ok false
-              | codegen.rows.plan.ResidualMode.Injected => ok true
+              | codegen.rows.plan.ResidualMode.None =>
+                ok (codegen.rows.plan.ResidualMode.None, false)
+              | codegen.rows.plan.ResidualMode.Add =>
+                ok (codegen.rows.plan.ResidualMode.Add, false)
+              | codegen.rows.plan.ResidualMode.Injected =>
+                ok (codegen.rows.plan.ResidualMode.Injected, true)
             if b1
             then
               if spec.inject_group_size = 0#u32
@@ -27858,57 +27823,23 @@ def codegen.rows.plan.validate_row_norm_spec
                 ok (core.result.Result.Err
                   codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
               else
-                let b2 ←
-                  match spec.epilogue with
-                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                    ok true
-                if b2
-                then
-                  if facts.supports_fp8
-                  then
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
-                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b spec.threads_per_block
-                      facts
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                else
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
+                let r ←
+                  codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with residual := rm } facts
+                match r with
+                | core.result.Result.Ok rows =>
                   codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b spec.threads_per_block
-                    facts
+                    spec.row_width_hint rows b spec.threads_per_block facts
+                | core.result.Result.Err err => ok (core.result.Result.Err err)
             else
-              let b2 ←
-                match spec.epilogue with
-                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                  ok true
-              if b2
-              then
-                if facts.supports_fp8
-                then
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
-                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b spec.threads_per_block
-                    facts
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-              else
-                let staged_rows ←
-                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                    spec.io_dtype
+              let r ←
+                codegen.rows.plan.norm_epilogue_staged_rows
+                  { spec with residual := rm } facts
+              match r with
+              | core.result.Result.Ok rows =>
                 codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                  spec.row_width_hint staged_rows b spec.threads_per_block
-                  facts
+                  spec.row_width_hint rows b spec.threads_per_block facts
+              | core.result.Result.Err err => ok (core.result.Result.Err err)
     else
       ok (core.result.Result.Err
         codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
@@ -27935,11 +27866,14 @@ def codegen.rows.plan.validate_row_norm_spec
               | codegen.rows.plan.RowNormKind.LayerNorm => ok false
             if b2
             then
-              let b3 ←
+              let (rm, b3) ←
                 match spec.residual with
-                | codegen.rows.plan.ResidualMode.None => ok false
-                | codegen.rows.plan.ResidualMode.Add => ok false
-                | codegen.rows.plan.ResidualMode.Injected => ok true
+                | codegen.rows.plan.ResidualMode.None =>
+                  ok (codegen.rows.plan.ResidualMode.None, false)
+                | codegen.rows.plan.ResidualMode.Add =>
+                  ok (codegen.rows.plan.ResidualMode.Add, false)
+                | codegen.rows.plan.ResidualMode.Injected =>
+                  ok (codegen.rows.plan.ResidualMode.Injected, true)
               if b3
               then
                 if spec.inject_group_size = 0#u32
@@ -27947,66 +27881,36 @@ def codegen.rows.plan.validate_row_norm_spec
                   ok (core.result.Result.Err
                     codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
                 else
-                  let b4 ←
-                    match spec.epilogue with
-                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                      ok true
-                  if b4
-                  then
-                    if facts.supports_fp8
-                    then
-                      let staged_rows ←
-                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                          spec.io_dtype
-                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                        spec.row_width_hint staged_rows b1
-                        spec.threads_per_block facts
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                  else
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
+                  let r ←
+                    codegen.rows.plan.norm_epilogue_staged_rows
+                      { spec with kind := rnk, residual := rm } facts
+                  match r with
+                  | core.result.Result.Ok rows =>
                     codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b1 spec.threads_per_block
-                      facts
+                      spec.row_width_hint rows b1 spec.threads_per_block facts
+                  | core.result.Result.Err err =>
+                    ok (core.result.Result.Err err)
               else
-                let b4 ←
-                  match spec.epilogue with
-                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                    ok true
-                if b4
-                then
-                  if facts.supports_fp8
-                  then
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
-                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b1 spec.threads_per_block
-                      facts
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                else
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
+                let r ←
+                  codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with kind := rnk, residual := rm } facts
+                match r with
+                | core.result.Result.Ok rows =>
                   codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b1 spec.threads_per_block
-                    facts
+                    spec.row_width_hint rows b1 spec.threads_per_block facts
+                | core.result.Result.Err err => ok (core.result.Result.Err err)
             else
               ok (core.result.Result.Err
                 codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
           else
-            let b2 ←
+            let (rm, b2) ←
               match spec.residual with
-              | codegen.rows.plan.ResidualMode.None => ok false
-              | codegen.rows.plan.ResidualMode.Add => ok false
-              | codegen.rows.plan.ResidualMode.Injected => ok true
+              | codegen.rows.plan.ResidualMode.None =>
+                ok (codegen.rows.plan.ResidualMode.None, false)
+              | codegen.rows.plan.ResidualMode.Add =>
+                ok (codegen.rows.plan.ResidualMode.Add, false)
+              | codegen.rows.plan.ResidualMode.Injected =>
+                ok (codegen.rows.plan.ResidualMode.Injected, true)
             if b2
             then
               if spec.inject_group_size = 0#u32
@@ -28014,57 +27918,23 @@ def codegen.rows.plan.validate_row_norm_spec
                 ok (core.result.Result.Err
                   codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
               else
-                let b3 ←
-                  match spec.epilogue with
-                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                    ok true
-                if b3
-                then
-                  if facts.supports_fp8
-                  then
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
-                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b1 spec.threads_per_block
-                      facts
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                else
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
+                let r ←
+                  codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with kind := rnk, residual := rm } facts
+                match r with
+                | core.result.Result.Ok rows =>
                   codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b1 spec.threads_per_block
-                    facts
+                    spec.row_width_hint rows b1 spec.threads_per_block facts
+                | core.result.Result.Err err => ok (core.result.Result.Err err)
             else
-              let b3 ←
-                match spec.epilogue with
-                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                  ok true
-              if b3
-              then
-                if facts.supports_fp8
-                then
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
-                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b1 spec.threads_per_block
-                    facts
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-              else
-                let staged_rows ←
-                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                    spec.io_dtype
+              let r ←
+                codegen.rows.plan.norm_epilogue_staged_rows
+                  { spec with kind := rnk, residual := rm } facts
+              match r with
+              | core.result.Result.Ok rows =>
                 codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                  spec.row_width_hint staged_rows b1 spec.threads_per_block
-                  facts
+                  spec.row_width_hint rows b1 spec.threads_per_block facts
+              | core.result.Result.Err err => ok (core.result.Result.Err err)
         else
           ok (core.result.Result.Err
             codegen.rows.plan.RowSpecError.BiasRequiresLayerNorm)
@@ -28072,17 +27942,22 @@ def codegen.rows.plan.validate_row_norm_spec
         let b ← codegen.rows.plan.GateForm.is_gated spec.gate_form
         if b
         then
-          let b1 ←
+          let (rnk, b1) ←
             match spec.kind with
-            | codegen.rows.plan.RowNormKind.RmsNorm => ok true
-            | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+            | codegen.rows.plan.RowNormKind.RmsNorm =>
+              ok (codegen.rows.plan.RowNormKind.RmsNorm, true)
+            | codegen.rows.plan.RowNormKind.LayerNorm =>
+              ok (codegen.rows.plan.RowNormKind.LayerNorm, false)
           if b1
           then
-            let b2 ←
+            let (rm, b2) ←
               match spec.residual with
-              | codegen.rows.plan.ResidualMode.None => ok false
-              | codegen.rows.plan.ResidualMode.Add => ok false
-              | codegen.rows.plan.ResidualMode.Injected => ok true
+              | codegen.rows.plan.ResidualMode.None =>
+                ok (codegen.rows.plan.ResidualMode.None, false)
+              | codegen.rows.plan.ResidualMode.Add =>
+                ok (codegen.rows.plan.ResidualMode.Add, false)
+              | codegen.rows.plan.ResidualMode.Injected =>
+                ok (codegen.rows.plan.ResidualMode.Injected, true)
             if b2
             then
               if spec.inject_group_size = 0#u32
@@ -28090,66 +27965,35 @@ def codegen.rows.plan.validate_row_norm_spec
                 ok (core.result.Result.Err
                   codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
               else
-                let b3 ←
-                  match spec.epilogue with
-                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                    ok true
-                if b3
-                then
-                  if facts.supports_fp8
-                  then
-                    let staged_rows ←
-                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                        spec.io_dtype
-                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                      spec.row_width_hint staged_rows b spec.threads_per_block
-                      facts
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-                else
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
+                let r ←
+                  codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with kind := rnk, residual := rm } facts
+                match r with
+                | core.result.Result.Ok rows =>
                   codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b spec.threads_per_block
-                    facts
+                    spec.row_width_hint rows b spec.threads_per_block facts
+                | core.result.Result.Err err => ok (core.result.Result.Err err)
             else
-              let b3 ←
-                match spec.epilogue with
-                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                  ok true
-              if b3
-              then
-                if facts.supports_fp8
-                then
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
-                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b spec.threads_per_block
-                    facts
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-              else
-                let staged_rows ←
-                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                    spec.io_dtype
+              let r ←
+                codegen.rows.plan.norm_epilogue_staged_rows
+                  { spec with kind := rnk, residual := rm } facts
+              match r with
+              | core.result.Result.Ok rows =>
                 codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                  spec.row_width_hint staged_rows b spec.threads_per_block
-                  facts
+                  spec.row_width_hint rows b spec.threads_per_block facts
+              | core.result.Result.Err err => ok (core.result.Result.Err err)
           else
             ok (core.result.Result.Err
               codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
         else
-          let b1 ←
+          let (rm, b1) ←
             match spec.residual with
-            | codegen.rows.plan.ResidualMode.None => ok false
-            | codegen.rows.plan.ResidualMode.Add => ok false
-            | codegen.rows.plan.ResidualMode.Injected => ok true
+            | codegen.rows.plan.ResidualMode.None =>
+              ok (codegen.rows.plan.ResidualMode.None, false)
+            | codegen.rows.plan.ResidualMode.Add =>
+              ok (codegen.rows.plan.ResidualMode.Add, false)
+            | codegen.rows.plan.ResidualMode.Injected =>
+              ok (codegen.rows.plan.ResidualMode.Injected, true)
           if b1
           then
             if spec.inject_group_size = 0#u32
@@ -28157,58 +28001,26 @@ def codegen.rows.plan.validate_row_norm_spec
               ok (core.result.Result.Err
                 codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
             else
-              let b2 ←
-                match spec.epilogue with
-                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
-                  ok true
-              if b2
-              then
-                if facts.supports_fp8
-                then
-                  let staged_rows ←
-                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                      spec.io_dtype
-                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                    spec.row_width_hint staged_rows b spec.threads_per_block
-                    facts
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-              else
-                let staged_rows ←
-                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                    spec.io_dtype
+              let r ←
+                codegen.rows.plan.norm_epilogue_staged_rows
+                  { spec with residual := rm } facts
+              match r with
+              | core.result.Result.Ok rows =>
                 codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                  spec.row_width_hint staged_rows b spec.threads_per_block
-                  facts
+                  spec.row_width_hint rows b spec.threads_per_block facts
+              | core.result.Result.Err err => ok (core.result.Result.Err err)
           else
-            let b2 ←
-              match spec.epilogue with
-              | codegen.rows.plan.RowNormEpilogue.Plain => ok false
-              | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 => ok true
-            if b2
-            then
-              if facts.supports_fp8
-              then
-                let staged_rows ←
-                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                    spec.io_dtype
-                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                  spec.row_width_hint staged_rows b spec.threads_per_block
-                  facts
-              else
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-            else
-              let staged_rows ←
-                codegen.rows.plan.norm_stage_rows_count spec.gate_form
-                  spec.io_dtype
+            let r ←
+              codegen.rows.plan.norm_epilogue_staged_rows
+                { spec with residual := rm } facts
+            match r with
+            | core.result.Result.Ok rows =>
               codegen.rows.plan.derive_row_launch_plan spec.io_dtype
-                spec.row_width_hint staged_rows b spec.threads_per_block facts
+                spec.row_width_hint rows b spec.threads_per_block facts
+            | core.result.Result.Err err => ok (core.result.Result.Err err)
 
 /-- [rime_ptx::codegen::rows::plan::validate_swiglu_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 755:0-771:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 788:0-804:1
     Visibility: public -/
 def codegen.rows.plan.validate_swiglu_spec
   (spec : codegen.rows.plan.SwigluSpec)
@@ -28290,7 +28102,7 @@ def codegen.rows.plan.validate_swiglu_spec
         false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_collapsed_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 775:0-833:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 808:0-866:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_collapsed_spec
   (spec : codegen.rows.plan.MhcCollapsedNormSpec)
@@ -28484,7 +28296,7 @@ def codegen.rows.plan.validate_mhc_collapsed_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_stream_mix_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 837:0-896:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 870:0-929:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_stream_mix_spec
   (spec : codegen.rows.plan.MhcStreamMixSpec)
@@ -28674,7 +28486,7 @@ def codegen.rows.plan.validate_mhc_stream_mix_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_sinkhorn_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 899:0-925:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 932:0-958:1
     Visibility: public -/
 def codegen.rows.plan.validate_sinkhorn_spec
   (spec : codegen.rows.plan.SinkhornSpec)
@@ -28762,7 +28574,7 @@ def codegen.rows.plan.validate_sinkhorn_spec
                 spec.backward 1#u32 facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mixed_sources_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 929:0-976:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 962:0-1009:1
     Visibility: public -/
 def codegen.rows.plan.validate_mixed_sources_spec
   (spec : codegen.rows.plan.MixedSourcesSpec)
@@ -28920,7 +28732,7 @@ def codegen.rows.plan.validate_mixed_sources_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_hw]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 978:0-999:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1011:0-1032:1 -/
 def codegen.rows.plan.check_block_quant_hw
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28950,7 +28762,7 @@ def codegen.rows.plan.check_block_quant_hw
           codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_config]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1001:0-1025:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1034:0-1058:1 -/
 def codegen.rows.plan.check_block_quant_config
   (spec : codegen.rows.plan.BlockQuantizeSpec) :
   Result (core.result.Result Unit codegen.rows.plan.RowSpecError)
@@ -29019,7 +28831,7 @@ def codegen.rows.plan.check_block_quant_config
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_threads]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1027:0-1054:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1060:0-1087:1 -/
 def codegen.rows.plan.validate_block_quant_threads
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -29059,7 +28871,7 @@ def codegen.rows.plan.validate_block_quant_threads
     | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1057:0-1068:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1090:0-1101:1
     Visibility: public -/
 def codegen.rows.plan.validate_block_quant_spec
   (spec : codegen.rows.plan.BlockQuantizeSpec)
@@ -29077,7 +28889,7 @@ def codegen.rows.plan.validate_block_quant_spec
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_workspace_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1073:0-1145:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1106:0-1178:1 -/
 def codegen.rows.plan.validate_topk_workspace_plan
   (top_k : Std.U32) (needs_chosen_table : Bool) (uses_pdl : Bool)
   (requested_threads : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -29378,7 +29190,7 @@ def codegen.rows.plan.validate_topk_workspace_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_router_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1148:0-1153:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1181:0-1186:1
     Visibility: public -/
 def codegen.rows.plan.validate_router_spec
   (spec : codegen.rows.plan.RouterSpec)
@@ -29390,7 +29202,7 @@ def codegen.rows.plan.validate_router_spec
     spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_gather_row_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1157:0-1220:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1190:0-1253:1
     Visibility: public -/
 def codegen.rows.plan.validate_gather_row_spec
   (spec : codegen.rows.plan.GatherRowSpec)
@@ -29767,13 +29579,13 @@ def codegen.rows.plan.validate_gather_row_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::ROW_CHAIN_MAX_ABI_PARAMS]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1223:0-1223:46
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1256:0-1256:46
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS : Std.U32 := 255#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_chain_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1332:0-1388:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1365:0-1421:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_chain_spec
   (spec : codegen.rows.plan.RowChainSpec)
@@ -29982,7 +29794,7 @@ def codegen.rows.plan.validate_row_chain_spec
                 staged_rows false spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_radix_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1391:0-1441:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1424:0-1474:1 -/
 def codegen.rows.plan.validate_topk_radix_plan
   (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -30138,7 +29950,7 @@ def codegen.rows.plan.validate_topk_radix_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_top_k_mask_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1446:0-1455:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1479:0-1488:1
     Visibility: public -/
 def codegen.rows.plan.validate_top_k_mask_spec
   (spec : codegen.rows.plan.TopKMaskSpec)
@@ -30160,7 +29972,7 @@ def codegen.rows.plan.validate_top_k_mask_spec
         spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1458:0-1498:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1491:0-1531:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)

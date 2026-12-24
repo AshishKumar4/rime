@@ -3757,6 +3757,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3774,6 +3775,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
+            requested_key_heads: 0,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,

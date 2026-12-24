@@ -717,17 +717,17 @@ pub fn emit_f32_order_key_u32(body: &mut Vec<String>, dst_u32: &str, src_f32: &s
     body.push(format!("selp.u32 {dst_u32}, 0xffffffff, {dst_u32}, %p_ok_nan;"));
 }
 
-/// Emits 5-step warp butterfly argmax over `(key_reg: u32, idx_reg: u32)` with deterministic
-/// lowest-index tie breaking (`(k1 > k2) || (k1 == k2 && i1 < i2)`).
-/// Uses scratch `%b_shfl_in`, `%b_shfl_out`, `%p_gt`, `%p_eq`, `%p_lti`.
-pub fn emit_warp_argmax_key_idx(
+fn emit_warp_argmax_inner(
     body: &mut Vec<String>,
-    key_reg: &str,
-    idx_reg: &str,
-    peer_key_reg: &str,
-    peer_idx_reg: &str,
+    key_idx: (&str, &str),
+    peer_key_idx: (&str, &str),
+    payload: Option<(&str, &str)>,
+    deltas: &[u32],
+    broadcast_lane0: bool,
 ) {
-    for delta in [16u32, 8, 4, 2, 1] {
+    let (key_reg, idx_reg) = key_idx;
+    let (peer_key_reg, peer_idx_reg) = peer_key_idx;
+    for &delta in deltas {
         body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
         body.push(format!(
             "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
@@ -738,6 +738,13 @@ pub fn emit_warp_argmax_key_idx(
             "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
         ));
         body.push(format!("mov.b32 {peer_idx_reg}, %b_shfl_out;"));
+        if let Some((val_reg, peer_val_reg)) = payload {
+            body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
+            body.push(format!(
+                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+            ));
+            body.push(format!("mov.b32 {peer_val_reg}, %b_shfl_out;"));
+        }
         body.push(format!("setp.gt.u32 %p_gt, {peer_key_reg}, {key_reg};"));
         body.push(format!("setp.eq.u32 %p_eq, {peer_key_reg}, {key_reg};"));
         body.push(format!("setp.lt.u32 %p_lti, {peer_idx_reg}, {idx_reg};"));
@@ -745,7 +752,43 @@ pub fn emit_warp_argmax_key_idx(
         body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
         body.push(format!("selp.u32 {key_reg}, {peer_key_reg}, {key_reg}, %p_gt;"));
         body.push(format!("selp.u32 {idx_reg}, {peer_idx_reg}, {idx_reg}, %p_gt;"));
+        if let Some((val_reg, peer_val_reg)) = payload {
+            body.push(format!("selp.f32 {val_reg}, {peer_val_reg}, {val_reg}, %p_gt;"));
+        }
     }
+    if broadcast_lane0 {
+        body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+        body.push(format!("mov.b32 {key_reg}, %b_shfl_out;"));
+        body.push(format!("mov.b32 %b_shfl_in, {idx_reg};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+        body.push(format!("mov.b32 {idx_reg}, %b_shfl_out;"));
+        if let Some((val_reg, _)) = payload {
+            body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
+            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+            body.push(format!("mov.b32 {val_reg}, %b_shfl_out;"));
+        }
+    }
+}
+
+/// Emits 5-step warp butterfly argmax over `(key_reg: u32, idx_reg: u32)` with deterministic
+/// lowest-index tie breaking (`(k1 > k2) || (k1 == k2 && i1 < i2)`).
+/// Uses scratch `%b_shfl_in`, `%b_shfl_out`, `%p_gt`, `%p_eq`, `%p_lti`.
+pub fn emit_warp_argmax_key_idx(
+    body: &mut Vec<String>,
+    key_reg: &str,
+    idx_reg: &str,
+    peer_key_reg: &str,
+    peer_idx_reg: &str,
+) {
+    emit_warp_argmax_inner(
+        body,
+        (key_reg, idx_reg),
+        (peer_key_reg, peer_idx_reg),
+        None,
+        &[16, 8, 4, 2, 1],
+        false,
+    );
 }
 
 /// Emits warp butterfly argmax over `(key_reg: u32, idx_reg: u32, val_reg: f32)` across the given
@@ -759,44 +802,14 @@ pub fn emit_warp_argmax_key_idx_val(
     deltas: &[u32],
     broadcast_lane0: bool,
 ) {
-    let (key_reg, idx_reg, val_reg) = cur;
-    let (peer_key_reg, peer_idx_reg, peer_val_reg) = peer;
-    for &delta in deltas {
-        body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
-        body.push(format!(
-            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-        ));
-        body.push(format!("mov.b32 {peer_key_reg}, %b_shfl_out;"));
-        body.push(format!("mov.b32 %b_shfl_in, {idx_reg};"));
-        body.push(format!(
-            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-        ));
-        body.push(format!("mov.b32 {peer_idx_reg}, %b_shfl_out;"));
-        body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
-        body.push(format!(
-            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-        ));
-        body.push(format!("mov.b32 {peer_val_reg}, %b_shfl_out;"));
-        body.push(format!("setp.gt.u32 %p_gt, {peer_key_reg}, {key_reg};"));
-        body.push(format!("setp.eq.u32 %p_eq, {peer_key_reg}, {key_reg};"));
-        body.push(format!("setp.lt.u32 %p_lti, {peer_idx_reg}, {idx_reg};"));
-        body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
-        body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
-        body.push(format!("selp.u32 {key_reg}, {peer_key_reg}, {key_reg}, %p_gt;"));
-        body.push(format!("selp.u32 {idx_reg}, {peer_idx_reg}, {idx_reg}, %p_gt;"));
-        body.push(format!("selp.f32 {val_reg}, {peer_val_reg}, {val_reg}, %p_gt;"));
-    }
-    if broadcast_lane0 {
-        body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
-        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
-        body.push(format!("mov.b32 {key_reg}, %b_shfl_out;"));
-        body.push(format!("mov.b32 %b_shfl_in, {idx_reg};"));
-        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
-        body.push(format!("mov.b32 {idx_reg}, %b_shfl_out;"));
-        body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
-        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
-        body.push(format!("mov.b32 {val_reg}, %b_shfl_out;"));
-    }
+    emit_warp_argmax_inner(
+        body,
+        (cur.0, cur.1),
+        (peer.0, peer.1),
+        Some((cur.2, peer.2)),
+        deltas,
+        broadcast_lane0,
+    );
 }
 
 /// Emission-free ISA plan, launch shape, PTX parameter signature, and formal launch ABI shared
