@@ -1216,6 +1216,7 @@ ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let stages = derive_attention_plan(request, facts).unwrap_or_else(|e| panic!("plan {label}: {e:?}")).stages;
