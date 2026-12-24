@@ -155,10 +155,12 @@ pub(super) fn emit_query_exponent(
         row
     };
     match key {
-        Some((d, dk)) => body.push(format!("mad.lo.u32 {index}, {at}, {dk}, {d};")),
-        None => body.push(format!("mov.u32 {index}, {at};")),
+        Some((d, dk)) => {
+            body.push(format!("mad.lo.u32 {index}, {at}, {dk}, {d};"));
+            body.push(format!("shl.b32 {index}, {index}, 2;"));
+        }
+        None => body.push(format!("shl.b32 {index}, {at}, 2;")),
     }
-    body.push(format!("shl.b32 {index}, {index}, 2;"));
     body.push(format!("add.u32 {addr}, {g_addr}, {index};"));
     body.push(format!("ld.shared.f32 {dst}, [{addr}];"));
     if before {
