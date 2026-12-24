@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
-    Rounds, emit_attention_ptx,
+    Rounds, derive_attention_plan, emit_attention_ptx,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -1173,6 +1173,82 @@ ptxas: &Path, version: Version) -> Report {
         let label = format!("{label}_dropped");
         let surface = AttentionSurface { bias: Some(Bias::Separable), bias_grads: true, dropout: Some(Dropout::of_rate(0.1, false, false)), ..spec.surface };
         let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), softcap: true, surface, ..spec };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
+    // Heads wider than 128 with `mma.sync`: four column groups of warps take each gradient's columns in parts of a tile of
+    // 32 rows; heads 256 wide, and 192 over values of 128. Each also over packed documents with selected keys, a separable
+    // bias's gradient and a dropout.
+    for (label, sm, rows, hd, dv, swz) in [
+        ("attn_bwd_wide_sm80", TargetSm::Sm80, 32, 256, 256, SwizzleMode::None),
+        ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
+        ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 32, 256, 256, SwizzleMode::B128),
+        ("attn_bwd_latent_sm120a", TargetSm::Sm120a, 32, 192, 128, SwizzleMode::B128),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        // As many stages as the planner gives the tile: one where shared memory has room for a second is a defect.
+        let request = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1024,
+            seq_kv: 1024,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            head_dim: hd,
+            value_dim: dv,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: rows,
+            requested_block_kv: rows,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
+        };
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let stages = derive_attention_plan(request, facts).unwrap_or_else(|e| panic!("plan {label}: {e:?}")).stages;
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: rows,
+            block_kv: rows,
+            head_dim: hd,
+            value_dim: dv,
+            stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 4,
+            swizzle: swz,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        let label = format!("{label}_dropped");
+        let surface = AttentionSurface {
+            spans: Some(KeySpans { runs: 2, ids: true, bits: true }),
+            bias: Some(Bias::Separable),
+            bias_grads: true,
+            dropout: Some(Dropout::of_rate(0.1, false, false)),
+            ..spec.surface
+        };
+        let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), surface, ..spec };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
