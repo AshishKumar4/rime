@@ -1898,9 +1898,6 @@ fn emit_two_row_fragment_store_smem(
     }
 }
 
-/// Shared 2-row backward softmax + softcap derivative + mask + `P`/`dS` SMEM staging for Hopper
-/// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout). A warp holds the scores
-/// of its column group's part of the keys (`grid`, parts of the tile's keys alike), from `%r_kv_w` on.
 /// What a walk of a backward's query tiles makes: every gradient at once, or, where its accumulators pass a thread's
 /// registers (`two_passes`), the values' gradient in one walk and the keys' and queries' in another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1964,6 +1961,10 @@ fn relabel(body: &mut [String], suffix: &str) {
     }
 }
 
+/// Shared 2-row backward softmax + softcap derivative + mask + `P`/`dS` SMEM staging for Hopper
+/// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout). A warp holds the scores
+/// of its column group's part of the keys (`grid`, parts of the tile's keys alike), from `%r_kv_w` on.
+/// What it makes is its walk's (`pass`).
 fn emit_two_row_bwd_p_and_ds_stage(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
