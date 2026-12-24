@@ -467,14 +467,20 @@ fn try_fuse_matmul(
         let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
         replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
 
-        // Verify CM02 cost gate strictly over ACTUALLY REMOVED nodes (never crediting kept shared
-        // prologue nodes, accounting for eliminated standalone kernel launches and standalone
-        // epilogue output writes vs replayed shared prologue side traffic).
+        // Verify CM02 cost gate strictly over ACTUALLY REMOVED materialized nodes (never crediting
+        // kept shared prologue nodes, double-crediting one shared prologue used on both A and B, or
+        // crediting pure-view Reshape/Bitcast/Broadcast/Constant ops with launches or HBM traffic).
+        let is_materialized_op = |op: &Op| {
+            !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
+        };
         let mut saved_seconds = 0.0;
         if options.use_cost_gate && (ca.is_some() || cb.is_some() || ce.is_some()) {
+            let ce_materialized = ce.is_some_and(|e| {
+                e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op))
+            });
             let mut eliminated_bytes = 0u64;
             let mut extra_unfused_bytes = 0u64;
-            if ce.is_some() {
+            if ce_materialized {
                 if !index.escapes(mm.out_val, &replaced_set) {
                     // Unfused epilogue reads `mm.out_val` and writes `primary_out_val`, while
                     // `bare_s` already charged writing `mm.out_val` and `fused_s` charges writing
@@ -486,7 +492,7 @@ fn try_fuse_matmul(
                 }
             }
             for &nid in &replaced_nodes {
-                if nid == dot_id {
+                if nid == dot_id || !is_materialized_op(&graph.node(nid).op) {
                     continue;
                 }
                 for &r in &graph.node(nid).results {
@@ -495,12 +501,25 @@ fn try_fuse_matmul(
                     }
                 }
             }
-            // Count eliminated standalone kernel launches: 1 for an absorbed epilogue, plus 1 for
-            // each prologue whose nodes are all removed (0 if any prologue node had to be kept).
-            let mut eliminated_kernels: usize = usize::from(ce.is_some());
+            // Count distinct eliminated standalone kernel launches: 1 for a materialized epilogue,
+            // plus 1 per distinct removed materialized prologue region (deduplicating shared
+            // prologues like `h = silu(x); h @ h.T`, and skipping pure-view prologues).
+            let mut eliminated_kernels: usize = usize::from(ce_materialized);
+            let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
+            let mut any_pro_materialized = false;
             let mut replayed_bytes = 0u64;
             for pro in [ca, cb].into_iter().flatten() {
-                let any_kept = pro.all_nodes.iter().any(|n| keep.contains(n));
+                let mat_nodes: Vec<NodeId> = pro
+                    .all_nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| is_materialized_op(&graph.node(n).op))
+                    .collect();
+                if mat_nodes.is_empty() {
+                    continue;
+                }
+                any_pro_materialized = true;
+                let any_kept = mat_nodes.iter().any(|n| keep.contains(n));
                 if any_kept {
                     replayed_bytes += graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
                     for side in &pro.hook.sides {
@@ -508,9 +527,15 @@ fn try_fuse_matmul(
                             replayed_bytes += graph.value_shape(sv).byte_size().unwrap_or(0);
                         }
                     }
-                } else {
+                } else if mat_nodes.iter().any(|&n| credited_pro_nodes.insert(n)) {
+                    for &n in &mat_nodes {
+                        credited_pro_nodes.insert(n);
+                    }
                     eliminated_kernels += 1;
                 }
+            }
+            if !ce_materialized && !any_pro_materialized {
+                continue;
             }
             let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
             let launch_s = crate::kernel_launch_seconds(target);
@@ -536,7 +561,7 @@ fn try_fuse_matmul(
                 continue;
             };
             saved_seconds = quoted_saved;
-            if saved_seconds < 0.0 {
+            if saved_seconds <= 0.0 {
                 continue;
             }
         }
