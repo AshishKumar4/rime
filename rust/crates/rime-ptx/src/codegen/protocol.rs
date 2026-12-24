@@ -19,7 +19,7 @@
 //! elements.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -37,9 +37,10 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Watch, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue,
+    Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, verify_affine_scratch_coverage,
 };
+pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -855,6 +856,56 @@ fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -
         .collect()
 }
 
+/// The work a launch of `kernel` on operands `args` and results `rets` does: nvgpu-lean's `NV.Bounds.Work` of it
+/// (`EmittedWork`), its clusters run one after another, its integer operands holding what the audit's ordinary
+/// launches hold (offsets that split the longest extent evenly), `free_scalars` what the ABI leaves to the caller.
+pub fn emitted_work(
+    kernel: &PtxKernel,
+    abi: &FormalKernelAbi,
+    target_sm: TargetSm,
+    (args, rets): (&[BufferContract], &[BufferContract]),
+    free_scalars: &[KernelParamBinding],
+) -> Result<EmittedWork, String> {
+    let program = Program::lower(kernel.body.stmts()?)?;
+    let certified =
+        abi.eval_launch(target_sm, args, rets, free_scalars, None).map_err(|e| format!("the launch: {e}"))?;
+    let most = args.iter().flat_map(|arg| arg.dims.into_iter().take(arg.rank.into())).max().unwrap_or(0);
+    let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, Some(Integers::Split { end: most }))?;
+    let mut maps = BTreeMap::new();
+    for (param, binding) in certified.bindings().iter().enumerate() {
+        let (buffer, spec) = match *binding {
+            KernelParamBinding::TmaInput { arg_index, spec } => (usize::from(arg_index), spec),
+            KernelParamBinding::TmaOutput { ret_index, spec } => (storage_slot(abi, ret_index.into()), spec),
+            _ => continue,
+        };
+        let element_bytes = spec.data_type.element_bytes().ok_or_else(|| format!("tensor map {param} packs elements"))?;
+        let geometry = MapGeometry {
+            buffer,
+            rank: spec.rank as usize,
+            dims: spec.global_dim,
+            strides: spec.global_stride_bytes,
+            boxes: spec.box_dim,
+            element_bytes,
+        };
+        maps.insert(param, geometry);
+    }
+    let (grid, cluster) = (launch.grid, launch.cluster);
+    let along = |axis: usize| (0..grid[axis]).step_by(cluster[axis] as usize);
+    let origins: Vec<[u32; 3]> =
+        along(2).flat_map(|z| along(1).flat_map(move |y| along(0).map(move |x| [x, y, z]))).collect();
+    let mut coverage = Coverage::new(&program, launch.smem_bytes);
+    coverage.begin(std::iter::once((&launch, Vec::new())));
+    coverage.pipelines.start(0);
+    let mut tally = Tally::new(maps);
+    let needless = AtomicBool::new(false);
+    for origin in origins {
+        let watch = Watch { left: &|_| (), needless: &needless };
+        let run = Run { launch: &launch, index: 0, origin };
+        Machine::run(&program, run, (&[], watch), &mut coverage, (None, Some(&mut tally)))?;
+    }
+    Ok(tally.work())
+}
+
 /// Verifies scratch safety, natural alignment, cross-cluster race freedom (write-write and
 /// read-write), and (for uninitialized producer scratches) complete coverage for a concrete
 /// bound launch. Uses exhaustive simulation for `<= FULL_SCRATCH_CLUSTERS` clusters and exact
@@ -1104,7 +1155,7 @@ impl<'r, 'l> Queue<'r, 'l> {
             };
             coverage.pipelines.start(self.before + first);
             let watch = Watch { left: &let_go, needless: &self.done[first] };
-            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, None) {
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, (None, None)) {
                 Ok(Some(same)) => {
                     let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
                     same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));
@@ -2001,6 +2052,89 @@ mod tests {
             };
             let spec = AttentionCodegenSpec::decoding("split_decode".into(), target_sm, &req, &plan, surface);
             emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?} split {splits}: {e}"));
+        }
+    }
+
+    /// The work an attention forward does, counted as its clusters run, is that of its plan (nvgpu-lean's
+    /// `NV.Bounds.Work` of the launch): the multiply-adds of every tile's scores and values (Lean `forwardMacs`), each
+    /// operand byte read once and each result byte written once, whether `mma.sync`, `wgmma` or `tcgen05` multiplies.
+    #[test]
+    fn an_attention_forward_does_the_work_of_its_tiles() {
+        use crate::codegen::attention::derive_attention_plan;
+        let (heads, seq, dim) = (2u32, 256u32, 64u32);
+        for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: seq,
+                seq_kv: seq,
+                num_q_heads: heads,
+                num_kv_heads: heads,
+                head_dim: dim,
+                value_dim: dim,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+            let spec = AttentionCodegenSpec {
+                symbol: "work".into(),
+                target_sm,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: dim,
+                value_dim: dim,
+                stages: plan.stages,
+                cluster_ctas: plan.cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: plan.uses_cta_group_2,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: plan.swizzle,
+                surface: AttentionSurface::default(),
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let contract = |dtype: BufferDType, dims: &[u64]| {
+                let mut all = [0; 5];
+                all[..dims.len()].copy_from_slice(dims);
+                BufferContract { dtype, rank: dims.len() as u8, dims: all }
+            };
+            let (heads, seq, dim) = (u64::from(heads), u64::from(seq), u64::from(dim));
+            let rows = contract(BufferDType::Bf16, &[heads, seq, dim]);
+            let stats = contract(BufferDType::F32, &[heads, seq]);
+            let args = [rows, rows, rows];
+            let rets = [contract(BufferDType::F32, &[heads, seq, dim]), stats, stats];
+            let scale = [KernelParamBinding::ScalarF32Bits(1f32.to_bits())];
+            let kernel = &generated.module.kernels[0];
+            let work = emitted_work(kernel, &generated.formal_abi, target_sm, (&args, &rets), &scale)
+                .unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
+            // Blackwell multiplies `P` by `V` a whole `tcgen05` step of 16 keys at a time.
+            let pv_k = if target_sm == TargetSm::Sm100a { bkv.next_multiple_of(16) } else { bkv };
+            let macs = heads * seq.div_ceil(bq) * seq.div_ceil(bkv) * bq * (bkv * dim + pv_k * dim);
+            assert_eq!(work.macs, BTreeMap::from([(16, macs)]), "{target_sm:?}");
+            assert_eq!(work.read_bytes, 3 * heads * seq * dim * 2, "{target_sm:?}");
+            assert_eq!(work.dram_candidates, work.read_bytes, "{target_sm:?}");
+            assert_eq!(work.write_bytes, heads * seq * (dim + 2) * 4, "{target_sm:?}");
         }
     }
 

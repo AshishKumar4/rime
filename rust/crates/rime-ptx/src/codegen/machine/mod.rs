@@ -27,6 +27,7 @@ mod followers;
 #[cfg(test)]
 pub(crate) mod launch;
 pub mod numbers;
+mod tally;
 mod shadow;
 mod values;
 
@@ -40,6 +41,8 @@ pub(crate) use affine::{
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
 use numbers::Numbers;
+pub use tally::EmittedWork;
+pub(crate) use tally::{MapGeometry, Tally};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
@@ -1938,6 +1941,8 @@ pub(crate) struct Machine<'a> {
     pc: u32,
     /// Tensor data, where a run is for its numbers too.
     numbers: Option<&'a mut Numbers>,
+    /// The launch's work, where a run counts it.
+    tally: Option<&'a mut Tally>,
 }
 
 /// How an executed instruction leaves its lanes.
@@ -1966,7 +1971,7 @@ impl<'a> Machine<'a> {
         lead: Run<'a>,
         (others, watch): (&[Run<'a>], Watch<'a>),
         coverage: &'a mut Coverage,
-        numbers: Option<&'a mut Numbers>,
+        (numbers, tally): (Option<&'a mut Numbers>, Option<&'a mut Tally>),
     ) -> Step<Option<u64>> {
         let launch = lead.launch;
         let threads: u32 = launch.block.iter().product();
@@ -2049,6 +2054,7 @@ impl<'a> Machine<'a> {
             may_scratch,
             pc: 0,
             numbers,
+            tally,
         };
         if track_any_scratch_race {
             // Run each cluster independently so exact per-cluster sparse read/write spans are
@@ -3200,6 +3206,9 @@ impl<'a> Machine<'a> {
         (addr, src): (&Addr<u32>, &[Operand<u32>]),
     ) -> Step<()> {
         let total = bytes * src.len() as u32;
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+        }
         let access = self.access(c, w, mask);
         let places = self.shared_places((c, w), addr, mask);
         let footprint = places.as_ref().and_then(|places| self.footprint(mask, places, total));
@@ -4694,12 +4703,20 @@ impl<'a> Machine<'a> {
                 self.ctas[c].warps[w].converge();
             }
             PtxInst::LdMatrix { dst, addr, .. } => {
+                // Each matrix is 8 rows of 16 bytes.
+                if let Some(tally) = self.tally.as_deref_mut() {
+                    tally.shared(128 * dst.len() as u64);
+                }
                 self.shared_reads((c, w), ALL_LANES, addr, 16)?;
                 for &reg in dst {
                     self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
                 }
             }
-            PtxInst::MmaSync { d, .. } => {
+            PtxInst::MmaSync { d, k, a_elem, .. } => {
+                // `m16n8k*`, a warp's.
+                if let Some(tally) = self.tally.as_deref_mut() {
+                    tally.products(elem_bits(*a_elem), 16 * 8 * u64::from(*k));
+                }
                 for &reg in d {
                     self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
                 }
@@ -4904,6 +4921,10 @@ impl<'a> Machine<'a> {
                 }
                 let desc = self.group_uniform(c, group.clone(), *b, "a matrix descriptor")?;
                 spans.extend(matrix_spans(matrix(desc), (*n, *k), elem_bits(*b_elem), !trans_b));
+                if let Some(tally) = self.tally.as_deref_mut() {
+                    tally.products(elem_bits(*a_elem), 64 * u64::from(*n) * u64::from(*k));
+                    tally.shared(spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum());
+                }
                 for (at, bytes) in spans {
                     self.shared_read(c, by, at, bytes, access)?;
                 }
@@ -5250,6 +5271,9 @@ impl<'a> Machine<'a> {
             .filter(|reach| self.unzeroed[reach.buffer].is_none())
         {
             ragged(self, reach.buffer);
+            if let Some(tally) = self.tally.as_deref_mut() {
+                tally.requests(mask, &reach.at, total.into(), (true, false));
+            }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, false, true);
@@ -5273,6 +5297,9 @@ impl<'a> Machine<'a> {
                 let place = self.check_global_access(base_reg, from, total, total, false, false)?;
                 if let Some((buffer, _)) = place {
                     ragged(self, buffer);
+                    if let Some(tally) = self.tally.as_deref_mut() {
+                        tally.global(from.bits, total.into(), (true, false));
+                    }
                 }
                 at[lane] = place.map(|_| from.bits);
             }
@@ -5306,6 +5333,8 @@ impl<'a> Machine<'a> {
             _ => return Err("is no store".into()),
         };
         let total = bytes * src.len() as u32;
+        // An atomic reads what it changes; a reduction, like a store, only writes (`NV.Bounds.Count.add`).
+        let reads = matches!(op.inst, PtxInst::AtomGlobalCas { .. } | PtxInst::AtomGlobalAddU32 { .. });
         // Of reductions, only sums of floats have vectors.
         let vectors = !adds || self.launch.vector_reductions && matches!(op.inst, PtxInst::RedGlobal { op: RedOp::AddF32, .. });
         let scalar = src.len() == 1 && vectors;
@@ -5317,6 +5346,9 @@ impl<'a> Machine<'a> {
             written && writable && !(adds && self.unzeroed[reach.buffer].is_some())
         });
         if let Some(reach) = reach {
+            if let Some(tally) = self.tally.as_deref_mut() {
+                tally.requests(mask, &reach.at, total.into(), (reads, true));
+            }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, true, adds);
@@ -5339,6 +5371,9 @@ impl<'a> Machine<'a> {
                 }
             }
             let at = self.global_addr(place, addr);
+            if let Some(tally) = self.tally.as_deref_mut().filter(|_| at.is_known()) {
+                tally.global(at.bits, total.into(), (reads, true));
+            }
             if adds {
                 self.check_global_aligned(at, total)?;
                 for (i, value) in src.iter().enumerate() {
@@ -5367,6 +5402,9 @@ impl<'a> Machine<'a> {
         (dst, addr): (&[u32], &Addr<u32>),
     ) -> Step<()> {
         let total = bytes * dst.len() as u32;
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+        }
         let mut causes = Vec::new();
         if let Some(places) = self.shared_places((c, w), addr, mask) {
             let footprint = self.shared_reads((c, w), mask, addr, total)?;
@@ -5488,7 +5526,13 @@ impl<'a> Machine<'a> {
         let reach = size
             .and_then(|size| self.reach((c, w), mask, src, size))
             .filter(|reach| self.unzeroed[reach.buffer].is_none());
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.shared(16 * u64::from(mask.count_ones()));
+        }
         if let (Some(reach), Some(size)) = (&reach, size) {
+            if let Some(tally) = self.tally.as_deref_mut() {
+                tally.requests(mask, &reach.at, size.1.into(), (true, false));
+            }
             self.note_move(reach.buffer, 16);
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, false, true);
@@ -5506,6 +5550,9 @@ impl<'a> Machine<'a> {
                 let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
                 if bytes.is_known() && bytes.bits > 0 {
                     self.check_global_access(src_base_reg, from, 16, bytes.bits as u32, false, false)?;
+                    if let Some(tally) = self.tally.as_deref_mut().filter(|_| from.is_known()) {
+                        tally.global(from.bits, bytes.bits, (true, false));
+                    }
                 } else if !bytes.is_known() {
                     if self.may_scratch.get(src_base_reg as usize) == Some(&true) {
                         self.check_global_access(src_base_reg, from, 16, 16, false, false)?;
@@ -5584,8 +5631,13 @@ impl<'a> Machine<'a> {
             Some((_, ParamValue::TensorMap(shape))) => *shape,
             _ => return Err("the tensor map is not a tensor-map parameter".into()),
         };
+        let mut at_coords = Vec::with_capacity(coords.len());
         for coord in coords {
-            self.known_operand(place, coord, "a tile coordinate")?;
+            // Coordinates are signed: a box may start before a dimension's first element.
+            at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
+        }
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into())?;
         }
         let at = self.shared_addr(place, dst)?;
         self.check_aligned(at, 128)?;
@@ -5641,6 +5693,11 @@ impl<'a> Machine<'a> {
             Ok(_) => None,
         };
         let accumulates = self.operand(place, accumulate);
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.products(bits, u64::from(m) * u64::from(n) * u64::from(k));
+            let read: u64 = spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
+            tally.shared(read * ctas.len() as u64);
+        }
         let to = self.shared_addr(place, dst)?;
         let mut causes = Vec::new();
         for cta in ctas {

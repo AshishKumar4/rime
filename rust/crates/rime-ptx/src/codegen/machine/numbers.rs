@@ -142,7 +142,7 @@ pub fn run(
         numbers.tensor_memory.clear();
         let watch = Watch { left: &|_| (), needless: &needless };
         let lead = Run { launch: &launch, index: 0, origin };
-        Machine::run(&program, lead, (&[], watch), &mut coverage, Some(&mut numbers))?;
+        Machine::run(&program, lead, (&[], watch), &mut coverage, (Some(&mut numbers), None))?;
     }
     let mut label_hits = BTreeMap::new();
     let mut pc = 0;
