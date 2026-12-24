@@ -29,7 +29,7 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest,
+    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest, GRADIENTS_MADE,
     AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
@@ -2528,6 +2528,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
         staged_key_bytes: 0,
+        makes: GRADIENTS_MADE,
     };
     let plan =
         derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2638,6 +2639,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_splits,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         },
         kv_head_major_pages,
     };
@@ -2773,6 +2775,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         },
     };
     let generated = if backward {

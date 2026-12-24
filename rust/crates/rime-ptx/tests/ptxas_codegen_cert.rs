@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, emit_attention_ptx,
@@ -3007,6 +3007,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -3183,6 +3184,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3250,6 +3252,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             l4_hw,
         )
@@ -3325,6 +3328,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3387,6 +3391,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             kv_head_major_pages: false,
         })

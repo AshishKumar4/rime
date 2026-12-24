@@ -1186,7 +1186,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
             body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
             if spec.softcap {
-                body.push(format!("mul.f32 %f_sc_z, %f_s{c}, %f_inv_cap;"));
+                super::emit_softcap_z(&mut body, spec, &format!("%f_s{c}"), "%f_sc_z");
                 super::emit_softcap_from_z_f32(
                     &mut body,
                     "%f_sc_z",
@@ -1800,7 +1800,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     "%f_scale",
                     "%f_scale_ln",
                     "%f_cap",
-                    "%f_inv_cap",
                     "%f_sc_z",
                     "%f_sc_e",
                     "%f_sc_den",
@@ -1912,7 +1911,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
             ] {
                 body.push(format!("mul.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
                 if spec.softcap {
-                    body.push(format!("mul.f32 %f_sc_z, %f_s{idx}, %f_inv_cap;"));
+                    super::emit_softcap_z(body, spec, &format!("%f_s{idx}"), "%f_sc_z");
                     super::emit_softcap_from_z_f32(
                         body,
                         "%f_sc_z",
@@ -2093,17 +2092,12 @@ fn emit_gradient_bases(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     ]);
 }
 
-/// The cap times `log2(e)` in `%f_cap` and its reciprocal in `%f_inv_cap` (IEEE where the call is accurate).
+/// The cap times `log2(e)` in `%f_cap`, which each score divides by as its forward's did (`emit_softcap_z`).
 fn emit_softcap_constants(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if !spec.softcap {
         return;
     }
     body.extend(["ld.param.f32 %f_cap, [softcap_val];".into(), "mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into()]);
-    body.push(if spec.surface.accurate {
-        "div.rn.f32 %f_inv_cap, 0f3F800000, %f_cap;".into()
-    } else {
-        "rcp.approx.ftz.f32 %f_inv_cap, %f_cap;".into()
-    });
 }
 
 /// Loads the CTA's tile of keys (`head_dim` wide) and of values (`value_dim` wide) by TMA from thread 0, completing `bar`.
@@ -2565,7 +2559,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                     "%f_scale",
                     "%f_scale_ln",
                     "%f_cap",
-                    "%f_inv_cap",
                     "%f_sc_z",
                     "%f_sc_e",
                     "%f_sc_den",
@@ -3278,7 +3271,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     "%f_scale",
                     "%f_scale_ln",
                     "%f_cap",
-                    "%f_inv_cap",
                     "%f_sc_z",
                     "%f_sc_e",
                     "%f_sc_den",
@@ -3304,32 +3296,17 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
     align_up(spec.dtype.checked_tile_bytes(spec.block_q * spec.block_kv).unwrap_or(0), 1024)
 }
 
-/// Shared memory bytes and tensor memory columns of a delta call without a dropout.
-pub(super) fn attention_delta_resources(
-    spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
-) -> (u32, u32) {
-    let bq = spec.block_q;
-    let bkv = spec.block_kv.min(bq);
-    let dv = spec.value_dim;
-    let tile = |rows: u32| align_up(spec.dtype.checked_tile_bytes(rows * dv).unwrap_or(0), 1024);
-    let smem = 1024 + tile(bq) + tile(bkv);
-    let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    // `dP`'s columns, a warp reading its rows' diagonal within them.
-    let tmem = if blackwell { bkv.next_power_of_two().max(32) } else { 0 };
-    (smem, tmem)
-}
-
 /// The kernel of a delta call without a dropout for the backward `spec` on `family`, its `params` the call's
 /// (`attention_params`): `D = rowsum(dO ∘ O)` of each query row, added into the call's other terms, formed by that backward's own
 /// `dP` product (`emit_dp_product`) over a tile of `dO` and the rows of `O` in `V`'s place, and read off its diagonal.
-/// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads. Returns the kernel, its shared memory
-/// and its tensor memory.
+/// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads, with the shared memory and tensor
+/// memory the planner gives it (`plan::output_delta_resources`).
 pub(super) fn build_attention_delta_kernel(
     spec: &AttentionCodegenSpec,
     family: NvidiaIsaFamily,
     params: Vec<PtxParam>,
-) -> (PtxKernel, u32, u32) {
+    (smem, tmem): (u32, u32),
+) -> PtxKernel {
     // A tile's diagonal lies in the rows of `O` of its own queries: its products are no wider than its queries.
     let spec = &AttentionCodegenSpec { block_kv: spec.block_kv.min(spec.block_q), ..spec.clone() };
     let threads = 128u32;
@@ -3337,7 +3314,6 @@ pub(super) fn build_attention_delta_kernel(
     let v_swz = effective_local_swizzle(spec.dtype, dv, spec.swizzle);
     let tile = |rows: u32| align_up(spec.dtype.checked_tile_bytes(rows * dv).unwrap_or(0), 1024);
     let (do_off, o_off) = (1024u32, 1024 + tile(bq));
-    let (smem, tmem) = attention_delta_resources(spec, family);
     let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let dp_family = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0 },
@@ -3564,7 +3540,7 @@ pub(super) fn build_attention_delta_kernel(
         .concat(),
         body: body.into(),
     };
-    (kernel, smem, tmem)
+    kernel
 }
 
 /// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of

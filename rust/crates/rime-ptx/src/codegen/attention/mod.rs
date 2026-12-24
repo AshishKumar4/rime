@@ -28,7 +28,7 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    AttentionLaunchPlan,
+    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, output_delta_resources,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
@@ -233,7 +233,8 @@ pub(super) fn emit_softcap_from_z_f32(
 ) {
     if !accurate {
         body.push(format!("tanh.approx.f32 %f_t, {z_reg};"));
-        body.push(format!("mul.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
+        // Rounded on its own (`.rn`), so that no subtraction of the LSE fuses into it.
+        body.push(format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
         if let Some(dcap) = dcap_out_reg {
             body.push(format!("abs.f32 %f_tmp, {z_reg};"));
             body.push("mul.f32 %f_tmp, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e)
@@ -260,8 +261,16 @@ pub(super) fn emit_softcap_from_z_f32(
             body.push(format!("mul.f32 {dcap}, %f_sc_e, 0f40800000;"));
             body.push(format!("mul.f32 {dcap}, {dcap}, %f_tmp;"));
         }
-        body.push(format!("mul.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
+        body.push(format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
     }
+}
+
+/// Emits `z = sr / cap` of score `sr` (weighed by powers of 2) and `%f_cap` (the cap times `log2(e)`) into `z`, as every
+/// prefill forward and backward evaluates it, so that a backward's capped score is its forward's bit for bit: IEEE where
+/// the call is accurate.
+pub(super) fn emit_softcap_z(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr: &str, z: &str) {
+    let div = if spec.surface.accurate { "div.rn.f32" } else { "div.approx.f32" };
+    body.push(format!("{div} {z}, {sr}, %f_cap;"));
 }
 
 /// Applies hoisted softcap (`%f_scale_inv_cap`, `%f_cap_log2e` prepared by `emit_softcap_prologue_f32`)
@@ -435,10 +444,8 @@ impl AttentionCodegenSpec {
             let v_swz = effective_local_swizzle(self.dtype, local_dv, self.swizzle);
             check_tma_swizzle_row(self.target_sm, self.dtype, local_dv, v_swz)?;
         }
-        // A delta call's walk stages neither `P` nor `dS`, which make no gradient here: its threads keep `P` in registers,
-        // or Blackwell's in tensor memory beside `dP`, and the tiles that close the layout (`bwd`) are left out.
-        let smem_bytes =
-            if self.surface.delta { res.smem_bytes - 2 * bwd::products_tile_bytes(self) } else { res.smem_bytes };
+        // A delta call's walk stages neither `P` nor `dS` (`plan::compute_prefill_smem_for_cfg`, of `query_grads`).
+        let smem_bytes = res.smem_bytes;
         // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
         let tile_m = if is_blackwell_dc && !is_bwd {
             self.block_q / blackwell_prefill_consumers(local_q)
@@ -628,42 +635,20 @@ pub fn plan_attention_with_facts(
         )
         .into());
     }
-    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
-        normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
-    let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
-    // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
-    // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
-    let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(normalized_spec.direction, AttentionDirection::Forward)
-    {
-        align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
-    } else {
-        normalized_spec.block_kv
-    };
-    let pv_req = IsaRequest {
-        tile_n: normalized_spec.value_dim,
-        tile_k: pv_k,
-        ..req
-    };
-    legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
-    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
-        for width in [normalized_spec.head_dim, normalized_spec.value_dim] {
-            let dk_dv_req = IsaRequest {
-                tile_m: normalized_spec.block_kv,
-                tile_n: width,
-                tile_k: normalized_spec.block_q,
-                ..req
-            };
-            legalize_nvidia_request_with_facts(dk_dv_req, facts)
-                .map_err(AttentionPlanError::Legalize)?;
-        }
-    }
-    // A delta call of the output form makes `D` from `O` on a 128-thread non-TMA forward-shaped grid.
+    // A delta call of the output form makes `D` from `O` on a 128-thread non-TMA forward-shaped grid, a kernel of its
+    // own whose resources alone it takes (`plan::output_delta_resources`).
     if normalized_spec.surface.delta && !normalized_spec.delta_walks() {
         use crate::codegen::abi::GridDimRule;
 
         let (family, _) = normalized_spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-        let (delta_smem, delta_tmem) = bwd::attention_delta_resources(&normalized_spec, family);
+        let resources = output_delta_resources(
+            family,
+            normalized_spec.dtype,
+            normalized_spec.block_q,
+            normalized_spec.block_kv,
+            normalized_spec.value_dim,
+        )?;
+        let (delta_smem, delta_tmem) = (resources.smem_bytes, resources.tmem_columns);
         let delta_req = IsaRequest {
             target_sm: normalized_spec.target_sm,
             mma_dtype: normalized_spec.dtype,
@@ -706,6 +691,36 @@ pub fn plan_attention_with_facts(
             uses_tma: false,
             normalized_spec,
         });
+    }
+    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
+        normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
+    let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
+    // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
+    // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
+    let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(normalized_spec.direction, AttentionDirection::Forward)
+    {
+        align_up(normalized_spec.block_kv, normalized_spec.dtype.tcgen05_k())
+    } else {
+        normalized_spec.block_kv
+    };
+    let pv_req = IsaRequest {
+        tile_n: normalized_spec.value_dim,
+        tile_k: pv_k,
+        ..req
+    };
+    legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
+    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
+        for width in [normalized_spec.head_dim, normalized_spec.value_dim] {
+            let dk_dv_req = IsaRequest {
+                tile_m: normalized_spec.block_kv,
+                tile_n: width,
+                tile_k: normalized_spec.block_q,
+                ..req
+            };
+            legalize_nvidia_request_with_facts(dk_dv_req, facts)
+                .map_err(AttentionPlanError::Legalize)?;
+        }
     }
     let formal_abi = build_attention_formal_abi(
         &normalized_spec,
@@ -783,15 +798,12 @@ fn emit_attention_delta_ptx(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let spec = &planned.normalized_spec;
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let (kernel, smem_bytes, tmem_columns) =
-        bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false));
-    debug_assert_eq!(smem_bytes, planned.smem_bytes);
-    debug_assert_eq!(tmem_columns, planned.tmem_columns);
+    let kernel = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false), (planned.smem_bytes, planned.tmem_columns));
     certify_kernel(
         Emitter::AttentionBackward,
         facts,
         planned.isa_plan,
-        tmem_columns,
+        planned.tmem_columns,
         kernel,
         planned.formal_abi,
     )
@@ -1393,16 +1405,8 @@ fn emit_forward_softcap(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr:
     if !spec.softcap {
         return;
     }
-    if spec.surface.accurate {
-        body.push(format!("div.rn.f32 %f_sc_z, {sr}, %f_cap;"));
-        emit_softcap_from_z_f32(body, "%f_sc_z", sr, "%f_cap", None, true);
-    } else {
-        body.extend([
-            format!("div.approx.f32 %f_tmp, {sr}, %f_cap;"),
-            "tanh.approx.f32 %f_tmp, %f_tmp;".into(),
-            format!("mul.f32 {sr}, %f_tmp, %f_cap;"),
-        ]);
-    }
+    emit_softcap_z(body, spec, sr, "%f_sc_z");
+    emit_softcap_from_z_f32(body, "%f_sc_z", sr, "%f_cap", None, spec.surface.accurate);
 }
 
 /// Registers `first..first + 4` of a bank, as one vector operand.
@@ -4958,6 +4962,7 @@ mod tests {
                     requested_splits: 0,
                     keeps_probabilities: false,
                     staged_key_bytes: 0,
+                    makes: GRADIENTS_MADE,
                 };
                 let emitted = |what: &str, kernel: Result<GeneratedKernel, EmitError<AttentionPlanError>>| {
                     kernel.unwrap_or_else(|e| panic!("{what} with a window of {window_size} on {sm}: {e}"));
@@ -5099,6 +5104,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let p_dec = derive_attention_plan(dec_req, b300).unwrap();
         // A split call's sinks join at its merge, on the forward and the vector kernels alike.
@@ -5177,6 +5183,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let wide_plan = derive_attention_plan(wide, b300).unwrap();
         assert_eq!((wide_plan.tmem_columns, wide_plan.stages), (512, 1));
@@ -5228,6 +5235,7 @@ mod tests {
                     requested_splits: 0,
                     keeps_probabilities: false,
                     staged_key_bytes: 0,
+                    makes: GRADIENTS_MADE,
                 };
                 let pre_plan = derive_attention_plan(pre_req, hw).unwrap();
                 let pre_gen = emit_attention_ptx(&AttentionCodegenSpec {
@@ -5398,6 +5406,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let big_qsa = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm100a,
@@ -5484,6 +5493,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let l4_auto = derive_attention_plan(l4_base, l4).unwrap();
         assert_eq!((l4_auto.block_q, l4_auto.block_kv, l4_auto.stages), (64, 32, 2));
@@ -5628,6 +5638,7 @@ mod tests {
             requested_splits: splits as u32,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let split_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm100a,
@@ -5843,6 +5854,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm100a,
@@ -6069,6 +6081,7 @@ mod tests {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             };
             let sw_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
                 target_sm: TargetSm::Sm100a,
@@ -6332,6 +6345,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let mla_k_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -6520,6 +6534,7 @@ mod tests {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             };
             let fwd_k = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
                 target_sm: sm,
@@ -6705,6 +6720,7 @@ mod tests {
                     requested_splits: 0,
                     keeps_probabilities: false,
                     staged_key_bytes: 0,
+                    makes: GRADIENTS_MADE,
                 };
                 let p = derive_attention_plan(request, facts103).unwrap();
                 if kind == AttentionScheduleKind::DecodeMerge {
@@ -6740,6 +6756,7 @@ mod tests {
                         requested_splits: 1,
                         keeps_probabilities: false,
                         staged_key_bytes: 0,
+                        makes: GRADIENTS_MADE,
                     },
                     tight,
                 )
@@ -6813,6 +6830,7 @@ mod tests {
                 requested_splits: 1,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             };
             let scale_log2e = (1.0f32 / (d as f32).sqrt()) * std::f32::consts::LOG2_E;
             let k_pm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
@@ -6894,6 +6912,7 @@ mod tests {
                 requested_splits: 1,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             kv_head_major_pages: true,
         }).is_err());

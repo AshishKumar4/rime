@@ -8,11 +8,11 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, decode_runs_on_forward, derive_attention_plan, derive_prefill_resources,
-    emit_attention_ptx_with_facts, output_over_scores, plan_attention_with_facts,
+    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -1563,6 +1563,15 @@ fn build_family_plan(
                     if surface.layout == AttentionLayout::Bshd && heads > CUDA_MAX_GRID_YZ {
                         return Ok(Err(format!("rime.attention {heads} heads exceed the grid's {CUDA_MAX_GRID_YZ}")));
                     }
+                    // A backward makes what its surface asks (the queries' gradient alone, or a delta call's `D` by either form).
+                    let makes = match direction {
+                        AttentionDirection::Forward => GRADIENTS_MADE,
+                        AttentionDirection::BackwardDkvDq => BackwardMakes {
+                            key_grads: !surface.dq_only,
+                            query_grads: !surface.delta,
+                            delta_of_output: surface.delta && !surface.delta_products,
+                        },
+                    };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
                             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
@@ -1591,6 +1600,7 @@ fn build_family_plan(
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
                         staged_key_bytes: 0,
+                        makes,
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
                         Ok(p) => p,
@@ -1688,22 +1698,28 @@ fn build_family_plan(
                                 {
                                     continue;
                                 }
-                                let Ok(res) = derive_prefill_resources(PrefillTileConfig {
-                                    family: facts.family,
-                                    is_bwd,
-                                    dtype,
-                                    block_q: bq,
-                                    block_kv: bkv,
-                                    head_dim,
-                                    value_dim,
-                                    stages: st,
-                                    cta_div,
-                                    one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
-                                    key_grads: !surface.dq_only,
-                                    query_grads: !surface.delta,
-                                    keeps_probabilities: surface.keeps_probabilities(),
-                                    staged_key_bytes: 0,
-                                }) else {
+                                // A delta of the output runs a kernel of its own (`output_delta_resources`).
+                                let resources = if is_bwd && surface.delta && !surface.delta_products {
+                                    output_delta_resources(facts.family, dtype, bq, bkv, value_dim)
+                                } else {
+                                    derive_prefill_resources(PrefillTileConfig {
+                                        family: facts.family,
+                                        is_bwd,
+                                        dtype,
+                                        block_q: bq,
+                                        block_kv: bkv,
+                                        head_dim,
+                                        value_dim,
+                                        stages: st,
+                                        cta_div,
+                                        one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
+                                        key_grads: !surface.dq_only,
+                                        query_grads: !surface.delta,
+                                        keeps_probabilities: surface.keeps_probabilities(),
+                                        staged_key_bytes: 0,
+                                    })
+                                };
+                                let Ok(res) = resources else {
                                     continue;
                                 };
                                 if res.smem_bytes <= facts.max_smem_bytes
