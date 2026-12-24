@@ -674,7 +674,7 @@ fn mixed_sources_partial_stream_and_backward_match_truth() {
     let eq_cols = 32usize;
     let eq_src = synth(eq_n * eq_cols, 46, 1.0);
     let eq_q = vec![0.0f32; eq_cols];
-    let eq_starts = vec![0.25f32; eq_n];
+    let eq_starts: Vec<f32> = (0..eq_n).map(|s| if s < 41 { 0.25 } else { 0.0 }).collect();
     let eq_bias = vec![0.0f32; eq_n * eq_cols];
     let eq_valid: Vec<f32> = (0..eq_n).map(|s| if s < 41 { 1.0 } else { 0.0 }).collect();
     let eq_spec = MixedSourcesSpec {
@@ -834,7 +834,7 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
     // Dew `gated_read.py:156-162,183` rounds `logistic(up)` to `up.dtype` and `g * stream` to
     // `result_type(up, streams)` before summing (and differentiates those casts), whereas
     // interleaved `_arithmetic` (`:277-282`) intentionally computes in unrounded FP32.
-    // Witness: BF16 ways=2, up=(1.0, 0.0), streams=(1.0, -1.4609375), d_read=3.0.
+    // Witness: BF16 ways=2, up=(1.0, 0.0), streams=(1.0, -1.4609375), d_read=18.0 (d_prod=9.0).
     let c_cols = 16usize;
     let mut c_up = vec![0.0f32; 2 * c_cols];
     let mut c_st = vec![0.0f32; 2 * c_cols];
@@ -848,7 +848,7 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         il_up[c] = 1.0;
         il_up[c_cols + c] = 0.0;
     }
-    let c_dr = vec![3.0f32; c_cols];
+    let c_dr = vec![18.0f32; c_cols];
     let d_c_up = upload(&gpu, &mut stream, &[1, (2 * c_cols) as u64], &c_up);
     let d_c_st = upload(&gpu, &mut stream, &[1, (2 * c_cols) as u64], &c_st);
     let d_c_dr = upload(&gpu, &mut stream, &[1, c_cols as u64], &c_dr);
@@ -891,12 +891,12 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
     assert_eq!(got_c_out[0], 0.0, "contiguous gated_read forward must match Dew _tile exact 0.0");
     // Interleaved unrounded FP32 gives ~0.000295 (`bf16` = 0.00029563904).
     assert!(got_i_out[0] > 2e-4, "interleaved gated_read forward should remain unrounded FP32, got {}", got_i_out[0]);
-    // Contiguous VJP uses rounded `g_r = 0.73046875`: `bf16(1.5 * 0.73046875) = 1.09375`,
-    // whereas interleaved `_arithmetic` uses unrounded `sig(1.0) = 0.7310586`: `bf16(1.5 * 0.7310586) = 1.1015625`.
-    assert_eq!(got_c_dst[0], 1.09375, "contiguous gated_read bwd d_streams must use rounded logistic(up)");
-    assert_eq!(got_i_dst[0], 1.1015625, "interleaved gated_read bwd d_streams must use FP32 logistic(up)");
+    // Contiguous VJP uses rounded `g_r = 0.73046875`: `bf16(9.0 * 0.73046875) = bf16(6.57421875) = 6.5625`,
+    // whereas interleaved `_arithmetic` uses unrounded `sig(1.0) = 0.7310586`: `bf16(9.0 * 0.7310586) = 6.59375`.
+    assert_eq!(got_c_dst[0], 6.5625, "contiguous gated_read bwd d_streams must use rounded logistic(up)");
+    assert_eq!(got_i_dst[0], 6.59375, "interleaved gated_read bwd d_streams must use FP32 logistic(up)");
     let sig1 = 1.0f32 / (1.0 + (-1.0f32).exp());
     let slope1 = sig1 * (1.0f32 / (1.0 + 1.0f32.exp()));
-    let want_c_dup0 = bf16_round(bf16_round(1.5 * 1.0) * slope1);
+    let want_c_dup0 = bf16_round(bf16_round(9.0 * 1.0) * slope1);
     assert_eq!(got_c_dup[0], want_c_dup0, "contiguous gated_read bwd d_up must match Dew VJP");
 }
