@@ -1,5 +1,6 @@
 //! Programs compiled for a device compute what their operations are defined as, by the code that a device would run.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use rime_ptx::codegen::inst::{PtxStmt, parse_ptx_body};
@@ -314,6 +315,7 @@ impl Maker {
             bodies: vec![Body::default()],
             replicas: 1,
             partitions: 1,
+            origins: BTreeMap::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
@@ -1384,6 +1386,67 @@ fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
         count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
     };
     assert_eq!(launches(true), launches(false));
+}
+
+/// What a program holds of memory is said step by step: the stack that a scan's turns write a row each of is its loop's,
+/// what a tensor holds was made where the program's locations say, with the names `checkpoint_name` gave it, and each
+/// tensor is used between its first and last step. The bytes an executable is serialized as say the same.
+#[test]
+fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
+    let (rows, row, int) = ("tensor<4x8xf32>", "tensor<1x8xf32>", "tensor<i32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}) -> {rows}}}> ({{
+             ^bb0(%xs: {rows}):
+             %kept = \"stablehlo.tanh\"(%xs) {{mhlo.frontend_attributes = {{checkpoint_name.0.kept = \"\"}}}}
+               : ({rows}) -> {rows} loc(#loc1)
+             %zero = \"stablehlo.constant\"() <{{value = dense<0.0> : {rows}}}> : () -> {rows}
+             %first = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+             %r:2 = \"stablehlo.while\"(%first, %zero) ({{
+               ^bb0(%i: {int}, %ys: {rows}):
+               %four = \"stablehlo.constant\"() <{{value = dense<4> : {int}}}> : () -> {int}
+               %go = \"stablehlo.compare\"(%i, %four) <{{comparison_direction = #stablehlo<comparison_direction LT>}}>
+                 : ({int}, {int}) -> tensor<i1>
+               \"stablehlo.return\"(%go) : (tensor<i1>) -> ()
+             }}, {{
+               ^bb0(%i: {int}, %ys: {rows}):
+               %c0 = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+               %one = \"stablehlo.dynamic_slice\"(%kept, %i, %c0) <{{slice_sizes = array<i64: 1, 8>}}>
+                 : ({rows}, {int}, {int}) -> {row}
+               %sine = \"stablehlo.sine\"(%one) : ({row}) -> {row}
+               %next = \"stablehlo.dynamic_update_slice\"(%ys, %sine, %i, %c0) : ({rows}, {row}, {int}, {int}) -> {rows}
+               %step = \"stablehlo.constant\"() <{{value = dense<1> : {int}}}> : () -> {int}
+               %j = \"stablehlo.add\"(%i, %step) : ({int}, {int}) -> {int}
+               \"stablehlo.return\"(%j, %next) : ({int}, {rows}) -> ()
+             }}) : ({int}, {rows}) -> ({int}, {rows})
+             %out = \"stablehlo.negate\"(%r#1) : ({rows}) -> {rows} loc(#loc2)
+             \"func.return\"(%out) : ({rows}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()
+         #loc1 = loc(\"jit(scan)/tanh\"(\"scan.py\":12:3))
+         #loc2 = loc(callsite(\"jit(scan)/negate\" at \"scan.py\":20:1))"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &on).expect("a program");
+    let plan = crate::plan::of(&compiled);
+    let named = |name: &str| plan.tensors.iter().find(|held| held.origin.name.as_deref() == Some(name)).expect(name);
+    let kept = named("jit(scan)/tanh");
+    let kept_where = (kept.origin.names.clone(), kept.origin.source.clone());
+    assert_eq!(kept_where, (vec!["kept".to_owned()], Some(("scan.py".into(), 12))));
+    let out = named("jit(scan)/negate");
+    assert_eq!((out.kind, out.number), ("output", Some(0)));
+    let [looped] = &plan.loops[..] else { panic!("one loop: {:?}", plan.loops) };
+    assert_eq!((plan.steps[looped.start].kind, plan.steps[looped.end].kind), ("loop_start", "loop_end"));
+    let [stack] = looped.stacked[..] else { panic!("one stack: {looped:?}") };
+    assert!(plan.steps[looped.start + 1..looped.end].iter().any(|step| step.writes.contains(&stack)));
+    for (nth, held) in plan.tensors.iter().enumerate() {
+        let Some((first, last)) = held.used else { continue };
+        let uses = |step: &crate::plan::Said| step.reads.contains(&nth) || step.writes.contains(&nth);
+        assert!(uses(&plan.steps[first]) && uses(&plan.steps[last]) && first <= last, "{nth}: {held:?}");
+    }
+    let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
+    assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));
 }
 
 /// How many steps `is` true of, in loops and out of them.

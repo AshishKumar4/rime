@@ -344,6 +344,14 @@ fn kernel_cubin_list_to_py<'py>(
     Ok(list)
 }
 
+/// What the executable that Rime's PJRT plugin serialized as `serialized` holds of memory and when, as JSON (its
+/// steps in the order they run, each tensor's bytes, type, use and origin, and the stacks of its loops), for a planner
+/// that prices what keeping or freeing each would take.
+#[pyfunction]
+fn plan(serialized: &[u8]) -> PyResult<String> {
+    rime_pjrt::plan::plan(serialized).map_err(|why| val_err(why.message))
+}
+
 /// Inspects an existing ELF64 CUBIN binary directly in Rust.
 #[pyfunction]
 fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py, PyDict>> {
@@ -683,6 +691,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_and_inspect, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(plan, m)?)?;
     m.add_function(wrap_pyfunction!(install_verified_image, m)?)?;
     m.add_function(wrap_pyfunction!(encode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;

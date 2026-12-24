@@ -7,8 +7,8 @@
 //! Each field is then written in the order its type declares it, numbers as little-endian words and lists after their
 //! lengths; kernels, which steps share, once each.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rime_facts::TargetSm;
@@ -24,8 +24,8 @@ use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, Launch};
 use crate::number::Element;
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Param, Program, Scatter, Setting,
-    Shape, Space, Unary,
+    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Origin, Param, Program, Scatter,
+    Setting, Shape, Space, Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -33,7 +33,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,6 +80,17 @@ pub(crate) fn write(
 /// What `bytes` that [`write`] made hold: the program and what it was made of, which a device of `target` runs. Bytes
 /// of another format, version, build or device are refused, saying which.
 pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compiled, Made), Error> {
+    let (compiled, made, made_for) = whole(bytes)?;
+    if made_for.as_ref() != target {
+        return Err(Error::invalid(format!(
+            "the executable was compiled for {made_for:?}, and this plugin's devices are {target:?}"
+        )));
+    }
+    Ok((compiled, made))
+}
+
+/// [`read`], for whichever device the executable was compiled for, which it says.
+pub(crate) fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
     let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
     let domain: String = from.field("domain")?;
     if domain != DOMAIN {
@@ -96,11 +107,6 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
         )));
     }
     let made_for: Option<DeviceTarget> = from.field("target")?;
-    if made_for.as_ref() != target {
-        return Err(Error::invalid(format!(
-            "the executable was compiled for {made_for:?}, and this plugin's devices are {target:?}"
-        )));
-    }
     let made = Made { code: from.field("code")?, options: from.field("options")?, devices: from.field("devices")? };
     let count: usize = from.field("kernels")?;
     for _ in 0..count {
@@ -111,7 +117,7 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
     if from.at != bytes.len() {
         return Err(Error::invalid(format!("{} bytes follow the serialized executable", bytes.len() - from.at)));
     }
-    Ok((compiled, made))
+    Ok((compiled, made, made_for))
 }
 
 /// Calls `visit` with each kernel that `steps` and the loops among them launch.
@@ -278,6 +284,20 @@ impl<T: Serial> Serial for Option<T> {
     }
 }
 
+impl<K: Serial + Ord, V: Serial> Serial for BTreeMap<K, V> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.len().put(out)?;
+        self.iter().try_for_each(|(key, value)| {
+            key.put(out)?;
+            value.put(out)
+        })
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        Vec::<(K, V)>::take(from, what).map(|pairs| pairs.into_iter().collect())
+    }
+}
+
 impl<A: Serial, B: Serial> Serial for (A, B) {
     fn put(&self, out: &mut Writer) -> Result<(), Error> {
         self.0.put(out)?;
@@ -347,8 +367,9 @@ macro_rules! variants {
     };
 }
 
-fields!(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint });
-fields!(Tensor { shape, constant, space });
+fields!(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked });
+fields!(Tensor { shape, constant, space, origin });
+fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
 fields!(Step { action, reads, writes });
 variants!(Action {
@@ -449,7 +470,7 @@ variants!(AccessKind { 0 => Read, 1 => Write { reads, all } });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
-fields!(Program { name, values, functions, main, bodies, replicas, partitions });
+fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins });
 fields!(Shape { element, dims });
 fields!(Function { name, body, params, results, spaces });
 fields!(Param { alias, donor, sharding, space });
