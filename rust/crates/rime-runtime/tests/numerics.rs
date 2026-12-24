@@ -8,6 +8,8 @@ mod attention;
 mod products;
 #[path = "numerics/recurrence.rs"]
 mod recurrence;
+#[path = "numerics/rows.rs"]
+mod rows;
 #[path = "numerics/sorting.rs"]
 mod sorting;
 

@@ -2440,6 +2440,13 @@ def codegen_emit_row_norm_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    out_dtype: str | None = None,
+    weight_dtype: str | None = None,
+    gate_dtype: str | None = None,
+    branch_dtype: str | None = None,
+    has_total: bool = False,
+    epilogue_hook: str | None = None,
+    hook: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_swiglu_ptx(
     target_sm: str,
@@ -2500,6 +2507,23 @@ def codegen_emit_mixed_sources_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    backward: bool = False,
+    last_partial: bool = False,
+    emit_stream: bool = False,
+) -> GeneratedKernelDict: ...
+def codegen_emit_gated_read_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    ways: int = 4,
+    backward: bool = False,
+    run_cols: int = 0,
+    has_other: bool = False,
+    up_dtype: str | None = None,
+    out_dtype: str | None = None,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2048,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_block_quantize_ptx(
     target_sm: str,
