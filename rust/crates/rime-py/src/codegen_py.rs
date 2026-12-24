@@ -3674,7 +3674,6 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     key_heads: Option<u32>,
     chunks: u32,
     reads: bool,
-    slots: ChunkSlots::NONE,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -3689,6 +3688,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads,
+        slots: ChunkSlots::NONE,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),
