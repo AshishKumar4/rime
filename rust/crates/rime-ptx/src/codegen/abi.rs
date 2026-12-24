@@ -99,18 +99,12 @@ pub fn derive_expected_tma_spec(
             crate::codegen::tma::TMA_MAX_BOX_DIM
         ));
     }
+    if mma_dtype.is_block_scaled_fp4() && !inner_box.is_multiple_of(2) {
+        return Err(format!("sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"));
+    }
     let data_type = mma_dtype_to_tma_dtype(mma_dtype);
     let swz = swizzle_mode_to_tma_swizzle(swizzle);
-    let req_inner_box = if mma_dtype.is_block_scaled_fp4() {
-        if !inner_box.is_multiple_of(2) {
-            return Err(format!(
-                "sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"
-            ));
-        }
-        crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box)
-    } else {
-        crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box)
-    };
+    let req_inner_box = crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box);
     let (eff_inner_box, _subtiles, eff_swz) =
         select_inner_box_swizzle_with_override(req_inner_box, data_type, Some(swz))
             .map_err(|e| format!("failed to derive FormalTmaExpectation for param #{param_index}: {e:?}"))?;
