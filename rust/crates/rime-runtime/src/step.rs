@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rime_graph::{Access, AccessKind, Kind};
-use rime_ptx::codegen::abi::{CertifiedLaunch, FormalScratchSpec};
+use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::tensor::contract;
@@ -99,8 +99,8 @@ pub(crate) enum Action {
         certified: CertifiedLaunch,
         args: Vec<Operand>,
         rets: Vec<Operand>,
-        /// The memory each of its scratch parameters is, by its slot and the byte it starts at.
-        scratch: Vec<(usize, u64)>,
+        /// The memory of each of its scratch parameters.
+        scratch: Vec<ScratchView>,
     },
     /// Sets every byte of `slot`, or of the bytes `span` says, by the first and how many.
     Fill {
@@ -162,23 +162,40 @@ pub(crate) struct Pair {
     pub(crate) shape: BufferContract,
 }
 
-/// What a launch does with the memory of its scratch `views` (each a slot, the byte it starts at, its bytes and its
-/// ABI's contract): reads a slot where a view needs what is there, and writes all of it where the views it writes
-/// from nothing cover it, which the views of a composite's launches in turn do.
-fn scratch_accesses(views: &[(usize, u64, u64, FormalScratchSpec)], slots: &[Slot]) -> Vec<Access> {
-    let mut held: Vec<usize> = views.iter().map(|view| view.0).collect();
+/// The memory a launch's scratch parameter is: `span` bytes of a slot from byte `first`, which it writes or only reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScratchView {
+    pub(crate) slot: usize,
+    pub(crate) first: u64,
+    pub(crate) span: u64,
+    pub(crate) writes: bool,
+}
+
+impl ScratchView {
+    /// Whether it shares bytes with `other`'s, where either writes them.
+    fn collides(&self, other: &Self) -> bool {
+        (self.writes || other.writes) && self.slot == other.slot
+            && self.first < other.first + other.span && other.first < self.first + self.span
+    }
+}
+
+/// What a launch does with the memory of its scratch `views`, each with whether it needs what is there: reads a slot
+/// where a view does, and writes all of it where the views it writes from nothing cover it, which the views of a
+/// composite's launches in turn do.
+fn scratch_accesses(views: &[(ScratchView, bool)], slots: &[Slot]) -> Vec<Access> {
+    let mut held: Vec<usize> = views.iter().map(|(view, _)| view.slot).collect();
     held.sort_unstable();
     held.dedup();
     let mut accesses = Vec::with_capacity(held.len());
     for slot in held {
-        let of = || views.iter().filter(move |view| view.0 == slot);
-        let reads = of().any(|view| view.3.needs_initialized);
-        if !of().any(|view| view.3.writes_output) {
+        let of = || views.iter().filter(move |(view, _)| view.slot == slot);
+        let reads = of().any(|(_, needs)| *needs);
+        if !of().any(|(view, _)| view.writes) {
             accesses.extend(reads.then(|| read(slot)));
             continue;
         }
-        let written = of().filter(|view| view.3.writes_output && !view.3.needs_initialized);
-        let mut whole: Vec<(u64, u64)> = written.map(|view| (view.1, view.1 + view.2)).collect();
+        let written = of().filter(|(view, needs)| view.writes && !needs);
+        let mut whole: Vec<(u64, u64)> = written.map(|(view, _)| (view.first, view.first + view.span)).collect();
         whole.sort_unstable();
         let reached = whole.iter().try_fold(0, |end, &(first, last)| (first <= end).then_some(end.max(last)));
         let all = reached.is_some_and(|end| end >= slots[slot].bytes);
@@ -338,7 +355,7 @@ impl Step {
         if specs.len() != scratch.len() {
             return Err(RuntimeError::Buffers(format!("{} scratch views for a kernel of {}", scratch.len(), specs.len())));
         }
-        let mut views = Vec::with_capacity(scratch.len());
+        let mut views: Vec<(ScratchView, bool)> = Vec::with_capacity(scratch.len());
         for (spec, &(slot, first)) in specs.iter().zip(&scratch) {
             let span = spec.eval_size_bytes(&arg_contracts, &ret_contracts, certified.grid());
             let span = span.map_err(RuntimeError::Buffers)?;
@@ -349,7 +366,14 @@ impl Step {
                     "a scratch view of {span} bytes aligned to {align} from byte {first} of {bytes}"
                 )));
             }
-            views.push((slot, first, span, *spec));
+            let view = ScratchView { slot, first, span, writes: spec.writes_output };
+            // Its memory is none of the launch's tensors', nor another view's that either writes.
+            if args.contains(&slot) || rets.contains(&slot) || views.iter().any(|(other, _)| view.collides(other)) {
+                return Err(RuntimeError::Buffers(format!(
+                    "a scratch view of {span} bytes from byte {first} shares memory with another of the launch's buffers"
+                )));
+            }
+            views.push((view, spec.needs_initialized));
         }
         let zeroed: Vec<usize> = kernel.zeroed().map(|index| rets[index]).collect();
         for &slot in &zeroed {
@@ -382,7 +406,7 @@ impl Step {
                 certified,
                 args: operands(args, arg_contracts),
                 rets: operands(rets, ret_contracts),
-                scratch,
+                scratch: views.into_iter().map(|(view, _)| view).collect(),
             },
         );
         Ok(())
@@ -396,7 +420,9 @@ impl Step {
         if offset.checked_add(bytes).is_none_or(|end| end > whole) {
             return Err(RuntimeError::Buffers(format!("{bytes} bytes from byte {offset} of {whole}")));
         }
-        self.push(vec![update(slots[0])], Action::Fill { slot: slots[0], byte: 0, span: Some((offset, bytes)) });
+        // All of it is written; a part, which holds what nothing wrote around it, is not.
+        let access = Access { tensor: slots[0], kind: AccessKind::Write { reads: false, all: offset == 0 && bytes == whole } };
+        self.push(vec![access], Action::Fill { slot: slots[0], byte: 0, span: Some((offset, bytes)) });
         Ok(())
     }
 

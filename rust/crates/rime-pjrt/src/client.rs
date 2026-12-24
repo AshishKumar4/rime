@@ -32,7 +32,6 @@ pub trait Backend: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     pub in_use: u64,
-    pub free: u64,
     pub limit: u64,
 }
 

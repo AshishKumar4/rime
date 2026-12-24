@@ -27,7 +27,7 @@ use crate::flat::{definition, flat, rename};
 use crate::frames::visit;
 use crate::options::Options;
 use crate::program::{Composite, Node, Op, Program};
-use crate::sharding::{Grid, Sharding, Split, moved};
+use crate::sharding::{Grid, Sharding, Split, device, moved};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
 
@@ -162,13 +162,15 @@ fn one_order(program: &mut Program) -> Result<Moved, Error> {
             None => Some(std::mem::replace(&mut sharding.devices, order.clone())),
         }
     };
-    let mut given = Moved { order: order.clone(), params: Vec::new(), results: Vec::new() };
+    // Each order with every device of its numbers, where a mesh in the devices' own order names none.
+    let every = |order: &[u32]| (0..u64::from(devices)).map(|number| device(order, number)).collect::<Vec<u32>>();
+    let mut given = Moved { order: every(&order), params: Vec::new(), results: Vec::new() };
     let main = &mut program.functions[program.main];
     for (nth, param) in main.params.iter_mut().enumerate() {
-        given.params.extend(param.sharding.as_mut().and_then(ordered).map(|theirs| (nth, theirs)));
+        given.params.extend(param.sharding.as_mut().and_then(ordered).map(|theirs| (nth, every(&theirs))));
     }
     for (nth, result) in main.results.iter_mut().enumerate() {
-        given.results.extend(result.as_mut().and_then(ordered).map(|theirs| (nth, theirs)));
+        given.results.extend(result.as_mut().and_then(ordered).map(|theirs| (nth, every(&theirs))));
     }
     let refused = || Error::unimplemented("devices by themselves over meshes that have the same devices in orders that share no axes");
     for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {

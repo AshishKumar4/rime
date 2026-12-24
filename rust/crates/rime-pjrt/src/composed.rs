@@ -277,39 +277,50 @@ fn products_of_parts(count: u32) -> Vec<(usize, usize)> {
 impl Maker<'_> {
     /// Has `result` be product `dot` of `a` and `b` as `arithmetic` says: each operand split into parts, each the rest of
     /// it rounded as it says, the largest first, and the products of parts it says summed in its type from the smallest,
-    /// then rounded to the result's. One product of operands of the precision of their own is the product of them. Each
-    /// operand of floats of 32 bits that is rounded to TF32 is rounded where it is split, and by the product where it is
-    /// not, which `dot.tf32` lets do.
+    /// then rounded to the result's. One product of operands of the precision of their own is the product of them. An
+    /// operand of floats of 32 bits that is one part rounded to TF32 is rounded by the product where tensor cores take it
+    /// (`on_tensor_cores`, as `dot.tf32` lets them), else where it is split. The sum of the smaller products is zero where
+    /// it is no number, before the largest is added, as an infinite operand times a part of zero is (XLA's
+    /// `dot_algorithm_rewriter.cc`, `ReplaceNaNWithZeros`).
     pub(crate) fn product(&mut self, dot: &Dot, [a, b]: [Value; 2], arithmetic: &Arithmetic, result: Value) {
         let pairs = products_of_parts(arithmetic.products);
         let count = |side: fn(&(usize, usize)) -> usize| pairs.iter().map(side).max().map_or(1, |most| most + 1);
-        let a_parts = self.split(a, arithmetic.rounded[0], count(|pair| pair.0));
-        let b_parts = self.split(b, arithmetic.rounded[1], count(|pair| pair.1));
         let to = self.shape(result);
+        let cores = on_tensor_cores(dot, &self.shape(a), &self.shape(b), &to);
+        let a_parts = self.split(a, arithmetic.rounded[0], count(|pair| pair.0), cores);
+        let b_parts = self.split(b, arithmetic.rounded[1], count(|pair| pair.1), cores);
         let product = |maker: &mut Self, (i, j): (usize, usize)| {
             maker.op(Op::Dot(dot.clone()), &[a_parts[i], b_parts[j]], arithmetic.sum, &to.dims)
         };
-        // The smallest first; there is one at least.
-        let mut pairs = pairs.into_iter().rev();
-        let mut sum = product(self, pairs.next().unwrap_or((0, 0)));
+        // The smallest first; there is one at least, the largest, which is added last.
+        let mut pairs: Vec<(usize, usize)> = pairs.into_iter().rev().collect();
+        let largest = pairs.pop().unwrap_or((0, 0));
+        let mut smaller: Option<Value> = None;
         for pair in pairs {
             let next = product(self, pair);
-            sum = self.binary(Binary::Add, sum, next);
+            smaller = Some(smaller.map_or(next, |sum| self.binary(Binary::Add, sum, next)));
+        }
+        let mut sum = product(self, largest);
+        if let Some(smaller) = smaller {
+            let is_number = self.compare(Compare::Eq, smaller, smaller);
+            let zero = self.all(arithmetic.sum, &to.dims, 0);
+            let smaller = self.select(is_number, smaller, zero);
+            sum = self.binary(Binary::Add, smaller, sum);
         }
         let found = self.convert(sum, to.element);
         self.becomes(found, result);
     }
 
     /// The `count` parts of `value` that are each the rest of it `rounded`, the largest first; where there is one, it
-    /// rounded to a type of its own, and as it is where it is rounded to TF32.
-    fn split(&mut self, value: Value, rounded: Rounded, count: usize) -> Vec<Value> {
+    /// rounded to a type of its own, and to TF32 by the product where tensor cores take it (`by_cores`).
+    fn split(&mut self, value: Value, rounded: Rounded, count: usize, by_cores: bool) -> Vec<Value> {
         let element = self.shape(value).element;
         let mut rest = value;
         let mut parts = Vec::with_capacity(count);
         for nth in 0..count {
             let part = match rounded {
                 Rounded::To(narrow) => self.convert(rest, narrow),
-                Rounded::Tf32 if count == 1 => rest,
+                Rounded::Tf32 if count == 1 && by_cores => rest,
                 Rounded::Tf32 => self.rounded(rest, (8, 10)).unwrap_or(rest),
             };
             parts.push(part);
