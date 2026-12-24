@@ -114,6 +114,8 @@ pub fn certify_kernel<P>(
     };
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    // Each transaction producer expects the bytes its loads move, as the ABI (now bound to its text) boxes its maps.
+    crate::codegen::sync_check::check_transactions(&module.kernels[0], &formal_abi).map_err(EmitError::<P>::Internal)?;
     let dump = crate::codegen::audit_dump::begin(&symbol, &formal_abi.ptx_blake3, &ptx_text, facts.max_smem_bytes)
         .map_err(EmitError::<P>::Internal)?;
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;

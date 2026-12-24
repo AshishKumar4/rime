@@ -10,10 +10,16 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::rows::hooked::{
+    RowAbiTables, RowHookRole, check_param_budget, declare_rms_cotangent_outputs, declare_sides,
+    emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at, emit_store_row_output,
+    hooks_symbol_tag, validate_row_program,
+};
 use crate::codegen::rows::plan::{
     ResidualMode, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
     RowSpecError, validate_row_norm_spec,
@@ -390,8 +396,8 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
     body.push("selp.u32 %r_vbytes, %r_vbytes, 0, %p_vec;".into());
     body.push(format!("shr.u32 %r_vcol, %r_vbytes, {};", if elem_bytes == 4 { 2 } else { 1 }));
     if stage_cap > 0 {
-        body.push(format!("mul.lo.u32 %r_saddr, %r_cols, {stage_elem_bytes};"));
-        body.push(format!("setp.le.u32 %p_smem, %r_saddr, {stage_cap};"));
+        let max_staged_cols = stage_cap / stage_elem_bytes;
+        body.push(format!("setp.le.u32 %p_smem, %r_cols, {max_staged_cols};"));
     } else {
         body.push("setp.lt.u32 %p_smem, %r_cols, 0;".into());
     }
@@ -871,10 +877,14 @@ pub fn emit_row_norm_bwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, EmitE
 
 fn plan_row_norm_bwd_inner(
     spec: RowNormSpec,
+    cotangent: Option<&Program>,
     facts: NvidiaTargetFacts,
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
         return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if let Some(prog) = cotangent {
+        validate_row_program(prog, 1, facts)?;
     }
     // Backward SMEM staging holds fp32 `dw` (and `db` for LayerNorm) partials across the persistent walk!
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
@@ -888,48 +898,7 @@ fn plan_row_norm_bwd_inner(
         facts,
     )?;
 
-    let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
-    let is_gated = spec.gate_form.is_gated();
-    let has_inject = matches!(spec.residual, ResidualMode::Injected);
-    let has_ds = spec.has_stream_cotangent;
-
-    let mut params = vec![
-        PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_dy".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_stat0".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ];
-    if is_ln {
-        params.push(PtxParam { name: "p_stat1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if spec.has_weight {
-        params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if is_gated {
-        params.push(PtxParam { name: "p_gate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if has_ds {
-        params.push(PtxParam { name: "p_ds".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if has_inject {
-        params.push(PtxParam { name: "p_branch".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    params.push(PtxParam { name: "p_dx".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    if is_gated {
-        params.push(PtxParam { name: "p_dgate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if has_inject {
-        params.push(PtxParam { name: "p_dinject".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if spec.has_weight {
-        params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    if spec.has_bias {
-        params.push(PtxParam { name: "p_db".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    }
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-
-    let formal_abi = build_norm_bwd_abi(spec, bwd_plan);
+    let (params, formal_abi) = build_norm_bwd_abi_and_params(spec, bwd_plan, cotangent)?;
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
@@ -949,16 +918,40 @@ pub fn plan_row_norm_bwd_with_facts(
     spec: RowNormSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_row_norm_bwd_inner(spec, facts).map(|(_, planned)| planned)
+    plan_row_norm_bwd_hooked(spec, None, facts)
+}
+
+/// Plans a Stage 4 backward row-norm kernel with an optional post-cotangent `codegen::hooks::Program`.
+pub fn plan_row_norm_bwd_hooked(
+    spec: RowNormSpec,
+    cotangent: Option<&Program>,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_row_norm_bwd_inner(spec, cotangent, facts).map(|(_, planned)| planned)
 }
 
 pub fn emit_row_norm_bwd_ptx_with_facts(
     spec: RowNormSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (bwd_plan, planned) = plan_row_norm_bwd_inner(spec, facts)?;
+    emit_row_norm_bwd_ptx_hooked(spec, None, facts)
+}
+
+/// Emits a certified Stage 4 backward row-norm kernel with an optional post-cotangent consumer
+/// `Program` (`lanes == 1`: rounded-then-widened `dx` after `ds` add; `p_dx` stored unchanged and
+/// every `Program` output stored to an extra `[R, C]` result `p_hook_o0..`).
+pub fn emit_row_norm_bwd_ptx_hooked(
+    spec: RowNormSpec,
+    cotangent: Option<&Program>,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (bwd_plan, planned) = plan_row_norm_bwd_inner(spec, cotangent, facts)?;
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
-    let kernel_name = norm_kernel_name(spec, true);
+    let kernel_name = format!(
+        "{}{}",
+        norm_kernel_name(spec, true),
+        hooks_symbol_tag(None, cotangent, &[])
+    );
     let elem_bytes = spec.io_dtype.element_bytes();
     let stride = bwd_plan.threads_per_block;
     let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
@@ -1003,6 +996,10 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
     if spec.has_bias {
         body.push("ld.param.u64 %rd_db, [p_db]; cvta.to.global.u64 %rd_db, %rd_db;".into());
     }
+    if let Some(prog) = cotangent {
+        emit_load_side_ptrs(&mut body, prog.sides().len(), RowHookRole::Cotangent);
+        emit_load_output_ptrs(&mut body, prog.outputs().len());
+    }
     body.push("ld.param.u32 %r_rows, [p_rows];".into());
     body.push("ld.param.u32 %r_cols, [p_cols];".into());
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
@@ -1042,9 +1039,9 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
         if spec.has_bias {
             body.push("add.u64 %rd_db_row, %rd_db, %rd_ptr;".into());
         }
-        body.push(format!("mul.lo.u32 %r_row_bytes, %r_cols, {};", partial_rows * 4));
         if stage_cap > 0 {
-            body.push(format!("setp.le.u32 %p_smem, %r_row_bytes, {stage_cap};"));
+            let max_staged_cols = stage_cap / (partial_rows * 4);
+            body.push(format!("setp.le.u32 %p_smem, %r_cols, {max_staged_cols};"));
         } else {
             body.push("setp.lt.u32 %p_smem, %r_cols, 0;".into());
         }
@@ -1286,6 +1283,32 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
     }
     body.push("add.u64 %rd_optr, %rd_dx_row, %rd_coff;".into());
     emit_scalar_store_from_f32(&mut body, "%rd_optr", "%f_dx", spec.io_dtype);
+    if let Some(prog) = cotangent {
+        body.push("mov.f32 %f_std, %f_dx;".into());
+        emit_round_to_io_f32(&mut body, "%f_std", spec.io_dtype);
+        let outs = emit_program_at(
+            &mut body,
+            prog,
+            RowHookRole::Cotangent,
+            &["%f_std"],
+            "%r_row",
+            "%r_col",
+            "%r_rows",
+            "%r_cols",
+            spec.accurate,
+        );
+        for (idx, (out_reg, out_spec)) in outs.iter().zip(prog.outputs()).enumerate() {
+            emit_store_row_output(
+                &mut body,
+                idx,
+                out_reg,
+                out_spec.dtype,
+                "%r_row",
+                "%r_col",
+                "%r_cols",
+            );
+        }
+    }
     if is_gated {
         body.push("add.u64 %rd_optr, %rd_dgate_row, %rd_coff;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_optr", "%f_dg", spec.io_dtype);
@@ -1387,7 +1410,11 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
     )
 }
 
-fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi {
+fn build_norm_bwd_abi_and_params(
+    spec: RowNormSpec,
+    plan: RowLaunchPlan,
+    cotangent: Option<&Program>,
+) -> Result<(Vec<PtxParam>, FormalKernelAbi), RowSpecError> {
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
@@ -1398,6 +1425,11 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     let has_inject = matches!(spec.residual, ResidualMode::Injected);
     let has_ds = spec.has_stream_cotangent;
 
+    let mut params = vec![
+        PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        PtxParam { name: "p_dy".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        PtxParam { name: "p_stat0".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+    ];
     let mut arg_specs = vec![
         FormalBufferSpec {
             dtype_mask: io_mask,
@@ -1426,11 +1458,13 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     let mut scalar_rules = vec![ScalarParamRule::Any; 3];
 
     if is_ln {
+        params.push(PtxParam { name: "p_stat1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     if spec.has_weight {
+        params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(if spec.weight_period == 1 {
@@ -1440,16 +1474,19 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         });
     }
     if is_gated {
+        params.push(PtxParam { name: "p_gate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_ds {
+        params.push(PtxParam { name: "p_ds".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_inject {
+        params.push(PtxParam { name: "p_branch".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         let br_dim0 = if spec.inject_group_size > 1 {
@@ -1464,21 +1501,36 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [br_dim0, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
 
-    let mut ret_specs = vec![FormalBufferSpec {
+    let mut ret_specs = Vec::new();
+    if let Some(prog) = cotangent {
+        let mut tables = RowAbiTables {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        declare_sides(&mut tables, prog, RowHookRole::Cotangent, Extent::of(0, 0), Extent::of(0, 1))?;
+    }
+
+    params.push(PtxParam { name: "p_dx".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    ret_specs.push(FormalBufferSpec {
         dtype_mask: io_mask,
         rank: Some(2),
         dims: [eq_r, eq_c, d_any, d_any, d_any],
         same_dtype_as_arg: Some(0),
-    }];
+    });
     param_roles.push(FormalParamRole::DeviceRet(0));
     scalar_rules.push(ScalarParamRule::Any);
 
     if is_gated {
+        params.push(PtxParam { name: "p_dgate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_inject {
+        params.push(PtxParam { name: "p_dinject".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
@@ -1487,6 +1539,7 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     if spec.has_weight {
         let idx = ret_specs.len() as u8;
         partial_grid_ret = Some(idx);
+        params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(idx));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [DimConstraint::MultipleOf(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
@@ -1500,11 +1553,25 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
                 DimConstraint::MultipleOf(spec.weight_period)
             }
         };
+        params.push(PtxParam { name: "p_db".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(idx));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [dim0, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
+    if let Some(prog) = cotangent {
+        let mut tables = RowAbiTables {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        declare_rms_cotangent_outputs(&mut tables, prog, Extent::of(0, 0), Extent::of(0, 1))?;
+    }
 
+    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    check_param_budget(params.len())?;
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
     scalar_rules.extend([
         ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
@@ -1515,14 +1582,24 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         None => GridDimRule::EqArgDim { arg: 0, dim: 0 },
     };
 
-    FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], }
+    Ok((
+        params,
+        FormalKernelAbi {
+            param_roles,
+            scalar_rules,
+            arg_specs,
+            ret_specs,
+            scratch_specs: Vec::new(),
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: Vec::new(),
+            required_block: [plan.threads_per_block, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+            smem_bytes: plan.total_smem_bytes,
+            subbyte_fp4: false,
+            tma_expectations: Vec::new(),
+            starts: Default::default(),
+            ptx_blake3: [0u8; 32],
+        },
+    ))
 }
