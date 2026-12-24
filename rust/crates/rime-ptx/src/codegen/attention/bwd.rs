@@ -511,8 +511,9 @@ fn emit_query_ring(
             }
         }
     };
-    let tile = |body: &mut Vec<String>| {
-        if uses_tma {
+    // The first walk's steps wait for the key tile, which loads beside its first query tiles.
+    let tile = |body: &mut Vec<String>, first_walk: bool| {
+        if uses_tma && first_walk {
             // The key tile loads beside the first query tiles.
             body.push("setp.ne.u32 %p_done, %r_kidx, 0;".into());
             body.push("@%p_done bra L_KEYS_HERE;".into());
@@ -528,15 +529,16 @@ fn emit_query_ring(
     };
     if let [(step, _)] = walks {
         emit_shared_ring(body, ring, copies, "L_BWD_EPILOGUE", &load, &|body| {
-            tile(body);
+            tile(body, true);
             step(body);
         }, &|_| {});
     } else {
         let steps: Vec<Box<dyn Fn(&mut Vec<String>) + '_>> = walks
             .iter()
-            .map(|&(step, _)| -> Box<dyn Fn(&mut Vec<String>) + '_> {
+            .enumerate()
+            .map(|(w, &(step, _))| -> Box<dyn Fn(&mut Vec<String>) + '_> {
                 Box::new(move |body: &mut Vec<String>| {
-                    tile(body);
+                    tile(body, w == 0);
                     step(body);
                 })
             })
