@@ -97,8 +97,10 @@ pub(crate) fn validate_row_program(
     expected_lanes: u8,
     facts: NvidiaTargetFacts,
 ) -> Result<(), RowSpecError> {
+    // A row's statistic summed over runs of its columns is a GEMM epilogue's output alone.
     if program.lanes() != expected_lanes
         || program.outputs().is_empty()
+        || program.sums_rows()
         || program.reads_group()
         || (0..expected_lanes).any(|l| program.lane_kind(l) != crate::codegen::hooks::Kind::F32)
     {
