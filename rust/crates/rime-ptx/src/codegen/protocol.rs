@@ -2148,6 +2148,42 @@ mod tests {
         }
     }
 
+    /// A GEMM's work, counted as its clusters run, is its product's: `M · N · K` multiply-adds of its tiles, each operand
+    /// byte read once and each result byte written once, on Hopper and Blackwell, alone and as a pair of CTAs.
+    #[test]
+    fn a_gemm_does_the_work_of_its_product() {
+        for (target, cluster) in [(TargetSm::Sm90a, 1), (TargetSm::Sm100a, 1), (TargetSm::Sm100a, 2)] {
+            let generated = gemm_of(target, cluster, 64, SwizzleMode::B128);
+            let abi = &generated.formal_abi;
+            // Every extent the caller chooses 512, whole tiles of every one.
+            let sizes: Vec<(DimRef, u64)> = free_dims(abi).iter().map(|dim| (dim.at, lcm(dim.step, 512))).collect();
+            let [args, rets] = solve(abi, &sizes).expect("extents");
+            let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| -> Vec<BufferContract> {
+                let contract = |(spec, dims)| BufferContract { dtype: dtype_of(abi, spec).unwrap(), rank: rank_of(spec) as u8, dims };
+                specs.iter().zip(dims).map(contract).collect()
+            };
+            let (args, rets) = (contracts(&abi.arg_specs, args), contracts(&abi.ret_specs, rets));
+            let any = abi.param_roles.iter().zip(&abi.scalar_rules).filter(|(_, rule)| matches!(rule, ScalarParamRule::Any));
+            let scalars: Vec<KernelParamBinding> = any
+                .filter_map(|(role, _)| match role {
+                    FormalParamRole::ScalarU32 => Some(KernelParamBinding::ScalarU32(1)),
+                    FormalParamRole::ScalarU64 => Some(KernelParamBinding::ScalarU64(1)),
+                    FormalParamRole::ScalarF32 => Some(KernelParamBinding::ScalarF32Bits(1f32.to_bits())),
+                    FormalParamRole::ScalarF64 => Some(KernelParamBinding::ScalarF64Bits(1f64.to_bits())),
+                    _ => None,
+                })
+                .collect();
+            let work = emitted_work(&generated.module.kernels[0], abi, target, (&args, &rets), &scalars)
+                .unwrap_or_else(|e| panic!("{target:?} x{cluster}: {e}"));
+            let bytes = |contract: &BufferContract| contract.checked_byte_len().unwrap();
+            assert_eq!(work.read_bytes, args.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
+            assert_eq!(work.write_bytes, rets.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
+            let (rows, product) = (rets[0].dims[0], rets[0].checked_numel().unwrap());
+            let depth = args[0].checked_numel().unwrap() / rows;
+            assert_eq!(work.macs, BTreeMap::from([(16, product * depth)]), "{target:?} x{cluster}");
+        }
+    }
+
     /// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread
     /// all before its stores (`together`) or each just before the store of what it brings.
     fn copied(ctas: u32, per: u32, together: bool) -> EmittedWork {
