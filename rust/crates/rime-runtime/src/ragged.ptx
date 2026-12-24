@@ -24,13 +24,13 @@
 )
 {
     .reg .pred %p, %wide, %unsigned;
-    .reg .b32 %i, %kinds, %kind, %per, %peer, %tid, %ntid, %narrow, %x, %y, %z, %w;
+    .reg .b32 %i, %kinds, %kind, %per, %peer, %thread, %threads, %narrow, %x, %y, %z, %w;
     .reg .b64 %array, %at, %off, %size, %out, %rb, %rows, %end, %src, %dst, %base, %bytes, %k, %step, %align, %t;
     .reg .b16 %c;
 
     mov.u32 %i, %ctaid.x;
-    mov.u32 %tid, %tid.x;
-    mov.u32 %ntid, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    mov.u32 %threads, %ntid.x;
     ld.param.u32 %kinds, [kinds];
 
     // The update's offset in the operand.
@@ -114,9 +114,9 @@
     and.b64 %t, %align, 15;
     setp.ne.u64 %p, %t, 0;
     @%p bra WORDS;
-    cvt.u64.u32 %k, %tid;
+    cvt.u64.u32 %k, %thread;
     shl.b64 %k, %k, 4;
-    cvt.u64.u32 %step, %ntid;
+    cvt.u64.u32 %step, %threads;
     shl.b64 %step, %step, 4;
 VECTORS:
     setp.ge.u64 %p, %k, %bytes;
@@ -132,9 +132,9 @@ WORDS:
     and.b64 %t, %align, 3;
     setp.ne.u64 %p, %t, 0;
     @%p bra BYTES;
-    cvt.u64.u32 %k, %tid;
+    cvt.u64.u32 %k, %thread;
     shl.b64 %k, %k, 2;
-    cvt.u64.u32 %step, %ntid;
+    cvt.u64.u32 %step, %threads;
     shl.b64 %step, %step, 2;
 WORD:
     setp.ge.u64 %p, %k, %bytes;
@@ -147,8 +147,8 @@ WORD:
     bra WORD;
 
 BYTES:
-    cvt.u64.u32 %k, %tid;
-    cvt.u64.u32 %step, %ntid;
+    cvt.u64.u32 %k, %thread;
+    cvt.u64.u32 %step, %threads;
 BYTE:
     setp.ge.u64 %p, %k, %bytes;
     @%p bra DONE;
