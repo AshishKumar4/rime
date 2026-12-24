@@ -33,6 +33,10 @@ use rime_ptx::codegen::loops::{
     has_unary,
 };
 use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
+use rime_ptx::codegen::recurrence::chunk_fwd::{
+    derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
+    emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
@@ -901,6 +905,22 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_400: {e}"));
             check_clean_cubin(&format!("{label}_mla_400"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // Unswizzled, `mma.sync`'s tensor maps take boxes of up to 256 columns, whose atoms hold a part's first column
+            // inside (keys 512 wide, values 384 in parts of 192): each load is placed by its own column.
+            if sm == TargetSm::Sm120a {
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}_mla_unswizzled"),
+                    block_q: 64,
+                    block_kv: 16,
+                    head_dim: 512,
+                    value_dim: 384,
+                    stages: 1,
+                    swizzle: SwizzleMode::None,
+                    ..spec.clone()
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_unswizzled: {e}"));
+                check_clean_cubin(&format!("{label}_mla_unswizzled"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
             let decode = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, seq_q: 2, seq_kv: 4096, page_size: 64, ..prefill };
             let plan = derive_attention_plan(decode, facts).unwrap_or_else(|e| panic!("plan {label}_mla_decode: {e:?}"));
             assert!(plan.uses_tensor_core, "{label}: MLA decodes on the forward");
@@ -2639,6 +2659,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: true,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2666,6 +2687,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2852,6 +2874,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         round_logits: false,
                         emit_best: true,
                         keep_oob_logsumexp: false,
+                        store_logits: false,
                     })
                     .unwrap(),
                 ),
@@ -2927,6 +2950,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             })
             .unwrap();
             check_clean_cubin(
@@ -3922,6 +3946,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 2,
+                requested_chunks: 0,
+                reads: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3940,6 +3966,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
+            requested_chunks: 0,
+            reads: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3956,6 +3984,55 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+
+        // Every chunked launch of a packed row's chunk table: nine chunks for a row of 256 tokens, its documents
+        // each starting a chunk of its own.
+        let tabled = |kind, states: bool| ChunkRecurrenceBwdSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            requested_key_heads: 2,
+            requested_chunks: 9,
+            reads: false,
+            req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+        };
+        use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
+        let table_kernels = [
+            ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
+            ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
+            ("rec_s4_chunk_fwd_wu_table", emit_recurrence_chunk_fwd_wu_ptx(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
+            ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
+        ];
+        // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
+        // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
+        // its planner refuses, which Dew's selector reads; every target that holds its layout emits it, a head's
+        // decay and a key dimension's.
+        let wy_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let by_key = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.decay = DecayKind::PerKeyDim;
+            spec
+        };
+        // A correction's reads of its own: the WY launch's and its backward's reads tile beside.
+        let reading = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.reads = true;
+            spec
+        };
+        let wy_kernels = [
+            ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
+            ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
+        ]
+        .into_iter()
+        .filter(|(_, spec)| {
+            derive_chunk_wu_bwd_layout(spec.req.decay, spec.req.key_dim, spec.req.value_dim, spec.reads)
+                .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes)
+        })
+        .map(|(label, spec)| (label, emit_recurrence_chunk_wu_bwd_ptx(spec)))
+        .chain([("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false))))]);
+        for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
+            let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
+            check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
+        }
 
         let rch_k = emit_row_chain_ptx(
             RowChainSpec {
@@ -4070,9 +4147,9 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
         Ty::F64,
     ];
-    const UNARY: [Unary; 23] = [
-        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::ExpMinusOne, Unary::Floor,
-        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
+    const UNARY: [Unary; 25] = [
+        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::Exp2, Unary::ExpMinusOne, Unary::Floor,
+        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::Log2, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
         Unary::Not, Unary::Popcnt, Unary::RoundAwayFromZero, Unary::RoundEven, Unary::Rsqrt, Unary::Sign,
         Unary::Sine, Unary::Sqrt, Unary::Tan, Unary::Tanh,
     ];

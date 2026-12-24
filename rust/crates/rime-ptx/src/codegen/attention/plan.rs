@@ -250,6 +250,12 @@ pub fn derive_decode_kv_splits(
     Ok(split_parts(blocks, kv_tiles, 1, PARTS_MERGED_AT_ONCE, multiprocessors.saturating_mul(2)))
 }
 
+/// Whether the values fit where they come from: the keys' leading columns (`values_in_key`), no wider than the keys, or
+/// an operand of their own.
+const fn values_fit_keys(values_in_key: bool, head_dim: u32, value_dim: u32) -> bool {
+    !values_in_key || value_dim <= head_dim
+}
+
 fn check_attention_request(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -260,6 +266,9 @@ fn check_attention_request(
         || req.head_dim == 0
         || req.value_dim == 0
     {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    if !values_fit_keys(req.values_in_key, req.head_dim, req.value_dim) {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     if matches!(req.mask, AttentionMask::SlidingWindow { window_size: 0 }) {
@@ -515,10 +524,51 @@ fn plan_attention_decode(
     })
 }
 
-/// Whether a decode call (`DecodeDirect` or `DecodeSplitKv`) runs on the prefill forward over a cache
-/// (`plan_decode_forward`): where tensor cores take its type and the forward's tiles its heads, MLA's 576 and 512 among
-/// them (a part of the values a CTA, `value_parts`). The vector kernels (`plan_attention_decode`) take the rest: fp32.
-pub fn decode_runs_on_forward(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
+/// Whether a decode call (`DecodeDirect`, `DecodeSplitKv` or the `DecodeMerge` after one) runs on the prefill forward
+/// over a cache (`plan_decode_forward`): where tensor cores take its type and heads (`tensor_cores_take_decode`) and a
+/// tile of the forward fits the target, the one asked for (`requested_block_kv`, which the forward takes or refuses) or
+/// one `decode_tile_fits` finds. The vector kernels (`plan_attention_decode`) take the rest: fp32, and heads whose queries
+/// leave no tile of keys room beside them (MLA's on 99 KiB of shared memory).
+pub fn decode_runs_on_forward(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
+    // Of the heads as wide as the forward's tiles (`tiled_request`), none where they tile on no tensor core.
+    match tiled_request(req) {
+        Ok(tiled) => {
+            tensor_cores_take_decode(facts.family, tiled.dtype, tiled.head_dim, tiled.value_dim)
+                && (tiled.requested_block_kv > 0 || decode_tile_fits(tiled, facts, gqa_ratio))
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s, of the rows and packed
+/// heads `plan_decode_forward` takes.
+fn decode_tile_fits(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
+    let rows = decode_tile_rows(req, facts.family, gqa_ratio);
+    let packed = decode_packed_heads(gqa_ratio, rows);
+    match pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts) {
+        Ok((_, _, _, _)) => true,
+        Err(_) => false,
+    }
+}
+
+/// The request of a decode's tile on the forward, `rows` rows packing `packed` query heads: a cache's queries sit at the
+/// ends of their rows' keys, so that no window walks one tile (`output_over_scores`), and the tile's resources are those
+/// of a walk over every key.
+const fn decode_tile_request(req: AttentionPlanRequest, rows: u32, packed: u32) -> AttentionPlanRequest {
+    AttentionPlanRequest {
+        kind: AttentionScheduleKind::PrefillForward,
+        seq_q: req.seq_q.saturating_mul(packed),
+        mask: AttentionMask::Full,
+        page_size: 0,
+        requested_block_q: rows,
+        requested_splits: 1,
+        ..req
+    }
+}
+
+/// Whether tensor cores take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a part of
+/// the values a CTA, `value_parts`).
+pub fn tensor_cores_take_decode(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => {
             match validate_prefill_tiles(family, false, dtype, 64, 16, head_dim, value_dim, false) {
@@ -632,18 +682,7 @@ fn plan_decode_forward(
     }
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
-    // A cache's queries sit at the ends of their rows' keys, so that no window walks one tile (`output_over_scores`):
-    // the tile's resources are those of a walk over every key.
-    let tile_req = AttentionPlanRequest {
-        kind: AttentionScheduleKind::PrefillForward,
-        seq_q: req.seq_q.saturating_mul(packed),
-        mask: AttentionMask::Full,
-        page_size: 0,
-        requested_block_q: rows,
-        requested_splits: 1,
-        ..req
-    };
-    let (stages, block_q, block_kv, res) = pick_decode_key_tile(tile_req, req.page_size, facts)?;
+    let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts)?;
     // The grid of one split: its tiles of queries (`block_q / packed` queries each, and groups of a key head's heads,
     // packed), batch rows and heads.
     let q_tiles = (req.seq_q as u64 * packed as u64 - 1) / block_q as u64 + 1;
@@ -653,16 +692,17 @@ fn plan_decode_forward(
     if grid_x > CUDA_MAX_GRID_X as u64 || req.batch > CUDA_MAX_GRID_YZ || heads > CUDA_MAX_GRID_YZ {
         return Err(AttentionPlanError::InvalidDimensions);
     }
+    // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.
+    let parts = value_parts(false, req.value_dim);
     let kv_splits = if direct {
         1
     } else if req.requested_splits > 0 {
         req.requested_splits
     } else {
-        let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64);
+        let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64).saturating_mul(parts as u64);
         let tiles = (req.seq_kv - 1) / block_kv + 1;
         split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
     };
-    let parts = value_parts(false, req.value_dim);
     if (heads as u64).saturating_mul(kv_splits as u64).saturating_mul(parts as u64) > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
@@ -2074,9 +2114,11 @@ fn check_prefill_caps(
     } else {
         req.num_q_heads
     };
-    // A forward's parts of the value head (`value_parts`) are CTAs of their own beside the heads.
-    let grid_y = ((req.batch as u64) * (grid_y_heads as u64)).saturating_mul(value_parts(is_bwd, req.value_dim) as u64);
-    if grid_y > CUDA_MAX_GRID_YZ as u64 {
+    // The grid's rows of `[BH, S, D]` are its batch rows' heads; `[B, S, H, D]` takes its heads to the third axis, beside a
+    // forward's parts of the value head (`value_parts`), CTAs of their own: within CUDA's either way.
+    let heads_rows = (req.batch as u64) * (grid_y_heads as u64);
+    let heads_parts = (grid_y_heads as u64) * (value_parts(is_bwd, req.value_dim) as u64);
+    if heads_rows > CUDA_MAX_GRID_YZ as u64 || heads_parts > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     let seq_axis = if walks_keys { req.seq_kv } else { req.seq_q };
@@ -2141,7 +2183,7 @@ pub fn derive_attention_plan(
     let gqa_ratio = check_attention_request(req, facts)?;
     // The tensor cores' plans take the heads as wide as their tiles; the vector decode, as they are.
     let tiled = tiled_request(req);
-    let on_forward = decodes_on_forward(facts.family, tiled);
+    let on_forward = decode_runs_on_forward(req, facts, gqa_ratio);
     match req.kind {
         AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeDirect => {
             if on_forward {
@@ -2166,15 +2208,6 @@ pub fn derive_attention_plan(
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
             plan_attention_prefill(tiled?, facts, gqa_ratio)
         }
-    }
-}
-
-/// Whether a decode of the request a tensor-core plan takes (`tiled`, `tiled_request`'s) runs on the prefill forward of
-/// `family` (`decode_runs_on_forward`): none where its heads tile on no tensor core.
-fn decodes_on_forward(family: NvidiaIsaFamily, tiled: Result<AttentionPlanRequest, AttentionPlanError>) -> bool {
-    match tiled {
-        Ok(tiled) => decode_runs_on_forward(family, tiled.dtype, tiled.head_dim, tiled.value_dim),
-        Err(_) => false,
     }
 }
 

@@ -32,7 +32,7 @@ pub use plan::{
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
-    decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward,
+    decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward, tensor_cores_take_decode,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
     validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile,
@@ -4363,6 +4363,12 @@ fn build_mma_sync_attn_kernel(
     let v_swz = if shares { spec.swizzle } else { effective_local_swizzle(spec.dtype, part, spec.swizzle) };
     let v_row_bytes = if shares { q_row_bytes } else { spec.dtype.checked_tile_bytes(part).unwrap_or(0) };
     let v_width = if shares { spec.head_cols() } else { part };
+    // A part of the values that the keys' atoms hold (`TileLayout::emit_place`), each load placed by its own column from
+    // the part's first on: an unswizzled map's atoms, up to a box's 256 columns, may hold a part's first column inside.
+    let places_part = shares && spec.value_parts() > 1 && uses_tma;
+    let key_layout = TileLayout::of(spec, (spec.head_cols(), spec.swizzle, spec.block_kv, uses_tma));
+    // A stage's values from its keys at `tiles`: the keys' tile itself where each load places its own column.
+    let values_of = |tiles: &str| if places_part { format!("mov.u32 %r_v_addr, {tiles};") } else { values_at(spec, "%r_v_addr", tiles, kv_tile_bytes) };
     let qk_steps = (spec.head_cols() / mk).max(1);
     let pv_steps = (spec.block_kv / mk).max(1);
     let s_groups = (spec.block_kv / 8).max(2);
@@ -4390,7 +4396,9 @@ fn build_mma_sync_attn_kernel(
     ]);
     surface::emit_forward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
-    emit_shared_values_offset(&mut body, spec, TileLayout::of(spec, (spec.head_cols(), spec.swizzle, spec.block_kv, uses_tma)));
+    if !places_part {
+        emit_shared_values_offset(&mut body, spec, key_layout);
+    }
     surface::emit_query_row(&mut body, spec, "0", "%r_local_q");
     body.push("add.u32 %r_q_r1, %r_local_q, 8;".into());
     surface::emit_query_row(&mut body, spec, "1", "%r_q_r1");
@@ -4543,7 +4551,7 @@ fn build_mma_sync_attn_kernel(
     // The first walk loads the keys alone.
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
         position(body, tile, "%r_load_kv");
-        body.push(values_at(spec, "%r_v_addr", "%r_sbase", kv_tile_bytes));
+        body.push(values_of("%r_sbase"));
         if keys_by_tma {
             if rounds {
                 body.extend([
@@ -4630,7 +4638,7 @@ fn build_mma_sync_attn_kernel(
     ]);
     // A `tf32` lane's column of the values, its group's (`emit_two_row_tf32_p`'s `g`), in bytes.
     if spec.dtype == MmaDType::Tf32 {
-        body.push("shl.b32 %r_v_colb, %r_group, 2;".into());
+        body.push("shl.b32 %r_v_lane, %r_group, 2;".into());
     }
     let await_queries = |body: &mut Vec<String>, tag: &str| {
         if uses_tma {
@@ -4658,7 +4666,7 @@ fn build_mma_sync_attn_kernel(
         position(body, "%r_kidx", "%r_kv");
         // The stage's tiles, or with codes the one set.
         let tiles = if codes.is_some() { "%r_kv_smem" } else { "%r_sbase" };
-        body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values_at(spec, "%r_v_addr", tiles, kv_tile_bytes)]);
+        body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values_of(tiles)]);
         // The stage's codes, landed and seen by every thread, into its tiles, before any product reads them.
         if let Some(codes) = &codes {
             codes::emit_code_convert(
@@ -4680,6 +4688,7 @@ fn build_mma_sync_attn_kernel(
         // Full-tile `QK^T` across ALL `qk_steps = head_dim / 16` and ALL `s_groups = block_kv / 8` N-tiles.
         let mk_bytes = spec.dtype.checked_tile_bytes(mk).unwrap_or(32);
         let n8_bytes = spec.dtype.checked_tile_bytes(8).unwrap_or(16);
+        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
         let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
         let v_atom_bytes = tma_atom_bytes(spec.dtype, v_swz, v_width);
         for step in 0..qk_steps {
@@ -4774,24 +4783,35 @@ fn build_mma_sync_attn_kernel(
                     // 16-bit ones.
                     for (reg, dk) in [("%r_b0", 0), ("%r_b1", 4)] {
                         body.push(format!("add.u32 %r_v_row, %r_col_lane, {};", v_row_base + dk));
-                        emit_smem_ld_addr(body, "%r_ld_b", "%r_v_addr", "%r_v_row", "%r_v_colb", spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
+                        if places_part {
+                            body.push(format!("mad.lo.u32 %r_v_colb, %r_vpart_col, {elem}, {n_col_byte};"));
+                            body.push("add.u32 %r_v_colb, %r_v_colb, %r_v_lane;".into());
+                            key_layout.emit_place(body, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
+                        } else {
+                            emit_smem_ld_addr(body, "%r_ld_b", "%r_v_addr", "%r_v_row", "%r_v_lane", spec.block_kv, v_row_bytes, v_atom_bytes, n_col_byte, uses_tma, v_swz, "%r_swz");
+                        }
                         body.push(format!("ld.shared.b32 {reg}, [%r_ld_b];"));
                     }
                 } else {
-                    emit_smem_ld_addr(
-                        body,
-                        "%r_ld_b",
-                        "%r_v_addr",
-                        "%r_v_row",
-                        "0",
-                        spec.block_kv,
-                        v_row_bytes,
-                        v_atom_bytes,
-                        n_col_byte,
-                        uses_tma,
-                        v_swz,
-                        "%r_swz",
-                    );
+                    if places_part {
+                        body.push(format!("mad.lo.u32 %r_v_colb, %r_vpart_col, {elem}, {n_col_byte};"));
+                        key_layout.emit_place(body, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
+                    } else {
+                        emit_smem_ld_addr(
+                            body,
+                            "%r_ld_b",
+                            "%r_v_addr",
+                            "%r_v_row",
+                            "0",
+                            spec.block_kv,
+                            v_row_bytes,
+                            v_atom_bytes,
+                            n_col_byte,
+                            uses_tma,
+                            v_swz,
+                            "%r_swz",
+                        );
+                    }
                     body.push("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                 }
                 body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
@@ -4839,8 +4859,10 @@ fn build_mma_sync_attn_kernel(
         reg_decls: with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), key_load_registers(spec, &[
             "%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%rd_k", "%rd_v", "%rd_ptr",
             "%rd_tmp", "%p_cp_done", "%p_cp_in",
-        ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(), if spec.dtype == MmaDType::Tf32 {
-            [tf32_p_registers().as_slice(), &[PtxRegDecl::named(PtxType::U32, &["%r_v_colb"])]].concat()
+        ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(),
+        places_part.then(|| PtxRegDecl::named(PtxType::U32, &["%r_v_colb", "%r_v_atom"])).into_iter().collect(),
+        if spec.dtype == MmaDType::Tf32 {
+            [tf32_p_registers().as_slice(), &[PtxRegDecl::named(PtxType::U32, &["%r_v_lane"])]].concat()
         } else {
             Vec::new()
         }, vec![
@@ -5875,6 +5897,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mla576_qsab.smem_bytes, 6784);
+        // A forward's parts of the value head sit beside its heads on the grid's third axis, and `[BH, S, D]`'s rows are
+        // the batch rows' heads: 512 rows of 64 heads, two parts each, plan; values in the keys are no wider than them.
+        let wide = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            batch: 512,
+            seq_q: 16,
+            seq_kv: 16,
+            num_q_heads: 64,
+            num_kv_heads: 64,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            uses_pdl: false,
+            ..mla
+        };
+        assert!(derive_attention_plan(wide, b300).is_ok());
+        let narrow_keys = AttentionPlanRequest { head_dim: 128, ..wide };
+        assert!(matches!(derive_attention_plan(narrow_keys, b300), Err(AttentionPlanError::InvalidDimensions)));
+        // Heads 640 wide (512 and 128 of rope), values 512, whose queries leave no tile of keys room in 99 KiB (sm_86),
+        // decode on the vector kernels; Hopper's 227 KiB hold a tile of the forward.
+        let mla640 = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            batch: 1,
+            num_q_heads: 8,
+            num_kv_heads: 1,
+            head_dim: 640,
+            value_dim: 512,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            uses_pdl: false,
+            ..dec_req
+        };
+        for (sm, on_forward) in [(TargetSm::Sm86, false), (TargetSm::Sm90a, true)] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            assert_eq!(decode_runs_on_forward(mla640, facts, 8), on_forward, "{sm:?}");
+            assert_eq!(derive_attention_plan(mla640, facts).unwrap().uses_tensor_core, on_forward, "{sm:?}");
+        }
 
         // Auto prefill tile/stage selection on tight-SMEM sm_89 (L4, 99 KiB) for D=192 BF16:
         // auto picks (64, 32, 2) = 74752 B; explicit block_kv=64 auto-falls back to stages=1;

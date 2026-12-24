@@ -234,6 +234,9 @@ struct RimeXlaApi {
   int32_t (*compile_kernel)(const uint8_t*, size_t, RimeXlaBuf*,
                             RimeXlaBuf*) = nullptr;
   void (*free_buf)(RimeXlaBuf) = nullptr;
+  // Optional Stage 5 computation-rewrite hook (`rime_xla_rewrite_computation`).
+  int32_t (*rewrite_computation)(const uint8_t*, size_t, RimeXlaBuf*,
+                                 RimeXlaBuf*) = nullptr;
 
   bool valid() const {
     return abi_version != nullptr && plan_region != nullptr &&
@@ -1027,10 +1030,388 @@ inline RimeXlaStatus CompileKernel(const RimeXlaApi& api,
   return RIME_XLA_STATUS_OK;
 }
 
+// --- Stage 5 computation-rewrite wire codec ("RXGW" / "RXGR") ---
+
+constexpr size_t kMaxGraphValues = 1u << 20;
+constexpr size_t kMaxGraphNodes = 1u << 20;
+
+enum class GraphUnaryOp : uint8_t {
+  kNeg = 0, kAbs = 1, kExp = 2, kExp2 = 3, kLog = 4, kLog2 = 5,
+  kSqrt = 6, kRsqrt = 7, kRecip = 8, kTanh = 9, kSigmoid = 10,
+  kSilu = 11, kGeluTanh = 12, kErf = 13, kFloor = 14, kCeil = 15,
+  kRoundEven = 16, kTrunc = 17, kNot = 18,
+};
+
+enum class GraphBinaryOp : uint8_t {
+  kAdd = 0, kSub = 1, kMul = 2, kDiv = 3, kMax = 4, kMin = 5,
+  kAnd = 6, kOr = 7, kXor = 8, kShl = 9, kShr = 10,
+};
+
+enum class GraphCompareOp : uint8_t {
+  kLt = 0, kLe = 1, kGt = 2, kGe = 3, kEq = 4, kNe = 5,
+};
+
+enum class GraphReduceKind : uint8_t {
+  kSum = 0, kMax = 1, kMin = 2, kProd = 3, kOther = 4,
+};
+
+enum class GraphOpTag : uint8_t {
+  kParameter = 1,
+  kConstant = 2,
+  kUnary = 3,
+  kBinary = 4,
+  kCompare = 5,
+  kSelect = 6,
+  kClamp = 7,
+  kConvert = 8,
+  kBitcast = 9,
+  kBroadcast = 10,
+  kReshape = 11,
+  kTranspose = 12,
+  kSlice = 13,
+  kConcatenate = 14,
+  kDot = 15,
+  kReduce = 16,
+  kComposite = 17,
+  kOpaque = 18,
+};
+
+struct GraphShape {
+  uint8_t dtype = static_cast<uint8_t>(Dtype::kBf16);
+  std::vector<uint64_t> dims;
+};
+
+struct GraphNode {
+  uint32_t id = 0;
+  GraphOpTag tag = GraphOpTag::kOpaque;
+  uint32_t param_or_dim = 0;  // Parameter index, Concatenate dim, or Composite version.
+  uint8_t sub_op = 0;         // Unary/Binary/Compare/ReduceKind/ScalarConst tag.
+  uint64_t scalar_bits = 0;   // Constant bits/value.
+  std::vector<uint32_t> axes; // Broadcast dims, Transpose perm, Reduce dims, or Dot lhs_batch.
+  std::vector<uint32_t> rhs_batch;
+  std::vector<uint32_t> lhs_contract;
+  std::vector<uint32_t> rhs_contract;
+  std::vector<uint64_t> slice_starts;
+  std::vector<uint64_t> slice_limits;
+  std::vector<uint64_t> slice_strides;
+  std::string text;           // Composite name or Opaque opcode.
+  std::vector<NamedAttr> attrs;
+  std::vector<uint32_t> operands;
+  std::vector<uint32_t> results;
+};
+
+struct GraphRewriteOptions {
+  bool accurate = false;
+  bool fuse_products = true;
+  bool fuse_row_hooks = true;
+  bool recognize_patterns = true;
+  bool use_cost_gate = true;
+};
+
+struct GraphRewriteRequest {
+  DeviceTarget target;
+  GraphRewriteOptions options;
+  std::vector<GraphShape> values;
+  std::vector<GraphNode> nodes;
+  std::vector<uint32_t> outputs;
+};
+
+struct GraphSlotShape {
+  std::optional<uint32_t> value;
+  uint8_t dtype = static_cast<uint8_t>(Dtype::kBf16);
+  std::vector<uint64_t> composite_dims;
+};
+
+struct GraphReplacement {
+  uint32_t anchor = 0;
+  std::vector<uint32_t> replaced_nodes;
+  std::string composite_name;
+  std::vector<NamedAttr> attrs;
+  std::vector<GraphSlotShape> operands;
+  std::vector<GraphSlotShape> results;
+  double estimated_saved_seconds = 0.0;
+};
+
+struct GraphRewriteResponse {
+  std::vector<GraphReplacement> replacements;
+};
+
+namespace detail {
+
+inline bool WriteNamedAttrs(Writer& w, const std::vector<NamedAttr>& attrs,
+                            std::string& err) {
+  if (attrs.size() > kMaxAttrs) {
+    err = "attribute count exceeds cap";
+    return false;
+  }
+  w.WriteU32(static_cast<uint32_t>(attrs.size()));
+  for (const NamedAttr& attr : attrs) {
+    if (!w.WriteStr(attr.key, err)) return false;
+    if (const auto* b = std::get_if<bool>(&attr.value)) {
+      w.WriteU8(0);
+      w.WriteBool(*b);
+    } else if (const auto* i = std::get_if<int64_t>(&attr.value)) {
+      w.WriteU8(1);
+      w.WriteI64(*i);
+    } else if (const auto* f = std::get_if<double>(&attr.value)) {
+      w.WriteU8(2);
+      w.WriteF64(*f);
+    } else if (const auto* s = std::get_if<std::string>(&attr.value)) {
+      w.WriteU8(3);
+      if (!w.WriteStr(*s, err)) return false;
+    } else if (const auto* xs = std::get_if<std::vector<int64_t>>(&attr.value)) {
+      if (xs->size() > kMaxAttrListLen) {
+        err = "i64 attribute list exceeds cap";
+        return false;
+      }
+      w.WriteU8(4);
+      w.WriteU32(static_cast<uint32_t>(xs->size()));
+      for (int64_t x : *xs) w.WriteI64(x);
+    }
+  }
+  return true;
+}
+
+inline bool ReadNamedAttrs(Reader& r, std::vector<NamedAttr>& out,
+                           std::string& err) {
+  size_t n = 0;
+  if (!r.ReadBoundedCount(kMaxAttrs, 6, n, err)) return false;
+  out.clear();
+  out.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    NamedAttr a;
+    if (!r.ReadStr(a.key, err)) return false;
+    uint8_t tag = 0;
+    if (!r.ReadU8(tag, err)) return false;
+    if (tag == 0) {
+      bool v = false;
+      if (!r.ReadBool(v, err)) return false;
+      a.value = v;
+    } else if (tag == 1) {
+      uint64_t raw = 0;
+      if (!r.ReadU64(raw, err)) return false;
+      int64_t v = 0;
+      std::memcpy(&v, &raw, sizeof(v));
+      a.value = v;
+    } else if (tag == 2) {
+      uint64_t raw = 0;
+      if (!r.ReadU64(raw, err)) return false;
+      double v = 0.0;
+      std::memcpy(&v, &raw, sizeof(v));
+      a.value = v;
+    } else if (tag == 3) {
+      std::string v;
+      if (!r.ReadStr(v, err)) return false;
+      a.value = std::move(v);
+    } else if (tag == 4) {
+      size_t len = 0;
+      if (!r.ReadBoundedCount(kMaxAttrListLen, 8, len, err)) return false;
+      std::vector<int64_t> xs(len);
+      for (size_t j = 0; j < len; ++j) {
+        uint64_t raw = 0;
+        if (!r.ReadU64(raw, err)) return false;
+        std::memcpy(&xs[j], &raw, sizeof(int64_t));
+      }
+      a.value = std::move(xs);
+    } else {
+      err = "unknown NamedAttr tag";
+      return false;
+    }
+    out.push_back(std::move(a));
+  }
+  return true;
+}
+
+inline void WriteU32Vec(Writer& w, const std::vector<uint32_t>& xs) {
+  w.WriteU32(static_cast<uint32_t>(xs.size()));
+  for (uint32_t x : xs) w.WriteU32(x);
+}
+
+inline bool ReadGraphSlots(Reader& r, std::vector<GraphSlotShape>& out,
+                           std::string& err) {
+  size_t n = 0;
+  if (!r.ReadBoundedCount(kMaxGraphValues, 6, n, err)) return false;
+  out.clear();
+  out.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    GraphSlotShape s;
+    bool has_val = false;
+    if (!r.ReadBool(has_val, err)) return false;
+    if (has_val) {
+      uint32_t v = 0;
+      if (!r.ReadU32(v, err)) return false;
+      s.value = v;
+    }
+    if (!r.ReadU8(s.dtype, err)) return false;
+    size_t rank = 0;
+    if (!r.ReadBoundedCount(kMaxTensorRank, 8, rank, err)) return false;
+    s.composite_dims.resize(rank);
+    for (size_t j = 0; j < rank; ++j) {
+      if (!r.ReadU64(s.composite_dims[j], err)) return false;
+    }
+    out.push_back(std::move(s));
+  }
+  return true;
+}
+
+}  // namespace detail
+
+inline bool EncodeGraphRewriteRequest(const GraphRewriteRequest& req,
+                                      std::vector<uint8_t>& out,
+                                      std::string& err) {
+  detail::Writer w("RXGW", out);
+  w.WriteDeviceTarget(req.target);
+  uint8_t flags = static_cast<uint8_t>(req.options.accurate ? 1u : 0u) |
+                  static_cast<uint8_t>(req.options.fuse_products ? 2u : 0u) |
+                  static_cast<uint8_t>(req.options.fuse_row_hooks ? 4u : 0u) |
+                  static_cast<uint8_t>(req.options.recognize_patterns ? 8u : 0u) |
+                  static_cast<uint8_t>(req.options.use_cost_gate ? 16u : 0u);
+  w.WriteU8(flags);
+
+  w.WriteU32(static_cast<uint32_t>(req.values.size()));
+  for (const GraphShape& sh : req.values) {
+    w.WriteU8(sh.dtype);
+    w.WriteU32(static_cast<uint32_t>(sh.dims.size()));
+    for (uint64_t d : sh.dims) w.WriteU64(d);
+  }
+
+  w.WriteU32(static_cast<uint32_t>(req.nodes.size()));
+  for (const GraphNode& node : req.nodes) {
+    w.WriteU32(node.id);
+    w.WriteU8(static_cast<uint8_t>(node.tag));
+    switch (node.tag) {
+      case GraphOpTag::kParameter:
+      case GraphOpTag::kConcatenate:
+        w.WriteU32(node.param_or_dim);
+        break;
+      case GraphOpTag::kConstant:
+        w.WriteU8(node.sub_op);
+        if (node.sub_op == 1 || node.sub_op == 4) {
+          w.WriteU32(static_cast<uint32_t>(node.scalar_bits));
+        } else if (node.sub_op == 2 || node.sub_op == 3) {
+          w.WriteU64(node.scalar_bits);
+        } else {
+          w.WriteBool(node.scalar_bits != 0);
+        }
+        break;
+      case GraphOpTag::kUnary:
+      case GraphOpTag::kBinary:
+      case GraphOpTag::kCompare:
+        w.WriteU8(node.sub_op);
+        break;
+      case GraphOpTag::kSelect:
+      case GraphOpTag::kClamp:
+      case GraphOpTag::kConvert:
+      case GraphOpTag::kBitcast:
+      case GraphOpTag::kReshape:
+        break;
+      case GraphOpTag::kBroadcast:
+      case GraphOpTag::kTranspose:
+        detail::WriteU32Vec(w, node.axes);
+        break;
+      case GraphOpTag::kSlice: {
+        if (node.slice_starts.size() != node.slice_limits.size() ||
+            node.slice_starts.size() != node.slice_strides.size()) {
+          err = "slice bounds length mismatch";
+          return false;
+        }
+        w.WriteU32(static_cast<uint32_t>(node.slice_starts.size()));
+        for (size_t i = 0; i < node.slice_starts.size(); ++i) {
+          w.WriteU64(node.slice_starts[i]);
+          w.WriteU64(node.slice_limits[i]);
+          w.WriteU64(node.slice_strides[i]);
+        }
+        break;
+      }
+      case GraphOpTag::kDot:
+        detail::WriteU32Vec(w, node.axes);
+        detail::WriteU32Vec(w, node.rhs_batch);
+        detail::WriteU32Vec(w, node.lhs_contract);
+        detail::WriteU32Vec(w, node.rhs_contract);
+        break;
+      case GraphOpTag::kReduce:
+        detail::WriteU32Vec(w, node.axes);
+        w.WriteU8(node.sub_op);
+        break;
+      case GraphOpTag::kComposite:
+        if (!w.WriteStr(node.text, err)) return false;
+        w.WriteU32(node.param_or_dim);
+        if (!detail::WriteNamedAttrs(w, node.attrs, err)) return false;
+        break;
+      case GraphOpTag::kOpaque:
+        if (!w.WriteStr(node.text, err)) return false;
+        break;
+    }
+    detail::WriteU32Vec(w, node.operands);
+    detail::WriteU32Vec(w, node.results);
+  }
+
+  detail::WriteU32Vec(w, req.outputs);
+  return w.Finish(err);
+}
+
+inline bool DecodeGraphRewriteResponse(const uint8_t* ptr, size_t len,
+                                       GraphRewriteResponse& out,
+                                       std::string& err) {
+  detail::Reader r(ptr, len);
+  if (!r.Init("RXGR", err)) return false;
+  size_t count = 0;
+  if (!r.ReadBoundedCount(kMaxGraphNodes, 24, count, err)) return false;
+  out.replacements.clear();
+  out.replacements.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    GraphReplacement rep;
+    if (!r.ReadU32(rep.anchor, err)) return false;
+    size_t rep_n = 0;
+    if (!r.ReadBoundedCount(kMaxGraphNodes, 4, rep_n, err)) return false;
+    rep.replaced_nodes.resize(rep_n);
+    for (size_t j = 0; j < rep_n; ++j) {
+      if (!r.ReadU32(rep.replaced_nodes[j], err)) return false;
+    }
+    if (!r.ReadStr(rep.composite_name, err)) return false;
+    if (!detail::ReadNamedAttrs(r, rep.attrs, err)) return false;
+    if (!detail::ReadGraphSlots(r, rep.operands, err)) return false;
+    if (!detail::ReadGraphSlots(r, rep.results, err)) return false;
+    uint64_t saved_bits = 0;
+    if (!r.ReadU64(saved_bits, err)) return false;
+    std::memcpy(&rep.estimated_saved_seconds, &saved_bits, sizeof(double));
+    out.replacements.push_back(std::move(rep));
+  }
+  return r.Finish(err);
+}
+
+inline RimeXlaStatus RewriteComputation(const RimeXlaApi& api,
+                                        const GraphRewriteRequest& req,
+                                        GraphRewriteResponse& out,
+                                        std::string& err) {
+  if (!api.valid() || api.rewrite_computation == nullptr) {
+    err = "RimeXlaApi::rewrite_computation is not initialized";
+    return RIME_XLA_STATUS_INVALID_INPUT;
+  }
+  std::vector<uint8_t> encoded;
+  if (!EncodeGraphRewriteRequest(req, encoded, err)) {
+    return RIME_XLA_STATUS_INVALID_INPUT;
+  }
+  OwnedBuf out_buf(api.free_buf);
+  OwnedBuf err_buf(api.free_buf);
+  int32_t rc = api.rewrite_computation(
+      encoded.data(), encoded.size(), out_buf.mutable_raw(), err_buf.mutable_raw());
+  auto status = static_cast<RimeXlaStatus>(rc);
+  if (status != RIME_XLA_STATUS_OK) {
+    err = err_buf.ToString();
+    return status;
+  }
+  if (!DecodeGraphRewriteResponse(out_buf.data(), out_buf.size(), out, err)) {
+    return RIME_XLA_STATUS_COMPILE_FAILED;
+  }
+  return RIME_XLA_STATUS_OK;
+}
+
 #ifdef RIME_XLA_STATIC_LINK
 inline RimeXlaApi StaticApi() {
   return RimeXlaApi{&rime_xla_abi_version, &rime_xla_plan_region,
-                    &rime_xla_compile_kernel, &rime_xla_free_buf};
+                    &rime_xla_compile_kernel, &rime_xla_free_buf,
+                    &rime_xla_rewrite_computation};
 }
 
 inline RimeXlaStatus PlanRegion(const RegionPlanRequest& req,
@@ -1042,6 +1423,12 @@ inline RimeXlaStatus CompileKernel(const CompileKernelRequest& req,
                                    CompileKernelResponse& out,
                                    std::string& err) {
   return CompileKernel(StaticApi(), req, out, err);
+}
+
+inline RimeXlaStatus RewriteComputation(const GraphRewriteRequest& req,
+                                        GraphRewriteResponse& out,
+                                        std::string& err) {
+  return RewriteComputation(StaticApi(), req, out, err);
 }
 #endif  // RIME_XLA_STATIC_LINK
 

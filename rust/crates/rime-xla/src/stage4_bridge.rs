@@ -373,6 +373,11 @@ impl<'a> AttrMap<'a> {
         })
     }
 
+    /// Whether the composite's schema declares `key`: an attribute it does not is left for `ensure_empty` to refuse.
+    pub(crate) fn declares(&self, key: &str) -> bool {
+        self.schema.is_some_and(|schema| schema.attr(key).is_some())
+    }
+
     fn debug_assert_declared(&self, key: &str, static_default: Option<AttrDefault>) {
         if let Some(schema) = self.schema {
             let spec = schema.attr(key);
@@ -1203,8 +1208,9 @@ pub(crate) fn parse_recurrence_decay_attr(s: &str) -> Result<DecayKind, String> 
 
 /// Hardware facts of the exact launch device: the catalog's facts for `target_sm`, narrowed to the
 /// opt-in shared memory and multiprocessor count XLA's `DeviceTarget` reports (`0` = unreported).
-/// The ONE place every Stage 4 composite takes its planning facts from.
-pub(crate) fn device_facts(
+/// The ONE place every Stage 4 composite, and every Python planner that answers for one, takes its planning
+/// facts from.
+pub fn device_facts(
     target_sm: TargetSm,
     max_smem_bytes: u32,
     sm_count: u32,
@@ -1947,7 +1953,7 @@ pub(crate) fn finalize_stage4_compile_launches(
             arg_bindings: evaluated.arg_bindings,
             tma_descriptors: evaluated.tma_descriptors,
             zeroed_output_indices,
-            zeroed_scratch_regions: input.zeroed_scratch_regions,
+            zeroed_scratch_regions: input.zeroed_scratch_regions.clone(),
             use_pdl: input.use_pdl,
             metrics,
         });
@@ -1956,6 +1962,10 @@ pub(crate) fn finalize_stage4_compile_launches(
             args: evaluated.args,
             rets: evaluated.rets,
             scalars,
+            operands: input.operand_indices,
+            results: input.result_indices,
+            scratch: input.scratch_bindings,
+            zeroed_scratch: input.zeroed_scratch_regions,
         });
     }
 

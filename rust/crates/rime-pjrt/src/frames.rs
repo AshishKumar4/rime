@@ -97,17 +97,19 @@ pub enum Constant {
 }
 
 /// What one device does, or the definition of each operation where there is no `device`. `without` gets what no kernel
-/// could be found for, and why, and `refused` what cannot be done over several devices.
+/// could be found for, and why; `declined` the composites of Rime's own that no kernel takes, with their shapes and why;
+/// and `refused` what cannot be done over several devices.
 pub(crate) fn frames(
     local: &mut Local,
     device: Option<&rime_xla::wire::DeviceTarget>,
     without: &mut BTreeSet<String>,
+    declined: &mut BTreeSet<String>,
     refused: &mut BTreeSet<String>,
 ) -> Result<Frame, Error> {
     let Local { program, inputs, shared, .. } = local;
     let (main, fixed) = (program.main().body, constants(program));
-    let mut writer =
-        Writer { program: &mut *program, device, without, refused: &mut *refused, same: HashMap::new(), fixed, shared };
+    let refused = &mut *refused;
+    let mut writer = Writer { program: &mut *program, device, without, declined, refused, same: HashMap::new(), fixed, shared };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, refused);
     Ok(frame)
@@ -117,6 +119,7 @@ struct Writer<'p> {
     program: &'p mut Program,
     device: Option<&'p rime_xla::wire::DeviceTarget>,
     without: &'p mut BTreeSet<String>,
+    declined: &'p mut BTreeSet<String>,
     refused: &'p mut BTreeSet<String>,
     /// Values that are others by another name: what a composite that is written out starts from and returns.
     same: HashMap<Value, Value>,
@@ -163,7 +166,16 @@ impl Writer<'_> {
                         work.push(Work { reads, writes, doing: Doing::Kernel(Arc::from(kernel)) });
                         continue;
                     }
-                    // Its definition may do without, and is what is refused where it does not.
+                    // A composite of Rime's own that its kernels decline is refused, with why, and not computed by its
+                    // definition in loops many times slower than a kernel; any other's definition may do without one.
+                    Found::Nothing(Some(why)) if matches!(&node.op, Op::Composite(found) if found.name.starts_with("rime.")) => {
+                        let shapes = |values: &[Value]| -> Vec<String> {
+                            values.iter().map(|value| format!("{:?} {}", self.program.values[*value].dims, self.program.values[*value].element)).collect()
+                        };
+                        let (ins, outs) = (shapes(&node.operands), shapes(&node.results));
+                        self.declined.insert(format!("{why}, of {} into {}", ins.join(" and "), outs.join(" and ")));
+                        continue;
+                    }
                     Found::Nothing(why) => self.without.extend(why),
                 }
             }

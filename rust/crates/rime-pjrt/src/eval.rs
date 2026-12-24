@@ -646,6 +646,8 @@ pub(crate) fn unary(op: Unary, of: Element, val: Number) -> Number {
         (Unary::Cosine, _) => float(f64::cos),
         (Unary::Exp, _) => float(f64::exp),
         (Unary::ExpMinusOne, _) => float(f64::exp_m1),
+        (Unary::Exp2, _) => float(f64::exp2),
+        (Unary::Log2, _) => float(f64::log2),
         (Unary::Floor, _) => float(f64::floor),
         (Unary::Log, _) => float(f64::ln),
         (Unary::LogPlusOne, _) => float(f64::ln_1p),
