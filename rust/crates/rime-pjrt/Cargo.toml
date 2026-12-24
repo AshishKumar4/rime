@@ -15,10 +15,11 @@ rime-algebra = { path = "../rime-algebra" }
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
 rime-graph = { path = "../rime-graph" }
+rime-ptx = { path = "../rime-ptx" }
 rime-xla = { path = "../rime-xla" }
 
-[dev-dependencies]
-rime-ptx = { path = "../rime-ptx" }
+[build-dependencies]
+rime-canon = { path = "../rime-canon" }
 
 [lints]
 workspace = true
