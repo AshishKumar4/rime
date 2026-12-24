@@ -1465,11 +1465,14 @@ fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, thre
         }
     }
     if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask() {
-        // Start at max(0, first + 1 - window_size) rounded down to block_kv.
-        body.push(format!("setp.ge.s32 %p_m2, %r_win_hi, {window_size};"));
-        body.push(format!("sub.u32 %r_win_hi, %r_win_hi, {window_size};"));
-        body.push("add.u32 %r_win_hi, %r_win_hi, 1;".into());
-        body.push("selp.u32 %r_kv, %r_win_hi, 0, %p_m2;".into());
+        // Start at max(first + 1 - window_size, 0) rounded down to block_kv, in unsigned words whatever the window; a cache's
+        // first query before its first key starts there.
+        let reach = window_size - 1;
+        if cached {
+            body.push("max.s32 %r_win_hi, %r_win_hi, 0;".into());
+        }
+        body.push(format!("max.u32 %r_win_hi, %r_win_hi, {reach};"));
+        body.push(format!("sub.u32 %r_kv, %r_win_hi, {reach};"));
         let mask_align = !(spec.block_kv - 1);
         if spec.block_kv.is_power_of_two() {
             body.push(format!("and.b32 %r_kv, %r_kv, {mask_align};"));
