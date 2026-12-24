@@ -26,15 +26,16 @@ use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    ChunkRecurrenceBwdSpec, SLICE, SmemAccumMode, Tail, decay_tag, emit_copy_rows, emit_core_matrix_addr,
+    ChunkRecurrenceBwdSpec, ChunkSlots, SLICE, SmemAccumMode, Tail, decay_tag, emit_copy_rows, emit_core_matrix_addr,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16,
     emit_rec_bwd_tc_mma_ss, emit_unpack_16_to_f32, slice_byte_offset,
 };
 use crate::codegen::recurrence::heads::{
-    CHUNK, Column, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
-    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_heads, emit_launch_chunk, emit_load_chunk,
-    emit_row_address, head_state, leading_operand, pointer, push_chunk_table, push_reads, scalar, token_operand,
-    token_stride, token_vector, value_head_rows,
+    CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
+    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_each_element, emit_fork_entry, emit_heads,
+    emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    leading_operand, pointer, push_chunk_table,
+    push_reads, scalar, slot_states, table_tag, token_operand, token_stride, token_vector, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -163,20 +164,6 @@ fn emit_tile_addr(body: &mut Vec<String>, core_matrix: bool, base: &str, row: &s
     }
 }
 
-/// Every element `(%r_lr, %r_lc)` of a `[rows, cols]` tile by the CTA's threads in turn, `each` emitting its work.
-fn emit_each_element(body: &mut Vec<String>, rows: u32, cols: u32, tag: &str, each: impl FnOnce(&mut Vec<String>)) {
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push(format!("L_EL_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {};", rows * cols));
-    body.push(format!("@%p_done bra L_ELE_{tag};"));
-    body.push(format!("div.u32 %r_lr, %r_i, {cols};"));
-    body.push(format!("rem.u32 %r_lc, %r_i, {cols};"));
-    each(body);
-    body.push(format!("add.u32 %r_i, %r_i, {THREADS};"));
-    body.push(format!("bra L_EL_{tag};"));
-    body.push(format!("L_ELE_{tag}:"));
-}
-
 /// The chunk stages' launches, each a CTA of `THREADS` threads over chunks of `CHUNK` tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkStage {
@@ -236,6 +223,7 @@ fn check_chunk_request(
         || !req.delta_rule
         || (stage != ChunkStage::H && (req.has_state_in || req.has_state_out))
         || !spec.reads_taken()
+        || !spec.slots_taken()
         || req.accurate
     {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
@@ -326,7 +314,7 @@ fn planned_chunk_launch(
         v_outer_box: 1,
     };
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let table = if spec.requested_chunks == 0 { String::new() } else { format!("_t{}", spec.requested_chunks) };
+    let table = table_tag(spec);
     let kernel_name = format!(
         "rime_rec_{}_{}_{}_c{CHUNK}_h{}k{}_dk{}_dv{}{shape}{table}{}{}{}_{arch}",
         stage.stem(),
@@ -448,7 +436,7 @@ fn emit_exit(body: &mut Vec<String>, uses_pdl: bool) {
 /// apart) into shared memory at `%r_g_addr`, a tail's past its last token (`%r_last`) its last one's, so no decay runs
 /// past it.
 fn emit_key_exponents(body: &mut Vec<String>, c: u32, dk: u32, stride: u64) {
-    emit_each_element(body, c, dk, "GK", |body| {
+    emit_each_element(body, c, dk, THREADS, "GK", |body| {
         body.push("min.u32 %r_d, %r_lr, %r_last;".into());
         body.push("cvt.u64.u32 %rd_tmp, %r_d;".into());
         body.push("add.u64 %rd_off, %rd_row, %rd_tmp;".into());
@@ -482,7 +470,7 @@ fn emit_key_gram(
     dst: &str,
     tag: &str,
 ) {
-    emit_each_element(body, c, c, tag, |body| {
+    emit_each_element(body, c, c, THREADS, tag, |body| {
         body.push("mov.f32 %f_sum, 0f00000000;".into());
         body.push("setp.ge.u32 %p_oob_s, %r_lc, %r_lr;".into());
         body.push(format!("@%p_oob_s bra L_{tag}_ST;"));
@@ -547,7 +535,7 @@ fn emit_padded_tiles(
     for &PaddedTile { src, dst, width, stride, padded, tag } in tiles {
         body.push(format!("mul.lo.u64 %rd_src, %rd_row, {};", stride * 2));
         body.push(format!("add.u64 %rd_src, %rd_src, {src};"));
-        emit_each_element(body, c, padded, tag, |body| {
+        emit_each_element(body, c, padded, THREADS, tag, |body| {
             body.push(format!("setp.lt.u32 %p_in, %r_lc, {width};"));
             body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
             body.push("and.pred %p_in, %p_in, %p_rowok;".into());
@@ -572,6 +560,7 @@ fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str]) 
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
         PtxRegDecl::named(PtxType::U64, &SPAN_U64),
+        PtxRegDecl::named(PtxType::F32, &SPAN_F32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(
@@ -765,7 +754,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     }
     emit_padded_tiles(&mut body, c, core_matrix, &tiles, |_, _| {});
     if !by_key {
-        emit_each_element(&mut body, c, c, "AZ", |body| {
+        emit_each_element(&mut body, c, c, THREADS, "AZ", |body| {
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
             body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
@@ -788,7 +777,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         );
         emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_a_addr", 0, 0, c, SmemAccumMode::Add, "WU_KK");
         body.push("bar.sync 0;".into());
-        emit_each_element(&mut body, c, c, "AS", |body| {
+        emit_each_element(&mut body, c, c, THREADS, "AS", |body| {
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_aptr, %r_a_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_sum, [%r_aptr];".into());
@@ -855,7 +844,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     //    `beta_i V[i, e]`.
     body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, c) * 2));
     body.push("add.u64 %rd_dst, %rd_dst, %rd_a;".into());
-    emit_each_element(&mut body, c, c, "TP", |body| {
+    emit_each_element(&mut body, c, c, THREADS, "TP", |body| {
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
@@ -872,7 +861,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         body.push("@%p_rowok st.global.b16 [%rd_ptr], %h0;".into());
     });
     for (base, width, padded, scaled, tag) in [(rows_addr, dk, dk_pad, decays, "KS"), ("%r_v_addr", dv, dv, false, "VS")] {
-        emit_each_element(&mut body, c, width, tag, |body| {
+        emit_each_element(&mut body, c, width, THREADS, tag, |body| {
             body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
             emit_tile_addr(body, core_matrix, base, "%r_lr", "%r_lcb", padded * 2);
             body.push("ld.shared.b16 %h0, [%r_saddr];".into());
@@ -1030,9 +1019,11 @@ fn plan_chunk_fwd_h_internal(
         arg_specs.push(g);
     }
     let state = head_state(hv, dk, dv);
+    let ChunkSlots { given, held } = spec.slots;
     if req.has_state_in {
+        // A forked call's given memories in the entering state's place (`ChunkSlots`).
         params.push(pointer("p_h0"));
-        arg_specs.push(state);
+        arg_specs.push(if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { state });
     }
     push_chunk_table(spec, &mut params, &mut arg_specs);
     let mut ret_specs = vec![chunk_states(spec, dv), token_operand(io, hv, dv)];
@@ -1040,6 +1031,10 @@ fn plan_chunk_fwd_h_internal(
     if req.has_state_out {
         params.push(pointer("p_h_final"));
         ret_specs.push(state);
+    }
+    if held > 0 {
+        params.push(pointer("p_held"));
+        ret_specs.push(slot_states(hv, dk, dv, held));
     }
     let launch = ChunkLaunch {
         shape: format!("_bv{bv}_s{stages}"),
@@ -1076,7 +1071,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx(
 /// Hk, Dk]`, `W [B, T, Hv, Dk]` and `U [B, T, Hv, Dv]` (the chunked WY launch's), each chunk's cumulative base-2 log
 /// decays with a decay and the entering state `F32 [B, Hv, Dk, Dv]` with `has_state_in`; its results each chunk's
 /// entering state `F32 [B, Hv, NC, Dk, Dv]`, `V_new [B, T, Hv, Dv]` in the tokens' dtype and, with
-/// `has_state_out`, the final state `F32 [B, Hv, Dk, Dv]`.
+/// `has_state_out`, the final state `F32 [B, Hv, Dk, Dv]`. A forked call (`ChunkSlots`) gives its memories in the
+/// entering state's place, `F32 [B, S', Hv, Dk, Dv]`, and its forks table after its chunk table: each document
+/// enters the table slot its first chunk names, and a storing one leaves its final in its held slot, `F32 [B, H, Hv,
+/// Dk, Dv]` after the final state, which only a later document of the row enters (every slot zero until stored).
 pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
@@ -1114,6 +1112,12 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     }
     if req.has_state_out {
         emit_load_global_ptr(&mut body, "%rd_hf", "p_h_final");
+    }
+    let (forked, given, held) = (spec.slots.forked(), spec.slots.given, spec.slots.held);
+    // A slot's block (`emit_slot_block`): the given memories', or the held ones' where the call stores any.
+    let slot_tables = ("%rd_h0", if held > 0 { "%rd_held" } else { "%rd_h0" });
+    if held > 0 {
+        emit_load_global_ptr(&mut body, "%rd_held", "p_held");
     }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
@@ -1153,10 +1157,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     ]);
     emit_lane_setup(&mut body, is_bw);
 
-    // The state's block, `[Dk_pad, Bv]`: the entering state's or zeros, the rows past the keys zero.
-    emit_each_element(&mut body, dk_pad, bv, "H0", |body| {
+    // The state's block, `[Dk_pad, Bv]`: the entering state's or zeros, the rows past the keys zero (a forked call's
+    // first document enters its own slot).
+    emit_each_element(&mut body, dk_pad, bv, THREADS, "H0", |body| {
         body.push("mov.f32 %f_tmp, 0f00000000;".into());
-        if req.has_state_in {
+        if req.has_state_in && !forked {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
             body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
@@ -1169,6 +1174,22 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
     });
     body.push("bar.sync 0;".into());
+    if held > 0 {
+        // Each held slot's block zero until a document stores it.
+        body.push("mov.u32 %r_fstore, 0;".into());
+        body.push("L_HELD_ZERO:".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_fstore, {held};"));
+        body.push("@%p_done bra L_HELD_ZEROED;".into());
+        body.push(format!("add.u32 %r_fload, %r_fstore, {};", given + 1));
+        emit_slot_block(&mut body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff4");
+        emit_each_element(&mut body, dk, bv, THREADS, "HZ", |body| {
+            emit_slot_element(body, dv);
+            body.push("st.global.f32 [%rd_ptr], 0f00000000;".into());
+        });
+        body.push("add.u32 %r_fstore, %r_fstore, 1;".into());
+        body.push("bra L_HELD_ZERO;".into());
+        body.push("L_HELD_ZEROED:".into());
+    }
 
     // Copies a chunk's operands (`emit_load_chunk`): its exponents (a tail's past its last token its last one's),
     // keys, `W` and `U`'s block (a tail's rows zero).
@@ -1219,15 +1240,32 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         if spec.requested_chunks > 0 {
             // A table's chunk of no tokens (past its row's last) leaves the state as it is, its entering state on the
             // tape zero (step 1); one starting a document enters it as zero, the row's state before it another
-            // document's.
+            // document's; a forked call's document the table slot its first chunk names (`emit_fork_entry`), a
+            // given memory, one an earlier document of the row left, or zero.
             body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
             body.push("@%p_oob bra L_CHUNK_KEPT;".into());
-            emit_chunk_reset(body, spec, "%r_kidx");
-            body.push("@!%p_reset bra L_CHUNK_KEPT;".into());
-            emit_each_element(body, dk_pad, bv, "HR", |body| {
+            if forked {
+                emit_fork_entry(body, spec, "%r_kidx");
+                body.push("@!%p_enter bra L_CHUNK_KEPT;".into());
+                body.push("setp.ne.u32 %p_reset, %r_fload, 0;".into());
+                body.push("@!%p_reset bra L_SLOT_TAKEN;".into());
+                emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff4");
+                body.push("L_SLOT_TAKEN:".into());
+            } else {
+                emit_chunk_reset(body, spec, "%r_kidx");
+                body.push("@!%p_reset bra L_CHUNK_KEPT;".into());
+            }
+            emit_each_element(body, dk_pad, bv, THREADS, "HR", |body| {
+                body.push("mov.f32 %f_tmp, 0f00000000;".into());
+                if forked {
+                    body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+                    body.push("and.pred %p_in, %p_in, %p_reset;".into());
+                    emit_slot_element(body, dv);
+                    body.push("@%p_in ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                }
                 body.push("shl.b32 %r_soff, %r_i, 2;".into());
                 body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-                body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
+                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
             });
             body.push("bar.sync 0;".into());
             body.push("L_CHUNK_KEPT:".into());
@@ -1240,7 +1278,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", dk * dv * 4));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_voff4;".into());
-        emit_each_element(body, dk_pad, bv, "HS", |body| {
+        emit_each_element(body, dk_pad, bv, THREADS, "HS", |body| {
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
@@ -1344,7 +1382,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
                 }
             };
-            emit_each_element(body, dk, bv, "HD", |body| {
+            emit_each_element(body, dk, bv, THREADS, "HD", |body| {
                 last(body, "%r_lr");
                 body.push(format!("{ex2} %f_dg, %f_gend;"));
                 body.push(format!("mad.lo.u32 %r_idx, %r_lr, {bv}, %r_lc;"));
@@ -1354,7 +1392,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("mul.f32 %f_tmp, %f_tmp, %f_dg;".into());
                 body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
             });
-            emit_each_element(body, c, dk, "KD", |body| {
+            emit_each_element(body, c, dk, THREADS, "KD", |body| {
                 last(body, "%r_lc");
                 if by_key {
                     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
@@ -1398,6 +1436,24 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 off += n;
             }
         }
+        if held > 0 {
+            // 5. A storing document's last chunk leaves its final in its held slot (`%r_fstore`, read at the chunk's
+            //    start), which a later document of the row enters.
+            body.push("setp.ne.u32 %p_left, %r_fstore, 0;".into());
+            body.push("@!%p_left bra L_SLOT_LEFT;".into());
+            body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
+            emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff4");
+            emit_each_element(body, dk, bv, THREADS, "HW", |body| {
+                body.push(format!("mad.lo.u32 %r_idx, %r_lr, {bv}, %r_lc;"));
+                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+                body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
+                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                emit_slot_element(body, dv);
+                body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+            });
+            body.push("bar.sync 0;".into());
+            body.push("L_SLOT_LEFT:".into());
+        }
         if spec.requested_chunks > 0 {
             body.push("L_CHUNK_SKIP:".into());
         }
@@ -1407,7 +1463,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     body.push("L_CHUNK_END:".into());
     emit_tmem_release(&mut body, is_bw);
     if req.has_state_out {
-        emit_each_element(&mut body, dk, bv, "HF", |body| {
+        emit_each_element(&mut body, dk, bv, THREADS, "HF", |body| {
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {bv}, %r_lc;"));
             body.push("shl.b32 %r_soff, %r_idx, 2;".into());
             body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
@@ -1671,7 +1727,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     body.push("add.u64 %rd_src, %rd_src, %rd_hc;".into());
     body.push("mul.wide.u32 %rd_tmp, %r_voff, 4;".into());
     body.push("add.u64 %rd_src, %rd_src, %rd_tmp;".into());
-    emit_each_element(&mut body, dk_pad, bv, "H", |body| {
+    emit_each_element(&mut body, dk_pad, bv, THREADS, "H", |body| {
         body.push("mov.f32 %f_tmp, 0f00000000;".into());
         body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
         body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
@@ -1710,7 +1766,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         body.push("st.shared.b16 [%r_saddr], %h0;".into());
     };
     if by_key {
-        emit_each_element(&mut body, c, c, "SK", |body| {
+        emit_each_element(&mut body, c, c, THREADS, "SK", |body| {
             body.push("mov.f32 %f_sum, 0f00000000;".into());
             body.push("setp.gt.u32 %p_oob_s, %r_lc, %r_lr;".into());
             body.push("@%p_oob_s bra L_SK_ST;".into());
@@ -1774,7 +1830,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     //    for the scores.
     body.push("bar.sync 0;".into());
     if decays {
-        emit_each_element(&mut body, c, dk, "QD", |body| {
+        emit_each_element(&mut body, c, dk, THREADS, "QD", |body| {
             if by_key {
                 body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
             } else {
@@ -2160,7 +2216,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         emit_key_exponents(&mut body, c, dk, token_stride(hv, dk));
     }
     // The first product zeroed; the second shares the values' bytes, zeroed once they are read (`DT`).
-    emit_each_element(&mut body, c, c, "FZ", |body| {
+    emit_each_element(&mut body, c, c, THREADS, "FZ", |body| {
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
@@ -2261,7 +2317,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     vec_at(&mut body, db_vec, "%r_tid");
     body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
     body.push("L_DB_DONE:".into());
-    emit_each_element(&mut body, c, c, "DT", |body| {
+    emit_each_element(&mut body, c, c, THREADS, "DT", |body| {
         // The values read (`dU V^T` drained), the second product they share bytes with zeroed for `X`.
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
@@ -2290,7 +2346,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     );
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f2_addr", 0, 0, c, SmemAccumMode::Add, "WB_X");
     body.push("bar.sync 0;".into());
-    emit_each_element(&mut body, c, c, "XP", |body| {
+    emit_each_element(&mut body, c, c, THREADS, "XP", |body| {
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
@@ -2413,7 +2469,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
 
     // `T`'s columns scaled by `beta_c 2^g_c` (`decayed`) or `beta_c`, in the tokens' dtype.
     let scaled_t = |body: &mut Vec<String>, decayed: bool, tag: &str| {
-        emit_each_element(body, c, c, tag, |body| {
+        emit_each_element(body, c, c, THREADS, tag, |body| {
             tile_value(body, "%r_t_addr", "%r_lr", "%r_lc", "%f_tmp");
             vec_at(body, b_vec, "%r_lc");
             body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
@@ -2457,7 +2513,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // reads' side - K[i] keys' side)`, stored where the token is the chunk's.
     let keys_through_m = |body: &mut Vec<String>, off: u32, n: u32| {
         let tag = format!("KM{off}");
-        emit_each_element(body, c, n, &tag, |body| {
+        emit_each_element(body, c, n, THREADS, &tag, |body| {
             body.push(format!("add.u32 %r_kd, %r_lc, {off};"));
             body.push(format!("setp.ge.u32 %p_oob_s, %r_kd, {dk};"));
             body.push(format!("@%p_oob_s bra L_{tag}_N;"));
@@ -2529,7 +2585,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         let at = format!("DK{off}");
         if by_key {
             // `F1 = (T diag(beta))^T dW` over the slice's keys, `[C, n]`, from zero.
-            emit_each_element(&mut body, c, n, &format!("{at}Z"), |body| {
+            emit_each_element(&mut body, c, n, THREADS, &format!("{at}Z"), |body| {
                 body.push("shl.b32 %r_soff, %r_i, 2;".into());
                 body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
                 body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
@@ -2711,6 +2767,7 @@ mod tests {
             requested_key_heads: KEY_HEADS as u32,
             requested_chunks: 0,
             reads: false,
+            slots: ChunkSlots::NONE,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkIntra,
                 dtype: MmaDType::Bf16,
@@ -3086,7 +3143,10 @@ mod tests {
     /// (`[T, 0, 0]`), its entering state on the tape zero; each chunk's decays a head's, cumulative from its first
     /// token. `W` and `U` are each chunk's own, each chunk's entering state the one
     /// its document leaves before it (a document's first chunk's zero), `V_new` and the final state the last
-    /// document's, within the bf16 rounding the launches' tensor cores read.
+    /// document's, within the bf16 rounding the launches' tensor cores read. Then the documents forked
+    /// (`ChunkSlots`, two given memories and two held, each row's own forks): each enters the slot its first chunk
+    /// names (a given memory, an earlier document's final, or zero) and a storing one leaves its final in its held
+    /// slot, the held slots the walk's result over a sentinel.
     #[test]
     fn a_packed_rows_documents_each_walk_their_own_chunks() {
         let (heads, t, dk, dv) = (ROWS, 150usize, 32usize, 48usize);
@@ -3155,78 +3215,133 @@ mod tests {
                 }
             }
 
-            // Float64 of each document alone over the launch's own `W` and `U`.
-            let mut want_hc = vec![0.0f64; heads * table_chunks * dk * dv];
-            let (mut want_vn, mut want_hf) = (vec![0.0f64; heads * t * dv], vec![0.0f64; heads * dk * dv]);
-            for h in 0..heads {
-                let mut hs: Vec<f64> = h0[h * dk * dv..(h + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
-                for (chunk, (&(start, n), &reset)) in spans.iter().zip(&starts_document).enumerate() {
-                    if reset {
-                        hs.iter_mut().for_each(|x| *x = 0.0);
-                    }
-                    want_hc[(h * table_chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
-                    let mut vn = vec![0.0f64; n * dv];
-                    let token = |i: usize| h * t + start + i;
-                    for i in 0..n {
-                        for e in 0..dv {
-                            let wh: f64 = (0..dk).map(|d| f64::from(w[token(i) * dk + d]) * bf16(hs[d * dv + e])).sum();
-                            vn[i * dv + e] = bf16(f64::from(u[token(i) * dv + e]) - wh);
-                            want_vn[token(i) * dv + e] = vn[i * dv + e];
-                        }
-                    }
-                    let fall = f64::from(g[token(n - 1)]);
-                    for d in 0..dk {
-                        for e in 0..dv {
-                            let update: f64 = (0..n)
-                                .map(|i| {
-                                    let kept = (fall - f64::from(g[token(i)])).exp2();
-                                    bf16(f64::from(k[token(i) * dk + d]) * kept) * vn[i * dv + e]
-                                })
-                                .sum();
-                            hs[d * dv + e] = hs[d * dv + e] * fall.exp2() + update;
-                        }
-                    }
-                }
-                want_hf[h * dk * dv..][..dk * dv].copy_from_slice(&hs);
-            }
-            let kernel = emit_recurrence_chunk_fwd_h_ptx(tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32)))
-                .unwrap_or_else(|e| panic!("{sm:?} states: {e:?}"));
-            let buffers = vec![
-                bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk)),
-                w_laid,
-                u_laid,
-                f32_bytes(&tokens(&g, HEADS, t, 1)),
-                f32_bytes(&h0),
-                table_bytes.clone(),
-                f32_bytes(&vec![SENTINEL; heads * table_chunks * dk * dv]),
-                bf16_bytes(&vec![SENTINEL; heads * t * dv]),
-                f32_bytes(&vec![SENTINEL; heads * dk * dv]),
+            // Each row's forks (`ChunkSlots`): each chunk's slot entered and held slot left, over two given memories
+            // and two held. The first row's first document enters the second given and leaves its final in the
+            // first held, which its second and third enter; its second leaves its final in the second held, which
+            // none enters. The second row's first enters the first given, its second a zero memory, and its third
+            // the second's final.
+            let (given, held) = (2usize, 2usize);
+            let row_forks = [
+                [(2, 1), (3, 0), (-1, 2), (3, 0), (-1, 0)],
+                [(1, 1), (0, 0), (-1, 2), (4, 0), (-1, 0)],
             ];
-            let names = ["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
-            let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else { panic!("a head's value blocks") };
-            let ran = launch(&kernel, [heads as u32, blocks, 1], &names, buffers, t);
-            let got_hc = read_f32s(&ran[6]);
-            for (name, got, want) in [
-                ("V_new", head_rows(&read_bf16s(&ran[7]), HEADS, t, dv), &want_vn),
-                ("H_final", read_f32s(&ran[8]), &want_hf),
-            ] {
-                for (index, (&got, &want)) in got.iter().zip(want.iter()).enumerate() {
-                    assert!(
-                        (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
-                        "{sm:?} {name}[{index}] = {got}, float64 {want}"
-                    );
+            let given_states: Vec<f32> = (0..BATCH * given * HEADS * dk * dv).map(|_| (draw() - 0.5) as f32).collect();
+            let slot_at =
+                |b: usize, slot: usize, slots: usize, head: usize| ((b * slots + slot) * HEADS + head) * dk * dv;
+            for forked in [false, true] {
+                let layout = if forked { "forked" } else { "packed" };
+                // Float64 of each document alone over the launch's own `W` and `U`.
+                let mut want_hc = vec![0.0f64; heads * table_chunks * dk * dv];
+                let (mut want_vn, mut want_hf) = (vec![0.0f64; heads * t * dv], vec![0.0f64; heads * dk * dv]);
+                let mut want_held = vec![0.0f64; BATCH * held * HEADS * dk * dv];
+                for h in 0..heads {
+                    let (b, head) = (h / HEADS, h % HEADS);
+                    let mut hs: Vec<f64> = h0[h * dk * dv..(h + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
+                    for (chunk, (&(start, n), &reset)) in spans.iter().zip(&starts_document).enumerate() {
+                        let (load, _) = row_forks[b][chunk];
+                        if forked && load >= 0 {
+                            let load = load as usize;
+                            hs = match load {
+                                0 => vec![0.0; dk * dv],
+                                _ if load <= given => given_states[slot_at(b, load - 1, given, head)..][..dk * dv]
+                                    .iter()
+                                    .map(|&x| f64::from(x))
+                                    .collect(),
+                                _ => want_held[slot_at(b, load - 1 - given, held, head)..][..dk * dv].to_vec(),
+                            };
+                        } else if !forked && reset {
+                            hs.iter_mut().for_each(|x| *x = 0.0);
+                        }
+                        want_hc[(h * table_chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
+                        let mut vn = vec![0.0f64; n * dv];
+                        let token = |i: usize| h * t + start + i;
+                        for i in 0..n {
+                            for e in 0..dv {
+                                let wh: f64 =
+                                    (0..dk).map(|d| f64::from(w[token(i) * dk + d]) * bf16(hs[d * dv + e])).sum();
+                                vn[i * dv + e] = bf16(f64::from(u[token(i) * dv + e]) - wh);
+                                want_vn[token(i) * dv + e] = vn[i * dv + e];
+                            }
+                        }
+                        let fall = f64::from(g[token(n - 1)]);
+                        for d in 0..dk {
+                            for e in 0..dv {
+                                let update: f64 = (0..n)
+                                    .map(|i| {
+                                        let kept = (fall - f64::from(g[token(i)])).exp2();
+                                        bf16(f64::from(k[token(i) * dk + d]) * kept) * vn[i * dv + e]
+                                    })
+                                    .sum();
+                                hs[d * dv + e] = hs[d * dv + e] * fall.exp2() + update;
+                            }
+                        }
+                        let (_, store) = row_forks[b][chunk];
+                        if forked && store > 0 {
+                            want_held[slot_at(b, store as usize - 1, held, head)..][..dk * dv].copy_from_slice(&hs);
+                        }
+                    }
+                    want_hf[h * dk * dv..][..dk * dv].copy_from_slice(&hs);
                 }
-            }
-            // The entering states of the row's chunks, the table's entry past them zero over its sentinel.
-            for h in 0..heads {
-                for chunk in 0..table_chunks {
-                    let at = (h * table_chunks + chunk) * dk * dv;
-                    let (got, want) = (&got_hc[at..at + dk * dv], &want_hc[at..at + dk * dv]);
-                    for (index, (&got, &want)) in got.iter().zip(want).enumerate() {
+                let mut spec = tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32));
+                if forked {
+                    spec.slots = ChunkSlots { given: given as u32, held: held as u32 };
+                }
+                let kernel = emit_recurrence_chunk_fwd_h_ptx(spec).unwrap_or_else(|e| panic!("{sm:?} states: {e:?}"));
+                let mut names =
+                    vec!["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
+                let mut buffers = vec![
+                    bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk)),
+                    w_laid.clone(),
+                    u_laid.clone(),
+                    f32_bytes(&tokens(&g, HEADS, t, 1)),
+                    f32_bytes(if forked { &given_states } else { &h0 }),
+                    table_bytes.clone(),
+                    f32_bytes(&vec![SENTINEL; heads * table_chunks * dk * dv]),
+                    bf16_bytes(&vec![SENTINEL; heads * t * dv]),
+                    f32_bytes(&vec![SENTINEL; heads * dk * dv]),
+                ];
+                if forked {
+                    let forks: Vec<u8> = row_forks
+                        .iter()
+                        .flatten()
+                        .flat_map(|&(load, store)| [load, store])
+                        .flat_map(i32::to_le_bytes)
+                        .collect();
+                    names.extend(["p_forks", "p_held"]);
+                    buffers.extend([forks, f32_bytes(&vec![SENTINEL; BATCH * held * HEADS * dk * dv])]);
+                }
+                let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else {
+                    panic!("a head's value blocks")
+                };
+                let ran = launch(&kernel, [heads as u32, blocks, 1], &names, buffers, t);
+                let got_hc = read_f32s(&ran[6]);
+                let mut checked = vec![
+                    ("V_new", head_rows(&read_bf16s(&ran[7]), HEADS, t, dv), &want_vn),
+                    ("H_final", read_f32s(&ran[8]), &want_hf),
+                ];
+                if forked {
+                    checked.push(("H_held", read_f32s(&ran[10]), &want_held));
+                }
+                for (name, got, want) in checked {
+                    assert_eq!(got.len(), want.len(), "{sm:?} {layout} {name}");
+                    for (index, (&got, &want)) in got.iter().zip(want.iter()).enumerate() {
                         assert!(
                             (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
-                            "{sm:?} H_c[{h}, {chunk}][{index}] = {got}, float64 {want}"
+                            "{sm:?} {layout} {name}[{index}] = {got}, float64 {want}"
                         );
+                    }
+                }
+                // The entering states of the row's chunks, the table's entry past them zero over its sentinel.
+                for h in 0..heads {
+                    for chunk in 0..table_chunks {
+                        let at = (h * table_chunks + chunk) * dk * dv;
+                        let (got, want) = (&got_hc[at..at + dk * dv], &want_hc[at..at + dk * dv]);
+                        for (index, (&got, &want)) in got.iter().zip(want).enumerate() {
+                            assert!(
+                                (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
+                                "{sm:?} {layout} H_c[{h}, {chunk}][{index}] = {got}, float64 {want}"
+                            );
+                        }
                     }
                 }
             }

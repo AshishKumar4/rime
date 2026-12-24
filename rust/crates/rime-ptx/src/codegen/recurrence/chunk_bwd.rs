@@ -37,10 +37,11 @@ use crate::codegen::recurrence::{
     legalize_recurrence_request,
 };
 use crate::codegen::recurrence::heads::{
-    CHUNK, Column, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
-    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_heads, emit_launch_chunk, emit_load_chunk,
-    emit_row_address, head_state, leading_operand, pointer, push_chunk_table, scalar, token_operand, token_stride,
-    value_head_rows,
+    CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
+    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_each_element, emit_fork_entry, emit_heads,
+    emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    leading_operand, pointer, push_chunk_table,
+    scalar, slot_states, table_tag, token_operand, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -67,7 +68,36 @@ pub struct ChunkRecurrenceBwdSpec {
     /// beta k v^T`, its Gram `beta_i R_i . K_j 2^(g_i - g_j)` and `W = T (beta R 2^g)`; false, the keys' own (`R =
     /// K`). The states' and outputs' launches read `W` alone, so they take none.
     pub reads: bool,
+    /// A forked call's table of memories (`ChunkSlots`): the documents of a packed row's chunk table each
+    /// entering a slot's memory and leaving its final in one, the state's walk and its gradient's alone; none
+    /// for an unforked call.
+    pub slots: ChunkSlots,
     pub req: RecurrencePlanRequest,
+}
+
+/// A forked call's table of memories: its `given` memories (`F32 [B, S', Hv, Dk, Dv]`, the states' walk's
+/// operand in the entering state's place, a row's start and a cache's; at least one), then the `held` slots its
+/// documents store their finals in (`F32 [B, H, Hv, Dk, Dv]`, the walk's result after the final state). A document
+/// enters slot `load` (one-based over the given then the held; zero, a zero memory) and leaves its final in held
+/// slot `store` (zero, none), each a chunk's word of the forks table (`S32 [B, NC, 2]`, `heads::FORK_WORDS`: its
+/// first chunk's load, its last chunk's store; -1 and zero elsewhere), which only a later document of the row
+/// enters. The walks read a document's start from its load alone, the chunk table's reset word aside. The
+/// gradient's walk returns the given memories' gradient in the entering state's (`p_dh0`) and the held ones' after
+/// its results (`p_dheld`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkSlots {
+    pub given: u32,
+    pub held: u32,
+}
+
+impl ChunkSlots {
+    /// An unforked call's: no table.
+    pub const NONE: Self = Self { given: 0, held: 0 };
+
+    /// Whether the call is forked: its table holds given memories.
+    pub const fn forked(self) -> bool {
+        self.given > 0
+    }
 }
 
 impl ChunkRecurrenceBwdSpec {
@@ -80,6 +110,25 @@ impl ChunkRecurrenceBwdSpec {
     /// (`ChunkIntra`) read reads of their own; every other chunked launch reads `W` or the keys.
     pub const fn reads_taken(&self) -> bool {
         !self.reads || matches!(self.req.kind, RecurrenceKernelKind::ChunkIntra)
+    }
+
+    /// Whether the launch takes the table of memories `spec` asks of it (`slots`): the states' walk (its given
+    /// memories in its entering state's place) and its gradient's alone, over a packed row's chunk table; every
+    /// other chunked launch reads each chunk's entering state from the walk's tape. Held slots belong to a table
+    /// of given memories.
+    pub const fn slots_taken(&self) -> bool {
+        match (self.slots.forked(), self.slots.held) {
+            (false, 0) => true,
+            (false, _) => false,
+            (true, _) => {
+                self.requested_chunks > 0
+                    && match self.req.kind {
+                        RecurrenceKernelKind::ChunkState => self.req.has_state_in,
+                        RecurrenceKernelKind::ChunkBwdDqDh => true,
+                        _ => false,
+                    }
+            }
+        }
     }
 
     /// Whether the value heads group evenly over the key heads, each key head read by `num_heads / key_heads`
@@ -121,15 +170,10 @@ fn push_table_role(
 ) {
     let before = arg_specs.len();
     push_chunk_table(spec, params, arg_specs);
-    if arg_specs.len() > before {
-        param_roles.push(FormalParamRole::DeviceArg(before as u8));
+    for arg in before..arg_specs.len() {
+        param_roles.push(FormalParamRole::DeviceArg(arg as u8));
         scalar_rules.push(ScalarParamRule::Any);
     }
-}
-
-/// A kernel name's mark of a packed row's table of `requested_chunks` chunks, none without one.
-fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
-    if spec.requested_chunks == 0 { String::new() } else { format!("_t{}", spec.requested_chunks) }
 }
 
 pub(super) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
@@ -695,7 +739,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() {
+    if !spec.reads_taken() || !spec.slots_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -764,26 +808,25 @@ fn plan_chunk_bwd_dq_dh_internal(
     }
     push_table_role(spec, &mut params, &mut arg_specs, &mut param_roles, &mut scalar_rules);
 
-    let ret_specs = vec![chunk_states(spec, dv), head_state(hv, dk, dv), token_operand(io_mask, hv, dv)];
+    // A forked call's given memories' gradient in the entering state's (`ChunkSlots`), its held ones' after.
+    let ChunkSlots { given, held } = spec.slots;
+    let entering = if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { head_state(hv, dk, dv) };
+    let mut ret_specs = vec![chunk_states(spec, dv), entering, token_operand(io_mask, hv, dv)];
     params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);
+    if held > 0 {
+        params.push(pointer("p_dheld"));
+        ret_specs.push(slot_states(hv, dk, dv, held));
+    }
     params.extend(["p_batch", "p_seq"].map(scalar));
-    param_roles.extend([
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::DeviceRet(1),
-        FormalParamRole::DeviceRet(2),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ]);
-    scalar_rules.extend([
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-    ]);
+    param_roles.extend((0..ret_specs.len() as u8).map(FormalParamRole::DeviceRet));
+    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+    scalar_rules.extend(ret_specs.iter().map(|_| ScalarParamRule::Any));
+    scalar_rules.extend([ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDim { arg: 0, dim: 1 }]);
 
+    // The final state's gradient may be the entering state's buffer; a forked call's given memories' are not its
+    // shape.
     let mut allowed_aliases = Vec::new();
-    if let Some(arg_index) = dhf_arg_idx {
+    if let Some(arg_index) = dhf_arg_idx.filter(|_| !spec.slots.forked()) {
         allowed_aliases.push(AliasRule { arg_index, ret_index: 1, required: false });
     }
 
@@ -906,6 +949,13 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     emit_load_global_ptr(&mut body, "%rd_dhc", "p_dh_chunks");
     emit_load_global_ptr(&mut body, "%rd_dh0", "p_dh0");
     emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
+    let (forked, given, held) = (spec.slots.forked(), spec.slots.given, spec.slots.held);
+    // A slot's block's gradient (`emit_slot_block`): the given memories', or the held ones' where the call stores
+    // any.
+    let slot_tables = ("%rd_dh0", if held > 0 { "%rd_held" } else { "%rd_dh0" });
+    if held > 0 {
+        emit_load_global_ptr(&mut body, "%rd_held", "p_dheld");
+    }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it, or a packed
@@ -1006,6 +1056,31 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     body.push("bra L_INIT_DH;".into());
     body.push("L_INIT_DHE:".into());
     body.push("bar.sync 0;".into());
+    // Each element of the CTA's block of the slot at `%rd_slot` (`[dk, bv]` of `Dv`-wide rows) in `%rd_ptr`, its
+    // state's gradient's in shared memory at `%r_saddr` (`[dk_pad, bv]`), and `each` of it; rows past the keys none.
+    let threads = plan.threads_per_block;
+    let each_slot_element = |body: &mut Vec<String>, tag: &str, each: &dyn Fn(&mut Vec<String>)| {
+        emit_each_element(body, dk_pad, bv, threads, tag, |body| {
+            body.push("shl.b32 %r_soff, %r_i, 2;".into());
+            body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
+            emit_slot_element(body, dv);
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+            each(body);
+        });
+    };
+    if forked {
+        // Each slot's gradient block zero, its documents' adding to it.
+        body.push("mov.u32 %r_fstore, 0;".into());
+        body.push("L_SLOTS_ZERO:".into());
+        body.push(format!("setp.ge.u32 %p_enter, %r_fstore, {};", given + held));
+        body.push("@%p_enter bra L_SLOTS_ZEROED;".into());
+        body.push("add.u32 %r_fload, %r_fstore, 1;".into());
+        emit_slot_block(&mut body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
+        each_slot_element(&mut body, "SLOT_ZERO", &|body| body.push("@%p_in st.global.f32 [%rd_ptr], 0f00000000;".into()));
+        body.push("add.u32 %r_fstore, %r_fstore, 1;".into());
+        body.push("bra L_SLOTS_ZERO;".into());
+        body.push("L_SLOTS_ZEROED:".into());
+    }
 
     // Step `step` walks chunk `NC - 1 - step`, from the last to the first, as the state's gradient does.
     let reversed = |body: &mut Vec<String>, step: &str, chunk: &str| {
@@ -1072,6 +1147,32 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
         body.push("mul.wide.u32 %rd_tmp, %r_voff, 2;".into());
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
+        if forked {
+            // The chunk's forks entry, read once: the slot its document entered (`%r_fload`, its gradient added at
+            // the chunk's end) and the held slot it leaves (`%r_fstore`).
+            body.push("@%p_oob bra L_HELD_TAKEN;".into());
+            emit_fork_entry(body, spec, "%r_cidx");
+        }
+        if held > 0 {
+            // A storing document's last chunk: its final's gradient the held slot's, every later document entering
+            // it walked already.
+            body.push("setp.ne.u32 %p_left, %r_fstore, 0;".into());
+            body.push("@!%p_left bra L_HELD_TAKEN;".into());
+            body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
+            emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff_f32");
+            each_slot_element(body, "HELD_TAKE", &|body| {
+                body.push("@!%p_in bra L_HELD_TAKE_ADDED;".into());
+                body.push("ld.global.f32 %f_slot, [%rd_ptr];".into());
+                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                body.push("add.f32 %f_tmp, %f_tmp, %f_slot;".into());
+                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+                body.push("L_HELD_TAKE_ADDED:".into());
+            });
+            body.push("bar.sync 0;".into());
+        }
+        if forked {
+            body.push("L_HELD_TAKEN:".into());
+        }
 
         // 1. Persist `dH_{c+1}` to `p_dh_chunks[bh, cidx, :, v_off..]` AND pack `smem_dh_16[dk_pad, bv]`.
         body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
@@ -1517,7 +1618,27 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 }
             }
         }
-        if spec.requested_chunks > 0 {
+        if forked {
+            // A forked document's first chunk entered its table slot: the slot's gradient takes the state's (a given
+            // memory's, `p_dh0`, or a held one's, `p_dheld`, which the document leaving it takes up at its last
+            // chunk), and the state before it, another document's, none (`%r_fload`, `%p_enter`: the entry the
+            // chunk's start read).
+            body.push("@!%p_enter bra L_CHUNK_SKIP;".into());
+            body.push("setp.ne.u32 %p_reset, %r_fload, 0;".into());
+            body.push("@!%p_reset bra L_SLOT_FOUND;".into());
+            emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
+            body.push("L_SLOT_FOUND:".into());
+            each_slot_element(body, "SLOT_GRAD", &|body| {
+                body.push("and.pred %p_in, %p_in, %p_reset;".into());
+                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                body.push("@%p_in ld.global.f32 %f_slot, [%rd_ptr];".into());
+                body.push("@%p_in add.f32 %f_slot, %f_slot, %f_tmp;".into());
+                body.push("@%p_in st.global.f32 [%rd_ptr], %f_slot;".into());
+                body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
+            });
+            body.push("bar.sync 0;".into());
+            body.push("L_CHUNK_SKIP:".into());
+        } else if spec.requested_chunks > 0 {
             // A chunk starting a document entered its state as zero: the state before it, another document's,
             // takes none of its gradient.
             emit_chunk_reset(body, spec, "%r_cidx");
@@ -1547,23 +1668,25 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         insert_tmem_free(&mut body, end, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     }
 
-    // Store final `dH_0[bh, :, v_off..]` to `p_dh0`.
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push("L_ST_DH0:".into());
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {};", dk * bv));
-    body.push("@%p_done bra L_ST_DH0E;".into());
-    body.push(format!("div.u32 %r_lr, %r_i, {bv};"));
-    body.push(format!("rem.u32 %r_lc, %r_i, {bv};"));
-    body.push("shl.b32 %r_soff, %r_i, 2;".into());
-    body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
-    body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_dh0_h, %rd_off;".into());
-    body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-    body.push("add.u32 %r_i, %r_i, 128;".into());
-    body.push("bra L_ST_DH0;".into());
-    body.push("L_ST_DH0E:".into());
+    // Store final `dH_0[bh, :, v_off..]` to `p_dh0` (a forked call's slots took their gradients as they went).
+    if !forked {
+        body.push("mov.u32 %r_i, %r_tid;".into());
+        body.push("L_ST_DH0:".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_i, {};", dk * bv));
+        body.push("@%p_done bra L_ST_DH0E;".into());
+        body.push(format!("div.u32 %r_lr, %r_i, {bv};"));
+        body.push(format!("rem.u32 %r_lc, %r_i, {bv};"));
+        body.push("shl.b32 %r_soff, %r_i, 2;".into());
+        body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
+        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
+        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_dh0_h, %rd_off;".into());
+        body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+        body.push("add.u32 %r_i, %r_i, 128;".into());
+        body.push("bra L_ST_DH0;".into());
+        body.push("L_ST_DH0E:".into());
+    }
 
     body.push("L_EXIT:".into());
     if req.uses_pdl {
@@ -1600,6 +1723,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
         PtxRegDecl::named(PtxType::U64, &SPAN_U64),
+        PtxRegDecl::named(PtxType::F32, &SPAN_F32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(
@@ -1677,7 +1801,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() {
+    if !spec.reads_taken() || !spec.slots_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -2667,6 +2791,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
         PtxRegDecl::named(PtxType::U64, &SPAN_U64),
+        PtxRegDecl::named(PtxType::F32, &SPAN_F32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(
