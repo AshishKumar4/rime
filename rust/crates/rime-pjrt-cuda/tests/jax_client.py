@@ -98,6 +98,17 @@ assert off[DOTS.BF16_BF16_F32_X3] < off[DOTS.BF16_BF16_F32] / 30, off
 assert max(off[DOTS.BF16_BF16_F32_X6], off[DOTS.BF16_BF16_F32_X9], off[DOTS.F32_F32_F32]) < off[DOTS.BF16_BF16_F32_X3] / 4, off
 assert off[DOTS.TF32_TF32_F32_X3] < off[DOTS.BF16_BF16_F32_X3], off
 
+# An algorithm that rounds its operands to TF32 does so in a product of a row and a column too, which no tensor core
+# takes; and an infinite operand of a product of parts is infinite, not the no number its part of zero makes it.
+row = np.array([[1.0001, 0.0]], np.float32)
+column = np.array([1.0, 0.0], np.float32)
+found = jax.jit(lambda a, b: jnp.dot(a, b, precision=DOTS.TF32_TF32_F32, preferred_element_type=jnp.float32))(row, column)
+np.testing.assert_array_equal(np.asarray(found), [1.0])
+infinite = np.array([[np.inf, 1.0]], np.float32)
+for preset in DOTS.BF16_BF16_F32_X3, DOTS.BF16_BF16_F32_X6, DOTS.BF16_BF16_F32_X9, DOTS.TF32_TF32_F32_X3:
+    found = jax.jit(lambda a, b: jnp.dot(a, b, precision=preset, preferred_element_type=jnp.float32))(infinite, column)
+    np.testing.assert_array_equal(np.asarray(found), [np.inf], err_msg=str(preset))
+
 
 # What one operation makes, the next one reads.
 @jax.jit
