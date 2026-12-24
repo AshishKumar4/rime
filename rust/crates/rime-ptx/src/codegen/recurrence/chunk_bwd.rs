@@ -38,8 +38,9 @@ use crate::codegen::recurrence::{
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
-    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_fork_entry, emit_heads, emit_launch_chunk,
-    emit_load_chunk, emit_row_address, emit_slot_block, head_state, leading_operand, pointer, push_chunk_table,
+    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_each_element, emit_fork_entry, emit_heads,
+    emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    leading_operand, pointer, push_chunk_table,
     scalar, slot_states, table_tag, token_operand, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
@@ -1059,22 +1060,13 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     // state's gradient's in shared memory at `%r_saddr` (`[dk_pad, bv]`), and `each` of it; rows past the keys none.
     let threads = plan.threads_per_block;
     let each_slot_element = |body: &mut Vec<String>, tag: &str, each: &dyn Fn(&mut Vec<String>)| {
-        body.push("mov.u32 %r_i, %r_tid;".into());
-        body.push(format!("L_{tag}:"));
-        body.push(format!("setp.ge.u32 %p_done, %r_i, {dh_pad_elems};"));
-        body.push(format!("@%p_done bra L_{tag}_END;"));
-        body.push(format!("div.u32 %r_lr, %r_i, {bv};"));
-        body.push(format!("rem.u32 %r_lc, %r_i, {bv};"));
-        body.push("shl.b32 %r_soff, %r_i, 2;".into());
-        body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
-        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_slot, %rd_off;".into());
-        body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-        each(body);
-        body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-        body.push(format!("bra L_{tag};"));
-        body.push(format!("L_{tag}_END:"));
+        emit_each_element(body, dk_pad, bv, threads, tag, |body| {
+            body.push("shl.b32 %r_soff, %r_i, 2;".into());
+            body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
+            emit_slot_element(body, dv);
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+            each(body);
+        });
     };
     if forked {
         // Each slot's gradient block zero, its documents' adding to it.
@@ -1155,15 +1147,19 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
         body.push("mul.wide.u32 %rd_tmp, %r_voff, 2;".into());
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
+        if forked {
+            // The chunk's forks entry, read once: the slot its document entered (`%r_fload`, its gradient added at
+            // the chunk's end) and the held slot it leaves (`%r_fstore`).
+            body.push("@%p_oob bra L_HELD_TAKEN;".into());
+            emit_fork_entry(body, spec, "%r_cidx");
+        }
         if held > 0 {
             // A storing document's last chunk: its final's gradient the held slot's, every later document entering
             // it walked already.
-            body.push("@%p_oob bra L_HELD_TAKEN;".into());
-            emit_fork_entry(body, spec, "%r_cidx");
-            body.push("setp.eq.s32 %p_enter, %r_fstore, 0;".into());
-            body.push("@%p_enter bra L_HELD_TAKEN;".into());
-            body.push(format!("add.u32 %r_fload, %r_fstore, {given};"));
-            emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
+            body.push("setp.ne.s32 %p_left, %r_fstore, 0;".into());
+            body.push("@!%p_left bra L_HELD_TAKEN;".into());
+            body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
+            emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff_f32");
             each_slot_element(body, "HELD_TAKE", &|body| {
                 body.push("@!%p_in bra L_HELD_TAKE_ADDED;".into());
                 body.push("ld.global.f32 %f_slot, [%rd_ptr];".into());
@@ -1173,6 +1169,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 body.push("L_HELD_TAKE_ADDED:".into());
             });
             body.push("bar.sync 0;".into());
+        }
+        if forked {
             body.push("L_HELD_TAKEN:".into());
         }
 
@@ -1623,8 +1621,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         if forked {
             // A forked document's first chunk entered its table slot: the slot's gradient takes the state's (a given
             // memory's, `p_dh0`, or a held one's, `p_dheld`, which the document leaving it takes up at its last
-            // chunk), and the state before it, another document's, none.
-            emit_fork_entry(body, spec, "%r_cidx");
+            // chunk), and the state before it, another document's, none (`%r_fload`, `%p_enter`: the entry the
+            // chunk's start read).
             body.push("@!%p_enter bra L_CHUNK_SKIP;".into());
             body.push("setp.ne.s32 %p_reset, %r_fload, 0;".into());
             body.push("@!%p_reset bra L_SLOT_FOUND;".into());
