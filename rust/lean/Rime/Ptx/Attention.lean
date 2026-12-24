@@ -2526,7 +2526,7 @@ private theorem pick_prefill_kv_spec
             cases facts.family <;> simp [WP.spec_ok]
           apply WP.spec_bind hfam
           rintro ⟨nif, b⟩ hnif
-          dsimp only at hnif ⊢
+          dsimp at hnif ⊢
           subst hnif
           split
           · step as ⟨r1, hr1⟩
