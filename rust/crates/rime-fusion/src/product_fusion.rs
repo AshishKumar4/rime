@@ -242,22 +242,20 @@ fn try_fuse_matmul(
             let bare_spec = Stage4GemmSpec { req: bare_req, ..spec };
             if let (Ok(bare_planned), Some(fused_lp)) =
                 (plan_stage4_gemm_hooked(bare_spec, target, Hooks::default()), fused_planned.launch_plan.as_ref())
-            {
-                if let (Some(bare_lp), Ok(Some(fused_s))) = (
+                && let (Some(bare_lp), Ok(Some(fused_s))) = (
                     bare_planned.launch_plan.as_ref(),
                     gemm_plan_seconds(&req, fused_lp, &target),
-                ) {
-                    if let Ok(Some(bare_s)) = gemm_plan_seconds(&bare_req, bare_lp, &target) {
-                        let eliminated_bytes = ca.map_or(0, |a| a.saved_bytes)
-                            + cb.map_or(0, |b| b.saved_bytes)
-                            + ce.map_or(0, |e| e.saved_bytes);
-                        let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
-                        let mem_saved_s = (2.0 * eliminated_bytes as f64) / bw_bytes_per_s;
-                        saved_seconds = (bare_s + mem_saved_s) - fused_s;
-                        if saved_seconds < 0.0 {
-                            continue;
-                        }
-                    }
+                )
+                && let Ok(Some(bare_s)) = gemm_plan_seconds(&bare_req, bare_lp, &target)
+            {
+                let eliminated_bytes = ca.map_or(0, |a| a.saved_bytes)
+                    + cb.map_or(0, |b| b.saved_bytes)
+                    + ce.map_or(0, |e| e.saved_bytes);
+                let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
+                let mem_saved_s = (2.0 * eliminated_bytes as f64) / bw_bytes_per_s;
+                saved_seconds = (bare_s + mem_saved_s) - fused_s;
+                if saved_seconds < 0.0 {
+                    continue;
                 }
             }
         }
@@ -489,10 +487,10 @@ fn capture_epilogue(
         let mut side_producers: Vec<NodeId> = Vec::new();
         let mut ok = true;
         for &op in &cand.operands {
-            if let Some((p, _)) = index.producer_of(op) {
-                if !region_set.contains(&p) {
-                    side_producers.push(p);
-                }
+            if let Some((p, _)) = index.producer_of(op)
+                && !region_set.contains(&p)
+            {
+                side_producers.push(p);
             }
         }
         if !side_producers.is_empty() {

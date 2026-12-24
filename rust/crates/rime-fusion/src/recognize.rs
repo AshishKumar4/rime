@@ -41,13 +41,13 @@ pub fn recognize_all(
         if claimed.contains(&node.id) {
             continue;
         }
-        if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
-            if let Some(rep) = try_recognize_rmsnorm(graph, index, target, options, claimed, node.id) {
-                for &nid in &rep.replaced_nodes {
-                    claimed.insert(nid);
-                }
-                out.push(rep);
+        if matches!(node.op, Op::Unary(UnaryOp::Rsqrt))
+            && let Some(rep) = try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
+        {
+            for &nid in &rep.replaced_nodes {
+                claimed.insert(nid);
             }
+            out.push(rep);
         }
     }
     // 2. SwiGLU anchored on `Mul`.
@@ -55,13 +55,13 @@ pub fn recognize_all(
         if claimed.contains(&node.id) {
             continue;
         }
-        if matches!(node.op, Op::Binary(BinaryOp::Mul)) {
-            if let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id) {
-                for &nid in &rep.replaced_nodes {
-                    claimed.insert(nid);
-                }
-                out.push(rep);
+        if matches!(node.op, Op::Binary(BinaryOp::Mul))
+            && let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id)
+        {
+            for &nid in &rep.replaced_nodes {
+                claimed.insert(nid);
             }
+            out.push(rep);
         }
     }
     out
@@ -227,10 +227,9 @@ fn try_recognize_rmsnorm(
     }
     let (mean_sq_val, eps_f64) = if let Some(c) = index.scalar_const(graph, add.operands[1]) {
         (add.operands[0], c.as_f64()?)
-    } else if let Some(c) = index.scalar_const(graph, add.operands[0]) {
-        (add.operands[1], c.as_f64()?)
     } else {
-        return None;
+        let c = index.scalar_const(graph, add.operands[0])?;
+        (add.operands[1], c.as_f64()?)
     };
     if !eps_f64.is_finite() || eps_f64 <= 0.0 {
         return None;
@@ -250,10 +249,9 @@ fn try_recognize_rmsnorm(
         Op::Binary(BinaryOp::Mul) => {
             if let Some(c) = index.scalar_const(graph, div_node.operands[1]).and_then(|c| c.as_f64()) {
                 (div_node.operands[0], Some(1.0 / c))
-            } else if let Some(c) = index.scalar_const(graph, div_node.operands[0]).and_then(|c| c.as_f64()) {
-                (div_node.operands[1], Some(1.0 / c))
             } else {
-                return None;
+                let c = index.scalar_const(graph, div_node.operands[0]).and_then(|c| c.as_f64())?;
+                (div_node.operands[1], Some(1.0 / c))
             }
         }
         _ => return None,
@@ -493,11 +491,11 @@ fn match_silu_operand(
         Op::Binary(BinaryOp::Mul) => {
             // `x * sigmoid(x)` or `sigmoid(x) * x`
             for (a, b) in [(node.operands[0], node.operands[1]), (node.operands[1], node.operands[0])] {
-                if let Some((sig_in, mut sig_nodes)) = match_sigmoid(graph, index, claimed, b) {
-                    if sig_in == a {
-                        sig_nodes.push(nid);
-                        return Some((a, sig_nodes));
-                    }
+                if let Some((sig_in, mut sig_nodes)) = match_sigmoid(graph, index, claimed, b)
+                    && sig_in == a
+                {
+                    sig_nodes.push(nid);
+                    return Some((a, sig_nodes));
                 }
             }
             None
@@ -505,11 +503,11 @@ fn match_silu_operand(
         Op::Binary(BinaryOp::Div) => {
             // `x / (1 + exp(-x))`
             let x = node.operands[0];
-            if let Some((denom_in, mut d_nodes)) = match_one_plus_exp_neg(graph, index, claimed, node.operands[1]) {
-                if denom_in == x {
-                    d_nodes.push(nid);
-                    return Some((x, d_nodes));
-                }
+            if let Some((denom_in, mut d_nodes)) = match_one_plus_exp_neg(graph, index, claimed, node.operands[1])
+                && denom_in == x
+            {
+                d_nodes.push(nid);
+                return Some((x, d_nodes));
             }
             None
         }
@@ -591,12 +589,13 @@ fn unwrap_f32_upcast(
     if graph.value_shape(v).dtype == target_dtype {
         return (v, None);
     }
-    if let Some((cid, _)) = index.producer_of(v) {
-        if !claimed.contains(&cid) && matches!(graph.node(cid).op, Op::Convert) {
-            let src = graph.node(cid).operands[0];
-            if graph.value_shape(src).dtype == target_dtype {
-                return (src, Some(cid));
-            }
+    if let Some((cid, _)) = index.producer_of(v)
+        && !claimed.contains(&cid)
+        && matches!(graph.node(cid).op, Op::Convert)
+    {
+        let src = graph.node(cid).operands[0];
+        if graph.value_shape(src).dtype == target_dtype {
+            return (src, Some(cid));
         }
     }
     (v, None)
@@ -719,24 +718,24 @@ fn single_weight_mul_user(
     let mut extra = Vec::new();
     let mut cur = other;
     for _ in 0..3 {
-        if let Some((pid, _)) = index.producer_of(cur) {
-            if !claimed.contains(&pid) {
-                match &graph.node(pid).op {
-                    Op::Broadcast { dims } if dims.as_slice() == [graph.value_shape(cur).rank() - 1] => {
+        if let Some((pid, _)) = index.producer_of(cur)
+            && !claimed.contains(&pid)
+        {
+            match &graph.node(pid).op {
+                Op::Broadcast { dims } if dims.as_slice() == [graph.value_shape(cur).rank() - 1] => {
+                    extra.push(pid);
+                    cur = graph.node(pid).operands[0];
+                    continue;
+                }
+                Op::Convert => {
+                    let src = graph.node(pid).operands[0];
+                    if graph.value_shape(src).dtype == io_dtype {
                         extra.push(pid);
-                        cur = graph.node(pid).operands[0];
+                        cur = src;
                         continue;
                     }
-                    Op::Convert => {
-                        let src = graph.node(pid).operands[0];
-                        if graph.value_shape(src).dtype == io_dtype {
-                            extra.push(pid);
-                            cur = src;
-                            continue;
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         break;

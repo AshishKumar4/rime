@@ -168,42 +168,43 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     }
     // Check `[R, H]` where `cols % H == 0` -> column-blocked side (e.g. per-stream `inv_rms`
     // produced by `rime.row_norm_fwd(epilogue="stats_only")`!).
-    if dims.len() == 2 && dims[0] == grid.rows && dims[1] > 1 && grid.cols.is_multiple_of(dims[1]) {
-        let span = grid.cols / dims[1];
-        if let Ok(span_u16) = u16::try_from(span) {
-            if span_u16 > 1 {
-                return Some((
-                    Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
-                    vec![grid.rows, dims[1]],
-                ));
-            }
-        }
+    if dims.len() == 2
+        && dims[0] == grid.rows
+        && dims[1] > 1
+        && grid.cols.is_multiple_of(dims[1])
+        && let Ok(span_u16) = u16::try_from(grid.cols / dims[1])
+        && span_u16 > 1
+    {
+        return Some((
+            Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
+            vec![grid.rows, dims[1]],
+        ));
     }
     // Same `[B, S, H]` with leading `row_dims`.
     if dims.len() == grid.row_dims.len() + 1
         && dims[..grid.row_dims.len()] == grid.row_dims[..]
         && dims[grid.row_dims.len()] > 1
         && grid.cols.is_multiple_of(dims[grid.row_dims.len()])
+        && let Ok(span_u16) = u16::try_from(grid.cols / dims[grid.row_dims.len()])
+        && span_u16 > 1
     {
         let streams = dims[grid.row_dims.len()];
-        let span = grid.cols / streams;
-        if let Ok(span_u16) = u16::try_from(span) {
-            if span_u16 > 1 {
-                return Some((
-                    Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
-                    vec![grid.rows, streams],
-                ));
-            }
-        }
+        return Some((
+            Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
+            vec![grid.rows, streams],
+        ));
     }
     // Periodic rows `[P, cols]` where `P > 1` and `rows % P == 0` (e.g. per-stream norm weights).
-    if dims.len() == 2 && dims[1] == grid.cols && dims[0] > 1 && grid.rows.is_multiple_of(dims[0]) {
-        if let Ok(period) = u16::try_from(dims[0]) {
-            return Some((
-                Index { group: false, row: Axis::Periodic(period), col: Axis::EACH },
-                vec![dims[0], grid.cols],
-            ));
-        }
+    if dims.len() == 2
+        && dims[1] == grid.cols
+        && dims[0] > 1
+        && grid.rows.is_multiple_of(dims[0])
+        && let Ok(period) = u16::try_from(dims[0])
+    {
+        return Some((
+            Index { group: false, row: Axis::Periodic(period), col: Axis::EACH },
+            vec![dims[0], grid.cols],
+        ));
     }
     // 1D row or col vector when unambiguous.
     if dims.len() == 1 {
