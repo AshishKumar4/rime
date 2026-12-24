@@ -281,7 +281,8 @@ const fn is_cheap(op: &Op) -> bool {
                 | Unary::RoundEven
                 | Unary::Sign
         ),
-        Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma => true,
+        // A pad picks an element or what it pads with, as a select does.
+        Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Pad { .. } => true,
         _ => false,
     }
 }
