@@ -7,7 +7,8 @@ Hopper's ping-pong GEMM (`gemm/persistent.rs`) has two consumer warpgroups take 
 walks every tile's `kt` steps as one ring (`Rings.walk`: its step `g` on slot `g % S`), and its tile `p` is warpgroup
 `p % 2`'s turn, whose slots fill on that warpgroup's own full barriers (`ring.rs`'s `Turns::select`: `and owner, p, 1;
 setp.eq; selp`). Both warpgroups free slots on the shared empty barriers. A consumer counts its turns `t = c, c + 2, …`
-(`%r_citer`), starts each at the slot of its first step, `kt * t % S` (`mul.lo; rem`), steps its slot as a ring's
+(`%r_citer`), starts each at the slot of its first step, `kt * t % S`, as `(t % S) * (kt % S) % S` in 32 bits
+(`turn_start`: `rem; rem; mul.lo; rem`, none of which wraps), steps its slot as a ring's
 (`add 1; setp.eq S; @wrap mov 0`), and keeps each slot's phase as its own bit of `%r_fpar_mask`: it waits at
 `(mask >> stage) & 1` and flips that bit (`xor mask, 1 << stage`) as it leaves the slot. `sync_check` checks each side
 is that template, and takes both to walk the same tiles in the same order, so the producer's tile `t` is a consumer's
@@ -153,6 +154,17 @@ theorem cmask_eq (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) :
 theorem shiftRight_and_one (m s : ℕ) : (m >>> s) &&& 1 = if m.testBit s then 1 else 0 := by
   rw [Nat.and_one_is_mod, Nat.shiftRight_eq_div_pow, Nat.testBit_eq_decide_div_mod_eq]
   rcases Nat.mod_two_eq_zero_or_one (m / 2 ^ s) with h | h <;> simp [h]
+
+/-- **A turn starts at the slot of its first step**: the template's `(t % S) * (kt % S) % S`, every value of which a
+32-bit register holds where `S ≤ 32`, is `kt * t % S` (the product `kt * t` itself does not fit 32 bits on a long
+launch). -/
+theorem turn_start (S kt t : ℕ) (hS0 : 0 < S) (hS : S ≤ 32) :
+    t % S * (kt % S) % S = kt * t % S ∧ t % S * (kt % S) < 2 ^ 32 := by
+  refine ⟨by rw [Nat.mul_comm kt t, Nat.mul_mod t kt S], ?_⟩
+  have h1 := Nat.mod_lt t hS0
+  have h2 := Nat.mod_lt kt hS0
+  have : t % S * (kt % S) ≤ 32 * 32 := Nat.mul_le_mul (by omega) (by omega)
+  omega
 
 /-- A turn's slot counter, started at the slot of the turn's first step `a` and stepped `j` times, is at slot
 `(a + j) % S`. -/

@@ -1316,7 +1316,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_M", "%r_N", "%r_K", "%r_ldo", "%r_tm", "%r_tn", "%r_kt", "%r_total_tiles",
                 "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_cy", "%r_smem",
                 "%r_full_bars", "%r_empty_bars", "%r_full_bars1", "%r_fb_sel", "%r_stage",
-                "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_total_k",
+                "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_total_k",
                 "%r_piter",
                 "%r_citer", "%r_owner", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar", "%r_sbase", "%r_bbase",

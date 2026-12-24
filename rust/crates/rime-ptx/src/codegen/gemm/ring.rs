@@ -216,7 +216,8 @@ pub(crate) struct WsRing<'a> {
 /// fill on that warpgroup's full barriers, `full[t % 2]`, selected into the ring's `full` register as the turn starts
 /// ([`Turns::select`]). Both share the empty barriers. A consumer keeps each slot's phase apart, as bit `s` of
 /// `%r_fpar_mask` (started at zero before its tiles, [`Turns::start`]; a 32-bit mask, so 32 slots at most), and starts
-/// a turn's walk at the slot of its first step, `t * %r_kt % stages`.
+/// a turn's walk at the slot of its first step, `t * %r_kt % stages`, which it takes as `(t % stages) * (%r_kt %
+/// stages) % stages`: the product of the counts themselves outgrows 32 bits on a long enough launch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Turns<'a> {
     pub counter: &'a str,
@@ -292,7 +293,9 @@ impl WsRing<'_> {
     fn consume_head(&self, body: &mut Vec<String>) {
         if let Some(turns) = &self.turns {
             turns.select(body, self.full);
-            body.push(format!("mul.lo.u32 %r_stage, {}, %r_kt;", turns.counter));
+            body.push(format!("rem.u32 %r_stage, {}, {};", turns.counter, self.stages));
+            body.push(format!("rem.u32 %r_tkt, %r_kt, {};", self.stages));
+            body.push("mul.lo.u32 %r_stage, %r_stage, %r_tkt;".into());
             body.push(format!("rem.u32 %r_stage, %r_stage, {};", self.stages));
         }
         body.push("mov.u32 %r_kidx, 0;".into());

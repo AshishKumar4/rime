@@ -104,9 +104,10 @@ pub(crate) enum Ring {
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 20] = [
-    "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_kidx", "%r_pk", "%r_boff", "%r_fbar",
-    "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%p_kdone", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_t0",
+const RING_REGISTERS: [&str; 21] = [
+    "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
+    "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%p_kdone", "%p_wait", "%p_wrap", "%p_pref",
+    "%p_owner", "%p_t0",
 ];
 
 /// A ring's counters: the slot each side is at and its phase, or each slot's (a consumer taking turns).
@@ -377,7 +378,9 @@ fn ws_side(side: &WsSide) -> Template {
             if let Some(turns) = turns {
                 lines.extend(turn_select(turns, full));
                 lines.extend([
-                    format!("mul.lo.u32 %r_stage, {}, %r_kt;", turns.counter),
+                    format!("rem.u32 %r_stage, {}, {stages};", turns.counter),
+                    format!("rem.u32 %r_tkt, %r_kt, {stages};"),
+                    "mul.lo.u32 %r_stage, %r_stage, %r_tkt;".into(),
                     format!("rem.u32 %r_stage, %r_stage, {stages};"),
                 ]);
             }
@@ -949,7 +952,8 @@ mod tests {
     }
 
     /// A side taking turns off its template is refused: a consumer whose phases restart each tile or never start, that
-    /// waits at one phase for every slot, starts each turn at slot 0, takes the other warpgroup's barriers or flips
+    /// waits at one phase for every slot, starts each turn at slot 0 or at the slot of the counts' 32-bit product
+    /// (which wraps on a long launch), takes the other warpgroup's barriers or flips
     /// the phase of a slot it is not leaving, a stage that moves its turn, a producer filling one warpgroup's barriers
     /// for every turn, and a consumer of more slots than its mask has bits.
     #[test]
@@ -957,11 +961,20 @@ mod tests {
         let (plain, rings) = turns(3);
         let start = "mov.u32 %r_fpar_mask, 0;";
         let restarted = edited(&without_nth(&plain, start, 0), "L_C_TILE:", &[start], true);
-        let cases: [(&str, Vec<PtxStmt>); 8] = [
+        let cases: [(&str, Vec<PtxStmt>); 9] = [
             ("phases restarted each tile", restarted),
             ("phases never started", without_nth(&plain, start, 0)),
             ("one phase for every slot", without_nth(&plain, "shr.u32 %r_par, %r_fpar_mask, %r_stage;", 0)),
-            ("each turn at slot 0", edited(&plain, "mul.lo.u32 %r_stage, %r_citer, %r_kt;", &["mov.u32 %r_stage, 0;"], false)),
+            ("each turn at slot 0", edited(&plain, "rem.u32 %r_stage, %r_citer, 3;", &["mov.u32 %r_stage, 0;"], false)),
+            (
+                "a turn's slot from the counts' 32-bit product",
+                edited(
+                    &without_nth(&without_nth(&plain, "rem.u32 %r_tkt, %r_kt, 3;", 0), "rem.u32 %r_stage, %r_citer, 3;", 0),
+                    "mul.lo.u32 %r_stage, %r_stage, %r_tkt;",
+                    &["mul.lo.u32 %r_stage, %r_citer, %r_kt;"],
+                    false,
+                ),
+            ),
             (
                 "the other warpgroup's barriers",
                 edited(&plain, "selp.u32 %r_fb_sel, %r_bars1, %r_bars, %p_owner;", &["selp.u32 %r_fb_sel, %r_bars, %r_bars1, %p_owner;"], false),
