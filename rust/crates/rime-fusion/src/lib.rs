@@ -100,22 +100,33 @@ where
     // Track already-accepted contracted regions so every subsequent candidate is checked for
     // acyclicity on the graph WITH all earlier replacements contracted (prevents mutual cycles
     // such as `A + transpose(B)` & `B + transpose(A)`).
-    let contracted_state: RefCell<(Vec<Vec<NodeId>>, HashMap<NodeId, usize>)> =
-        RefCell::new((Vec::new(), HashMap::new()));
+    struct ContractedGraph {
+        regions: Vec<Vec<NodeId>>,
+        node_to_rep: HashMap<NodeId, usize>,
+    }
+    let contracted = RefCell::new(ContractedGraph {
+        regions: Vec::new(),
+        node_to_rep: HashMap::new(),
+    });
     let safe_admit = |rep: &Replacement| -> bool {
-        let mut state = contracted_state.borrow_mut();
-        let (ref mut accepted_regions, ref mut node_to_rep) = *state;
-        if !validate_replacement_graph_safety(graph, &index, accepted_regions, node_to_rep, rep) {
+        let mut state = contracted.borrow_mut();
+        if !validate_replacement_graph_safety(
+            graph,
+            &index,
+            &state.regions,
+            &state.node_to_rep,
+            rep,
+        ) {
             return false;
         }
         if !admit(rep) {
             return false;
         }
-        let idx = accepted_regions.len();
+        let idx = state.regions.len();
         for &nid in &rep.replaced_nodes {
-            node_to_rep.insert(nid, idx);
+            state.node_to_rep.insert(nid, idx);
         }
-        accepted_regions.push(rep.replaced_nodes.clone());
+        state.regions.push(rep.replaced_nodes.clone());
         true
     };
     let mut replacements: Vec<Replacement> = Vec::new();

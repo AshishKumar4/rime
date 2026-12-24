@@ -1348,8 +1348,9 @@ fn try_recognize_attention(
     }
 
     // Match optional causal / sliding-window mask `Select(pred, unmasked_scores, -inf)`.
+    let score_axes = ScoreAxes { q_axis: rank - 2, k_axis: rank - 1, dims: score_dims };
     let (unmasked_val, mask, mask_select_node, aux_mask_nodes) =
-        match_attention_mask(graph, index, claimed, scores_val, rank - 2, rank - 1, score_dims);
+        match_attention_mask(graph, index, claimed, scores_val, score_axes);
 
     // Match optional softcap `cap * tanh(pre_cap / cap)` (or `cap * tanh(pre_cap * (1/cap))`).
     let (pre_cap_val, softcap_val, softcap_nodes) =
@@ -1675,14 +1676,19 @@ fn trace_axis_iota(
     None
 }
 
+#[derive(Clone, Copy)]
+struct ScoreAxes<'a> {
+    q_axis: usize,
+    k_axis: usize,
+    dims: &'a [u64],
+}
+
 fn match_causal_cmp(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     pred: ValueId,
-    q_axis: usize,
-    k_axis: usize,
-    score_dims: &[u64],
+    axes: ScoreAxes<'_>,
     negated: bool,
 ) -> Option<Vec<NodeId>> {
     let (nid, _) = index.producer_of(pred)?;
@@ -1691,16 +1697,7 @@ fn match_causal_cmp(
     }
     let node = graph.node(nid);
     if let Op::Unary(UnaryOp::Not) = &node.op {
-        let mut ns = match_causal_cmp(
-            graph,
-            index,
-            claimed,
-            node.operands[0],
-            q_axis,
-            k_axis,
-            score_dims,
-            !negated,
-        )?;
+        let mut ns = match_causal_cmp(graph, index, claimed, node.operands[0], axes, !negated)?;
         ns.push(nid);
         return Some(ns);
     }
@@ -1725,8 +1722,8 @@ fn match_causal_cmp(
         CompareOp::Le => (rhs, lhs),
         _ => return None,
     };
-    let mut ns = trace_axis_iota(graph, index, claimed, q_cand, q_axis, score_dims, false)?;
-    ns.extend(trace_axis_iota(graph, index, claimed, k_cand, k_axis, score_dims, false)?);
+    let mut ns = trace_axis_iota(graph, index, claimed, q_cand, axes.q_axis, axes.dims, false)?;
+    ns.extend(trace_axis_iota(graph, index, claimed, k_cand, axes.k_axis, axes.dims, false)?);
     ns.push(nid);
     Some(ns)
 }
@@ -1736,9 +1733,7 @@ fn match_window_cmp(
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     pred: ValueId,
-    q_axis: usize,
-    k_axis: usize,
-    score_dims: &[u64],
+    axes: ScoreAxes<'_>,
 ) -> Option<(u32, Vec<NodeId>)> {
     let (nid, _) = index.producer_of(pred)?;
     if claimed.contains(&nid) {
@@ -1756,8 +1751,8 @@ fn match_window_cmp(
             return None;
         }
         let sn = graph.node(sub_id);
-        let mut ns = trace_axis_iota(graph, index, claimed, sn.operands[0], q_axis, score_dims, true)?;
-        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[1], k_axis, score_dims, true)?);
+        let mut ns = trace_axis_iota(graph, index, claimed, sn.operands[0], axes.q_axis, axes.dims, true)?;
+        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[1], axes.k_axis, axes.dims, true)?);
         let raw = index.scalar_const(graph, bound_v)?.as_f64()?;
         if !raw.is_finite() || raw.fract() != 0.0 || raw < 0.0 {
             return None;
@@ -1774,13 +1769,13 @@ fn match_window_cmp(
 
     // Form 2: `k > (q - W)` or `k >= (q - (W - 1))` (requires non-wrapping signed/exact subtraction!)
     let try_k_vs_q_sub = |k_v: ValueId, q_sub_v: ValueId, strict: bool| -> Option<(u32, Vec<NodeId>)> {
-        let mut ns = trace_axis_iota(graph, index, claimed, k_v, k_axis, score_dims, true)?;
+        let mut ns = trace_axis_iota(graph, index, claimed, k_v, axes.k_axis, axes.dims, true)?;
         let (sub_id, _) = index.producer_of(q_sub_v)?;
         if claimed.contains(&sub_id) || !matches!(graph.node(sub_id).op, Op::Binary(BinaryOp::Sub)) {
             return None;
         }
         let sn = graph.node(sub_id);
-        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[0], q_axis, score_dims, true)?);
+        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[0], axes.q_axis, axes.dims, true)?);
         let raw = index.scalar_const(graph, sn.operands[1])?.as_f64()?;
         if !raw.is_finite() || raw.fract() != 0.0 || raw < 0.0 {
             return None;
@@ -1809,9 +1804,7 @@ fn match_attention_mask(
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     scores_val: ValueId,
-    q_axis: usize,
-    k_axis: usize,
-    score_dims: &[u64],
+    axes: ScoreAxes<'_>,
 ) -> (ValueId, AttentionMask, Option<NodeId>, Vec<NodeId>) {
     let Some((sel_id, _)) = index.producer_of(scores_val) else {
         return (scores_val, AttentionMask::Full, None, Vec::new());
@@ -1839,9 +1832,9 @@ fn match_attention_mask(
         let pairs = [(an.operands[0], an.operands[1]), (an.operands[1], an.operands[0])];
         for (c_op, w_op) in pairs {
             if let Some(mut c_nodes) =
-                match_causal_cmp(graph, index, claimed, c_op, q_axis, k_axis, score_dims, false)
+                match_causal_cmp(graph, index, claimed, c_op, axes, false)
                 && let Some((w, w_nodes)) =
-                    match_window_cmp(graph, index, claimed, w_op, q_axis, k_axis, score_dims)
+                    match_window_cmp(graph, index, claimed, w_op, axes)
             {
                 c_nodes.extend(w_nodes);
                 c_nodes.push(and_id);
@@ -1850,9 +1843,7 @@ fn match_attention_mask(
         }
     }
 
-    if let Some(c_nodes) =
-        match_causal_cmp(graph, index, claimed, pred, q_axis, k_axis, score_dims, negated)
-    {
+    if let Some(c_nodes) = match_causal_cmp(graph, index, claimed, pred, axes, negated) {
         return (inner, AttentionMask::Causal, Some(sel_id), c_nodes);
     }
 
