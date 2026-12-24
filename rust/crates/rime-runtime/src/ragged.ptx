@@ -1,6 +1,6 @@
 // A ragged all-to-all's sending, one block of threads for each of a rank's updates: the rows the update names of the
 // rank's operand are written into the received buffer of the rank it is for, where it says, through that rank's
-// pointer (`Step::ragged_all_to_all`).
+// pointer (`Step::ragged_all_to_all`), between two of `rime_ragged_barrier`.
 .version 8.0
 .target sm_80
 .address_size 64
@@ -191,5 +191,65 @@ BYTE:
     bra BYTE;
 
 DONE:
+    // What it wrote into the others' memory is there before what this device does next says so.
+    fence.acq_rel.sys;
+    ret;
+}
+
+// The ranks of a group come to it together, as their devices run it: none goes on before all have come. `table` is the
+// ragged all-to-all's: after each rank's received buffer, `ranks` words, the address of each rank's count of the
+// others, then this rank's own count of each, which the others write, and last how many times it came. Each time it
+// comes it counts once more, and tells each rank so in its place of the counts, then waits for all to say as many.
+// What a device did before it is seen by the others once they go on, and the counts only grow, so a rank that comes
+// again before a slower one went on is no harm, nor are the turns of a loop or the runs of a graph.
+.visible .entry rime_ragged_barrier(
+    .param .u64 table,
+    .param .u32 ranks,
+    .param .u32 own
+)
+{
+    .reg .pred %p;
+    .reg .b32 %ranks, %own, %k;
+    .reg .b64 %table, %count, %turn, %at, %place, %got, %t;
+
+    ld.param.u64 %table, [table];
+    cvta.to.global.u64 %table, %table;
+    ld.param.u32 %ranks, [ranks];
+    ld.param.u32 %own, [own];
+    mul.wide.u32 %t, %ranks, 24;
+    add.u64 %count, %table, %t;
+    ld.global.u64 %turn, [%count];
+    add.u64 %turn, %turn, 1;
+    st.global.u64 [%count], %turn;
+    fence.sc.sys;
+
+    mov.u32 %k, 0;
+TELL:
+    mul.wide.u32 %t, %ranks, 8;
+    add.u64 %at, %table, %t;
+    mul.wide.u32 %t, %k, 8;
+    add.u64 %at, %at, %t;
+    ld.global.u64 %place, [%at];
+    cvta.to.global.u64 %place, %place;
+    mul.wide.u32 %t, %own, 8;
+    add.u64 %place, %place, %t;
+    st.release.sys.global.u64 [%place], %turn;
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %ranks;
+    @%p bra TELL;
+
+    mov.u32 %k, 0;
+HEAR:
+    mul.wide.u32 %t, %ranks, 16;
+    add.u64 %at, %table, %t;
+    mul.wide.u32 %t, %k, 8;
+    add.u64 %at, %at, %t;
+WAIT:
+    ld.acquire.sys.global.u64 %got, [%at];
+    setp.lt.u64 %p, %got, %turn;
+    @%p bra WAIT;
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %ranks;
+    @%p bra HEAR;
     ret;
 }

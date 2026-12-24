@@ -96,8 +96,9 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
     let size = |d: usize, i: usize| ((d + i) % 3) as i32;
     let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
-    let kinds = [(16_usize, 4, true), (12, 2, false), (5, 8, true)];
-    for (row_bytes, index_bytes, signed) in kinds {
+    // Once, and in a loop of three turns run twice, where its devices meet each turn of each run.
+    let kinds = [(16_usize, 4, true, None), (12, 2, false, None), (5, 8, true, Some(3))];
+    for (row_bytes, index_bytes, signed, turns) in kinds {
         let index = rime_runtime::Index { bytes: index_bytes, signed };
         let byte = |d: usize, at: usize| (d * 64 + at % 61) as u8;
         let mut want = vec![vec![0xee_u8; landing * row_bytes]; ranks];
@@ -136,12 +137,17 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
                 result: step.tensor(&result),
                 row_bytes: row_bytes as u64,
             };
-            step.ragged_all_to_all(among.as_ref(), ragged).unwrap();
+            match turns {
+                None => step.ragged_all_to_all(among.as_ref(), ragged).unwrap(),
+                Some(turns) => step.repeat(turns, |step| step.ragged_all_to_all(among.as_ref(), ragged)).unwrap(),
+            }
             let mut graph = rank.compile(step).unwrap();
-            rank.replay(&mut graph);
+            for _ in 0..turns.map_or(1, |_| 2) {
+                rank.replay(&mut graph);
+            }
             result.to_host::<u8>(&mut rank.stream).unwrap()
         });
-        assert_eq!(found, want, "rows of {row_bytes} bytes among {ranks} ranks");
+        assert_eq!(found, want, "rows of {row_bytes} bytes among {ranks} ranks, in {turns:?} turns");
     }
 }
 

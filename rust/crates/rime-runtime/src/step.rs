@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rime_graph::{Access, AccessKind, Kind, Reduction};
+use rime_graph::{Access, AccessKind, Kind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -552,6 +552,24 @@ impl Step {
     }
 
     /// Adds a collective, which also waits for the operations before it that have the accesses `after`.
+    /// What every collective writes, to keep them in order: devices that wait in each for the others must all come to
+    /// them in one order.
+    fn network(&mut self) -> usize {
+        match self.network {
+            Some(network) => network,
+            None => {
+                self.slots.push(Slot {
+                    bytes: 0,
+                    least: 0,
+                    tensor: None,
+                    argument: None,
+                    frame: self.id(),
+                });
+                *self.network.insert(self.slots.len() - 1)
+            }
+        }
+    }
+
     fn exchange(
         &mut self,
         among: &Communicator,
@@ -599,20 +617,7 @@ impl Step {
                 shape: contracts[0],
             });
         }
-        let network = match self.network {
-            Some(network) => network,
-            None => {
-                self.slots.push(Slot {
-                    bytes: 0,
-                    least: 0,
-                    tensor: None,
-                    argument: None,
-                    frame: self.id(),
-                });
-                *self.network.insert(self.slots.len() - 1)
-            }
-        };
-        accesses.push(write(network));
+        accesses.push(write(self.network()));
         accesses.extend(after);
         let among = among.clone();
         self.push(
@@ -635,9 +640,10 @@ impl Step {
     ///
     /// Each rank's device writes the rows into the memory of the others', which it must reach, as GPUs of one machine
     /// on NVLink or PCI Express do: [`Gpu::compile_among`](crate::Gpu::compile_among) finds where each rank's is, and is
-    /// refused where a device cannot reach another's. Collectives among the ranks before and after the writes keep a
-    /// rank's result from being written before it is ready, and from being read before all have written it. All ranks
-    /// must run it, on tensors of the same sizes, none of which is an argument.
+    /// refused where a device cannot reach another's. The ranks' devices wait for each other before and after the
+    /// writes, through counts in each other's memory and with no host or NCCL, which keeps a rank's result from being
+    /// written before it is ready, and from being read before all have written it, in a loop too. All ranks must run
+    /// it, on tensors of the same sizes, none of which is an argument.
     pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
         let Ragged { operand, output, offsets, indices, result, row_bytes } = ragged;
         let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
@@ -674,19 +680,11 @@ impl Step {
         if slots[1] != received {
             self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
         }
-        // A word of each rank, which the collectives around the writes add up: what they move is the order they keep.
-        let token = match among {
-            Some(among) => {
-                let token = self.workspace(BufferDType::U32, &[1])?;
-                self.zero(token)?;
-                let sum = Kind::AllReduce(Reduction::Sum);
-                self.exchange(among, sum, Vec::new(), &[(token, token)], vec![read(received)])?;
-                Some((among, token))
-            }
-            None => None,
-        };
         let mut accesses = vec![read(slots[0]), read(slots[2]), read(slots[3]), read(slots[4]), update(received)];
-        accesses.extend(token.map(|(_, token)| read(token.slot)));
+        // Its devices wait for each other, as in a collective, so it comes in their order.
+        if among.is_some() {
+            accesses.push(write(self.network()));
+        }
         self.push(accesses, Action::Ragged {
             operand: slots[0],
             offsets: [slots[2], slots[3], slots[4]],
@@ -698,11 +696,6 @@ impl Step {
             received,
             among: among.cloned(),
         });
-        // What reads the result waits for the others to have written it.
-        if let Some((among, token)) = token {
-            let sum = Kind::AllReduce(Reduction::Sum);
-            self.exchange(among, sum, Vec::new(), &[(token, token)], vec![update(received)])?;
-        }
         Ok(())
     }
 
