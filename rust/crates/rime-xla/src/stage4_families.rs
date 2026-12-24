@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
-    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
+    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts, products_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -1643,12 +1643,13 @@ fn build_family_plan(
                         "Attention backward does not support uses_cta_group_2".into(),
                     ));
                 }
+                // The device as the products in the call's type take it (`products_facts`).
                 let facts = match device_facts(
                     target_sm,
                     req.target.smem_per_block_optin,
                     req.target.sm_count,
                 ) {
-                    Ok(f) => f,
+                    Ok(f) => products_facts(f, dtype),
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let is_blackwell_dc =
@@ -3033,6 +3034,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(highest_compiled.launches.len(), 1);
+        // fp32 on Hopper and Blackwell multiplies TF32 on `mma.sync`, its tiles loaded by TMA (`products_facts`), at either
+        // precision.
+        for (device, precision) in [(h100, "default"), (h100, "highest"), (b300, "default"), (b300, "highest")] {
+            let req = RegionPlanRequest {
+                target: device,
+                operands: f32_ops(false),
+                attrs: [a100_req.attrs.clone(), vec![("precision".into(), AttrValue::Str(precision.into()))]].concat(),
+                ..a100_req.clone()
+            };
+            let plan = match plan_region(&req).unwrap() {
+                PlanOutcome::Accepted(plan) => plan,
+                PlanOutcome::Declined(reason) => panic!("fp32 attention ({precision}) on sm_{}{} declined: {reason}", device.sm_major, device.sm_minor),
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: device,
+                operands: f32_ops(true),
+                results: gqa_rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(compiled.launches[0].tma_descriptors.len(), 3);
+        }
 
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
         //    instead of failing on default 2-stage 64x64 SMEM.

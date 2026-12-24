@@ -1535,8 +1535,8 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
     let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     if is_blackwell_dc {
-        // `kind::tf32` reads its operands MN-major only swizzled 128 bytes in pieces of 32 (PTX ISA 9.7.18.10, CUTLASS's
-        // `MmaTF32Op`), which no stage here takes, and `P · V` reads the values MN-major.
+        // `kind::tf32` reads MN-major operands, as `P · V` the values, only swizzled 128 bytes in atoms of 32, which no stage
+        // here takes: TF32 multiplies on `mma.sync` (`attention::products_family`).
         if dtype.is_block_scaled_fp4() || matches!(dtype, MmaDType::Tf32) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }

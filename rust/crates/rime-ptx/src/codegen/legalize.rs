@@ -21,6 +21,8 @@ use crate::codegen::ir::MmaDType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvidiaTargetFacts {
     pub target_sm: TargetSm,
+    /// The family whose products a kernel issues: the target's own (`for_sm`), or one it also runs
+    /// (`family_runs_on`), as attention multiplies TF32 with `mma.sync` (`attention::products_facts`).
     pub family: NvidiaIsaFamily,
     pub max_smem_bytes: u32,
     pub max_tmem_columns: u32,
@@ -143,6 +145,8 @@ pub enum IsaLegalityError {
     /// The `rime-facts` catalog does not describe this target completely.
     CatalogFactUnavailable,
     RequiresArchAcceleratedTarget,
+    /// The facts' family issues products the target does not run (`family_runs_on`).
+    FamilyUnsupportedOnTarget,
     UnsupportedDTypeForTarget,
     TmaUnsupportedOnTarget,
     CtaGroup2UnsupportedOnTarget,
@@ -160,6 +164,22 @@ pub enum IsaLegalityError {
     TileAlignmentInvalid { tile_m: u32, tile_n: u32, tile_k: u32 },
     StagesZero,
     ArithmeticOverflow,
+}
+
+/// Whether a kernel whose products are `family`'s runs on a target of the `native` family: `mma.sync` with `cp.async` on
+/// every one, with TMA on Hopper's and every one after; `wgmma` and `tcgen05` on their own.
+pub const fn family_runs_on(family: NvidiaIsaFamily, native: NvidiaIsaFamily) -> bool {
+    match family {
+        NvidiaIsaFamily::AmpereAdaMmaSync => true,
+        NvidiaIsaFamily::BlackwellConsumerMmaTma => !matches!(native, NvidiaIsaFamily::AmpereAdaMmaSync),
+        NvidiaIsaFamily::HopperWgmmaTma => matches!(native, NvidiaIsaFamily::HopperWgmmaTma),
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => matches!(native, NvidiaIsaFamily::BlackwellTcgen05Tmem),
+    }
+}
+
+/// `family`, where a target of the `native` family runs its products (`family_runs_on`).
+const fn family_on(family: NvidiaIsaFamily, native: NvidiaIsaFamily) -> Result<NvidiaIsaFamily, IsaLegalityError> {
+    if family_runs_on(family, native) { Ok(family) } else { Err(IsaLegalityError::FamilyUnsupportedOnTarget) }
 }
 
 /// Maps an explicit `TargetSm` to its exact `NvidiaIsaFamily` without promoting generic `sm_90`
@@ -405,7 +425,8 @@ pub fn legalize_nvidia_request_with_facts(
     req: IsaRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<LegalizedIsaPlan, IsaLegalityError> {
-    let family = isa_family_for(req.target_sm)?;
+    // The products are the facts' family's (`NvidiaTargetFacts::family`), which the target must run.
+    let family = family_on(facts.family, isa_family_for(req.target_sm)?)?;
     let (max_smem, max_tmem) = legalize_threads_and_mem(req, family, facts)?;
     legalize_features_and_cluster(req, family, facts)?;
     legalize_mma_tiles(req, family)?;
@@ -709,7 +730,13 @@ mod kani_proofs {
         };
         let facts = NvidiaTargetFacts {
             target_sm,
-            family: isa_family_for(target_sm).unwrap_or(NvidiaIsaFamily::AmpereAdaMmaSync),
+            // Any family: the legalizer takes only one the target runs.
+            family: match kani::any::<u8>() % 4 {
+                0 => NvidiaIsaFamily::AmpereAdaMmaSync,
+                1 => NvidiaIsaFamily::HopperWgmmaTma,
+                2 => NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                _ => NvidiaIsaFamily::BlackwellConsumerMmaTma,
+            },
             max_smem_bytes: kani::any(),
             max_tmem_columns: kani::any(),
             max_threads_per_block: kani::any(),
@@ -737,6 +764,8 @@ mod kani_proofs {
                 target_sm,
                 TargetSm::Sm90 | TargetSm::Sm100 | TargetSm::Sm103 | TargetSm::Sm120 | TargetSm::TpuV6e
             ));
+            assert_eq!(plan.family, facts.family);
+            assert!(family_runs_on(plan.family, isa_family_for(target_sm).unwrap()));
             // SMEM and TMEM budgets always respected.
             assert!(req.smem_bytes <= plan.max_smem_bytes);
             assert!(req.tmem_columns <= plan.max_tmem_columns);
