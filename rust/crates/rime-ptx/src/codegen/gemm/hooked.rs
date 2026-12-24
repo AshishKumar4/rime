@@ -294,8 +294,12 @@ impl<'a> Hooks<'a> {
             _ => false,
         };
         let programs = self.epilogue.into_iter().chain([self.a, self.b].into_iter().flatten().map(|read| read.program));
+        // A row statistic summed over runs of its columns (`hooks::Output::summed`) is stored by no GEMM kernel yet.
         for program in programs {
-            if (program.reads_group() && !grouped) || (program.makes_fp8() && !facts.supports_fp8) {
+            if (program.reads_group() && !grouped)
+                || (program.makes_fp8() && !facts.supports_fp8)
+                || program.sums_rows()
+            {
                 return Err(GemmPlanError::ProgramUnfit);
             }
         }
