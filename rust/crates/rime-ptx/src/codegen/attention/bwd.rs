@@ -1866,12 +1866,76 @@ fn emit_two_row_fragment_store_smem(
 /// Shared 2-row backward softmax + softcap derivative + mask + `P`/`dS` SMEM staging for Hopper
 /// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout). A warp holds the scores
 /// of its column group's part of the keys (`grid`, parts of the tile's keys alike), from `%r_kv_w` on.
+/// What a walk of a backward's query tiles makes: every gradient at once, or, where its accumulators pass a thread's
+/// registers (`two_passes`), the values' gradient in one walk and the keys' and queries' in another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    Whole,
+    Values,
+    Keys,
+}
+
+impl Pass {
+    /// Whether the walk makes `dV`, of the probabilities `P`.
+    const fn values(self) -> bool {
+        !matches!(self, Pass::Keys)
+    }
+
+    /// Whether the walk makes `dS`, and of it `dK`, `dQ` and the bias's gradient.
+    const fn keys(self) -> bool {
+        !matches!(self, Pass::Values)
+    }
+}
+
+/// The walks of a Hopper backward's query tiles: two where its heads are wider than 128, whose two warpgroups' columns of
+/// both gradients' accumulators beside a step's products pass a thread's 255 registers (64 rows of `dK` and `dV`, half
+/// their columns, take 128); every gradient in one walk otherwise, and in any call that makes no keys' gradient.
+pub(super) fn hopper_passes(spec: &AttentionCodegenSpec) -> &'static [Pass] {
+    if !spec.surface.dq_only && !spec.surface.delta && (spec.head_dim > 128 || spec.value_dim > 128) {
+        &[Pass::Values, Pass::Keys]
+    } else {
+        &[Pass::Whole]
+    }
+}
+
+/// Renames every label `body` defines, and each branch to it there, with `suffix`: a loop emitted twice in one kernel.
+fn relabel(body: &mut [String], suffix: &str) {
+    let labels: std::collections::BTreeSet<String> = body
+        .iter()
+        .filter_map(|line| line.strip_suffix(':'))
+        .filter(|label| label.starts_with("L_") && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(str::to_owned)
+        .collect();
+    for line in body.iter_mut() {
+        let mut out = String::with_capacity(line.len() + 8);
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| {
+            out.push_str(word);
+            if labels.contains(word.as_str()) {
+                out.push_str(suffix);
+            }
+            word.clear();
+        };
+        for c in line.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                word.push(c);
+            } else {
+                flush(&mut word, &mut out);
+                out.push(c);
+            }
+        }
+        flush(&mut word, &mut out);
+        *line = out;
+    }
+}
+
 fn emit_two_row_bwd_p_and_ds_stage(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     uses_tma: bool,
     p_swizzle: SwizzleMode,
     grid: WarpGrid,
+    pass: Pass,
 ) {
     let part = spec.block_kv / grid.cols;
     let s_groups = part / 8;
@@ -1891,7 +1955,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
     }
     // A column's eight lanes share `%r_col_lane`, which the first four lead; a row's four lanes share a group, which
     // its first leads.
-    let (columns, rows) = (surface::bias_sums_columns(spec), surface::bias_sums_rows(spec));
+    let (columns, rows) = (surface::bias_sums_columns(spec) && pass.keys(), surface::bias_sums_rows(spec) && pass.keys());
     if columns {
         body.push("setp.lt.u32 %p_lead, %r_lane, 4;".into());
     }
@@ -1940,7 +2004,18 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 if spec.surface.dropout.is_some() {
                     surface::emit_drop(body, spec, slot, "%r_kv_tok");
                     // Rounded on its own (`.rn`, which no fused add takes in): the very `z dP` a delta sums into `D`.
-                    body.push(format!("mul.rn.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
+                    if pass.keys() {
+                        body.push(format!("mul.rn.f32 %f_dp{idx}, %f_dp{idx}, %f_drop;"));
+                    }
+                }
+                // A walk of the values' gradient alone takes the probabilities it keeps, and no `dP`.
+                if !pass.keys() {
+                    if spec.surface.dropout.is_some() {
+                        body.push(format!("mul.f32 %f_s{idx}, %f_p_val, %f_drop;"));
+                    } else {
+                        body.push(format!("mov.f32 %f_s{idx}, %f_p_val;"));
+                    }
+                    continue;
                 }
                 // A delta call sums `P z dP` of the row, with the very `z dP` its backward subtracts `D` from.
                 if spec.surface.delta {
@@ -2012,8 +2087,8 @@ fn emit_two_row_bwd_p_and_ds_stage(
         emit_turn_end(body, spec, "", 0, "TD");
         return;
     }
-    // `P` is read only by the gradient of the values.
-    if !spec.surface.dq_only {
+    // `P` is read only by the gradient of the values, `dS` by the keys' and the queries'.
+    if !spec.surface.dq_only && pass.values() {
         emit_two_row_fragment_store_smem(
             body,
             spec.dtype,
@@ -2026,17 +2101,19 @@ fn emit_two_row_bwd_p_and_ds_stage(
             "%f_s",
         );
     }
-    emit_two_row_fragment_store_smem(
-        body,
-        spec.dtype,
-        uses_tma,
-        p_swizzle,
-        spec.block_q,
-        spec.block_kv,
-        (grid, part),
-        "%r_ds_addr",
-        "%f_dp",
-    );
+    if pass.keys() {
+        emit_two_row_fragment_store_smem(
+            body,
+            spec.dtype,
+            uses_tma,
+            p_swizzle,
+            spec.block_q,
+            spec.block_kv,
+            (grid, part),
+            "%r_ds_addr",
+            "%f_dp",
+        );
+    }
     if uses_tma {
         body.push("fence.proxy.async.shared::cta;".into());
     }
@@ -2158,7 +2235,7 @@ fn emit_two_row_gradient_writes(
         });
     }
     // `dK` turned back by its rotations: its rows, a thread each, once the CTA's writes of them are done.
-    if let Some(back) = spec.surface.rope_pullback.filter(|back| back.key) {
+    if let Some(back) = spec.surface.rope_pullback.filter(|back| back.key && !dk.is_empty()) {
         body.extend([
             "bar.sync 0;".into(),
             format!("setp.lt.u32 %p_tk_row, %r_tid, {};", spec.block_kv),
@@ -2247,8 +2324,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
 
     let kv_bar_off = 0u32;
     let q_bars_off = 64u32;
-    // 8 bytes a warp for the spans' reach.
+    // 8 bytes a warp for the spans' reach, then the barriers of a second walk's ring (`hopper_passes`).
     let slots_off = q_bars_off + 8 * spec.stages;
+    let keys_bars_off = slots_off + 8 * (threads / 32);
     let k_off = 1024u32;
     let v_off = k_off + align_up(raw_k_tile, 1024);
     let q_off = v_off + align_up(raw_v_tile, 1024);
@@ -2320,25 +2398,25 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {kv_bar_off}], 1;"),
     ]);
-    for stage in 0..spec.stages {
-        let bar = q_bars_off + stage * 8;
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
+    let passes = hopper_passes(spec);
+    for bars in if passes.len() > 1 { vec![q_bars_off, keys_bars_off] } else { vec![q_bars_off] } {
+        for stage in 0..spec.stages {
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", bars + stage * 8));
+        }
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "bar.sync 0;".into(),
     ]);
-    for i in 0..d_regs {
-        body.push(format!("mov.f32 %f_dk{i}, 0f00000000;"));
-    }
-    for i in 0..dv_regs {
-        body.push(format!("mov.f32 %f_dv{i}, 0f00000000;"));
-    }
+    let zero = |body: &mut Vec<String>, bank: &str, regs: u32| {
+        body.extend((0..regs).map(|i| format!("mov.f32 {bank}{i}, 0f00000000;")));
+    };
+    zero(&mut body, "%f_dv", dv_regs);
     body.push(format!(
         "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"
     ));
     emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"));
-    let step = |body: &mut Vec<String>| {
+    let step = |body: &mut Vec<String>, pass: Pass| {
         body.extend([
             "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
             "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
@@ -2358,12 +2436,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
-            emit_d_row_load(body, spec, drow_r);
+            if pass.keys() {
+                emit_d_row_load(body, spec, drow_r);
+            }
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
 
-        // 1. S = Q @ K^T  and  2. dP = dO @ V^T, each warpgroup its part of the keys.
+        // 1. S = Q @ K^T  and  2. dP = dO @ V^T (where the walk makes `dS`), each warpgroup its part of the keys.
         grid.emit_parts(body, &s_parts, "HP_S", |body, first, len| {
             emit_hopper_wgmma_ss(
                 body,
@@ -2375,13 +2455,15 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 &list("%f_s", len),
                 false,
             );
-            emit_dp_product(body, spec, DpFamily::Wgmma, ("%r_do_addr", "%r_v_addr"), &list("%f_dp", len), (first, len));
+            if pass.keys() {
+                emit_dp_product(body, spec, DpFamily::Wgmma, ("%r_do_addr", "%r_v_addr"), &list("%f_dp", len), (first, len));
+            }
         });
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
-        emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, grid);
+        emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, grid, pass);
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q (MN-major × MN-major into stationary regs), each warpgroup its part
         // of the gradients' columns.
-        if !spec.surface.dq_only {
+        if !spec.surface.dq_only && pass.values() {
             grid.emit_parts(body, &v_parts, "HP_DV", |body, first, len| {
                 emit_hopper_wgmma_ss(
                     body,
@@ -2394,6 +2476,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                     true,
                 );
             });
+        }
+        if !spec.surface.dq_only && pass.keys() {
             grid.emit_parts(body, &d_parts, "HP_DK", |body, first, len| {
                 emit_hopper_wgmma_ss(
                     body,
@@ -2408,7 +2492,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             });
         }
         // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq; a delta call made `D` instead.
-        if spec.surface.delta {
+        if spec.surface.delta || !pass.keys() {
             return;
         }
         grid.emit_parts(body, &d_parts, "HP_DQ", |body, first, len| {
@@ -2445,8 +2529,25 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         });
         emit_turn_end(body, spec, &format!("%r_smem32 + {slots_off}"), threads, "HP");
     };
-    emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads, slots_off), None, &step);
-    emit_two_row_gradient_writes(&mut body, spec, grid, (&d_parts, &v_parts), "L_HP");
+    for (walk, &pass) in passes.iter().enumerate() {
+        let start = body.len();
+        if pass.keys() {
+            zero(&mut body, "%f_dk", d_regs);
+        }
+        // The second walk's ring has barriers of its own, whose phases begin with it.
+        let bars_off = if pass == Pass::Keys { keys_bars_off } else { q_bars_off };
+        emit_query_ring(&mut body, spec, (q_off, bars_off), (threads, slots_off), None, &|body| step(body, pass));
+        let (dk, dv): (&ColumnParts, &ColumnParts) = match pass {
+            Pass::Whole => (&d_parts, &v_parts),
+            Pass::Values => (&[], &v_parts),
+            Pass::Keys => (&d_parts, &[]),
+        };
+        emit_two_row_gradient_writes(&mut body, spec, grid, (dk, dv), if pass == Pass::Values { "L_HPV" } else { "L_HP" });
+        // Each walk but the last renames its labels: the next emits them again.
+        if walk + 1 < passes.len() {
+            relabel(&mut body[start..], "_VALUES");
+        }
+    }
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
         body.push("griddepcontrol.launch_dependents;".into());
@@ -3111,7 +3212,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_dp_product(body, spec, DpFamily::MmaSync { uses_tma }, ("%r_do_addr", "%r_v_addr"), "%f_dp", (first, len));
         });
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
-        emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, grid);
+        emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, grid, Pass::Whole);
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q, each column group its part of the gradients' columns.
         if !spec.surface.dq_only {
             grid.emit_parts(body, &v_parts, "MS_DV", |body, first, len| {
