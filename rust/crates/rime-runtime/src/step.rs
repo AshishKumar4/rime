@@ -626,7 +626,7 @@ impl Step {
     /// An update that would reach past the operand or the result, or that has a negative number, moves nothing.
     ///
     /// Each rank's device writes the rows into the memory of the others', which it must reach, as GPUs of one machine
-    /// on NVLink or PCI Express do: [`Graph::compile`](crate::Gpu::compile_among) finds where each rank's is, and is
+    /// on NVLink or PCI Express do: [`Gpu::compile_among`](crate::Gpu::compile_among) finds where each rank's is, and is
     /// refused where a device cannot reach another's. Collectives among the ranks before and after the writes keep a
     /// rank's result from being written before it is ready, and from being read before all have written it. All ranks
     /// must run it, on tensors of the same sizes, none of which is an argument.
@@ -649,13 +649,17 @@ impl Step {
         let updates = counts[0].filter(|count| counts.iter().all(|other| *other == Some(*count)));
         let fits = row_bytes > 0 && bytes(0).is_multiple_of(row_bytes) && bytes(1) == bytes(5)
             && bytes(1).is_multiple_of(row_bytes);
-        let (Some(kinds), Some(updates), true) = (kinds, updates.filter(|n| *n > 0 && n.is_multiple_of(ranks)), fits) else {
-            let what = format!("a ragged all-to-all among {ranks} ranks of these tensors, rows of {row_bytes} bytes: {contracts:?}");
+        let updates = updates.filter(|n| *n > 0 && n.is_multiple_of(ranks));
+        let (Some(kinds), Some(updates), true) = (kinds, updates, fits) else {
+            let what = format!(
+                "a ragged all-to-all among {ranks} ranks of these tensors, rows of {row_bytes} bytes: {contracts:?}"
+            );
             return Err(RuntimeError::Collective(what));
         };
-        let updates = u32::try_from(updates).ok().filter(|n| i32::try_from(*n).is_ok());
-        let Some(updates) = updates else {
-            return Err(RuntimeError::Collective(format!("{} updates of a ragged all-to-all, one block each", counts[0].unwrap_or(0))));
+        // A block of threads each, as many as a grid has along its first dimension.
+        let Some(updates) = u32::try_from(updates).ok().filter(|n| i32::try_from(*n).is_ok()) else {
+            let what = format!("{updates} updates of a ragged all-to-all, a block of threads each");
+            return Err(RuntimeError::Collective(what));
         };
         let received = self.place(bytes(5));
         self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
@@ -664,7 +668,8 @@ impl Step {
             Some(among) => {
                 let token = self.workspace(BufferDType::U32, &[1])?;
                 self.zero(token)?;
-                self.exchange(among, Kind::AllReduce(Reduction::Sum), Vec::new(), &[(token, token)], vec![read(received)])?;
+                let sum = Kind::AllReduce(Reduction::Sum);
+                self.exchange(among, sum, Vec::new(), &[(token, token)], vec![read(received)])?;
                 Some((among, token))
             }
             None => None,
