@@ -1695,7 +1695,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             bias: case.bias,
             ..AttentionSurface::default()
         };
-        let scalars: Vec<Scalar> = [scale_log2e()].into_iter().chain(case.cap.map(Scalar::F32)).collect();
+        let scalars: Vec<Scalar> = [scale].into_iter().chain(case.cap.map(Scalar::F32)).collect();
         let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
         .unwrap_or_else(|e| panic!("{}: {e}", case.what));
         let refs: Vec<&Tensor> = args.iter().collect();
