@@ -42,7 +42,8 @@ use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
+    GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
+    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -3386,6 +3387,48 @@ pub(crate) fn emit_tgmm_transpose_stage(
     }
 }
 
+/// How a `tgmm`'s operands reach its stages: loaded by TMA K-major, as block-scaled codes lie transposed (`KMajor`);
+/// loaded by TMA as they lie, each a `[tile_k, columns]` box of its rows MN-major (`MnMajor`, the swizzle of `a`'s
+/// atoms, `dY`'s, and of `b`'s, `X`'s), which both tensor cores' descriptors read untransposed; or copied through a
+/// transpose by the staging threads (`Transposed`): rows a table gathers, rows not whole 16-byte pieces apart, or
+/// a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's step of 64 rows waited
+/// on 64 threads' scalar loads in turn, 0.16% of its tensor cores' rate (row 20063).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TgmmLoads {
+    KMajor,
+    MnMajor { a: SwizzleMode, b: SwizzleMode },
+    Transposed,
+}
+
+impl TgmmLoads {
+    /// Whether TMA loads the operands.
+    pub(crate) const fn tma(self) -> bool {
+        !matches!(self, Self::Transposed)
+    }
+
+    /// The loads of `req`'s operands as `plan` tiles them. Unscaled rows load MN-major on Blackwell where no table
+    /// gathers them, both lie whole 16-byte pieces apart (`N` and `K` columns) and each CTA's columns of either
+    /// are an atom a swizzle lays, the ABI stating the columns' multiple (`plan_grouped_tgmm_called`).
+    pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Self {
+        if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4) {
+            return if plan.uses_tma { Self::KMajor } else { Self::Transposed };
+        }
+        let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let atoms = |columns: u32| {
+            gemm_n_minor_swizzle(plan.family, req.dtype, columns, SwizzleMode::B128)
+                .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
+        };
+        let rows_lie = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && !matches!(req.gather_mode, GemmGatherMode::GatheredSteps)
+            && gemm_row_stride_tma_aligned(req.dtype, req.n)
+            && gemm_row_stride_tma_aligned(req.dtype, req.k);
+        match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
+            (Some(a), Some(b)) if rows_lie => Self::MnMajor { a, b },
+            _ => Self::Transposed,
+        }
+    }
+}
+
 /// Emits shared `tgmm` group/split/tile range setup (`%r_g, %r_sp, %r_nbase, %r_kbase, %r_sstart, %r_send`).
 /// When `align_split_to > 1` (power-of-two `tile_k` for block-scaled `tgmm`), walks absolute
 /// K tiles `[floor(gstart / tile_k) * tile_k, ceil(gend / tile_k) * tile_k)` (keeping empty
@@ -3534,12 +3577,12 @@ fn emit_tgmm_store_elem(
 fn build_tgmm_blackwell(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
-    uses_tma: bool,
+    loads: TgmmLoads,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
 ) -> PtxKernel {
-    build_ws_tcgen05_tgmm_kernel(spec, plan, uses_tma, kernel_name, params, hooks)
+    build_ws_tcgen05_tgmm_kernel(spec, plan, loads, kernel_name, params, hooks)
 }
 
 /// Hopper (`sm_90a`) cooperative core-matrix transpose + `wgmma.mma_async` split-K `tgmm`.
@@ -4350,9 +4393,9 @@ pub fn plan_grouped_tgmm_called(
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
     let splits = plan.splits.max(1);
-    let uses_tma = is_block_scaled_in && plan.uses_tma;
+    let loads = TgmmLoads::planned(req, plan);
     if is_block_scaled_in
-        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || !uses_tma)
+        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || loads != TgmmLoads::KMajor)
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -4371,11 +4414,12 @@ pub fn plan_grouped_tgmm_called(
         String::new()
     };
     let kernel_name = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
         if has_gather { "gath" } else { "seq" },
+        if matches!(loads, TgmmLoads::MnMajor { .. }) { "_mn" } else { "" },
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
@@ -4406,20 +4450,24 @@ pub fn plan_grouped_tgmm_called(
     let mut tma_expectations = Vec::new();
     let mut allowed_aliases = Vec::new();
 
-    if uses_tma {
-        let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    if loads.tma() {
         params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
         params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaInput(0));
         param_roles.push(FormalParamRole::TmaInput(1));
-        tma_expectations.push(
-            derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
-        );
-        tma_expectations.push(
-            derive_expected_tma_spec(1, 2, tma_box_n, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
-        );
+        // A box of each operand's rows: `[columns, tile_k]` K-major, or `[tile_k, columns]` MN-major (each CTA's
+        // columns of the pair's tile), a box an atom wide where the columns span several.
+        let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
+        let ((a_outer, a_inner, a_swizzle), (b_outer, b_inner, b_swizzle)) = match loads {
+            TgmmLoads::MnMajor { a, b } => ((plan.tile_k, box_a, a), (plan.tile_k, box_b, b)),
+            _ => ((box_a, plan.tile_k, plan.swizzle), (box_b, plan.tile_k, plan.swizzle)),
+        };
+        for (arg, outer, inner, swizzle) in [(0, a_outer, a_inner, a_swizzle), (1, b_outer, b_inner, b_swizzle)] {
+            tma_expectations.push(
+                derive_expected_tma_spec(arg, 2, outer, inner, req.dtype, swizzle)
+                    .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+            );
+        }
     } else {
         params.push(PtxParam { name: "p_dy".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -4447,9 +4495,14 @@ pub fn plan_grouped_tgmm_called(
         } else {
             DimConstraint::EqArgDim { arg: 0, dim: 0 }
         };
+        // Rows TMA loads as they lie start whole 16-byte pieces apart (`TgmmLoads::MnMajor`).
+        let columns = match (loads, req.dtype.checked_tile_bytes(1)) {
+            (TgmmLoads::MnMajor { .. }, Some(bytes)) => DimConstraint::LogicalMultipleOf(16 / bytes),
+            _ => d_any,
+        };
         vec![
-            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [x_rows_dim, d_any, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, columns, d_any, d_any, d_any], same_dtype_as_arg: None },
+            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [x_rows_dim, columns, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
             FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::AtLeast(2), d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     };
@@ -4732,11 +4785,15 @@ pub fn emit_grouped_tgmm_ptx_called(
         spec.req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     );
-    let uses_tma = is_block_scaled_in && plan.uses_tma;
     let kernel = match plan.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_tgmm_blackwell(spec, plan, uses_tma, planned.kernel_name, planned.params, hooks)
-        }
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_tgmm_blackwell(
+            spec,
+            plan,
+            TgmmLoads::planned(spec.req, plan),
+            planned.kernel_name,
+            planned.params,
+            hooks,
+        ),
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_tgmm_hopper(spec, plan, planned.kernel_name, planned.params, hooks)
         }
