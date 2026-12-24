@@ -34,7 +34,7 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::prefetch::{
-    Copies, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
+    Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
     emit_smem_ld_addr, emit_tma_swizzle, emit_tma_tile_atoms, tma_atom_bytes, tma_atom_subtile_offset,
@@ -533,17 +533,17 @@ fn emit_query_ring(
             step(body);
         }, &|_| {});
     } else {
-        let steps: Vec<Box<dyn Fn(&mut Vec<String>) + '_>> = walks
+        let steps: Vec<Box<Emit<'_>>> = walks
             .iter()
             .enumerate()
-            .map(|(w, &(step, _))| -> Box<dyn Fn(&mut Vec<String>) + '_> {
+            .map(|(w, &(step, _))| -> Box<Emit<'_>> {
                 Box::new(move |body: &mut Vec<String>| {
                     tile(body, w == 0);
                     step(body);
                 })
             })
             .collect();
-        let each: Vec<Walk<'_>> = steps.iter().zip(walks).map(|(step, &(_, done))| (&**step as &dyn Fn(&mut Vec<String>), done)).collect();
+        let each: Vec<Walk<'_>> = steps.iter().zip(walks).map(|(step, &(_, done))| (&**step as &Emit<'_>, done)).collect();
         emit_shared_ring_walks(body, ring, copies, "%r_tiles", &load, &each);
     }
     body.push("L_BWD_EPILOGUE:".into());

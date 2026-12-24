@@ -402,7 +402,10 @@ pub(crate) fn emit_shared_ring(
 
 /// What a walk of an [`emit_shared_ring_walks`] does: its step, as in [`emit_shared_ring`], and what it does once its
 /// steps are through.
-pub(crate) type Walk<'e> = (&'e dyn Fn(&mut Vec<String>), &'e dyn Fn(&mut Vec<String>));
+pub(crate) type Walk<'e> = (&'e Emit<'e>, &'e Emit<'e>);
+
+/// What emits a part of a kernel's body.
+pub(crate) type Emit<'e> = dyn Fn(&mut Vec<String>) + 'e;
 
 /// Emits step loops that all threads run one after another over one ring, of `each` steps apiece (a register): walk `w`
 /// (`walks[w]`) takes steps `w·each..(w+1)·each` of the ring's `steps`, which loads the next walk's first steps while the
