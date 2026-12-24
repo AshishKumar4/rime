@@ -42,10 +42,10 @@ fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
     let header = format!(".visible .entry {}(", code.symbol);
     let params = lines().skip_while(|line| *line != header).skip(1).take_while(|line| !line.starts_with(')'));
     // `.param .u64 name,` and `.param .align 64 .b8 name[128],`.
-    let name = |line: &'_ str| {
+    fn name(line: &str) -> &str {
         let last = line.trim_end_matches(',').rsplit(' ').next().unwrap_or(line);
         last.split_once('[').map_or(last, |(name, _)| name)
-    };
+    }
     let params = params.map(name).collect();
     let shared = lines().find_map(|line| line.strip_prefix(".extern .shared "));
     let shared = shared.and_then(|rest| rest.split_once('[')?.0.split_whitespace().last());
