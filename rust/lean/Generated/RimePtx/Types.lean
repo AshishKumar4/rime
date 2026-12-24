@@ -1470,6 +1470,18 @@ structure codegen.rows.plan.ChunkedPrefixScanSpec where
   uses_pdl : Bool
   threads_per_block : Std.U32
 
+/-- [rime_ptx::codegen::semantics::Comparison]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 415:0-422:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Comparison where
+| Eq : codegen.semantics.Comparison
+| Ne : codegen.semantics.Comparison
+| Lt : codegen.semantics.Comparison
+| Le : codegen.semantics.Comparison
+| Gt : codegen.semantics.Comparison
+| Ge : codegen.semantics.Comparison
+
 /-- [rime_ptx::codegen::tma::TmaWireError]
     Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 348:0-360:1
     Visibility: public -/
