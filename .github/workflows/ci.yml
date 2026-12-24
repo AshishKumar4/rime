@@ -17,10 +17,6 @@ on:
       - "docs/**"
   workflow_dispatch:
     inputs:
-      full_matrix:
-        description: "Run all 4 OSes (linux-x86_64, linux-aarch64, macos-arm64, windows-amd64)"
-        type: boolean
-        default: false
       job:
         description: "Run one job while iterating (a merge needs a run of all)"
         type: choice
@@ -34,9 +30,6 @@ on:
       expected_version:
         type: string
         default: ""
-      full_matrix:
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -44,7 +37,7 @@ permissions:
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
 # branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping jobs already passed on the
 # commit or on the branch parent of a disjoint clean merge) and cancels superseded runs immediately; the 4-OS packaging
-# matrix runs only on release.yml (workflow_call / v* tags) or explicit workflow_dispatch full_matrix=true.
+# matrix runs only on release.yml (workflow_call / v* tags).
 concurrency:
   group: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.upload_artifacts) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
   cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || inputs.upload_artifacts) }}
@@ -77,10 +70,11 @@ jobs:
         run: |
           set -euo pipefail
           release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=push" \
-            --jq '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success") | .html_url][0] // ""')
+            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .html_url][0] // ""')
           if [ -n "$release" ]; then
-            echo "jobs=tests packages verus miri kani lean runtime" >> "$GITHUB_OUTPUT"
-            echo "checked whole by its release: $release"
+            # release.yml invokes ci.yml via workflow_call, which never runs runtime.yml.
+            echo "jobs=tests packages verus miri kani lean" >> "$GITHUB_OUTPUT"
+            echo "checked whole by its completed release: $release"
             exit
           fi
           shas="$GITHUB_SHA"
@@ -89,13 +83,16 @@ jobs:
           parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents | map(.sha) | join(" ")')
           read -r p1 p2 p3 <<< "$parents"
           if [ -n "${p1:-}" ] && [ -n "${p2:-}" ] && [ -z "${p3:-}" ]; then
-            f1=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p2...$p1" --jq '[.files[]?.filename] | .[]' 2>/dev/null | LC_ALL=C sort -u || true)
-            f2=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p1...$p2" --jq '[.files[]?.filename] | .[]' 2>/dev/null | LC_ALL=C sort -u || true)
-            n1=$([ -n "$f1" ] && printf '%s\n' "$f1" | wc -l || echo 0)
-            n2=$([ -n "$f2" ] && printf '%s\n' "$f2" | wc -l || echo 0)
-            if [ "$n2" -gt 0 ] && [ "$n1" -lt 300 ] && [ "$n2" -lt 300 ] && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f1") <(printf '%s\n' "$f2"))" ]; then
-              shas="$shas $p2"
-              echo "disjoint merge: also checking passed jobs on branch parent $p2"
+            if f1_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p2...$p1" --jq '[.files[]?.filename] | .[]') \
+              && f2_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p1...$p2" --jq '[.files[]?.filename] | .[]'); then
+              f1=$(printf '%s\n' "$f1_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              f2=$(printf '%s\n' "$f2_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              n1=$([ -n "$f1" ] && printf '%s\n' "$f1" | wc -l || echo 0)
+              n2=$([ -n "$f2" ] && printf '%s\n' "$f2" | wc -l || echo 0)
+              if [ "$n2" -gt 0 ] && [ "$n1" -lt 300 ] && [ "$n2" -lt 300 ] && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f1") <(printf '%s\n' "$f2"))" ]; then
+                shas="$shas $p2"
+                echo "disjoint merge: also checking passed jobs on branch parent $p2"
+              fi
             fi
           fi
           jobs=$(for sha in $shas; do
@@ -122,11 +119,11 @@ jobs:
           echo "passed already: ${jobs:-nothing}"
 
   # Branch runs and pushes to main build and test Linux x86-64 fast checks only.
-  # Full 4-OS matrix and packaging run only on release.yml (workflow_call / v* tags) or explicit full_matrix=true.
+  # Full 4-OS matrix and packaging run only on release.yml (workflow_call / v* tags).
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_call' && inputs.full_matrix != true) && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
+    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_call') && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -140,7 +137,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"tests"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call') && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"tests"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -439,7 +436,7 @@ jobs:
   miri:
     name: Miri UB checks
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) || inputs.job == 'miri') }}
+    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call') || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -535,7 +532,7 @@ jobs:
           key: rime-kani-passed-${{ github.run_id }}
 
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        if: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && (!inputs.job || inputs.job == 'all') }}
+        if: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call') && (!inputs.job || inputs.job == 'all') }}
         run: sh tools/miri_checks.sh
 
   lean:
