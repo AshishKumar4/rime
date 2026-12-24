@@ -93,7 +93,7 @@ pub fn plan_packed_bits_with_facts(
     let any = DimConstraint::AnyPos;
     let buffer = |dtype: BufferDType, dims: &[u32]| {
         let mut all = [any; 5];
-        dims.iter().zip(&mut all).for_each(|(dim, at)| *at = DimConstraint::Fixed((*dim).into()));
+        dims.iter().zip(&mut all).for_each(|(dim, at)| *at = DimConstraint::Fixed(*dim));
         FormalBufferSpec { dtype_mask: dtype_bit(dtype), rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
     };
     let keys = spec.keys();
@@ -227,7 +227,8 @@ pub fn emit_packed_bits_ptx_with_facts(
         format!("mad.lo.u32 %r_w0, %r_half, {THREAD_WORDS}, %r_w0;"),
         "mov.u64 %rd_smem, smem_bits;".into(),
         "cvt.u32.u64 %r_sm, %rd_smem;".into(),
-        format!("mul.wide.u32 %rd_krow, %r_row, {};", keys * 4),
+        "cvt.u64.u32 %rd_krow, %r_row;".into(),
+        format!("mul.lo.u64 %rd_krow, %rd_krow, {};", u64::from(keys) * 4),
     ]);
     // The CTA's keys' entries (and ids) into shared memory, `THREADS` apart: past the last key, an entry of none's.
     for nth in 0..BLOCK_KEYS / THREADS {
