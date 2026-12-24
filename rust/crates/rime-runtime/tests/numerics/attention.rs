@@ -849,8 +849,10 @@ impl DropCase {
 ///   `dQ` alone; a dense bias and its gradients, and a fill for the keys the spans hide; then a quantized forward: codes
 ///   with their queries' and keys' scales, a bias of each key under a cap, and the weights rounded to codes at each
 ///   row's maximum;
-/// - on Blackwell, heads 256 wide as Qwen-class models train, whose backward gives each tile of keys two CTAs, `dV` in
-///   one and `dK` with `dQ` in the other; a bias of each key and its gradients, under a cap with a dropout.
+/// - heads 256 wide as Qwen-class models train, whose backward on Blackwell gives each tile of keys two CTAs, `dV` in
+///   one and `dK` with `dQ` in the other, and with `mma.sync` four column groups of warps a tile of 32 rows; a bias of
+///   each key and its gradients, under a cap with a dropout; and heads 192 wide over values of 128, as DeepSeek's latent
+///   heads train (Hopper has no backward of heads wider than 128).
 #[test]
 fn attention_takes_its_whole_surface() {
     let (gpu, mut stream, target_sm) = device();
@@ -868,7 +870,9 @@ fn attention_takes_its_whole_surface() {
         (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
         (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent]) {
+    let hopper = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::HopperWgmmaTma);
+    let wide = [qwen, latent].into_iter().filter(|_| !hopper);
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(wide) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);

@@ -1375,11 +1375,12 @@ const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) ->
 
 /// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
 /// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where a head is wider than 128
-/// (`wide`, `derive_prefill_resources`), and with `mma.sync` only 32 there: 64 rows' accumulators of such heads, two
-/// column groups' half of the tile's gradients, leave its surfaces too few of a thread's 255 registers.
+/// (`wide`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
+/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers (Hopper's warpgroups, whose
+/// products take 64 rows, have no backward of such heads).
 const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
-        is_hopper || !(is_bwd && wide)
+        !(is_bwd && wide)
     } else if rows == 128 {
         is_hopper && !is_bwd
     } else {
