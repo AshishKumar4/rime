@@ -13,10 +13,12 @@ queries in tiles of `bq` rows, and each over the keys in tiles of `bkv`, multipl
 
 - `scores_le_tiled`: the tiles form every score of a head;
 - `tiled_le`: and no more than `(Sq + bq - 1) · (Skv + bkv - 1)` of them;
-- `tiled_macs_gap`: so, with heads `dim` wide, a forward's multiply-adds are within
-  `((Sq + bq - 1) / Sq) · ((Skv + bkv - 1) / Skv)` of the `2 · scores · dim` NV charges every program of the class;
-- `plan_macs_gap`: every forward plan `derive_attention_plan` returns walks tiles of positive extents, so the gap holds
-  of its tiles;
+- `forward_macs_gap`: a forward's multiply-adds (`forwardMacs`: every value part's CTA multiplies every tile's scores
+  over its padded query heads, and `P · V` over its keys padded to whole steps and its part's columns) beside NV's
+  `2 · scores · dim`: within `((Sq + bq - 1) / Sq) · ((Skv + bkv - 1) / Skv) · parts · (bkv · d + pvk · vpart) / (2 · bkv · dim)`
+  (a factor of 1.5 for FP8 tiles of 16 keys, whose `P · V` takes 32);
+- `plan_forward_macs`: the same of a forward plan with its tiles, its planned widths, its value parts and `prefillPvK`,
+  against NV's term of the call;
 - `causal_le`: under the causal mask a forward walks, for its query tile `i`, the tiles of keys up to that tile's last
   row (`causalKeyTiles`, as `cost::prefill_key_tiles` counts them): with `W` the queries its tiles cover, at most
   `W · (W + bq) / 2 + W · (bkv - 1)` scores a head, beside the `seq · (seq + 1) / 2` NV charges a causal head
@@ -84,32 +86,47 @@ theorem specs_attention_causal_macs (p : NV.Core.Params) (a : NV.Bounds.Specs.At
   subst h
   exact ⟨_, _, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))⟩
 
-/-- **A forward's multiply-adds beside NV's floor.** Heads `dim` wide over `seq` queries and keys: the
-`2 · tiledScores · dim` multiply-adds of a forward's tiles are at most
-`((seq + bq - 1) / seq) · ((seq + bkv - 1) / seq)` times the `2 · heads · seq² · dim` NV charges. -/
-theorem tiled_macs_gap (heads seq dim bq bkv : ℕ) (hseq : 0 < seq) :
-    ((2 * tiledScores heads seq seq bq bkv * dim : ℕ) : ℚ) ≤
-      ((seq + bq - 1 : ℕ) / seq : ℚ) * ((seq + bkv - 1 : ℕ) / seq : ℚ) * ((2 * (heads * (seq * seq)) * dim : ℕ) : ℚ) := by
-  have hle := tiled_le heads seq seq bq bkv
-  have hs : (seq : ℚ) ≠ 0 := by exact_mod_cast hseq.ne'
-  have hcast : ((2 * tiledScores heads seq seq bq bkv * dim : ℕ) : ℚ)
-      ≤ ((2 * (heads * (seq + bq - 1) * (seq + bkv - 1)) * dim : ℕ) : ℚ) := by
-    exact_mod_cast Nat.mul_le_mul_right dim (Nat.mul_le_mul_left 2 hle)
-  refine hcast.trans (le_of_eq ?_)
-  push_cast
-  field_simp
+/-- The multiply-adds a forward issues: each of the `parts` parts of the value head (a CTA each) multiplies every one of
+its tiles' `bq × bkv` scores over `dcols` columns of the query and key heads, and `P · V` over the tile's keys padded
+to `pvk` and its part's `vpart` columns. -/
+def forwardMacs (heads sq skv bq bkv pvk dcols vpart parts : ℕ) : ℕ :=
+  heads * (tiles sq bq * tiles skv bkv) * (parts * (bq * (bkv * dcols + pvk * vpart)))
 
-/-- **The gap holds of every forward plan Rime derives**: `derive_attention_plan`'s tiles have positive extents
-(`AttentionPlanOk`), so they form every score, and the forward's multiply-adds are within the tiles' gap of NV's. -/
-theorem plan_macs_gap (p : codegen.attention.plan.AttentionLaunchPlan)
-    (req : codegen.attention.plan.AttentionPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
-    (hok : Rime.Ptx.AttentionPlanOk p req facts) (heads seq dim : ℕ) (hseq : 0 < seq) :
-    heads * seq * seq ≤ tiledScores heads seq seq p.block_q.val p.block_kv.val ∧
-      ((2 * tiledScores heads seq seq p.block_q.val p.block_kv.val * dim : ℕ) : ℚ) ≤
-        ((seq + p.block_q.val - 1 : ℕ) / seq : ℚ) * ((seq + p.block_kv.val - 1 : ℕ) / seq : ℚ) *
-          ((2 * (heads * (seq * seq)) * dim : ℕ) : ℚ) := by
-  obtain ⟨_, _, _, _, _, hbq, hbkv, _⟩ := hok
-  exact ⟨scores_le_tiled heads seq seq _ _ hbq hbkv, tiled_macs_gap heads seq dim _ _ hseq⟩
+/-- **A forward's multiply-adds beside NV's floor**: `2 · bkv · dim · Sq · Skv` times them is at most
+`(Sq + bq - 1) · (Skv + bkv - 1) · parts · (bkv · dcols + pvk · vpart)` times the `2 · heads · Sq · Skv · dim` NV charges
+every exact attention, that is a ratio of `((Sq + bq - 1) / Sq) · ((Skv + bkv - 1) / Skv) · parts · (bkv · dcols +
+pvk · vpart) / (2 · bkv · dim)`. -/
+theorem forward_macs_gap (heads sq skv bq bkv pvk dcols vpart parts dim : ℕ) :
+    2 * bkv * dim * sq * skv * forwardMacs heads sq skv bq bkv pvk dcols vpart parts ≤
+      (sq + bq - 1) * (skv + bkv - 1) * (parts * (bkv * dcols + pvk * vpart)) * (2 * (heads * (sq * skv)) * dim) := by
+  unfold forwardMacs
+  have h := Nat.mul_le_mul (tiles_mul_le sq bq) (tiles_mul_le skv bkv)
+  calc 2 * bkv * dim * sq * skv * (heads * (tiles sq bq * tiles skv bkv) * (parts * (bq * (bkv * dcols + pvk * vpart))))
+      = tiles sq bq * bq * (tiles skv bkv * bkv) * (2 * dim * sq * skv * heads * (parts * (bkv * dcols + pvk * vpart))) := by
+        ring
+    _ ≤ (sq + bq - 1) * (skv + bkv - 1) * (2 * dim * sq * skv * heads * (parts * (bkv * dcols + pvk * vpart))) :=
+        Nat.mul_le_mul_right _ h
+    _ = (sq + bq - 1) * (skv + bkv - 1) * (parts * (bkv * dcols + pvk * vpart)) * (2 * (heads * (sq * skv)) * dim) := by
+        ring
+
+/-- **The gap of a forward plan Rime derives**, against NV's term of the call `a` (`specs_attention_macs`): a prefill
+forward of `req` over `a.seq` queries and keys of `batch × num_q_heads` heads, planned with tiles
+`p.block_q × p.block_kv`, heads as wide as their tiles (`p.head_dim`), `valueParts` parts of `valuePart` columns and
+`P · V` over `prefillPvK` keys, beside NV's `2 · heads · seq² · dim` of heads `a.dim` wide. -/
+theorem plan_forward_macs (p : codegen.attention.plan.AttentionLaunchPlan)
+    (req : codegen.attention.plan.AttentionPlanRequest) (a : NV.Bounds.Specs.Attn)
+    (hheads : req.batch.val * req.num_q_heads.val = a.heads) (hq : req.seq_q.val = a.seq) (hkv : req.seq_kv.val = a.seq) :
+    2 * p.block_kv.val * a.dim * a.seq * a.seq *
+        forwardMacs (req.batch.val * req.num_q_heads.val) req.seq_q.val req.seq_kv.val p.block_q.val p.block_kv.val
+          (Rime.Ptx.prefillPvK p.family false req.dtype p.block_kv.val) p.head_dim.val
+          (Rime.Ptx.valuePart false p.value_dim.val) (Rime.Ptx.valueParts false p.value_dim.val) ≤
+      (a.seq + p.block_q.val - 1) * (a.seq + p.block_kv.val - 1) *
+        (Rime.Ptx.valueParts false p.value_dim.val *
+          (p.block_kv.val * p.head_dim.val +
+            Rime.Ptx.prefillPvK p.family false req.dtype p.block_kv.val * Rime.Ptx.valuePart false p.value_dim.val)) *
+        (2 * (a.heads * (a.seq * a.seq)) * a.dim) := by
+  rw [hheads, hq, hkv]
+  exact forward_macs_gap _ _ _ _ _ _ _ _ _ _
 
 /-- The tiles of keys a causal forward walks for its query tile `i`: those that hold a key of its rows, every key up to
 its last row's (`cost::prefill_key_tiles`). -/
