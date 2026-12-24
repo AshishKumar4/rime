@@ -15,7 +15,7 @@ use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region};
 use crate::stage4_bridge::device_facts;
 use crate::wire::{
     AttrValue, DeviceTarget, Dtype as WireDtype, MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK,
-    RegionPlanRequest, TensorDesc, WireReader, WireWriter,
+    RegionPlanRequest, RegionPlanResponse, TensorDesc, WireReader, WireWriter,
 };
 
 pub const MAGIC_GRAPH_REQ: &[u8; 4] = b"RXGW";
@@ -72,13 +72,11 @@ fn row_major_layout(rank: usize) -> Vec<u32> {
     (0..rank as u32).rev().collect()
 }
 
-/// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and checks whether
-/// [`plan_region`] accepts it at those exact shapes, attributes, and hardware target.
-///
-/// Guarantees that neither Stage 5 (`rime-xla`) nor Stage 6 (`rime-pjrt`) ever turns a running
-/// program into a composite refusal.
-pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool {
-    let Some(operands) = rep
+/// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and plans it through
+/// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Some(plan)`
+/// iff accepted.
+pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanResponse> {
+    let operands = rep
         .operands
         .iter()
         .map(|s| {
@@ -88,11 +86,8 @@ pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool 
                 minor_to_major: row_major_layout(s.composite_dims.len()),
             })
         })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let Some(results) = rep
+        .collect::<Option<Vec<_>>>()?;
+    let results = rep
         .results
         .iter()
         .map(|s| {
@@ -102,10 +97,7 @@ pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool 
                 minor_to_major: row_major_layout(s.composite_dims.len()),
             })
         })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
+        .collect::<Option<Vec<_>>>()?;
     let attrs = rep
         .attrs
         .iter()
@@ -120,15 +112,28 @@ pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool 
         attrs,
         has_inplace_accumulator: false,
     };
-    matches!(plan_region(&plan_req), Ok(PlanOutcome::Accepted(_)))
+    match plan_region(&plan_req) {
+        Ok(PlanOutcome::Accepted(plan)) => Some(plan),
+        Ok(PlanOutcome::Declined(_)) | Err(_) => None,
+    }
 }
 
-/// Runs `rime_fusion::rewrite_graph_with_admission` gated by [`plan_region`] at the exact
-/// replacement shapes, attributes, and `target`, ensuring every emitted composite is admitted.
-pub fn rewrite_graph_admitted(
+/// Returns whether [`plan_region`] accepts `rep` at its exact shapes, attributes, and `target`.
+///
+/// Guarantees that neither Stage 5 (`rime-xla`) nor Stage 6 (`rime-pjrt`) ever turns a running
+/// program into a composite refusal.
+pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool {
+    plan_replacement(target, rep).is_some()
+}
+
+/// Runs `rime_fusion::rewrite_graph_with_admission` gated by BOTH [`plan_region`] AND a caller
+/// predicate `also(rep, plan)` (e.g. checking row-major operand/result layouts in `rime-pjrt`
+/// without calling `plan_region` twice), leaving declined candidates' nodes unclaimed.
+pub fn rewrite_graph_admitted_with(
     graph: &Graph,
     target: DeviceTarget,
     options: &RewriteOptions,
+    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
     let sm = target
         .to_target_sm()
@@ -139,8 +144,17 @@ pub fn rewrite_graph_admitted(
     let facts = device_facts(sm, target.smem_per_block_optin, target.sm_count)
         .map_err(XlaError::Verification)?;
     Ok(rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
-        replacement_is_admitted(target, rep)
+        plan_replacement(target, rep).is_some_and(|plan| also(rep, &plan))
     }))
+}
+
+/// Runs [`rewrite_graph_admitted_with`] accepting every [`plan_region`]-admitted composite.
+pub fn rewrite_graph_admitted(
+    graph: &Graph,
+    target: DeviceTarget,
+    options: &RewriteOptions,
+) -> Result<RewritePlan, XlaError> {
+    rewrite_graph_admitted_with(graph, target, options, |_, _| true)
 }
 
 /// Runs [`rewrite_graph_admitted`] on a validated [`GraphRewriteRequest`].
@@ -927,5 +941,16 @@ mod tests {
         assert_eq!(admitted.replacements.len(), 1, "admitted pass keeps only plan_region-accepted composite");
         assert_eq!(admitted.replacements[0].anchor, good_bwd_id);
         assert!(replacement_is_admitted(target, &admitted.replacements[0]));
+
+        // Verify `rewrite_graph_admitted_with` passes the planned `RegionPlanResponse` directly
+        // and leaves nodes unclaimed when `also` rejects a plan.
+        let saw_plan = std::cell::Cell::new(false);
+        let filtered = rewrite_graph_admitted_with(&g, target, &RewriteOptions::default(), |_rep, plan| {
+            saw_plan.set(!plan.operand_layouts.is_empty() && !plan.result_layouts.is_empty());
+            false
+        })
+        .unwrap();
+        assert!(saw_plan.get(), "caller predicate receives the exact RegionPlanResponse");
+        assert!(filtered.replacements.is_empty());
     }
 }

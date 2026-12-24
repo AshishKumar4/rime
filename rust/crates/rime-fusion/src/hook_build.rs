@@ -84,6 +84,25 @@ fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> V
     v
 }
 
+/// Unwraps pure unit-dimension broadcasts/reshapes (e.g. `[256] -> [1, 1, 256]`) that keep the
+/// exact same element count and contiguous order, plus lossless float widening casts.
+fn unwrap_unit_shape_and_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
+    for _ in 0..6 {
+        v = unwrap_lossless_widen(graph, index, v);
+        if let Some((nid, _)) = index.producer_of(v) {
+            let node = graph.node(nid);
+            if matches!(node.op, Op::Broadcast { .. } | Op::Reshape)
+                && let Some(&src) = node.operands.first()
+                && graph.value_shape(src).num_elements() == graph.value_shape(v).num_elements()
+            {
+                v = src;
+                continue;
+            }
+        }
+        break;
+    }
+    v
+}
 /// Infers how a side tensor (possibly reached through lossless widening `Convert`, `Broadcast`, or
 /// `Reshape`, including JAX/XLA's `Reshape(Broadcast)` lowerings of `jnp.repeat` / `jnp.tile`)
 /// maps onto `grid`, returning `(source_value, hooks::Index, stripped_dims_for_abi)`.
@@ -107,7 +126,8 @@ pub fn resolve_side_index(
                     if let Some((idx, abi_dims)) =
                         broadcast_to_index(src_shape, dst_shape, dims, grid)
                     {
-                        return Some((src, idx, abi_dims));
+                        let leaf = unwrap_unit_shape_and_widen(graph, index, src);
+                        return Some((leaf, idx, abi_dims));
                     }
                     // Continue unwrapping chained broadcasts/reshapes if the inner tensor is simpler.
                     cur = src;
