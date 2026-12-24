@@ -47,6 +47,7 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_u64(main.params.len() as u64);
     for param in &main.params {
         out.write_u64(param.alias.map_or(0, |result| result as u64 + 1));
+        out.write_u64(u64::from(param.donor));
         out.write_str(&format!("{:?}", param.sharding));
     }
     out.write_str(&format!("{:?}", main.results));

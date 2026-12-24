@@ -619,10 +619,17 @@ fn place(
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
         let bytes = program.values[main.results[nth]].bytes();
         let alias = alias.filter(|param| program.values[main.args[*param]].bytes() == bytes);
-        let taken = alias.filter(|param| {
+        // Where it names none, an argument that the caller lets go of for whichever result of as many bytes.
+        let donors: Vec<usize> = (program.main().params.iter().enumerate())
+            .filter(|(param, own)| own.donor && aliases[*param].is_none())
+            .map(|(param, _)| param)
+            .filter(|param| program.values[main.args[*param]].bytes() == bytes)
+            .collect();
+        let mut takes = |param: &usize| {
             let goal = Goal { tensor: inputs[*param], old: Some(main.args[*param]) };
             placer.settle(&mut main, value, goal)
-        });
+        };
+        let taken = alias.filter(&mut takes).or_else(|| donors.into_iter().find(|param| takes(param)));
         goals.push(match taken {
             Some(param) => {
                 aliases[param] = Some(nth);

@@ -76,6 +76,9 @@ pub struct Function {
 pub struct Param {
     /// The result that takes over its memory, if the caller lets go of it.
     pub alias: Option<usize>,
+    /// Whether the caller lets go of its memory for whichever result of as many bytes takes it over, where it names
+    /// none (JAX's `jax.buffer_donor`).
+    pub donor: bool,
     pub sharding: Option<Sharding>,
 }
 
@@ -593,7 +596,10 @@ impl Builder {
                 Some(Attr::Integer { value, .. }) if (0..n_results as i64).contains(value) => Some(*value as usize),
                 Some(_) => return invalid("an argument is to become a result that there is none of"),
             };
-            params.push(Param { alias, sharding: sharding(&attrs)? });
+            let donor = attrs.iter().any(|(name, attr)| {
+                name == "jax.buffer_donor" && matches!(self.module.attrs[*attr], Attr::Bool(true) | Attr::Unit)
+            });
+            params.push(Param { alias, donor, sharding: sharding(&attrs)? });
         }
         let results = attrs("res_attrs", n_results)?.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
         let mut aliased: Vec<usize> = params.iter().filter_map(|param| param.alias).collect();

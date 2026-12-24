@@ -13,11 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src.interpreters import mlir
 from programs import PROGRAMS
-
-# JAX asks for donation only on platforms that it knows by name.
-mlir._platforms_with_donation.append("rime_cuda")
 
 M, N, K = 128, 128, 1024
 BF16 = jnp.bfloat16
