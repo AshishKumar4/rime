@@ -52,7 +52,7 @@ impl WalkPlan {
 
     fn encode(&self) -> Vec<u8> {
         let spec = &self.spec;
-        let mut out = Vec::with_capacity(40);
+        let mut out = Vec::with_capacity(44);
         out.extend_from_slice(MAGIC_STAGE4_WALK_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&spec.target_sm.as_u16().to_le_bytes());
@@ -61,7 +61,8 @@ impl WalkPlan {
         out.push(io_dtype_to_u8(spec.gate_dtype));
         out.push(u8::from(spec.has_starts));
         out.push(u8::from(spec.uses_pdl));
-        for value in [spec.batch, spec.seq_len, spec.channels, spec.gate_group, self.max_smem_bytes, self.sm_count] {
+        let sizes = [spec.batch, spec.seq_len, spec.channels, spec.gate_group, spec.span_tokens];
+        for value in sizes.into_iter().chain([self.max_smem_bytes, self.sm_count]) {
             out.extend_from_slice(&value.to_le_bytes());
         }
         out
@@ -78,6 +79,7 @@ impl WalkPlan {
         let has_starts = cur.read_bool()?;
         let uses_pdl = cur.read_bool()?;
         let (batch, seq_len, channels, gate_group) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+        let span_tokens = cur.read_u32()?;
         let (max_smem_bytes, sm_count) = (cur.read_u32()?, cur.read_u32()?);
         if cur.remaining() != 0 {
             return Err(XlaError::Wire("trailing bytes after Stage4WalkPlan".into()));
@@ -93,6 +95,7 @@ impl WalkPlan {
             channels,
             has_starts,
             uses_pdl,
+            span_tokens,
         };
         Ok(Self { spec, backward, max_smem_bytes, sm_count })
     }
@@ -100,8 +103,9 @@ impl WalkPlan {
 
 /// The walk `req` asks for on `target_sm`, its operands and results checked against the composite's contract
 /// (its operands alone where it states no results, `inferred`); `Err` a reason to decline it. `g`'s width names
-/// the channels a log decay serves (`ChannelWalkSpec::gate_group`); `span_tokens` the span's tokens its
-/// entering states (`entering [B, spans, C]`) lie at, which the walk's layout on the target must derive.
+/// the channels a log decay serves (`ChannelWalkSpec::gate_group`); `span_tokens` the tokens of the spans its
+/// entering states (`entering [B, spans, C]`) lie at, zero those the walk's layout on the target derives, the plan
+/// pinned at the layout's (`ChannelWalkSpec::span_tokens`).
 fn build_walk_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
@@ -136,7 +140,7 @@ fn build_walk_plan(
     if !channels.is_multiple_of(decays) {
         return Ok(Err(format!("{}: {decays} decays serve no whole group of {channels} channels", req.composite_name)));
     }
-    let spec = ChannelWalkSpec {
+    let mut spec = ChannelWalkSpec {
         target_sm,
         kind: WalkKind::Diagonal,
         io_dtype,
@@ -147,20 +151,16 @@ fn build_walk_plan(
         channels,
         has_starts,
         uses_pdl,
+        span_tokens,
     };
     let (max_smem_bytes, sm_count) = (req.target.smem_per_block_optin, req.target.sm_count);
     let layout = match device_facts(target_sm, max_smem_bytes, sm_count)
         .and_then(|facts| derive_walk_layout(&spec, facts, false).map_err(|reason| format!("{reason:?}")))
     {
         Ok(layout) => layout,
-        Err(reason) => return Ok(Err(format!("{}: {reason}", req.composite_name))),
+        Err(reason) => return Ok(Err(format!("{}: span_tokens {span_tokens}: {reason}", req.composite_name))),
     };
-    if span_tokens != layout.tokens {
-        return Ok(Err(format!(
-            "{}: span_tokens {span_tokens}, where the walk's layout spans {} tokens",
-            req.composite_name, layout.tokens
-        )));
-    }
+    spec.span_tokens = layout.tokens;
     let tokens = |dtype: Dtype, width: u64| TensorDesc {
         dtype,
         dims: vec![x.dims[0], x.dims[1], width],
@@ -323,9 +323,9 @@ mod tests {
     #[test]
     fn a_diagonal_scan_and_its_backward_plan_and_compile_through_their_scratch() {
         // RG-LRU's carry over 2048-token rows of 2560 channels with packed documents, and a preconditioned key
-        // moment's, a log decay a head of 128 channels: each composite planned at the span its layout derives, its
-        // plan round-tripped, and compiled to its launches, the walk's grid fixed and its scratch the plan's; the
-        // backward reads the forward's entering states.
+        // moment's, a log decay a head of 128 channels: each composite planned at the span its layout derives (or
+        // stated, whole turns), its plan round-tripped, and compiled to its launches, the walk's grid fixed and its
+        // scratch the plan's; the backward reads the forward's entering states.
         let (rows, length, channels) = (4u64, 2048u64, 2560u64);
         let facts = device_facts(TargetSm::Sm103a, b300().smem_per_block_optin, b300().sm_count).unwrap();
         for group in [1u64, 128] {
@@ -340,6 +340,7 @@ mod tests {
                 channels: channels as u32,
                 has_starts: true,
                 uses_pdl: false,
+                span_tokens: 0,
             };
             let layout = derive_walk_layout(&spec, facts, false).unwrap();
             let tokens = |dtype, width| tensor(dtype, &[rows, length, width]);
@@ -370,15 +371,36 @@ mod tests {
                 ..forward.clone()
             };
             planned_and_compiled(&forward, &backward, rows);
-            // A span its layout would not derive is declined.
-            let mut drifted = forward.clone();
-            drifted.attrs = vec![("span_tokens".into(), AttrValue::I64(i64::from(layout.tokens) + 1))];
-            assert!(matches!(plan_region(&drifted).unwrap(), PlanOutcome::Declined(_)));
+            // Stating no span plans the one the layout derives, the same plan.
+            let derived = RegionPlanRequest { attrs: Vec::new(), ..forward.clone() };
+            assert_eq!(accepted(&derived), accepted(&forward));
+            // A span of another layout's, whole turns, is planned as stated, its entering states its spans; the
+            // backward reading the derived span's is declined, as is a span not whole turns.
+            let wider = 2 * layout.tokens;
+            let spread = tensor(Dtype::F32, &[rows, length.div_ceil(u64::from(wider)), channels]);
+            let at = vec![("span_tokens".into(), AttrValue::I64(i64::from(wider)))];
+            let mut stated = RegionPlanRequest { attrs: at.clone(), ..forward.clone() };
+            stated.results[2] = spread.clone();
+            let mut stated_backward = RegionPlanRequest { attrs: at, ..backward.clone() };
+            stated_backward.operands[2] = spread;
+            planned_and_compiled(&stated, &stated_backward, rows);
+            let misread = RegionPlanRequest { operands: backward.operands.clone(), ..stated_backward };
+            let unturned = vec![("span_tokens".into(), AttrValue::I64(i64::from(layout.tokens) + 1))];
+            for declined in [misread, RegionPlanRequest { attrs: unturned, ..backward.clone() }] {
+                assert!(matches!(plan_region(&declined).unwrap(), PlanOutcome::Declined(_)));
+            }
             // A call of the wrong operands is declined.
             let mut bare = forward.clone();
             bare.operands.truncate(2);
             assert!(matches!(plan_region(&bare).unwrap(), PlanOutcome::Declined(_)));
         }
+    }
+
+    fn accepted(req: &RegionPlanRequest) -> Vec<u8> {
+        let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
+            panic!("{} must be accepted", req.composite_name);
+        };
+        plan.backend_config
     }
 
     fn planned_and_compiled(forward: &RegionPlanRequest, backward: &RegionPlanRequest, rows: u64) {
