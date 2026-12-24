@@ -1090,15 +1090,19 @@ fn attention_takes_its_whole_surface() {
                 delta_args.push(output.clone());
             }
             delta_args.push(got.clone());
-            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros.
-            if delta_surface.deterministic {
-                delta_args.extend([call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()));
-            }
+            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros: operands it returns too.
+            let delta_counters: Vec<Tensor> = if delta_surface.deterministic {
+                [call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()).collect()
+            } else {
+                Vec::new()
+            };
+            delta_args.extend(delta_counters.iter().cloned());
             delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
             delta_args.extend(bias.operands(&gpu, &mut stream));
             delta_args.extend(drop_operands(&mut stream));
             let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
-            stream.run(delta.launch(&delta_refs, &[&got], &scalars).unwrap()).unwrap();
+            let delta_rets: Vec<&Tensor> = std::iter::once(&got).chain(&delta_counters).collect();
+            stream.run(delta.launch(&delta_refs, &delta_rets, &scalars).unwrap()).unwrap();
             let got_d = values(&mut stream, &got);
             let (at, error) = got_d.iter().zip(&along).map(|(g, w)| (f64::from(*g) - w).abs()).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
             let (row, rest) = (at / (h * sq), at % (h * sq));
