@@ -302,6 +302,11 @@ pub struct AttentionSurface {
     /// every run, from two operands of zeros after `dQ`'s: a turn each head and query tile (`i32 [B, Hq, Sq]`) and the
     /// ticket (`i32 [1]`) its CTAs draw their tiles by.
     pub deterministic: bool,
+    /// The call's products at the highest precision (JAX's `Precision.HIGHEST`): fp32 operands, which tensor cores multiply
+    /// as TF32, each split into its leading TF32 part and the rest (`hi + lo`), whose three products `lo·hi`, `hi·lo` and
+    /// `hi·hi` keep an fp32 product but its `lo·lo` term (`emit_split_products`). Of 16- and 8-bit operands every
+    /// product is exact already.
+    pub highest: bool,
 }
 
 impl Default for AttentionSurface {
@@ -329,6 +334,7 @@ impl Default for AttentionSurface {
             query_prologue: None,
             rope_pullback: None,
             deterministic: false,
+            highest: false,
         }
     }
 }
@@ -441,7 +447,7 @@ impl AttentionCodegenSpec {
     }
 
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
-    fn bit_words(&self) -> u32 {
+    pub(super) fn bit_words(&self) -> u32 {
         self.block_kv.div_ceil(32)
     }
 }
@@ -553,6 +559,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             b32s.extend((0..spans.runs).flat_map(|r| [format!("%r_sf_lo{slot}_{r}"), format!("%r_sf_hi{slot}_{r}")]));
             if spans.ids {
                 b32s.push(format!("%r_sf_id{slot}"));
+                b32s.extend((0..spec.bit_words()).map(|j| format!("%r_sf_im{slot}_{j}")));
             }
             if spans.bits {
                 b32s.extend((0..spec.bit_words()).map(|j| format!("%r_sf_m{slot}_{j}")));
@@ -561,7 +568,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         }
         if spans.ids {
             u64s.extend(["%rd_sf_qids", "%rd_sf_kids"].map(String::from));
-            b32s.push("%r_sf_kv_last".into());
+            b32s.extend(["%r_sf_kv_last", "%r_sf_kt"].map(String::from));
         }
         if spans.bits {
             u64s.push("%rd_sf_bits".into());
@@ -1834,6 +1841,45 @@ pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) 
     }
 }
 
+/// Whether a row-a-thread tile takes its keys' terms of a bias (a key's, a separable bias's columns) a tile ahead
+/// (`emit_key_terms_ahead`): the rows of a warp share them, as those of one head and batch row do, every tile's but a
+/// packed one's.
+pub(super) fn key_terms_ahead(spec: &AttentionCodegenSpec) -> bool {
+    matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable)) && spec.packed_heads <= 1
+}
+
+/// Emits the terms of the tile's keys from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s in `%r_kb{w}` (none
+/// past the keys), loads that meet no score: `emit_key_bias_ahead` hands each row its key's by shuffle.
+pub(super) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
+    if !key_terms_ahead(spec) {
+        return;
+    }
+    for word in 0..spec.bit_words() {
+        body.extend([
+            format!("add.u32 %r_kb_at, %r_lane, {};", 32 * word),
+            format!("add.u32 %r_kb_at, %r_kb_at, {kv0};"),
+            "setp.lt.u32 %p_bias, %r_kb_at, %r_seq_kv;".into(),
+            format!("mov.b32 %r_kb{word}, 0;"),
+            "mul.wide.u32 %rd_sf, %r_kb_at, 4;".into(),
+            format!("add.u64 %rd_sf_ptr, {}, %rd_sf;", key_terms(spec, "0")),
+            format!("@%p_bias ld.global.b32 %r_kb{word}, [%rd_sf_ptr];"),
+        ]);
+    }
+}
+
+/// `emit_bias` of key column `col` of a tile whose terms `emit_key_terms_ahead` loaded, into score `s` of row slot `slot`:
+/// the term from the lane that holds it.
+pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, col: u32, s: &str) {
+    body.extend([
+        format!("shfl.sync.idx.b32 %r_kb_col, %r_kb{}, {}, 31, 0xffffffff;", col / 32, col % 32),
+        "mov.b32 %f_bias, %r_kb_col;".into(),
+    ]);
+    if spec.surface.bias == Some(Bias::Separable) {
+        body.push(format!("add.f32 %f_bias, %f_bias, %f_bias_row{slot};"));
+    }
+    body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
+}
+
 /// Adds the bias of row slot `slot` and key `kv_tok`, times `log2(e)`, into score `s` (weighed by powers of 2, past the
 /// cap). Every tile takes it, whole or cut; a key past the keys or outside a band takes nothing.
 pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, s: &str) {
@@ -1938,12 +1984,33 @@ pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, k
     ]);
 }
 
+/// Emits the words `%r_sf_im{slot}_{w}` whose bit `b` says whether key `kv0 + 32 w + b` of a tile is of slot `slot`'s
+/// document: a row's ids of a whole tile ahead of its scores, whose loads then never meet them.
+pub(super) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+    if !spec.surface.spans.is_some_and(|spans| spans.ids) {
+        return;
+    }
+    for word in 0..spec.bit_words() {
+        body.push(format!("mov.u32 %r_sf_im{slot}_{word}, 0;"));
+        for bit in 0..32.min(spec.block_kv - 32 * word) {
+            body.push(format!("add.u32 %r_sf_kt, {kv0}, {};", 32 * word + bit));
+            emit_key_id(body, spec, "%r_sf_kt");
+            body.extend([
+                format!("setp.eq.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"),
+                format!("selp.b32 %r_sf_t, {}, 0, %p_sf;", 1u32 << bit),
+                format!("or.b32 %r_sf_im{slot}_{word}, %r_sf_im{slot}_{word}, %r_sf_t;"),
+            ]);
+        }
+    }
+}
+
 /// Ands into `%p_mask` whether slot `slot`'s row sees key `kv_tok` by its spans: in one of its runs, of its document (the
-/// key's id in `%r_sf_kid`, from `emit_key_id`) and with its bit set, bit `bit` of mask `chunk` (`emit_span_bits`).
+/// key's id in `%r_sf_kid`, from `emit_key_id`, or bit `bit` of word `chunk` of `emit_id_bits`'s where `id_bits`) and with
+/// its bit set, bit `bit` of mask `chunk` (`emit_span_bits`).
 pub(super) fn emit_span_pred(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
-    slot: &str,
+    (slot, id_bits): (&str, bool),
     kv_tok: &str,
     (chunk, bit): (u32, u32),
 ) {
@@ -1959,7 +2026,13 @@ pub(super) fn emit_span_pred(
         body.push(if r == 0 { "mov.pred %p_sf_run, %p_sf;".into() } else { "or.pred %p_sf_run, %p_sf_run, %p_sf;".into() });
     }
     body.push("and.pred %p_mask, %p_mask, %p_sf_run;".into());
-    if spans.ids {
+    if spans.ids && id_bits {
+        body.extend([
+            format!("and.b32 %r_sf_t, %r_sf_im{slot}_{chunk}, {};", 1u32 << bit),
+            "setp.ne.u32 %p_sf, %r_sf_t, 0;".into(),
+            "and.pred %p_mask, %p_mask, %p_sf;".into(),
+        ]);
+    } else if spans.ids {
         body.extend([
             format!("setp.eq.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"),
             "and.pred %p_mask, %p_mask, %p_sf;".into(),

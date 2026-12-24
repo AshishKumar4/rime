@@ -23,8 +23,9 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
-    NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
-    format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
+    NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
+    emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, step_scale_registers,
+    step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
@@ -69,6 +70,9 @@ pub struct Stage4GemmSpec {
     pub req: GemmPlanRequest,
     /// When `true`, operand `B` is N-minor `[K, N]` (`C = A @ B`) instead of K-minor `[N, K]`.
     pub b_kn: bool,
+    /// The buffers `B` lies in side by side along N, the product's columns their rows in order (`1`, one
+    /// buffer; a gated pair's `2`, its gates' and the values they multiply apart, `rime.gemm`'s `b_parts`).
+    pub b_parts: u8,
     /// Optional traced device-buffer tensor/column epilogue scale operands.
     pub epilogue_scales: GemmEpilogueScales,
     /// When `true`, block-scaled input scale tensors use Blackwell 128×4 tiled layout
@@ -91,12 +95,66 @@ fn output_buffer_dtype_mask(out: GemmOutputDType) -> u16 {
     }
 }
 
+/// Where a gated pair's values lie for a TMA load of B (`emit_tma_2d_atoms_stage4`'s `up`): `map`'s
+/// `%r_ldo` rows past the gates' where B is one buffer, or the gates' own rows of the values' own map
+/// (`parted`) where B lies in two parts (`Stage4GemmSpec::b_parts`).
+pub(crate) const fn tma_up(b_parts: u8, map: &'static str, parted: &'static str) -> (&'static str, &'static str) {
+    if b_parts == 2 { (parted, "0") } else { (map, "%r_ldo") }
+}
+
+/// Loads B's second part where it lies in two (`b_parts == 2`, a gated pair's values apart from its gates):
+/// its TMA map `tmap_{name}1` into `%rd_tmap_{name}1`, else its address `p_{name}1` into `%rd_{name}1`
+/// (`name` B's: `b`, or a grouped call's `w`).
+pub(crate) fn emit_load_b_part(body: &mut Vec<String>, b_parts: u8, tma: bool, name: &str) {
+    if b_parts != 2 {
+        return;
+    }
+    if tma {
+        body.push(format!("mov.u64 %rd_tmap_{name}1, tmap_{name}1;"));
+        body.push(format!("cvta.param.u64 %rd_tmap_{name}1, %rd_tmap_{name}1;"));
+    } else {
+        body.push(format!("ld.param.u64 %rd_{name}1, [p_{name}1];"));
+        body.push(format!("cvta.to.global.u64 %rd_{name}1, %rd_{name}1;"));
+    }
+}
+
+/// Whether a request takes B in `b_parts` parts (`Stage4GemmSpec::b_parts`): one, or a gated pair's two halves,
+/// its gates' and its values', each read as stored (`b_read`, a program reading B, none) at no input scale.
+pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bool {
+    b_parts == 1
+        || (b_parts == 2
+            && req.epilogue.is_gated_packed()
+            && matches!(req.scale_mode, GemmScaleMode::None)
+            && !b_read)
+}
+
+/// Sets `%r_ldo`, the output's columns, from `%r_N`, the product's: half of them for a gated pair (`gated`), all
+/// else. Where B lies in two parts (`b_parts == 2`, a gated pair's halves apart) `p_n` is a part's rows, the output's
+/// columns: `%r_N` becomes the product's, twice them.
+pub(crate) fn emit_gated_rows(body: &mut Vec<String>, gated: bool, b_parts: u8) {
+    if b_parts == 2 {
+        body.push("mov.u32 %r_ldo, %r_N;".into());
+        body.push("shl.b32 %r_N, %r_N, 1;".into());
+    } else if gated {
+        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
+    } else {
+        body.push("mov.u32 %r_ldo, %r_N;".into());
+    }
+}
+
+/// The register with a part of B's rows: a group's matrix's in a bank, a staged N-minor B's row length. Where B lies
+/// in two parts (`b_parts`) it is a part's, the output's columns (`emit_gated_rows`).
+pub(crate) const fn b_rows(b_parts: u8) -> &'static str {
+    if b_parts == 2 { "%r_ldo" } else { "%r_N" }
+}
+
 /// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
 ///
 /// `swiglu_b_segments`:
 /// - `0`: standard single contiguous B load (`rows_b` rows at `n_reg`).
 /// - `2`: Blackwell/Hopper `SwigluPacked` `[gate | up]` halves (`seg = rows_b / 2` rows at `n_reg`
-///   and `seg` rows at `n_reg + ldo_reg` inside every swizzle atom).
+///   and `seg` rows at `n_reg + up_rows` of the map `up_map` inside every swizzle atom: the same B's `ldo`
+///   rows on, or the gates' own rows of the values' own map where B lies in two parts).
 /// - `4`: SM120 `2×2` warp-grid `SwigluPacked` (`q = rows_b / 4` rows per warp half:
 ///   `warp0 gate`, `warp0 up`, `warp1 gate`, `warp1 up` inside every swizzle atom).
 #[allow(clippy::too_many_arguments)]
@@ -113,7 +171,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     k_reg: &str,
     m_reg: &str,
     n_reg: &str,
-    ldo_reg: &str,
+    (up_map, up_rows): (&str, &str),
     bar_reg: &str,
     a_bytes: u32,
     swiglu_b_segments: u32,
@@ -139,17 +197,17 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             n_reg,
             k_reg,
             None,
-            ldo_reg,
+            (up_map, up_rows),
             bar_reg,
             swiglu_b_segments == 2,
         );
     } else if swiglu_b_segments == 2 {
-        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {ldo_reg};"));
+        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
     } else if swiglu_b_segments == 4 {
         let q = rows_b / 4;
-        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {ldo_reg};"));
+        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
         body.push(format!("add.u32 %r_bcol_g1, {n_reg}, {q};"));
-        body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {ldo_reg};"));
+        body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
     }
     for atom in 0..num_atoms {
         if atom > 0 {
@@ -182,15 +240,15 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst0}, [%rd_tmap_b, {{{k_reg}, {n_reg}}}], [{bar_reg}];"
             ));
             body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [%rd_tmap_b, {{{k_reg}, %r_bcol_u}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u}}], [{bar_reg}];"
             ));
         } else if swiglu_b_segments == 4 {
             let q_bytes = (rows_b / 4) * atom_bytes;
-            for (sidx, row_r) in [
-                (0u32, n_reg),
-                (1, "%r_bcol_u"),
-                (2, "%r_bcol_g1"),
-                (3, "%r_bcol_u1"),
+            for (sidx, row_r, map) in [
+                (0u32, n_reg, "%rd_tmap_b"),
+                (1, "%r_bcol_u", up_map),
+                (2, "%r_bcol_g1", "%rd_tmap_b"),
+                (3, "%r_bcol_u1", up_map),
             ] {
                 let off = b_off + sidx * q_bytes;
                 let dst = if off == 0 {
@@ -199,7 +257,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                     format!("[{b_base_reg} + {off}]")
                 };
                 body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [%rd_tmap_b, {{{k_reg}, {row_r}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{{k_reg}, {row_r}}}], [{bar_reg}];"
                 ));
             }
         } else {
@@ -231,7 +289,13 @@ fn build_stage4_gemm_abi_and_params(
     let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
     let d_any = DimConstraint::AnyPos;
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_n = DimConstraint::EqArgDim { arg: 1, dim: b_n_dim };
+    // The product's columns: B's rows, or its two parts' (`b_parts == 2`, a gated pair's halves apart).
+    let parted = spec.b_parts == 2;
+    let eq_n = if parted {
+        DimConstraint::MulDivArgDim { arg: 1, dim: b_n_dim, mul: 2, div: 1 }
+    } else {
+        DimConstraint::EqArgDim { arg: 1, dim: b_n_dim }
+    };
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
 
@@ -267,6 +331,21 @@ fn build_stage4_gemm_abi_and_params(
     }
     scalar_rules.push(ScalarParamRule::Any);
     scalar_rules.push(ScalarParamRule::Any);
+    // B's second part, the next argument, read as the first (`emit_load_b_part`).
+    if parted {
+        if plan.b_uses_tma {
+            params.push(PtxParam { name: "tmap_b1".into(), kind: PtxParamKind::TensorMap });
+            param_roles.push(FormalParamRole::TmaInput(2));
+            // Its map is the first's, for the next parameter.
+            let mut second = tma_expectations[tma_expectations.len() - 1];
+            second.param_index = (params.len() - 1) as u8;
+            tma_expectations.push(second);
+        } else {
+            params.push(PtxParam { name: "p_b1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(2));
+        }
+        scalar_rules.push(ScalarParamRule::Any);
+    }
 
     let tma_k_align: u32 = match req.dtype {
         MmaDType::Tf32 => 4,
@@ -325,18 +404,30 @@ fn build_stage4_gemm_abi_and_params(
             same_dtype_as_arg: b_same_as_a,
         },
     ];
+    if parted {
+        // Its second part lies as the first, row for row.
+        let mut dims = b_dims;
+        dims[usize::from(b_n_dim)] = DimConstraint::EqArgDim { arg: 1, dim: b_n_dim };
+        arg_specs.push(FormalBufferSpec { dtype_mask: read_mask(hooks.b), rank: Some(2), dims, same_dtype_as_arg: Some(1) });
+    }
 
     // Optional input scale tensors (`StepScales1x128`, `BlockScaledMxFp8`, `BlockScaledNvFp4`).
     match req.scale_mode {
         GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 => {}
         GemmScaleMode::StepScales1x128 => {
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: 128 };
+            // B's a scale each column, or each 128 (`input_tiled_scales`, `step_scale_row`).
+            let b_columns = if spec.input_tiled_scales {
+                DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 }
+            } else {
+                eq_n
+            };
             params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, b_columns, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
         }
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 => {
@@ -425,10 +516,12 @@ fn build_stage4_gemm_abi_and_params(
 
     // Optional epilogue side inputs (`bias[N]`, `residual[M, N_out]`, `acc_in[M, N_out]`).
     let is_swiglu = req.epilogue.is_gated_packed();
-    let out_n_dim = if is_swiglu {
-        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 }
-    } else {
-        eq_n
+    // A gated pair's outputs half its product's columns: half B's rows, or a part's.
+    let halved = u16::from(is_swiglu && !parted) + 1;
+    let out_n_dim = match (is_swiglu, parted) {
+        (true, true) => DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+        (true, false) => DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 },
+        (false, _) => eq_n,
     };
     if req.epilogue.has_bias() {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -445,8 +538,7 @@ fn build_stage4_gemm_abi_and_params(
 
     // Output buffer(s): `p_out` (+ `p_out_scales` for post-GEMM MXFP8 / NVFP4 quantizing epilogue).
     let out_code_cols = if matches!(req.output_dtype, GemmOutputDType::NvFp4) {
-        let div = if is_swiglu { 4u16 } else { 2u16 };
-        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div }
+        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 * halved }
     } else {
         out_n_dim
     };
@@ -474,7 +566,7 @@ fn build_stage4_gemm_abi_and_params(
 
     if req.output_dtype.is_block_quant() {
         let blk = if matches!(req.output_dtype, GemmOutputDType::NvFp4) { 16u16 } else { 32u16 };
-        let mul = if is_swiglu { 2u16 } else { 1u16 };
+        let mul = halved;
         let scale_spec = if req.tiled_scales {
             FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
         } else {
@@ -522,7 +614,7 @@ fn build_stage4_gemm_abi_and_params(
     let groups = DimConstraint::Fixed(1);
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
-        let cols = Extent { arg: 1, dim: b_n_dim, div: if is_swiglu { 2 } else { 1 } };
+        let cols = Extent { arg: 1, dim: b_n_dim, div: halved };
         hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
@@ -550,7 +642,8 @@ fn build_stage4_gemm_abi_and_params(
             GridDimRule::CeilDivArgDim {
                 arg: 1,
                 dim: b_n_dim,
-                div: plan.tile_n,
+                // A tile's B rows: `tile_n` of one B, half of them of each part.
+                div: if parted { plan.tile_n / 2 } else { plan.tile_n },
                 mul: cta_div,
             },
             GridDimRule::CeilDivArgDim {
@@ -636,7 +729,7 @@ fn build_stage4_hopper_wgmma(
         req.dtype,
         plan.tile_k,
         "%r_K",
-        spec.b_kn.then_some("%r_N"),
+        spec.b_kn.then_some(b_rows(spec.b_parts)),
         stages,
         tx_bytes > 0,
         a_bytes + b_bytes + scale_bytes,
@@ -647,11 +740,13 @@ fn build_stage4_hopper_wgmma(
         let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
         staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A", a_read);
     }
+    // A gated pair's values where they lie apart from its gates (`Stage4GemmSpec::b_parts`).
+    let up = (spec.b_parts == 2).then_some("%rd_b1");
     if !b_uses_tma && spec.b_kn {
-        staging.add_n_minor("%rd_b", plan.tile_n, is_swiglu, a_bytes, b_kn_swz, plan.swizzle, b_read);
+        staging.add_n_minor(("%rd_b", up), plan.tile_n, is_swiglu, a_bytes, b_kn_swz, plan.swizzle, b_read);
     } else if !b_uses_tma {
         let rows = if is_swiglu {
-            TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n: plan.tile_n }
+            TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up, warp_n: plan.tile_n }
         } else {
             TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
         };
@@ -700,6 +795,7 @@ fn build_stage4_hopper_wgmma(
             body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
         }
     }
+    emit_load_b_part(&mut body, spec.b_parts, b_uses_tma, "b");
     if has_step_scales {
         body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
         body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
@@ -729,11 +825,8 @@ fn build_stage4_hopper_wgmma(
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
-    if is_swiglu {
-        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
-    } else {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-    }
+    emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     staging.emit_setup(&mut body);
     body.push(format!("add.u32 %r_tm, %r_M, {};", plan.tile_m - 1));
     body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
@@ -858,7 +951,7 @@ fn build_stage4_hopper_wgmma(
             "%r_kcoord",
             "%r_arow",
             "%r_bcol",
-            "%r_ldo",
+            tma_up(spec.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
             bar,
             a_bytes,
             if is_swiglu { 2 } else { 0 },
@@ -1024,8 +1117,9 @@ fn build_stage4_hopper_wgmma(
                     body.push("mov.f32 %f_cs, 0f00000000;".into());
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                     body.push(format!("@!%p_col_ok bra {lbl};"));
-                    body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_N;".into());
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                    let col = emit_step_scale_column(body, "%r_gcol", spec.input_tiled_scales);
+                    body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(spec.input_tiled_scales)));
+                    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
                     body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                     body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
@@ -1276,7 +1370,7 @@ fn build_stage4_hopper_wgmma(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_tmap_a", "%rd_tmap_b", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
+                "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
                 "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_da", "%rd_db",
                 "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
@@ -1293,9 +1387,10 @@ fn build_stage4_hopper_wgmma(
     ];
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_s", n_acc_regs));
+        reg_decls.push(step_scale_registers());
     }
     if !staging.is_empty() {
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_a", "%rd_b"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_a", "%rd_b", "%rd_b1"]));
     }
     let reg_decls = staging.with_registers(reg_decls);
 
@@ -1384,6 +1479,7 @@ fn build_stage4_mma_sync(
         body.push("ld.param.u64 %rd_b, [p_b];".into());
         body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
     }
+    emit_load_b_part(&mut body, spec.b_parts, uses_tma, "b");
     if has_step_scales || is_block_scaled_in {
         body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
         body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
@@ -1418,11 +1514,8 @@ fn build_stage4_mma_sync(
         body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
     }
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
-    if is_swiglu {
-        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
-    } else {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-    }
+    emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     // Row byte stride of K for `cp.async.cg` bounds checks.
     let k_elem_shift = match req.dtype {
         MmaDType::Tf32 => 2u32,
@@ -1545,7 +1638,9 @@ fn build_stage4_mma_sync(
     let b_tile = b_read.map(|read| ReadTile::of(read.stored, plan.tile_k, a_region));
     let a_row_src = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
     let b_row_src = if is_swiglu {
-        TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+        // A gated pair's values where they lie apart from its gates (`Stage4GemmSpec::b_parts`).
+        let up = (spec.b_parts == 2).then_some("%rd_b1");
+        TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up, warp_n }
     } else {
         TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
     };
@@ -1633,8 +1728,10 @@ fn build_stage4_mma_sync(
                             body.push(format!("mov.f32 {sreg}, 0f00000000;"));
                             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                             body.push(format!("@!%p_col_ok bra {lbl};"));
-                            body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, %r_N;"));
-                            body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                            let col = emit_step_scale_column(body, "%r_gcol", spec.input_tiled_scales);
+                            let row = step_scale_row(spec.input_tiled_scales);
+                            body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, {row};"));
+                            body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
                             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                             body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
@@ -1850,7 +1947,7 @@ fn build_stage4_mma_sync(
                         psbase,
                         a_region,
                         "%rd_b",
-                        "%r_N",
+                        b_rows(spec.b_parts),
                         "%r_K",
                         "%r_kcoord",
                         b_row_src,
@@ -2114,7 +2211,7 @@ fn build_stage4_mma_sync(
                 "%r_kcoord",
                 "%r_arow",
                 "%r_bcol",
-                "%r_ldo",
+                tma_up(spec.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
                 pbar,
                 a_region,
                 if is_swiglu { 4 } else { 0 },
@@ -2178,7 +2275,7 @@ fn build_stage4_mma_sync(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_sfa", "%rd_sfb", "%rd_bias",
+                "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_a", "%rd_b", "%rd_b1", "%rd_sfa", "%rd_sfb", "%rd_bias",
                 "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem",
                 "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
@@ -2193,6 +2290,7 @@ fn build_stage4_mma_sync(
                 "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
+        step_scale_registers(),
     ];
     if a_read.is_some() || b_read.is_some() {
         reg_decls = with_tile_read_registers(reg_decls);
@@ -2269,18 +2367,21 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    // Input scales in tiles: block-scaled inputs' (`[.., 32, 16]` tiles), or B's step scales one each 128 columns.
     if spec.input_tiled_scales
         && !matches!(
             spec.req.scale_mode,
-            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::StepScales1x128
         )
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act) {
+    if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
+        || !parts_taken(spec.b_parts, spec.req, hooks.b.is_some())
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
     let exec_family = plan.exec_family();
     hooks.sums_on(exec_family, plan.tile_n, spec.req)?;
     if matches!(
@@ -2300,7 +2401,7 @@ pub fn plan_stage4_gemm_hooked(
     };
     let hook_tag = hooks.tag();
     let kernel_name = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -2315,6 +2416,7 @@ pub fn plan_stage4_gemm_hooked(
             "grid"
         },
         if spec.b_kn { "_kn" } else { "" },
+        if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.input_tiled_scales { "_its" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,

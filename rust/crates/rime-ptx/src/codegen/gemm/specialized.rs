@@ -3860,7 +3860,8 @@ mod tests {
         assert_eq!((gmm_plan.tile_m, gmm_plan.cluster_ctas), (256, 2));
         let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
         req: gmm_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert_eq!(gmm_k.formal_abi.required_cluster, [2, 1, 1]);
         assert!(gmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));
@@ -3882,7 +3883,8 @@ mod tests {
         assert_eq!((tgmm_plan.tile_m, tgmm_plan.cluster_ctas), (256, 2));
         let tgmm_k = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
         req: tgmm_req,
-        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn: false,
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert_eq!(tgmm_k.formal_abi.required_cluster, [2, 1, 1]);
         assert!(tgmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));

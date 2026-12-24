@@ -31,12 +31,13 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
-    NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
-    format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
-    validate_gemm_round_pre_act,
+    NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
+    emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major,
+    legalize_gemm_isa_request, step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
 use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, epilogue_element};
+use crate::codegen::gemm::persistent::{b_rows, emit_gated_rows, emit_load_b_part, parts_taken, tma_up};
 use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::plan::{
@@ -67,6 +68,8 @@ pub struct GroupedGemmSpec {
     pub req: GemmPlanRequest,
     /// When `true` (on `GroupedGmm`), `W` is N-minor `[G, K, N]` instead of K-minor `[G, N, K]`.
     pub b_kn: bool,
+    /// The buffers `W` lies in side by side along N (`Stage4GemmSpec::b_parts`), each `[G, N_p, K]`.
+    pub b_parts: u8,
     /// Optional traced device-buffer tensor/column epilogue scale operands.
     pub epilogue_scales: GemmEpilogueScales,
     /// When `true`, block-scaled input scale tensors use Blackwell 128×4 tiled layout
@@ -188,7 +191,8 @@ fn grouped_output_mask(out: GemmOutputDType) -> u16 {
 }
 
 /// Emits 2D TMA loads for ungathered `A` (when `load_a_tma`) and 3D TMA loads for expert `W[g]`
-/// (`swiglu_b_segments ∈ {0, 2, 4}`).
+/// (`swiglu_b_segments ∈ {0, 2, 4}`), a gated pair's values from `up_map` `up_rows` rows past the gates'
+/// (`emit_tma_2d_atoms_stage4`'s).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_gmm_tma_atoms(
     body: &mut Vec<String>,
@@ -204,7 +208,7 @@ pub(crate) fn emit_gmm_tma_atoms(
     m_reg: &str,
     n_reg: &str,
     g_reg: &str,
-    ldo_reg: &str,
+    (up_map, up_rows): (&str, &str),
     bar_reg: &str,
     a_bytes: u32,
     swiglu_b_segments: u32,
@@ -234,17 +238,17 @@ pub(crate) fn emit_gmm_tma_atoms(
             n_reg,
             k_reg,
             Some(g_reg),
-            ldo_reg,
+            (up_map, up_rows),
             bar_reg,
             swiglu_b_segments == 2,
         );
     } else if swiglu_b_segments == 2 {
-        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {ldo_reg};"));
+        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
     } else if swiglu_b_segments == 4 {
         let q = rows_b / 4;
-        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {ldo_reg};"));
+        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
         body.push(format!("add.u32 %r_bcol_g1, {n_reg}, {q};"));
-        body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {ldo_reg};"));
+        body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
     }
     for atom in 0..num_atoms {
         if atom > 0 {
@@ -277,15 +281,15 @@ pub(crate) fn emit_gmm_tma_atoms(
                 "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst0}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}];"
             ));
             body.push(format!(
-                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [%rd_tmap_w, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}];"
+                "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}];"
             ));
         } else if swiglu_b_segments == 4 {
             let q_bytes = (rows_b / 4) * atom_bytes;
-            for (sidx, row_r) in [
-                (0u32, n_reg),
-                (1, "%r_bcol_u"),
-                (2, "%r_bcol_g1"),
-                (3, "%r_bcol_u1"),
+            for (sidx, row_r, map) in [
+                (0u32, n_reg, "%rd_tmap_w"),
+                (1, "%r_bcol_u", up_map),
+                (2, "%r_bcol_g1", "%rd_tmap_w"),
+                (3, "%r_bcol_u1", up_map),
             ] {
                 let off = b_off + sidx * q_bytes;
                 let dst = if off == 0 {
@@ -294,7 +298,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                     format!("[{b_base_reg} + {off}]")
                 };
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [%rd_tmap_w, {{{k_reg}, {row_r}, {g_reg}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{{k_reg}, {row_r}, {g_reg}}}], [{bar_reg}];"
                 ));
             }
         } else {
@@ -324,6 +328,10 @@ fn build_gmm_abi_and_params(
     let is_gated = req.epilogue.is_gated_packed();
     let a_uses_tma = plan.uses_tma && !has_gather;
     let w_uses_tma = plan.b_uses_tma;
+    // W's second part where it lies in two (`b_parts == 2`, a gated pair's values apart): the next argument,
+    // its offsets past it.
+    let parted = spec.b_parts == 2;
+    let offsets_arg = 2 + u8::from(parted);
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
 
     let in_mask = mma_dtype_mask(req.dtype);
@@ -337,12 +345,19 @@ fn build_gmm_abi_and_params(
     );
     let is_weight_only_mxfp8 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
     let d_any = DimConstraint::AnyPos;
-    let eq_n = DimConstraint::EqArgDim { arg: 1, dim: w_n_dim };
-    let eq_k = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let out_n = if is_gated {
-        DimConstraint::DivArgDim { arg: 1, dim: w_n_dim, div: 2 }
+    // The product's columns: W's rows, or its two parts' (`parted`).
+    let eq_n = if parted {
+        DimConstraint::MulDivArgDim { arg: 1, dim: w_n_dim, mul: 2, div: 1 }
     } else {
-        eq_n
+        DimConstraint::EqArgDim { arg: 1, dim: w_n_dim }
+    };
+    let eq_k = DimConstraint::EqArgDim { arg: 0, dim: 1 };
+    // A gated pair's outputs half its product's columns: half W's rows, or a part's.
+    let halved = u16::from(is_gated && !parted) + 1;
+    let out_n = match (is_gated, parted) {
+        (true, true) => DimConstraint::EqArgDim { arg: 1, dim: w_n_dim },
+        (true, false) => DimConstraint::DivArgDim { arg: 1, dim: w_n_dim, div: 2 },
+        (false, _) => eq_n,
     };
     let tma_k_align: u32 = match req.dtype {
         MmaDType::Tf32 => 4,
@@ -398,9 +413,22 @@ fn build_gmm_abi_and_params(
         params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(1));
     }
+    if parted {
+        // Read as the first part (`emit_load_b_part`), its map the first's for the next parameter.
+        if w_uses_tma {
+            params.push(PtxParam { name: "tmap_w1".into(), kind: PtxParamKind::TensorMap });
+            param_roles.push(FormalParamRole::TmaInput(2));
+            let mut second = tma_expectations[tma_expectations.len() - 1];
+            second.param_index = (params.len() - 1) as u8;
+            tma_expectations.push(second);
+        } else {
+            params.push(PtxParam { name: "p_w1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(2));
+        }
+    }
     params.push(PtxParam { name: "p_offsets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(2));
-    scalar_rules.extend([ScalarParamRule::Any; 3]);
+    param_roles.push(FormalParamRole::DeviceArg(offsets_arg));
+    scalar_rules.extend(std::iter::repeat_n(ScalarParamRule::Any, usize::from(offsets_arg) + 1));
 
     // A bank's matrices from `first` on hold the call's groups' (`GroupedCall::first`): its offsets are the
     // call's `req.groups + 1`, its matrices at least the groups, so the bank's room past them is never negative.
@@ -437,19 +465,20 @@ fn build_gmm_abi_and_params(
     let mut arg_specs = vec![
         FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, k_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: w_dtype_mask, rank: Some(3), dims: w_dims, same_dtype_as_arg: w_same_as_arg },
-        FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [
-                offsets_len,
-                d_any,
-                d_any,
-                d_any,
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        },
     ];
+    if parted {
+        // Its second part lies as the first, matrix for matrix and row for row.
+        let mut dims = w_dims;
+        dims[0] = DimConstraint::EqArgDim { arg: 1, dim: 0 };
+        dims[usize::from(w_n_dim)] = DimConstraint::EqArgDim { arg: 1, dim: w_n_dim };
+        arg_specs.push(FormalBufferSpec { dtype_mask: w_dtype_mask, rank: Some(3), dims, same_dtype_as_arg: Some(1) });
+    }
+    arg_specs.push(FormalBufferSpec {
+        dtype_mask: s32_mask,
+        rank: Some(1),
+        dims: [offsets_len, d_any, d_any, d_any, d_any],
+        same_dtype_as_arg: None,
+    });
 
     if is_weight_only_mxfp8 {
         let k_blocks = DimConstraint::DivArgDim { arg: 0, dim: 1, div: 32 };
@@ -481,11 +510,17 @@ fn build_gmm_abi_and_params(
             dims: [k_blocks, DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
+        // A scale each column, or each 128 (`input_tiled_scales`: blockwise FP8's 128×128 weight blocks).
+        let columns = if spec.input_tiled_scales {
+            DimConstraint::CeilDivArgDim { arg: 1, dim: w_n_dim, div: 128 }
+        } else {
+            eq_n
+        };
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(3),
-            dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, k_blocks, eq_n, d_any, d_any],
+            dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, k_blocks, columns, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
@@ -666,7 +701,11 @@ fn build_gmm_abi_and_params(
     };
     scalar_rules.extend([
         ScalarParamRule::Any,
-        if first { ScalarParamRule::SubArgDim { arg: 2, dim: 0, sub: 1 } } else { ScalarParamRule::EqArgDim { arg: 1, dim: 0 } },
+        if first {
+            ScalarParamRule::SubArgDim { arg: offsets_arg, dim: 0, sub: 1 }
+        } else {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
+        },
         ScalarParamRule::EqArgDim { arg: 1, dim: w_n_dim },
         p_k_rule,
         ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
@@ -681,14 +720,14 @@ fn build_gmm_abi_and_params(
         ret_specs: &mut ret_specs,
     };
     let groups = if first {
-        DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 }
+        DimConstraint::SubMulArgDim { arg: offsets_arg, dim: 0, sub: 1, mul: 1 }
     } else {
         DimConstraint::EqArgDim { arg: 1, dim: 0 }
     };
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M_out, N_out]` and the groups.
         let rows = Extent::of(if has_gather { gather_arg_idx } else { 0 }, 0);
-        let cols = Extent { arg: 1, dim: w_n_dim, div: if is_gated { 2 } else { 1 } };
+        let cols = Extent { arg: 1, dim: w_n_dim, div: halved };
         hooked.declare(&mut declared, Extents { rows, cols, groups })?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`), K
@@ -796,7 +835,7 @@ fn build_gmm_hopper(
     let empty_bars = full_bars + stages * 8;
     let raw_bars = empty_bars + stages * 8;
     let mut staging =
-        Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some("%r_N"), stages, tx_bytes > 0, a_bytes + b_bytes);
+        Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some(b_rows(spec.b_parts)), stages, tx_bytes > 0, a_bytes + b_bytes);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
     let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     if !plan.uses_tma {
@@ -812,11 +851,13 @@ fn build_gmm_hopper(
         };
         staging.add_k_minor("%rd_a", rows, tile_m, 0, plan.swizzle, "A", a_read);
     }
+    // A gated pair's values, the group's matrix of them, where they lie apart from its gates (`b_parts`).
+    let up = (spec.b_parts == 2).then_some("%rd_wg1");
     if !b_uses_tma && spec.b_kn {
-        staging.add_n_minor("%rd_wg", tile_n, is_gated, a_bytes, b_kn_swz, plan.swizzle, b_read);
+        staging.add_n_minor(("%rd_wg", up), tile_n, is_gated, a_bytes, b_kn_swz, plan.swizzle, b_read);
     } else if !b_uses_tma {
         let rows = if is_gated {
-            TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n: tile_n }
+            TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up, warp_n: tile_n }
         } else {
             TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
         };
@@ -876,6 +917,7 @@ fn build_gmm_hopper(
         body.push("ld.param.u64 %rd_w, [p_w];".into());
         body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
     }
+    emit_load_b_part(&mut body, spec.b_parts, b_uses_tma, "w");
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     emit_load_first(&mut body, first);
@@ -911,11 +953,8 @@ fn build_gmm_hopper(
         }
     }
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
-    if is_gated {
-        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
-    } else {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-    }
+    emit_gated_rows(&mut body, is_gated, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     if req.dtype.is_block_scaled_fp4() {
         body.push("shr.u32 %r_kbytes, %r_K, 1;".into());
     } else {
@@ -939,7 +978,8 @@ fn build_gmm_hopper(
             }
             None => "%r_kbytes",
         };
-        body.push(format!("mul.wide.u32 %rd_w_stride, %r_N, {w_row};"));
+        // A group's matrix: B's rows, or a part's where B lies in two (`b_parts`).
+        body.push(format!("mul.wide.u32 %rd_w_stride, {}, {w_row};", b_rows(spec.b_parts)));
     }
     staging.emit_setup(&mut body);
     body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
@@ -1032,6 +1072,9 @@ fn build_gmm_hopper(
             body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
             body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
             body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
+            if spec.b_parts == 2 {
+                body.push("add.u64 %rd_wg1, %rd_w1, %rd_ep_off;".into());
+            }
         }
 
         body.push(format!("L_{p}T_LOOP:"));
@@ -1072,7 +1115,7 @@ fn build_gmm_hopper(
             "%r_arow",
             "%r_bcol",
             gw,
-            "%r_ldo",
+            tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
             bar,
             a_bytes,
             if is_gated { 2 } else { 0 },
@@ -1254,7 +1297,7 @@ fn build_gmm_hopper(
     // zero (the tile's first step's are zeroed before its walk).
     let promote = |body: &mut Vec<String>, _kidx: &str| {
         if has_step_scales {
-            emit_promote_step(body, n_groups, is_gated, has_gather, first);
+            emit_promote_step(body, n_groups, (is_gated, has_gather, first, spec.input_tiled_scales));
             for fi in 0..n_acc_regs {
                 body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
             }
@@ -1392,7 +1435,7 @@ fn build_gmm_hopper(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_tmap_a", "%rd_tmap_w", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
+                "%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w1", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
                 "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out",
                 "%rd_smem", "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr",
             ],
@@ -1407,7 +1450,7 @@ fn build_gmm_hopper(
         ),
     ];
     if !staging.is_empty() {
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_w", "%rd_wg", "%rd_w_stride"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_w", "%rd_wg", "%rd_w1", "%rd_wg1", "%rd_w_stride"]));
     }
     if first {
         reg_decls.extend(first_registers());
@@ -1422,6 +1465,7 @@ fn build_gmm_hopper(
             PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::U32, &["%r_tmp"]),
             PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+            step_scale_registers(),
         ]);
     }
     let reg_decls = staging.with_registers(reg_decls);
@@ -1448,8 +1492,12 @@ fn build_gmm_hopper(
 /// of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's (`sfb[group][k][col]`, a bank's
 /// group its matrix's, `bank_group`; a gated pair's up half at `ldo` past its gate's), into `%f_s*`; rows past the
 /// group, gathered rows past the source's (a table's -1 or `M_src`, whose A the copies zero) and columns past N add
-/// nothing.
-fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_gather: bool, first: bool) {
+/// nothing. `tiled`: the column scales one each 128 columns (`step_scale_row`).
+fn emit_promote_step(
+    body: &mut Vec<String>,
+    n_groups: u32,
+    (is_gated, has_gather, first, tiled): (bool, bool, bool, bool),
+) {
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
@@ -1482,7 +1530,7 @@ fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_
     }
     // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
     body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, %r_kidx;", bank_group(first)));
-    body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
+    body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {};", step_scale_row(tiled)));
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
     body.push("add.u32 %r_gc0, %r_bcol, %r_pr;".into());
@@ -1498,7 +1546,8 @@ fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_
             body.push("mov.f32 %f_cs, 0f00000000;".into());
             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
             body.push(format!("@!%p_col_ok bra {label};"));
-            body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+            let col = emit_step_scale_column(body, "%r_gcol", tiled);
+            body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
             body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
             body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
             body.push(format!("{label}:"));
@@ -1618,6 +1667,7 @@ fn build_gmm_mma_sync(
         body.push("ld.param.u64 %rd_w, [p_w];".into());
         body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
     }
+    emit_load_b_part(&mut body, spec.b_parts, w_uses_tma, "w");
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     emit_load_first(&mut body, first);
@@ -1659,11 +1709,8 @@ fn build_gmm_mma_sync(
     body.push("ld.param.u32 %r_K, [p_k];".into());
     body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
-    if is_gated {
-        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
-    } else {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-    }
+    emit_gated_rows(&mut body, is_gated, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     if req.dtype.is_block_scaled_fp4() {
         body.push("shr.u32 %r_kbytes, %r_K, 1;".into());
     } else {
@@ -1687,7 +1734,8 @@ fn build_gmm_mma_sync(
             }
             None => "%r_kbytes",
         };
-        body.push(format!("mul.wide.u32 %rd_w_stride, %r_N, {w_row};"));
+        // A group's matrix: B's rows, or a part's where B lies in two (`b_parts`).
+        body.push(format!("mul.wide.u32 %rd_w_stride, {}, {w_row};", b_rows(spec.b_parts)));
     }
     body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
     body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
@@ -1781,6 +1829,9 @@ fn build_gmm_mma_sync(
         body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
         body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
+        if spec.b_parts == 2 {
+            body.push("add.u64 %rd_wg1, %rd_w1, %rd_ep_off;".into());
+        }
     }
     if req.epilogue.has_bias() {
         body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
@@ -1832,7 +1883,9 @@ fn build_gmm_mma_sync(
         TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_gend" }
     };
     let b_row_src = if is_gated {
-        TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+        // A gated pair's values, the group's matrix of them, where they lie apart from its gates (`b_parts`).
+        let up = (spec.b_parts == 2).then_some("%rd_wg1");
+        TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up, warp_n }
     } else {
         TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
     };
@@ -2002,7 +2055,7 @@ fn build_gmm_mma_sync(
             if has_step_scales {
                 emit_promote_mma_sync_step(
                     body, kidx, (m_atoms, n_atoms), (warp_m, if is_gated { warp_n / 2 } else { warp_n }), is_gated,
-                    (has_gather, first),
+                    (has_gather, first, spec.input_tiled_scales),
                 );
             }
     };
@@ -2053,7 +2106,7 @@ fn build_gmm_mma_sync(
                 psbase,
                 a_region,
                 "%rd_wg",
-                "%r_N",
+                b_rows(spec.b_parts),
                 "%r_K",
                 "%r_kcoord",
                 b_row_src,
@@ -2249,6 +2302,9 @@ fn build_gmm_mma_sync(
         body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
         body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
+        if spec.b_parts == 2 {
+            body.push("add.u64 %rd_wg1, %rd_w1, %rd_ep_off;".into());
+        }
         body.push("L_CPT_LOOP:".into());
         body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
         body.push("@%p_tdone bra L_CPG_ADV;".into());
@@ -2332,7 +2388,7 @@ fn build_gmm_mma_sync(
                 "%r_arow",
                 "%r_bcol",
                 gw,
-                "%r_ldo",
+                tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
                 pbar,
                 a_region,
                 if is_gated { 4 } else { 0 },
@@ -2467,6 +2523,8 @@ fn build_gmm_mma_sync(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_a", "%rd_w", "%rd_wg", "%rd_off", "%rd_sfa",
+                // B's second part (`b_parts`): its map, its address, a group's matrix of it.
+                "%rd_tmap_w1", "%rd_w1", "%rd_wg1",
                 "%rd_sfb_all", "%rd_sfb", "%rd_gath", "%rd_bias_all", "%rd_bias", "%rd_b_col_all",
                 "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_smem", "%rd_w_stride",
                 "%rd_ep_off", "%rd_ep_ptr",
@@ -2487,6 +2545,7 @@ fn build_gmm_mma_sync(
             PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs0", "%f_cs1"]),
             PtxRegDecl::named(PtxType::U64, &["%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+            step_scale_registers(),
         ]);
     }
     if first {
@@ -2522,14 +2581,14 @@ fn build_gmm_mma_sync(
 /// its row's scale of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's
 /// (`sfb[group][k][col]`, a bank's group its matrix's, `bank_group`; a gated pair's up half at `ldo` past its
 /// gate's), into `%f*`; rows past the group, gathered rows past the source's (a table's -1 or `M_src`, whose A the
-/// copies zero) and columns past N add nothing.
+/// copies zero) and columns past N add nothing. `tiled`: the column scales one each 128 columns (`step_scale_row`).
 fn emit_promote_mma_sync_step(
     body: &mut Vec<String>,
     kidx: &str,
     (m_atoms, n_atoms): (u32, u32),
     (warp_m, warp_out_n): (u32, u32),
     is_gated: bool,
-    (has_gather, first): (bool, bool),
+    (has_gather, first, tiled): (bool, bool, bool),
 ) {
     body.push("and.b32 %r_ln, %r_tid, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -2541,7 +2600,7 @@ fn emit_promote_mma_sync_step(
     body.push("add.u32 %r_cbase_tile, %r_cbase_tile, %r_tmp;".into());
     // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
     body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, {kidx};", bank_group(first)));
-    body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
+    body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {};", step_scale_row(tiled)));
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
     let half = n_atoms / 2;
@@ -2579,7 +2638,8 @@ fn emit_promote_mma_sync_step(
                 body.push(format!("mov.f32 {scale}, 0f00000000;"));
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push(format!("@!%p_col_ok bra {label};"));
-                body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+                let col = emit_step_scale_column(body, "%r_gcol", tiled);
+                body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
                 body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
                 body.push(format!("ld.global.f32 {scale}, [%rd_ep_ptr];"));
                 body.push(format!("{label}:"));
@@ -2677,11 +2737,8 @@ fn build_gmm_weight_only_mxfp8(
     body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
 
-    if is_gated {
-        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
-    } else {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-    }
+    emit_gated_rows(&mut body, is_gated, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     body.push("shl.b32 %r_kbytes, %r_K, 1;".into());
     body.push("shr.u32 %r_kblks, %r_K, 5;".into());
     body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_K;".into());
@@ -2804,7 +2861,7 @@ fn build_gmm_weight_only_mxfp8(
             // 2. Stage `W_codes[tile_n, tile_k]` (`F8E4M3`) via 16B `cp.async.cg`.
             body.push(format!("mul.lo.u32 %r_koff, {pk}, {tile_k};"));
             let b_src = if is_gated {
-                TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", warp_n }
+                TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up: None, warp_n }
             } else {
                 TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
             };
@@ -2836,7 +2893,7 @@ fn build_gmm_weight_only_mxfp8(
                 body.push(format!("mov.u32 %r_kblk, {pk};"));
             }
             body.push("setp.lt.u32 %p_k_in, %r_kblk, %r_kblks;".into());
-            emit_resolve_tile_row(body, b_src, "%r_lr");
+            emit_resolve_tile_row(body, b_src, "%r_lr", None);
             body.push("mov.u32 %r_cvt, 127;".into());
             body.push(format!("@!%p_r_in bra L_WMST_{itag};"));
             body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_kblks;".into());
@@ -3117,12 +3174,14 @@ pub fn plan_grouped_gmm_called(
     );
     let is_weight_only_mxfp8 = matches!(spec.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
     if (spec.b_kn && (is_block_scaled_in || is_weight_only_mxfp8))
-        || (spec.input_tiled_scales && !is_block_scaled_in)
+        // Input scales in tiles: block-scaled inputs', or each matrix's step scales one each 128 columns.
+        || (spec.input_tiled_scales && !is_block_scaled_in && !spec.req.scale_mode.is_per_step())
         || !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
+        || !parts_taken(spec.b_parts, spec.req, hooks.b.is_some())
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
@@ -3164,7 +3223,7 @@ pub fn plan_grouped_gmm_called(
         if call.scatter { "_sct" } else { "" }
     );
     let kernel_name = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -3173,6 +3232,7 @@ pub fn plan_grouped_gmm_called(
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         if spec.b_kn { "_kn" } else { "" },
+        if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
         if req.uses_pdl { "_pdl" } else { "" },
@@ -4290,8 +4350,10 @@ pub fn plan_grouped_tgmm_called(
         spec.req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     );
+    // A kernel gradient's one cotangent buffer: B in parts is a product's alone.
     if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm)
         || spec.b_kn
+        || spec.b_parts != 1
         || spec.round_pre_act
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || (spec.input_tiled_scales && !is_block_scaled_in)
@@ -4299,7 +4361,7 @@ pub fn plan_grouped_tgmm_called(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, false, GemmReads::NONE)?;
+    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), GemmReads::NONE)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
