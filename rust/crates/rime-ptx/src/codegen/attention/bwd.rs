@@ -1206,7 +1206,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             surface::emit_bias(&mut body, spec, "0", "%r_kv_tok", &format!("%f_s{c}"));
             emit_score_mask_pred(&mut body, spec, ("%r_q_tok", "%r_q_tok"), "%r_kv_tok");
             surface::emit_key_id(&mut body, spec, "%r_kv_tok");
-            surface::emit_span_pred(&mut body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
+            surface::emit_span_pred(&mut body, spec, ("0", false), "%r_kv_tok", (col / 32, col % 32));
             let stands = surface::emit_hide_backward(&mut body, spec, &format!("%f_s{c}"), ("%r_q_tok", "%r_kv_tok"));
             body.push(format!("sub.f32 %f_p{c}, %f_s{c}, %f_lse;"));
             surface::emit_lse_tail(&mut body, spec, "0", &format!("%f_p{c}"));
@@ -1991,7 +1991,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 }
                 surface::emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{idx}"));
                 emit_score_mask_pred(body, spec, (q_reg, q_reg), "%r_kv_tok");
-                surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
+                surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
                 let stands = surface::emit_hide_backward(body, spec, &format!("%f_s{idx}"), (q_reg, "%r_kv_tok"));
                 body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
                 surface::emit_lse_tail(body, spec, slot, "%f_p_val");

@@ -36,7 +36,7 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
@@ -722,6 +722,30 @@ ptxas: &Path, version: Version) -> Report {
         ] {
             let label = format!("{label}_{form}");
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // Packed documents by their ids on a Blackwell tile of 128 keys, a row's every score in registers beside the
+        // document bits of its keys (Dew's packed bf16 heads of 64, row 20043).
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) && !g2 {
+            let label = format!("{label}_documents_128x128");
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 2,
+                spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                ..AttentionSurface::default()
+            };
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                block_kv: 128,
+                head_dim: 64,
+                value_dim: 64,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                surface,
+                ..spec.clone()
+            };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
@@ -3956,6 +3980,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 reads: false,
                 slots: ChunkSlots::NONE,
                 gated: false,
+                readout: ChunkReadout::After,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3978,6 +4003,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             reads: false,
             slots: ChunkSlots::NONE,
             gated: false,
+            readout: ChunkReadout::After,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -4005,12 +4031,18 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             reads: false,
             slots: ChunkSlots::NONE,
             gated: false,
+            readout: ChunkReadout::After,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
         let forked = |mut spec: ChunkRecurrenceBwdSpec| {
-            spec.slots = ChunkSlots { given: 2, held: 3 };
+            spec.slots = ChunkSlots::of(2, 3);
+            spec
+        };
+        // A forked call's documents each adding an entry write to the memory it enters (`ChunkSlots::entries`).
+        let entered = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.slots = ChunkSlots { entries: 4, ..ChunkSlots::of(2, 3) };
             spec
         };
         // The linear rule's states, its values as they come.
@@ -4018,6 +4050,10 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             spec.req.delta_rule = false;
             spec
         };
+        // The state the queries read (`ChunkReadout`): before each token's update, or apart from each group of two
+        // tokens' writes.
+        let reading_out = |readout: ChunkReadout, kind| ChunkRecurrenceBwdSpec { readout, ..tabled(kind, false) };
+        let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4027,6 +4063,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
             ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
+            ("rec_s4_chunk_fwd_h_entries", emit_recurrence_chunk_fwd_h_ptx(entered(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_bwd_dq_dh_entries",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(entered(tabled(ChunkBwdDqDh, false)))),
+            ("rec_s4_chunk_fwd_o_before", emit_recurrence_chunk_fwd_o_ptx(reading_out(before, ChunkOutput))),
+            ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
+            ("rec_s4_chunk_bwd_wy_key_before",
+             emit_recurrence_chunk_bwd_wy_key_ptx(reading_out(before, ChunkBwdWyKey))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
