@@ -818,10 +818,9 @@ fn build_linear_ce_hopper(
 
     // Producer warpgroup: dec regs collectively, retire non-leader lanes immediately.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
     let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let mut rings: Vec<Ring> = Vec::new();
-    rings.extend(emit_producer(&mut body, ring, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
+    rings.extend(emit_producer(&mut body, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {};", plan.tile_k));
         emit_lce_tma_2d(
             body,
@@ -1025,8 +1024,7 @@ fn build_linear_ce_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls: staging.with_registers(reg_decls),
-        // Staged operands come by barriers of their own, which no template of the engine prints yet.
-        body: if staging.is_empty() { crate::codegen::sync_check::checked(body, &rings) } else { body.into() },
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
