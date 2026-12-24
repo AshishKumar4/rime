@@ -300,7 +300,9 @@ impl Part {
         let mut kernels: HashMap<_, &EmittedKernel> = HashMap::new();
         for_each(&compiled.steps, &mut |step| {
             if let Action::Launch(kernel) = &step.action {
-                kernel.launches.iter().for_each(|code| drop(kernels.entry(&code.kernel.formal_abi).or_insert(code)));
+                for code in &kernel.launches {
+                    kernels.entry(&code.kernel.formal_abi).or_insert(code);
+                }
             }
         });
         let code_bytes = kernels.values().map(|code| code.kernel.ptx_text.len()).sum();
