@@ -24,7 +24,7 @@ use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
-    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_split, lanes_of_four, split_registers, splits_products,
+    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_split, lanes_of_four, splits_products, tf32_registers,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -3369,7 +3369,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), split_registers(spec), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -3751,7 +3751,7 @@ pub(super) fn build_attention_delta_kernel(
         params,
         directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0"]), split_registers(spec), vec![
+        reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",

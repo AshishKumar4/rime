@@ -1850,9 +1850,8 @@ pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
 /// half a unit, whose own 13 low bits the tensor cores drop, as `emit_split_products` multiplies them.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
     for (i, reg) in regs.iter().enumerate() {
+        emit_tf32_round(body, &format!("{prefix}h{i}"), reg);
         body.extend([
-            format!("add.u32 {prefix}h{i}, {reg}, 4096;"),
-            format!("and.b32 {prefix}h{i}, {prefix}h{i}, 0xFFFFE000;"),
             format!("mov.b32 %f_split, {reg};"),
             format!("mov.b32 %f_split_hi, {prefix}h{i};"),
             "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
@@ -1861,12 +1860,25 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
     }
 }
 
-/// Emits the rounding of fp32 operand registers `regs` to their nearest TF32 in place, as XLA's TF32 products round
-/// their operands (`cvt.rna.tf32.f32` by integer steps, as `emit_tf32_split`'s leading part): the tensor cores would
-/// drop the 13 bits past TF32's 10, truncating toward zero.
+/// Emits `dst`, the TF32 nearest the fp32 bits of `src` (ties away from zero), infinities and NaNs as they are: half a
+/// TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past TF32's 10 are cleared
+/// (`cvt.rna.tf32.f32` by integer steps), where the exponent is not all ones; there a NaN's carry would reach the sign
+/// (NVIDIA's canonical `0x7fffffff` to `-0`).
+fn emit_tf32_round(body: &mut Vec<String>, dst: &str, src: &str) {
+    body.extend([
+        format!("and.b32 %r_tf_bits, {src}, 0x7F800000;"),
+        "setp.eq.u32 %p_tf_special, %r_tf_bits, 0x7F800000;".into(),
+        format!("add.u32 %r_tf_bits, {src}, 4096;"),
+        "and.b32 %r_tf_bits, %r_tf_bits, 0xFFFFE000;".into(),
+        format!("selp.b32 {dst}, {src}, %r_tf_bits, %p_tf_special;"),
+    ]);
+}
+
+/// Emits the rounding of fp32 operand registers `regs` to their nearest TF32 in place (`emit_tf32_round`), as XLA's
+/// TF32 products round their operands: the tensor cores would drop the 13 bits past TF32's 10, truncating toward zero.
 pub(super) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
     for reg in regs {
-        body.extend([format!("add.u32 {reg}, {reg}, 4096;"), format!("and.b32 {reg}, {reg}, 0xFFFFE000;")]);
+        emit_tf32_round(body, reg, reg);
     }
 }
 
@@ -1883,18 +1895,24 @@ pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c
     ]);
 }
 
-/// The registers of split products (`emit_tf32_split`, `emit_split_products`), none where the call's are whole.
-pub(super) fn split_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
-    if !splits_products(spec) {
+/// The registers of a TF32 call's rounding (`emit_tf32_round`) and of split products (`emit_tf32_split`,
+/// `emit_split_products`), none where the call is not TF32.
+pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if spec.dtype != MmaDType::Tf32 {
         return Vec::new();
     }
-    vec![
-        PtxRegDecl::named(
-            PtxType::B32,
-            &["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3", "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3", "%r_sbh0", "%r_sbh1", "%r_sbl0", "%r_sbl1"],
-        ),
-        PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
-    ]
+    let mut registers =
+        vec![PtxRegDecl::named(PtxType::B32, &["%r_tf_bits"]), PtxRegDecl::named(PtxType::Pred, &["%p_tf_special"])];
+    if splits_products(spec) {
+        registers.extend([
+            PtxRegDecl::named(
+                PtxType::B32,
+                &["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3", "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3", "%r_sbh0", "%r_sbh1", "%r_sbl0", "%r_sbl1"],
+            ),
+            PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
+        ]);
+    }
+    registers
 }
 
 /// The registers `emit_two_row_tf32_p` takes.
@@ -4988,7 +5006,7 @@ fn build_mma_sync_attn_kernel(
             [tf32_p_registers().as_slice(), &[PtxRegDecl::named(PtxType::U32, &["%r_v_lane"])]].concat()
         } else {
             Vec::new()
-        }, split_registers(spec), vec![
+        }, tf32_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
