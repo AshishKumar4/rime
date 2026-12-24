@@ -1330,6 +1330,22 @@ fn what_costs_a_few_instructions_is_computed_in_each_loop_that_asks_for_it() {
     assert_eq!(launches(false), launches(true));
 }
 
+/// Loops that wait for nothing of each other are one kernel, launched once, whatever their shapes; one that waits for
+/// another's result is not.
+#[test]
+fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
+    let mut maker = Maker::new(1);
+    let (x, y) = (maker.param(Element::F32, &[8, 16]), maker.param(Element::F32, &[5]));
+    let a = maker.op(0, Op::Unary(Unary::Tanh), &[x], (Element::F32, &[8, 16]));
+    let b = maker.op(0, Op::Unary(Unary::Exp), &[y], (Element::F32, &[5]));
+    let sums = maker.reduce(0, a, &[1], Binary::Add, 0);
+    let program = maker.returns(&[a, b, sums]);
+    let (compiled, found, want) = both(&program, &mut Random(2));
+    near(&found, &want, &compiled);
+    // The sums wait for `a`.
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_))), 2);
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };
