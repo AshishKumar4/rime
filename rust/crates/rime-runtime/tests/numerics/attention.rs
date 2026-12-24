@@ -9,7 +9,7 @@ use rime_ptx::codegen::attention::{
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
-use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
@@ -662,13 +662,30 @@ fn surface_spec(
     pair: bool,
 ) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
-    // Heads wider than 128 take a backward's tiles of 32 rows with `mma.sync`, four column groups of warps taking each
-    // gradient's columns in parts, two stages of them in an A100's 164 KiB.
-    let quarter_rows = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    // Heads wider than 128 take tiles as the planner has them with `mma.sync`, whose shared memory holds as many stages as
+    // it does: a backward's 32 rows, four column groups of warps taking each gradient's columns in parts.
+    let wide_heads = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    let planned = || {
+        let kind = match direction {
+            AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
+            AttentionDirection::BackwardDkvDq => AttentionScheduleKind::PrefillBackward,
+        };
+        let req = AttentionPlanRequest {
+            batch: call.batch as u32,
+            seq_kv: call.keys as u32,
+            num_kv_heads: call.kv_heads as u32,
+            head_dim: call.width as u32,
+            value_dim: call.value_width as u32,
+            softcap,
+            ..request(kind, call.queries, call.heads)
+        };
+        let plan = derive_attention_plan(req, NvidiaTargetFacts::for_sm(target_sm).unwrap()).unwrap();
+        [plan.block_q, plan.block_kv, 1, plan.stages]
+    };
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        (_, AttentionDirection::BackwardDkvDq) if quarter_rows => [32, 32, 1, 2],
+        _ if wide_heads => planned(),
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
@@ -1052,7 +1069,11 @@ fn attention_takes_its_whole_surface() {
         let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
             let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
-            let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
+            // With `mma.sync` and no TMA, the 128-byte swizzle the public emitter defaults to: copies land plain rows.
+            let delta_spec = surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false);
+            let copies = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::AmpereAdaMmaSync);
+            let delta_spec = AttentionCodegenSpec { swizzle: if copies { SwizzleMode::B128 } else { delta_spec.swizzle }, ..delta_spec };
+            let delta = load(&gpu, &emit_attention_ptx(&delta_spec).unwrap());
             let got = if products {
                 f32s(&mut stream, &call.stats(), &carried_part)
             } else {
