@@ -467,6 +467,7 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
 /// per tile of queries its queries. The call reads its queries, keys and values (none past the keys where they are the
 /// keys' leading columns) and writes its outputs and both words of each row's statistics once. The program that walks the
 /// most tiles is the longest chain.
+#[cfg(test)]
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
     attention_work_with_grid(req, plan, (1, 1))
 }

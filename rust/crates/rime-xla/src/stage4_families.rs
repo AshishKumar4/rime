@@ -3053,13 +3053,14 @@ mod tests {
             composite_version: 1,
             target: b300,
             operands: vec![
-                TensorDesc { dtype: crate::wire::Dtype::Bf16, dims: vec![1, 256, 8, 64], is_constant: false },
-                TensorDesc { dtype: crate::wire::Dtype::Bf16, dims: vec![1, 256, 2, 64], is_constant: false },
-                TensorDesc { dtype: crate::wire::Dtype::Bf16, dims: vec![1, 256, 2, 64], is_constant: false },
+                tensor(Dtype::Bf16, &[1, 256, 8, 64], false),
+                tensor(Dtype::Bf16, &[1, 256, 2, 64], false),
+                tensor(Dtype::Bf16, &[1, 256, 2, 64], false),
             ],
             results: vec![
-                TensorDesc { dtype: crate::wire::Dtype::Bf16, dims: vec![1, 256, 8, 64], is_constant: false },
-                TensorDesc { dtype: crate::wire::Dtype::F32, dims: vec![1, 8, 256], is_constant: false },
+                tensor(Dtype::F32, &[1, 256, 8, 64], false),
+                tensor(Dtype::F32, &[1, 8, 256], false),
+                tensor(Dtype::F32, &[1, 8, 256], false),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
