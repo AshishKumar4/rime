@@ -5104,14 +5104,17 @@ mod tests {
         };
         let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
-        // Deterministic walks over column groups of `mma.sync`'s warps (two of 32 rows, four of heads wider than 128) add the
-        // groups' sums in order through shared memory the plan holds (`bwd::emit_ordered_rows`).
+        // Deterministic walks over column groups of warps (`mma.sync`'s two of 32 rows and four of heads wider than 128,
+        // Hopper's two warpgroups of such heads) add the groups' sums in order through shared memory the plan holds
+        // (`bwd::emit_ordered_rows`).
         for (sm, head, block, makes, deterministic) in [
             (TargetSm::Sm103a, 128, 128, walk, false),
             (TargetSm::Sm120a, 128, 64, walk, false),
             (TargetSm::Sm120a, 128, 64, of_output, false),
             (TargetSm::Sm80, 128, 32, walk, true),
             (TargetSm::Sm86, 256, 32, walk, true),
+            // Hopper's warpgroups each a column group of a wide head's 64 rows, in one walk of a delta call's queries.
+            (TargetSm::Sm90a, 256, 64, walk, true),
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(request(head, block, makes), facts).unwrap_or_else(|e| panic!("{sm:?} {head}: {e:?}"));
