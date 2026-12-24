@@ -564,7 +564,7 @@ mod tests {
         let (channel, shares) = (tensor(Dtype::F32, &[channels]), tensor(Dtype::F32, &[rows, spans, channels]));
         let starts = tensor(Dtype::S32, &[rows, length]);
         let head =
-            vec![tokens.clone(), tokens.clone(), tensor(Dtype::F32, &[channels, states]), laid.clone(), laid.clone(), channel.clone()];
+            [tokens.clone(), tokens.clone(), tensor(Dtype::F32, &[channels, states]), laid.clone(), laid.clone(), channel.clone()];
         let attrs = vec![
             ("span_tokens".into(), AttrValue::I64(i64::from(layout.tokens))),
             ("biased".into(), AttrValue::Bool(true)),
