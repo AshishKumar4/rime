@@ -550,8 +550,16 @@ inductive codegen.ir.MmaDType where
 | NvFp4 : codegen.ir.MmaDType
 | MxFp4 : codegen.ir.MmaDType
 
+/-- [rime_ptx::codegen::attention::plan::BackwardMakes]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 106:0-110:1
+    Visibility: public -/
+structure codegen.attention.plan.BackwardMakes where
+  key_grads : Bool
+  query_grads : Bool
+  delta_of_output : Bool
+
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 67:0-96:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 67:0-99:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionPlanRequest where
   kind : codegen.attention.plan.AttentionScheduleKind
@@ -572,6 +580,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   uses_pdl : Bool
   keeps_probabilities : Bool
   staged_key_bytes : Std.U32
+  makes : codegen.attention.plan.BackwardMakes
   requested_block_q : Std.U32
   requested_block_kv : Std.U32
   requested_stages : Std.U32
@@ -598,7 +607,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 100:0-122:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 117:0-139:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -621,7 +630,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 126:0-148:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 143:0-165:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -640,7 +649,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   staged_key_bytes : Std.U32
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 152:0-157:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 169:0-174:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
