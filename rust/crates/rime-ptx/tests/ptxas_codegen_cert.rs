@@ -601,6 +601,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let fwd_cases = [
         ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
+        // Orin: `mma.sync` without `fp8`, whose caches of codes convert by their bits.
+        ("attn_fwd_sm87", TargetSm::Sm87, 64, 64, 64, 2, 1, false, SwizzleMode::None),
         ("attn_fwd_sm90a", TargetSm::Sm90a, 64, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_1cta_sm100a", TargetSm::Sm100a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_2cta_sm100a", TargetSm::Sm100a, 256, 64, 128, 2, 2, true, SwizzleMode::B128),
