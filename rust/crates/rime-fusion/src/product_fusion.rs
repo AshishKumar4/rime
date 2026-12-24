@@ -650,22 +650,18 @@ fn capture_prologue(
     // ancestor as `root_val` (lane 0) and treating all other operands as side buffers.
     let mut visited: Vec<NodeId> = Vec::new();
     let mut seen: HashSet<NodeId> = HashSet::new();
-    let mut primary_root: Option<ValueId> = None;
 
     let mut cur = target_val;
-    loop {
+    let root_val = loop {
         let Some((nid, _)) = index.producer_of(cur) else {
-            primary_root = Some(cur);
-            break;
+            break cur;
         };
         if claimed.contains(&nid) || nid == dot_id || seen.contains(&nid) {
-            primary_root = Some(cur);
-            break;
+            break cur;
         }
         let node = graph.node(nid);
         if node.results.len() != 1 || !is_fusible_prologue_op(&node.op) {
-            primary_root = Some(cur);
-            break;
+            break cur;
         }
         if !grid.matches_element_grid(graph.value_shape(cur)) {
             return None;
@@ -700,9 +696,8 @@ fn capture_prologue(
                 return None;
             }
         }
-    }
+    };
 
-    let root_val = primary_root?;
     if visited.is_empty() || root_val == target_val {
         return None;
     }
