@@ -1560,10 +1560,20 @@ fn what_rime_recognizes_runs_as_its_kernel() {
     let weights = maker.op(0, Op::Broadcast { dims: vec![1] }, &[w32], wide);
     let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[normed, weights], wide);
     let out = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[rows, cols]));
-    let program = maker.returns(&[out]);
+    let mut program = maker.returns(&[out]);
+    let made: Vec<Value> = program.bodies[program.main().body].nodes.iter().flat_map(|node| node.results.clone()).collect();
+    for value in made {
+        let origin = crate::program::Origin { name: Some(format!("made {value}")), ..Default::default() };
+        program.origins.insert(value, origin);
+    }
     let (compiled, found, want) = both(&program, &mut maker.random);
     let is_norm = |step: &Step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.row_norm_fwd");
     assert_eq!(count(&compiled.steps, &is_norm), 1);
+    // What recognition makes anew was made where what it stands for was.
+    let plan = crate::plan::of(&compiled);
+    for held in plan.tensors.iter().filter(|held| matches!(held.kind, "temporary" | "output")) {
+        assert!(held.origin.name.is_some(), "{held:?} in {}", crate::plan::json(&plan));
+    }
     // Its definition is a function of its own, which reads nothing but its arguments.
     compiled.program.clone().checked().expect("a program whose functions read only their own");
     let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect() };
