@@ -36,7 +36,9 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::gemm_plan_seconds;
+use rime_ptx::codegen::cost::{
+    cheapest_attention_request_with_admit, gemm_plan_seconds,
+};
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmReads, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
@@ -2576,8 +2578,8 @@ fn codegen_plan_attention_launch<'py>(
         values_in_key,
         makes,
     };
-    let plan =
-        derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
+    let (_, plan) = cheapest_attention_request_with_admit(req, (1, 1), &facts, |_| Ok(()))
+        .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
     d.set_item("block_q", plan.block_q)?;

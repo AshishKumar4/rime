@@ -468,11 +468,19 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
 /// keys' leading columns) and writes its outputs and both words of each row's statistics once. The program that walks the
 /// most tiles is the longest chain.
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
+    attention_work_with_grid(req, plan, (1, 1))
+}
+
+fn attention_work_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+) -> Option<Work> {
     let tiles = prefill_key_tiles(req, plan.block_q, plan.block_kv);
     let walked = tiles.iter().sum::<u64>() as f64;
     let longest = tiles.iter().copied().max().unwrap_or(0) as f64;
-    let heads = f64::from(req.batch) * f64::from(req.num_q_heads);
-    let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads);
+    let heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
+    let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
     // The plan's heads are as wide as their tiles.
     let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
@@ -531,18 +539,20 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     Some(work)
 }
 
-fn attention_launch_geometry(
+fn attention_launch_geometry_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
     facts: &NvidiaTargetFacts,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
     if req.kind != AttentionScheduleKind::PrefillForward {
         return None;
     }
-    let work = attention_work(req, plan)?;
+    let work = attention_work_with_grid(req, plan, grid_z)?;
     let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
         * i64::from(req.batch)
         * i64::from(req.num_q_heads)
+        * i64::from(grid_z.0.max(1))
         * i64::from(plan.cluster_ctas.max(1))
         * i64::from(value_parts(false, plan.value_dim));
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
@@ -559,7 +569,7 @@ pub fn attention_plan_seconds(
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry(req, plan, facts) else {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, (1, 1), facts) else {
         return Ok(None);
     };
     quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
@@ -571,30 +581,56 @@ pub fn attention_plan_rank_key(
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry(req, plan, facts) else {
+    attention_plan_rank_key_with_grid(req, plan, (1, 1), facts)
+}
+
+fn attention_plan_rank_key_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
         return Ok(None);
     };
     ranked(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
 }
 
-/// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
-/// stays, and at the same rank key so does the planner's own tile, which is also the answer for the kinds that have no
-/// price. The planner's error stands only where no tile is legal.
-pub fn cheapest_attention_request(
+type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32));
+
+struct RankedAttentionTiles {
+    own_err: Option<AttentionPlanError>,
+    /// Legal `(block_q, block_kv, stages)` overrides sorted stably by CM02 rank key (`None` denotes
+    /// the planner's own un-overridden `req`, inserted first so ties preserve the default tile).
+    tiles: Vec<Option<(u32, u32, u32)>>,
+}
+
+fn prefill_attention_rank_cache(
+) -> &'static Mutex<HashMap<PrefillAttentionCacheKey, Arc<RankedAttentionTiles>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PrefillAttentionCacheKey, Arc<RankedAttentionTiles>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rank_prefill_attention_tiles(
     req: AttentionPlanRequest,
+    grid_z: (u32, u32),
     facts: &NvidiaTargetFacts,
-) -> Result<AttentionPlanRequest, AttentionPlanError> {
-    let own = derive_attention_plan(req, *facts);
-    let mut least = match &own {
-        Ok(plan) => match attention_plan_rank_key(&req, plan, facts)? {
-            Some(key) => key,
-            None => return Ok(req),
-        },
-        Err(_) => f64::INFINITY,
+) -> Result<RankedAttentionTiles, AttentionPlanError> {
+    let mut scored: Vec<(f64, Option<(u32, u32, u32)>)> = Vec::new();
+    let own_err = match derive_attention_plan(req, *facts) {
+        Ok(plan) => {
+            if let Some(key) = attention_plan_rank_key_with_grid(&req, &plan, grid_z, facts)? {
+                scored.push((key, None));
+                None
+            } else {
+                return Ok(RankedAttentionTiles { own_err: None, tiles: vec![None] });
+            }
+        }
+        Err(err) => Some(err),
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
     let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
-    let mut best = own.map(|_| req);
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
             // Rings as deep as shared memory holds: a deeper one only takes more, so the first that no plan holds ends them.
@@ -607,8 +643,8 @@ pub fn cheapest_attention_request(
                     ..req
                 };
                 let Ok(plan) = derive_attention_plan(tile, *facts) else { break };
-                if let Some(key) = attention_plan_rank_key(&tile, &plan, facts)?.filter(|key| *key < least) {
-                    (least, best) = (key, Ok(tile));
+                if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
+                    scored.push((key, Some((block_q, block_kv, stages))));
                 }
                 if req.requested_stages > 0 {
                     break;
@@ -617,7 +653,87 @@ pub fn cheapest_attention_request(
             }
         }
     }
-    best
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tiles = scored.into_iter().map(|(_, tile)| tile).collect();
+    Ok(RankedAttentionTiles { own_err, tiles })
+}
+
+/// `req` with the prefill forward tile whose plan has the lowest CM02 rank key among legal plans
+/// accepted by `derive_attention_plan` and `admit`. `grid_z = (q_heads, kv_heads)` scales head
+/// counts and launch programs when a caller maps heads onto grid Z (e.g. `Bshd`) rather than
+/// `batch * num_q_heads`. What `req` states stays, and at equal rank key so does the planner's own
+/// tile (also returned directly when all three tile sides are pinned or when the kind has no CM02
+/// price). The planner's or `admit`'s error stands when no legal admitted tile exists.
+pub fn cheapest_attention_request_with_admit(
+    req: AttentionPlanRequest,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+    mut admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), AttentionPlanError>,
+) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), AttentionPlanError> {
+    let norm_grid = (grid_z.0.max(1), grid_z.1.max(1));
+    if req.kind != AttentionScheduleKind::PrefillForward
+        || (req.requested_block_q > 0 && req.requested_block_kv > 0 && req.requested_stages > 0)
+    {
+        let plan = derive_attention_plan(req, *facts)?;
+        admit(&plan)?;
+        return Ok((req, plan));
+    }
+
+    let cache_key: PrefillAttentionCacheKey = (req, *facts, norm_grid);
+    let cached = {
+        let guard = prefill_attention_rank_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&cache_key).cloned()
+    };
+    let ranked = match cached {
+        Some(entry) => entry,
+        None => {
+            let computed = Arc::new(rank_prefill_attention_tiles(req, norm_grid, facts)?);
+            let mut guard = prefill_attention_rank_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(cache_key, Arc::clone(&computed));
+            computed
+        }
+    };
+
+    let mut own_admit_err: Option<AttentionPlanError> = None;
+    for &tile in &ranked.tiles {
+        let asked = match tile {
+            None => req,
+            Some((bq, bkv, st)) => AttentionPlanRequest {
+                requested_block_q: bq,
+                requested_block_kv: bkv,
+                requested_stages: st,
+                ..req
+            },
+        };
+        let Ok(plan) = derive_attention_plan(asked, *facts) else {
+            continue;
+        };
+        match admit(&plan) {
+            Ok(()) => return Ok((asked, plan)),
+            Err(err) if tile.is_none() => own_admit_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    Err(own_admit_err
+        .or(ranked.own_err)
+        .unwrap_or(AttentionPlanError::TileUnsupportedOnFamily))
+}
+
+/// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
+/// stays, and at the same rank key so does the planner's own tile, which is also the answer for the kinds that have no
+/// price. The planner's error stands only where no tile is legal.
+pub fn cheapest_attention_request(
+    req: AttentionPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Result<AttentionPlanRequest, AttentionPlanError> {
+    cheapest_attention_request_with_admit(req, (1, 1), facts, |_| Ok(())).map(|(asked, _)| asked)
 }
 
 /// One Stage 4 `rows` kernel specification whose launch plan and thread count `cost` prices through
@@ -1674,6 +1790,52 @@ mod tests {
             let apart = attention_work(&AttentionPlanRequest { values_in_key: false, ..req }, &plan).unwrap();
             assert_eq!(apart.device_bytes - work.device_bytes, 1024.0 * 400.0 * 2.0, "{sm:?}");
         }
+    }
+
+    #[test]
+    fn cheapest_attention_with_admit_scales_grid_z_and_honors_admit() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let flat = AttentionPlanRequest {
+            batch: 2,
+            num_q_heads: 32,
+            num_kv_heads: 8,
+            ..prefill(1024, 128, AttentionMask::Causal)
+        };
+        let bshd = AttentionPlanRequest {
+            batch: 2,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            ..flat
+        };
+        let (_, p_flat) = cheapest_attention_request_with_admit(flat, (1, 1), &b300, |_| Ok(())).unwrap();
+        let (_, p_bshd) = cheapest_attention_request_with_admit(bshd, (32, 8), &b300, |_| Ok(())).unwrap();
+        assert_eq!(
+            (p_bshd.block_q, p_bshd.block_kv, p_bshd.stages),
+            (p_flat.block_q, p_flat.block_kv, p_flat.stages),
+            "grid_z=(32,8) must rank identically to flattened batch=2,q=32,kv=8"
+        );
+        // Rejecting the top-ranked tile falls back to the next legal admitted tile.
+        let (_, p_alt) = cheapest_attention_request_with_admit(flat, (1, 1), &b300, |p| {
+            if (p.block_q, p.block_kv, p.stages) == (p_flat.block_q, p_flat.block_kv, p_flat.stages) {
+                Err(AttentionPlanError::TileUnsupportedOnFamily)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_ne!((p_alt.block_q, p_alt.block_kv, p_alt.stages), (p_flat.block_q, p_flat.block_kv, p_flat.stages));
+        // Rejecting a fully pinned request propagates the admit error rather than returning Ok.
+        let pinned = AttentionPlanRequest {
+            requested_block_q: p_flat.block_q,
+            requested_block_kv: p_flat.block_kv,
+            requested_stages: p_flat.stages,
+            ..flat
+        };
+        let err = cheapest_attention_request_with_admit(pinned, (1, 1), &b300, |_| {
+            Err(AttentionPlanError::TmemBudgetExceeded)
+        })
+        .unwrap_err();
+        assert_eq!(err, AttentionPlanError::TmemBudgetExceeded);
     }
 
     #[test]
