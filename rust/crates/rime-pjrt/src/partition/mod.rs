@@ -215,7 +215,7 @@ fn numbered(order: &[u32], devices: u32) -> Vec<u32> {
 /// The bodies that the program runs: not the definition of a composite that was taken apart, whose bodies its operations
 /// still name, so that nothing is done to those twice, or said of the program as it no longer is. Each comes before those
 /// within it.
-fn live(program: &Program) -> Vec<usize> {
+pub(super) fn live(program: &Program) -> Vec<usize> {
     within(program, &[program.main().body])
 }
 
