@@ -784,8 +784,11 @@ impl Pass<'_, '_> {
         let once_each = parts.len() == asked.len();
         // What costs about as little as moving an element is computed again wherever it is asked for: there it is hidden
         // behind what those loops read and write, and a loop of its own is a launch.
+        // Where a loop asks for it at several places, as each turn of a prefix sum asks for the turn before it twice, it
+        // is computed for each, which costs less than a launch while all of that is fewer turns than one is worth.
         if is_cheap(&node.op) {
-            return few && once_each;
+            let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
+            return few && (once_each || all <= FOLD);
         }
         let (first, _, _) = asked[0];
         let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);

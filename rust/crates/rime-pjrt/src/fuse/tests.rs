@@ -1393,6 +1393,26 @@ fn two_tensors_side_by_side_are_put_together_where_they_are_read() {
     near(&found, &want, &compiled);
 }
 
+/// A short prefix sum, as JAX's sums over a window of all before each are of turns that each add the turn before shifted,
+/// is one launch: each turn is computed again wherever the next asks for it.
+#[test]
+fn a_short_prefix_sum_is_one_launch() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::S32, &[16]);
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let mut sums = x;
+    for done in [1u64, 2, 4, 8] {
+        let kept = maker.op(0, Op::Slice { start: vec![0], stride: vec![1] }, &[sums], (Element::S32, &[16 - done]));
+        let shifted = Op::Pad { low: vec![done as i64], interior: vec![0] };
+        let shifted = maker.op(0, shifted, &[kept, zero], (Element::S32, &[16]));
+        sums = maker.op(0, Op::Binary(Binary::Add), &[sums, shifted], (Element::S32, &[16]));
+    }
+    let program = maker.returns(&[sums]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_))), 1);
+    assert!(found == want);
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };
