@@ -90,13 +90,13 @@ aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them)
 bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) + 2×P for backward, with a third P where the CTA holds one
 (`owns`, `ownsProbTile`)). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-    (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages staged : Nat) (owns : Bool) : Nat :=
+    (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages staged : Nat) (queries owns : Bool) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
   if is_bwd = true then
     1024 +
     (alignedTileBytesNat dtype (block_kv * hd) + alignedTileBytesNat dtype (block_kv * dv)) +
     stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat dtype (local_q * dv)) +
-    (if owns = true then 3 else 2) * alignedTileBytesNat dtype (local_q * block_kv)
+    (if owns = true then 3 else if queries = true then 2 else 0) * alignedTileBytesNat dtype (local_q * block_kv)
   else
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
     codeAreas family stages * alignUp1024 (local_kv * staged) +

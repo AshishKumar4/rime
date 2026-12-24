@@ -4932,6 +4932,72 @@ mod tests {
 
     /// A window shorter than the ring leaves the loop fewer tiles than stages. The kernel must then hold no
     /// stage and no code that such a loop never gets to.
+    /// A delta call's plan holds what it makes, so that what it emits is what it planned: a walk's tiles of queries and no
+    /// `P` or `dS`, as many stages as those leave room for (two on an SM103 square of 128 keys at heads 128, where a full
+    /// backward's tiles leave one), and the output's own kernel, which fits beside SM120's 99 KiB where a walk of heads
+    /// 256 does not.
+    #[test]
+    fn a_delta_call_plans_what_it_makes() {
+        let request = |head: u32, block: u32, makes: BackwardMakes| AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 512,
+            seq_kv: 512,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            head_dim: head,
+            value_dim: head,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: block,
+            requested_block_kv: block,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes,
+        };
+        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false };
+        let of_output = BackwardMakes { delta_of_output: true, ..walk };
+        for (sm, head, block, makes) in [(TargetSm::Sm103a, 128, 128, walk), (TargetSm::Sm120a, 128, 64, walk), (TargetSm::Sm120a, 256, 64, of_output)] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let plan = derive_attention_plan(request(head, block, makes), facts).unwrap_or_else(|e| panic!("{sm:?} {head}: {e:?}"));
+            if makes == walk {
+                assert_eq!(plan.stages, 2, "{sm:?} {head}: a delta walk's stages");
+            }
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_delta_{head}"),
+                target_sm: sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: head,
+                value_dim: head,
+                stages: plan.stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: plan.swizzle,
+                surface: AttentionSurface { delta: true, delta_products: makes == walk, dq_only: true, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let kernel = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{sm:?} {head}: {e}"));
+            assert_eq!(kernel.smem_bytes, plan.smem_bytes, "{sm:?} {head}: the shared memory planned is what it takes");
+        }
+    }
+
     #[test]
     fn short_windows_emit_on_every_family() {
         use crate::codegen::reduction::ReductionIoDType;
