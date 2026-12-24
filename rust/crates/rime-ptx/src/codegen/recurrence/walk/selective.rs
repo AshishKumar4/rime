@@ -11,6 +11,12 @@
 //! bits every run); the step's `x_t sum_n q_t B + sum_n A q_t a_t h_{t-1}`; the write's `delta_t sum_n q_t B + D dy_t`;
 //! and each span's shares of the rates' `sum_t delta_t q_t a_t h_{t-1}`, the skip's `sum_t dy_t x_t` and the bias's
 //! (the step's gradient through its softplus, `sigmoid(dt + bias)`), which the caller sums over the spans.
+//!
+//! A forked scan (`WalkSlots`) reads each token's pair of its forks table with its step: a document's first token
+//! takes a state up from its table slot (`%rd_fl{i}`) before its update, or opens from zero states (a load of zero,
+//! its decay zero), and a storing document's last token leaves the state in its held slot (`%rd_fs{i}`) after it.
+//! Walked back, a storing token first takes up its held slot's gradient, and a document's first token adds its
+//! entering states' cotangent to its slot's gradient (`%rd_fg{i}`) and carries none to the token before it.
 
 use super::*;
 use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, emit_softplus};
@@ -21,6 +27,15 @@ use crate::codegen::recurrence::lanes::emit_mask_ptr;
 /// halved B and C gradient.
 const TURN_VALUES: u32 = 8;
 
+/// A forked walk's further registers a token of its turn (`WalkSlots`): its table addresses, the slot it loads, its
+/// gradient's and the held slot it stores, a pair each.
+const FORKED_VALUES: u32 = 6;
+
+/// A token's registers in a turn of a walk, forked or not.
+fn turn_values(forked: bool) -> u32 {
+    if forked { TURN_VALUES + FORKED_VALUES } else { TURN_VALUES }
+}
+
 /// A thread's registers beside its turn's (`TURN_VALUES`): its rates, its states' carries and its rates' gradient a
 /// state each, its skip, its bias and their gradients, and the walk's scalars.
 fn held(states: u32) -> u32 {
@@ -28,15 +43,15 @@ fn held(states: u32) -> u32 {
 }
 
 /// The turn of a selective walk of `states` states, both directions': the most tokens, a power of two, whose values
-/// (`TURN_VALUES`) a thread's registers hold beside its own (`held`).
-pub(super) fn turn(states: u32, facts: NvidiaTargetFacts) -> u32 {
-    let room = facts.thread_registers.saturating_sub(held(states)) / TURN_VALUES;
+/// (`turn_values`) a thread's registers hold beside its own (`held`).
+pub(super) fn turn(states: u32, forked: bool, facts: NvidiaTargetFacts) -> u32 {
+    let room = facts.thread_registers.saturating_sub(held(states)) / turn_values(forked);
     if room >= 2 { 1 << room.ilog2() } else { 1 }
 }
 
 /// A thread's registers at a selective walk's peak, which its residency reads.
-pub(super) fn registers(states: u32, turn: u32) -> u32 {
-    TURN_VALUES * turn + held(states)
+pub(super) fn registers(states: u32, forked: bool, turn: u32) -> u32 {
+    turn_values(forked) * turn + held(states)
 }
 
 /// The partial rows a backward program writes a turn: its tokens' B and C gradients, `turn 2N` values, a thread's
@@ -157,9 +172,10 @@ impl WalkBody<'_> {
     }
 
     /// The turn's tokens from `%r_tk`: `%p_t{i}` whether token `i` lies in the row, `%p_l{i}` and the channel live,
-    /// `%p_f{i}` whether it opens a document (where the walk has them); its step `%f_dl{i}`, zero past the row (its
-    /// decay one, its write zero); where `writes`, its write `%f_u{i} = delta x` and, `skipped`, its output's skip
-    /// `%f_y{i} = D x`; where `pulled`, its output's cotangent `%f_dy{i}`.
+    /// `%p_f{i}` whether it opens a document from zero states (where the walk has them); its step `%f_dl{i}`, zero
+    /// past the row (its decay one, its write zero); where `writes`, its write `%f_u{i} = delta x` and, `skipped`,
+    /// its output's skip `%f_y{i} = D x`; where `pulled`, its output's cotangent `%f_dy{i}`; a forked walk's
+    /// slots (`emit_forks`).
     fn emit_tokens(&self, body: &mut Vec<String>, writes: bool, skipped: bool, pulled: bool) {
         let spec = self.spec;
         let channels = spec.channels;
@@ -193,14 +209,142 @@ impl WalkBody<'_> {
                 body.push(format!("@{inside} ld.global.u32 %r_first, [%rd_ptr];"));
                 body.push(format!("setp.ne.u32 %p_f{i}, %r_first, 0;"));
             }
+            if let Some(slots) = spec.slots() {
+                self.emit_forks(body, slots, i);
+            }
         }
     }
 
-    /// `dst`: token `i`'s decay of state `n`, `exp(delta_t A_n)`, zero where it opens a document.
+    /// Token `i`'s pair of the forks table (`WalkSlots`; -1 and zero past the row): `%p_f{i}` also where its
+    /// document opens from zero states (a load of zero, or past the table); `%p_lt{i}` where the live channel takes
+    /// its states up from a table slot, `%rd_fl{i}` the slot's (the given states' or the held ones') and, backward,
+    /// `%rd_fg{i}` its gradient's; `%p_sv{i}` where it leaves its states in a held slot, `%rd_fs{i}` the slot's (the
+    /// held states', or backward their gradient's). A slot past the table loads zero states and stores nothing.
+    fn emit_forks(&self, body: &mut Vec<String>, slots: WalkSlots, i: u32) {
+        let WalkSlots { given, held } = slots;
+        let (inside, live, first) = (format!("%p_t{i}"), format!("%p_l{i}"), format!("%p_f{i}"));
+        body.push("cvt.u64.u32 %rd_el, %r_t;".into());
+        body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
+        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 8, {};", Part::Forks.register()));
+        body.push("mov.u32 %r_fl, 0xffffffff;".into());
+        body.push("mov.u32 %r_fs, 0;".into());
+        body.push(format!("@{inside} ld.global.v2.u32 {{%r_fl, %r_fs}}, [%rd_ptr];"));
+        // A table slot, one-based over the given states then the held ones; a document's first token loading
+        // none (zero, or past the table) opens from zero states, its decay zero.
+        body.push("sub.u32 %r_x, %r_fl, 1;".into());
+        body.push(format!("setp.lt.u32 %p_y, %r_x, {};", given + held));
+        let opens = if self.spec.has_starts { "%p_x".to_string() } else { first.clone() };
+        body.push(format!("setp.ge.s32 {opens}, %r_fl, 0;"));
+        body.push(format!("not.pred %p_lt{i}, %p_y;"));
+        body.push(format!("and.pred {opens}, {opens}, %p_lt{i};"));
+        if self.spec.has_starts {
+            body.push(format!("or.pred {first}, {first}, %p_x;"));
+        }
+        body.push(format!("and.pred %p_lt{i}, %p_y, {live};"));
+        body.push(format!("setp.lt.u32 %p_y, %r_x, {given};"));
+        body.push(format!("@!%p_y sub.u32 %r_x, %r_x, {given};"));
+        body.push(format!("selp.u32 %r_y, {given}, {held}, %p_y;"));
+        self.emit_slot_offset(body, "%r_y", Some("%r_x"));
+        let mut tables = vec![(Part::Given, Part::Held, format!("%rd_fl{i}"))];
+        if self.backward {
+            tables.push((Part::GivenBar, Part::HeldBar, format!("%rd_fg{i}")));
+        }
+        for (given_part, held_part, address) in tables {
+            if held > 0 {
+                body.push(format!("selp.b64 %rd_k, {}, {}, %p_y;", given_part.register(), held_part.register()));
+                body.push(format!("add.u64 {address}, %rd_el, %rd_k;"));
+            } else {
+                body.push(format!("add.u64 {address}, %rd_el, {};", given_part.register()));
+            }
+        }
+        if held > 0 {
+            body.push("sub.u32 %r_x, %r_fs, 1;".into());
+            body.push(format!("setp.lt.u32 %p_sv{i}, %r_x, {held};"));
+            body.push(format!("and.pred %p_sv{i}, %p_sv{i}, {live};"));
+            self.emit_slot_offset(body, &held.to_string(), Some("%r_x"));
+            let stored = if self.backward { Part::HeldBar } else { Part::Held };
+            body.push(format!("add.u64 %rd_fs{i}, %rd_el, {};", stored.register()));
+        }
+    }
+
+    /// `%rd_el`: the bytes to the thread's channel's states in slot `slot` (a u32 register; None, the first) of
+    /// its row's `rows` slots (a u32 register or immediate) of a `[B, rows, C, N]` fp32 table.
+    fn emit_slot_offset(&self, body: &mut Vec<String>, rows: &str, slot: Option<&str>) {
+        body.push(format!("mul.wide.u32 %rd_el, %r_b, {rows};"));
+        if let Some(slot) = slot {
+            body.push(format!("cvt.u64.u32 %rd_k, {slot};"));
+            body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
+        }
+        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", self.spec.channels));
+        body.push("add.u64 %rd_el, %rd_el, %rd_c;".into());
+        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", 4 * self.states()));
+    }
+
+    /// `part`'s `count` slots of the thread's channel zero (`[B, count, C, N]` fp32, `zeros` the channel's zero
+    /// states), a slot at a time: a forked walk's held states before a document stores one, or the backward's
+    /// sums of the given and held states' gradients.
+    fn emit_slots_zeroed(&self, body: &mut Vec<String>, part: Part, count: u32, zeros: &[Vec<String>], tag: &str) {
+        if count == 0 {
+            return;
+        }
+        self.emit_slot_offset(body, &count.to_string(), None);
+        body.push(format!("add.u64 %rd_ptr, %rd_el, {};", part.register()));
+        body.push("mov.u32 %r_s, 0;".into());
+        if count > 1 {
+            body.push(format!("L_Z{tag}:"));
+        }
+        self.emit_cells_run(body, true, zeros, "%p_live");
+        if count > 1 {
+            body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(self.spec.channels) * u64::from(4 * self.states())));
+            body.push("add.u32 %r_s, %r_s, 1;".into());
+            body.push(format!("setp.lt.u32 %p_more, %r_s, {count};"));
+            body.push(format!("@%p_more bra L_Z{tag};"));
+        }
+    }
+
+    /// A forked walk's state `h` (state `n`) at token `i`, before its update: taken up from its table slot where the
+    /// token opens a document entering one (`emit_forks`).
+    fn emit_taken(&self, body: &mut Vec<String>, h: &str, n: u32, i: u32) {
+        if self.spec.slots().is_some() {
+            body.push(format!("@%p_lt{i} ld.global.f32 {h}, [%rd_fl{i}+{}];", 4 * n));
+        }
+    }
+
+    /// A forked walk's state `h` (state `n`) at token `i`, after its update: left in its held slot where the token
+    /// closes a storing document.
+    fn emit_left(&self, body: &mut Vec<String>, h: &str, n: u32, i: u32) {
+        if self.spec.held() > 0 {
+            body.push(format!("@%p_sv{i} st.global.f32 [%rd_fs{i}+{}], {h};", 4 * n));
+        }
+    }
+
+    /// The walk back's cotangent `q` of state `n` at token `i`, before the token: a storing document's last token's
+    /// takes up its held slot's gradient, every later document entering it walked back already.
+    fn emit_left_bar(&self, body: &mut Vec<String>, q: &str, n: u32, i: u32) {
+        if self.spec.held() > 0 {
+            body.push(format!("@%p_sv{i} ld.global.f32 %f_v, [%rd_fs{i}+{}];", 4 * n));
+            body.push(format!("@%p_sv{i} add.f32 {q}, {q}, %f_v;"));
+        }
+    }
+
+    /// The walk back's carry `q` of state `n` past token `i`, its entering state's cotangent: a document's first
+    /// token taking its states up from a table slot adds it to the slot's gradient and carries none to the token
+    /// before it, another document's.
+    fn emit_taken_bar(&self, body: &mut Vec<String>, q: &str, n: u32, i: u32) {
+        if self.spec.slots().is_some() {
+            let at = format!("[%rd_fg{i}+{}]", 4 * n);
+            body.push(format!("@%p_lt{i} ld.global.f32 %f_v, {at};"));
+            body.push(format!("@%p_lt{i} add.f32 %f_v, %f_v, {q};"));
+            body.push(format!("@%p_lt{i} st.global.f32 {at}, %f_v;"));
+            body.push(format!("@%p_lt{i} mov.f32 {q}, {ZERO};"));
+        }
+    }
+
+    /// `dst`: token `i`'s decay of state `n`, `exp(delta_t A_n)`, zero where it opens a document from zero states.
     fn emit_decay(&self, body: &mut Vec<String>, dst: &str, n: u32, i: u32) {
         body.push(format!("mul.f32 {dst}, %f_dl{i}, %f_A0_{n};"));
         body.push(format!("{EX2} {dst}, {dst};"));
-        if self.spec.has_starts {
+        if self.spec.has_starts || self.spec.slots().is_some() {
             body.push(format!("@%p_f{i} mov.f32 {dst}, {ZERO};"));
         }
     }
@@ -351,7 +495,8 @@ impl WalkBody<'_> {
     }
 
     /// Each token's output from the span's entering states, `C_t . h_t + D x_t` in `x`'s dtype, and those entering
-    /// states to `entering` (the backward's); a row of one span's last, the final states.
+    /// states to `entering` (the backward's); a row of one span's last, the final states. A forked row opens from
+    /// zero states, its held slots zero until a document stores them.
     pub(super) fn emit_selective_walk(&self, body: &mut Vec<String>) {
         let spec = self.spec;
         let (states, turn) = (self.states(), self.layout.turn);
@@ -360,8 +505,12 @@ impl WalkBody<'_> {
         self.emit_smem(body);
         self.emit_parameters(body, true);
         self.emit_entering(body, &cells, false);
-        self.emit_entering_ptr(body, Part::Entering.register(), states);
-        self.emit_cells_run(body, true, &cells, "%p_live");
+        if spec.slots().is_some() {
+            self.emit_slots_zeroed(body, Part::Held, spec.held(), &cells, "H");
+        } else {
+            self.emit_entering_ptr(body, Part::Entering.register(), states);
+            self.emit_cells_run(body, true, &cells, "%p_live");
+        }
         self.emit_turns(body, "W", |body| {
             self.emit_stage_rows(body, &[Part::Inputs, Part::Reads]);
             self.emit_tokens(body, true, true, false);
@@ -369,9 +518,11 @@ impl WalkBody<'_> {
                 self.emit_staged(body, 0, n, 0, &self.b_names(0, turn));
                 self.emit_staged(body, 1, n, 0, &self.c_names(0, turn));
                 for i in 0..turn {
+                    self.emit_taken(body, h, n, i);
                     self.emit_decay(body, "%f_e", n, i);
                     body.push(format!("mul.f32 %f_w, %f_u{i}, %f_b{i};"));
                     body.push(format!("fma.rn.f32 {h}, %f_e, {h}, %f_w;"));
+                    self.emit_left(body, h, n, i);
                     body.push(format!("fma.rn.f32 %f_y{i}, %f_c{i}, {h}, %f_y{i};"));
                 }
             }
@@ -429,7 +580,9 @@ impl WalkBody<'_> {
     /// walks them back (the module's), B's and C's gradients halved over the warp into shared memory, each token's
     /// write's and step's written, and the turn's B and C gradients summed over the warps into the block's partials;
     /// a row of one span's carries out, the entering states' cotangent, and the span's shares of the rates', the
-    /// skip's and the bias's gradients.
+    /// skip's and the bias's gradients. A forked row (`WalkSlots`) walks forward from zero states, taking each
+    /// document's up from the table the forward read, and its walk back sums the given and held states' gradients,
+    /// zero until a document adds to them.
     pub(super) fn emit_selective_walk_back(&self, body: &mut Vec<String>) {
         let (states, turn) = (self.states(), self.layout.turn);
         let (cells, carries) = (self.cells("%f_h"), self.cells("%f_q"));
@@ -441,6 +594,10 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {d}, {ZERO};"));
         }
         self.emit_entering(body, &cells, false);
+        if let Some(slots) = self.spec.slots() {
+            self.emit_slots_zeroed(body, Part::GivenBar, slots.given, &cells, "G");
+            self.emit_slots_zeroed(body, Part::HeldBar, slots.held, &cells, "H");
+        }
         self.emit_turns(body, "F", |body| {
             for (n, h) in (0..states).zip(&state) {
                 self.emit_checkpoint_ptr(body, n);
@@ -451,6 +608,7 @@ impl WalkBody<'_> {
             for (n, h) in (0..states).zip(&state) {
                 self.emit_staged(body, 0, n, 0, &self.b_names(0, turn));
                 for i in 0..turn {
+                    self.emit_taken(body, h, n, i);
                     self.emit_decay(body, "%f_e", n, i);
                     body.push(format!("mul.f32 %f_w, %f_u{i}, %f_b{i};"));
                     body.push(format!("fma.rn.f32 {h}, %f_e, {h}, %f_w;"));
@@ -475,6 +633,7 @@ impl WalkBody<'_> {
                 for first in (0..turn).step_by(chunk as usize) {
                     self.emit_staged(body, 0, n, first, &self.b_names(first, chunk));
                     for i in first..first + chunk {
+                        self.emit_taken(body, "%f_hr", n, i);
                         self.emit_decay(body, &format!("%f_a{i}"), n, i);
                         body.push(format!("mov.f32 %f_hp{i}, %f_hr;"));
                         body.push(format!("mul.f32 %f_w, %f_u{i}, %f_b{i};"));
@@ -486,9 +645,8 @@ impl WalkBody<'_> {
                     self.emit_staged(body, 0, n, first, &self.b_names(first, chunk));
                     self.emit_staged(body, 1, n, first, &self.c_names(first, chunk));
                     for i in (first..first + chunk).rev() {
-                        // The token's state as the replay formed it: the next token's entering one, or the
-                        // turn's last.
-                        let held = if i + 1 < turn { format!("%f_hp{}", i + 1) } else { "%f_hr".to_string() };
+                        let held = self.emit_replayed(body, i);
+                        self.emit_left_bar(body, q, n, i);
                         body.push(format!("fma.rn.f32 %f_qt, %f_dy{i}, %f_c{i}, {q};"));
                         body.push(format!("mul.f32 %f_ah, %f_a{i}, %f_hp{i};"));
                         body.push(format!("mul.f32 %f_kv{i}, %f_qt, %f_u{i};"));
@@ -498,6 +656,7 @@ impl WalkBody<'_> {
                         body.push(format!("fma.rn.f32 %f_s2_{i}, {rate}, %f_dg, %f_s2_{i};"));
                         body.push(format!("fma.rn.f32 {rate_bar}, %f_dl{i}, %f_dg, {rate_bar};"));
                         body.push(format!("mul.f32 {q}, %f_a{i}, %f_qt;"));
+                        self.emit_taken_bar(body, q, n, i);
                         emit_pair_halving(body, &format!("%f_kv{i}"), "%f_vc", 16);
                     }
                 }
@@ -512,7 +671,7 @@ impl WalkBody<'_> {
             body.push("bar.sync 0;".into());
             self.emit_partials(body);
         });
-        if self.layout.spans == 1 {
+        if self.layout.spans == 1 && self.spec.slots().is_none() {
             self.emit_row_ptr(body, Part::Row.register());
             self.emit_cells_run(body, true, &carries, "%p_live");
         }
@@ -526,6 +685,24 @@ impl WalkBody<'_> {
             self.emit_entering_ptr(body, part.register(), 1);
             body.push(format!("@%p_live st.global.f32 [%rd_ptr], {share};"));
         }
+    }
+
+    /// The state token `i` leaves as the replay formed it (`%f_hp`, `%f_hr`), which C's gradient reads: the next
+    /// token's entering one, or the turn's last; where the next token takes another document's states up from the
+    /// table (`%p_lt`), its own formed again, `a_i h_{i-1} + delta_i x_i B_i`, as the replay rounded it.
+    fn emit_replayed(&self, body: &mut Vec<String>, i: u32) -> String {
+        if i + 1 == self.layout.turn {
+            return "%f_hr".to_string();
+        }
+        let next = format!("%f_hp{}", i + 1);
+        if self.spec.slots().is_none() {
+            return next;
+        }
+        let taken = format!("%p_lt{}", i + 1);
+        body.push(format!("mov.f32 %f_hn, {next};"));
+        body.push(format!("@{taken} mul.f32 %f_w, %f_u{i}, %f_b{i};"));
+        body.push(format!("@{taken} fma.rn.f32 %f_hn, %f_a{i}, %f_hp{i}, %f_w;"));
+        "%f_hn".to_string()
     }
 
     /// Each token's write's gradient `delta_t s1 + D dy_t` in `x`'s dtype and its step's `x_t s1 + s2 ln(2)` (through
@@ -653,8 +830,24 @@ impl WalkBody<'_> {
     }
 
     /// A selective walk's registers beside the walk's own (`registers`).
-    pub(super) fn selective_registers(&self, pred: &mut Vec<String>, u32_: &mut Vec<String>, f32_: &mut Vec<String>) {
+    pub(super) fn selective_registers(
+        &self,
+        pred: &mut Vec<String>,
+        u32_: &mut Vec<String>,
+        u64_: &mut Vec<String>,
+        f32_: &mut Vec<String>,
+    ) {
         let turn = self.layout.turn;
+        if self.spec.slots().is_some() {
+            for prefix in ["%p_lt", "%p_sv"] {
+                pred.extend(names(prefix, turn));
+            }
+            for prefix in ["%rd_fl", "%rd_fg", "%rd_fs"] {
+                u64_.extend(names(prefix, turn));
+            }
+            u32_.extend(["%r_fl", "%r_fs"].map(String::from));
+            f32_.push("%f_hn".into());
+        }
         for prefix in ["%f_dl", "%f_u", "%f_y", "%f_dy", "%f_s1_", "%f_s2_", "%f_a", "%f_hp", "%f_kv", "%f_b", "%f_c"] {
             f32_.extend(names(prefix, turn));
         }
@@ -698,7 +891,7 @@ mod tests {
     fn spec(batch: u32, seq_len: u32, channels: u32, states: u32, has_starts: bool, biased: bool) -> ChannelWalkSpec {
         ChannelWalkSpec {
             target_sm: TargetSm::Sm103a,
-            kind: WalkKind::Selective { states, biased, rows_dtype: ReductionIoDType::Bf16 },
+            kind: WalkKind::Selective { states, biased, rows_dtype: ReductionIoDType::Bf16, slots: None },
             io_dtype: ReductionIoDType::Bf16,
             gate_dtype: ReductionIoDType::Bf16,
             gate_group: 1,
@@ -711,7 +904,15 @@ mod tests {
         }
     }
 
-    /// A selective scan's operands, `[B, T, C]`, `[C, N]`, `[B, T, N]`, `[C]` and `[B, C, N]` row-major.
+    /// A forked scan's table (`WalkSlots`): its tokens' forks pairs `[B, T, 2]`, its given and held slots.
+    struct Forks<'a> {
+        pairs: &'a [i32],
+        given: usize,
+        held: usize,
+    }
+
+    /// A selective scan's operands, `[B, T, C]`, `[C, N]`, `[B, T, N]`, `[C]` and `[B, C, N]` row-major (a forked
+    /// scan's `state` its given states, `[B, given, C, N]`).
     struct Scan<'a> {
         shape: (usize, usize, usize, usize),
         x: &'a [f32],
@@ -723,34 +924,61 @@ mod tests {
         bias: Option<&'a [f32]>,
         state: &'a [f32],
         starts: Option<&'a [i32]>,
+        forks: Option<Forks<'a>>,
         dy: &'a [f32],
         dfinal: &'a [f32],
     }
 
-    /// The scan in float64 a token at a time: `[y, final, dx, ddt, dA, dB, dC, dD, dbias, dstate]`, the parameters'
-    /// gradients summed over every row and token.
-    fn reference(scan: &Scan) -> [Vec<f64>; 10] {
+    /// The scan in float64 a token at a time: `[y, final, dx, ddt, dA, dB, dC, dD, dbias, dstate, held, dheld]`,
+    /// the parameters' gradients summed over every row and token; a forked scan's `dstate` its given states', and
+    /// its held states and their gradients `[B, held, C, N]` (none unforked).
+    fn reference(scan: &Scan) -> [Vec<f64>; 12] {
         let (rows, length, channels, states) = scan.shape;
         let softplus = |z: f64| z.max(0.0) + (-z.abs()).exp().ln_1p();
         let n_tok = rows * length * channels;
+        let (given, held) = scan.forks.as_ref().map_or((1, 0), |forks| (forks.given, forks.held));
         let (mut y, mut dx, mut ddt) = (vec![0.0; n_tok], vec![0.0; n_tok], vec![0.0; n_tok]);
-        let (mut fin, mut dstate) = (vec![0.0; rows * channels * states], vec![0.0; rows * channels * states]);
+        let (mut fin, mut dstate) = (vec![0.0; rows * channels * states], vec![0.0; rows * given * channels * states]);
+        let (mut held_out, mut dheld_out) = (vec![0.0; rows * held * channels * states], vec![0.0; rows * held * channels * states]);
         let (mut db, mut dc) = (vec![0.0; rows * length * states], vec![0.0; rows * length * states]);
         let (mut da, mut dd, mut dbias) = (vec![0.0; channels * states], vec![0.0; channels], vec![0.0; channels]);
         for b in 0..rows {
             for ch in 0..channels {
                 let tok = |t: usize| (b * length + t) * channels + ch;
                 let row = |t: usize, n: usize| (b * length + t) * states + n;
+                let slot = |rows_of: usize, at: usize| ((b * rows_of + at) * channels + ch) * states;
                 let pre = |t: usize| f64::from(scan.dt[tok(t)]) + scan.bias.map_or(0.0, |bias| f64::from(bias[ch]));
                 let delta = |t: usize| if scan.bias.is_some() { softplus(pre(t)) } else { pre(t) };
-                let first = |t: usize| scan.starts.is_some_and(|starts| starts[b * length + t] != 0);
-                let decay = |t: usize, n: usize| {
-                    if first(t) { 0.0 } else { (delta(t) * f64::from(scan.rates[ch * states + n])).exp() }
+                // A forked token's pair: the table slot its document loads (-1 none) and the held slot it stores.
+                let pair = |t: usize| scan.forks.as_ref().map_or((-1, 0), |forks| (forks.pairs[(b * length + t) * 2], forks.pairs[(b * length + t) * 2 + 1]));
+                let tabled = |load: i32| load >= 1 && load as usize <= given + held;
+                let opens = |t: usize| {
+                    let load = pair(t).0;
+                    scan.starts.is_some_and(|starts| starts[b * length + t] != 0) || (load >= 0 && !tabled(load))
                 };
-                let at = (b * channels + ch) * states;
-                let mut h: Vec<f64> = scan.state[at..at + states].iter().map(|v| f64::from(*v)).collect();
-                let mut hs = vec![h.clone()];
+                let decay = |t: usize, n: usize| {
+                    if opens(t) { 0.0 } else { (delta(t) * f64::from(scan.rates[ch * states + n])).exp() }
+                };
+                let mut table = vec![vec![0.0f64; states]; held];
+                let mut h: Vec<f64> = if scan.forks.is_some() {
+                    vec![0.0; states]
+                } else {
+                    let at = (b * channels + ch) * states;
+                    scan.state[at..at + states].iter().map(|v| f64::from(*v)).collect()
+                };
+                // Each token's entering states (its document's taken up) and the states it leaves.
+                let (mut entering, mut left) = (Vec::with_capacity(length), Vec::with_capacity(length));
                 for t in 0..length {
+                    let (load, store) = pair(t);
+                    if tabled(load) {
+                        let at = load as usize - 1;
+                        h = if at < given {
+                            scan.state[slot(given, at)..][..states].iter().map(|v| f64::from(*v)).collect()
+                        } else {
+                            table[at - given].clone()
+                        };
+                    }
+                    entering.push(h.clone());
                     let x = f64::from(scan.x[tok(t)]);
                     let mut out = f64::from(scan.skip[ch]) * x;
                     for (n, h) in h.iter_mut().enumerate() {
@@ -758,19 +986,33 @@ mod tests {
                         out += f64::from(scan.c[row(t, n)]) * *h;
                     }
                     y[tok(t)] = out;
-                    hs.push(h.clone());
+                    left.push(h.clone());
+                    if store >= 1 && store as usize <= held {
+                        table[store as usize - 1] = h.clone();
+                    }
                 }
+                let at = (b * channels + ch) * states;
                 fin[at..at + states].copy_from_slice(&h);
+                for (s, states_of) in table.iter().enumerate() {
+                    held_out[slot(held, s)..][..states].copy_from_slice(states_of);
+                }
                 let mut q: Vec<f64> = scan.dfinal[at..at + states].iter().map(|v| f64::from(*v)).collect();
+                let mut dtable = vec![vec![0.0f64; states]; held];
                 for t in (0..length).rev() {
+                    let (load, store) = pair(t);
+                    if store >= 1 && store as usize <= held {
+                        for (q, d) in q.iter_mut().zip(&dtable[store as usize - 1]) {
+                            *q += d;
+                        }
+                    }
                     let (x, dy) = (f64::from(scan.x[tok(t)]), f64::from(scan.dy[tok(t)]));
                     let (mut s1, mut s2) = (0.0, 0.0);
                     for (n, q) in q.iter_mut().enumerate() {
                         let (bn, cn, a) = (f64::from(scan.b[row(t, n)]), f64::from(scan.c[row(t, n)]), decay(t, n));
                         let qt = dy * cn + *q;
-                        let dg = qt * a * hs[t][n];
+                        let dg = qt * a * entering[t][n];
                         db[row(t, n)] += qt * delta(t) * x;
-                        dc[row(t, n)] += dy * hs[t + 1][n];
+                        dc[row(t, n)] += dy * left[t][n];
                         s1 += qt * bn;
                         s2 += f64::from(scan.rates[ch * states + n]) * dg;
                         da[ch * states + n] += delta(t) * dg;
@@ -782,11 +1024,24 @@ mod tests {
                     ddt[tok(t)] = step;
                     dbias[ch] += step;
                     dd[ch] += dy * x;
+                    if tabled(load) {
+                        let at = load as usize - 1;
+                        let sums = if at < given { &mut dstate[slot(given, at)..][..states] } else { &mut dtable[at - given][..] };
+                        for (sum, q) in sums.iter_mut().zip(&mut q) {
+                            *sum += *q;
+                            *q = 0.0;
+                        }
+                    }
                 }
-                dstate[at..at + states].copy_from_slice(&q);
+                if scan.forks.is_none() {
+                    dstate[at..at + states].copy_from_slice(&q);
+                }
+                for (s, sums) in dtable.iter().enumerate() {
+                    dheld_out[slot(held, s)..][..states].copy_from_slice(sums);
+                }
             }
         }
-        [y, fin, dx, ddt, da, db, dc, dd, dbias, dstate]
+        [y, fin, dx, ddt, da, db, dc, dd, dbias, dstate, held_out, dheld_out]
     }
 
     /// The spans' shares of a `[B, spans, C, cells]` gradient summed into `[C, cells]`.
@@ -838,6 +1093,7 @@ mod tests {
                 bias: biased.then_some(&bias[..]),
                 state: &state,
                 starts: starts.then_some(&docs[..]),
+                forks: None,
                 dy: &dy,
                 dfinal: &dfinal,
             };
@@ -904,14 +1160,144 @@ mod tests {
     }
 
     #[test]
+    fn a_forked_selective_walk_is_the_float64_scan_of_its_documents_in_place() {
+        // A forked scan in bf16 (`WalkSlots`), forward and backward on the PTX machine, each row one span from zero
+        // states over several turns and a tail. The first row's documents enter a given state, the held state an
+        // earlier one stores (twice, siblings) and another's; the second's open from zero states, from a given
+        // state, from a held one in a one-token document that stores its own, and from a slot past the table
+        // (zero states). Then a row shorter than a turn over two blocks of sixteen states, two documents entering
+        // one given state and storing none. Each value float64's within fp32's walk of bf16 inputs and its
+        // rounding: the bf16 outputs a hundredth of their largest, the fp32 a thousandth; the given and held
+        // states' gradients each document's entering states' cotangent summed.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        // (row, token, load, store): -1 and zero elsewhere.
+        let first: &[(usize, usize, i32, i32)] = &[
+            (0, 0, 1, 0), (0, 9, -1, 1), (0, 10, 3, 0), (0, 20, -1, 2), (0, 21, 3, 0), (0, 30, 4, 0),
+            (1, 0, 0, 0), (1, 4, -1, 1), (1, 5, 2, 0), (1, 17, 3, 2), (1, 18, 4, 0), (1, 30, 9, 0),
+        ];
+        let second: &[(usize, usize, i32, i32)] = &[(0, 0, 1, 0), (0, 3, 1, 0)];
+        for (rows, length, channels, states, biased, (given, held), marks) in
+            [(2usize, 37usize, 40usize, 4usize, true, (2usize, 2usize), first), (1, 5, 160, 16, false, (1, 0), second)]
+        {
+            let slots = WalkSlots { given: given as u32, held: held as u32 };
+            let mut walk = spec(rows as u32, length as u32, channels as u32, states as u32, false, biased);
+            walk.kind = WalkKind::Selective { states: states as u32, biased, rows_dtype: ReductionIoDType::Bf16, slots: Some(slots) };
+            let n = rows * length * channels;
+            let cells = rows * channels * states;
+            let x: Vec<f32> = (0..n).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.05)).collect();
+            let dt: Vec<f32> = (0..n)
+                .map(|i| bf16(if biased { (((i * 5 + 1) % 17) as f32 - 12.0) * 0.25 } else { ((i * 5 + 1) % 13) as f32 * 0.02 + 0.01 }))
+                .collect();
+            let rates: Vec<f32> = (0..channels * states).map(|i| -1.0 - ((i * 3) % 8) as f32 * 0.5).collect();
+            let b: Vec<f32> = (0..rows * length * states).map(|i| bf16((((i * 11 + 2) % 19) as f32 - 9.0) * 0.1)).collect();
+            let c: Vec<f32> = (0..rows * length * states).map(|i| bf16((((i * 13 + 7) % 17) as f32 - 8.0) * 0.1)).collect();
+            let skip: Vec<f32> = (0..channels).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect();
+            let bias: Vec<f32> = (0..channels).map(|i| ((i % 7) as f32 - 4.0) * 0.4).collect();
+            let table: Vec<f32> = (0..rows * given * channels * states).map(|i| (((i * 3 + 2) % 11) as f32 - 5.0) * 0.1).collect();
+            let mut pairs = vec![0i32; rows * length * 2];
+            for pair in pairs.chunks_mut(2) {
+                pair[0] = -1;
+            }
+            for &(row, token, load, store) in marks {
+                pairs[(row * length + token) * 2] = load;
+                pairs[(row * length + token) * 2 + 1] = store;
+            }
+            let dy: Vec<f32> = (0..n).map(|i| bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.03)).collect();
+            let dfinal: Vec<f32> = (0..cells).map(|i| (((i * 13 + 4) % 19) as f32 - 9.0) * 0.02).collect();
+            let scan = Scan {
+                shape: (rows, length, channels, states),
+                x: &x,
+                dt: &dt,
+                rates: &rates,
+                b: &b,
+                c: &c,
+                skip: &skip,
+                bias: biased.then_some(&bias[..]),
+                state: &table,
+                starts: None,
+                forks: Some(Forks { pairs: &pairs, given, held }),
+                dy: &dy,
+                dfinal: &dfinal,
+            };
+            let want = reference(&scan);
+            let head = vec![bf16_bytes(&x), bf16_bytes(&dt), f32_bytes(&rates), bf16_bytes(&b), bf16_bytes(&c), f32_bytes(&skip), f32_bytes(&table)];
+            let tail: Vec<Vec<u8>> = biased.then(|| f32_bytes(&bias)).into_iter().chain([s32_bytes(&pairs)]).collect();
+            let held_bytes = rows * held * channels * states * 4;
+            let mut results = vec![n * 2, cells * 4];
+            if held > 0 {
+                results.push(held_bytes);
+            }
+            let operands = head.iter().cloned().chain(tail.iter().cloned()).collect();
+            let (forward, layout) = run_channel_walk(&walk, b300, false, operands, results);
+            assert_eq!(layout.spans, 1, "a forked row walks in one span");
+            assert!(layout.turns > 1 || length < layout.turn as usize, "{layout:?}");
+            let mut operands = head;
+            operands.extend(forward.get(2).cloned());
+            let operands = operands.into_iter().chain(tail).chain([bf16_bytes(&dy), f32_bytes(&dfinal)]).collect();
+            let mut results = vec![
+                n * 2,
+                n * 2,
+                rows * channels * states * 4,
+                rows * length * states * 2,
+                rows * length * states * 2,
+                rows * channels * 4,
+                rows * given * channels * states * 4,
+            ];
+            if biased {
+                results.push(rows * channels * 4);
+            }
+            if held > 0 {
+                results.push(held_bytes);
+            }
+            let (backward, _) = run_channel_walk(&walk, b300, true, operands, results);
+            let shared = |bytes: &[u8], per_row: usize| summed(&read_f32s(bytes), rows, 1, per_row);
+            let mut got: Vec<(&str, Vec<f32>, f64)> = vec![
+                ("y", read_bf16s(&forward[0]), 1e-2),
+                ("final", read_f32s(&forward[1]), 1e-3),
+                ("dx", read_bf16s(&backward[0]), 1e-2),
+                ("ddt", read_bf16s(&backward[1]), 1e-2),
+                ("dA", shared(&backward[2], channels * states), 1e-3),
+                ("dB", read_bf16s(&backward[3]), 1e-2),
+                ("dC", read_bf16s(&backward[4]), 1e-2),
+                ("dD", shared(&backward[5], channels), 1e-3),
+                ("dstate", read_f32s(&backward[6]), 1e-3),
+            ];
+            if biased {
+                got.push(("dbias", shared(&backward[7], channels), 1e-3));
+            }
+            if held > 0 {
+                got.push(("held", read_f32s(&forward[2]), 1e-3));
+                got.push(("dheld", read_f32s(backward.last().unwrap()), 1e-3));
+            }
+            let names = ["y", "final", "dx", "ddt", "dA", "dB", "dC", "dD", "dbias", "dstate", "held", "dheld"];
+            for (name, got, tol) in &got {
+                let want = &want[names.iter().position(|known| known == name).unwrap()];
+                assert_eq!(got.len(), want.len(), "{name}");
+                let scale = want.iter().fold(1.0f64, |most, v| most.max(v.abs()));
+                assert!(want.iter().any(|v| *v != 0.0), "{name} is all zero");
+                for (i, (g, r)) in got.iter().zip(want).enumerate() {
+                    assert!(
+                        (f64::from(*g) - r).abs() <= tol * scale,
+                        "forked {rows}x{length}x{channels}x{states}: {name}[{i}] {g} != {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_selective_walk_at_a_training_shape_certifies_on_its_whole_grid() {
         // Mamba-1 2.8B's scan (5120 channels, 16 states) over eight 2048-token rows, its biased step and packed
-        // documents, and over one 4096-token row, which walks in spans: forward and backward, each launch's scratch
-        // proven on its grid whole (`machine::affine`), each on a thread of its own.
+        // documents, over one 4096-token row, which walks in spans, and over one forked 4096-token row of a
+        // decision tree's documents (a given state and 64 held), one span: forward and backward, each launch's
+        // scratch proven on its grid whole (`machine::affine`), each on a thread of its own.
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let walks = [spec(8, 2048, 5120, 16, true, true), spec(1, 4096, 5120, 16, true, true)];
+        let mut forked = spec(1, 4096, 5120, 16, false, true);
+        let slots = Some(WalkSlots { given: 1, held: 64 });
+        forked.kind = WalkKind::Selective { states: 16, biased: true, rows_dtype: ReductionIoDType::Bf16, slots };
+        let walks = [spec(8, 2048, 5120, 16, true, true), spec(1, 4096, 5120, 16, true, true), forked];
         let spanned: Vec<bool> = walks.iter().map(|walk| derive_walk_layout(walk, b300, false).unwrap().spans > 1).collect();
-        assert_eq!(spanned, [false, true], "the batch fills the part in one span, the one row in several");
+        assert_eq!(spanned, [false, true, false], "the batch fills the part in one span, the one row in several");
         std::thread::scope(|scope| {
             for backward in [false, true] {
                 for (walk, spanned) in walks.into_iter().zip(spanned.iter().copied()) {

@@ -865,9 +865,17 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
 ];
 
 const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false)];
-/// A selective scan's: the channel walk's, and whether its step is `softplus(dt + bias)` of a `bias` operand.
-const SELECTIVE_SCAN_ATTRS: &[AttrSpec] =
-    &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false), opt_bool("biased", false)];
+/// A selective scan's: the channel walk's, whether its step is `softplus(dt + bias)` of a `bias` operand, and a
+/// forked call's table of states (`slots_given`, `slots_held`: its given states in the state's place, its forks
+/// table after the starts, its held states the forward's result and the backward's operand after the given ones,
+/// their gradient the backward's last result).
+const SELECTIVE_SCAN_ATTRS: &[AttrSpec] = &[
+    opt_u32("span_tokens", 0),
+    opt_bool("uses_pdl", false),
+    opt_bool("biased", false),
+    opt_u32("slots_given", 0),
+    opt_u32("slots_held", 0),
+];
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
@@ -1719,8 +1727,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("state"),
             opt_slot("bias", "biased"),
             opt_slot("starts", "packed documents"),
+            opt_slot("forks", "slots_given > 0"),
         ],
-        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
+        results: &[
+            req_slot("y"),
+            req_slot("final"),
+            opt_slot("entering", "slots_given == 0"),
+            opt_slot("held", "slots_held > 0"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_SELECTIVE_SCAN_BWD,
@@ -1735,8 +1749,10 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("C"),
             req_slot("D"),
             req_slot("entering"),
+            opt_slot("held", "slots_held > 0"),
             opt_slot("bias", "biased"),
             opt_slot("starts", "packed documents"),
+            opt_slot("forks", "slots_given > 0"),
             req_slot("dy"),
             req_slot("dfinal"),
         ],
@@ -1749,6 +1765,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("dD"),
             req_slot("dstate"),
             opt_slot("dbias", "biased"),
+            opt_slot("dheld", "slots_held > 0"),
         ],
     },
 ];
