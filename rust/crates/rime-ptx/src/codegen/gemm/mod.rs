@@ -7048,12 +7048,12 @@ mod tests {
         }
         // Grouped: rows gathered over three matrices `W[3, 48, 72]`, the second group empty.
         let mut report = Vec::new();
-        for (tag, groups, n, offsets, grid) in [
-            ("empty", 3usize, 72usize, vec![0i32, 5, 5, 12], 2u32),
-            ("two", 2, 72, vec![0, 5, 12], 2),
-            ("n64", 3, 64, vec![0, 5, 5, 12], 2),
-            ("grid1", 3, 72, vec![0, 5, 5, 12], 1),
-            ("grid4", 3, 72, vec![0, 5, 5, 12], 4),
+        for (tag, groups, n, offsets, grid, b_kn) in [
+            ("kn_grid1", 3usize, 72usize, vec![0i32, 5, 5, 12], 1u32, true),
+            ("nk_grid1", 3, 72, vec![0, 5, 5, 12], 1, false),
+            ("kn70_grid1", 3, 70, vec![0, 5, 5, 12], 1, true),
+            ("kn136_grid1", 3, 136, vec![0, 5, 5, 12], 1, true),
+            ("kn64_grid1", 3, 64, vec![0, 5, 5, 12], 1, true),
         ] {
         let (k, m_src, m_out) = (48usize, 10usize, 12usize);
         let req = GemmPlanRequest {
@@ -7070,7 +7070,7 @@ mod tests {
         };
         let kern = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req,
-        b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        b_kn, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         let entry = kern.ptx_text.lines().find(|l| l.contains(".entry")).unwrap_or("").to_string();
         let (a, w) = (draw(m_src * k, 3), draw(groups * k * n, 4));
@@ -7097,20 +7097,22 @@ mod tests {
         );
         let out = read_f32s(&res.buffers[4]);
         let mut bad = Vec::new();
+        let mut first = Vec::new();
         for t in 0..m_out {
             let group = (0..groups).find(|&g| (offsets[g] as usize) <= t && t < offsets[g + 1] as usize).unwrap();
             let row = gather[t] as usize;
             for c in 0..n {
-                let want: f64 = (0..k).map(|i| a[row * k + i] as f64 * w[(group * k + i) * n + c] as f64).sum();
+                let want: f64 = (0..k).map(|i| a[row * k + i] as f64 * if b_kn { w[(group * k + i) * n + c] } else { w[(group * n + c) * k + i] } as f64).sum();
                 let got = out[t * n + c] as f64;
                 if (got - want).abs() > 1e-4 * want.abs().max(1.0) {
+                    if bad.len() < 3 { first.push((t, c, got, want)); }
                     bad.push((t, c));
                 }
             }
         }
         let rows: std::collections::BTreeSet<usize> = bad.iter().map(|b| b.0).collect();
         let cols: std::collections::BTreeSet<usize> = bad.iter().map(|b| b.1).collect();
-        report.push(format!("{tag}: {entry} thr {} bad {} rows {:?} cols {:?}..{:?}", kern.threads_per_block, bad.len(), rows, cols.first(), cols.last()));
+        report.push(format!("{tag}: {entry} thr {} bad {} rows {:?} cols {:?}..{:?} first {:?}", kern.threads_per_block, bad.len(), rows, cols.first(), cols.last(), first));
         }
         panic!("DIAG {}", report.join(" | "));
     }
