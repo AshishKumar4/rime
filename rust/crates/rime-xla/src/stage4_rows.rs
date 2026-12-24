@@ -5031,9 +5031,9 @@ mod tests {
             let sum = bc.binary(Binary::Add, dx, side).unwrap();
             bc.output(sum, HookDtype::Bf16).unwrap();
             (
-                f.build().unwrap().canonical(),
-                bp.build().unwrap().canonical(),
-                bc.build().unwrap().canonical(),
+                f.finish().unwrap().canonical(),
+                bp.finish().unwrap().canonical(),
+                bc.finish().unwrap().canonical(),
             )
         };
         let _ = plan_and_compile(
@@ -5187,7 +5187,7 @@ mod tests {
                 let sum = b.binary(Binary::Add, lane, side).unwrap();
                 b.output(sum, HookDtype::Bf16).unwrap();
             }
-            b.build().unwrap().canonical()
+            b.finish().unwrap().canonical()
         };
         let _ = plan_and_compile(
             COMPOSITE_GATED_READ,

@@ -134,7 +134,7 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         let y = b.lane(0).unwrap();
         let o = b.unary(Unary::Silu, y).unwrap();
         b.output(o, HookDtype::F32).unwrap();
-        b.build().unwrap()
+        b.finish().unwrap()
     };
     let bwd_ep = {
         let mut b = Builder::new(1);
@@ -146,7 +146,7 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         let fac = b.binary(Binary::Add, one, y_oms).unwrap();
         let slope = b.binary(Binary::Mul, s, fac).unwrap();
         b.output(slope, HookDtype::F32).unwrap();
-        b.build().unwrap()
+        b.finish().unwrap()
     };
     let bwd_cot = {
         let mut b = Builder::new(1);
@@ -154,7 +154,7 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         let side = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH }).unwrap();
         let sum = b.binary(Binary::Add, dx, side).unwrap();
         b.output(sum, HookDtype::Bf16).unwrap();
-        b.build().unwrap()
+        b.finish().unwrap()
     };
 
     let k_ep_fwd = load(
@@ -515,7 +515,7 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
             let sum = b.binary(Binary::Add, lane, side).unwrap();
             b.output(sum, HookDtype::Bf16).unwrap();
         }
-        b.build().unwrap()
+        b.finish().unwrap()
     };
     let outs = [CollapsedHookOut::Parted(HookDtype::Bf16)];
     let k_bwd_hk = load(
