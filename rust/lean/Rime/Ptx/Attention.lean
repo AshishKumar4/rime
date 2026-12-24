@@ -2020,8 +2020,8 @@ private theorem compute_prefill_smem_for_cfg_spec
                               -- `P` and `dS`, where the call makes the queries' gradient.
                               apply WP.spec_bind (Pₘ := fun (n : U32) => n.val = if cfg.query_grads = true then 2 else 0)
                               · split
-                                · rename_i h; simp only [WP.spec_ok, h, ↓reduceIte]; decide
-                                · rename_i h; simp only [WP.spec_ok, h, ↓reduceIte]; decide
+                                · simp only [WP.spec_ok]; decide
+                                · simp only [WP.spec_ok]; decide
                               intro pn hpn
                               cases hm8 : U32.checked_mul val3 pn with
                               | none => simp only [WP.spec_ok]
@@ -2257,7 +2257,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
     cases r0 with
     | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
     | Ok t0 =>
-      simp only [attn_try_branch_ok, bind_ok, lift]
+      simp only [attn_try_branch_ok, bind_ok]
       cases hm1 : U32.checked_mul rows value_dim with
       | none => simp only [WP.spec_ok]
       | some v1 =>
@@ -2267,7 +2267,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
         cases r1 with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
         | Ok t1 =>
-          simp only [attn_try_branch_ok, bind_ok, lift]
+          simp only [attn_try_branch_ok, bind_ok]
           cases ha : U32.checked_add t0 t1 with
           | none => simp only [WP.spec_ok]
           | some v2 =>
@@ -4285,7 +4285,7 @@ private theorem plan_attention_prefill_spec
         rw [ht] at htiles hsm_min
         refine ⟨hpg0, hg1, hg2, htiles, by simpa using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
-        exact ⟨hc32, hcb ht⟩
+        exact ⟨hc32, by simpa [ht] using hcb ht⟩
     step as ⟨r1, hr1⟩
     cases r1 with
     | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
