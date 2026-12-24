@@ -183,10 +183,10 @@ impl Client {
 
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
-        let options = Options::read(options)?;
-        let compiled = compile(Program::read(code)?, &options, self.backend.target())?;
-        let devices = self.devices_for(options.partitions, &options.devices)?;
-        self.load(compiled, code.to_vec(), devices)
+        let read = Options::read(options)?;
+        let compiled = compile(Program::read(code)?, &read, self.backend.target())?;
+        let devices = self.devices_for(read.partitions, &read.devices)?;
+        self.load(compiled, (code.to_vec(), options.to_vec()), devices)
     }
 
     /// The executable that `bytes`, which [`Executable::serialize`] made, are, with nothing compiled: on the devices it
@@ -194,6 +194,11 @@ impl Client {
     /// this plugin made, or that are for another kind of device, are refused.
     pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
         let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
+        let given = options.map_or_else(|| made.options.clone(), <[u8]>::to_vec);
+        // Compiled where its devices had more memory than this process's have: compiled again to fit, as it would be.
+        if self.backend.target().memory.is_some_and(|most| compiled.bytes() > most) {
+            return self.compile(&made.code, &given);
+        }
         let options = options.map(Options::read).transpose()?;
         if let Some(options) = &options {
             fit(&compiled.program, options)?;
@@ -203,7 +208,7 @@ impl Client {
             _ => made.devices,
         };
         let devices = self.devices_for(compiled.program.partitions, &devices)?;
-        self.load(compiled, made.code, devices)
+        self.load(compiled, (made.code, given), devices)
     }
 
     /// The devices that a program for `count` runs on: those `asked` for, or the first `count`.
@@ -219,12 +224,12 @@ impl Client {
         Ok(devices.to_vec())
     }
 
-    /// `compiled`, made of `code`, ready to run on `devices`.
-    fn load(&self, compiled: Compiled, code: Vec<u8>, devices: Vec<i64>) -> Result<Executable, Error> {
+    /// `compiled`, made of `code` under `options`, ready to run on `devices`.
+    fn load(&self, compiled: Compiled, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
         let compiled = Arc::new(compiled);
         let loaded = self.backend.load(Arc::clone(&compiled), &devices)?;
         let backend = Arc::clone(&self.backend);
-        Ok(Executable { backend, compiled, devices, code, loaded: Mutex::new(Some(loaded)) })
+        Ok(Executable { backend, compiled, devices, code, options, loaded: Mutex::new(Some(loaded)) })
     }
 
     /// A tensor in `device`'s memory `space` with these elements, in row-major order.
@@ -329,8 +334,9 @@ pub struct Executable {
     backend: Arc<dyn Backend>,
     compiled: Arc<Compiled>,
     devices: Vec<i64>,
-    /// What it was compiled from.
+    /// What it was compiled from, and under which options.
     code: Vec<u8>,
+    options: Vec<u8>,
     /// `None` once it was deleted.
     loaded: Mutex<Option<Arc<dyn Loaded>>>,
 }
@@ -351,7 +357,7 @@ impl Executable {
 
     /// Bytes that [`Client::deserialize`] makes it of again, in another process of this build of the plugin.
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
-        serial::write(&self.compiled, &self.code, &self.devices, self.backend.target().device.as_ref())
+        serial::write(&self.compiled, (&self.code, &self.options), &self.devices, self.backend.target().device.as_ref())
     }
 
     pub fn delete(&self) {

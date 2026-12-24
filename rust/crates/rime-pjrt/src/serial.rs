@@ -38,16 +38,17 @@ const FORMAT: u32 = 1;
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Made {
-    /// The program it was compiled from.
+    /// The program it was compiled from, and the options, a serialized `CompileOptionsProto`.
     pub(crate) code: Vec<u8>,
+    pub(crate) options: Vec<u8>,
     /// The devices it runs on, each by its number in the program.
     pub(crate) devices: Vec<i64>,
 }
 
-/// `compiled` as bytes, compiled from `code` for `devices` of `target`.
+/// `compiled` as bytes, compiled from `code` under `options` for `devices` of `target`.
 pub(crate) fn write(
     compiled: &Compiled,
-    code: &[u8],
+    (code, options): (&[u8], &[u8]),
     devices: &[i64],
     target: Option<&DeviceTarget>,
 ) -> Result<Vec<u8>, Error> {
@@ -58,6 +59,7 @@ pub(crate) fn write(
     out.text(BUILD);
     target.copied().put(&mut out)?;
     out.text(code);
+    out.text(options);
     list(devices, &mut out)?;
     // Kernels before the steps that launch them, each once however many steps do.
     let mut kernels: Vec<&Arc<Kernel>> = Vec::new();
@@ -99,7 +101,7 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
             "the executable was compiled for {made_for:?}, and this plugin's devices are {target:?}"
         )));
     }
-    let made = Made { code: from.field("code")?, devices: from.field("devices")? };
+    let made = Made { code: from.field("code")?, options: from.field("options")?, devices: from.field("devices")? };
     let count: usize = from.field("kernels")?;
     for _ in 0..count {
         let kernel = Arc::new(from.field("kernel")?);
