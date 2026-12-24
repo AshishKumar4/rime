@@ -1337,6 +1337,27 @@ mod tests {
         assert_eq!(tc_compiled.launches[0].grid_dims, [1, 2, 2]);
         assert!(tc_compiled.launches[0].use_pdl);
 
+        // MLA-wide heads (640 = 512 + 128 of rope, values 512) whose 8 packed queries leave no tile of keys room in 99 KiB
+        // (sm_86) decode on the vector kernels, as the planner routes them (`decode_runs_on_forward`), and on B300's forward.
+        let a10 = target(8, 6, false, 101_376, 72);
+        let mla_req = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 1, 8, 640], false),
+                tensor(Dtype::Bf16, &[1, 1024, 1, 640], false),
+                tensor(Dtype::Bf16, &[1, 1024, 1, 512], false),
+                tensor(Dtype::S32, &[1], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[1, 1, 8, 512], false), tensor(Dtype::F32, &[1, 8, 1], false)],
+            attrs: vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.0395))],
+            ..direct_req.clone()
+        };
+        for (target, vector) in [(a10, true), (b300, false)] {
+            let PlanOutcome::Accepted(plan) = plan_region(&RegionPlanRequest { target, ..mla_req.clone() }).unwrap() else {
+                panic!("expected the MLA-wide direct decode accepted on sm_{}{}", target.sm_major, target.sm_minor);
+            };
+            assert_eq!(Stage4AttentionPlan::decode(&plan.backend_config).is_ok(), vector, "sm_{}{}", target.sm_major, target.sm_minor);
+        }
+
         // 2. A direct decode takes no `requested_splits` nor `seq_kv`; the vector kernels' `RXA4` blobs (of `f32`)
         //    keep their per-kind invariants.
         for (attr, value) in [("requested_splits", 4), ("seq_kv", 1)] {

@@ -722,8 +722,11 @@ fn decode_reduce_kind(tag: u8) -> Result<ReduceKind, XlaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(miri))]
     use crate::compile::compile_kernel;
-    use crate::wire::{ArchSuffix, CompileKernelRequest};
+    use crate::wire::ArchSuffix;
+    #[cfg(not(miri))]
+    use crate::wire::CompileKernelRequest;
 
     fn sm103_target() -> DeviceTarget {
         DeviceTarget {
@@ -739,6 +742,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wire_roundtrip_and_ssa_validation() {
+        let target = sm103_target();
+        let mut g = Graph::default();
+        let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 32])]);
+        let (_, idx) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(FusionDtype::S32, [16])]);
+        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![a[0]], vec![Shape::new(FusionDtype::Bf16, [16, 32])]);
+        g.outputs = vec![neg[0], idx[0]];
+
+        let req = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: g };
+        let req_bytes = req.encode().expect("encode RXGW");
+        let req_rt = GraphRewriteRequest::decode(&req_bytes).expect("decode RXGW");
+        assert_eq!(req_rt.graph.nodes.len(), 3);
+        assert_eq!(req_rt.graph.outputs.len(), 2);
+
+        let resp = GraphRewriteResponse { plan: RewritePlan { replacements: Vec::new() } };
+        let resp_bytes = resp.encode().expect("encode RXGR");
+        let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
+        assert!(resp_rt.plan.replacements.is_empty());
+
+        let mut bad_g = Graph::default();
+        let (_, p) = bad_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4])]);
+        bad_g.nodes.push(Node {
+            id: NodeId(1),
+            op: Op::Convert,
+            operands: vec![ValueId(1)],
+            results: vec![ValueId(1)],
+        });
+        bad_g.values.push(Shape::new(FusionDtype::F32, [4]));
+        bad_g.outputs = vec![p[0]];
+        let bad_bytes = GraphRewriteRequest {
+            target,
+            options: RewriteOptions::default(),
+            graph: bad_g,
+        }
+        .encode()
+        .expect("encode cyclic RXGW");
+        assert!(GraphRewriteRequest::decode(&bad_bytes).is_err());
+    }
+
+    #[cfg(not(miri))]
     #[test]
     fn wire_roundtrip_and_end_to_end_plan_plus_compile_to_ptx() {
         // Build a graph with a StatsOnly-RMSNorm-prologued + bias-SiLU-epilogued GEMM and a packed SwiGLU.
@@ -883,6 +927,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn rewrite_graph_admitted_skips_declined_composites_without_refusal() {
         let target = sm103_target();
