@@ -432,6 +432,7 @@ const REDUCTION_ATTRS: &[AttrSpec] = &[
 
 const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
     req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
+    opt_str_none("delta_form", &["output", "products"]),
     req_str("mask", MASK_NAMES),
     opt_u32_inferred("window_size"),
     req_f64("scale"),
@@ -504,6 +505,7 @@ macro_rules! decode_attrs {
             opt_u32("requested_block_kv", 0),
             opt_u32("value_dim", 0),
             opt_str("values", "value", &["value", "key"]),
+            opt_str_none("codes", &["s8", "e4m3", "e5m2"]),
             opt_str_none("kv_scales", &["token", "block32"]),
             opt_str("layout", "bhsd", &["bhsd", "bshd"]),
             opt_u32("heads", 0),
@@ -1132,8 +1134,9 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("gate", "gate != none"),
             opt_slot("dout", "(direction == backward || direction == bwd || direction == delta)"),
             opt_slot("lse", "(direction == backward || direction == bwd || direction == delta)"),
-            opt_slot("lse_tail", "(direction == backward || direction == bwd || direction == delta) && fill != none"),
-            opt_slot("d_scratch", "(direction == backward || direction == bwd || direction == delta)"),
+            opt_slot("lse_tail", "(direction == backward || direction == bwd || direction == delta)"),
+            // `D`, or a delta's `O` where it is of the output form (a dropout's is of the products form, unless stated).
+            opt_slot("d_scratch", "(direction == backward || direction == bwd) || direction == delta && delta_form == output || direction == delta && delta_form == none && dropout == none"),
             opt_slot("dq_init", "(direction == backward || direction == bwd || direction == delta)"),
             opt_slot("turns_init", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
             opt_slot("ticket_init", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
@@ -1167,7 +1170,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         results: &[
             req_slot("out_or_dq"),
             opt_slot("lse_or_dk", "(direction == forward || direction == fwd) || (direction == backward || direction == bwd) && grads != dq"),
-            opt_slot("dv_or_lse_tail", "(direction == forward || direction == fwd) && fill != none || (direction == backward || direction == bwd) && grads != dq"),
+            opt_slot("dv_or_lse_tail", "(direction == forward || direction == fwd) || (direction == backward || direction == bwd) && grads != dq"),
             opt_slot("ungated", "(direction == forward || direction == fwd) && keeps_ungated"),
             opt_slot("q_prologued", "(direction == forward || direction == fwd) && keeps_prologued"),
             opt_slot("dout_ungated", "direction == delta && gate != none"),
@@ -1209,6 +1212,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("kv_lens"),
             opt_slot("page_table", "page_size > 0"),
             opt_slot("sources", "sources"),
+            opt_slot("key_code_scales", "codes != none"),
+            opt_slot("value_code_scales", "codes != none"),
             opt_slot("query_norm", "query_norm"),
             opt_slot("query_cos", "rope != none && query_rope != false"),
             opt_slot("query_sin", "rope != none && query_rope != false"),
@@ -1249,6 +1254,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("kv_lens"),
             opt_slot("page_table", "page_size > 0"),
             opt_slot("sources", "sources"),
+            opt_slot("key_code_scales", "codes != none"),
+            opt_slot("value_code_scales", "codes != none"),
             opt_slot("sinks", "sinks != none || has_sinks"),
             opt_slot("carried_m", "initial != none"),
             opt_slot("carried_l", "initial != none"),
@@ -1801,6 +1808,7 @@ mod tests {
                     Some(AttrValue::Str(s)) => s == want,
                     Some(AttrValue::Bool(b)) => (*b && want == "true") || (!*b && want == "false"),
                     Some(AttrValue::I64(n)) => n.to_string() == want,
+                    Some(AttrValue::F64(v)) => want.parse::<f64>().is_ok_and(|w| w == *v),
                     other => panic!("unexpected == {atom}: {other:?}"),
                 };
             }
@@ -2061,6 +2069,7 @@ mod tests {
                 td(Dtype::Bf16, &[4, 128, 64]),
                 td(Dtype::F32, &[4, 128]),
                 td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
                 td(Dtype::F32, &[4, 128, 64]),
                 td(Dtype::F32, &[1, 4, 128]),
                 td(Dtype::F32, &[1, 4, 128]),
@@ -2103,7 +2112,7 @@ mod tests {
                 td(Dtype::F32, &[1, 128, 32]),
                 td(Dtype::F32, &[1, 128, 32]),
             ],
-            vec![rows(Dtype::F32), td(Dtype::F32, &[4, 128]), rows(Dtype::F32), rows(Dtype::Bf16)],
+            vec![rows(Dtype::F32), td(Dtype::F32, &[4, 128]), td(Dtype::F32, &[4, 128]), rows(Dtype::F32), rows(Dtype::Bf16)],
         );
         check_admitted(
             COMPOSITE_ATTENTION,
@@ -2114,8 +2123,27 @@ mod tests {
                 rows(Dtype::Bf16),
                 rows(Dtype::Bf16),
                 td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
                 rows(Dtype::F32),
                 td(Dtype::F32, &[4, 128]),
+            ],
+            vec![td(Dtype::F32, &[4, 128])],
+        );
+        // A dropout's delta, of the walk's products: no `O`.
+        check_admitted(
+            COMPOSITE_ATTENTION,
+            attention("delta", &[("dropout", AttrValue::F64(0.1))]),
+            vec![
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                rows(Dtype::Bf16),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::F32, &[4, 128]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::S32, &[1]),
+                td(Dtype::S32, &[4]),
             ],
             vec![td(Dtype::F32, &[4, 128])],
         );

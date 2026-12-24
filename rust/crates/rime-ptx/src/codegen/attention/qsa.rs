@@ -1318,7 +1318,7 @@ fn build_tc_qsa_fwd_kernel(
                     if req.softcap {
                         emit_softcap_tanh_f32(body, &sr, None, req.accurate);
                     } else {
-                        body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
+                        body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
                     }
                     body.push(format!("selp.f32 {sr}, {sr}, 0fFF800000, %p_mask;"));
                     body.push(format!("max.f32 %f_rmax, %f_rmax, {sr};"));
@@ -1337,7 +1337,7 @@ fn build_tc_qsa_fwd_kernel(
                         if req.softcap {
                             emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
                         } else {
-                            body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                            body.push(format!("mul.rn.f32 %f_s{j}, %f_s{j}, %f_scale;"));
                         }
                         body.push(format!("selp.f32 %f_s{j}, %f_s{j}, 0fFF800000, %p_mask;"));
                         body.push(format!("max.f32 %f_rmax, %f_rmax, %f_s{j};"));
@@ -1384,7 +1384,7 @@ fn build_tc_qsa_fwd_kernel(
                         if req.softcap {
                             emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
                         } else {
-                            body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                            body.push(format!("mul.rn.f32 %f_s{j}, %f_s{j}, %f_scale;"));
                         }
                         body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_m0;"));
                         body.push(format!("{ex2} %f_tmp, %f_tmp;"));
@@ -1446,7 +1446,7 @@ fn build_tc_qsa_fwd_kernel(
                         if req.softcap {
                             emit_softcap_tanh_f32(body, &format!("%f_s{si}"), None, req.accurate);
                         } else {
-                            body.push(format!("mul.f32 %f_s{si}, %f_s{si}, %f_scale;"));
+                            body.push(format!("mul.rn.f32 %f_s{si}, %f_s{si}, %f_scale;"));
                         }
                         body.push(format!("selp.f32 %f_s{si}, %f_s{si}, 0fFF800000, %p_mask;"));
                         body.push(format!("max.f32 {mr}, {mr}, %f_s{si};"));
@@ -2037,7 +2037,7 @@ fn build_tc_qsa_bwd_kernel(
                     if req.softcap {
                         emit_softcap_tanh_f32(body, &format!("%f_s{j}"), Some(&format!("%f_w{j}")), req.accurate);
                     } else {
-                        body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                        body.push(format!("mul.rn.f32 %f_s{j}, %f_s{j}, %f_scale;"));
                     }
                     body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_lse0;"));
                     body.push(format!("{ex2} %f_tmp, %f_tmp;"));
@@ -2080,7 +2080,7 @@ fn build_tc_qsa_bwd_kernel(
                         if req.softcap {
                             emit_softcap_tanh_f32(body, &format!("%f_s{si}"), Some(&format!("%f_w{wi}")), req.accurate);
                         } else {
-                            body.push(format!("mul.f32 %f_s{si}, %f_s{si}, %f_scale;"));
+                            body.push(format!("mul.rn.f32 %f_s{si}, %f_s{si}, %f_scale;"));
                         }
                         body.push(format!("sub.f32 %f_tmp, %f_s{si}, {lse_r};"));
                         body.push(format!("{ex2} %f_tmp, %f_tmp;"));
@@ -2629,7 +2629,7 @@ fn build_vec_qsa_fwd_kernel(
     if req.softcap {
         emit_softcap_tanh_f32(&mut body, "%f_score", None, req.accurate);
     } else {
-        body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
+        body.push("mul.rn.f32 %f_score, %f_score, %f_scale;".into());
     }
 
     body.push("max.f32 %f_mnew, %f_m, %f_score;".into());
@@ -3084,7 +3084,7 @@ fn build_vec_qsa_bwd_kernel(
     if req.softcap {
         emit_softcap_tanh_f32(&mut body, "%f_score", Some("%f_dcap"), req.accurate);
     } else {
-        body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
+        body.push("mul.rn.f32 %f_score, %f_score, %f_scale;".into());
     }
     body.push("setp.gt.f32 %p_tmp, %f_lse, 0fff800000;".into());
     body.push("sub.f32 %f_tmp, %f_score, %f_lse;".into());

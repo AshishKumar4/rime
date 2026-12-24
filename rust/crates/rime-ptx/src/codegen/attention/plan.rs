@@ -85,12 +85,32 @@ pub struct AttentionPlanRequest {
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes
     /// (`AttentionSurface::keeps_probabilities`), which may take a tile of their own (`owns_probability_tile`).
     pub keeps_probabilities: bool,
+    /// The bytes each key lands in its stage beside the stage's tiles before the loader takes them into the queries'
+    /// type: a cache of codes' keys and values with their scales (`AttentionSurface` `Codes`), else 0.
+    pub staged_key_bytes: u32,
+    /// Backward: what the call makes, which its tiles and tensor memory hold (`BackwardMakes`); a forward's
+    /// `GRADIENTS_MADE`, unread.
+    pub makes: BackwardMakes,
     /// Optional explicit overrides (`0` = hardware-derived).
     pub requested_block_q: u32,
     pub requested_block_kv: u32,
     pub requested_stages: u32,
     pub requested_splits: u32,
 }
+
+/// What a backward call makes, which its tiles and tensor memory hold: the keys' and values' gradients (`key_grads`,
+/// `AttentionSurface::dq_only` false), the queries' (`query_grads`, `AttentionSurface::delta` false), or a delta call's
+/// `D` alone, by the walk's products or from the output (`delta_of_output`, `AttentionSurface::delta_products` false),
+/// whose kernel is the output's own (`output_delta_resources`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackwardMakes {
+    pub key_grads: bool,
+    pub query_grads: bool,
+    pub delta_of_output: bool,
+}
+
+/// What a backward of every gradient makes, and what a forward's request names.
+pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false };
 
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +160,8 @@ pub struct PrefillTileConfig {
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
+    /// Forward: the bytes each key lands in its stage beside the stage's tiles (`AttentionPlanRequest::staged_key_bytes`).
+    pub staged_key_bytes: u32,
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -1090,6 +1112,52 @@ fn plan_attention_qsa(
     plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd)
 }
 
+/// The resources of a delta call from the output (`BackwardMakes::delta_of_output`): a CTA of 128 threads a tile of
+/// `block_q` queries, `D` from the backward's own `dP` product over the tile's `dO` and the rows of `O` in `V`'s place
+/// (`bwd::build_attention_delta_kernel`), `min(block_kv, block_q)` of them: the header and the two tiles, each aligned
+/// to 1024 bytes; on Blackwell, `dP`'s columns of tensor memory.
+pub fn output_delta_resources(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    value_dim: u32,
+) -> Result<PrefillResources, AttentionPlanError> {
+    let rows = if block_kv < block_q { block_kv } else { block_q };
+    let do_elems = match block_q.checked_mul(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let do_bytes = checked_aligned_tile_bytes(dtype, do_elems)?;
+    let o_elems = match rows.checked_mul(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let o_bytes = checked_aligned_tile_bytes(dtype, o_elems)?;
+    let tiles = match do_bytes.checked_add(o_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem_bytes = match tiles.checked_add(1024) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let tmem_columns = if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        0
+    } else if rows <= 32 {
+        32
+    } else if rows <= 64 {
+        64
+    } else if rows <= 128 {
+        128
+    } else if rows <= 256 {
+        256
+    } else {
+        512
+    };
+    Ok(PrefillResources { smem_bytes, tmem_columns, threads_per_block: 128, pv_k: rows })
+}
+
 fn checked_aligned_tile_bytes(dtype: MmaDType, elems: u32) -> Result<u32, AttentionPlanError> {
     let raw = match dtype.checked_tile_bytes(elems) {
         Some(v) => v,
@@ -1186,8 +1254,9 @@ pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_g
 /// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
 /// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
 /// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail, and a delta call's (no gradient)
-/// the scores and `dP` alone. Where its 512 columns hold not all three, one CTA of a tile accumulates `dV` from the
-/// probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail past the wider.
+/// the probabilities, exact over the scores, beside `dP`. Where its 512 columns hold not all three, one CTA of a tile
+/// accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail
+/// past the wider.
 pub const fn backward_columns(
     block_kv: u32,
     head_dim: u32,
@@ -1197,7 +1266,13 @@ pub const fn backward_columns(
 ) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
-        return Some((if query_grads { tail } else { block_kv }, false));
+        if query_grads {
+            return Some((tail, false));
+        }
+        return match block_kv.checked_mul(2) {
+            Some(v) => Some((v, false)),
+            None => None,
+        };
     }
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
@@ -1392,6 +1467,27 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
     }
 }
 
+/// The sets of key and value tiles a forward keeps: one a stage, but one for all where the threads that multiply a stage
+/// take a cache of codes (`staged` bytes a key) into the tiles right before (`mma.sync`), which then serve every stage;
+/// a loader of its own (Hopper's, Blackwell's) takes one stage's while the products read another's.
+pub(crate) fn key_tile_sets(family: NvidiaIsaFamily, stages: u32, staged: u32) -> u32 {
+    let converts_in_step = match family {
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => true,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => false,
+    };
+    if converts_in_step && staged > 0 { 1 } else { stages }
+}
+
+/// The staging areas of a cache of codes (`staged` bytes a key) a forward keeps: a stage each where the threads that
+/// multiply a stage take it into the tiles (`mma.sync`, `key_tile_sets`); two for a loader of its own (Hopper's,
+/// Blackwell's), whose stages alternate between them (`codes::CodeStage::emit_area`).
+pub(crate) fn code_areas(family: NvidiaIsaFamily, stages: u32) -> u32 {
+    match family {
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => stages,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 2,
+    }
+}
+
 fn compute_prefill_smem_for_cfg(
     cfg: PrefillTileConfig,
     local_q: u32,
@@ -1438,7 +1534,8 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let p2 = match p_bytes.checked_mul(2) {
+        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false).
+        let p2 = match p_bytes.checked_mul(if cfg.query_grads { 2 } else { 0 }) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1496,7 +1593,24 @@ fn compute_prefill_smem_for_cfg(
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         // `P` stays in registers on Hopper and earlier, and in tensor memory over the scores on Blackwell.
-        let kv_total = match kv_stage.checked_mul(cfg.stages) {
+        let kv_tiles = match kv_stage.checked_mul(key_tile_sets(cfg.family, cfg.stages, cfg.staged_key_bytes)) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        // A cache of codes lands its stages' keys in `code_areas` areas past every stage's tiles (`codes::CodeStage`).
+        let staged_raw = match local_kv.checked_mul(cfg.staged_key_bytes) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let staged_stage = match checked_align_up(staged_raw, 1024) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let staged = match staged_stage.checked_mul(code_areas(cfg.family, cfg.stages)) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let kv_total = match kv_tiles.checked_add(staged) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1595,23 +1709,32 @@ pub fn derive_prefill_resources(
     value_dim: u32,
     stages: u32,
     keeps: bool,
+    staged: u32,
+    makes: BackwardMakes,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
-    let res = derive_prefill_resources(PrefillTileConfig {
-        family: facts.family,
-        is_bwd,
-        dtype,
-        block_q,
-        block_kv,
-        head_dim,
-        value_dim,
-        stages,
-        cta_div: 1,
-        one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
-        key_grads: true,
-        query_grads: true,
-        keeps_probabilities: keeps,
-    })?;
+    // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
+    // own.
+    let res = if is_bwd && !makes.query_grads && makes.delta_of_output {
+        output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim)?
+    } else {
+        derive_prefill_resources(PrefillTileConfig {
+            family: facts.family,
+            is_bwd,
+            dtype,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            stages,
+            cta_div: 1,
+            one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+            key_grads: !is_bwd || makes.key_grads,
+            query_grads: !is_bwd || makes.query_grads,
+            keeps_probabilities: keeps,
+            staged_key_bytes: staged,
+        })?
+    };
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
@@ -1641,19 +1764,19 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            req.keeps_probabilities,
+            req.keeps_probabilities, req.staged_key_bytes, req.makes,
         )?;
         return Ok((req.requested_block_kv, res));
     }
     if is_bwd {
         let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities)?;
+            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes)?;
         return Ok((64, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1665,7 +1788,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    req.keeps_probabilities,
+                    req.keeps_probabilities, req.staged_key_bytes, req.makes,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),

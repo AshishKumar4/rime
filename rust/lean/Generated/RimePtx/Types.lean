@@ -461,7 +461,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 86:0-90:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 87:0-91:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -550,8 +550,16 @@ inductive codegen.ir.MmaDType where
 | NvFp4 : codegen.ir.MmaDType
 | MxFp4 : codegen.ir.MmaDType
 
+/-- [rime_ptx::codegen::attention::plan::BackwardMakes]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 106:0-110:1
+    Visibility: public -/
+structure codegen.attention.plan.BackwardMakes where
+  key_grads : Bool
+  query_grads : Bool
+  delta_of_output : Bool
+
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 67:0-93:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 67:0-99:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionPlanRequest where
   kind : codegen.attention.plan.AttentionScheduleKind
@@ -571,6 +579,8 @@ structure codegen.attention.plan.AttentionPlanRequest where
   accurate : Bool
   uses_pdl : Bool
   keeps_probabilities : Bool
+  staged_key_bytes : Std.U32
+  makes : codegen.attention.plan.BackwardMakes
   requested_block_q : Std.U32
   requested_block_kv : Std.U32
   requested_stages : Std.U32
@@ -597,7 +607,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 97:0-119:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 117:0-139:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -620,7 +630,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 123:0-143:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 143:0-165:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -636,9 +646,10 @@ structure codegen.attention.plan.PrefillTileConfig where
   key_grads : Bool
   query_grads : Bool
   keeps_probabilities : Bool
+  staged_key_bytes : Std.U32
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 147:0-152:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 169:0-174:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
@@ -809,7 +820,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1972:0-1975:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2053:0-2056:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.RawOperand where
@@ -817,14 +828,14 @@ inductive codegen.gemm.plan.RawOperand where
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2062:0-2065:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2143:0-2146:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
   a : Option codegen.gemm.plan.RawOperand
   b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2075:0-2081:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2156:0-2162:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool
@@ -1469,6 +1480,18 @@ structure codegen.rows.plan.ChunkedPrefixScanSpec where
   has_carry_in : Bool
   uses_pdl : Bool
   threads_per_block : Std.U32
+
+/-- [rime_ptx::codegen::semantics::Comparison]
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 415:0-422:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.semantics.Comparison where
+| Eq : codegen.semantics.Comparison
+| Ne : codegen.semantics.Comparison
+| Lt : codegen.semantics.Comparison
+| Le : codegen.semantics.Comparison
+| Gt : codegen.semantics.Comparison
+| Ge : codegen.semantics.Comparison
 
 /-- [rime_ptx::codegen::tma::TmaWireError]
     Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 348:0-360:1

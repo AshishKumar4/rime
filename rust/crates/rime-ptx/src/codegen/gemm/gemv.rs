@@ -1,18 +1,15 @@
 //! Stage 4 Skinny-M / Decode Split-K GEMV & Routed-Expert Vector Decode Direct PTX Emitters
 //! (`sm_80`..`sm_120a`, `#![forbid(unsafe_code)]`).
 //!
-//! Hardware-derived geometry:
-//! - Unpaired (`Plain`/`Bias`/`Residual`/`Silu`/`Gelu`/`ReluSq`): `(block_k = 128, block_n = 16, num_warps = 2)`
-//!   (`64` threads: 16 K-lanes × 4 N-groups × 4 cols/thread), 16-byte `ld.global.v4.b32` (`LDG.E.128`)
-//!   coalesced vector loads across 128-byte cache lines, hoisted 2D register K-loop reduction with
-//!   ONE 4-step warp-butterfly reduction per CTA (`smem_bytes = 0`, 0 spills).
-//! - Paired (`SwigluPacked`/`GegluPacked` fused `gate/up` projections `[G, 2N, K] -> [M, N]`):
-//!   `(block_k = 64, block_n = 16, num_warps = 2)` (`64` threads: 8 K-lanes × 8 N-groups × 2 cols/thread),
-//!   16-byte `LDG.E.128` coalesced loads, 3-step warp-butterfly reduction, exact compute-dtype
-//!   pre-activation rounding (`round_pre_act`), and direct narrow-dtype stores (`bf16`/`f16`/`f8e4m3`).
-//! - Supports both dense (`G = 1`, rank-2 `W[N, K]`) and routed active-expert decode
-//!   (`W[G, N, K]` + `routes[M]` with zero-copy `src_row = m / slots` and dropped-route skipping).
-
+//! Two warps a block, no shared memory, split along K where that is faster (`plan::gemv_resident` blocks a
+//! multiprocessor at once), and one of two ways to multiply (`plan::gemv_rows`):
+//! - The tensor cores (a dense W of the rows' type, bf16/f16): a block's 16 or 32 rows times its 64 columns (32 of a
+//!   gated pair) by `mma.sync.aligned.m16n8k16`, W's fragments loaded straight from global in 16-byte words, so each
+//!   of W's loads feeds every row ([`emit_tensor_gemv`]).
+//! - The FMA lanes (a row a block: each row's own expert's W `[G, N, K]` with `routes[M]`, f32 rows, W made from MX FP8
+//!   or NVFP4 codes or through its program): 16 columns a block, each thread's four columns' 16-byte W words loaded
+//!   at once and reduced across its K-lanes by one warp butterfly; a gated pair's halves 8 K-lanes × 2 columns.
+//!   Routed rows take zero-copy `src_row = m / slots`, a dropped route (`expert >= G`) sums nothing.
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -29,6 +26,7 @@ use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Ro
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, PARTS_MERGED_AT_ONCE, derive_gemm_plan,
+    gemv_registers, gemv_resident,
 };
 use crate::codegen::gemm::staging::emit_read_lanes;
 use crate::codegen::hooks::Extent;
@@ -36,7 +34,7 @@ use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
@@ -68,38 +66,30 @@ fn gemv_output_mask(out: GemmOutputDType) -> u16 {
     }
 }
 
-/// Emits 16-byte `ld.global.v4.b32` (`LDG.E.128`) unpack + FMA of `vec_elems` (`8` BF16/F16 or
-/// `4` F32) elements into FP32 accumulator `acc_reg` from preloaded X words `%b_x0..3` and W ptr.
-fn emit_v4_dot_acc(
-    body: &mut Vec<String>,
-    io_dtype: ReductionIoDType,
-    w_ptr_reg: &str,
-    acc_reg: &str,
-) {
-    body.push(format!(
-        "ld.global.v4.b32 {{%b_w0, %b_w1, %b_w2, %b_w3}}, [{w_ptr_reg}];"
-    ));
+/// FMAs `vec_elems` (`8` BF16/F16 or `4` F32) elements of the 16 bytes of W in `w` (loaded beforehand, so a thread's
+/// loads of all its columns are in flight at once) by X's in `%b_x0..3` into FP32 accumulator `acc_reg`.
+fn emit_v4_dot_acc(body: &mut Vec<String>, io_dtype: ReductionIoDType, w: &[String], acc_reg: &str) {
     match io_dtype {
         ReductionIoDType::Bf16 => {
-            for i in 0..4usize {
+            for (i, word) in w.iter().enumerate() {
                 body.push(format!("shl.b32 %r_tmp, %b_x{i}, 16;"));
                 body.push("mov.b32 %f_x0, %r_tmp;".into());
                 body.push(format!("and.b32 %r_tmp, %b_x{i}, 0xFFFF0000;"));
                 body.push("mov.b32 %f_x1, %r_tmp;".into());
-                body.push(format!("shl.b32 %r_tmp, %b_w{i}, 16;"));
+                body.push(format!("shl.b32 %r_tmp, {word}, 16;"));
                 body.push("mov.b32 %f_w0, %r_tmp;".into());
-                body.push(format!("and.b32 %r_tmp, %b_w{i}, 0xFFFF0000;"));
+                body.push(format!("and.b32 %r_tmp, {word}, 0xFFFF0000;"));
                 body.push("mov.b32 %f_w1, %r_tmp;".into());
                 body.push(format!("fma.rn.f32 {acc_reg}, %f_x0, %f_w0, {acc_reg};"));
                 body.push(format!("fma.rn.f32 {acc_reg}, %f_x1, %f_w1, {acc_reg};"));
             }
         }
         ReductionIoDType::F16 => {
-            for i in 0..4usize {
+            for (i, word) in w.iter().enumerate() {
                 body.push(format!("mov.b32 {{%h0, %h1}}, %b_x{i};"));
                 body.push("cvt.f32.f16 %f_x0, %h0;".into());
                 body.push("cvt.f32.f16 %f_x1, %h1;".into());
-                body.push(format!("mov.b32 {{%h0, %h1}}, %b_w{i};"));
+                body.push(format!("mov.b32 {{%h0, %h1}}, {word};"));
                 body.push("cvt.f32.f16 %f_w0, %h0;".into());
                 body.push("cvt.f32.f16 %f_w1, %h1;".into());
                 body.push(format!("fma.rn.f32 {acc_reg}, %f_x0, %f_w0, {acc_reg};"));
@@ -107,9 +97,9 @@ fn emit_v4_dot_acc(
             }
         }
         ReductionIoDType::F32 => {
-            for i in 0..4usize {
+            for (i, word) in w.iter().enumerate() {
                 body.push(format!("mov.b32 %f_x0, %b_x{i};"));
-                body.push(format!("mov.b32 %f_w0, %b_w{i};"));
+                body.push(format!("mov.b32 %f_w0, {word};"));
                 body.push(format!("fma.rn.f32 {acc_reg}, %f_x0, %f_w0, {acc_reg};"));
             }
         }
@@ -273,7 +263,7 @@ fn emit_nvfp4_8_dot_acc(body: &mut Vec<String>, w_ptr_reg: &str, acc_reg: &str) 
 
 /// Emits Stage 4 skinny-M / decode Split-K GEMV (`emit_splitk_gemv_ptx`) across `sm_80`..`sm_120a`.
 ///
-/// Grid: `(M_out, ceil(out_n / 16), splits)`, block: `(64, 1, 1)` (`num_warps = 2`, `smem = 0`).
+/// Grid: `(ceil(out_n / tile_n), ceil(M_out / tile_m), splits)`, block: `(64, 1, 1)` (`num_warps = 2`, `smem = 0`).
 /// When `splits == 1`, fuses gated SwiGLU/GeGLU + bias + residual + direct narrow-dtype store in
 /// one launch; when `splits > 1`, emits FP32 partials consumed by [`emit_splitk_gemv_merge_ptx`].
 pub fn emit_splitk_gemv_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
@@ -313,16 +303,24 @@ pub fn plan_splitk_gemv_hooked(
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(GemmPlanError::UnsupportedDTypeOnTarget);
     }
-    let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
-    let req = spec.req;
+    // W read through its program makes each element on the FMA lanes, a row a block, where no tile is asked for.
+    let req = match hooks.b {
+        Some(_) if spec.req.requested_tile_m == 0 => GemmPlanRequest { requested_tile_m: 1, ..spec.req },
+        _ => spec.req,
+    };
+    let plan: GemmLaunchPlan = derive_gemm_plan(req, facts)?;
+    let rows = plan.tile_m;
+    if rows > 1 && hooks.b.is_some() {
+        return Err(GemmPlanError::ProgramUnfit);
+    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let paired = req.epilogue.is_gated_packed();
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
     let splits = plan.splits;
     let fused_epilogue = splits == 1;
     let block_k = plan.tile_k;
-    let block_n = plan.tile_n; // 16
-    let threads = plan.threads_per_block; // 64
+    let block_n = plan.tile_n;
+    let threads = plan.threads_per_block;
 
     let legalize_req = IsaRequest {
         target_sm: spec.target_sm,
@@ -337,7 +335,9 @@ pub fn plan_splitk_gemv_hooked(
         cluster_ctas: 1,
         allow_nonportable_cluster: false,
         uses_tma: false,
-        uses_mma: false,
+        // `mma.sync` is the native product of the families that have no other; elsewhere it is an ordinary instruction.
+        uses_mma: rows > 1
+            && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma),
         uses_cta_group_2: false,
         uses_clc: false,
         uses_pdl: req.uses_pdl,
@@ -359,7 +359,7 @@ pub fn plan_splitk_gemv_hooked(
     )?;
 
     let kernel_name = format!(
-        "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}{}_{}",
+        "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if is_quant_w {
             format!("_{}", req.scale_mode.tag())
@@ -370,6 +370,7 @@ pub fn plan_splitk_gemv_hooked(
         req.epilogue.tag(),
         block_k,
         splits,
+        if rows > 1 { format!("_r{rows}") } else { String::new() },
         if has_routes { "_rout" } else { "_dense" },
         if spec.round_pre_act { "_rpa" } else { "" },
         if req.accurate { "_acc" } else { "" },
@@ -392,6 +393,9 @@ pub fn plan_splitk_gemv_hooked(
         DimConstraint::MultipleOf(32)
     } else if is_nvfp4_w {
         DimConstraint::MultipleOf(16)
+    } else if rows > 1 {
+        // The tensor cores' lanes read X and W in whole 16-byte words.
+        DimConstraint::MultipleOf(8)
     } else {
         d_any
     };
@@ -559,7 +563,11 @@ pub fn plan_splitk_gemv_hooked(
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
-        GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 },
+        if rows > 1 {
+            GridDimRule::CeilDivArgDim { arg: m_out_arg, dim: 0, div: rows, mul: 1 }
+        } else {
+            GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 }
+        },
         GridDimRule::Fixed(splits),
     ],
     smem_bytes: 0,
@@ -602,6 +610,9 @@ pub fn emit_splitk_gemv_ptx_hooked(
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    if plan.tile_m > 1 {
+        return emit_tensor_gemv(spec, facts, planned, plan);
+    }
     let req = spec.req;
     let paired = req.epilogue.is_gated_packed();
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
@@ -697,25 +708,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.push("mov.u32 %r_src_row, %r_m;".into());
     }
 
-    // The steps `[k_start, k_end)` of this part: the first `ksteps % splits` parts take one more than the others.
-    body.push(format!("add.u32 %r_ksteps, %r_K, {};", block_k - 1));
-    body.push(format!("div.u32 %r_ksteps, %r_ksteps, {block_k};"));
-    if splits == 1 {
-        body.push("mov.u32 %r_ks, 0;".into());
-        body.push("mov.u32 %r_ke, %r_K;".into());
-    } else {
-        body.push(format!("div.u32 %r_tmp, %r_ksteps, {splits};"));
-        body.push(format!("rem.u32 %r_ke, %r_ksteps, {splits};"));
-        body.push("setp.lt.u32 %p_low, %r_sp, %r_ke;".into());
-        body.push("min.u32 %r_ke, %r_sp, %r_ke;".into());
-        body.push("mad.lo.u32 %r_ks, %r_sp, %r_tmp, %r_ke;".into());
-        body.push("add.u32 %r_ke, %r_ks, %r_tmp;".into());
-        body.push("@%p_low add.u32 %r_ke, %r_ke, 1;".into());
-        body.push(format!("mul.lo.u32 %r_ks, %r_ks, {block_k};"));
-        body.push(format!("mul.lo.u32 %r_ke, %r_ke, {block_k};"));
-        body.push("min.u32 %r_ks, %r_ks, %r_K;".into());
-        body.push("min.u32 %r_ke, %r_ke, %r_K;".into());
-    }
+    emit_part_bounds(&mut body, block_k, splits);
     body.push("selp.u32 %r_ke, %r_ks, %r_ke, %p_dropped;".into());
 
     // Base pointers for `X[src_row, 0]` and `W[exp, 0, 0]` (+ optional `WSF` & `bias[exp, 0]`).
@@ -820,7 +813,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.push(format!("mad.lo.u32 %r_tmp, %r_sub, {w_sub_bytes}, %r_tmp;"));
         body.push("cvt.u64.u32 %rd_woff, %r_tmp;".into());
         for c in 0..cols_per_thread {
-            body.push(format!("@!%p_c{c} bra L_QC_{c};"));
             body.push(format!("add.u64 %rd_ptr, %rd_wg{c}, %rd_woff;"));
             if is_nvfp4_w {
                 emit_nvfp4_8_dot_acc(&mut body, "%rd_ptr", &format!("%f_bg{c}"));
@@ -835,7 +827,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
                     emit_mxfp8_8_dot_acc(&mut body, "%rd_ptr", &format!("%f_bu{c}"), use_hw_e4m3_cvt);
                 }
             }
-            body.push(format!("L_QC_{c}:"));
         }
         body.push("add.u32 %r_sub, %r_sub, 1;".into());
         body.push("bra L_QSUB_LOOP;".into());
@@ -843,7 +834,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.push("L_QBLK_SCALE:".into());
         body.push("cvt.u64.u32 %rd_kboff, %r_kb;".into());
         for c in 0..cols_per_thread {
-            body.push(format!("@!%p_c{c} bra L_QSC_{c};"));
             body.push(format!("add.u64 %rd_ptr, %rd_wsfg{c}, %rd_kboff;"));
             body.push("ld.global.u8 %r_sb, [%rd_ptr];".into());
             if is_nvfp4_w {
@@ -862,7 +852,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
                 }
                 body.push(format!("fma.rn.f32 %f_u{c}, %f_bu{c}, %f_wsc, %f_u{c};"));
             }
-            body.push(format!("L_QSC_{c}:"));
         }
         body.push(format!("add.u32 %r_kb, %r_kb, {k_lanes};"));
         body.push("bra L_QBLK_LOOP;".into());
@@ -927,15 +916,22 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.push(format!("mul.wide.u32 %rd_koff, %r_k, {elem_bytes};"));
         body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
         body.push("ld.global.v4.b32 {%b_x0, %b_x1, %b_x2, %b_x3}, [%rd_ptr];".into());
-        for c in 0..cols_per_thread {
-            body.push(format!("@!%p_c{c} bra L_VC_{c};"));
-            body.push(format!("add.u64 %rd_ptr, %rd_wg{c}, %rd_koff;"));
-            emit_v4_dot_acc(&mut body, spec.io_dtype, "%rd_ptr", &format!("%f_g{c}"));
-            if paired {
-                body.push(format!("add.u64 %rd_ptr, %rd_wu{c}, %rd_koff;"));
-                emit_v4_dot_acc(&mut body, spec.io_dtype, "%rd_ptr", &format!("%f_u{c}"));
-            }
-            body.push(format!("L_VC_{c}:"));
+        // Every column's W words in flight at once (a column past N reads row 0, its sum not stored), then the FMAs.
+        let rows_of_w: Vec<(String, String)> = (0..cols_per_thread)
+            .flat_map(|c| {
+                let gate = (format!("%rd_wg{c}"), format!("%f_g{c}"));
+                let up = paired.then(|| (format!("%rd_wu{c}"), format!("%f_u{c}")));
+                std::iter::once(gate).chain(up)
+            })
+            .collect();
+        let words = |at: usize| -> Vec<String> { (0..4).map(|i| format!("%b_wv{}", at * 4 + i)).collect() };
+        for (at, (row, _)) in rows_of_w.iter().enumerate() {
+            let w = words(at);
+            body.push(format!("add.u64 %rd_ptr, {row}, %rd_koff;"));
+            body.push(format!("ld.global.v4.b32 {{{}, {}, {}, {}}}, [%rd_ptr];", w[0], w[1], w[2], w[3]));
+        }
+        for (at, (_, acc)) in rows_of_w.iter().enumerate() {
+            emit_v4_dot_acc(&mut body, spec.io_dtype, &words(at), acc);
         }
         body.push(format!("add.u32 %r_k, %r_k, {vec_step_k};"));
         body.push("bra L_VEC_LOOP;".into());
@@ -955,7 +951,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
         emit_scalar_load_to_f32(&mut body, "%f_x0", "%rd_ptr", spec.io_dtype);
         for c in 0..cols_per_thread {
-            body.push(format!("@!%p_c{c} bra L_SC_{c};"));
             body.push(format!("add.u64 %rd_ptr, %rd_wg{c}, %rd_koff;"));
             emit_scalar_load_to_f32(&mut body, "%f_w0", "%rd_ptr", spec.io_dtype);
             body.push(format!("fma.rn.f32 %f_g{c}, %f_x0, %f_w0, %f_g{c};"));
@@ -964,7 +959,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
                 emit_scalar_load_to_f32(&mut body, "%f_w0", "%rd_ptr", spec.io_dtype);
                 body.push(format!("fma.rn.f32 %f_u{c}, %f_x0, %f_w0, %f_u{c};"));
             }
-            body.push(format!("L_SC_{c}:"));
         }
         body.push(format!("add.u32 %r_k, %r_k, {k_lanes};"));
         body.push("bra L_SCAL_LOOP;".into());
@@ -1005,57 +999,13 @@ pub fn emit_splitk_gemv_ptx_hooked(
     let res_ptr = (fused_epilogue && req.epilogue.has_residual()).then_some("%rd_res");
     let acc_in_ptr = (fused_epilogue && req.accumulate).then_some("%rd_acc_in");
 
-    // The results of `splits` parts lie side by side as FP32, `[M_out, splits, out_n]`, or with both halves of a gated
-    // one `[M_out, splits, 2, out_n]`: `N` for each part.
-    let part_at = |body: &mut Vec<String>, column: &str| {
-        body.push(format!("mul.wide.u32 %rd_off, %r_m, {splits};"));
-        body.push("cvt.u64.u32 %rd_ptr, %r_sp;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_N;".into());
-        body.push("mul.lo.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push(format!("cvt.u64.u32 %rd_ptr, {column};"));
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
-    };
     let in_fours = !paired && (splits > 1 || matches!(req.output_dtype, GemmOutputDType::F32));
     for c in 0..cols_per_thread {
         body.push(format!("@!%p_c{c} bra L_ST_{c};"));
         body.push(format!("add.u32 %r_col, %r_cbase, {c};"));
         if splits == 1 {
             if paired {
-                if spec.round_pre_act {
-                    emit_round_to_io_f32(&mut body, &format!("%f_g{c}"), spec.io_dtype);
-                    emit_round_to_io_f32(&mut body, &format!("%f_u{c}"), spec.io_dtype);
-                }
-                match req.epilogue {
-                    GemmEpilogue::GegluPacked => {
-                        emit_gelu_f32(&mut body, &format!("%f_g{c}"), "%f_ep_tmp", None, req.accurate);
-                    }
-                    _ => {
-                        emit_gate_act_f32(
-                            &mut body,
-                            &format!("%f_g{c}"),
-                            "%f_ep_tmp",
-                            None,
-                            GateActivation::Silu,
-                            req.accurate,
-                        );
-                    }
-                }
-                if spec.round_pre_act {
-                    emit_round_to_io_f32(&mut body, "%f_ep_tmp", spec.io_dtype);
-                }
-                body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f_u{c};"));
-                emit_epilogue_store_f32(
-                    &mut body,
-                    "%f_ep_tmp",
-                    req.output_dtype,
-                    "%rd_out",
-                    "%r_m",
-                    "%r_col",
-                    "%r_ldo",
-                );
+                emit_gated_store(&mut body, spec, &format!("%f_g{c}"), &format!("%f_u{c}"));
             } else {
                 let reg = format!("%f_g{c}");
                 if has_routes && req.epilogue.has_bias() {
@@ -1092,7 +1042,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
                 }
             }
         } else if paired {
-            part_at(&mut body, "%r_col");
+            emit_part_at(&mut body, splits, "%r_m", "%r_col");
             body.push(format!("st.global.f32 [%rd_ptr], %f_g{c};"));
             body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
@@ -1103,7 +1053,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
 
     if in_fours {
         body.push("@!%p_c0 bra L_EXIT;".into());
-        part_at(&mut body, "%r_cbase");
+        emit_part_at(&mut body, splits, "%r_m", "%r_cbase");
         body.push("@!%p_c3 bra L_ONE_BY_ONE;".into());
         emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", "L_ONE_BY_ONE");
         let four = ["%f_g0", "%f_g1", "%f_g2", "%f_g3"];
@@ -1196,6 +1146,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
 
     let mut reg_decls = vec![
         PtxRegDecl::Named { ty: PtxType::Pred, names: pred_names },
+        PtxRegDecl::bank(PtxType::B32, "%b_wv", cols_per_thread * if paired { 8 } else { 4 }),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1", "%h2"]),
         PtxRegDecl::named(
@@ -1228,13 +1179,14 @@ pub fn emit_splitk_gemv_ptx_hooked(
         ]);
     }
 
+    let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, paired));
     let kernel = PtxKernel {
         name: planned.kernel_name,
         params: planned.params,
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(4),
+            minnctapersm: Some(resident),
             reqnctapercluster: None,
         },
         extern_shared_sym: None,
@@ -1242,6 +1194,338 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body: body.into(),
     };
     certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+}
+
+/// The tensor cores' vector product ([`gemv_rows`] above 1, a dense W of the rows' own type): each warp's four m16n8
+/// fragments of W (a gated pair's two of gates beside their two of ups), loaded straight from W in 16-byte words,
+/// multiply all of the block's 16 or 32 rows (`mma.sync.aligned.m16n8k16`, FP32 sums), so each of W's loads feeds every
+/// row. Lane `q` of a quad reads the 8-element words at `8q` and `32 + 8q` of each 64-element run of K, of its W row
+/// and its X rows alike, as the fragments' depths in that order: each of X's elements meets its own of W's once. A word
+/// past the part's end is zeros in both; rows past M and columns past N read row 0 and are not stored (a launch has one
+/// of each). One part's sums take the epilogue; more parts' FP32 sums are each part's, `[M, splits, N]` (a gated pair
+/// `[M, splits, 2, N/2]`), for [`emit_splitk_gemv_merge_ptx`]. X and W start at 16-byte boundaries, as its ABI
+/// states (`BufferStarts`) and XLA lays every buffer out.
+fn emit_tensor_gemv(
+    spec: SplitKGemvSpec,
+    facts: NvidiaTargetFacts,
+    planned: PlannedGemmKernel,
+    plan: GemmLaunchPlan,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let req = spec.req;
+    let paired = req.epilogue.is_gated_packed();
+    let rows = plan.tile_m;
+    let fragments = rows / 16;
+    let runs = plan.tile_k / 64;
+    let splits = plan.splits;
+    let fused = splits == 1;
+    let warp_n = plan.tile_n / 2;
+    let atoms: u32 = 4;
+    let out_atoms: u32 = if paired { 2 } else { 4 };
+    let eb = spec.io_dtype.element_bytes();
+    let dt = req.dtype.ptx_elem();
+    let x_word = |s: u32, i: u32, h: u32, w: u32| format!("%b_xa{}", ((s * fragments + i) * 2 + h) * 8 + w);
+    let w_word = |s: u32, a: u32, w: u32| format!("%b_wb{}", (s * atoms + a) * 8 + w);
+    let sum = |i: u32, a: u32, r: u32| format!("%f_c{}", (i * atoms + a) * 4 + r);
+
+    let mut body: Vec<String> = Vec::with_capacity(512);
+    body.push("// Skinny-M GEMV on the tensor cores: mma.sync m16n8k16 fragments straight from global, 0 SMEM".into());
+    if req.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    for (reg, param) in [("%rd_x", "p_x"), ("%rd_w", "p_w"), ("%rd_out", "p_out")] {
+        body.push(format!("ld.param.u64 {reg}, [{param}];"));
+        body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
+    }
+    let bias_ptr = (fused && req.epilogue.has_bias()).then_some("%rd_bias");
+    let res_ptr = (fused && req.epilogue.has_residual()).then_some("%rd_res");
+    let acc_in_ptr = (fused && req.accumulate).then_some("%rd_acc_in");
+    for (reg, param) in [(bias_ptr, "p_bias"), (res_ptr, "p_residual"), (acc_in_ptr, "p_acc_in")] {
+        if let Some(reg) = reg {
+            body.push(format!("ld.param.u64 {reg}, [{param}];"));
+            body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
+        }
+    }
+    body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
+    body.push("ld.param.u32 %r_N, [p_n];".into());
+    body.push("ld.param.u32 %r_K, [p_k];".into());
+    body.push(if paired { "shr.u32 %r_ldo, %r_N, 1;" } else { "mov.u32 %r_ldo, %r_N;" }.into());
+
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_lane, %r_tid, 31;".into());
+    body.push("shr.u32 %r_warp, %r_tid, 5;".into());
+    body.push("shr.u32 %r_g, %r_lane, 2;".into());
+    body.push("and.b32 %r_q8, %r_lane, 3;".into());
+    body.push("shl.b32 %r_q8, %r_q8, 3;".into());
+    body.push("mov.u32 %r_nt, %ctaid.x;".into());
+    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    body.push("mov.u32 %r_sp, %ctaid.z;".into());
+    body.push(format!("mul.lo.u32 %r_cbase, %r_nt, {};", plan.tile_n));
+    body.push(format!("mad.lo.u32 %r_cbase, %r_warp, {warp_n}, %r_cbase;"));
+    body.push(format!("mul.lo.u32 %r_mbase, %r_mt, {rows};"));
+    body.push(format!("mul.lo.u32 %r_kbytes, %r_K, {eb};"));
+    emit_part_bounds(&mut body, plan.tile_k, splits);
+
+    // Each lane's rows of X (`g` and `g + 8` of each m16 fragment) and its row of W of each fragment (column `g`).
+    for i in 0..fragments {
+        for h in 0..2 {
+            let at = i * 2 + h;
+            body.push(format!("add.u32 %r_row, %r_mbase, {};", i * 16 + h * 8));
+            body.push("add.u32 %r_row, %r_row, %r_g;".into());
+            body.push(format!("setp.lt.u32 %p_xr{at}, %r_row, %r_M_out;"));
+            body.push(format!("selp.u32 %r_row, %r_row, 0, %p_xr{at};"));
+            body.push("mul.wide.u32 %rd_off, %r_row, %r_kbytes;".into());
+            body.push(format!("add.u64 %rd_xr{at}, %rd_x, %rd_off;"));
+        }
+    }
+    for a in 0..atoms {
+        let (column, up) = if paired && a >= 2 { ((a - 2) * 8, true) } else { (a * 8, false) };
+        body.push(format!("add.u32 %r_col, %r_cbase, {column};"));
+        body.push("add.u32 %r_col, %r_col, %r_g;".into());
+        body.push("setp.lt.u32 %p_st, %r_col, %r_ldo;".into());
+        body.push("selp.u32 %r_col, %r_col, 0, %p_st;".into());
+        if up {
+            body.push("add.u32 %r_col, %r_col, %r_ldo;".into());
+        }
+        body.push("mul.wide.u32 %rd_off, %r_col, %r_kbytes;".into());
+        body.push(format!("add.u64 %rd_wr{a}, %rd_w, %rd_off;"));
+    }
+    for i in 0..fragments {
+        for a in 0..atoms {
+            for r in 0..4 {
+                body.push(format!("mov.f32 {}, 0f00000000;", sum(i, a, r)));
+            }
+        }
+    }
+
+    // A step's runs: every lane's words loaded, then the fragments multiplied. X and W start at 16-byte
+    // boundaries, as the kernel's ABI states of each buffer it reads in 16-byte words (`BufferStarts`).
+    body.push("mov.u32 %r_k, %r_ks;".into());
+    let half_bytes = 32 * eb;
+    body.push("L_TC_LOOP:".into());
+    body.push(".pragma \"nounroll\";".into());
+    body.push("setp.ge.u32 %p_kdone, %r_k, %r_ke;".into());
+    body.push("@%p_kdone bra L_TC_SUMS;".into());
+    for s in 0..runs {
+        body.push(format!("add.u32 %r_kq, %r_k, {};", s * 64));
+        body.push("add.u32 %r_kq, %r_kq, %r_q8;".into());
+        body.push("setp.lt.u32 %p_k0, %r_kq, %r_ke;".into());
+        body.push("add.u32 %r_tmp, %r_kq, 32;".into());
+        body.push("setp.lt.u32 %p_k1, %r_tmp, %r_ke;".into());
+        body.push(format!("mul.wide.u32 %rd_koff, %r_kq, {eb};"));
+        let load = |body: &mut Vec<String>, words: [String; 8], base: &str, row_ok: Option<String>| {
+            for word in &words {
+                body.push(format!("mov.b32 {word}, 0;"));
+            }
+            body.push(format!("add.u64 %rd_ptr, {base}, %rd_koff;"));
+            for (half, k_ok) in [(0u32, "%p_k0"), (1, "%p_k1")] {
+                let ok = match &row_ok {
+                    Some(row_ok) => {
+                        body.push(format!("and.pred %p_ld, {row_ok}, {k_ok};"));
+                        "%p_ld"
+                    }
+                    None => k_ok,
+                };
+                let four = &words[half as usize * 4..half as usize * 4 + 4];
+                body.push(format!(
+                    "@{ok} ld.global.v4.b32 {{{}, {}, {}, {}}}, [%rd_ptr + {}];",
+                    four[0], four[1], four[2], four[3], half * half_bytes
+                ));
+            }
+        };
+        for i in 0..fragments {
+            for h in 0..2 {
+                let words = std::array::from_fn(|w| x_word(s, i, h, w as u32));
+                load(&mut body, words, &format!("%rd_xr{}", i * 2 + h), Some(format!("%p_xr{}", i * 2 + h)));
+            }
+        }
+        for a in 0..atoms {
+            let words = std::array::from_fn(|w| w_word(s, a, w as u32));
+            load(&mut body, words, &format!("%rd_wr{a}"), None);
+        }
+    }
+    for s in 0..runs {
+        for i in 0..fragments {
+            for a in 0..atoms {
+                let d = format!("{{{}, {}, {}, {}}}", sum(i, a, 0), sum(i, a, 1), sum(i, a, 2), sum(i, a, 3));
+                for j in 0..4 {
+                    let (lo, hi) = (2 * j, 2 * j + 1);
+                    body.push(format!(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.{dt}.{dt}.f32 {d}, {{{}, {}, {}, {}}}, {{{}, {}}}, {d};",
+                        x_word(s, i, 0, lo),
+                        x_word(s, i, 1, lo),
+                        x_word(s, i, 0, hi),
+                        x_word(s, i, 1, hi),
+                        w_word(s, a, lo),
+                        w_word(s, a, hi),
+                    ));
+                }
+            }
+        }
+    }
+    body.push(format!("add.u32 %r_k, %r_k, {};", plan.tile_k));
+    body.push("bra L_TC_LOOP;".into());
+
+    // Each sum's row and column: `c0, c1` row `g`, `c2, c3` row `g + 8`, columns `2q, 2q + 1` of the fragment.
+    body.push("L_TC_SUMS:".into());
+    body.push("shr.u32 %r_q8, %r_q8, 2;".into());
+    for i in 0..fragments {
+        for a in 0..out_atoms {
+            for r in 0..4 {
+                let label = format!("L_TC_ST_{i}_{a}_{r}");
+                body.push(format!("add.u32 %r_m, %r_mbase, {};", i * 16 + (r / 2) * 8));
+                body.push("add.u32 %r_m, %r_m, %r_g;".into());
+                body.push(format!("add.u32 %r_col, %r_cbase, {};", a * 8 + r % 2));
+                body.push("add.u32 %r_col, %r_col, %r_q8;".into());
+                body.push("setp.lt.u32 %p_st, %r_m, %r_M_out;".into());
+                body.push("setp.lt.u32 %p_ld, %r_col, %r_ldo;".into());
+                body.push("and.pred %p_st, %p_st, %p_ld;".into());
+                body.push(format!("@!%p_st bra {label};"));
+                let gate = sum(i, a, r);
+                if !fused {
+                    emit_part_at(&mut body, splits, "%r_m", "%r_col");
+                    body.push(format!("st.global.f32 [%rd_ptr], {gate};"));
+                    if paired {
+                        body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
+                        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+                        body.push(format!("st.global.f32 [%rd_ptr], {};", sum(i, a + 2, r)));
+                    }
+                } else if paired {
+                    emit_gated_store(&mut body, spec, &gate, &sum(i, a + 2, r));
+                } else {
+                    emit_epilogue_elem_f32(
+                        &mut body,
+                        &gate,
+                        req.epilogue,
+                        req.output_dtype,
+                        req.accurate,
+                        bias_ptr,
+                        res_ptr,
+                        acc_in_ptr,
+                        "%r_m",
+                        "%r_col",
+                        "%r_ldo",
+                    );
+                    emit_epilogue_store_f32(&mut body, &gate, req.output_dtype, "%rd_out", "%r_m", "%r_col", "%r_ldo");
+                }
+                body.push(format!("{label}:"));
+            }
+        }
+    }
+    if req.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+
+    let row_lanes = fragments * 2;
+    let reg_decls = vec![
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &["%p_kdone", "%p_low", "%p_k0", "%p_k1", "%p_ld", "%p_st", "%p_sig_zero"],
+        ),
+        PtxRegDecl::bank(PtxType::Pred, "%p_xr", row_lanes),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1", "%h2"]),
+        PtxRegDecl::bank(PtxType::B32, "%b_xa", runs * row_lanes * 8),
+        PtxRegDecl::bank(PtxType::B32, "%b_wb", runs * atoms * 8),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_M_out", "%r_N", "%r_K", "%r_ldo", "%r_tid", "%r_lane", "%r_warp", "%r_g", "%r_q8", "%r_nt",
+                "%r_mt", "%r_sp", "%r_cbase", "%r_mbase", "%r_kbytes", "%r_ksteps", "%r_ks", "%r_ke", "%r_k", "%r_kq",
+                "%r_row", "%r_col", "%r_m", "%r_tmp", "%r_cvt",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_x", "%rd_w", "%rd_out", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_off", "%rd_koff", "%rd_ptr",
+                "%rd_ep_off", "%rd_ep_ptr",
+            ],
+        ),
+        PtxRegDecl::bank(PtxType::U64, "%rd_xr", row_lanes),
+        PtxRegDecl::bank(PtxType::U64, "%rd_wr", atoms),
+        PtxRegDecl::bank(PtxType::F32, "%f_c", fragments * atoms * 4),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &[
+                "%f_tmp", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1",
+                "%f_hk_sig",
+            ],
+        ),
+    ];
+    let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, paired));
+    let kernel = PtxKernel {
+        name: planned.kernel_name,
+        params: planned.params,
+        directives: KernelDirectives {
+            reqntid: Some([plan.threads_per_block, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(resident),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls,
+        body: body.into(),
+    };
+    certify_kernel(Emitter::SplitKGemv, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+}
+
+/// The steps `[%r_ks, %r_ke)` of part `%r_sp` of `splits`, in elements, of `%r_K` in steps of `block_k`: the first
+/// `ksteps % splits` parts take one more step than the others, the last ends at K.
+fn emit_part_bounds(body: &mut Vec<String>, block_k: u32, splits: u32) {
+    body.push(format!("add.u32 %r_ksteps, %r_K, {};", block_k - 1));
+    body.push(format!("div.u32 %r_ksteps, %r_ksteps, {block_k};"));
+    if splits == 1 {
+        body.push("mov.u32 %r_ks, 0;".into());
+        body.push("mov.u32 %r_ke, %r_K;".into());
+    } else {
+        body.push(format!("div.u32 %r_tmp, %r_ksteps, {splits};"));
+        body.push(format!("rem.u32 %r_ke, %r_ksteps, {splits};"));
+        body.push("setp.lt.u32 %p_low, %r_sp, %r_ke;".into());
+        body.push("min.u32 %r_ke, %r_sp, %r_ke;".into());
+        body.push("mad.lo.u32 %r_ks, %r_sp, %r_tmp, %r_ke;".into());
+        body.push("add.u32 %r_ke, %r_ks, %r_tmp;".into());
+        body.push("@%p_low add.u32 %r_ke, %r_ke, 1;".into());
+        body.push(format!("mul.lo.u32 %r_ks, %r_ks, {block_k};"));
+        body.push(format!("mul.lo.u32 %r_ke, %r_ke, {block_k};"));
+        body.push("min.u32 %r_ks, %r_ks, %r_K;".into());
+        body.push("min.u32 %r_ke, %r_ke, %r_K;".into());
+    }
+}
+
+/// `%rd_ptr` at part `%r_sp`'s result for `row` and `column`: the `splits` parts lie side by side as FP32,
+/// `[M_out, splits, N]` (a gated pair's halves `N/2` apart in each).
+fn emit_part_at(body: &mut Vec<String>, splits: u32, row: &str, column: &str) {
+    body.push(format!("mul.wide.u32 %rd_off, {row}, {splits};"));
+    body.push("cvt.u64.u32 %rd_ptr, %r_sp;".into());
+    body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+    body.push("cvt.u64.u32 %rd_ptr, %r_N;".into());
+    body.push("mul.lo.u64 %rd_off, %rd_off, %rd_ptr;".into());
+    body.push(format!("cvt.u64.u32 %rd_ptr, {column};"));
+    body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+    body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+    body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+}
+
+/// A gated pair's output at `[%r_m, %r_col]`: its gate's activation (SiLU, or GELU) times its up, each rounded to the
+/// rows' type first where `round_pre_act` asks, stored as the output's type.
+fn emit_gated_store(body: &mut Vec<String>, spec: SplitKGemvSpec, gate: &str, up: &str) {
+    let req = spec.req;
+    if spec.round_pre_act {
+        emit_round_to_io_f32(body, gate, spec.io_dtype);
+        emit_round_to_io_f32(body, up, spec.io_dtype);
+    }
+    match req.epilogue {
+        GemmEpilogue::GegluPacked => emit_gelu_f32(body, gate, "%f_ep_tmp", None, req.accurate),
+        _ => emit_gate_act_f32(body, gate, "%f_ep_tmp", None, GateActivation::Silu, req.accurate),
+    }
+    if spec.round_pre_act {
+        emit_round_to_io_f32(body, "%f_ep_tmp", spec.io_dtype);
+    }
+    body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, {up};"));
+    emit_epilogue_store_f32(body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_m", "%r_col", "%r_ldo");
 }
 
 /// Emits the companion Split-K GEMV reduction + fused gated activation + direct narrow-dtype

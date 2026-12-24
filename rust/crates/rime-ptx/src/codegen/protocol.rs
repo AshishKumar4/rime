@@ -1732,7 +1732,7 @@ mod tests {
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
-        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, AttentionScheduleKind, AttentionSurface,
+        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, AttentionSurface,
         QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
@@ -1925,7 +1925,7 @@ mod tests {
     ];
 
     /// A deterministic backward, whose CTAs take turns at each query tile's `dQ` (`Program::find_turns`).
-    fn turning_backward(target_sm: TargetSm) -> GeneratedKernel {
+    fn turning_backward(target_sm: TargetSm, mask: AttentionMask) -> GeneratedKernel {
         emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "turns".into(),
             target_sm,
@@ -1940,7 +1940,7 @@ mod tests {
             allow_nonportable_cluster: false,
             uses_cta_group_2: false,
             uses_pdl: false,
-            mask: AttentionMask::Causal,
+            mask,
             softcap: false,
             gqa_ratio: 1,
             swizzle: if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
@@ -1969,7 +1969,7 @@ mod tests {
     #[test]
     fn turn_release_defects_are_rejected() {
         for target in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-            let generated = turning_backward(target);
+            let generated = turning_backward(target, AttentionMask::Causal);
             assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()), "{target:?}");
             let mutants: &[(&str, Edit)] = &[
                 ("the rank moves on between the spin and the release", |s| {
@@ -1989,6 +1989,18 @@ mod tests {
             ];
             for (name, edit) in mutants {
                 assert!(audit(&generated, target, *edit).is_err(), "{target:?}: `{name}` passes the audit");
+            }
+        }
+    }
+
+    /// A window wider than any sequence reaches every tile of keys, and each turn counts from the first: past `i32::MAX`
+    /// and the widest a word holds.
+    #[test]
+    fn turns_count_from_the_first_tile_of_the_widest_windows() {
+        for target in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            for window_size in [0x8000_0080, u32::MAX] {
+                let generated = turning_backward(target, AttentionMask::SlidingWindow { window_size });
+                assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()), "{target:?} window {window_size:#x}");
             }
         }
     }
@@ -4238,7 +4250,7 @@ mod tests {
                  add.u64 %rd5, %rd2, %rd6;
                  bar.sync 0;"
             );
-            let fill = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+            let fill = "mov.f32 %f9, 0f00000000; st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
             handwritten(2, wgmma_body(fill, "fence.proxy.async.shared::cta; bar.sync 0;", &second))
         };
         assert_eq!(kernel("mov.u32 %r6, 4;"), Ok(()));
@@ -4271,7 +4283,7 @@ mod tests {
 
     #[test]
     fn generic_writes_reach_tensor_cores_only_through_a_proxy_fence() {
-        let store = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+        let store = "mov.f32 %f9, 0f00000000; st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
         let copy = "cp.async.cg.shared.global [%r3], [%rd1], 16;";
         let (fence, bar) = ("fence.proxy.async.shared::cta;", "bar.sync 0;");
         let finish = "cp.async.commit_group; cp.async.wait_group 0;";
@@ -4377,6 +4389,8 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
         emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")

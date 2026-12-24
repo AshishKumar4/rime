@@ -62,6 +62,35 @@ pub struct KeyCache {
     /// partial outputs `[BH, Sq, splits, Dv]` and their statistics `[BH, Sq, splits]`; else the output in the queries'
     /// type and the statistics.
     pub partials: bool,
+    /// The codes the cache holds its keys and values in, which the loader takes exactly into the queries' type, with
+    /// their scales after the table or sources (`Codes`); else keys and values in the queries' type.
+    pub codes: Option<Codes>,
+}
+
+/// A cache's keys and values as codes of `kind`, and the scales that bring them back (`scales`): two operands, the keys'
+/// then the values', laid out head-major whatever the codes' layout, `[Hkv, P, size]` for a pool of pages and
+/// `[R, Hkv, Skv]` for rows (a value in the keys takes its key's, which both operands hold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Codes {
+    pub kind: CodeKind,
+    pub scales: CodeScales,
+}
+
+/// What a code is: a byte of an `int8` (on the wire, `u8`), an `e4m3` (`f8e4m3fn`) or an `e5m2` (`f8e5m2`, the high byte
+/// of its `f16`). Each is exact in `bf16` and `f16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeKind {
+    S8,
+    E4m3,
+    E5m2,
+}
+
+/// A code's scale: `f32` of its token (`Token`, its key's or value's every column alike), or an `e8m0` exponent byte of
+/// each 32 of its token's columns (`Block32`, `u8 [.., D / 32]` after the token's place: `2^(byte - 127)`, `0xFF` NaN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeScales {
+    Token,
+    Block32,
 }
 
 /// A pool of pages of `size` keys: `[Hkv, P, size, D]` (`head_major`), else `[P, size, Hkv, D]`.
@@ -243,9 +272,8 @@ pub struct AttentionSurface {
     pub bias_grads: bool,
     /// The logit of every key that the static mask or the spans hide, an `f32` scalar after the cap's (Dew's `Filled`): every
     /// key is then walked, and only keys past the sequences stay out. A finite fill beyond what `f32` holds weighed by
-    /// powers of 2 (JAX's `-0.7 * finfo(f32).max`) saturates there, keeping a row of fills its mass. A forward then returns, after the LSE, what of
-    /// `log2(l)` its rounding lost (`lse_tail`, `log2(l) - (lse - m)`, all of it in a row of fills so large that
-    /// `m + log2(l)` rounds to `m`), and a backward takes it after the LSE: `P = 2^((s - lse) - lse_tail)`.
+    /// powers of 2 (JAX's `-0.7 * finfo(f32).max`) saturates there, keeping a row of fills its mass; its LSE's tail
+    /// (`AttentionCodegenSpec::keeps_tail`) then holds all of `log2(l)` where `m + log2(l)` rounds to `m`.
     pub fill: bool,
     pub dropout: Option<Dropout>,
     /// Forward only: each logit takes its query's scale (`f32 [B, H, Sq]`) before the cap and the bias (Dew's `Scaled`,
@@ -256,9 +284,14 @@ pub struct AttentionSurface {
     /// Forward only: the values take each row's probabilities rounded to codes at its maximum.
     pub rounds: Option<Rounds>,
     /// Backward only: the call's `D` in place of its gradients (`rime.attention_delta`), each row's `rowsum(dO ∘ O)` by
-    /// the backward's own `dP` product, or, with a dropout, `Σ P z dP` by its own walk, added into the other terms the
-    /// call passes in the place of `dQ`'s zeros (`O` in the place of `D`).
+    /// the backward's own `dP` product (`O` in the place of `D`), or `Σ P z dP` by its own walk (`delta_products`),
+    /// added into the other terms the call passes in the place of `dQ`'s zeros.
     pub delta: bool,
+    /// A delta call's `D` by the backward's walk, `Σ P z dP` of its exact probabilities, which reads no `O` (a dropout's
+    /// always; a gate's pullback is the output form's): every key tile's products again, for rows whose keys carry little
+    /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`. A carried state's part of `D`
+    /// (`⟨dO, acc⟩ e^(m - ln 2 LSE)`) comes in with the other terms the call adds into.
+    pub delta_products: bool,
     /// Forward (or a split call's merge): the output's gate.
     pub gate: Option<Gate>,
     /// Forward: what it does to its queries before their products.
@@ -291,6 +324,7 @@ impl Default for AttentionSurface {
             key_scales: false,
             rounds: None,
             delta: false,
+            delta_products: false,
             gate: None,
             query_prologue: None,
             rope_pullback: None,
@@ -321,6 +355,26 @@ impl AttentionSurface {
     pub fn quantized(&self) -> bool {
         self.query_scales || self.key_scales || self.rounds.is_some()
     }
+
+    /// The codes of a cache that holds them.
+    pub fn codes(&self) -> Option<Codes> {
+        self.cache.and_then(|cache| cache.codes)
+    }
+
+    /// The bytes each key of a cache of codes lands in its stage (`AttentionPlanRequest::staged_key_bytes`), its heads
+    /// `head_dim` and its values `value_dim` wide: its key's codes, its value's unless the keys hold them, and the two
+    /// scales of each (`CodeScales`); 0 without codes.
+    pub fn staged_key_bytes(&self, head_dim: u32, value_dim: u32) -> u32 {
+        let Some(codes) = self.codes() else {
+            return 0;
+        };
+        let values = if self.values_in_key { 0 } else { value_dim };
+        let scales = match codes.scales {
+            CodeScales::Token => 8,
+            CodeScales::Block32 => (head_dim + value_dim) / 32,
+        };
+        head_dim + values + scales
+    }
 }
 
 /// `log2(e)` as an `f32` immediate.
@@ -335,8 +389,20 @@ pub(super) enum Side {
 
 impl AttentionCodegenSpec {
     /// Key heads of a batch row, where an operand reads batch rows (whose heads are then whole groups of them).
-    fn kv_heads(&self) -> u32 {
+    pub(super) fn kv_heads(&self) -> u32 {
         self.surface.heads / self.gqa_ratio
+    }
+
+    /// Whether a delta call forms `D` over the backward's walk (`AttentionSurface::delta_products`), reading no `O`.
+    pub(super) fn delta_walks(&self) -> bool {
+        self.surface.delta && self.surface.delta_products
+    }
+
+    /// Whether the call's statistics carry the part of `m + log2(l)` the rounded LSE lost (`lse_tail`), which its forward
+    /// returns after the LSE and its backward subtracts after it (`P = 2^((s - lse) - lse_tail)`): every call but a
+    /// cache's, whose LSE meets only a merge.
+    pub(super) fn keeps_tail(&self) -> bool {
+        self.surface.cache.is_none()
     }
 
     /// Whether some operand gives each batch row its own: its index is then needed. Rotations' tables of each batch row
@@ -366,8 +432,12 @@ impl AttentionCodegenSpec {
 
     /// Whether a cache's tiles of keys gather their rows one at a time: from pages that no box of a tensor map places,
     /// of fewer than 8 keys or not lined up with the tiles.
+    /// Whether the loader gathers a cache's rows by their addresses: those that no box of a tensor map places, and every
+    /// cache of codes, which lands its rows past the stage's tiles before the loader takes them in (`codes`).
     pub(super) fn gathers_keys(&self) -> bool {
-        self.surface.cache.and_then(|cache| cache.pages).is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
+        self.surface.cache.is_some_and(|cache| {
+            cache.codes.is_some() || cache.pages.is_some_and(|pages| !super::decode_pages_line_up(pages.size, self.block_kv))
+        })
     }
 
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
@@ -399,6 +469,9 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
         Some(KeyCache { pages: Some(_), .. }) => params.push(pointer("ptr_page_table")),
         Some(KeyCache { sources: true, .. }) => params.push(pointer("ptr_sources")),
         _ => {}
+    }
+    if spec.surface.codes().is_some() {
+        params.extend([pointer("ptr_key_code_scales"), pointer("ptr_value_code_scales")]);
     }
     match spec.surface.bias {
         Some(Bias::Key { .. } | Bias::Dense { .. }) => params.push(pointer("ptr_bias")),
@@ -587,8 +660,11 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.fill {
         f32s.extend(["%f_fill", "%f_fill_n"].map(String::from));
         preds.push("%p_valid".into());
-        // The part of `log2(l)` a fill's LSE lost (`emit_lse_store_regs`), which a backward subtracts after it.
-        f32s.push("%f_lse_tail".into());
+    }
+    // The part of `m + log2(l)` the LSE lost (`emit_lse_store_regs`), which a backward subtracts after it.
+    if spec.keeps_tail() {
+        f32s.extend(["%f_lse_tail", "%f_lse_ta"].map(String::from));
+        preds.push("%p_lse_tf".into());
         if spec.direction == AttentionDirection::BackwardDkvDq {
             u64s.push("%rd_lse_tail".into());
             f32s.extend(slots.iter().map(|slot| format!("%f_lse_tail{slot}")));
@@ -634,12 +710,15 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.spans.is_some() || spec.surface.starts_with_state() {
         preds.push("%p_sf_in".into());
     }
-    if spec.surface.accurate && spec.softcap {
-        // The cap's exact form (`emit_softcap_from_z_f32`), whose scratch a backward has already.
-        preds.push("%p_tmp".into());
-        if spec.direction == AttentionDirection::Forward {
-            f32s.extend(["%f_sc_z", "%f_sc_e", "%f_sc_den", "%f_t"].map(String::from));
+    // The cap's scratch (`emit_softcap_z`, `emit_softcap_from_z_f32`), which a backward has already; its exact form's sign.
+    if spec.softcap && spec.direction == AttentionDirection::Forward {
+        f32s.extend(["%f_sc_z", "%f_t"].map(String::from));
+        if spec.surface.accurate {
+            f32s.extend(["%f_sc_e", "%f_sc_den"].map(String::from));
         }
+    }
+    if spec.surface.accurate && spec.softcap {
+        preds.push("%p_tmp".into());
     }
     let named = |ty: PtxType, names: &[String]| {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -878,9 +957,9 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
             "@%p_valid max.f32 %f_fill, %f_fill, 0fFF7FFFFF;".into(),
             "@%p_valid min.f32 %f_fill, %f_fill, 0f7F7FFFFF;".into(),
         ]);
-        if spec.direction == AttentionDirection::BackwardDkvDq {
-            pointer(body, "%rd_lse_tail", "ptr_lse_tail");
-        }
+    }
+    if spec.keeps_tail() && spec.direction == AttentionDirection::BackwardDkvDq {
+        pointer(body, "%rd_lse_tail", "ptr_lse_tail");
     }
     if let Some(dropout) = spec.surface.dropout {
         // The seed's part of every word: `fmix32(fmix32(seed[0] ^ DROP_DOMAIN) ^ seed[1])`.
@@ -1593,9 +1672,11 @@ pub(super) fn emit_bias_grad_points(
     }
 }
 
-/// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane.
-pub(super) fn emit_lane_columns(body: &mut Vec<String>) {
+/// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane: the
+/// lane `%r_lane` of thread `tid`, which no map of rows need have made.
+pub(super) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
     body.extend([
+        format!("and.b32 %r_lane, {tid}, 31;"),
         "and.b32 %r_gcol, %r_lane, 3;".into(),
         "setp.eq.u32 %p_lead, %r_gcol, 0;".into(),
         "shr.u32 %r_gcol, %r_lane, 2;".into(),
@@ -1708,16 +1789,16 @@ pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
     body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
 }
 
-/// A fill's backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
+/// A backward: zeros row slot `slot`'s `lse_tail`, which a row past the queries keeps.
 pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
-    if spec.surface.fill {
+    if spec.keeps_tail() {
         body.push(format!("mov.f32 %f_lse_tail{slot}, 0f00000000;"));
     }
 }
 
-/// A fill's backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
+/// A backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
 pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
-    if spec.surface.fill {
+    if spec.keeps_tail() {
         body.extend([
             "add.u64 %rd_sf_ptr, %rd_lse_tail, %rd_off;".into(),
             format!("ld.global.f32 %f_lse_tail{slot}, [%rd_sf_ptr];"),
@@ -1725,9 +1806,9 @@ pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegen
     }
 }
 
-/// A fill's backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
+/// A backward: takes the tail of row slot `slot`'s LSE from `p`, which holds `s - LSE`, before its power of 2.
 pub(super) fn emit_lse_tail(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, p: &str) {
-    if spec.surface.fill {
+    if spec.keeps_tail() {
         body.push(format!("sub.f32 {p}, {p}, %f_lse_tail{slot};"));
     }
 }

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE,
+    AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, emit_attention_ptx,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
@@ -601,6 +601,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let fwd_cases = [
         ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
+        // Orin: `mma.sync` without `fp8`, whose caches of codes convert by their bits.
+        ("attn_fwd_sm87", TargetSm::Sm87, 64, 64, 64, 2, 1, false, SwizzleMode::None),
         ("attn_fwd_sm90a", TargetSm::Sm90a, 64, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_1cta_sm100a", TargetSm::Sm100a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_2cta_sm100a", TargetSm::Sm100a, 256, 64, 128, 2, 2, true, SwizzleMode::B128),
@@ -750,7 +752,7 @@ ptxas: &Path, version: Version) -> Report {
             (
                 "decode_sources_split",
                 AttentionSurface {
-                    cache: Some(KeyCache { pages: None, sources: true, partials: true }),
+                    cache: Some(KeyCache { pages: None, sources: true, partials: true, codes: None }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     ..decoding
                 },
@@ -758,12 +760,68 @@ ptxas: &Path, version: Version) -> Report {
             ),
             (
                 "decode_pages64",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false }), sinks: Some(Sinks::Head), ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }), sinks: Some(Sinks::Head), ..decoding },
                 1,
             ),
             (
                 "decode_pages1_in_key",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true }), values_in_key: true, ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true, codes: None }), values_in_key: true, ..decoding },
+                2,
+            ),
+            // A cache of codes: `int8` pages of 16 keys with each token's scales, whole; `e4m3` rows of the batch rows' own
+            // with scales of each 32 columns, split; `int8` pages of one key holding the values, split.
+            (
+                "decode_s8_token",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: 16, head_major: true }),
+                        sources: false,
+                        partials: false,
+                        codes: Some(Codes { kind: CodeKind::S8, scales: CodeScales::Token }),
+                    }),
+                    sinks: Some(Sinks::Head),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_e4m3_block32",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: None,
+                        sources: false,
+                        partials: true,
+                        codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 }),
+                    }),
+                    ..decoding
+                },
+                2,
+            ),
+            (
+                "decode_e5m2_token",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: None,
+                        sources: false,
+                        partials: true,
+                        codes: Some(Codes { kind: CodeKind::E5m2, scales: CodeScales::Token }),
+                    }),
+                    ..decoding
+                },
+                2,
+            ),
+            (
+                "decode_s8_pages1_in_key",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: 1, head_major: true }),
+                        sources: false,
+                        partials: true,
+                        codes: Some(Codes { kind: CodeKind::S8, scales: CodeScales::Token }),
+                    }),
+                    values_in_key: true,
+                    ..decoding
+                },
                 2,
             ),
         ] {
@@ -926,7 +984,8 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
-            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk with a dropout.
+            // A delta call's `D` alone: from `O` by the backward's own `dP` product, and by its own walk, with a dropout and
+            // without (a sink's rows, whose LSE holds the sink).
             (
                 "delta",
                 AttentionSurface {
@@ -948,6 +1007,19 @@ ptxas: &Path, version: Version) -> Report {
                     dropout: Some(Dropout::of_rate(0.1, true, true)),
                     dq_only: true,
                     delta: true,
+                    delta_products: true,
+                    ..AttentionSurface::default()
+                },
+            ),
+            (
+                "delta_products",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    dq_only: true,
+                    delta: true,
+                    delta_products: true,
                     ..AttentionSurface::default()
                 },
             ),
@@ -1017,6 +1089,47 @@ ptxas: &Path, version: Version) -> Report {
         ] {
             let label = format!("{label}_{form}");
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+    }
+    // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
+    // of a separable bias's columns, summed in the order of the warps.
+    for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (form, bias) in [("key", Bias::Key { rows: true, heads: true }), ("separable", Bias::Separable)] {
+            let label = format!("{label}_{form}");
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 128,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    deterministic: true,
+                    bias: Some(bias),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
@@ -2895,6 +3008,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -3070,6 +3185,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3136,6 +3253,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_stages: 0,
                 requested_splits: 0,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             l4_hw,
         )
@@ -3210,6 +3329,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3271,6 +3392,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_stages: 0,
                 requested_splits: 0,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             kv_head_major_pages: false,
         })

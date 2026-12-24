@@ -8,11 +8,11 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, Dropout, Gate,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
+    AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, decode_runs_on_forward, derive_attention_plan, derive_prefill_resources,
-    emit_attention_ptx_with_facts, output_over_scores, plan_attention_with_facts,
+    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -199,6 +199,7 @@ fn parse_attention_surface(
         key_scales: attrs.take_bool("key_scales", false)?,
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
         delta: false,
+        delta_products: false,
         gate,
         query_prologue,
         rope_pullback,
@@ -355,24 +356,26 @@ fn attention_shape(
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
-/// them), a backward's output gradient, LSE and a fill's `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
+/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
 /// dropout's seed and places, a quantized call's scales, the initial state's, and a backward's zeros for the bias's
 /// gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
     // The gate, after the values.
     count += usize::from(surface.gate.is_some());
-    // A backward's output gradient, LSE (with a fill's tail), `D` and `dQ`'s zeros, then the zeros of the turns of one
-    // that takes turns (deterministic, or pulling the queries' rotations back) and of a deterministic one's ticket, which
-    // it returns after `dQ`'s, the keys' and the values' gradients, as it does `dQ`.
+    // A backward's output gradient, LSE and its tail (`AttentionCodegenSpec::keeps_tail`: a call of no cache's), `D` and
+    // `dQ`'s zeros, then the zeros of the turns of one that takes turns (deterministic, or pulling the queries' rotations
+    // back) and of a deterministic one's ticket, which it returns after `dQ`'s, the keys' and the values' gradients, as it
+    // does `dQ`.
     if direction == AttentionDirection::BackwardDkvDq {
-        count += 4 + usize::from(surface.fill);
+        // A products-form delta call takes no `O` where `D` would lie.
+        count += 4 + usize::from(!(surface.delta && surface.delta_products));
         count += usize::from(surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query));
         count += usize::from(surface.deterministic);
     }
     // A cache's lengths, before the spans, and its table or sources after them.
     if let Some(cache) = surface.cache {
-        count += 1 + usize::from(cache.pages.is_some() || cache.sources);
+        count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
     if let Some(spans) = surface.spans {
         count += 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits);
@@ -549,7 +552,11 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
             u8::from(cache.sources)
                 | (u8::from(pages.is_some()) << 1)
                 | (u8::from(pages.is_some_and(|p| p.head_major)) << 2)
-                | (u8::from(cache.partials) << 3),
+                | (u8::from(cache.partials) << 3)
+                | (u8::from(cache.codes.is_some()) << 4)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.kind == CodeKind::E4m3)) << 5)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.scales == CodeScales::Block32)) << 6)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.kind == CodeKind::E5m2)) << 7),
         );
         if let Some(pages) = pages {
             out.extend_from_slice(&pages.size.to_le_bytes());
@@ -602,13 +609,23 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
     }
     if present & 1 != 0 {
         let v = cur.read_u8()?;
-        if v >> 4 != 0 {
+        // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 and 7 their kind (`e4m3`, `e5m2`, else `int8`)
+        // and 6 their scales.
+        if v & 160 == 160 || v & 16 == 0 && v & 224 != 0 {
             return Err(wire("cache", v));
         }
         surface.cache = Some(KeyCache {
             sources: v & 1 != 0,
             pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
             partials: v & 8 != 0,
+            codes: (v & 16 != 0).then_some(Codes {
+                kind: match v & 160 {
+                    32 => CodeKind::E4m3,
+                    128 => CodeKind::E5m2,
+                    _ => CodeKind::S8,
+                },
+                scales: if v & 64 != 0 { CodeScales::Block32 } else { CodeScales::Token },
+            }),
         });
     }
     let tiles = if present & 2 != 0 {
@@ -737,6 +754,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         key_scales: flags & 128 != 0,
         rounds,
         delta: false,
+        delta_products: false,
         gate: None,
         query_prologue: None,
         rope_pullback: None,
@@ -1133,7 +1151,8 @@ impl Stage4FamilyPlan {
                 out.push(2);
                 out.push(match direction {
                     AttentionDirection::Forward => 0,
-                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta),
+                    // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
+                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
                 });
                 out.push(mma_dtype_to_u8(dtype));
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
@@ -1245,10 +1264,11 @@ impl Stage4FamilyPlan {
                 }
             }
             2 => {
-                let (direction, delta) = match cur.read_u8()? {
-                    0 => (AttentionDirection::Forward, false),
-                    1 => (AttentionDirection::BackwardDkvDq, false),
-                    2 => (AttentionDirection::BackwardDkvDq, true),
+                let (direction, delta, delta_products) = match cur.read_u8()? {
+                    0 => (AttentionDirection::Forward, false, false),
+                    1 => (AttentionDirection::BackwardDkvDq, false, false),
+                    2 => (AttentionDirection::BackwardDkvDq, true, false),
+                    3 => (AttentionDirection::BackwardDkvDq, true, true),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -1278,6 +1298,7 @@ impl Stage4FamilyPlan {
                 let value_dim = cur.read_u32()?;
                 let (mut surface, extended) = decode_attention_surface(&mut cur)?;
                 surface.delta = delta;
+                surface.delta_products = delta_products;
                 let fill_bits = if surface.fill { Some(cur.read_u32()?) } else { None };
                 if fill_bits.is_some_and(|bits| !f32::from_bits(bits).is_finite()) {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
@@ -1431,6 +1452,14 @@ fn build_family_plan(
                 "delta" => (AttentionDirection::BackwardDkvDq, true),
                 other => return Ok(Err(format!("unsupported attention direction {other:?}"))),
             };
+            // A delta call's form: of `O` or of the walk's products (`AttentionSurface::delta_products`), where stated.
+            let products_asked = match (delta, attrs.take_str("delta_form")?) {
+                (_, None) => None,
+                (true, Some("output")) => Some(false),
+                (true, Some("products")) => Some(true),
+                (true, Some(other)) => return Ok(Err(format!("unsupported attention delta_form {other:?}"))),
+                (false, Some(_)) => return Ok(Err("delta_form describes a delta call".into())),
+            };
 
             let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
@@ -1466,8 +1495,14 @@ fn build_family_plan(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
             }
-            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`).
-            let surface = AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface };
+            // A delta call makes `D` alone, on the backward's layout (`AttentionSurface::delta`): from `O`, or by the walk's
+            // products (`delta_form`), a dropout's form.
+            let delta_products = match (products_asked, surface.dropout.is_some()) {
+                (None, dropout) => delta && dropout,
+                (Some(false), true) => return Ok(Err("a dropout's D takes its draws, which only the walk's products see: delta_form products".into())),
+                (Some(products), _) => products,
+            };
+            let surface = AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
@@ -1528,6 +1563,15 @@ fn build_family_plan(
                     if surface.layout == AttentionLayout::Bshd && heads > CUDA_MAX_GRID_YZ {
                         return Ok(Err(format!("rime.attention {heads} heads exceed the grid's {CUDA_MAX_GRID_YZ}")));
                     }
+                    // A backward makes what its surface asks (the queries' gradient alone, or a delta call's `D` by either form).
+                    let makes = match direction {
+                        AttentionDirection::Forward => GRADIENTS_MADE,
+                        AttentionDirection::BackwardDkvDq => BackwardMakes {
+                            key_grads: !surface.dq_only,
+                            query_grads: !surface.delta,
+                            delta_of_output: surface.delta && !surface.delta_products,
+                        },
+                    };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
                             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
@@ -1555,6 +1599,8 @@ fn build_family_plan(
                         requested_stages: req_stages,
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
+                        staged_key_bytes: 0,
+                        makes,
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
                         Ok(p) => p,
@@ -1652,21 +1698,28 @@ fn build_family_plan(
                                 {
                                     continue;
                                 }
-                                let Ok(res) = derive_prefill_resources(PrefillTileConfig {
-                                    family: facts.family,
-                                    is_bwd,
-                                    dtype,
-                                    block_q: bq,
-                                    block_kv: bkv,
-                                    head_dim,
-                                    value_dim,
-                                    stages: st,
-                                    cta_div,
-                                    one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
-                                    key_grads: !surface.dq_only,
-                                    query_grads: !surface.delta,
-                                    keeps_probabilities: surface.keeps_probabilities(),
-                                }) else {
+                                // A delta of the output runs a kernel of its own (`output_delta_resources`).
+                                let resources = if is_bwd && surface.delta && !surface.delta_products {
+                                    output_delta_resources(facts.family, dtype, bq, bkv, value_dim)
+                                } else {
+                                    derive_prefill_resources(PrefillTileConfig {
+                                        family: facts.family,
+                                        is_bwd,
+                                        dtype,
+                                        block_q: bq,
+                                        block_kv: bkv,
+                                        head_dim,
+                                        value_dim,
+                                        stages: st,
+                                        cta_div,
+                                        one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
+                                        key_grads: !surface.dq_only,
+                                        query_grads: !surface.delta,
+                                        keeps_probabilities: surface.keeps_probabilities(),
+                                        staged_key_bytes: 0,
+                                    })
+                                };
+                                let Ok(res) = resources else {
                                     continue;
                                 };
                                 if res.smem_bytes <= facts.max_smem_bytes
@@ -1994,9 +2047,26 @@ fn decode_on_forward(
     // keys follow at run time from the row's own.
     let (requested_splits, planned_keys) =
         if direct { (1, 0) } else { (attrs.take_u32("requested_splits", 0)?, attrs.take_u32("seq_kv", 0)?) };
-    if let Some(form) = attrs.take_str("kv_scales")? {
-        return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
-    }
+    // A cache of codes (`codes`, its keys' and values' bytes `"s8"` on `u8`, `"e4m3"` or `"e5m2"`) and its scales (`kv_scales`,
+    // `"token"` of `f32` or `"block32"` of `e8m0` bytes), the keys' then the values', after the table or sources.
+    let codes = match (attrs.take_str("codes")?, attrs.take_str("kv_scales")?) {
+        (None, None) => None,
+        (Some(kind), Some(scales)) => {
+            let kind = match kind {
+                "s8" => CodeKind::S8,
+                "e4m3" => CodeKind::E4m3,
+                "e5m2" => CodeKind::E5m2,
+                other => return Ok(Err(format!("{name} codes {other:?}: \"s8\", \"e4m3\" or \"e5m2\""))),
+            };
+            let scales = match scales {
+                "token" => CodeScales::Token,
+                "block32" => CodeScales::Block32,
+                other => return Ok(Err(format!("{name} kv_scales {other:?}: \"token\" or \"block32\""))),
+            };
+            Some(Codes { kind, scales })
+        }
+        _ => return Ok(Err(format!("{name}: codes and kv_scales describe a cache of codes together"))),
+    };
     let value_dim_attr = attrs.take_u32("value_dim", 0)?;
     // `has_sinks` spells `sinks="head"` as the vector kernels took it.
     let has_sinks = attrs.take_bool("has_sinks", false)?;
@@ -2019,7 +2089,7 @@ fn decode_on_forward(
         return Ok(Err(format!("{name} keeps neither the ungated output nor its queries: a decode has no backward")));
     }
     let pages = (page_size > 0).then_some(Pages { size: page_size, head_major });
-    let cache = KeyCache { pages, sources, partials: !direct };
+    let cache = KeyCache { pages, sources, partials: !direct, codes };
     let dims = |at: usize| -> Option<&[u64]> { req.operands.get(at).map(|t| t.dims.as_slice()) };
     let (Some(q), Some(k)) = (dims(0), dims(1)) else {
         return Ok(Err(format!("{name} takes the queries and the cache's keys")));
@@ -2106,6 +2176,8 @@ fn decode_on_forward(
         requested_stages: 0,
         requested_splits,
         keeps_probabilities: false,
+        staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
+        makes: GRADIENTS_MADE,
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
@@ -2261,6 +2333,46 @@ mod tests {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    /// A decode's plan over a cache of codes of each kind and scale comes back from its wire as it went.
+    #[test]
+    fn a_cache_of_codes_of_each_kind_comes_back_from_the_wire() {
+        for kind in [CodeKind::S8, CodeKind::E4m3, CodeKind::E5m2] {
+            for scales in [CodeScales::Token, CodeScales::Block32] {
+                let cache = KeyCache {
+                    sources: false,
+                    pages: Some(Pages { size: 64, head_major: true }),
+                    partials: true,
+                    codes: Some(Codes { kind, scales }),
+                };
+                let plan = Stage4FamilyPlan::Attention {
+                    target_sm: TargetSm::Sm90a,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 128,
+                    value_dim: 128,
+                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, cache: Some(cache), ..AttentionSurface::default() },
+                    stages: 2,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 8,
+                    swizzle: SwizzleMode::B128,
+                    scale_log2e_bits: 0.125f32.to_bits(),
+                    softcap_val_bits: None,
+                    fill_bits: None,
+                    kv_splits: 2,
+                    packed_heads: 8,
+                };
+                assert_eq!(Stage4FamilyPlan::decode(&plan.encode()).unwrap(), plan, "{kind:?} {scales:?}");
+            }
         }
     }
 
@@ -2441,6 +2553,7 @@ mod tests {
                 results: vec![
                     tensor(Dtype::F32, &[4, 256, 64], false),
                     tensor(Dtype::F32, &[4, 256], false),
+                    tensor(Dtype::F32, &[4, 256], false),
                 ],
                 attrs: vec![
                     ("direction".into(), AttrValue::Str("forward".into())),
@@ -2466,6 +2579,7 @@ mod tests {
                 ],
                 results: vec![
                     tensor(Dtype::F32, &[4, 256, 64], true),
+                    tensor(Dtype::F32, &[4, 256], true),
                     tensor(Dtype::F32, &[4, 256], true),
                 ],
                 output_aliases: Vec::new(),
@@ -2504,7 +2618,7 @@ mod tests {
             let in_key = |laid: bool| {
                 (
                     vec![tensor(Dtype::Bf16, &[4, 256, 64], laid), tensor(Dtype::Bf16, &[4, 256, 64], laid)],
-                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid)],
+                    vec![tensor(Dtype::F32, &[4, 256, 32], laid), tensor(Dtype::F32, &[4, 256], laid), tensor(Dtype::F32, &[4, 256], laid)],
                 )
             };
             let (operands, results) = in_key(false);
@@ -2535,6 +2649,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
                 tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256, 64], laid),
@@ -2570,7 +2685,7 @@ mod tests {
             bwd_plan.output_aliases,
             vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }]
         );
         let bwd_compiled = compile_kernel(&CompileKernelRequest {
@@ -2683,6 +2798,7 @@ mod tests {
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64], false),
                 tensor(Dtype::F32, &[4, 256], false),
+                tensor(Dtype::F32, &[4, 256], false),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -2728,6 +2844,7 @@ mod tests {
         let gqa_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[8, 256, 64], laid),
+                tensor(Dtype::F32, &[8, 256], laid),
                 tensor(Dtype::F32, &[8, 256], laid),
             ]
         };
@@ -2816,6 +2933,7 @@ mod tests {
             vec![
                 tensor(Dtype::F32, &[4, 256, 128], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
             ]
         };
         let h100_full = RegionPlanRequest {
@@ -2876,6 +2994,7 @@ mod tests {
                 tensor(Dtype::Bf16, &[65_536, 64, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64], laid),
+                tensor(Dtype::F32, &[65_536, 64], laid),
                 tensor(Dtype::F32, &[65_536, 64, 64], laid),
             ]
         };
@@ -2925,6 +3044,7 @@ mod tests {
         let cl_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
                 tensor(Dtype::F32, &[4, 256], laid),
             ]
         };
@@ -2980,6 +3100,7 @@ mod tests {
         let d256_rets = |laid: bool| {
             vec![
                 tensor(Dtype::F32, &[2, 256, 256], laid),
+                tensor(Dtype::F32, &[2, 256], laid),
                 tensor(Dtype::F32, &[2, 256], laid),
             ]
         };
