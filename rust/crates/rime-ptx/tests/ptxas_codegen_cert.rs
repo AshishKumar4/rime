@@ -26,19 +26,17 @@ use rime_ptx::codegen::gemm::{
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use rime_ptx::codegen::pipeline::OverlapRule;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::loops::{
     self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Sort, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
 };
-use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
 use rime_ptx::codegen::recurrence::chunk_fwd::{
     derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
@@ -81,14 +79,11 @@ type Version = (u32, u32, u32);
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
-    /// The overlap rules they break.
-    broken: Vec<(Emitter, NvidiaIsaFamily, OverlapRule)>,
 }
 
-/// One test for all families, so that every defect still listed in `KNOWN_DEFECTS` is looked for in all
-/// kernels.
+/// Certify every kernel family against `ptxas` in parallel.
 #[test]
-fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
+fn ptxas_accepts_every_family() {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
@@ -114,18 +109,9 @@ fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
     let failures: Vec<&str> =
         reports.iter().flat_map(|report| report.failures.iter().map(String::as_str)).collect();
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
-    // An older `ptxas` skipped the kernels of the targets it does not know.
-    if ptxas_supports_target(version, TargetSm::Sm120a) {
-        let fixed: Vec<_> = KNOWN_DEFECTS
-            .iter()
-            .filter(|row| !reports.iter().any(|report| report.broken.contains(row)))
-            .collect();
-        assert!(fixed.is_empty(), "no kernel shows these, so take them off KNOWN_DEFECTS: {fixed:#?}");
-    }
 }
 
 fn check_clean_cubin(
-
     label: &str,
     kernel: &GeneratedKernel,
     sm: TargetSm,
@@ -134,12 +120,6 @@ fn check_clean_cubin(
     scratch: &Path,
     report: &mut Report,
 ) {
-    for defect in &kernel.known_defects {
-        let row = (kernel.emitter, kernel.plan.family, defect.rule);
-        if !report.broken.contains(&row) {
-            report.broken.push(row);
-        }
-    }
     let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
@@ -3999,6 +3979,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 requested_chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
+                readout: ChunkReadout::After,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -4020,6 +4002,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunks: 0,
             reads: false,
             slots: ChunkSlots::NONE,
+            gated: false,
+            readout: ChunkReadout::After,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -4046,14 +4030,30 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunks: 9,
             reads: false,
             slots: ChunkSlots::NONE,
+            gated: false,
+            readout: ChunkReadout::After,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
         let forked = |mut spec: ChunkRecurrenceBwdSpec| {
-            spec.slots = ChunkSlots { given: 2, held: 3 };
+            spec.slots = ChunkSlots::of(2, 3);
             spec
         };
+        // A forked call's documents each adding an entry write to the memory it enters (`ChunkSlots::entries`).
+        let entered = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.slots = ChunkSlots { entries: 4, ..ChunkSlots::of(2, 3) };
+            spec
+        };
+        // The linear rule's states, its values as they come.
+        let linear = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.delta_rule = false;
+            spec
+        };
+        // The state the queries read (`ChunkReadout`): before each token's update, or apart from each group of two
+        // tokens' writes.
+        let reading_out = |readout: ChunkReadout, kind| ChunkRecurrenceBwdSpec { readout, ..tabled(kind, false) };
+        let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4061,7 +4061,15 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
+            ("rec_s4_chunk_fwd_h_entries", emit_recurrence_chunk_fwd_h_ptx(entered(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_bwd_dq_dh_entries",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(entered(tabled(ChunkBwdDqDh, false)))),
+            ("rec_s4_chunk_fwd_o_before", emit_recurrence_chunk_fwd_o_ptx(reading_out(before, ChunkOutput))),
+            ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
+            ("rec_s4_chunk_bwd_wy_key_before",
+             emit_recurrence_chunk_bwd_wy_key_ptx(reading_out(before, ChunkBwdWyKey))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one

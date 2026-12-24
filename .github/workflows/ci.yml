@@ -15,15 +15,8 @@ on:
       - ".github/workflows/site.yml"
       - "README.md"
       - "docs/**"
-  # Every platform every night, as on a release's tag; a push to main builds Linux's tests and packages alone.
-  schedule:
-    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
-      full_matrix:
-        description: "Run all 4 OSes (linux-x86_64, linux-aarch64, macos-arm64, windows-amd64)"
-        type: boolean
-        default: false
       job:
         description: "Run one job while iterating (a merge needs a run of all)"
         type: choice
@@ -37,38 +30,25 @@ on:
       expected_version:
         type: string
         default: ""
-      full_matrix:
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
-# The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few: a
-# branch's run takes four, its long ones four branches at a time (`passed`); a run of main those its commit has not passed
-# on its branch, of Linux's tests and packages beside Verus, Miri, Kani and Lean, and then the runtime's three; a
-# release's tag and the nightly run, every platform's eight. Each branch's runs are apart from every other branch's. A run
-# of one job is apart from runs of all, so it ends none of them; a release's run, whatever branch starts it, and the
-# nightly one are apart from all.
+# The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
+# branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping jobs already passed on the
+# commit or on the branch parent of a disjoint clean merge) and cancels superseded runs immediately; the 4-OS packaging
+# matrix runs only when called by release.yml (inputs.upload_artifacts == true).
 concurrency:
-  group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || inputs.upload_artifacts) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  # A run of main that has started finishes, the newest commit's waiting behind it in place of any older one: a main that
-  # moves faster than its matrix runs still has every run it starts finish. A newer run of a branch ends an older one.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ inputs.upload_artifacts && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  cancel-in-progress: ${{ !inputs.upload_artifacts }}
 
 jobs:
-  # What a push to main need not check again: a branch lands as the commit its own run checked, so each job that passed
-  # there on this very commit has, Miri in its Kani job's step; and a release's run, under way or passed, checks its commit
-  # whole, on every platform, and starts main's where it does not pass (release.yml's `main`). The packages and the
-  # runtime no branch's run has. A pull request's run checks its merge, not its commit. Where GitHub does not say, every
-  # job runs.
-  #
-  # And a branch's run's lane, one of four. A lane has one of each long job at a time, the next runs' waiting in their order
-  # and holding no runner: the branches' runs of a busy hour took 24 of the account's 40 jobs, and a train of Dew's waited
-  # twelve minutes for its runners.
+  # What a push to main need not check again: a commit (or the branch parent of a disjoint merge commit) that already
+  # passed its checks on its branch skips them on main; a release run (inputs.upload_artifacts) checks everything on all 4 OSes.
+  # Branch runs share two concurrency lanes so concurrent Rime branches never starve Dew trains on the 40-job cap.
   passed:
     name: What this commit passed already
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
+    if: ${{ !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -81,7 +61,7 @@ jobs:
     steps:
       - id: placed
         if: github.ref != 'refs/heads/main'
-        run: echo "lane=$((GITHUB_RUN_NUMBER % 4 + 1))" >> "$GITHUB_OUTPUT"
+        run: echo "lane=$((GITHUB_RUN_NUMBER % 2 + 1))" >> "$GITHUB_OUTPUT"
 
       - id: asked
         if: github.ref == 'refs/heads/main'
@@ -90,34 +70,60 @@ jobs:
         run: |
           set -euo pipefail
           release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=push" \
-            --jq '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success") | .html_url][0] // ""')
+            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .html_url][0] // ""')
           if [ -n "$release" ]; then
+            # release.yml invokes ci.yml via workflow_call, which never runs runtime.yml.
             echo "jobs=tests packages verus miri kani lean" >> "$GITHUB_OUTPUT"
-            echo "checked whole by its release: $release"
+            echo "checked whole by its completed release: $release"
             exit
           fi
-          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA" \
-            --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID
-              and (.event == \"workflow_dispatch\" or .event == \"push\")) | .id")
-          jobs=$(for run in $runs; do
-            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
-              | select(.conclusion == "success") | {
-                  "Build, test & package (linux-x86_64, tests)": "tests",
-                  "Build, test & package (linux-x86_64, packages)": "packages",
-                  "Verus SMT verification": "verus", "Miri UB checks": "miri",
-                  "Kani harnesses": "kani", "Aeneas Lean 4 proofs & audit": "lean"}[.name],
-                (.steps[]? | select(.conclusion == "success" and (.name | startswith("Run Miri on "))) | "miri")
-              | select(.)'
+          shas="$GITHUB_SHA"
+          # For a clean merge commit with zero file overlap between parent 1 and parent 2, inherit jobs that
+          # already passed on parent 2 (the landed branch tip) so main does not repeat identical branch CI.
+          parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents | map(.sha) | join(" ")')
+          read -r p1 p2 p3 <<< "$parents"
+          if [ -n "${p1:-}" ] && [ -n "${p2:-}" ] && [ -z "${p3:-}" ]; then
+            if f1_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p2...$p1" --jq '[.files[]?.filename] | .[]') \
+              && f2_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p1...$p2" --jq '[.files[]?.filename] | .[]'); then
+              f1=$(printf '%s\n' "$f1_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              f2=$(printf '%s\n' "$f2_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              n1=$([ -n "$f1" ] && printf '%s\n' "$f1" | wc -l || echo 0)
+              n2=$([ -n "$f2" ] && printf '%s\n' "$f2" | wc -l || echo 0)
+              if [ "$n2" -gt 0 ] && [ "$n1" -lt 300 ] && [ "$n2" -lt 300 ] && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f1") <(printf '%s\n' "$f2"))" ]; then
+                shas="$shas $p2"
+                echo "disjoint merge: also checking passed jobs on branch parent $p2"
+              fi
+            fi
+          fi
+          jobs=$(for sha in $shas; do
+            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha" \
+              --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID
+                and (.event == \"workflow_dispatch\" or .event == \"push\")) | .id")
+            for run in $runs; do
+              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
+                | select(.conclusion == "success") | {
+                    "Build, test & package (linux-x86_64, tests)": "tests",
+                    "Build, test & package (linux-x86_64, packages)": "packages",
+                    "Verus SMT verification": "verus", "Miri UB checks": "miri",
+                    "Kani harnesses": "kani", "Aeneas Lean 4 proofs & audit": "lean"}[.name],
+                  (.steps[]? | select(.conclusion == "success" and (.name | startswith("Run Miri on "))) | "miri")
+                | select(.)'
+            done
+            rt_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/runtime.yml/runs?head_sha=$sha" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty')
+            if [ -n "$rt_ok" ]; then
+              echo "runtime"
+            fi
           done | sort -u | tr '\n' ' ')
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
 
-  # A branch's run builds and tests on Linux alone. Main's, releases' and a full run's build, test and package on every
-  # platform: Linux's tests and its packages apart, for they share nothing compiled and take 45 minutes one after the other.
+  # Branch runs and pushes to main build and test Linux x86-64 fast checks only.
+  # Full 4-OS matrix and packaging run only when called by release.yml (inputs.upload_artifacts).
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
+    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !inputs.upload_artifacts) && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -129,10 +135,9 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: ${{ matrix.part == 'tests' && 'false' || 'thin' }}
     strategy:
       fail-fast: false
-      # With Verus, Miri, Kani and Lean, eight of the account's jobs at most.
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON((inputs.job == 'packages' || contains(needs.passed.outputs.jobs, 'tests')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || github.event_name == 'schedule' || inputs.full_matrix == true) && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"tests"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"packages"}]' || github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'packages') && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"tests"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -431,7 +436,7 @@ jobs:
   miri:
     name: Miri UB checks
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) || inputs.job == 'miri') }}
+    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || inputs.upload_artifacts) || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -527,7 +532,7 @@ jobs:
           key: rime-kani-passed-${{ github.run_id }}
 
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        if: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call' || inputs.full_matrix == true) && (!inputs.job || inputs.job == 'all') }}
+        if: ${{ !(github.ref == 'refs/heads/main' || inputs.upload_artifacts) && (!inputs.job || inputs.job == 'all') }}
         run: sh tools/miri_checks.sh
 
   lean:
@@ -590,9 +595,9 @@ jobs:
           path: *lean-toolchains
           key: ${{ steps.toolchains.outputs.cache-primary-key }}
 
-  # Main's runtime checks, after every other job of this run, which a newer commit's run ends with them.
+  # Main's runtime checks, only when not already passed on the commit or its disjoint merge branch parent.
   runtime:
     name: Runtime
-    needs: [rust-and-packaging, verus, miri, kani, lean]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [passed, rust-and-packaging, verus, miri, kani, lean]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'runtime') }}
     uses: ./.github/workflows/runtime.yml

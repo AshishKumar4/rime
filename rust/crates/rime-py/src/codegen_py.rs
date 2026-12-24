@@ -62,7 +62,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
     RecurrenceStepSpec, derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
@@ -3597,6 +3597,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         requested_chunks: chunks,
         reads: false,
         slots: ChunkSlots::NONE,
+        gated: false,
+        readout: ChunkReadout::After,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3695,6 +3697,8 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_chunks: chunks,
         reads,
         slots: ChunkSlots::NONE,
+        gated: false,
+        readout: ChunkReadout::After,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),
