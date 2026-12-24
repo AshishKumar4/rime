@@ -19,6 +19,7 @@ use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read,
 use crate::codegen::hooks::emit::{Run, defect, emit_load, emit_load_in};
 use crate::codegen::hooks::{Binary, Coordinate, Node, Program, Value};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
+use crate::codegen::gemm::ring::RawSlots;
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
@@ -133,7 +134,7 @@ fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
                 "%r_sg_row", "%r_sg_src", "%r_sg_tmp", "%r_sg_left", "%r_sg_start", "%r_sg_slot", "%r_sg_n",
                 "%r_sg_bits", "%r_sg_place", "%r_sg_col", "%r_sg_kstride", "%r_sg_nstride", "%r_sg_kfirst",
                 "%r_sg_krow", "%r_sg_nfirst", "%r_sg_nfirst_u", "%r_sg_tid", "%r_sg_par",
-                "%r_sg_bar", "%r_raw_bars",
+                "%r_sg_bar", "%r_raw_bars", "%r_moved_bars",
             ],
         ),
         // The rows a lane fetches of a tile, 256 at most.
@@ -1393,11 +1394,20 @@ impl<'a> Staging<'a> {
         u32::from(tma) + if self.is_empty() { 0 } else { SETTLE_THREADS }
     }
 
-    /// Puts the address of the raw slots' barriers, `offset` bytes from `smem`, in `%r_raw_bars`.
+    /// Puts the address of the raw slots' barriers, `offset` bytes from `smem`, in `%r_raw_bars`, and those that say
+    /// their rows have moved on, where the fetching warp waits for them, in `%r_moved_bars`.
     pub(crate) fn emit_bars(&self, body: &mut Vec<String>, smem: &str, offset: u32) {
         if !self.is_empty() {
             body.push(format!("add.u32 %r_raw_bars, {smem}, {offset};"));
         }
+        if self.waits_for_slots() {
+            body.push(format!("add.u32 %r_moved_bars, %r_raw_bars, {};", 8 * self.stages));
+        }
+    }
+
+    /// The raw slots' barriers as a staged ring's walks name them.
+    pub(crate) fn raw_slots(&self) -> RawSlots<'static> {
+        RawSlots { rows: "%r_raw_bars", moved: self.waits_for_slots().then_some("%r_moved_bars") }
     }
 
     /// Initializes the barriers of raw slot `stage`: that its rows have come, and that they have moved on.
@@ -1423,8 +1433,7 @@ impl<'a> Staging<'a> {
 
     /// Puts the barrier that says that the rows of the stage `%r_boff / 8` have moved on in `%r_sg_bar`.
     pub(crate) fn emit_slot_bar(&self, body: &mut Vec<String>) {
-        body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
-        body.push(format!("add.u32 %r_sg_bar, %r_sg_bar, {};", 8 * self.stages));
+        body.push("add.u32 %r_sg_bar, %r_moved_bars, %r_boff;".into());
     }
 
     /// The kernel's registers, and those of staging if anything is staged.
@@ -1547,8 +1556,25 @@ impl<'a> Staging<'a> {
     }
 
     /// In the fetching warp: starts copying what step `step` needs to the stage at `stage`, whose number times 8 is in
-    /// `%r_boff`. `b_col` is the tile's first column of an N-minor B, and `half` how far on its other half is.
+    /// `%r_boff`, and arrives on the raw slot's barrier as the copies land, then once for the notes (`emit_copies`).
     pub(crate) fn emit_fetch(
+        &self,
+        body: &mut Vec<String>,
+        step: &str,
+        columns: (&str, &str),
+        stage: &str,
+        lane: &str,
+    ) {
+        self.emit_copies(body, step, columns, stage, lane);
+        body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
+        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_sg_bar];".into());
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
+    }
+
+    /// In the fetching warp: starts copying what step `step` needs to the raw slot of the stage at `stage`, and writes
+    /// its notes, synchronizing with nothing. `b_col` is the tile's first column of an N-minor B, and `half` how far on
+    /// its other half is.
+    pub(crate) fn emit_copies(
         &self,
         body: &mut Vec<String>,
         step: &str,
@@ -1590,9 +1616,6 @@ impl<'a> Staging<'a> {
             }
             rows.emit_fetch(body, stage, lane);
         }
-        body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
-        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_sg_bar];".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
     }
 
     /// In [`SETTLE_THREADS`]: waits until the rows for a stage have come and the products have read it. The stage's number
@@ -1623,6 +1646,17 @@ impl<'a> Staging<'a> {
     /// cores, and gives the raw slot back. The stage's number times 8 is in `%r_boff`. The caller then arrives at the
     /// stage's barrier, each thread.
     pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
+        self.emit_moves(body, stage, thread, coords);
+        body.push("fence.proxy.async.shared::cta;".into());
+        if self.waits_for_slots() {
+            self.emit_slot_bar(body);
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
+        }
+    }
+
+    /// In [`SETTLE_THREADS`]: moves the rows in the raw slot of the stage at `stage` to their place, through their
+    /// programs where read through one (at `coords`), synchronizing with nothing.
+    pub(crate) fn emit_moves(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         for (rows, settle) in &self.operands {
             match (*settle, rows.read, coords) {
                 (Settle::Rows(place), None, _) => rows.emit_settle(body, stage, thread, place),
@@ -1642,11 +1676,6 @@ impl<'a> Staging<'a> {
                     "a GEMM operand read through a program and transposed into its stage, which threads do not yet run",
                 ),
             }
-        }
-        body.push("fence.proxy.async.shared::cta;".into());
-        if self.waits_for_slots() {
-            self.emit_slot_bar(body);
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
         }
     }
 }

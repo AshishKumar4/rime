@@ -4,5 +4,6 @@ import Rime.Sync.Tickets
 import Rime.Sync.AttentionTurns
 import Rime.Sync.Rings
 import Rime.Sync.Turns
+import Rime.Sync.Staged
 import Rime.Optimality
 import Rime.Ptx.Semantics
