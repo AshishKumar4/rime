@@ -4690,11 +4690,18 @@ private theorem plan_attention_prefill_spec
       simp only [attn_try_branch_ok, bind_ok]
       exact hmk st bq bkv res hr1.1 hr1.2.1 hr1.2.2
 
+/-- The step of a tile's columns of a head (`checked_tile_cols`): the products' `K`, 32 of an 8-bit type and 16 of any
+other. -/
+def tileStep (dtype : codegen.ir.MmaDType) : Nat := if mmaElemBits dtype = 8 then 32 else 16
+
+private theorem tileStep_cases (dtype : codegen.ir.MmaDType) : tileStep dtype = 16 ∨ tileStep dtype = 32 := by
+  unfold tileStep; split <;> simp
+
 /-- The request a plan of a call is planned on (`derive_attention_plan`): the call's own, or its heads as wide as their
-tiles (`checked_tile_cols`), at least as wide as the heads. -/
+tiles (`checked_tile_cols`), each rounded up to a whole step (`tileStep`). -/
 def PlannedOn (req planned : codegen.attention.plan.AttentionPlanRequest) : Prop :=
-  planned = req ∨ ∃ h v : Std.U32, req.head_dim.val ≤ h.val ∧ req.value_dim.val ≤ v.val ∧
-    planned = { req with head_dim := h, value_dim := v }
+  planned = req ∨ ∃ h v : Std.U32, h.val = alignUp req.head_dim.val (tileStep req.dtype) ∧
+    v.val = alignUp req.value_dim.val (tileStep req.dtype) ∧ planned = { req with head_dim := h, value_dim := v }
 
 /-- A request planned on for a call keeps the call's every field but the heads' widths, which it widens. -/
 private theorem planned_on_request {req t : codegen.attention.plan.AttentionPlanRequest} (hp : PlannedOn req t) :
@@ -4703,7 +4710,13 @@ private theorem planned_on_request {req t : codegen.attention.plan.AttentionPlan
       req.head_dim.val ≤ t.head_dim.val ∧ req.value_dim.val ≤ t.value_dim.val := by
   rcases hp with rfl | ⟨h, v, hh, hv, rfl⟩
   · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, Nat.le_refl _⟩
-  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hh, hv⟩
+  · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
+    · show req.head_dim.val ≤ h.val
+      rw [hh]; unfold alignUp
+      rcases tileStep_cases req.dtype with hs | hs <;> rw [hs] <;> omega
+    · show req.value_dim.val ≤ v.val
+      rw [hv]; unfold alignUp
+      rcases tileStep_cases req.dtype with hs | hs <;> rw [hs] <;> omega
 
 /-- A plan certified on a request planned on for a call is the call's. -/
 private theorem planned_spec {req t : codegen.attention.plan.AttentionPlanRequest}
@@ -4726,21 +4739,36 @@ private theorem checked_tile_cols_spec (dtype : codegen.ir.MmaDType) (width : St
     codegen.attention.plan.checked_tile_cols dtype width ⦃ r =>
       match r with
       | none => True
-      | some c => width.val ≤ c.val ⦄ := by
+      | some c => c.val = alignUp width.val (tileStep dtype) ⦄ := by
   unfold codegen.attention.plan.checked_tile_cols
   have hbits : codegen.ir.MmaDType.element_bits dtype ⦃ b => b.val = mmaElemBits dtype ⦄ := by
     cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
-  have hstep : ∀ step : Std.U32, codegen.ir.checked_align_up width step ⦃ r =>
+  have hstep : ∀ step : Std.U32, step.val = tileStep dtype → codegen.ir.checked_align_up width step ⦃ r =>
       match r with
       | none => True
-      | some c => width.val ≤ c.val ⦄ := fun step =>
+      | some c => c.val = alignUp width.val (tileStep dtype) ⦄ := fun step hs =>
     WP.spec_mono (checked_align_up_spec width step) (fun r hr => by
       cases r with
       | none => trivial
-      | some c => exact hr.2.2.1)
+      | some c =>
+        obtain ⟨_, _, h1, h2, h3⟩ := hr
+        rw [hs] at h2 h3
+        have ha : tileStep dtype = 8 ∨ tileStep dtype = 16 ∨ tileStep dtype = 32 ∨ tileStep dtype = 64 := by
+          rcases tileStep_cases dtype with h | h <;> simp [h]
+        exact alignUp_eq_of_bounds ha h1 h2 h3)
   apply WP.spec_bind hbits
-  intro b _
-  split <;> simp only [bind_ok] <;> exact hstep _
+  intro b hb
+  split
+  · rename_i h8
+    simp only [bind_ok]
+    apply hstep
+    have h8' : mmaElemBits dtype = 8 := by simp [← hb, h8]
+    simp [tileStep, h8']
+  · rename_i h8
+    simp only [bind_ok]
+    apply hstep
+    have h8' : mmaElemBits dtype ≠ 8 := fun h => h8 (by scalar_tac)
+    simp [tileStep, h8']
 
 /-- The request a tensor-core plan takes (`tiled_request`) is planned on for the call. -/
 @[step]
