@@ -4044,10 +4044,7 @@ private theorem pick_prefill_staged_spec
           have hinv1 : 1 ≤ s1.val := by omega
           have hinv2 : deltaOfOutput is_bwd req.makes = true → s1.val = 1 := fun hd => by have := hsone hd; omega
           have hdec : s1.val < s.val := by omega
-          first
-            | exact ⟨hinv1, hinv2, hdec⟩
-            | exact ⟨⟨hinv1, hinv2⟩, hdec⟩
-            | exact ⟨hdec, hinv1, hinv2⟩
+          exact ⟨hinv1, hinv2, hdec⟩
   · exact ⟨h1, hone⟩
 
 /-- A prefill tile has the stages asked for, or one to three, at least one, and is a legal candidate with them: of the
