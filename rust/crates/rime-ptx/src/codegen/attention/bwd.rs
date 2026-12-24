@@ -1172,7 +1172,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "L_SKIP_LSE_DROW:".into(),
     ]);
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "BWD");
-    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
+    surface::emit_row_terms(&mut body, spec, "0");
     surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
 
     emit_mbarrier_wait_phase(&mut body, s_bar_off, "%r_iter_phase", false, "S");
@@ -1953,7 +1953,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
     });
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
         surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}{}", pass.tag()));
-        surface::emit_row_terms(body, spec, slot, q_tok);
+        surface::emit_row_terms(body, spec, slot);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
     }
     if spec.surface.delta {

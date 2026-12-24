@@ -747,7 +747,9 @@ ptxas: &Path, version: Version) -> Report {
         }
         // Decoding on the forward over a cache, its tiles packing a key head's 8 query heads (`[B, T, H, D]`): rows that the
         // batch rows choose with spans, sinks of each query and a carried state, split; pages of 64 keys head-major that
-        // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys.
+        // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys; each packed row's
+        // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
+        // each its own scales of its query and keys, quantized.
         if g2 {
             continue;
         }
@@ -770,6 +772,47 @@ ptxas: &Path, version: Version) -> Report {
             (
                 "decode_pages1_in_key",
                 AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true, codes: None }), values_in_key: true, ..decoding },
+                2,
+            ),
+            (
+                "decode_band_sinks",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    sinks: Some(Sinks::Query),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_key_bias_dropped",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
+                    bias: Some(Bias::Key { rows: true, heads: true }),
+                    dropout: Some(Dropout::of_rate(0.1, true, false)),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_quantized",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+                    query_scales: true,
+                    key_scales: true,
+                    rounds: Some(Rounds::of(127.5)),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_dense_split",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: Some(Pages { size: 16, head_major: false }), sources: false, partials: true, codes: None }),
+                    bias: Some(Bias::Dense { rows: true, heads: true }),
+                    ..decoding
+                },
                 2,
             ),
             // A cache of codes: `int8` pages of 16 keys with each token's scales, whole; `e4m3` rows of the batch rows' own
