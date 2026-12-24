@@ -2417,7 +2417,7 @@ private theorem try_prefill_candidate_spec
           intro hbw
           obtain ⟨h32, _, hf⟩ := hrr.2.2.2.2 hbw
           exact ⟨h32, fun h => absurd h (by decide), fun _ => hone ▸ hf rfl⟩
-      · simp only [↓reduceIte, bind_ok]
+      · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
         step as ⟨one_tile, hone⟩
         apply WP.spec_bind
           (derive_prefill_resources_spec
@@ -3806,9 +3806,10 @@ private theorem pick_prefill_staged_spec
     · simp only [Bool.false_eq_true, ↓reduceIte]
       have hno : deltaOfOutput is_bwd req.makes = false := hring.symm
       by_cases h : req.requested_stages > 0#u32
-      · simp only [h, ↓reduceIte, WP.spec_ok]
-        exact ⟨trivial, by scalar_tac, fun hd => absurd (hno.symm.trans hd) (by decide)⟩
-      · simp only [h, ↓reduceIte]
+      · rw [ite_eq_left h, WP.spec_ok]
+        have h1 : 1 ≤ req.requested_stages.val := by scalar_tac
+        exact ⟨rfl, h1, fun hd => absurd (hno.symm.trans hd) (by decide)⟩
+      · rw [ite_eq_right h]
         step as ⟨s, h1, h3⟩
         exact ⟨h1, fun hd => absurd (hno.symm.trans hd) (by decide)⟩
     · simp only [↓reduceIte, WP.spec_ok]
@@ -3836,7 +3837,13 @@ private theorem pick_prefill_staged_spec
         · rename_i h
           have hgt : 1 < s.val := by scalar_tac
           step as ⟨s1, hs1'⟩
-          exact ⟨⟨by omega, fun hd => by have := hsone hd; omega⟩, by omega⟩
+          have hinv1 : 1 ≤ s1.val := by omega
+          have hinv2 : deltaOfOutput is_bwd req.makes = true → s1.val = 1 := fun hd => by have := hsone hd; omega
+          have hdec : s1.val < s.val := by omega
+          first
+            | exact ⟨hinv1, hinv2, hdec⟩
+            | exact ⟨⟨hinv1, hinv2⟩, hdec⟩
+            | exact ⟨hdec, hinv1, hinv2⟩
   · exact ⟨h1, hone⟩
 
 /-- A prefill tile has the stages asked for, or one to three, at least one, and is a legal candidate with them: of the
@@ -3980,7 +3987,11 @@ private theorem pick_decode_key_tile_spec
                 PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.makes t.2.1 t.2.2.1
                   tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
           · split
-            · exact pick_prefill_spec _ facts false
+            · apply WP.spec_mono (pick_prefill_spec _ facts false)
+              intro r hr
+              cases r with
+              | Err _ => trivial
+              | Ok _ => exact ⟨hr.1, hr.2.2⟩
             · exact (WP.spec_ok _).mpr hinv
           · intro found1 hfound1
             cases found1 with
@@ -3998,7 +4009,12 @@ private theorem pick_decode_key_tile_spec
     · intro found hfound
       cases found with
       | Ok t => exact (WP.spec_ok _).mpr hfound
-      | Err _ => exact pick_prefill_spec tile_req facts false
+      | Err _ =>
+        apply WP.spec_mono (pick_prefill_spec tile_req facts false)
+        intro r hr
+        cases r with
+        | Err _ => trivial
+        | Ok _ => exact ⟨hr.1, hr.2.2⟩
 
 /-- A decode's tile has one warpgroup's rows or two (`decode_rows`). -/
 @[step]
