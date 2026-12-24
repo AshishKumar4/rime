@@ -49,8 +49,10 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
         out.write_u64(param.alias.map_or(0, |result| result as u64 + 1));
         out.write_u64(u64::from(param.donor));
         out.write_str(&format!("{:?}", param.sharding));
+        out.write_str(param.space.name());
     }
     out.write_str(&format!("{:?}", main.results));
+    main.spaces.iter().for_each(|space| out.write_str(space.name()));
     let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
     let mut writer = Writer {
         program,

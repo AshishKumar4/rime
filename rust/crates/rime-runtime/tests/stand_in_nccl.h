@@ -325,6 +325,25 @@ void forget(Graph* graph) {
     }
 }
 
+// A copy of `graph`, its nodes and children with it, as CUDA makes of a child graph it is not given; none of one
+// with a loop, which CUDA copies into no other.
+Graph* copied(const Graph* graph) {
+    auto* copy = new Graph(*graph);
+    copy->moved = false;
+    std::map<const Node*, Node*> made;
+    for (Node*& node : copy->nodes) {
+        if (node->turn) return nullptr;
+        auto* own = new Node(*node);
+        if (own->child && !(own->child = copied(own->child))) return nullptr;
+        made[node] = own;
+        node = own;
+    }
+    for (Node* node : copy->nodes)
+        for (Node*& first : node->waits) first = made.at(first);
+    for (Comm* comm : copy->comms) ++comm->captured;
+    return copy;
+}
+
 }  // namespace
 
 extern "C" {
