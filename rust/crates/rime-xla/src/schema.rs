@@ -830,7 +830,8 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// The states' gradient's walk's attributes: the decay and rule, the final state's gradient, the chunk size and value
 /// block a caller asks for, a packed row's chunk table and a forked call's table of memories (`slots_given`,
 /// `slots_held`: its forks table after the chunk table, its given memories' gradient in the entering state's place
-/// and its held ones' after its results).
+/// and its held ones' after its results) and its documents' entry writes' gradients (`slots_entries`, after the
+/// held ones').
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -840,6 +841,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
+    opt_u32("slots_entries", 0),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
     opt_bool("inplace", false),
@@ -866,7 +868,8 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
 /// The states' launch's attributes: the chunked forward's, the rule (`delta_rule`: the delta rule's `W` and `V_new`,
 /// the linear rule's values as they come, its write gate scaling its decayed keys where `has_write_gate`) and a forked
 /// call's table of memories (`slots_given`, `slots_held`: its given memories in the entering state's place, its forks
-/// table after the chunk table and its held memories after its results).
+/// table after the chunk table and its held memories after its results) and its documents' entry writes
+/// (`slots_entries`, an operand after the forks table).
 const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("delta_rule", true),
@@ -878,6 +881,7 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
+    opt_u32("slots_entries", 0),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];

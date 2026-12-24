@@ -53,12 +53,15 @@ pub(super) const TABLE_WORDS: u32 = 3;
 /// The words of a chunk's entry in a forked call's forks table (`ChunkSlots`): the table slot its document enters at
 /// its first chunk (one-based over the given memories, then the held; zero, a zero memory; -1 at every other chunk)
 /// and the held slot its document leaves its final in at its last chunk (one-based; zero at every other chunk, and
-/// for a document storing none).
-pub(super) const FORK_WORDS: u32 = 2;
+/// for a document storing none); where its documents add entry writes (`ChunkSlots::entries`), the document whose
+/// entry its first chunk adds (zero-based; -1 at every other chunk).
+pub(super) const fn fork_words(slots: ChunkSlots) -> u32 {
+    if slots.entries > 0 { 3 } else { 2 }
+}
 
 /// A packed row's chunk table where `spec` reads one (`requested_chunks`), `S32 [B, NC, 3]` (`TABLE_WORDS`), the
 /// launch's last operand (`p_chunks`) after the parameters and operands it has without one; then a forked call's
-/// forks table (`ChunkSlots`), `S32 [B, NC, 2]` (`FORK_WORDS`, `p_forks`).
+/// forks table (`ChunkSlots`), `S32 [B, NC, 2 or 3]` (`fork_words`, `p_forks`).
 pub(super) fn push_chunk_table(
     spec: ChunkRecurrenceBwdSpec,
     params: &mut Vec<PtxParam>,
@@ -78,18 +81,19 @@ pub(super) fn push_chunk_table(
     args.push(table(TABLE_WORDS));
     if spec.slots.forked() {
         params.push(pointer("p_forks"));
-        args.push(table(FORK_WORDS));
+        args.push(table(fork_words(spec.slots)));
     }
 }
 
 /// A kernel name's mark of a packed row's table of `requested_chunks` chunks and a forked call's table of memories
 /// (`ChunkSlots`), none without them.
 pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
-    let ChunkSlots { given, held } = spec.slots;
-    match (spec.requested_chunks, spec.slots.forked()) {
-        (0, _) => String::new(),
-        (chunks, false) => format!("_t{chunks}"),
-        (chunks, true) => format!("_t{chunks}_f{given}x{held}"),
+    let ChunkSlots { given, held, entries } = spec.slots;
+    match (spec.requested_chunks, spec.slots.forked(), entries) {
+        (0, _, _) => String::new(),
+        (chunks, false, _) => format!("_t{chunks}"),
+        (chunks, true, 0) => format!("_t{chunks}_f{given}x{held}"),
+        (chunks, true, entries) => format!("_t{chunks}_f{given}x{held}e{entries}"),
     }
 }
 
@@ -105,13 +109,15 @@ pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) 
     }
 }
 
-/// Chunk `chunk`'s forks entry of row `%r_b` (`FORK_WORDS`, a forked call's, at `%rd_forks`): `%r_fload`, the table
+/// Chunk `chunk`'s forks entry of row `%r_b` (`fork_words`, a forked call's, at `%rd_forks`): `%r_fload`, the table
 /// slot its document enters (-1 but at its first chunk), and `%r_fstore`, the held slot it leaves its final in (zero
 /// but at its last chunk), each the caller's data held to the table (`[-1, given + held]`, `[0, held]`), so no entry
-/// reads or writes past it; `%p_enter` whether the chunk enters a slot.
+/// reads or writes past it; `%p_enter` whether the chunk enters a slot; where its documents add entry writes,
+/// `%r_fentry` the document whose entry the chunk adds (held to `[0, entries)`) and `%p_entry` whether it adds one,
+/// at a chunk entering a slot alone.
 pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
-    let entry = u64::from(FORK_WORDS) * 4;
-    let ChunkSlots { given, held } = spec.slots;
+    let entry = u64::from(fork_words(spec.slots)) * 4;
+    let ChunkSlots { given, held, entries } = spec.slots;
     body.push("cvt.u64.u32 %rd_ft, %r_b;".into());
     body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
     body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
@@ -124,6 +130,43 @@ pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
     body.push("max.s32 %r_fstore, %r_fstore, 0;".into());
     body.push(format!("min.s32 %r_fstore, %r_fstore, {held};"));
     body.push("setp.ge.s32 %p_enter, %r_fload, 0;".into());
+    if entries > 0 {
+        body.push("ld.global.s32 %r_fentry, [%rd_ft+8];".into());
+        body.push(format!("min.s32 %r_fentry, %r_fentry, {};", entries - 1));
+        body.push("setp.ge.s32 %p_entry, %r_fentry, 0;".into());
+        body.push("and.pred %p_entry, %p_entry, %p_enter;".into());
+        body.push("max.s32 %r_fentry, %r_fentry, 0;".into());
+    }
+}
+
+/// `%rd_entry`, the address of the CTA's block of document `%r_fentry`'s entry write (`ChunkSlots::entries`) at row
+/// `%r_b` and value head `%r_h` in the entries at `%rd_entries` (`[B, D, Hv, Dk, Dv]`, each `heads` value heads of
+/// `key_dim` by `value_dim`), its values from `voff_bytes` on; the entry writes' gradients alike.
+pub(super) fn emit_entry_block(
+    body: &mut Vec<String>,
+    spec: ChunkRecurrenceBwdSpec,
+    (heads, key_dim, value_dim): (u32, u32, u32),
+    voff_bytes: &str,
+) {
+    body.push(format!("mul.wide.u32 %rd_entry, %r_b, {};", spec.slots.entries));
+    body.push("cvt.u64.u32 %rd_tmp, %r_fentry;".into());
+    body.push("add.u64 %rd_entry, %rd_entry, %rd_tmp;".into());
+    body.push(format!("mul.lo.u64 %rd_entry, %rd_entry, {heads};"));
+    body.push("cvt.u64.u32 %rd_tmp, %r_h;".into());
+    body.push("add.u64 %rd_entry, %rd_entry, %rd_tmp;".into());
+    body.push(format!("mul.lo.u64 %rd_entry, %rd_entry, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
+    body.push(format!("add.u64 %rd_entry, %rd_entry, {voff_bytes};"));
+    body.push("add.u64 %rd_entry, %rd_entry, %rd_entries;".into());
+}
+
+/// `%rd_ptr`, element `(%r_lr, %r_lc)` of the entry block at `%rd_entry` (`emit_entry_block`), its rows `value_dim`
+/// floats apart, and `%p_entered` where the chunk adds an entry and the element's row is one of the keys'.
+pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (u32, u32)) {
+    body.push(format!("setp.lt.u32 %p_entered, %r_lr, {key_dim};"));
+    body.push("and.pred %p_entered, %p_entered, %p_entry;".into());
+    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
+    body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
+    body.push("add.u64 %rd_ptr, %rd_entry, %rd_off;".into());
 }
 
 /// Every element `(%r_lr, %r_lc)` of a `[rows, cols]` tile by the CTA's `threads` in turn (`%r_i` its index),
@@ -168,7 +211,7 @@ pub(super) fn emit_slot_block(
     (given, held): (&str, &str),
     voff_bytes: &str,
 ) {
-    let ChunkSlots { given: count, held: stored } = spec.slots;
+    let ChunkSlots { given: count, held: stored, .. } = spec.slots;
     body.push(format!("sub.u32 %r_fslot, {slot}, 1;"));
     body.push(format!("setp.lt.u32 %p_given, %r_fslot, {count};"));
     body.push(format!("@!%p_given sub.u32 %r_fslot, %r_fslot, {count};"));
@@ -200,11 +243,14 @@ pub(super) fn push_reads(spec: ChunkRecurrenceBwdSpec, params: &mut Vec<PtxParam
 /// chunk's entry, its first token, the tokens the row holds from it and its document's start; and a forked call's
 /// (`emit_fork_entry`, `emit_slot_block`): its forks table's pointer and a chunk's entry, the slots it enters and
 /// leaves (`%r_fload`, `%r_fstore`, read once a chunk), a held slot's table slot, a slot's place and block, the held
-/// memories' pointer and a slot's element, and whether a chunk leaves a held slot.
-pub(super) const SPAN_U32: [&str; 8] =
-    ["%r_cfirst", "%r_croom", "%r_creset", "%r_fload", "%r_fstore", "%r_fheld", "%r_fslot", "%r_frows"];
-pub(super) const SPAN_U64: [&str; 6] = ["%rd_chunks", "%rd_ct", "%rd_forks", "%rd_ft", "%rd_slot", "%rd_held"];
-pub(super) const SPAN_PRED: [&str; 4] = ["%p_reset", "%p_enter", "%p_given", "%p_left"];
+/// memories' pointer and a slot's element, whether a chunk leaves a held slot, and the document whose entry write a
+/// chunk adds, the entries' pointer and its block, and whether a chunk and an element take one
+/// (`emit_entry_block`).
+pub(super) const SPAN_U32: [&str; 9] =
+    ["%r_cfirst", "%r_croom", "%r_creset", "%r_fload", "%r_fstore", "%r_fheld", "%r_fslot", "%r_frows", "%r_fentry"];
+pub(super) const SPAN_U64: [&str; 8] =
+    ["%rd_chunks", "%rd_ct", "%rd_forks", "%rd_ft", "%rd_slot", "%rd_held", "%rd_entries", "%rd_entry"];
+pub(super) const SPAN_PRED: [&str; 6] = ["%p_reset", "%p_enter", "%p_given", "%p_left", "%p_entry", "%p_entered"];
 pub(super) const SPAN_F32: [&str; 1] = ["%f_slot"];
 
 /// `%r_NC`, a launch's chunks a row (`chunk_dim`'s): `ceil(T / C)` of `%r_T`'s tokens in chunks of `c`, or its

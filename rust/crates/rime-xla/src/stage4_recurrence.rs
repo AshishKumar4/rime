@@ -870,6 +870,7 @@ impl Stage4RecurrencePlan {
             out.push(u8::from(self.reads));
             out.extend_from_slice(&self.slots.given.to_le_bytes());
             out.extend_from_slice(&self.slots.held.to_le_bytes());
+            out.extend_from_slice(&self.slots.entries.to_le_bytes());
             out.push(u8::from(self.gated));
             let (form, ranks) = match self.readout {
                 ChunkReadout::After => (0u8, 1u32),
@@ -1051,7 +1052,7 @@ impl Stage4RecurrencePlan {
         let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
         let reads = kind.chunked() && cur.read_u8()? != 0;
         let slots = if kind.chunked() {
-            ChunkSlots { given: cur.read_u32()?, held: cur.read_u32()? }
+            ChunkSlots { given: cur.read_u32()?, held: cur.read_u32()?, entries: cur.read_u32()? }
         } else {
             ChunkSlots::NONE
         };
@@ -1147,12 +1148,12 @@ impl Stage4RecurrencePlan {
 
 /// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 3]`): its chunks a row, `NC`;
 /// zero without one.
-fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots) -> Result<u32, String> {
+fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots, states: bool) -> Result<u32, String> {
     if !has_chunks {
         return Ok(0);
     }
-    // A forked call's forks table follows it (`ChunkSlots`).
-    let after = usize::from(slots.forked());
+    // A forked call's forks table follows it (`ChunkSlots`), and the states' walk's documents' entry writes that.
+    let after = usize::from(slots.forked()) + usize::from(states && slots.entries > 0);
     match req.operands.len().checked_sub(1 + after).map(|at| &req.operands[at]) {
         Some(table) if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == 3 => {
             positive_u32_dim(table.dims[1], "chunks")
@@ -1164,8 +1165,6 @@ fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots) -> 
     }
 }
 
-/// A forked chunked composite's table of memories (`slots_given`, `slots_held`) where its schema declares them,
-/// else none.
 /// A chunked plan's readout (`readout`: 'after', 'before', or 'apart' from each group of `ranks` tokens' writes;
 /// `ChunkRecurrenceBwdSpec::readout`), after the update where it names none; another form the reason it is none.
 fn readout_of(attrs: &mut AttrMap) -> Result<Result<ChunkReadout, String>, XlaError> {
@@ -1179,9 +1178,11 @@ fn readout_of(attrs: &mut AttrMap) -> Result<Result<ChunkReadout, String>, XlaEr
     })
 }
 
+/// A forked chunked composite's table of memories (`slots_given`, `slots_held`) and its documents' entry writes
+/// (`slots_entries`) where its schema declares them, else none.
 fn slots_of(attrs: &mut AttrMap) -> Result<ChunkSlots, XlaError> {
     let mut count = |key: &str| if attrs.declares(key) { attrs.take_u32(key, 0) } else { Ok(0) };
-    Ok(ChunkSlots { given: count("slots_given")?, held: count("slots_held")? })
+    Ok(ChunkSlots { given: count("slots_given")?, held: count("slots_held")?, entries: count("slots_entries")? })
 }
 
 /// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
@@ -1596,7 +1597,7 @@ fn build_recurrence_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let chunks = match chunk_table(req, has_chunks, slots) {
+            let chunks = match chunk_table(req, has_chunks, slots, false) {
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -1695,7 +1696,7 @@ fn build_recurrence_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let chunks = match chunk_table(req, has_chunks, slots) {
+            let chunks = match chunk_table(req, has_chunks, slots, matches!(kind, Stage4RecurrenceKind::ChunkFwdH)) {
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -3053,6 +3054,54 @@ mod tests {
             let form = if gated { "_lin_g_c" } else { "_lin_c" };
             assert!(compiled.entry_symbol.starts_with("rime_rec_cfwd_h_") && compiled.entry_symbol.contains(form),
                     "{}", compiled.entry_symbol);
+        }
+        // A forked call's states' walk and its gradient's over a packed row's table of three chunks, two given
+        // memories and one held, each of its two documents adding an entry write (`slots_entries`): the entries an
+        // operand after the forks table, their gradients a result after the held ones'; planned, round-tripped and
+        // compiled.
+        let table = 3u64;
+        let slots = |count: u64| tensor(Dtype::F32, &[b, count, hv, d, d]);
+        let words = || tensor(Dtype::S32, &[b, table, 3]);
+        let forked_attrs = |states: bool| -> Vec<(String, AttrValue)> {
+            vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                (if states { "has_state_in" } else { "delta_rule" }.into(), AttrValue::Bool(true)),
+                ("has_state_out".into(), AttrValue::Bool(true)),
+                ("has_chunks".into(), AttrValue::Bool(true)),
+                ("slots_given".into(), AttrValue::I64(2)),
+                ("slots_held".into(), AttrValue::I64(1)),
+                ("slots_entries".into(), AttrValue::I64(2)),
+            ]
+        };
+        let entered = [
+            RegionPlanRequest {
+                composite_name: COMPOSITE_RECURRENCE_CHUNK_H.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![keys(), tokens(d), tokens(d), gates(), slots(2), words(), words(), slots(2)],
+                results: vec![tensor(Dtype::F32, &[b, hv, table, d, d]), tokens(d), state(), slots(1)],
+                attrs: forked_attrs(true),
+                has_inplace_accumulator: false,
+            },
+            RegionPlanRequest {
+                composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![keys(), keys(), tokens(d), tokens(d), gates(), state(), words(), words()],
+                results: vec![tensor(Dtype::F32, &[b, hv, table, d, d]), slots(2), tokens(d), slots(1), slots(2)],
+                attrs: forked_attrs(false),
+                has_inplace_accumulator: false,
+            },
+        ];
+        for req in entered {
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("{} with entry writes must be accepted", req.composite_name);
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            assert_eq!(decoded.slots, ChunkSlots { entries: 2, ..ChunkSlots::of(2, 1) });
+            let symbol = compile_planned(&req, &plan).entry_symbol;
+            assert!(symbol.contains("_f2x1e2"), "{symbol}");
         }
         // The output launch reads each readout (`ChunkReadout`), before the update and apart from each group of
         // two tokens' writes; the states' launch reads after the update alone.

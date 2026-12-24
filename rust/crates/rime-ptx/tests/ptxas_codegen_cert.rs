@@ -3925,7 +3925,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
         let forked = |mut spec: ChunkRecurrenceBwdSpec| {
-            spec.slots = ChunkSlots { given: 2, held: 3 };
+            spec.slots = ChunkSlots::of(2, 3);
+            spec
+        };
+        // A forked call's documents each adding an entry write to the memory it enters (`ChunkSlots::entries`).
+        let entered = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.slots = ChunkSlots { entries: 4, ..ChunkSlots::of(2, 3) };
             spec
         };
         // The linear rule's states, its values as they come.
@@ -3946,6 +3951,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
             ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
+            ("rec_s4_chunk_fwd_h_entries", emit_recurrence_chunk_fwd_h_ptx(entered(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_bwd_dq_dh_entries", emit_recurrence_chunk_bwd_dq_dh_ptx(entered(tabled(ChunkBwdDqDh, false)))),
             ("rec_s4_chunk_fwd_o_before", emit_recurrence_chunk_fwd_o_ptx(reading_out(before, ChunkOutput))),
             ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
             ("rec_s4_chunk_bwd_wy_key_before",

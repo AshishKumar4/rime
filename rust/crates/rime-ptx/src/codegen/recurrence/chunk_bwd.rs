@@ -39,7 +39,8 @@ use crate::codegen::recurrence::{
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
     emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_each_element, emit_fork_entry, emit_heads,
-    emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    emit_entry_block, emit_entry_element, emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block,
+    emit_slot_element, head_state,
     leading_operand, pointer, push_chunk_table,
     scalar, slot_states, table_tag, token_operand, token_stride, value_head_rows,
 };
@@ -187,20 +188,29 @@ pub(super) const READOUT_PRED: [&str; 2] = ["%p_q0", "%p_qn"];
 /// operand in the entering state's place, a row's start and a cache's; at least one), then the `held` slots its
 /// documents store their finals in (`F32 [B, H, Hv, Dk, Dv]`, the walk's result after the final state). A document
 /// enters slot `load` (one-based over the given then the held; zero, a zero memory) and leaves its final in held
-/// slot `store` (zero, none), each a chunk's word of the forks table (`S32 [B, NC, 2]`, `heads::FORK_WORDS`: its
+/// slot `store` (zero, none), each a chunk's word of the forks table (`S32 [B, NC, 2]`, `heads::fork_words`: its
 /// first chunk's load, its last chunk's store; -1 and zero elsewhere), which only a later document of the row
 /// enters. The walks read a document's start from its load alone, the chunk table's reset word aside. The
 /// gradient's walk returns the given memories' gradient in the entering state's (`p_dh0`) and the held ones' after
-/// its results (`p_dheld`).
+/// its results (`p_dheld`). Where `entries` is past zero, each of the call's `entries` documents adds its entry
+/// write to the memory it enters (`F32 [B, D, Hv, Dk, Dv]`, `p_entries`, the states' walk's operand after the
+/// forks table; its first chunk's third forks word the document, -1 elsewhere), whose gradient, the memory's it
+/// entered, the gradient's walk returns after the held ones' (`p_dentries`; a document entering no chunk's zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkSlots {
     pub given: u32,
     pub held: u32,
+    pub entries: u32,
 }
 
 impl ChunkSlots {
     /// An unforked call's: no table.
-    pub const NONE: Self = Self { given: 0, held: 0 };
+    pub const NONE: Self = Self { given: 0, held: 0, entries: 0 };
+
+    /// A forked call's table of `given` memories and `held` slots, its documents adding no entry write.
+    pub const fn of(given: u32, held: u32) -> Self {
+        Self { given, held, entries: 0 }
+    }
 
     /// Whether the call is forked: its table holds given memories.
     pub const fn forked(self) -> bool {
@@ -244,7 +254,7 @@ impl ChunkRecurrenceBwdSpec {
     /// of given memories.
     pub const fn slots_taken(&self) -> bool {
         match (self.slots.forked(), self.slots.held) {
-            (false, 0) => true,
+            (false, 0) => self.slots.entries == 0,
             (false, _) => false,
             (true, _) => {
                 self.requested_chunks > 0
@@ -936,13 +946,18 @@ fn plan_chunk_bwd_dq_dh_internal(
     push_table_role(spec, &mut params, &mut arg_specs, &mut param_roles, &mut scalar_rules);
 
     // A forked call's given memories' gradient in the entering state's (`ChunkSlots`), its held ones' after.
-    let ChunkSlots { given, held } = spec.slots;
+    let ChunkSlots { given, held, entries } = spec.slots;
     let entering = if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { head_state(hv, dk, dv) };
     let mut ret_specs = vec![chunk_states(spec, dv), entering, token_operand(io_mask, hv, dv)];
     params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);
     if held > 0 {
         params.push(pointer("p_dheld"));
         ret_specs.push(slot_states(hv, dk, dv, held));
+    }
+    if entries > 0 {
+        // Each document's entry write's gradient, the memory's it entered (`ChunkSlots::entries`).
+        params.push(pointer("p_dentries"));
+        ret_specs.push(slot_states(hv, dk, dv, entries));
     }
     params.extend(["p_batch", "p_seq"].map(scalar));
     param_roles.extend((0..ret_specs.len() as u8).map(FormalParamRole::DeviceRet));
@@ -1084,6 +1099,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     if held > 0 {
         emit_load_global_ptr(&mut body, "%rd_held", "p_dheld");
     }
+    let entered = spec.slots.entries > 0;
+    if entered {
+        emit_load_global_ptr(&mut body, "%rd_entries", "p_dentries");
+    }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it, or a packed
@@ -1208,6 +1227,23 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("add.u32 %r_fstore, %r_fstore, 1;".into());
         body.push("bra L_SLOTS_ZERO;".into());
         body.push("L_SLOTS_ZEROED:".into());
+    }
+    if entered {
+        // Each document's entry write's gradient zero, its first chunk writing it: a document entering no chunk
+        // takes none.
+        body.push("setp.eq.u32 %p_entry, %r_tid, %r_tid;".into());
+        body.push("mov.u32 %r_fentry, 0;".into());
+        body.push("L_ENTRIES_ZERO:".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_fentry, {};", spec.slots.entries));
+        body.push("@%p_done bra L_ENTRIES_ZEROED;".into());
+        emit_entry_block(&mut body, spec, (hv, dk, dv), "%rd_voff_f32");
+        emit_each_element(&mut body, dk_pad, bv, threads, "ENTRY_ZERO", |body| {
+            emit_entry_element(body, (dk, dv));
+            body.push("@%p_entered st.global.f32 [%rd_ptr], 0f00000000;".into());
+        });
+        body.push("add.u32 %r_fentry, %r_fentry, 1;".into());
+        body.push("bra L_ENTRIES_ZERO;".into());
+        body.push("L_ENTRIES_ZEROED:".into());
     }
 
     // Step `step` walks chunk `NC - 1 - step`, from the last to the first, as the state's gradient does.
@@ -1745,12 +1781,20 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("@!%p_reset bra L_SLOT_FOUND;".into());
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
             body.push("L_SLOT_FOUND:".into());
+            if entered {
+                emit_entry_block(body, spec, (hv, dk, dv), "%rd_voff_f32");
+            }
             each_slot_element(body, "SLOT_GRAD", &|body| {
                 body.push("and.pred %p_in, %p_in, %p_reset;".into());
                 body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
                 body.push("@%p_in ld.global.f32 %f_slot, [%rd_ptr];".into());
                 body.push("@%p_in add.f32 %f_slot, %f_slot, %f_tmp;".into());
                 body.push("@%p_in st.global.f32 [%rd_ptr], %f_slot;".into());
+                if entered {
+                    // The document's entry write's gradient, the memory's it entered.
+                    emit_entry_element(body, (dk, dv));
+                    body.push("@%p_entered st.global.f32 [%rd_ptr], %f_tmp;".into());
+                }
                 body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
             });
             body.push("bar.sync 0;".into());

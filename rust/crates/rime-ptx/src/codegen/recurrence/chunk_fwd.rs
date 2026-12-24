@@ -34,7 +34,8 @@ use crate::codegen::recurrence::chunk_bwd::{
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
     emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_each_element, emit_fork_entry, emit_heads,
-    emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    emit_entry_block, emit_entry_element, emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block,
+    emit_slot_element, head_state,
     leading_operand, pointer, push_chunk_table,
     push_reads, scalar, slot_states, table_tag, token_operand, token_stride, token_vector, value_head_rows,
 };
@@ -1050,13 +1051,18 @@ fn plan_chunk_fwd_h_internal(
         arg_specs.push(g);
     }
     let state = head_state(hv, dk, dv);
-    let ChunkSlots { given, held } = spec.slots;
+    let ChunkSlots { given, held, entries } = spec.slots;
     if req.has_state_in {
         // A forked call's given memories in the entering state's place (`ChunkSlots`).
         params.push(pointer("p_h0"));
         arg_specs.push(if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { state });
     }
     push_chunk_table(spec, &mut params, &mut arg_specs);
+    if entries > 0 {
+        // Each document's entry write, added to the memory it enters (`ChunkSlots::entries`).
+        params.push(pointer("p_entries"));
+        arg_specs.push(slot_states(hv, dk, dv, entries));
+    }
     let mut ret_specs = vec![chunk_states(spec, dv)];
     params.push(pointer("p_h_chunks"));
     if req.delta_rule {
@@ -1170,6 +1176,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     let slot_tables = ("%rd_h0", if held > 0 { "%rd_held" } else { "%rd_h0" });
     if held > 0 {
         emit_load_global_ptr(&mut body, "%rd_held", "p_held");
+    }
+    let entered = spec.slots.entries > 0;
+    if entered {
+        emit_load_global_ptr(&mut body, "%rd_entries", "p_entries");
     }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
@@ -1321,6 +1331,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("@!%p_reset bra L_SLOT_TAKEN;".into());
                 emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff4");
                 body.push("L_SLOT_TAKEN:".into());
+                if entered {
+                    // The document's entry write, added to the memory it enters.
+                    emit_entry_block(body, spec, (hv, dk, dv), "%rd_voff4");
+                }
             } else {
                 emit_chunk_reset(body, spec, "%r_kidx");
                 body.push("@!%p_reset bra L_CHUNK_KEPT;".into());
@@ -1332,6 +1346,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     body.push("and.pred %p_in, %p_in, %p_reset;".into());
                     emit_slot_element(body, dv);
                     body.push("@%p_in ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                }
+                if entered {
+                    emit_entry_element(body, (dk, dv));
+                    body.push("@%p_entered ld.global.f32 %f_slot, [%rd_ptr];".into());
+                    body.push("@%p_entered add.f32 %f_tmp, %f_tmp, %f_slot;".into());
                 }
                 body.push("shl.b32 %r_soff, %r_i, 2;".into());
                 body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
@@ -3325,7 +3344,8 @@ mod tests {
     /// document's, within the bf16 rounding the launches' tensor cores read. Then the documents forked
     /// (`ChunkSlots`, two given memories and two held, each row's own forks): each enters the slot its first chunk
     /// names (a given memory, an earlier document's final, or zero) and a storing one leaves its final in its held
-    /// slot, the held slots the walk's result over a sentinel.
+    /// slot, the held slots the walk's result over a sentinel; then each document also adding its entry write to the
+    /// memory it enters (`ChunkSlots::entries`, its first chunk's third forks word).
     #[test]
     fn a_packed_rows_documents_each_walk_their_own_chunks() {
         let (heads, t, dk, dv) = (ROWS, 150usize, 32usize, 48usize);
@@ -3407,8 +3427,19 @@ mod tests {
             let given_states: Vec<f32> = (0..BATCH * given * HEADS * dk * dv).map(|_| (draw() - 0.5) as f32).collect();
             let slot_at =
                 |b: usize, slot: usize, slots: usize, head: usize| ((b * slots + slot) * HEADS + head) * dk * dv;
-            for forked in [false, true] {
-                let layout = if forked { "forked" } else { "packed" };
+            // Each row's documents' entry writes, a document each chunk entering a slot, in turn.
+            let documents = 3usize;
+            let entries: Vec<f32> = (0..BATCH * documents * HEADS * dk * dv).map(|_| (draw() - 0.5) as f32).collect();
+            let document_of = |b: usize, chunk: usize| -> i32 {
+                let entered = row_forks[b][..=chunk].iter().filter(|&&(load, _)| load >= 0).count();
+                if row_forks[b][chunk].0 >= 0 { entered as i32 - 1 } else { -1 }
+            };
+            for (forked, entered) in [(false, false), (true, false), (true, true)] {
+                let layout = match (forked, entered) {
+                    (false, _) => "packed",
+                    (true, false) => "forked",
+                    (true, true) => "forked with entries",
+                };
                 // Float64 of each document alone over the launch's own `W` and `U`.
                 let mut want_hc = vec![0.0f64; heads * table_chunks * dk * dv];
                 let (mut want_vn, mut want_hf) = (vec![0.0f64; heads * t * dv], vec![0.0f64; heads * dk * dv]);
@@ -3428,6 +3459,10 @@ mod tests {
                                     .collect(),
                                 _ => want_held[slot_at(b, load - 1 - given, held, head)..][..dk * dv].to_vec(),
                             };
+                            if entered {
+                                let at = slot_at(b, document_of(b, chunk) as usize, documents, head);
+                                hs.iter_mut().zip(&entries[at..at + dk * dv]).for_each(|(x, &e)| *x += f64::from(e));
+                            }
                         } else if !forked && reset {
                             hs.iter_mut().for_each(|x| *x = 0.0);
                         }
@@ -3463,7 +3498,8 @@ mod tests {
                 }
                 let mut spec = tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32));
                 if forked {
-                    spec.slots = ChunkSlots { given: given as u32, held: held as u32 };
+                    spec.slots = ChunkSlots { entries: if entered { documents as u32 } else { 0 },
+                                              ..ChunkSlots::of(given as u32, held as u32) };
                 }
                 let kernel = emit_recurrence_chunk_fwd_h_ptx(spec).unwrap_or_else(|e| panic!("{sm:?} states: {e:?}"));
                 let mut names =
@@ -3480,14 +3516,22 @@ mod tests {
                     f32_bytes(&vec![SENTINEL; heads * dk * dv]),
                 ];
                 if forked {
-                    let forks: Vec<u8> = row_forks
-                        .iter()
-                        .flatten()
-                        .flat_map(|&(load, store)| [load, store])
-                        .flat_map(i32::to_le_bytes)
-                        .collect();
+                    let mut forks = Vec::new();
+                    for (b, row) in row_forks.iter().enumerate() {
+                        for (chunk, &(load, store)) in row.iter().enumerate() {
+                            forks.extend([load, store]);
+                            if entered {
+                                forks.push(document_of(b, chunk));
+                            }
+                        }
+                    }
+                    let forks: Vec<u8> = forks.into_iter().flat_map(i32::to_le_bytes).collect();
                     names.extend(["p_forks", "p_held"]);
                     buffers.extend([forks, f32_bytes(&vec![SENTINEL; BATCH * held * HEADS * dk * dv])]);
+                    if entered {
+                        names.push("p_entries");
+                        buffers.push(f32_bytes(&entries));
+                    }
                 }
                 let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else {
                     panic!("a head's value blocks")
