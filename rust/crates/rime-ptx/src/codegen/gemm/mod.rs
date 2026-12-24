@@ -3809,7 +3809,11 @@ mod tests {
             };
             assert_eq!(kernel(plan65), kernel(plan64));
             assert!(plan64.uses_tma && !plan65.uses_tma);
-            let k65 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm, req: req65, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let spec65 = Stage4GemmSpec { target_sm: sm, req: req65, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+            let p65 = plan_stage4_gemm_with_facts(spec65, f_sm).unwrap().launch_plan.unwrap();
+            let cta65 = if p65.uses_cta_group_2 { 2 } else { 1 };
+            let g65 = [32u32.div_ceil(p65.tile_n) * cta65, 32u32.div_ceil(p65.tile_m), 1];
+            let k65 = emit_stage4_gemm_ptx(spec65).unwrap();
             assert!(!k65.uses_tma);
             validate_stage4_launch_against_abi(
                 &k65.formal_abi,
@@ -3824,7 +3828,7 @@ mod tests {
                 sm,
                 &[buf2(Bt::Bf16, 32, 65), buf2(Bt::Bf16, 32, 65)],
                 &[buf2(Bt::F32, 32, 32)],
-                [1, 1, 1],
+                g65,
                 k65.formal_abi.required_block,
                 k65.formal_abi.required_cluster,
                 k65.smem_bytes,
@@ -3839,7 +3843,7 @@ mod tests {
                 .collect();
             let r65 = run_ptx_grid(
                 &k65.ptx_text,
-                [1, 1],
+                [g65[0], g65[1]],
                 k65.threads_per_block,
                 k65.smem_bytes,
                 &[
@@ -3922,15 +3926,17 @@ mod tests {
         };
         let s120_plan = derive_gemm_plan(s120_req, s120_facts).unwrap();
         assert_eq!((s120_plan.tile_m, s120_plan.tile_n, s120_plan.tile_k), (64, 64, 128));
-        let s120_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
-        assert_eq!(s120_k.smem_bytes, s120_plan.smem_bytes);
-        let (sbox_m, sbox_n) = derive_gemm_tma_box_mn(s120_plan, s120_req.epilogue);
+        let s120_spec = Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let s120_emitted = plan_stage4_gemm_with_facts(s120_spec, s120_facts).unwrap().launch_plan.unwrap();
+        let s120_k = emit_stage4_gemm_ptx(s120_spec).unwrap();
+        assert_eq!(s120_k.smem_bytes, s120_emitted.smem_bytes);
+        let (sbox_m, sbox_n) = derive_gemm_tma_box_mn(s120_emitted, s120_req.epilogue);
         let stma_a = derive_tma_2d_descriptor(
-            512, 256, true, sbox_m, s120_plan.tile_k, MmaDType::F8E4M3, TargetSm::Sm120a, s120_plan.swizzle,
+            512, 256, true, sbox_m, s120_emitted.tile_k, MmaDType::F8E4M3, TargetSm::Sm120a, s120_emitted.swizzle,
         )
         .unwrap();
         let stma_b = derive_tma_2d_descriptor(
-            256, 256, true, sbox_n, s120_plan.tile_k, MmaDType::F8E4M3, TargetSm::Sm120a, s120_plan.swizzle,
+            256, 256, true, sbox_n, s120_emitted.tile_k, MmaDType::F8E4M3, TargetSm::Sm120a, s120_emitted.swizzle,
         )
         .unwrap();
         validate_stage4_launch_against_abi(
@@ -3953,7 +3959,7 @@ mod tests {
                 buf2(Bt::F32, 2, 256),
             ],
             &[buf2(Bt::Bf16, 512, 256)],
-            [s120_plan.active_ctas, 1, 1],
+            [s120_emitted.active_ctas, 1, 1],
             s120_k.formal_abi.required_block,
             s120_k.formal_abi.required_cluster,
             s120_k.smem_bytes,
@@ -3972,8 +3978,10 @@ mod tests {
         };
         let mx_plan = derive_gemm_plan(mx_req, b200).unwrap();
         assert_eq!((mx_plan.tile_m, mx_plan.tile_n, mx_plan.tmem_turns, mx_plan.tmem_columns), (128, 128, 2, 512));
-        let mx_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: mx_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
-        assert_eq!(mx_k.tmem_columns, mx_plan.tmem_columns);
+        let mx_spec = Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: mx_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let mx_emitted = plan_stage4_gemm_with_facts(mx_spec, b200).unwrap();
+        let mx_k = emit_stage4_gemm_ptx(mx_spec).unwrap();
+        assert_eq!(mx_k.tmem_columns, mx_emitted.tmem_columns);
 
         let hg_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
@@ -4187,17 +4195,22 @@ mod tests {
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
             let planned = plan_stage4_gemm_with_facts(spec, b200).unwrap();
             let p_launch = planned.launch_plan.unwrap();
-            let p_grid = [(n as u32).div_ceil(p_launch.tile_n), (m as u32).div_ceil(p_launch.tile_m), 1];
+            let cta_grp = if p_launch.uses_cta_group_2 { 2 } else { 1 };
+            let p_grid = [
+                (n as u32).div_ceil(p_launch.tile_n) * cta_grp,
+                (m as u32).div_ceil(p_launch.tile_m),
+                1,
+            ];
             let kern = emit_stage4_gemm_ptx(spec)
             .unwrap();
             assert!(!kern.uses_tma);
             assert_eq!(kern.tmem_columns, planned.tmem_columns);
             let exp_kind = if matches!(dt, MmaDType::NvFp4) {
-                "tcgen05.mma.cta_group::1.kind::mxf4nvf4"
+                format!("tcgen05.mma.cta_group::{cta_grp}.kind::mxf4nvf4")
             } else {
-                "tcgen05.mma.cta_group::1.kind::mxf4.block_scale"
+                format!("tcgen05.mma.cta_group::{cta_grp}.kind::mxf4.block_scale")
             };
-            assert!(kern.ptx_text.contains(exp_kind));
+            assert!(kern.ptx_text.contains(&exp_kind));
             assert!(!kern.ptx_text.contains("mma.sync."));
 
             let bindings = [
