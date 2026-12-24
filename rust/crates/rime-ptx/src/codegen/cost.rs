@@ -404,6 +404,9 @@ fn dense_gemm_cache_key(
     }
 }
 
+type GemmCandidate = (GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>);
+type ScoredGemmCandidate = (f64, bool, GemmCandidate);
+
 struct RankedGemmCandidates {
     own_err: Option<GemmPlanError>,
     /// Index of the planner's own tile inside `candidates` when `derive_gemm_plan_for_layout`
@@ -411,7 +414,7 @@ struct RankedGemmCandidates {
     own_index: Option<usize>,
     /// Legal `(asked, plan, swz)` entries sorted stably by CM02 rank key, with `own` inserted
     /// first so ties keep the planner's default tile.
-    candidates: Vec<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>)>,
+    candidates: Vec<GemmCandidate>,
 }
 
 fn dense_gemm_rank_cache() -> &'static Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmCandidates>>>
@@ -427,8 +430,7 @@ fn rank_dense_gemm_candidates(
     b_layout: (bool, u8),
     reads: GemmReads,
 ) -> Result<RankedGemmCandidates, GemmPlanError> {
-    let mut scored: Vec<(f64, bool, (GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>))> =
-        Vec::new();
+    let mut scored: Vec<ScoredGemmCandidate> = Vec::new();
     let own_err = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, swz)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
@@ -545,7 +547,7 @@ pub fn cheapest_gemm_request_for_layout(
     let cached = {
         let guard = dense_gemm_rank_cache()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&cache_key).cloned()
     };
     let ranked = match cached {
@@ -554,7 +556,7 @@ pub fn cheapest_gemm_request_for_layout(
             let computed = Arc::new(rank_dense_gemm_candidates(req, facts, b_layout, reads)?);
             let mut guard = dense_gemm_rank_cache()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.len() >= 4096 {
                 guard.clear();
             }
