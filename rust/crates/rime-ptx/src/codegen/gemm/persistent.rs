@@ -1704,7 +1704,6 @@ fn build_stage4_mma_sync(
                             emit_read_fragment(
                                 body, read, tile, req.dtype, Fragment::A, (sbase, "%r_fr_first"), ks * mk,
                                 ("%r_K", "%r_kcoord"), a_row_src, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
-                                &format!("A{ks}_{mi}"),
                             );
                         } else {
                             let a_in_atom = mi * 16 * atom_bytes + sub_off;
@@ -1758,7 +1757,7 @@ fn build_stage4_mma_sync(
                                 body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
                                 emit_read_fragment(
                                     body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
-                                    ("%r_K", "%r_kcoord"), b_row_src, &["%r_fb0", "%r_fb1"], &format!("B{ks}_{mi}_{ni}"),
+                                    ("%r_K", "%r_kcoord"), b_row_src, &["%r_fb0", "%r_fb1"],
                                 );
                             } else {
                                 let b_in_atom = ni * 8 * atom_bytes + sub_off;

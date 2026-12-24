@@ -1073,7 +1073,6 @@ pub(crate) fn emit_read_fragment(
     (k, k0): (&str, &str),
     row_src: TileRowSource<'_>,
     regs: &[&str],
-    tag: &str,
 ) {
     let per_reg = 4 / element_bytes(placed);
     let half = 4 * per_reg;
