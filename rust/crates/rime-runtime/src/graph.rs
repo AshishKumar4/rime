@@ -274,9 +274,6 @@ pub(crate) struct Executable {
     launchable: sys::CUgraphExec,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
-    /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after it as
-    /// what NCCL keeps for them may be theirs.
-    captured: Vec<Captured>,
     /// Those its collectives are run with. NCCL waits for the graph to be gone before it destroys one.
     communicators: Vec<Communicator>,
 }
@@ -299,7 +296,6 @@ impl Executable {
             graph,
             launchable: null_mut(),
             functions: Vec::new(),
-            captured: Vec::new(),
             communicators: Vec::new(),
         })
     }
@@ -329,7 +325,8 @@ impl Drop for Executable {
 pub(crate) struct Run {
     executables: Vec<Executable>,
     pieces: Vec<Piece>,
-    /// The graphs NCCL made of its collectives that its own hold copies of, gone after them.
+    /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after them as
+    /// what NCCL keeps for them may be theirs.
     captured: Vec<Captured>,
 }
 
