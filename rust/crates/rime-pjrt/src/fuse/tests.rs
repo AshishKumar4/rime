@@ -105,7 +105,7 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         (*param, argument)
     }).collect();
     let (grid, block, cluster) = (certified.grid(), abi.required_block, abi.required_cluster);
-    let shape = numbers::Shape { grid, block, cluster, shared_bytes: abi.smem_bytes };
+    let shape = numbers::Shape { grid, block, cluster, shared_bytes: abi.smem_bytes, turns: code.turns };
     let buffers = tensors.iter().map(|tensor| memory[*tensor].clone()).collect();
     let after = numbers::run(&body, shared, shape, &arguments, buffers);
     let after = after.unwrap_or_else(|why| refused(&code.symbol, why));

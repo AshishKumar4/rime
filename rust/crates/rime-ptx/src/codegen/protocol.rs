@@ -88,10 +88,13 @@ pub struct Audited {
 }
 
 /// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step.
+/// The audit of `kernel` under `abi` on `facts`, whose threads take at most `turns` turns around loops that walk none of
+/// its launches' memory (`GeneratedKernel::turns`).
 pub fn audit_protocol(
     kernel: &PtxKernel,
     abi: &FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    turns: u64,
 ) -> Result<Audited, String> {
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
@@ -99,6 +102,7 @@ pub fn audit_protocol(
         kernel,
         abi,
         facts,
+        turns,
         free: free_dims(abi),
         steals_tiles: stmts.iter().any(|stmt| {
             matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
@@ -568,6 +572,7 @@ fn build_launch(
     rets: &[BufferContract],
     certified: &CertifiedLaunch,
     integers: Option<Integers>,
+    turns: u64,
 ) -> Result<Launch, String> {
     let grid = certified.grid();
     let scratch_base = args.len() + rets.len();
@@ -658,6 +663,7 @@ fn build_launch(
         in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
         track_scratch_races: false,
         pending_tiles: Vec::new(),
+        turns,
     })
 }
 
@@ -844,7 +850,7 @@ pub fn verify_launch_scratch_coverage(
     let certified = abi
         .eval_launch(target_sm, args, rets, free_scalars, None)
         .map_err(|e| format!("concrete scratch launch certification failed: {e}"))?;
-    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None)?;
+    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None, 0)?;
     let grid = launch.grid;
     let cluster = launch.cluster;
     let total_clusters = u64::from(grid[0] / cluster[0])
@@ -1093,6 +1099,8 @@ struct Audit<'a> {
     kernel: &'a PtxKernel,
     abi: &'a FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    /// `GeneratedKernel::turns` of the kernel.
+    turns: u64,
     program: &'a Program<'a>,
     free: Vec<FreeDim>,
     steals_tiles: bool,
@@ -1651,6 +1659,7 @@ impl Audit<'_> {
             rets,
             &certified,
             Some(integers),
+            self.turns,
         )?;
         let grid = launch.grid;
         let cluster = launch.cluster;
@@ -1837,7 +1846,7 @@ mod tests {
         let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
         edit(&mut stmts);
         kernel.body = stmts.into();
-        audit_protocol(&kernel, &generated.formal_abi, facts(target)).map(|audited| audited.defects)
+        audit_protocol(&kernel, &generated.formal_abi, facts(target), generated.turns).map(|audited| audited.defects)
     }
 
     fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
@@ -2295,7 +2304,7 @@ mod tests {
             reg_decls: Vec::new(),
             body: vec![body].into(),
         };
-        audit_protocol(&kernel, abi, facts(target))
+        audit_protocol(&kernel, abi, facts(target), 0)
     }
 
     fn row_of_floats(ctas: u32) -> FormalKernelAbi {
@@ -2379,7 +2388,7 @@ mod tests {
     fn a_tensor_map_that_interleaves_32_bytes_needs_a_multiple_of_them() {
         let GeneratedKernel { module, mut formal_abi, .. } = gemm_of(TargetSm::Sm100a, 1, 16, SwizzleMode::B32);
         let starts = |abi: &FormalKernelAbi| {
-            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a)).expect("a synchronized kernel").starts.args
+            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a), 0).expect("a synchronized kernel").starts.args
         };
         assert_eq!(starts(&formal_abi), [16, 16]);
         formal_abi.tma_expectations.iter_mut().for_each(|map| map.interleave = TmaInterleave::B32);
@@ -4362,7 +4371,7 @@ mod tests {
                 change(&mut stmts, &mut abi);
             }
             kernel.body = stmts.into();
-            let audited = audit_protocol(&kernel, &abi, facts(target)).expect("a synchronized kernel");
+            let audited = audit_protocol(&kernel, &abi, facts(target), generated.turns).expect("a synchronized kernel");
             audited.defects.into_iter().map(|defect| defect.rule).collect()
         };
         let before = rules(false);

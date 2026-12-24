@@ -62,9 +62,6 @@ const GROUP_WARPS: usize = 4;
 const TMEM_COLUMNS: u32 = 512;
 /// `clusterlaunchcontrol.try_cancel` writes one 16-byte response.
 const CLC_RESPONSE_BYTES: u32 = 16;
-/// Steps after which one warp counts as looping forever: far above any audited launch, whose
-/// extents are a few tiles, and only there so that a kernel that never exits is reported.
-const RUNAWAY_STEPS: u64 = 1 << 24;
 
 /// Buffers live at `(index + 1) << BUFFER_SHIFT`, so an address names its buffer.
 const BUFFER_SHIFT: u32 = 40;
@@ -1106,9 +1103,21 @@ pub(crate) struct Launch {
     pub(crate) track_scratch_races: bool,
     /// Tiles `clusterlaunchcontrol` still hands out, in order, before it reports none left.
     pub(crate) pending_tiles: Vec<[u32; 3]>,
+    /// The most turns a thread takes around loops that walk none of the launch's memory (`GeneratedKernel::turns`).
+    pub(crate) turns: u64,
 }
 
 impl Launch {
+    /// Steps after which one warp of the launch counts as looping forever, so that a kernel that never exits is
+    /// reported: as many as its program has statements, once more than the words of memory the launch holds and the
+    /// turns its kernel states (`turns`). A loop that ends walks what the launch holds, a word of it a turn or more, or
+    /// is one of those its kernel counts; one that does neither never ends.
+    pub(crate) fn runaway_steps(&self, statements: usize) -> u64 {
+        let buffers = self.buffers.iter().map(|buffer| buffer.bytes.div_ceil(4)).fold(0u64, u64::saturating_add);
+        let words = buffers.saturating_add(u64::from(self.smem_bytes.div_ceil(4)));
+        (statements as u64).saturating_mul(words.saturating_add(self.turns).saturating_add(1))
+    }
+
     /// What `ld.param` reads of parameter `index`.
     fn param(&self, index: usize) -> Option<u64> {
         match self.params.get(index)?.1 {
@@ -1953,6 +1962,8 @@ struct Places {
 pub(crate) struct Machine<'a> {
     program: &'a Program<'a>,
     launch: &'a Launch,
+    /// Steps after which a warp counts as looping forever (`Launch::runaway_steps`).
+    runaway: u64,
     /// The launch's place in `coverage`.
     index: usize,
     coverage: &'a mut Coverage,
@@ -2076,6 +2087,7 @@ impl<'a> Machine<'a> {
         let mut machine = Machine {
             program,
             launch,
+            runaway: launch.runaway_steps(program.ops.len()),
             index: lead.index,
             coverage,
             followers: Followers::new(lead, (others, watch), ctas.len() * warps, program.n_regs),
@@ -2286,9 +2298,10 @@ impl<'a> Machine<'a> {
         let mut moved = false;
         loop {
             self.note_visit(w, mask, pc);
+            let runaway = self.runaway;
             let warp = &mut self.ctas[c].warps[w];
             warp.steps += 1;
-            if warp.steps > RUNAWAY_STEPS {
+            if warp.steps > runaway {
                 return Err(self.fault(c, w, mask, pc, "the warp never exits"));
             }
             let Some(op) = program.ops.get(pc) else {
