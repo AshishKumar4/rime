@@ -2802,6 +2802,7 @@ mod tests {
             in_bounds: true,
             track_scratch_races: false,
             pending_tiles: Vec::new(),
+            turns: 0,
         };
         let target = ScratchTarget {
             scratch: 0,

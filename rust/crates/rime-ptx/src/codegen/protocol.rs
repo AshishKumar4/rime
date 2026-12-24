@@ -89,10 +89,13 @@ pub struct Audited {
 }
 
 /// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step.
+/// The audit of `kernel` under `abi` on `facts`, whose threads take at most `turns` turns around loops that walk none of
+/// its launches' memory (`GeneratedKernel::turns`).
 pub fn audit_protocol(
     kernel: &PtxKernel,
     abi: &FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    turns: u64,
 ) -> Result<Audited, String> {
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
@@ -100,6 +103,7 @@ pub fn audit_protocol(
         kernel,
         abi,
         facts,
+        turns,
         free: free_dims(abi),
         steals_tiles: stmts.iter().any(|stmt| {
             matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
@@ -594,6 +598,7 @@ fn build_launch(
     rets: &[BufferContract],
     certified: &CertifiedLaunch,
     integers: Option<Integers>,
+    turns: u64,
 ) -> Result<Launch, String> {
     let grid = certified.grid();
     let scratch_base = args.len() + rets.len();
@@ -691,6 +696,7 @@ fn build_launch(
         in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
         track_scratch_races: false,
         pending_tiles: Vec::new(),
+        turns,
     })
 }
 
@@ -856,11 +862,12 @@ fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -
         .collect()
 }
 
-/// The work a launch of `kernel` on operands `args` and results `rets` does: nvgpu-lean's `NV.Bounds.Work` of it
+/// The work a launch of `kernel` (whose threads take at most `turns` turns around loops that walk no memory,
+/// `GeneratedKernel::turns`) on operands `args` and results `rets` does: nvgpu-lean's `NV.Bounds.Work` of it
 /// (`EmittedWork`), its clusters run one after another, its integer operands holding what the audit's ordinary
 /// launches hold (offsets that split the longest extent evenly), `free_scalars` what the ABI leaves to the caller.
 pub fn emitted_work(
-    kernel: &PtxKernel,
+    (kernel, turns): (&PtxKernel, u64),
     abi: &FormalKernelAbi,
     target_sm: TargetSm,
     (args, rets): (&[BufferContract], &[BufferContract]),
@@ -870,7 +877,8 @@ pub fn emitted_work(
     let certified =
         abi.eval_launch(target_sm, args, rets, free_scalars, None).map_err(|e| format!("the launch: {e}"))?;
     let most = args.iter().flat_map(|arg| arg.dims.into_iter().take(arg.rank.into())).max().unwrap_or(0);
-    let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, Some(Integers::Split { end: most }))?;
+    let integers = Some(Integers::Split { end: most });
+    let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, integers, turns)?;
     let mut maps = BTreeMap::new();
     for (param, binding) in certified.bindings().iter().enumerate() {
         let (buffer, spec) = match *binding {
@@ -928,7 +936,7 @@ pub fn verify_launch_scratch_coverage(
     let certified = abi
         .eval_launch(target_sm, args, rets, free_scalars, None)
         .map_err(|e| format!("concrete scratch launch certification failed: {e}"))?;
-    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None)?;
+    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None, 0)?;
     let grid = launch.grid;
     let cluster = launch.cluster;
     let total_clusters = u64::from(grid[0] / cluster[0])
@@ -1177,6 +1185,8 @@ struct Audit<'a> {
     kernel: &'a PtxKernel,
     abi: &'a FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    /// `GeneratedKernel::turns` of the kernel.
+    turns: u64,
     program: &'a Program<'a>,
     free: Vec<FreeDim>,
     steals_tiles: bool,
@@ -1735,6 +1745,7 @@ impl Audit<'_> {
             rets,
             &certified,
             Some(integers),
+            self.turns,
         )?;
         let grid = launch.grid;
         let cluster = launch.cluster;
@@ -1921,7 +1932,7 @@ mod tests {
         let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
         edit(&mut stmts);
         kernel.body = stmts.into();
-        audit_protocol(&kernel, &generated.formal_abi, facts(target)).map(|audited| audited.defects)
+        audit_protocol(&kernel, &generated.formal_abi, facts(target), generated.turns).map(|audited| audited.defects)
     }
 
     fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
@@ -2126,7 +2137,7 @@ mod tests {
             let rets = [contract(BufferDType::F32, &[heads, seq, dim]), stats, stats];
             let scale = [KernelParamBinding::ScalarF32Bits(1f32.to_bits())];
             let kernel = &generated.module.kernels[0];
-            let work = emitted_work(kernel, &generated.formal_abi, target_sm, (&args, &rets), &scale)
+            let work = emitted_work((kernel, generated.turns), &generated.formal_abi, target_sm, (&args, &rets), &scale)
                 .unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
             let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
             // Blackwell multiplies `P` by `V` a whole `tcgen05` step of 16 keys at a time.
@@ -2173,7 +2184,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let work = emitted_work(&generated.module.kernels[0], abi, target, (&args, &rets), &scalars)
+            let work = emitted_work((&generated.module.kernels[0], generated.turns), abi, target, (&args, &rets), &scalars)
                 .unwrap_or_else(|e| panic!("{target:?} x{cluster}: {e}"));
             let bytes = |contract: &BufferContract| contract.checked_byte_len().unwrap();
             assert_eq!(work.read_bytes, args.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
@@ -2232,7 +2243,7 @@ mod tests {
             body: vec![body].into(),
         };
         let floats = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [u64::from(128 * per * ctas), 0, 0, 0, 0] };
-        emitted_work(&kernel, &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[]).expect("a launch")
+        emitted_work((&kernel, 0), &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[]).expect("a launch")
     }
 
     /// A warp holds a plain load in flight until it reads what the load brings: loads issued before any of their
@@ -2584,7 +2595,7 @@ mod tests {
             reg_decls: Vec::new(),
             body: vec![body].into(),
         };
-        audit_protocol(&kernel, abi, facts(target))
+        audit_protocol(&kernel, abi, facts(target), 0)
     }
 
     fn row_of_floats(ctas: u32) -> FormalKernelAbi {
@@ -2719,7 +2730,7 @@ mod tests {
     fn a_tensor_map_that_interleaves_32_bytes_needs_a_multiple_of_them() {
         let GeneratedKernel { module, mut formal_abi, .. } = gemm_of(TargetSm::Sm100a, 1, 16, SwizzleMode::B32);
         let starts = |abi: &FormalKernelAbi| {
-            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a)).expect("a synchronized kernel").starts.args
+            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a), 0).expect("a synchronized kernel").starts.args
         };
         assert_eq!(starts(&formal_abi), [16, 16]);
         formal_abi.tma_expectations.iter_mut().for_each(|map| map.interleave = TmaInterleave::B32);
@@ -4702,7 +4713,7 @@ mod tests {
                 change(&mut stmts, &mut abi);
             }
             kernel.body = stmts.into();
-            let audited = audit_protocol(&kernel, &abi, facts(target)).expect("a synchronized kernel");
+            let audited = audit_protocol(&kernel, &abi, facts(target), generated.turns).expect("a synchronized kernel");
             audited.defects.into_iter().map(|defect| defect.rule).collect()
         };
         let before = rules(false);
