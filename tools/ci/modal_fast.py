@@ -182,8 +182,9 @@ def _run_step(name: str, cmd: list[str], cwd: Path, env: dict[str, str]) -> dict
     }
 
 
-def _checkout_and_toolchain(sha: str, repo_url: str, env: dict[str, str], prefix: str) -> Path:
-    work = Path(f"/tmp/{prefix}-{sha[:12]}")
+def _checkout_and_toolchain(sha: str, repo_url: str, env: dict[str, str]) -> Path:
+    # Fixed checkout path keeps rustc StableCrateId identical across SHAs sharing CARGO_TARGET_DIR.
+    work = Path("/tmp/rime-src")
     subprocess.run(["rm", "-rf", str(work)], check=True)
     work.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(work)], check=True)
@@ -217,8 +218,8 @@ def run_fast_tests(
 ) -> dict:
     """Checkout `sha` and execute Rime's `linux-x86_64, tests` job on Modal CPU."""
     t_all = time.monotonic()
-    env = _setup_container_env("fast-target")
-    work = _checkout_and_toolchain(sha, repo_url, env, "rime-tests")
+    env = _setup_container_env("fast-target-v2")
+    work = _checkout_and_toolchain(sha, repo_url, env)
 
     steps: list[dict] = []
     manifest = str(work / "rust/Cargo.toml")
@@ -302,8 +303,8 @@ def run_fast_tests(
 def run_fast_packages(sha: str, repo_url: str, skip_packaging_tests: bool = False) -> dict:
     """Checkout `sha` and execute Rime's `linux-x86_64, packages` job on Modal CPU."""
     t_all = time.monotonic()
-    env = _setup_container_env("pkg-target")
-    work = _checkout_and_toolchain(sha, repo_url, env, "rime-pkg")
+    env = _setup_container_env("pkg-target-v2")
+    work = _checkout_and_toolchain(sha, repo_url, env)
 
     steps: list[dict] = []
     if not skip_packaging_tests:
