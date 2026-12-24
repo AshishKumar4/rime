@@ -602,7 +602,11 @@ impl WalkBody<'_> {
             body.push(format!("add.u32 %r_o, %r_tid, {};", r * threads));
             body.push(format!("mov.f32 %f_sum, {ZERO};"));
             body.push("mov.u32 %r_s, 0;".into());
-            body.push(format!("L_P{r}:"));
+            // One block a row reads its one partial straight, no back edge that no launch takes.
+            let looped = self.layout.blocks > 1;
+            if looped {
+                body.push(format!("L_P{r}:"));
+            }
             // Block `%r_s`'s program `(b spans + span) blocks + s`, its turn's row `r`.
             body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.layout.spans));
             body.push("cvt.u64.u32 %rd_k, %r_span;".into());
@@ -618,9 +622,11 @@ impl WalkBody<'_> {
             body.push(format!("add.u64 %rd_sp, {}, %rd_el;", Scratch::Partials.register()));
             body.push("ld.global.f32 %f_v, [%rd_sp];".into());
             body.push("add.f32 %f_sum, %f_sum, %f_v;".into());
-            body.push("add.u32 %r_s, %r_s, 1;".into());
-            body.push(format!("setp.lt.u32 %p_more, %r_s, {};", self.layout.blocks));
-            body.push(format!("@%p_more bra L_P{r};"));
+            if looped {
+                body.push("add.u32 %r_s, %r_s, 1;".into());
+                body.push(format!("setp.lt.u32 %p_more, %r_s, {};", self.layout.blocks));
+                body.push(format!("@%p_more bra L_P{r};"));
+            }
             // Its token `t0 + k turn + o / 2N` and its value `o % 2N`, B's or C's.
             body.push(format!("div.u32 %r_i, %r_o, {};", 2 * states));
             body.push(format!("rem.u32 %r_x, %r_o, {};", 2 * states));

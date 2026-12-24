@@ -1077,9 +1077,15 @@ impl WalkBody<'_> {
         body.push(format!("mad.lo.u32 %r_tk, %r_k, {}, %r_t0;", self.layout.turn));
     }
 
-    /// A forward loop over the span's turns, `%r_k` from zero, around `inner`.
+    /// A forward loop over the span's turns, `%r_k` from zero, around `inner`; a span of one turn runs it once,
+    /// straight, no back edge that no launch takes.
     fn emit_turns(&self, body: &mut Vec<String>, tag: &str, inner: impl Fn(&mut Vec<String>)) {
         body.push("mov.u32 %r_k, 0;".into());
+        if self.layout.turns == 1 {
+            self.emit_turn_start(body);
+            inner(body);
+            return;
+        }
         body.push(format!("L_{tag}:"));
         self.emit_turn_start(body);
         inner(body);
@@ -1088,9 +1094,15 @@ impl WalkBody<'_> {
         body.push(format!("@%p_more bra L_{tag};"));
     }
 
-    /// A reverse loop over the span's turns, `%r_k` from the last, around `inner`.
+    /// A reverse loop over the span's turns, `%r_k` from the last, around `inner`; a span of one turn runs it
+    /// once, straight.
     fn emit_turns_back(&self, body: &mut Vec<String>, tag: &str, inner: impl Fn(&mut Vec<String>)) {
         body.push(format!("mov.u32 %r_k, {};", self.layout.turns - 1));
+        if self.layout.turns == 1 {
+            self.emit_turn_start(body);
+            inner(body);
+            return;
+        }
         body.push(format!("L_{tag}:"));
         self.emit_turn_start(body);
         inner(body);
