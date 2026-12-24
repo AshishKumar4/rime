@@ -2862,6 +2862,40 @@ mod tests {
     }
 
     #[test]
+    fn scratch_tgmm_split_census() {
+        let base = base_stage4_req();
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut lines = Vec::new();
+        for (tokens, n, k, groups) in [
+            (262144u32, 2048u32, 512u32, 32u32), (262144, 512, 2048, 32), (262144, 1024, 1024, 32),
+            (262144, 2048, 1024, 32), (262144, 1024, 2048, 32), (65536, 2048, 512, 32), (32768, 2048, 512, 32),
+            (262144, 256, 256, 32), (262144, 2048, 512, 8), (262144, 4096, 1536, 32), (32768, 4096, 1536, 32),
+        ] {
+            for out in [GemmOutputDType::F32, GemmOutputDType::Bf16] {
+                let req = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm,
+                    output_dtype: out,
+                    m: tokens,
+                    n,
+                    k,
+                    groups,
+                    uses_pdl: false,
+                    ..base
+                };
+                match derive_gemm_plan(req, facts) {
+                    Ok(plan) => lines.push(format!(
+                        "T{tokens} N{n} K{k} G{groups} {out:?}: {}x{}x{} cg2={} splits={} ctas={} tiles={}",
+                        plan.tile_m, plan.tile_n, plan.tile_k, plan.uses_cta_group_2, plan.splits, plan.active_ctas,
+                        n.div_ceil(plan.tile_m) * k.div_ceil(plan.tile_n) * groups
+                    )),
+                    Err(e) => lines.push(format!("T{tokens} N{n} K{k} G{groups} {out:?}: {e:?}")),
+                }
+            }
+        }
+        panic!("DIAG {}", lines.join(" | "));
+    }
+
+    #[test]
     fn scratch_grouped_multi_tile_diag() {
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
         let base = base_stage4_req();
