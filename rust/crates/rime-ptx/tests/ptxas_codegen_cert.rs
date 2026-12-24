@@ -34,8 +34,8 @@ use rime_ptx::codegen::loops::{
 };
 use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
 use rime_ptx::codegen::recurrence::chunk_fwd::{
-    emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx, emit_recurrence_chunk_fwd_wu_ptx,
-    emit_recurrence_chunk_wu_bwd_ptx,
+    derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
+    emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
 };
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
@@ -3816,9 +3816,16 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_wu_table", emit_recurrence_chunk_fwd_wu_ptx(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
-            ("rec_s4_chunk_wu_bwd_table", emit_recurrence_chunk_wu_bwd_ptx(tabled(ChunkIntra, false))),
         ];
-        for (label, kernel) in table_kernels {
+        // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory: a
+        // target whose CTA holds fewer bytes (sm89's, sm120's) is one its planner refuses, which Dew's selector
+        // reads; every target that holds its layout emits it.
+        let wy_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let wy_fits = derive_chunk_wu_bwd_layout(cbwd_dim, cbwd_base.value_dim)
+            .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes);
+        let wy_kernels = wy_fits
+            .then(|| ("rec_s4_chunk_wu_bwd_table", emit_recurrence_chunk_wu_bwd_ptx(tabled(ChunkIntra, false))));
+        for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
             let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
         }
