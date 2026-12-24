@@ -9,7 +9,8 @@
 #![cfg(not(miri))]
 
 use std::path::Path;
-use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{slice, thread};
 
 use rime_ptx::ptxas::{
     fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
@@ -593,6 +594,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64]),
                 tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -612,6 +614,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(2),
                 Res(0),
                 Res(1),
+                Res(2),
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
@@ -633,6 +636,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             results: vec![
                 tensor(Dtype::F32, &[1, 128, 4, 64]),
+                tensor(Dtype::F32, &[1, 4, 128]),
                 tensor(Dtype::F32, &[1, 4, 128]),
                 tensor(Dtype::F32, &[1, 128, 4, 64]),
                 tensor(Dtype::Bf16, &[1, 128, 4, 64]),
@@ -664,6 +668,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(1),
                 Res(2),
                 Res(3),
+                Res(4),
                 Operand(3),
                 Operand(4),
                 Operand(5),
@@ -682,6 +687,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256, 64]),
@@ -704,7 +710,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }],
             expect_bindings: vec![
                 Operand(0),
@@ -713,6 +719,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(3),
                 Operand(4),
                 Operand(5),
+                Operand(6),
                 Res(0),
                 Res(1),
                 Res(2),
@@ -1623,6 +1630,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![
                 tensor(Dtype::F32, &[8, 256, 64]),
                 tensor(Dtype::F32, &[8, 256]),
+                tensor(Dtype::F32, &[8, 256]),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -1639,6 +1647,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(2),
                 Res(0),
                 Res(1),
+                Res(2),
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
@@ -1653,6 +1662,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
                 tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256]),
                 tensor(Dtype::F32, &[4, 256, 64]),
@@ -1672,7 +1682,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
-                operand_index: 6,
+                operand_index: 7,
             }],
             expect_bindings: vec![
                 Operand(0),
@@ -1681,6 +1691,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(3),
                 Operand(4),
                 Operand(5),
+                Operand(6),
                 Res(0),
                 Res(1),
                 Res(2),
@@ -1701,6 +1712,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![
                 tensor(Dtype::F32, &[4, 256, 64]),
                 tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
             ],
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
@@ -1717,6 +1729,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(2),
                 Res(0),
                 Res(1),
+                Res(2),
                 ScalarU32(256),
                 ScalarU32(256),
                 ScalarF32Bits(attn_scale_log2e),
@@ -2070,27 +2083,28 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
         CertCase {
             // A filter of 48 taps, past a thread's registers, streams (`emit_streamed_backward`): normalized
-            // query and key pieces, fp32 values, packed documents and a valid mask, compensated sums.
+            // query and key pieces, fp32 values, packed documents and a valid mask, compensated sums. Rows of 128
+            // tokens and 256 channels, as its audit runs the walk a token at a time.
             label: "conv1d_bwd_b300_w48_streamed_pieces",
             composite: COMPOSITE_DEPTHWISE_CONV1D_BWD,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[2, 512, 512]),
-                tensor(Dtype::F32, &[512, 48]),
-                tensor(Dtype::Bf16, &[2, 512, 128]),
-                tensor(Dtype::Bf16, &[2, 512, 128]),
-                tensor(Dtype::F32, &[2, 512, 256]),
-                tensor(Dtype::F32, &[512]),
-                tensor(Dtype::Bf16, &[2, 47, 512]),
-                tensor(Dtype::Bf16, &[2, 47, 512]),
-                tensor(Dtype::S32, &[2, 512]),
-                tensor(Dtype::S32, &[2, 512]),
+                tensor(Dtype::Bf16, &[2, 128, 256]),
+                tensor(Dtype::F32, &[256, 48]),
+                tensor(Dtype::Bf16, &[2, 128, 64]),
+                tensor(Dtype::Bf16, &[2, 128, 64]),
+                tensor(Dtype::F32, &[2, 128, 128]),
+                tensor(Dtype::F32, &[256]),
+                tensor(Dtype::Bf16, &[2, 47, 256]),
+                tensor(Dtype::Bf16, &[2, 47, 256]),
+                tensor(Dtype::S32, &[2, 128]),
+                tensor(Dtype::S32, &[2, 128]),
             ],
             results: vec![
-                tensor(Dtype::Bf16, &[2, 512, 512]),
-                tensor(Dtype::F32, &[512, 48]),
-                tensor(Dtype::F32, &[512]),
-                tensor(Dtype::Bf16, &[2, 47, 512]),
+                tensor(Dtype::Bf16, &[2, 128, 256]),
+                tensor(Dtype::F32, &[256, 48]),
+                tensor(Dtype::F32, &[256]),
+                tensor(Dtype::Bf16, &[2, 47, 256]),
             ],
             attrs: vec![
                 ("has_bias".into(), AttrValue::Bool(true)),
@@ -2122,8 +2136,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
                 KernelArgBinding::Scratch { index: 1, byte_offset: 0 },
                 ScalarU32(2),
-                ScalarU32(512),
-                ScalarU32(512),
+                ScalarU32(128),
+                ScalarU32(256),
                 KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
                 Res(1),
                 Res(2),
@@ -4135,14 +4149,23 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
     ];
 
-    let mut failures = Vec::new();
-    for case in &cases {
-        let sm = case.target.to_target_sm().expect("valid TargetSm");
-        if !ptxas_supports_target(fp.version, sm) {
-            continue;
+    // Each core takes the next case.
+    let next = AtomicUsize::new(0);
+    let certify = || {
+        let mut failures = Vec::new();
+        while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let sm = case.target.to_target_sm().expect("valid TargetSm");
+            if ptxas_supports_target(fp.version, sm) {
+                certify_case(case, &ptxas, &scratch, &mut failures);
+            }
         }
-        certify_case(case, &ptxas, &scratch, &mut failures);
-    }
+        failures
+    };
+    let failures: Vec<String> = thread::scope(|scope| {
+        let cores = thread::available_parallelism().expect("the cores");
+        let running: Vec<_> = (0..cores.get()).map(|_| scope.spawn(certify)).collect();
+        running.into_iter().flat_map(|core| core.join().expect("a core's cases")).collect()
+    });
     assert!(
         failures.is_empty(),
         "rime-xla C ABI ptxas certification failed ({} / {} cases):\n{}",

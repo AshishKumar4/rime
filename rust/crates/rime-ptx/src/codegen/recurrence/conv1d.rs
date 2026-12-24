@@ -141,23 +141,24 @@ pub struct ConvLayout {
 /// A streamed walk's registers a channel (`ConvLayout::streamed`): the forward's pre-activation, an input, a
 /// tap, its bias and its sigmoid's two; the backward's besides its activation, output, pre-activation and input
 /// gradients, and the bias's sum and a tap's, each compensated (`emit_streamed_backward`).
-const fn streamed_channel_registers(backward: bool) -> u32 {
+const fn streamed_channel_registers(backward: bool) -> u64 {
     if backward { 14 } else { 6 }
 }
 
 /// A streamed walk's scalars: its addresses, counters, documents and the head sums'.
-const STREAMED_SCALARS: u32 = 32;
+const STREAMED_SCALARS: u64 = 32;
 
 /// The registers a thread holds at its walk's peak at `vec` channels, a channel's values `per_channel` and the
-/// walk's scalars `scalars`.
-const fn thread_registers(per_channel: u32, vec: u32, scalars: u32) -> u32 {
-    per_channel * vec + scalars
+/// walk's scalars `scalars`: counted wide, so no count of taps a spec states wraps it.
+fn thread_registers(per_channel: u64, vec: u32, scalars: u64) -> u64 {
+    per_channel * u64::from(vec) + scalars
 }
 
 /// A thread's registers a channel at a walk's peak over `taps` taps: the forward's taps, window and bias, its
 /// pre-activation, sigmoid and quotient; the backward's taps, window, later tokens' gradients, tap and bias sums
 /// (twice compensated, `accurate`) and its token's six values in flight.
-const fn channel_registers(taps: u32, backward: bool, accurate: bool) -> u32 {
+fn channel_registers(taps: u32, backward: bool, accurate: bool) -> u64 {
+    let taps = u64::from(taps);
     if !backward {
         2 * taps + 4
     } else if accurate {
@@ -206,13 +207,16 @@ pub fn derive_conv1d_layout(
     // A packed walk (`documents`) also holds each window input's document and, the backward, each later token's,
     // each with its predicate (past the hardware's few, held in registers too): ptxas's spills of the
     // packed backward at 10 taps where they went uncounted (row 19648).
+    // Counted wide: no count of taps a spec states wraps a count of registers into a small one.
+    let wide = u64::from(taps);
     let documents = match (spec.has_documents, backward) {
         (false, _) => 0,
-        (true, false) => 2 * taps - 1,
-        (true, true) => 3 * taps - 2,
+        (true, false) => 2 * wide - 1,
+        (true, true) => 3 * wide - 2,
     };
-    let scalars = documents + if backward { 2 * taps + 32 } else { taps + 24 };
-    let streamed = thread_registers(channel_registers(taps, backward, req.accurate), 1, scalars) > facts.thread_registers;
+    let scalars = documents + if backward { 2 * wide + 32 } else { wide + 24 };
+    let streamed = thread_registers(channel_registers(taps, backward, req.accurate), 1, scalars)
+        > u64::from(facts.thread_registers);
     let (per_channel, scalars) = if streamed {
         (streamed_channel_registers(backward), STREAMED_SCALARS)
     } else {
@@ -227,7 +231,7 @@ pub fn derive_conv1d_layout(
     let holds = |vec: u32| {
         spec.pieces.iter().all(|piece| piece.width.is_multiple_of(vec) && piece.head.is_multiple_of(vec))
     };
-    let fits = |vec: u32| thread_registers(per_channel, vec, scalars) <= budget;
+    let fits = |vec: u32| thread_registers(per_channel, vec, scalars) <= u64::from(budget);
     // A head a warp's butterfly sums within the budget, else the budget alone, a budget before the line a
     // warp fills; one channel a thread where no wider one fits.
     let needed = widest_head.next_power_of_two();
@@ -271,8 +275,9 @@ pub fn derive_conv1d_layout(
     }
     first_blocks.push(blocks);
     let registers = thread_registers(per_channel, vec, scalars).max(1);
-    let resident = (facts.block_registers / (threads * registers))
-        .clamp(1, (facts.resident_threads / threads).max(1));
+    let most = (facts.resident_threads / threads).max(1);
+    let held = (u64::from(facts.block_registers) / (u64::from(threads) * registers)).min(u64::from(most));
+    let resident = u32::try_from(held).map_err(|_| RecurrencePlanError::InvalidDimensions)?.max(1);
     let wanted = facts.multiprocessors.max(1) * resident;
     let spans_wanted = wanted.div_ceil(blocks.saturating_mul(req.batch).max(1)).max(1);
     // The rows lie along the grid's first axis; a row's programs, the forward's spans' channel blocks along its
@@ -282,7 +287,7 @@ pub fn derive_conv1d_layout(
     }
     let length = req.seq_len;
     let fewest = length.div_ceil(if backward { CUDA_MAX_GRID_YZ } else { CUDA_MAX_GRID_YZ / blocks });
-    let tokens = length.div_ceil(spans_wanted).max(length.min(8 * taps)).max(fewest).max(1);
+    let tokens = length.div_ceil(spans_wanted).max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
     let spans = length.div_ceil(tokens);
     // A walk's positions are `u32` registers, one wrapped below zero naming the history before the call
     // (`emit_window_input`): the furthest, a backward's last span's past its tokens, and its history slot, held.
@@ -2616,45 +2621,62 @@ mod tests {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut narrow = b300;
         narrow.thread_registers = 32;
-        for (facts, streamed) in [(b300, false), (narrow, true)] {
-            let mut req = conv_req(1, 4096, 8192, 4);
-            req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
-            let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
-            spec.pieces = vec![
-                ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
-                ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
-                ConvPiece { width: 4096, head: 0, out_dtype: ReductionIoDType::F32 },
-            ];
-            spec.has_valid = true;
-            spec.has_documents = true;
-            let layout = derive_conv1d_layout(&spec, facts, true).unwrap();
-            assert_eq!(layout.streamed, streamed, "{layout:?}");
-            let mut forward = spec.clone();
-            forward.req.kind = RecurrenceKernelKind::DepthwiseConv1dFwd;
-            emit_depthwise_conv1d_fwd_ptx_with_facts(forward, facts).unwrap();
-            for kernel in [
-                emit_depthwise_conv1d_bwd_ptx_with_facts(spec.clone(), facts).unwrap(),
-                emit_depthwise_conv1d_bwd_sums_ptx_with_facts(spec.clone(), facts).unwrap(),
-            ] {
-                let programs: u32 = kernel
-                    .formal_abi
-                    .grid_rules
-                    .iter()
-                    .map(|rule| match rule {
-                        GridDimRule::Fixed(extent) => *extent,
-                        other => panic!("{other:?}"),
-                    })
-                    .product();
-                assert!(programs > 64, "{}: {programs} programs", kernel.symbol);
+        type Emit = fn(DepthwiseConv1dSpec, NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>>;
+        let grid_whole = |spec: DepthwiseConv1dSpec, facts: NvidiaTargetFacts, emit: Emit| {
+            let kernel = emit(spec, facts).unwrap();
+            let programs: u32 = kernel
+                .formal_abi
+                .grid_rules
+                .iter()
+                .map(|rule| match rule {
+                    GridDimRule::Fixed(extent) => *extent,
+                    other => panic!("{other:?}"),
+                })
+                .product();
+            assert!(programs > 64, "{}: {programs} programs", kernel.symbol);
+        };
+        // Each kernel's audit is a thread's.
+        std::thread::scope(|scope| {
+            for (facts, streamed) in [(b300, false), (narrow, true)] {
+                let mut req = conv_req(1, 4096, 8192, 4);
+                req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+                let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+                spec.pieces = vec![
+                    ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
+                    ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
+                    ConvPiece { width: 4096, head: 0, out_dtype: ReductionIoDType::F32 },
+                ];
+                spec.has_valid = true;
+                spec.has_documents = true;
+                let layout = derive_conv1d_layout(&spec, facts, true).unwrap();
+                assert_eq!(layout.streamed, streamed, "{layout:?}");
+                let mut forward = spec.clone();
+                forward.req.kind = RecurrenceKernelKind::DepthwiseConv1dFwd;
+                scope.spawn(move || emit_depthwise_conv1d_fwd_ptx_with_facts(forward, facts).unwrap());
+                let sums = spec.clone();
+                scope.spawn(move || grid_whole(spec, facts, emit_depthwise_conv1d_bwd_ptx_with_facts));
+                scope.spawn(move || grid_whole(sums, facts, emit_depthwise_conv1d_bwd_sums_ptx_with_facts));
             }
-        }
-        // A streamed filter of 48 taps over enough spans that a program's walk passes the verifier's unrolled
-        // steps: its constant-trip token and tap loops each proven once by their affine form.
-        let mut req = conv_req(1, 24960, 512, 48);
-        req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
-        let spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
-        let layout = derive_conv1d_layout(&spec, b300, true).unwrap();
-        assert!(layout.streamed && layout.spans * layout.blocks > 64, "{layout:?}");
-        emit_depthwise_conv1d_bwd_ptx_with_facts(spec, b300).unwrap();
+            // A streamed filter of 48 taps over enough spans that a program's walk passes the verifier's unrolled
+            // steps: its constant-trip token and tap loops each proven once by their affine form.
+            let mut req = conv_req(1, 24960, 512, 48);
+            req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+            let spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+            let layout = derive_conv1d_layout(&spec, b300, true).unwrap();
+            assert!(layout.streamed && layout.spans * layout.blocks > 64, "{layout:?}");
+            scope.spawn(move || emit_depthwise_conv1d_bwd_ptx_with_facts(spec, b300).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_count_of_taps_past_any_register_file_streams_and_wraps_no_count() {
+        // 5 * K + 27 wraps to 1 in u32 at this K: counted narrow, the walk was laid out held, a register name a
+        // tap. Counted wide, a forward over packed documents streams its taps from memory.
+        let taps = 858_993_454u32;
+        let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, conv_req(1, 1, 1, taps));
+        spec.has_documents = true;
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let layout = derive_conv1d_layout(&spec, facts, false).unwrap();
+        assert!(layout.streamed, "{layout:?}");
     }
 }

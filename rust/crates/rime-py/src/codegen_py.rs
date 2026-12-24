@@ -287,6 +287,7 @@ fn codegen_emit_gemm_ptx<'py>(
     key_rope=None,
     keeps_prologued=false,
     deterministic=false,
+    delta_form=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -354,6 +355,7 @@ fn codegen_emit_attention_ptx<'py>(
     key_rope: Option<bool>,
     keeps_prologued: bool,
     deterministic: bool,
+    delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -425,6 +427,7 @@ fn codegen_emit_attention_ptx<'py>(
         key_scales,
         rounds: rounds.map(Rounds::of),
         delta: false,
+        delta_products: false,
         gate: match gate {
             None => None,
             Some(act) => Some(Gate {
@@ -511,6 +514,15 @@ fn codegen_emit_attention_ptx<'py>(
         "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
+    // A delta call's form, as `rime.attention` reads it: of the walk's products where a dropout's draws need them.
+    let delta_products = match (delta, delta_form, surface.dropout.is_some()) {
+        (_, None, dropout) => delta && dropout,
+        (true, Some("output"), false) => false,
+        (true, Some("output"), true) => return Err(val_err("a dropout's D takes its draws, which only the walk's products see: delta_form products")),
+        (true, Some("products"), _) => true,
+        (true, Some(other), _) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
+        (false, Some(_), _) => return Err(val_err("delta_form describes a delta call")),
+    };
 
     let parsed_mask = parse_attention_mask_str(mask, window_size)?;
     if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
@@ -534,7 +546,7 @@ fn codegen_emit_attention_ptx<'py>(
         softcap,
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
-        surface: AttentionSurface { delta, dq_only: surface.dq_only || delta, ..surface },
+        surface: AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface },
         kv_splits,
         packed_heads,
     };
@@ -3347,7 +3359,8 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
 /// the optional `starts [B, T]` S32 to `y`, `final` and each span's entering state) or its `backward` (with the
 /// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
 /// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
-/// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names).
+/// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names): at `span_tokens` where stated
+/// (whole turns, another part's layout), else those the target's catalog part derives.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3361,6 +3374,7 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     has_starts=false,
     backward=false,
     uses_pdl=false,
+    span_tokens=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_diagonal_scan_ptx<'py>(
@@ -3375,6 +3389,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
     has_starts: bool,
     backward: bool,
     uses_pdl: bool,
+    span_tokens: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let spec = ChannelWalkSpec {
@@ -3388,6 +3403,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
         channels,
         has_starts,
         uses_pdl,
+        span_tokens,
     };
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err("diagonal scan", err))?;
