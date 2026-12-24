@@ -223,6 +223,23 @@ impl Gpu {
         Ok(tensor)
     }
 
+    /// What the pool of [`zeros`](Self::zeros) holds of the device's memory.
+    pub fn pool_held(&self) -> Result<PoolHeld, RuntimeError> {
+        self.context.bind_to_thread()?;
+        let attribute = |attribute| -> Result<u64, RuntimeError> {
+            let mut value = 0u64;
+            // SAFETY: the pool is live, and of these attributes the driver writes one 64-bit integer.
+            unsafe { sys::cuMemPoolGetAttribute(self.pool.cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
+            Ok(value)
+        };
+        Ok(PoolHeld {
+            used: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?,
+            used_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
+            reserved: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
+            reserved_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH)?,
+        })
+    }
+
     /// A tensor of zeros in the host's memory, pinned and mapped into the device's addresses, which its kernels and
     /// copies reach as they do its own (CUDA's unified addressing).
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
@@ -282,6 +299,16 @@ unsafe impl DeviceAllocation for PoolMemory {
     fn context(&self) -> Arc<Context> {
         self.stream.context().clone()
     }
+}
+
+/// What a device's pool holds of its memory, in bytes ([`Gpu::pool_held`]): for tensors now and at most, and in all now
+/// and at most, which is theirs and what it keeps of what they let go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolHeld {
+    pub used: u64,
+    pub used_most: u64,
+    pub reserved: u64,
+    pub reserved_most: u64,
 }
 
 /// The host's memory, pinned and mapped into a device's addresses at `address`: see [`Gpu::pinned`].

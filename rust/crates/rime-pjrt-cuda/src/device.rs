@@ -182,10 +182,17 @@ impl Backend for Cuda {
     }
 
     /// What the driver says is free of the device, of all it has, and what a program can have of it.
+    /// This process's tensors' memory, which its pool holds: they may have what it keeps of what they let go and what
+    /// is free, up to the target's limit, but not what others hold, other processes, the driver, and this one's memory
+    /// beside the pool.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
         let gpu = &self.device(device)?.gpu;
         let (whole, free) = (gpu.total_memory().map_err(failed)?, gpu.free_memory().map_err(failed)?);
-        Ok(Some(Held { in_use: whole - free, limit: self.target.memory.unwrap_or(whole) }))
+        let held = gpu.pool_held().map_err(failed)?;
+        let others = whole.saturating_sub(free).saturating_sub(held.reserved);
+        let limit = self.target.memory.unwrap_or(whole).min(whole - others);
+        let pool = Some((held.reserved, held.reserved_most));
+        Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool }))
     }
 
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
@@ -833,6 +840,23 @@ mod tests {
     /// run, and the host's pinned memory.
     mod running {
         use super::*;
+
+        /// A tensor's memory is the process's, of the device's that it may have, until it lets go: the pool's, which
+        /// keeps it for the process's next.
+        #[test]
+        #[ignore = "it needs a device whose memory a pool holds, as nvgpu-lean's"]
+        fn a_tensors_memory_is_held_by_the_process_of_what_it_may_have() {
+            const BYTES: usize = 1 << 24;
+            let cuda = Cuda::open().expect("a device");
+            let before = cuda.memory(0).expect("statistics").expect("of a device");
+            let memory = cuda.allocate(0, Space::Device, BYTES).expect("memory");
+            memory.write(&vec![1; BYTES]).expect("an event").wait().expect("a write");
+            let held = cuda.memory(0).expect("statistics").expect("of a device");
+            let pool = held.pool.expect("its pool's");
+            assert!(held.in_use >= before.in_use + BYTES as u64, "{before:?} then {held:?}");
+            assert!(held.peak >= Some(held.in_use) && pool.0 >= held.in_use && pool.1 >= pool.0, "{held:?}");
+            assert!(held.limit >= held.in_use, "{held:?}");
+        }
 
         /// JAX's memory kinds on a device: a program takes a tensor in the host's pinned memory, which the device
         /// reaches, moves it to the device's own, doubles it there, and gives it back in the host's.

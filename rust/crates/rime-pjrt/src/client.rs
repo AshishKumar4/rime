@@ -26,15 +26,19 @@ pub trait Backend: Send + Sync {
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
 }
 
-/// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
-/// meanwhile.
-/// How much of a device's memory is held, in bytes: by this process and others, and the most a program can have.
+/// How much of a device's memory this process's tensors hold, in bytes: now and the most they have, the most they can,
+/// which is what they hold and what is theirs to take, and what its pool holds of the device, now and at most, which
+/// is theirs and what it keeps of what they let go, where a backend can say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     pub in_use: u64,
+    pub peak: Option<u64>,
     pub limit: u64,
+    pub pool: Option<(u64, u64)>,
 }
 
+/// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
+/// meanwhile.
 pub trait Memory: Send + Sync {
     fn len(&self) -> usize;
 
