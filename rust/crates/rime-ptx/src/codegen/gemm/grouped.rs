@@ -1309,7 +1309,7 @@ fn build_gmm_hopper(
     // zero (the tile's first step's are zeroed before its walk).
     let promote = |body: &mut Vec<String>, _kidx: &str| {
         if has_step_scales {
-            emit_promote_step(body, n_groups, is_gated, has_gather);
+            emit_promote_step(body, n_groups, is_gated, has_gather, first);
             for fi in 0..n_acc_regs {
                 body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
             }
@@ -1441,7 +1441,7 @@ fn build_gmm_hopper(
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
-                "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
+                "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(
@@ -1501,9 +1501,11 @@ fn build_gmm_hopper(
 /// `W` (and 2D TMA ungathered `A`) on `sm_120a` and dual-path `cp.async.cg`/scalar everywhere.
 /// A grouped Hopper consumer's step of blockwise FP8 (`StepScales1x128`) added into its sums: each accumulator of the
 /// step (Table 139: rows `g` and `g + 8` of its warp's 16, columns `2t`, `2t + 1` of each 8) times its row's scale
-/// of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's (`sfb[group][k][col]`, a gated
-/// pair's up half at `ldo` past its gate's), into `%f_s*`; rows past the group and columns past N add nothing.
-fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_gather: bool) {
+/// of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's (`sfb[group][k][col]`, a bank's
+/// group its matrix's, `bank_group`; a gated pair's up half at `ldo` past its gate's), into `%f_s*`; rows past the
+/// group, gathered rows past the source's (a table's -1 or `M_src`, whose A the copies zero) and columns past N add
+/// nothing.
+fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_gather: bool, first: bool) {
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
@@ -1523,6 +1525,8 @@ fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_
             body.push(format!("mul.wide.u32 %rd_ep_off, {row}, 4;"));
             body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
             body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            body.push("setp.lt.u32 %p_m_ok, %r_src_row, %r_M_src;".into());
+            body.push(format!("@!%p_m_ok bra {label};"));
         }
         body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_M_src;".into());
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_src_row;".into());
@@ -1532,8 +1536,8 @@ fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_
         body.push(format!("ld.global.f32 {scale}, [%rd_ep_ptr];"));
         body.push(format!("{label}:"));
     }
-    // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long.
-    body.push("mad.lo.u32 %r_tmp, %r_g, %r_kt, %r_kidx;".into());
+    // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
+    body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, %r_kidx;", bank_group(first)));
     body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
@@ -2048,7 +2052,7 @@ fn build_gmm_mma_sync(
             if has_step_scales {
                 emit_promote_mma_sync_step(
                     body, kidx, (m_atoms, n_atoms), (warp_m, if is_gated { warp_n / 2 } else { warp_n }), is_gated,
-                    has_gather,
+                    (has_gather, first),
                 );
             }
     };
@@ -2500,7 +2504,7 @@ fn build_gmm_mma_sync(
                 "%r_swz_r", "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_a_lane_hi", "%r_rbase",
                 "%r_cbase_tile", "%r_cbase", "%r_gr0", "%r_gr1", "%r_gcol", "%r_cvt", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_tmp", "%r_ps0", "%r_ps1",
-                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
+                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(
@@ -2554,24 +2558,19 @@ fn build_gmm_mma_sync(
     }
 }
 
-/// Skinny `BLOCK_M=16` valid-route W8A16 OCP MXFP8 grouped GEMM (`scale_mode = "mxfp8_w"`) across
-/// ALL NVIDIA GPU families (`sm_80`..`sm_120a`): reads 1.03125 bytes/weight from K-major
-/// `W_codes[G, N, K]` + untiled `W_scales[G, N, K/32]` via 6-stage overlapped `cp.async.cg`,
-/// decodes E4M3 × E8M0 straight into `mma.sync.aligned.m16n8k16` B-fragment registers with zero
-/// 128-row padding waste, supports `gather`, `bias`, `residual`, `accumulate`, `SwigluPacked` /
-/// `GegluPacked` + `round_pre_act`, `epilogue_scales`, and unrouted tail zero-fill.
 /// A grouped `mma.sync` stage of blockwise FP8 (`StepScales1x128`, one 128-deep step a stage) added into its sums:
 /// each partial (`%f_p*`, the m16n8 fragment: rows `g`, `g + 8` of each 16, columns `2t`, `2t + 1` of each 8) times
 /// its row's scale of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's
-/// (`sfb[group][k][col]`, a gated pair's up half at `ldo` past its gate's), into `%f*`; rows past the group and
-/// columns past N add nothing.
+/// (`sfb[group][k][col]`, a bank's group its matrix's, `bank_group`; a gated pair's up half at `ldo` past its
+/// gate's), into `%f*`; rows past the group, gathered rows past the source's (a table's -1 or `M_src`, whose A the
+/// copies zero) and columns past N add nothing.
 fn emit_promote_mma_sync_step(
     body: &mut Vec<String>,
     kidx: &str,
     (m_atoms, n_atoms): (u32, u32),
     (warp_m, warp_out_n): (u32, u32),
     is_gated: bool,
-    has_gather: bool,
+    (has_gather, first): (bool, bool),
 ) {
     body.push("and.b32 %r_ln, %r_tid, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -2581,8 +2580,8 @@ fn emit_promote_mma_sync_step(
     body.push(format!("mad.lo.u32 %r_cbase_tile, %r_wni, {warp_out_n}, %r_bcol;"));
     body.push("shl.b32 %r_tmp, %r_lquad, 1;".into());
     body.push("add.u32 %r_cbase_tile, %r_cbase_tile, %r_tmp;".into());
-    // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long.
-    body.push(format!("mad.lo.u32 %r_tmp, %r_g, %r_kt, {kidx};"));
+    // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
+    body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, {kidx};", bank_group(first)));
     body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
@@ -2599,6 +2598,8 @@ fn emit_promote_mma_sync_step(
                 body.push("mul.wide.u32 %rd_ep_off, %r_gr0, 4;".into());
                 body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
                 body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+                body.push("setp.lt.u32 %p_m_ok, %r_src_row, %r_M_src;".into());
+                body.push(format!("@!%p_m_ok bra {label};"));
             }
             body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, %r_M_src;"));
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_src_row;".into());
@@ -2633,6 +2634,12 @@ fn emit_promote_mma_sync_step(
     }
 }
 
+/// Skinny `BLOCK_M=16` valid-route W8A16 OCP MXFP8 grouped GEMM (`scale_mode = "mxfp8_w"`) across
+/// ALL NVIDIA GPU families (`sm_80`..`sm_120a`): reads 1.03125 bytes/weight from K-major
+/// `W_codes[G, N, K]` + untiled `W_scales[G, N, K/32]` via 6-stage overlapped `cp.async.cg`,
+/// decodes E4M3 × E8M0 straight into `mma.sync.aligned.m16n8k16` B-fragment registers with zero
+/// 128-row padding waste, supports `gather`, `bias`, `residual`, `accumulate`, `SwigluPacked` /
+/// `GegluPacked` + `round_pre_act`, `epilogue_scales`, and unrouted tail zero-fill.
 fn build_gmm_weight_only_mxfp8(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -3064,7 +3071,7 @@ fn build_gmm_weight_only_mxfp8(
                 "%r_lr", "%r_lc", "%r_src_row", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr",
                 "%r_brow", "%r_wb", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
                 "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_ps0", "%r_ps1",
-                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
+                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(
@@ -4284,13 +4291,6 @@ pub fn plan_grouped_tgmm_with_facts(
     let uses_tma = is_block_scaled_in && plan.uses_tma;
     if is_block_scaled_in
         && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || !uses_tma)
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
-    // Blockwise FP8's kernel gradient promotes its steps on Hopper's consumer (`emit_promote_tgmm_step`) and the
-    // `mma.sync` warps (`emit_promote_tgmm_mma_sync_step`); tcgen05's is 19717's remaining part.
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
-        && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
