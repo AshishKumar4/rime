@@ -2,7 +2,7 @@
 //! `rime_ptx::codegen::hooks::Program`s (reused across GEMM prologues, GEMM epilogues, and row-norm
 //! hooks).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::hooks::{
     Axis, Binary, Builder, Compare, Dtype as HookDtype, Index, Logic, Program, Unary, Value as HookVal,
@@ -19,6 +19,113 @@ pub struct CompiledHook {
     pub sides: Vec<SlotShape>,
     /// Graph values corresponding to each output of `program.outputs()` in order.
     pub outputs: Vec<SlotShape>,
+}
+
+/// Collected acyclic forward consumer region anchored on one seed value (`dot_out` or `dx`).
+pub(crate) struct ForwardElementwiseRegion {
+    /// Absorbed consumer nodes in original topological order.
+    pub nodes: Vec<NodeId>,
+    /// Anchor + absorbed consumer nodes (for escape checks).
+    pub region_set: HashSet<NodeId>,
+    /// Escaping output values in canonical hook order (last consumer first, then earlier escaping
+    /// consumers, optionally followed by `seed_val` when `include_escaping_seed` is true).
+    pub outputs: Vec<ValueId>,
+}
+
+/// Shared forward BFS collecting fusible elementwise/reshape consumers of `seed_val` on `grid`
+/// while rejecting cycles and any consumer reading another result of `anchor_id`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_forward_elementwise_region(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    seed_val: ValueId,
+    grid: &TileGrid,
+    max_nodes: usize,
+    allow_op: impl Fn(&Op) -> bool,
+    include_escaping_seed: bool,
+) -> Option<ForwardElementwiseRegion> {
+    let mut region_nodes: Vec<NodeId> = Vec::new();
+    let mut region_set: HashSet<NodeId> = HashSet::new();
+    region_set.insert(anchor_id);
+
+    let mut frontier: VecDeque<NodeId> = VecDeque::new();
+    for &u in index.users_of(seed_val) {
+        frontier.push_back(u);
+    }
+
+    while let Some(cand_id) = frontier.pop_front() {
+        if region_nodes.len() >= max_nodes {
+            break;
+        }
+        if claimed.contains(&cand_id) || region_set.contains(&cand_id) {
+            continue;
+        }
+        let cand = graph.node(cand_id);
+        if cand.results.len() != 1 || !allow_op(&cand.op) {
+            continue;
+        }
+        let res = cand.results[0];
+        if !grid.matches_element_grid(graph.value_shape(res)) {
+            continue;
+        }
+
+        // Reject any consumer reading a DIFFERENT result of `anchor_id` (prevents self-cycles on
+        // multi-output anchors such as `rime.row_norm_bwd` returning `(dx, dgate, dw)`).
+        let reads_other_anchor_result = cand.operands.iter().any(|&op| {
+            op != seed_val && index.producer_of(op).is_some_and(|(p, _)| p == anchor_id)
+        });
+        if reads_other_anchor_result {
+            continue;
+        }
+
+        // Cycle-freedom check: no external operand of `cand` may transitively depend on `region_set`.
+        let side_targets: HashSet<NodeId> = cand
+            .operands
+            .iter()
+            .filter_map(|&op| index.producer_of(op).map(|(p, _)| p))
+            .filter(|p| !region_set.contains(p))
+            .collect();
+        if !side_targets.is_empty() {
+            let region_vec: Vec<NodeId> = region_set.iter().copied().collect();
+            if index.reaches_any(graph, &region_vec, &side_targets) {
+                continue;
+            }
+        }
+
+        region_set.insert(cand_id);
+        region_nodes.push(cand_id);
+        for &u in index.users_of(res) {
+            frontier.push_back(u);
+        }
+    }
+
+    if region_nodes.is_empty() {
+        return None;
+    }
+
+    region_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let mut outputs: Vec<ValueId> = Vec::new();
+    let last_res = graph.node(*region_nodes.last()?).results[0];
+    if index.escapes(last_res, &region_set) {
+        outputs.push(last_res);
+    }
+    for &nid in &region_nodes {
+        let r = graph.node(nid).results[0];
+        if r != last_res && index.escapes(r, &region_set) {
+            outputs.push(r);
+        }
+    }
+    if include_escaping_seed && index.escapes(seed_val, &region_set) {
+        outputs.push(seed_val);
+    }
+    if outputs.is_empty() {
+        return None;
+    }
+
+    Some(ForwardElementwiseRegion { nodes: region_nodes, region_set, outputs })
 }
 
 /// Logical 2D coordinate grid `[rows, cols]` that a hook evaluates over.
@@ -129,9 +236,10 @@ pub fn resolve_side_index(
                         let leaf = unwrap_unit_shape_and_widen(graph, index, src);
                         return Some((leaf, idx, abi_dims));
                     }
-                    // Continue unwrapping chained broadcasts/reshapes if the inner tensor is simpler.
-                    cur = src;
-                    continue;
+                    // Never drop an unmatched broadcast into shape-only inference (e.g.
+                    // `[B, N]` broadcast over `[B, S, N]` must not be misread as Periodic);
+                    // keep the broadcast output `cur` as an ELEMENT side instead.
+                    break;
                 }
                 Op::Reshape => {
                     let mid = unwrap_lossless_widen(graph, index, *node.operands.first()?);
@@ -240,42 +348,103 @@ fn broadcast_to_index(
     broadcast_dims: &[usize],
     grid: &TileGrid,
 ) -> Option<(Index, Vec<u64>)> {
-    if !grid.matches_element_grid(dst) {
+    if !grid.matches_element_grid(dst) || broadcast_dims.len() != src.rank() {
         return None;
     }
     let col_dim = dst.rank().checked_sub(1)?;
     let row_rank = col_dim;
 
-    // Collect non-unit source dims and whether they land in row axes vs col axis.
-    let mut spans_row = false;
+    // Track which row axes and col axis receive non-unit source dims, requiring strictly
+    // ascending destination axes so source element order matches row-major flattened order.
+    let mut row_present = vec![false; row_rank];
     let mut spans_col = false;
-    let mut row_elems = 1u64;
     let mut col_elems = 1u64;
+    let mut prev_dst_axis: Option<usize> = None;
     for (src_axis, &dst_axis) in broadcast_dims.iter().enumerate() {
         let d = *src.dims.get(src_axis)?;
         if d == 1 {
             continue;
         }
+        if let Some(prev) = prev_dst_axis
+            && dst_axis <= prev
+        {
+            return None;
+        }
+        prev_dst_axis = Some(dst_axis);
         if dst_axis == col_dim {
+            if d != grid.cols {
+                return None;
+            }
             spans_col = true;
-            col_elems = col_elems.checked_mul(d)?;
+            col_elems = d;
         } else if dst_axis < row_rank {
-            spans_row = true;
-            row_elems = row_elems.checked_mul(d)?;
+            if d != dst.dims[dst_axis] {
+                return None;
+            }
+            row_present[dst_axis] = true;
         } else {
             return None;
         }
     }
 
-    match (spans_row, spans_col) {
-        (false, false) => Some((Index::SCALAR, vec![1])),
-        (true, false) if row_elems == grid.rows => Some((Index::ROW, vec![grid.rows])),
-        (false, true) if col_elems == grid.cols => Some((Index::COL, vec![grid.cols])),
-        (true, true) if row_elems == grid.rows && col_elems == grid.cols => {
-            Some((Index::ELEMENT, vec![grid.rows, grid.cols]))
+    // Classify the row axis subset: none (Broadcast), all (Each), contiguous prefix (Block),
+    // or contiguous suffix (Periodic). Any non-contiguous gap stays un-unwrapped (None).
+    let active_row_axes: Vec<usize> = (0..row_rank)
+        .filter(|&a| row_present[a] && dst.dims[a] > 1)
+        .collect();
+    let row_axis = if active_row_axes.is_empty() {
+        (Axis::Broadcast, None)
+    } else {
+        let all_non_unit: Vec<usize> = (0..row_rank).filter(|&a| dst.dims[a] > 1).collect();
+        if active_row_axes == all_non_unit {
+            (Axis::EACH, Some(grid.rows))
+        } else {
+            let first = active_row_axes[0];
+            let last = *active_row_axes.last()?;
+            let is_prefix = all_non_unit
+                .iter()
+                .all(|&a| row_present[a] == (a <= last));
+            let is_suffix = all_non_unit
+                .iter()
+                .all(|&a| row_present[a] == (a >= first));
+            let active_prod = active_row_axes
+                .iter()
+                .try_fold(1u64, |acc, &a| acc.checked_mul(dst.dims[a]))?;
+            if is_prefix && grid.rows.is_multiple_of(active_prod) {
+                let span = grid.rows / active_prod;
+                let span_u16 = u16::try_from(span).ok()?;
+                if span_u16 <= 1 {
+                    return None;
+                }
+                (Axis::Block(span_u16), Some(active_prod))
+            } else if is_suffix && grid.rows.is_multiple_of(active_prod) {
+                let period_u16 = u16::try_from(active_prod).ok()?;
+                if period_u16 <= 1 {
+                    return None;
+                }
+                (Axis::Periodic(period_u16), Some(active_prod))
+            } else {
+                return None;
+            }
         }
-        _ => None,
-    }
+    };
+
+    let col_axis = if spans_col && col_elems == grid.cols {
+        Axis::EACH
+    } else if !spans_col {
+        Axis::Broadcast
+    } else {
+        return None;
+    };
+
+    let idx = Index { group: false, row: row_axis.0, col: col_axis };
+    let abi_dims = match (row_axis.1, spans_col) {
+        (None, false) => vec![1],
+        (Some(r), false) => vec![r],
+        (None, true) => vec![grid.cols],
+        (Some(r), true) => vec![r, grid.cols],
+    };
+    Some((idx, abi_dims))
 }
 
 fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u64>)> {
@@ -314,18 +483,9 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
             vec![grid.rows, streams],
         ));
     }
-    // Periodic rows `[P, cols]` where `P > 1` and `rows % P == 0` (e.g. per-stream norm weights).
-    if dims.len() == 2
-        && dims[1] == grid.cols
-        && dims[0] > 1
-        && grid.rows.is_multiple_of(dims[0])
-        && let Ok(period) = u16::try_from(dims[0])
-    {
-        return Some((
-            Index { group: false, row: Axis::Periodic(period), col: Axis::EACH },
-            vec![dims[0], grid.cols],
-        ));
-    }
+    // Note: never infer `Axis::Periodic` from shape alone (shape `[B, N]` cannot distinguish
+    // `row / S` Block from `row % B` Periodic); `Periodic` and `Block` along rows are derived
+    // strictly from explicit `Broadcast` / `Reshape(Broadcast)` mappings above.
     // 1D row or col vector when unambiguous.
     if dims.len() == 1 {
         if dims[0] == grid.cols && grid.cols != grid.rows {
@@ -354,6 +514,10 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
 /// Compiles `nodes` (in topological order, all elementwise/broadcast/reshape over `grid`) with
 /// `lane_seeds` mapped to `hooks::Builder::lane(0..N)` and `output_values` written as the hook's
 /// outputs (each with its own `Dtype`).
+///
+/// When `round_seed_lanes` is true (e.g., GEMM epilogue seeding from the unrounded F32 MMA
+/// accumulator), any non-F32 seed value (`Bf16`, `F16`, `F8E4M3Fn`, `F8E5M2`) is explicitly
+/// rounded to its original dtype via `Builder::round` before any downstream consumer reads it.
 pub fn compile_hook_subgraph(
     graph: &Graph,
     index: &GraphIndex,
@@ -361,6 +525,7 @@ pub fn compile_hook_subgraph(
     lane_seeds: &[ValueId],
     nodes: &[NodeId],
     output_values: &[ValueId],
+    round_seed_lanes: bool,
 ) -> Option<CompiledHook> {
     if lane_seeds.is_empty() || output_values.is_empty() {
         return None;
@@ -371,7 +536,18 @@ pub fn compile_hook_subgraph(
     let mut sides: Vec<SlotShape> = Vec::new();
 
     for (i, &seed) in lane_seeds.iter().enumerate() {
-        let hv = builder.lane(u8::try_from(i).ok()?).ok()?;
+        let mut hv = builder.lane(u8::try_from(i).ok()?).ok()?;
+        if round_seed_lanes {
+            let seed_dt = graph.value_shape(seed).dtype;
+            if seed_dt != Dtype::F32 {
+                let hdt = seed_dt.to_hook_dtype()?;
+                if matches!(hdt, HookDtype::Bf16 | HookDtype::F16 | HookDtype::F8E4M3 | HookDtype::F8E5M2) {
+                    hv = builder.round(hdt, hv).ok()?;
+                } else {
+                    return None;
+                }
+            }
+        }
         env.insert(seed, hv);
     }
 
