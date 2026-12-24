@@ -17,7 +17,7 @@ use rime_facts::work::{
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, checked_tile_cols, derive_attention_plan, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, derive_attention_plan, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::gemm::plan::{
@@ -304,7 +304,8 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     let heads = f64::from(req.batch) * f64::from(req.num_q_heads);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads);
     let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
-    let (head_cols, value_cols) = (checked_tile_cols(req.dtype, plan.head_dim)?, checked_tile_cols(req.dtype, plan.value_dim)?);
+    // The plan's heads are as wide as their tiles.
+    let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
     let (parts, part) = (value_parts(false, value_cols), value_part(false, value_cols));
     let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
     let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).ok()?;
@@ -345,7 +346,7 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     work.l2_bytes = staged + outputs;
     // Each warpgroup's products read its queries, the keys and the values of a tile.
     work.shared_bytes =
-        staged + parts * walked * (block_q * head_cols + consumers * block_kv * (head_cols + part)) * element * heads;
+        staged + parts * walked * (block_q * head_cols + consumers * (block_kv * head_cols + pv_k * part)) * element * heads;
     work.kernels = 1.0;
     let steps = longest * consumers;
     work.chains = vec![Chain {
@@ -369,12 +370,11 @@ fn attention_launch_geometry(
         return None;
     }
     let work = attention_work(req, plan)?;
-    let value_cols = checked_tile_cols(req.dtype, plan.value_dim)?;
     let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
         * i64::from(req.batch)
         * i64::from(req.num_q_heads)
         * i64::from(plan.cluster_ctas.max(1))
-        * i64::from(value_parts(false, value_cols));
+        * i64::from(value_parts(false, plan.value_dim));
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
