@@ -209,6 +209,55 @@ fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg:
     }
 }
 
+/// Emits the store of a tcgen05 thread's chunk of eight logits (`%f0`..`%f7`, its row `%r_grow`'s columns
+/// `%r_bcol + %r_off` on, as pass 1 left them, `LinearCeSpec::store_logits`): one or two 16-byte vector stores
+/// where the whole chunk lies within `V` and every row starts on 16 bytes (`V` a multiple of eight), else
+/// each column within `V` alone.
+fn emit_store_logit_chunk(body: &mut Vec<String>, dtype: MmaDType) {
+    body.push("add.u32 %r_zcol, %r_bcol, %r_off;".into());
+    body.push("add.u32 %r_zend, %r_zcol, 8;".into());
+    body.push("and.b32 %r_zal, %r_V, 7;".into());
+    body.push("setp.eq.u32 %p_zv, %r_zal, 0;".into());
+    body.push("setp.le.u32 %p_col_ok, %r_zend, %r_V;".into());
+    body.push("and.pred %p_zv, %p_zv, %p_col_ok;".into());
+    body.push("and.pred %p_zv, %p_zv, %p_row_ok;".into());
+    body.push("@!%p_zv bra L_Z_SCALAR;".into());
+    let narrow = match dtype {
+        MmaDType::Bf16 => Some("cvt.rn.bf16x2.f32"),
+        MmaDType::F16 => Some("cvt.rn.f16x2.f32"),
+        _ => None,
+    };
+    let bytes_log2 = if narrow.is_some() { 1 } else { 2 };
+    body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_V;".into());
+    body.push("cvt.u64.u32 %rd_ep_ptr, %r_zcol;".into());
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {bytes_log2};"));
+    body.push("add.u64 %rd_ep_ptr, %rd_out_z, %rd_ep_off;".into());
+    match narrow {
+        Some(cvt) => {
+            for pair in 0..4u32 {
+                body.push(format!("{cvt} %r_zp{pair}, %f{}, %f{};", 2 * pair + 1, 2 * pair));
+            }
+            body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_zp0, %r_zp1, %r_zp2, %r_zp3};".into());
+        }
+        None => {
+            body.push("st.global.v4.f32 [%rd_ep_ptr], {%f0, %f1, %f2, %f3};".into());
+            body.push("st.global.v4.f32 [%rd_ep_ptr + 16], {%f4, %f5, %f6, %f7};".into());
+        }
+    }
+    body.push("bra L_Z_DONE;".into());
+    body.push("L_Z_SCALAR:".into());
+    for c in 0..8u32 {
+        body.push(format!("add.u32 %r_gcol, %r_zcol, {c};"));
+        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
+        body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
+        body.push(format!("@!%p_valid bra L_Z_C_{c};"));
+        emit_store_logit(body, &format!("%f{c}"), "%r_grow", "%r_gcol", dtype);
+        body.push(format!("L_Z_C_{c}:"));
+    }
+    body.push("L_Z_DONE:".into());
+}
+
 /// Builds common `.param` list and `FormalKernelAbi` for `emit_linear_ce_fwd_ptx`.
 fn build_linear_ce_fwd_abi(
     spec: LinearCeSpec,
@@ -631,13 +680,13 @@ fn build_linear_ce_blackwell(
         body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
         body.push(format!("@!%p_valid bra {lbl};"));
         emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
-        if spec.store_logits {
-            emit_store_logit(&mut body, &reg, "%r_grow", "%r_gcol", req.dtype);
-        }
         emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
         body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
         body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
         body.push(format!("{lbl}:"));
+    }
+    if spec.store_logits {
+        emit_store_logit_chunk(&mut body, req.dtype);
     }
     body.push("add.u32 %r_off, %r_off, 8;".into());
     body.push("bra L_P1_LOOP;".into());
@@ -704,12 +753,12 @@ fn build_linear_ce_blackwell(
                 "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
                 "%p_wrap", "%p_lce_done", "%p_col_ok", "%p_valid", "%p_vnan", "%p_mnan", "%p_mok",
                 "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf", "%p_v",
-                "%p_r_in", "%p_k_in",
+                "%p_r_in", "%p_k_in", "%p_zv",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
-        PtxRegDecl::named(PtxType::B32, &["%r_idesc", "%r_tmem"]),
+        PtxRegDecl::named(PtxType::B32, &["%r_idesc", "%r_tmem", "%r_zp0", "%r_zp1", "%r_zp2", "%r_zp3"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
@@ -719,7 +768,7 @@ fn build_linear_ce_blackwell(
                 "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_tma_bar", "%r_mma_bar",
                 "%r_kcoord", "%r_koff", "%r_da", "%r_db", "%r_wbase", "%r_tcol", "%r_tgt_col",
                 "%r_best", "%r_gcol", "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row",
-                "%r_cvt",
+                "%r_cvt", "%r_zcol", "%r_zend", "%r_zal",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
