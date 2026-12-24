@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
-    Rounds, emit_attention_ptx,
+    Rounds, derive_attention_plan, emit_attention_ptx,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -1190,6 +1190,33 @@ ptxas: &Path, version: Version) -> Report {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
+        // As many stages as the planner gives the tile: one where shared memory has room for a second is a defect.
+        let request = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1024,
+            seq_kv: 1024,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            head_dim: hd,
+            value_dim: dv,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: rows,
+            requested_block_kv: rows,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+        };
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let stages = derive_attention_plan(request, facts).unwrap_or_else(|e| panic!("plan {label}: {e:?}")).stages;
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
             target_sm: sm,
@@ -1199,7 +1226,7 @@ ptxas: &Path, version: Version) -> Report {
             block_kv: rows,
             head_dim: hd,
             value_dim: dv,
-            stages: 1,
+            stages,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_cta_group_2: false,
