@@ -20,7 +20,7 @@ use crate::stage4_gemm_ext::{MAGIC_STAGE4_GEMM_EXT_PLAN, compile_stage4_gemm_ext
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload, KernelArgBinding,
-    KernelLaunchSpec, KernelMetrics, ScratchBufferSpec,
+    KernelLaunchSpec, KernelMetrics, ScratchBufferSpec, ScratchZeroRegion,
 };
 use crate::XlaError;
 
@@ -33,7 +33,7 @@ pub struct CompiledKernel {
     pub emitted: Vec<EmittedKernel>,
 }
 
-/// A kernel with the ABI its launches follow, on any tensors that ABI accepts.
+/// A kernel with the ABI its launches follow, on any tensors that ABI accepts: one launch of a composite.
 #[derive(Debug, Clone)]
 pub struct EmittedKernel {
     pub kernel: GeneratedKernel,
@@ -42,6 +42,13 @@ pub struct EmittedKernel {
     pub rets: Vec<BufferContract>,
     /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
     pub scalars: Vec<u32>,
+    /// The composite's operand that each of its arguments is, and its result that each of its results is.
+    pub operands: Vec<u32>,
+    pub results: Vec<u32>,
+    /// The composite's scratch buffer that each of its scratch parameters is in, and the byte that it starts at.
+    pub scratch: Vec<(u32, u64)>,
+    /// What of the scratch buffers holds zeros when it starts.
+    pub zeroed_scratch: Vec<ScratchZeroRegion>,
 }
 
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
