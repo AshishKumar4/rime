@@ -26,7 +26,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     plan_depthwise_conv1d_bwd_sums_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
     emit_recurrence_bwd_ptx_with_facts, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
@@ -724,6 +724,7 @@ impl Stage4RecurrencePlan {
                     requested_key_heads: self.key_heads,
                     requested_chunks: self.chunks,
                     reads: self.reads,
+                    slots: self.slots,
                     req,
                 })
             }
@@ -734,6 +735,7 @@ impl Stage4RecurrencePlan {
                     requested_key_heads: self.key_heads,
                     requested_chunks: self.chunks,
                     reads: self.reads,
+                    slots: self.slots,
                     req,
                 })
             }
@@ -747,6 +749,7 @@ impl Stage4RecurrencePlan {
                     requested_key_heads: self.key_heads,
                     requested_chunks: self.chunks,
                     reads: self.reads,
+                    slots: self.slots,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -1083,6 +1086,7 @@ impl Stage4RecurrencePlan {
             key_heads,
             chunks,
             reads,
+            slots,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1223,6 +1227,7 @@ fn build_recurrence_plan(
                 key_heads: 0,
                 chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1447,6 +1452,7 @@ fn build_recurrence_plan(
                 key_heads: 0,
                 chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1550,6 +1556,7 @@ fn build_recurrence_plan(
                 key_heads,
                 chunks,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1632,6 +1639,7 @@ fn build_recurrence_plan(
                 key_heads,
                 chunks,
                 reads,
+                slots,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1732,6 +1740,7 @@ fn build_recurrence_plan(
                 key_heads: 0,
                 chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1850,6 +1859,7 @@ fn build_recurrence_plan(
                 key_heads: 0,
                 chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,

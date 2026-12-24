@@ -38,7 +38,7 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
@@ -3765,6 +3765,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 requested_key_heads: 2,
                 requested_chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3785,6 +3786,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_key_heads: 2,
             requested_chunks: 0,
             reads: false,
+            slots: ChunkSlots::NONE,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3810,6 +3812,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_key_heads: 2,
             requested_chunks: 9,
             reads: false,
+            slots: ChunkSlots::NONE,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};

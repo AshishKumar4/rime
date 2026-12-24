@@ -34,7 +34,7 @@ pub mod step;
 pub mod walk;
 
 pub use chunk_bwd::{
-    ChunkRecurrenceBwdSpec, emit_recurrence_chunk_bwd_dq_dh_ptx,
+    ChunkRecurrenceBwdSpec, ChunkSlots, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx,
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, plan_recurrence_chunk_bwd_dq_dh_with_facts,
     plan_recurrence_chunk_bwd_wy_key_with_facts,
@@ -4692,6 +4692,7 @@ mod tests {
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: dqdh_req,
                 })
                 .unwrap();
@@ -4738,6 +4739,7 @@ mod tests {
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         has_state_out: false,
@@ -4921,6 +4923,7 @@ mod tests {
                     requested_key_heads: 0,
                     requested_chunks: 0,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: bwd_req,
                 })
                 .unwrap();
@@ -4954,6 +4957,7 @@ mod tests {
                     requested_key_heads: 0,
                     requested_chunks: 0,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
                 })
                 .unwrap();
@@ -5073,6 +5077,7 @@ mod tests {
                 requested_key_heads: 0,
                 requested_chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 req: bwd_ph_req,
             })
             .unwrap();
@@ -5154,6 +5159,7 @@ mod tests {
                     requested_key_heads: 0,
                     requested_chunks: 0,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdDqDh,
                         decay: DecayKind::None,
@@ -5250,6 +5256,7 @@ mod tests {
                 requested_key_heads: 0,
                 requested_chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 req: RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::ChunkBwdDqDh,
                     decay: DecayKind::PerKeyDim,
@@ -5381,6 +5388,7 @@ mod tests {
                     requested_key_heads: 0,
                     requested_chunks: 0,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         dtype: MmaDType::Bf16,
@@ -5573,6 +5581,7 @@ mod tests {
                     requested_key_heads: 0,
                     requested_chunks: 0,
                     reads: false,
+                    slots: ChunkSlots::NONE,
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
@@ -6009,6 +6018,7 @@ mod tests {
                 requested_key_heads: 0,
                 requested_chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 req: RecurrencePlanRequest {
                     kind,
                     seq_len: 128,

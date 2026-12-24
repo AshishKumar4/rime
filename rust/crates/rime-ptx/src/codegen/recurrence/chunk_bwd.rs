@@ -67,7 +67,33 @@ pub struct ChunkRecurrenceBwdSpec {
     /// beta k v^T`, its Gram `beta_i R_i . K_j 2^(g_i - g_j)` and `W = T (beta R 2^g)`; false, the keys' own (`R =
     /// K`). The states' and outputs' launches read `W` alone, so they take none.
     pub reads: bool,
+    /// A forked call's table of memories (`ChunkSlots`): the documents of a packed row's chunk table each
+    /// entering a slot's memory and leaving its final in one, the state's walk and its gradient's alone; none
+    /// for an unforked call.
+    pub slots: ChunkSlots,
     pub req: RecurrencePlanRequest,
+}
+
+/// A forked call's table of memories: its `given` memories (`F32 [B, S', Hv, Dk, Dv]`, the states' walk's
+/// operand in a state's place, a row's start and a cache's), then the `held` slots its documents store their
+/// finals in (`F32 [B, H, Hv, Dk, Dv]`, the walk's result). A document enters slot `load` (one-based over the
+/// given then the held; zero, a zero memory) and leaves its final in held slot `store` (zero, none), each a
+/// chunk's word of the forks table (`S32 [B, NC, 2]`, its first chunk's load, its last chunk's store), which
+/// only a later document of the row enters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkSlots {
+    pub given: u32,
+    pub held: u32,
+}
+
+impl ChunkSlots {
+    /// An unforked call's: no table.
+    pub const NONE: Self = Self { given: 0, held: 0 };
+
+    /// Whether the call is forked.
+    pub const fn forked(self) -> bool {
+        self.given > 0 || self.held > 0
+    }
 }
 
 impl ChunkRecurrenceBwdSpec {
@@ -80,6 +106,15 @@ impl ChunkRecurrenceBwdSpec {
     /// (`ChunkIntra`) read reads of their own; every other chunked launch reads `W` or the keys.
     pub const fn reads_taken(&self) -> bool {
         !self.reads || matches!(self.req.kind, RecurrenceKernelKind::ChunkIntra)
+    }
+
+    /// Whether the launch takes the table of memories `spec` asks of it (`slots`): the states' walk and its
+    /// gradient's alone, over a packed row's chunk table; every other chunked launch reads each chunk's entering
+    /// state from the walk's tape.
+    pub const fn slots_taken(&self) -> bool {
+        !self.slots.forked()
+            || (self.requested_chunks > 0
+                && matches!(self.req.kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh))
     }
 
     /// Whether the value heads group evenly over the key heads, each key head read by `num_heads / key_heads`
