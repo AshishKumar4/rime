@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rime_graph::{Access, AccessKind, Kind};
-use rime_ptx::codegen::abi::CertifiedLaunch;
+use rime_ptx::codegen::abi::{CertifiedLaunch, FormalScratchSpec};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::tensor::contract;
@@ -162,6 +162,31 @@ pub(crate) struct Pair {
     pub(crate) shape: BufferContract,
 }
 
+/// What a launch does with the memory of its scratch `views` (each a slot, the byte it starts at, its bytes and its
+/// ABI's contract): reads a slot where a view needs what is there, and writes all of it where the views it writes
+/// from nothing cover it, which the views of a composite's launches in turn do.
+fn scratch_accesses(views: &[(usize, u64, u64, FormalScratchSpec)], slots: &[Slot]) -> Vec<Access> {
+    let mut held: Vec<usize> = views.iter().map(|view| view.0).collect();
+    held.sort_unstable();
+    held.dedup();
+    let mut accesses = Vec::with_capacity(held.len());
+    for slot in held {
+        let of = || views.iter().filter(move |view| view.0 == slot);
+        let reads = of().any(|view| view.3.needs_initialized);
+        if !of().any(|view| view.3.writes_output) {
+            accesses.extend(reads.then(|| read(slot)));
+            continue;
+        }
+        let written = of().filter(|view| view.3.writes_output && !view.3.needs_initialized);
+        let mut whole: Vec<(u64, u64)> = written.map(|view| (view.1, view.1 + view.2)).collect();
+        whole.sort_unstable();
+        let reached = whole.iter().try_fold(0, |end, &(first, last)| (first <= end).then_some(end.max(last)));
+        let all = reached.is_some_and(|end| end >= slots[slot].bytes);
+        accesses.push(Access { tensor: slot, kind: AccessKind::Write { reads, all } });
+    }
+    accesses
+}
+
 fn read(tensor: usize) -> Access {
     Access {
         tensor,
@@ -313,6 +338,7 @@ impl Step {
         if specs.len() != scratch.len() {
             return Err(RuntimeError::Buffers(format!("{} scratch views for a kernel of {}", scratch.len(), specs.len())));
         }
+        let mut views = Vec::with_capacity(scratch.len());
         for (spec, &(slot, first)) in specs.iter().zip(&scratch) {
             let span = spec.eval_size_bytes(&arg_contracts, &ret_contracts, certified.grid());
             let span = span.map_err(RuntimeError::Buffers)?;
@@ -323,6 +349,7 @@ impl Step {
                     "a scratch view of {span} bytes aligned to {align} from byte {first} of {bytes}"
                 )));
             }
+            views.push((slot, first, span, *spec));
         }
         let zeroed: Vec<usize> = kernel.zeroed().map(|index| rets[index]).collect();
         for &slot in &zeroed {
@@ -340,11 +367,7 @@ impl Step {
             .iter()
             .filter(|slot| !rets.contains(slot))
             .map(|&slot| read(slot));
-        // What it writes of its scratch, it may also read.
-        let mut held: Vec<usize> = scratch.iter().map(|(slot, _)| *slot).collect();
-        held.sort_unstable();
-        held.dedup();
-        let accesses = inputs.chain(results).chain(held.into_iter().map(update)).collect();
+        let accesses = inputs.chain(results).chain(scratch_accesses(&views, &self.slots)).collect();
         let kernel = kernel.clone();
         let operands = |slots: Vec<usize>, contracts: Vec<BufferContract>| -> Vec<Operand> {
             let pairs = slots.into_iter().zip(contracts);
