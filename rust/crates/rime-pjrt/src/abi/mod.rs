@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use types::*;
 
-use crate::client::{Backend, Buffer, Client, Event, Executable, strided};
+use rime_xla::wire::DeviceTarget;
+
+use crate::client::{Backend, Buffer, Client, Event, Executable, Held, strided};
 use crate::program::Shape;
 use crate::sharding::Split;
 use crate::{Code, Element, Error};
@@ -278,6 +280,34 @@ struct DeviceHandle {
     text: String,
     /// The one memory it has.
     memories: [*mut PJRT_Memory; 1],
+    /// What it says of itself by name, whose texts `_capability` holds.
+    attributes: Vec<PJRT_NamedValue>,
+    _capability: String,
+}
+
+/// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
+/// (in `capability`, whose bytes stay where they are as long as it does), and how many multiprocessors it has.
+fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_NamedValue> {
+    let named = |name: &'static str, type_, value, value_size| PJRT_NamedValue {
+        struct_size: PJRT_NamedValue::SIZE,
+        extension_start: null_mut(),
+        name: name.as_ptr().cast(),
+        name_size: name.len(),
+        type_,
+        value,
+        value_size,
+    };
+    target.map_or_else(Vec::new, |target| {
+        vec![
+            named(
+                "compute_capability",
+                PJRT_NamedValue_kString,
+                PJRT_NamedValue_Value { string_value: capability.as_ptr().cast() },
+                capability.len(),
+            ),
+            named("core_count", PJRT_NamedValue_kInt64, PJRT_NamedValue_Value { int64_value: target.sm_count.into() }, 1),
+        ]
+    })
 }
 
 type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
@@ -428,7 +458,12 @@ impl ClientHandle {
             }));
             let text = format!("{}:{id}", handle.name);
             let client = Arc::clone(&handle.client);
-            let device = DeviceHandle { client, id: *id, nth, kind, text, memories: [memory.cast()] };
+            let target = handle.client.backend().target().device.as_ref();
+            let capability = target.map_or_else(String::new, |target| format!("{}.{}", target.sm_major, target.sm_minor));
+            let attributes = attributes(target, &capability);
+            let memories = [memory.cast()];
+            let device =
+                DeviceHandle { client, id: *id, nth, kind, text, memories, attributes, _capability: capability };
             let device: *mut PJRT_Device = Box::into_raw(Box::new(device)).cast();
             // SAFETY: the memory was just made, and nothing else has it yet.
             unsafe { (*memory).devices = [device] };
@@ -734,7 +769,8 @@ functions! {
     }
 
     fn description_attributes(args: PJRT_DeviceDescription_Attributes_Args) {
-        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+        let device: &DeviceHandle = behind((*args).device_description)?;
+        ((*args).attributes, (*args).num_attributes) = (device.attributes.as_ptr(), device.attributes.len());
     }
 
     fn description_kind(args: PJRT_DeviceDescription_Kind_Args) {
@@ -764,6 +800,24 @@ functions! {
         (*args).local_hardware_id = behind::<_, DeviceHandle>((*args).device)?.nth as c_int;
     }
 
+    /// What the backend says is held of the device's memory, where it can: every flag a caller of this header reads is
+    /// set or said not to be.
+    fn device_memory_stats(args: PJRT_Device_MemoryStats_Args) {
+        let device: &DeviceHandle = behind((*args).device)?;
+        let Some(Held { in_use, limit }) = device.client.backend().memory(device.id)? else {
+            return Err(Error::unimplemented("statistics of the memory of this device"));
+        };
+        // Each field by itself, as the caller sets only the header and the device: no reference to the whole. What is
+        // free is the device's sum, not its largest block, so that is said not to be known.
+        let bytes = |bytes: u64| i64::try_from(bytes).map_err(|_| Error::internal("a device of more bytes than an i64 counts"));
+        (*args).bytes_in_use = bytes(in_use)?;
+        ((*args).bytes_limit, (*args).bytes_limit_is_set) = (bytes(limit)?, true);
+        ((*args).peak_bytes_in_use_is_set, (*args).num_allocs_is_set, (*args).largest_alloc_size_is_set) = (false, false, false);
+        ((*args).bytes_reserved_is_set, (*args).peak_bytes_reserved_is_set) = (false, false);
+        ((*args).bytes_reservable_limit_is_set, (*args).largest_free_block_bytes_is_set) = (false, false);
+        ((*args).pool_bytes_is_set, (*args).peak_pool_bytes_is_set, (*args).peak_allocated_bytes_is_set) = (false, false, false);
+    }
+
     fn device_memories(args: PJRT_Device_AddressableMemories_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
         ((*args).memories, (*args).num_memories) = (device.memories.as_ptr(), device.memories.len());
@@ -773,9 +827,12 @@ functions! {
         (*args).memory = behind::<_, DeviceHandle>((*args).device)?.memories[0];
     }
 
+    /// What its description says: XLA's client of API 0.92 and later asks the device, not its description.
     fn device_attributes(args: PJRT_Device_GetAttributes_Args) {
+        // The device holds them for as long as the client is.
         unsafe extern "C" fn nothing(_: *mut PJRT_Device_Attributes) {}
-        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+        let device: &DeviceHandle = behind((*args).device)?;
+        ((*args).attributes, (*args).num_attributes) = (device.attributes.as_ptr(), device.attributes.len());
         (*args).device_attributes = null_mut();
         (*args).attributes_deleter = Some(nothing);
     }
@@ -1443,7 +1500,7 @@ pub const fn api<P: Plugin>() -> Api {
         Device_LocalHardwareId: Some(device_local_id),
         Device_AddressableMemories: Some(device_memories),
         Device_DefaultMemory: Some(device_default_memory),
-        Device_MemoryStats: Some(unsupported),
+        Device_MemoryStats: Some(device_memory_stats),
         Memory_Id: Some(memory_id),
         Memory_Kind: Some(memory_kind),
         Memory_DebugString: Some(memory_debug),

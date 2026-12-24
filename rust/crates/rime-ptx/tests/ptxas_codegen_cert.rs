@@ -2487,6 +2487,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: true,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2514,6 +2515,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2700,6 +2702,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         round_logits: false,
                         emit_best: true,
                         keep_oob_logsumexp: false,
+                        store_logits: false,
                     })
                     .unwrap(),
                 ),
@@ -2775,6 +2778,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             })
             .unwrap();
             check_clean_cubin(
@@ -3945,9 +3949,9 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
         Ty::F64,
     ];
-    const UNARY: [Unary; 23] = [
-        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::ExpMinusOne, Unary::Floor,
-        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
+    const UNARY: [Unary; 25] = [
+        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::Exp2, Unary::ExpMinusOne, Unary::Floor,
+        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::Log2, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
         Unary::Not, Unary::Popcnt, Unary::RoundAwayFromZero, Unary::RoundEven, Unary::Rsqrt, Unary::Sign,
         Unary::Sine, Unary::Sqrt, Unary::Tan, Unary::Tanh,
     ];

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use super::{Speeds, partition};
 use crate::ahead::exposed;
 use crate::Error;
-use crate::compile::{Action, Compiled, Step, Target, Until, compile, finish};
+use crate::compile::{Action, Compiled, Step, Target, Until, compile, finish, least};
 use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
@@ -100,8 +100,9 @@ fn part(bytes: &[u8], shape: &Shape, split: Option<&Split>, device: usize) -> Ve
 /// Checks that as many devices as `options` say compute what one does of `program`, by its definition and as compiled for a device, which is
 /// returned.
 fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) -> Compiled {
-    // No program fits into nothing.
-    check_by(program, options, maker, name, (|maker| (maker.random.below(2) == 0).then_some(0), compile))
+    // The way that takes the least memory, or the first.
+    let by: Compiler = if maker.random.below(2) == 0 { least } else { compile };
+    check_by(program, options, maker, name, (|_| None, by))
 }
 
 type Compiler = fn(Program, &Options, &Target) -> Result<Compiled, Error>;
@@ -214,7 +215,7 @@ fn programs_compute_the_same_however_they_are_split() {
 }
 
 fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
-    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec() })
+    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec(), tf32: false })
 }
 
 fn along(axes: &[Axis]) -> Dim {
@@ -252,7 +253,8 @@ fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
 }
 
 /// What two meshes say of one tensor is compared by the devices, in whatever order each has them: nothing is exchanged
-/// where both say the same, and what has no axis of the first is refused.
+/// where both say the same. Where one has them in no order of the other's axes, the parts of a result are moved to the
+/// devices it has them on as the program ends, each device's where that mesh says.
 #[test]
 fn meshes_may_have_the_devices_in_another_order() {
     let compiled = |devices: Vec<u32>, axis: Axis| {
@@ -263,16 +265,34 @@ fn meshes_may_have_the_devices_in_another_order() {
         program.partitions = 8;
         program.functions[0].params[0].sharding = Some(over(vec![along(&[Axis { stride: 4, size: 2 }])]));
         program.functions[0].results[0] = Some(Sharding { devices, ..over(vec![along(&[axis])]) });
-        let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
-        compile(program, &anywhere(), &on).map(|compiled| exchanges(&compiled.steps).len())
+        let exchanged = check(&program, &anywhere(), &mut maker, &format!("{axis:?}")).steps;
+        exchanges(&exchanged)
     };
     // The first axis of one is the last of the other.
-    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }).ok(), Some(0));
-    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).ok(), Some(1));
+    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }), []);
+    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).len(), 1);
     let mut swapped = ORDER.to_vec();
     swapped.swap(0, 7);
-    let refused = compiled(swapped, Axis { stride: 4, size: 2 }).expect_err("devices in no order of the first mesh's axes");
-    assert!(refused.to_string().contains("share no axes"), "{refused}");
+    assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
+}
+
+/// So it is where one of the meshes has the devices in their own order, which it names by none of them: of two devices,
+/// halves of a tensor are moved from one order to the other, either way.
+#[test]
+fn a_mesh_in_the_devices_own_order_meets_another() {
+    for (from, to) in [(Vec::new(), vec![1, 0]), (vec![1, 0], Vec::new())] {
+        let mut maker = Maker::new(1);
+        let x = maker.param(Element::S32, &[4]);
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[4]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 2;
+        let halves = |devices: Vec<u32>| Sharding { devices, dims: vec![along(&[Axis { stride: 1, size: 2 }])], replicated: Vec::new() };
+        program.functions[0].params[0].sharding = Some(halves(from.clone()));
+        program.functions[0].results[0] = Some(halves(to.clone()));
+        let options = Options { partitions: 2, ..anywhere() };
+        let exchanged = check(&program, &options, &mut maker, &format!("{from:?} to {to:?}")).steps;
+        assert!(matches!(exchanges(&exchanged)[..], [Kind::Permute(_)]), "{from:?} to {to:?}");
+    }
 }
 
 /// Nothing is exchanged that need not be, and results stay as they are made.
@@ -482,7 +502,7 @@ fn sums_that_are_folded_together_are_whole_where_one_has_to_be() {
 #[test]
 fn layers_hold_only_the_weights_they_are_about_to_use() {
     const LAYERS: usize = 12;
-    let compiled = |back: bool, memory: Option<u64>| {
+    let compiled = |back: bool, memory: Option<u64>, way: fn(Program, &Options, &Target) -> Result<Compiled, Error>| {
         let mut maker = Maker::new(1);
         // It takes less to bring a layer's weights together than to add up its results in parts, and less than the layer.
         let of = (Element::F32, &[1 << 16, 4096][..]);
@@ -496,7 +516,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         program.partitions = 8;
         program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
         let on = Target { device: Some(B200), devices: (0..8).collect(), memory };
-        let compiled = compile(program, &anywhere(), &on).expect("a program");
+        let compiled = way(program, &anywhere(), &on).expect("a program");
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
@@ -504,11 +524,12 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
-    let (gathers, tensors, few) = compiled(false, None);
+    let (gathers, tensors, few) = compiled(false, None, compile);
     assert!(gathers == LAYERS && tensors <= 4, "{tensors} tensors of {gathers}");
-    let (gathers, tensors, all) = compiled(true, Some(1 << 40));
+    let (gathers, tensors, all) = compiled(true, Some(1 << 40), compile);
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
-    let (gathers, tensors, less) = compiled(true, Some(1 << 30));
+    // In a memory that no way of it fits, which compiling refuses, the way of it that takes the least.
+    let (gathers, tensors, less) = compiled(true, Some(1 << 30), least);
     // Those that are used again soon are held from one use to the other, beside those on their way.
     let held = 2 * LAYERS - gathers;
     assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= held + 4, "{tensors} tensors of {gathers}");

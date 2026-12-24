@@ -14,6 +14,7 @@ mod c_api_abi;
 pub mod compile;
 #[cfg(feature = "c-api")]
 pub mod cubin_cache;
+pub mod fusion_wire;
 pub mod loops;
 pub mod plan;
 pub mod schema;

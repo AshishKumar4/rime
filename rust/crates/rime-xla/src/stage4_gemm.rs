@@ -278,6 +278,9 @@ pub struct Stage4GemmPlan {
     pub round_logits: bool,
     pub emit_best: bool,
     pub keep_oob_logsumexp: bool,
+    /// Whether a `LinearCe` forward also stores its logits (`LinearCeSpec::store_logits`), its composite's
+    /// `store_logits` attribute.
+    pub store_logits: bool,
     pub b_kn: bool,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
@@ -475,6 +478,7 @@ impl Stage4GemmPlan {
                 }
                 if self.round_logits
                     || self.emit_best
+                    || self.store_logits
                     || self.keep_oob_logsumexp
                 {
                     return Err("GEMM plan carries unsupported or GEMV/LinearCe-only fields".into());
@@ -528,6 +532,7 @@ impl Stage4GemmPlan {
                     && self.req.requested_splits != 0)
                     || self.round_logits
                     || self.emit_best
+                    || self.store_logits
                     || self.keep_oob_logsumexp
                 {
                     return Err("grouped GEMM plan carries unsupported or GEMV/LinearCe-only fields".into());
@@ -562,6 +567,7 @@ impl Stage4GemmPlan {
                 }
                 if self.round_logits
                     || self.emit_best
+                    || self.store_logits
                     || self.keep_oob_logsumexp
                     || self.b_kn
                     || self.epilogue_scales.any()
@@ -655,6 +661,7 @@ impl Stage4GemmPlan {
                     || self.round_pre_act
                     || self.req.requested_splits != 0
                     || self.round_logits
+                    || self.store_logits
                     || self.b_kn
                     || self.epilogue_scales.any()
                 {
@@ -721,6 +728,7 @@ impl Stage4GemmPlan {
                 round_logits: self.round_logits,
                 emit_best: self.emit_best,
                 keep_oob_logsumexp: false,
+                store_logits: self.store_logits,
             }),
             GemmKernelKind::LinearCeMerge => Stage4GemmKernelSpec::LinearCeMerge(LinearCeSpec {
                 target_sm: self.target_sm,
@@ -728,6 +736,7 @@ impl Stage4GemmPlan {
                 round_logits: false,
                 emit_best: self.emit_best,
                 keep_oob_logsumexp: self.keep_oob_logsumexp,
+                store_logits: false,
             }),
         };
         Ok((spec, facts))
@@ -812,7 +821,8 @@ impl Stage4GemmPlan {
             }
             GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
                 out.push(u8::from(self.round_logits));
-                out.push(u8::from(self.emit_best));
+                // Its outputs past the summaries: bit 0 the best columns, bit 1 the logits.
+                out.push(u8::from(self.emit_best) | (u8::from(self.store_logits) << 1));
             }
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {}
         }
@@ -888,25 +898,25 @@ impl Stage4GemmPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let (io_dtype, mut round_pre_act, mut requested_splits, round_logits, emit_best) = match kind {
+        let (io_dtype, mut round_pre_act, mut requested_splits, round_logits, outputs) = match kind {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
                 io_dtype_from_u8(cur.read_u8()?)?,
                 cur.read_bool()?,
                 cur.read_u32()?,
                 false,
-                false,
-            ),
-            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
-                ReductionIoDType::F32,
-                false,
                 0,
-                cur.read_bool()?,
-                cur.read_bool()?,
             ),
+            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
+                (ReductionIoDType::F32, false, 0, cur.read_bool()?, cur.read_u8()?)
+            }
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
-                (ReductionIoDType::F32, false, 0, false, false)
+                (ReductionIoDType::F32, false, 0, false, 0)
             }
         };
+        if outputs > 0b11 {
+            return Err(XlaError::Wire(format!("unknown Stage4GemmPlan LinearCe outputs {outputs:#x}")));
+        }
+        let (emit_best, store_logits) = (outputs & 1 != 0, outputs & 2 != 0);
         let mut hooks = PlanHooks::default();
         let mut first = false;
         let mut scatter = false;
@@ -1015,6 +1025,7 @@ impl Stage4GemmPlan {
             round_logits,
             emit_best,
             keep_oob_logsumexp,
+            store_logits,
             b_kn,
             epilogue_scales,
             input_tiled_scales,
@@ -1532,6 +1543,7 @@ fn build_gemm_plan(
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
                 b_kn,
                 epilogue_scales,
                 input_tiled_scales,
@@ -1749,6 +1761,7 @@ fn build_gemm_plan(
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
@@ -1897,6 +1910,7 @@ fn build_gemm_plan(
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
@@ -1923,12 +1937,13 @@ fn build_gemm_plan(
             };
             let has_bias = attrs.take_bool("has_bias", req.operands.len() == 4)?;
             let round_logits = attrs.take_bool("round_logits", false)?;
+            let store_logits = attrs.take_bool("store_logits", false)?;
             let emit_best = attrs.take_bool(
                 "emit_best",
                 if results_optional && req.results.is_empty() {
                     req.operands.len() >= 6
                 } else {
-                    req.results.len() == 5
+                    req.results.len() == 5 + usize::from(store_logits)
                 },
             )?;
             let accurate = attrs.take_bool("accurate", false)?;
@@ -1980,6 +1995,7 @@ fn build_gemm_plan(
                 round_logits,
                 emit_best,
                 keep_oob_logsumexp: false,
+                store_logits,
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
@@ -2046,6 +2062,7 @@ fn build_gemm_plan(
                 round_logits: false,
                 emit_best,
                 keep_oob_logsumexp,
+                store_logits: false,
                 b_kn: false,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
