@@ -3603,7 +3603,7 @@ mod tests {
         let got_dinj = read_f32s(&res_bwd.buffers[6]);
         for r in 0..rows {
             let b = r / group as usize;
-            let inv = got_inv[r] as f64;
+            let inv = ref_inv[r];
             let coeff = -(inv * inv * inv / (cols as f64)) * (d_inv[r] as f64);
             let mut exp_dinj = 0.0f64;
             for c in 0..cols {
@@ -3647,6 +3647,52 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fwd_plain.formal_abi.ret_specs.len(), 1);
+        // 4. StatsOnly with `inverse_rounded=true` must still save exact unrounded FP32 `inv_rms`
+        //    so backward pullback cubes the true inverse rather than a BF16-rounded value.
+        let fwd_ir = emit_row_norm_fwd_ptx(RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: true,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        })
+        .unwrap();
+        let pair_row: Vec<f32> = (0..cols).map(|c| if c % 2 == 0 { 1.0 } else { 2.0 }).collect();
+        let res_ir = run_ptx_grid(
+            &fwd_ir.ptx_text,
+            [1, 1],
+            fwd_ir.threads_per_block,
+            fwd_ir.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&pair_row), vec![0u8; 4]],
+        );
+        let ir_inv = read_f32s(&res_ir.buffers[1])[0];
+        let exp_ir_inv = 1.0f64 / (2.5f64 + eps as f64).sqrt();
+        assert!(
+            (ir_inv as f64 - exp_ir_inv).abs() <= 1e-5,
+            "StatsOnly + inverse_rounded=true must save unrounded f32 inv_rms: got {ir_inv}, exp {exp_ir_inv}"
+        );
         assert!(emit_row_norm_fwd_ptx(RowNormSpec {
             has_weight: true,
             ..RowNormSpec {

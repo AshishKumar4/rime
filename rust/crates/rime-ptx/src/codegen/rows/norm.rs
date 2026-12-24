@@ -574,9 +574,11 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
             body.push("rsqrt.approx.ftz.f32 %f_inv, %f_msq;".into());
         }
     }
-    body.push("mov.f32 %f_mult, %f_inv;".into());
-    if spec.inverse_rounded {
-        emit_round_to_io_f32(&mut body, "%f_mult", spec.io_dtype);
+    if !is_stats_only {
+        body.push("mov.f32 %f_mult, %f_inv;".into());
+        if spec.inverse_rounded {
+            emit_round_to_io_f32(&mut body, "%f_mult", spec.io_dtype);
+        }
     }
 
     // Thread 0 stores saved statistics for backward.
@@ -588,7 +590,7 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
         body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
         body.push("st.global.f32 [%rd_optr], %f_msq;".into());
     } else if is_stats_only {
-        body.push("st.global.f32 [%rd_optr], %f_mult;".into());
+        body.push("st.global.f32 [%rd_optr], %f_inv;".into());
     } else {
         body.push("st.global.f32 [%rd_optr], %f_msq;".into());
     }
