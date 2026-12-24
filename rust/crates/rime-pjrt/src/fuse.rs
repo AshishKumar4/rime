@@ -152,6 +152,8 @@ const fn unary(op: Unary) -> Option<loops::Unary> {
         Unary::Cosine => loops::Unary::Cosine,
         Unary::Exp => loops::Unary::Exp,
         Unary::ExpMinusOne => loops::Unary::ExpMinusOne,
+        Unary::Exp2 => loops::Unary::Exp2,
+        Unary::Log2 => loops::Unary::Log2,
         Unary::Floor => loops::Unary::Floor,
         Unary::IsFinite => loops::Unary::IsFinite,
         Unary::LeadingZeros => loops::Unary::LeadingZeros,

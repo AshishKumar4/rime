@@ -361,7 +361,9 @@ fn functions_are_as_near_as_their_numbers_allow() {
     near_at(&turns, Unary::Tan, 1, f64::tan);
     let near = |op, by, want| near_at(&points, op, by, want);
     near(Unary::Exp, 3, f64::exp);
+    near(Unary::Exp2, 3, f64::exp2);
     near(Unary::Log, 3, f64::ln);
+    near(Unary::Log2, 4, f64::log2);
     near(Unary::Tanh, 4, f64::tanh);
     near(Unary::Logistic, 4, |x| if x < -87.0 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) });
     near(Unary::Cbrt, 1, f64::cbrt);
@@ -424,8 +426,10 @@ fn functions_of_64_bits_are_as_near_as_theirs() {
         assert!(worst <= by, "{op:?} of {point:e} is {:e}, not {found:e}: {worst}", want(point));
     };
     near(Unary::Exp, 2, &points, f64::exp);
+    near(Unary::Exp2, 3, &points, f64::exp2);
     near(Unary::ExpMinusOne, 4, &points, f64::exp_m1);
     near(Unary::Log, 2, &points, f64::ln);
+    near(Unary::Log2, 3, &points, f64::log2);
     near(Unary::LogPlusOne, 4, &points, f64::ln_1p);
     near(Unary::Logistic, 4, &points, |x| if x < -709.0 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) });
     near(Unary::Tanh, 6, &points, f64::tanh);

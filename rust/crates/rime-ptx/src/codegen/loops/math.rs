@@ -311,6 +311,7 @@ impl Writer {
             Unary::Sqrt => self.v("sqrt.rn.f32", &[a]),
             Unary::Rsqrt => self.v("rsqrt.approx.f32", &[a]),
             Unary::Exp => self.exp(a),
+            Unary::Exp2 => self.exp2(a),
             Unary::Logistic => {
                 let minus = self.v("neg.f32", &[a]);
                 let exp = self.exp(&minus);
@@ -320,6 +321,10 @@ impl Writer {
             Unary::Tanh if ty == Ty::Bf16 => self.v("tanh.approx.f32", &[a]),
             Unary::Tanh => self.tanh(a),
             Unary::Log => self.log(false, a),
+            Unary::Log2 => {
+                let log = self.log(false, a);
+                self.v("mul.f32", &[&log, &f32_bits(std::f32::consts::LOG2_E)])
+            }
             _ => {
                 let wide = self.w("cvt.f64.f32", &[a]);
                 let val = match op {
@@ -379,10 +384,27 @@ impl Writer {
         let rest = self.v("fma.rn.f32", &[&count, &f32_bits(-0.693_145_75), &a]);
         let rest = self.v("fma.rn.f32", &[&count, &f32_bits(-1.428_606_8e-6), &rest]);
         let rest = self.v("mul.f32", &[&rest, &f32_bits(PER_BIT)]);
-        let power = self.v("ex2.approx.f32", &[&rest]);
-        let half = self.v("mul.f32", &[&count, &f32_bits(0.5)]);
+        self.power_of_two(&rest, &count)
+    }
+
+    /// `2^a`: of `a` a whole `n` and a rest of less than 1, which the subtraction leaves exact, whose power's
+    /// approximation is within 2 units in the last place, and `2^n`, exact.
+    fn exp2(&mut self, a: &str) -> String {
+        // Past these it is infinite, or zero, and `n` stays one that two powers of 2 make up.
+        let a = self.v("max.NaN.f32", &[a, &f32_bits(-160.0)]);
+        let a = self.v("min.NaN.f32", &[&a, &f32_bits(144.0)]);
+        let count = self.v("cvt.rni.f32.f32", &[&a]);
+        let rest = self.v("sub.f32", &[&a, &count]);
+        self.power_of_two(&rest, &count)
+    }
+
+    /// `2^(rest + count)`, of a whole `count`: `2^rest`'s approximation times `2^count` in two halves, as one alone may
+    /// be no number where the product is.
+    fn power_of_two(&mut self, rest: &str, count: &str) -> String {
+        let power = self.v("ex2.approx.f32", &[rest]);
+        let half = self.v("mul.f32", &[count, &f32_bits(0.5)]);
         let half = self.v("cvt.rmi.f32.f32", &[&half]);
-        let other = self.v("sub.f32", &[&count, &half]);
+        let other = self.v("sub.f32", &[count, &half]);
         let (half, other) = (self.v("ex2.approx.f32", &[&half]), self.v("ex2.approx.f32", &[&other]));
         let power = self.v("mul.f32", &[&power, &half]);
         self.v("mul.f32", &[&power, &other])
@@ -551,6 +573,25 @@ impl Writer {
         let count = self.w("cvt.rni.f64.f64", &[&count]);
         let rest = self.w("fma.rn.f64", &[&count, &f64_bits(-std::f64::consts::LN_2), &of]);
         let rest = self.w("fma.rn.f64", &[&count, &f64_bits(-LN_2_REST), &rest]);
+        self.exp_scaled_f64(&rest, &count)
+    }
+
+    /// `2^a`: of `a` a whole `n` and a rest of less than 1, which the subtraction leaves exact, `e^(rest ln 2)` times
+    /// `2^n`, exact.
+    fn exp2_f64(&mut self, a: &str) -> String {
+        // Past these it is zero or infinite. There is no 64-bit maximum that keeps what is no number.
+        let low = self.p("setp.lt.f64", &[a, &f64_bits(-1160.0)]);
+        let of = self.w("selp.b64", &[&f64_bits(-1160.0), a, &low]);
+        let high = self.p("setp.gt.f64", &[&of, &f64_bits(1160.0)]);
+        let of = self.w("selp.b64", &[&f64_bits(1160.0), &of, &high]);
+        let count = self.w("cvt.rni.f64.f64", &[&of]);
+        let rest = self.w("sub.f64", &[&of, &count]);
+        let rest = self.w("mul.f64", &[&rest, &f64_bits(std::f64::consts::LN_2)]);
+        self.exp_scaled_f64(&rest, &count)
+    }
+
+    /// `e^rest 2^count`, of a `rest` of no more than half of `ln 2` and a whole `count`.
+    fn exp_scaled_f64(&mut self, rest: &str, count: &str) -> String {
         let mut factor = 1.0;
         let mut series: Vec<f64> = (1..=13).map(|nth| {
             factor /= f64::from(nth);
@@ -558,9 +599,9 @@ impl Writer {
         }).collect();
         series.reverse();
         series.push(1.0);
-        let power = self.polynomial(true, &rest, &series);
+        let power = self.polynomial(true, rest, &series);
         // By two powers of 2, since one may be no number where the product is.
-        let count = self.w("cvt.rzi.s64.f64", &[&count]);
+        let count = self.w("cvt.rzi.s64.f64", &[count]);
         let half = self.w("shr.s64", &[&count, "1"]);
         let other = self.w("sub.u64", &[&count, &half]);
         [half, other].iter().fold(power, |power, count| {
@@ -750,8 +791,13 @@ impl Writer {
                 self.p("setp.lt.f64", &[&size, &f64_bits(f64::INFINITY)])
             }
             Unary::Exp => self.exp_f64(a),
+            Unary::Exp2 => self.exp2_f64(a),
             Unary::ExpMinusOne => self.exp_less_one(a),
             Unary::Log => self.log(true, a),
+            Unary::Log2 => {
+                let log = self.log(true, a);
+                self.w("mul.f64", &[&log, &f64_bits(std::f64::consts::LOG2_E)])
+            }
             Unary::LogPlusOne => self.log_plus_one(a),
             Unary::Sine | Unary::Cosine | Unary::Tan => self.waves(op, a),
             Unary::Logistic => {

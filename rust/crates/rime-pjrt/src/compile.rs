@@ -200,8 +200,12 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     if let Some(device) = &target.device {
         for_kernels(&mut local.program, device)?;
     }
-    let (mut without, mut refused) = (BTreeSet::new(), BTreeSet::new());
-    let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut refused)?;
+    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut declined, &mut refused)?;
+    if !declined.is_empty() {
+        let declined: Vec<String> = declined.into_iter().collect();
+        return Err(Error::unimplemented(format!("these composites, which no kernel takes: {}", declined.join("; "))));
+    }
     if !refused.is_empty() {
         let refused: Vec<String> = refused.into_iter().collect();
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
