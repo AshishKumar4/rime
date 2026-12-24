@@ -4304,7 +4304,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             Node::Load { input: 0, at: Index::dim(0).times(columns).plus(&Index::dim(1)) },
             Node::Binary(Binary::Minimum, 1, 2),
         ];
-        let fold = Fold { dims: vec![columns as u64], inits: vec![0], next: vec![3] };
+        let fold = Fold::alone(vec![columns as u64], vec![0], vec![3]);
         kernels.push((
             format!("loops_fold_{ty:?}"),
             Loops {

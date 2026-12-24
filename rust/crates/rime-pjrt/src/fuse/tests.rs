@@ -1371,12 +1371,14 @@ fn operations_on_the_same_elements_are_one_kernel() {
     near(&found, &want, &compiled);
 }
 
+/// Folds of a few thousand turns are shared by the threads of a warp, and longer ones are folded in pieces first.
 #[test]
 fn long_reductions_and_products_are_folded_in_pieces() {
     let mut maker = Maker::new(2);
     let x = maker.param(Element::S32, &[3, 70, 41]);
-    let y = maker.param(Element::Bf16, &[2, 5000]);
-    let all = maker.reduce(0, x, &[0, 1, 2], Binary::Add, 0);
+    let long = maker.param(Element::S32, &[90, 1000]);
+    let y = maker.param(Element::Bf16, &[2, 40000]);
+    let all = maker.reduce(0, long, &[0, 1], Binary::Add, 0);
     let some = maker.reduce(0, x, &[2, 1], Binary::Add, 0);
     let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)], tf32: false };
     let dot = maker.op(0, Op::Dot(dot), &[y, y], (Element::Bf16, &[2]));
