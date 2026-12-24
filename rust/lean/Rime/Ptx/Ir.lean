@@ -10,7 +10,7 @@ Unbounded Lean 4 proofs over the Aeneas-extracted certifying functions of `rime_
 - `encode_tcgen05_idesc_major`: disjoint 32-bit Blackwell instruction descriptor bitfields across
   unscaled (`f16`/`bf16`/`tf32`/`f8f6f4`) and block-scaled (`NvFp4` `ue4m3` vs `MxFp4` `ue8m0`).
 - `checked_align_up`: panic-free exact least aligned power-of-two multiple.
-- `hopper_setmaxnreg_budgets`: panic-free, 8-aligned in hardware bounds `[24, 40]` × `[24, 232]`,
+- `hopper_setmaxnreg_budgets`: panic-free, 8-aligned in hardware bounds `[24, 40]` × `[24, 256]`,
   fitting inside Hopper's 65,536-register CTA pool for all `total_wgs, prod_wgs : u32`.
 - `is_valid_ptx_symbol`: panic-free exact decision procedure for NVIDIA PTX ISA §4.4 identifiers.
 -/
@@ -416,7 +416,7 @@ theorem encode_tcgen05_idesc_major_spec
        exact ⟨hp.1, hp.2.1, hp.2.2.1, hp.2.2.2.1, hp.2.2.2.2⟩))
 
 /-- `hopper_setmaxnreg_budgets` never panics for ANY `(total_wgs, prod_wgs) : u32 × u32`, always
-returns 8-aligned register budgets in `[24, 40]` × `[24, 232]`, and fits within Hopper's
+returns 8-aligned register budgets in `[24, 40]` × `[24, 256]`, and fits within Hopper's
 65,536-register CTA pool across the clamped warpgroup split. -/
 theorem hopper_setmaxnreg_budgets_spec (total_wgs prod_wgs : Std.U32) :
     codegen.ir.hopper_setmaxnreg_budgets total_wgs prod_wgs ⦃ r =>
@@ -424,17 +424,17 @@ theorem hopper_setmaxnreg_budgets_spec (total_wgs prod_wgs : Std.U32) :
       let p_wgs := if prod_wgs.val = 0 then 1 else if prod_wgs.val ≥ n_wgs then n_wgs - 1 else prod_wgs.val
       let c_wgs := n_wgs - p_wgs
       24 ≤ r.1.val ∧ r.1.val ≤ 40 ∧ r.1.val % 8 = 0 ∧
-      24 ≤ r.2.val ∧ r.2.val ≤ 232 ∧ r.2.val % 8 = 0 ∧
+      24 ≤ r.2.val ∧ r.2.val ≤ 256 ∧ r.2.val % 8 = 0 ∧
       r.1.val * 128 * p_wgs + r.2.val * 128 * c_wgs ≤ 65536 ⦄ := by
   unfold codegen.ir.hopper_setmaxnreg_budgets
   have hcheck : ∀ n ∈ [2, 3, 4, 5, 6, 7, 8], ∀ p ∈ [1, 2, 3, 4, 5, 6, 7], p < n →
-      let entry := min 240 (((65536 / (n * 128)) / 8) * 8)
+      let entry := min 248 (((65536 / (n * 128)) / 8) * 8)
       let pdec := if entry < 40 then max 24 entry else 40
       let c := n - p
       let rcons := (((entry * n - pdec * p) / c) / 8) * 8
-      let cinc := min 232 (max 24 rcons)
+      let cinc := min 256 (max 24 rcons)
       24 ≤ pdec ∧ pdec ≤ 40 ∧ pdec % 8 = 0 ∧
-      24 ≤ cinc ∧ cinc ≤ 232 ∧ cinc % 8 = 0 ∧
+      24 ≤ cinc ∧ cinc ≤ 256 ∧ cinc % 8 = 0 ∧
       pdec * 128 * p + cinc * 128 * c ≤ 65536 := by decide
   have hn_spec : (if total_wgs < 2#u32 then ok 2#u32
       else if total_wgs > 8#u32 then ok 8#u32 else ok total_wgs) ⦃ n_wgs =>
@@ -480,8 +480,8 @@ theorem hopper_setmaxnreg_budgets_spec (total_wgs prod_wgs : Std.U32) :
   step as ⟨i1, hi1⟩
   step as ⟨i2, hi2⟩
   step as ⟨raw_entry, hraw_entry⟩
-  have hentry_spec : (if raw_entry > 240#u32 then ok 240#u32 else ok raw_entry) ⦃ entry_regs =>
-      entry_regs.val = min 240 raw_entry.val ⦄ := by
+  have hentry_spec : (if raw_entry > 248#u32 then ok 248#u32 else ok raw_entry) ⦃ entry_regs =>
+      entry_regs.val = min 248 raw_entry.val ⦄ := by
     split <;> simp only [WP.spec_ok] <;> scalar_tac
   apply WP.spec_bind hentry_spec
   intro entry_regs hentry
@@ -493,7 +493,7 @@ theorem hopper_setmaxnreg_budgets_spec (total_wgs prod_wgs : Std.U32) :
     · simp only [WP.spec_ok]; split_ifs <;> scalar_tac
   apply WP.spec_bind hpdec_spec
   intro prod_dec hpdec
-  have hentry_le : entry_regs.val ≤ 240 := by omega
+  have hentry_le : entry_regs.val ≤ 248 := by omega
   have hpdec_le : prod_dec.val ≤ 40 := by rw [hpdec]; split_ifs <;> omega
   step as ⟨i3, hi3⟩
   step as ⟨i4, hi4⟩
@@ -511,32 +511,32 @@ theorem hopper_setmaxnreg_budgets_spec (total_wgs prod_wgs : Std.U32) :
   have hinst := hcheck n_wgs.val hmem_n p_wgs.val hmem_p hp_lt
   dsimp only at hinst ⊢
   rw [← hn_eq, ← hp_eq]
-  have hentry_eq : entry_regs.val = min 240 (65536 / (n_wgs.val * 128) / 8 * 8) := by
+  have hentry_eq : entry_regs.val = min 248 (65536 / (n_wgs.val * 128) / 8 * 8) := by
     rw [hentry, hraw_entry, hi2, hi1, hi]
   have hpdec_eq : prod_dec.val =
-      if min 240 (65536 / (n_wgs.val * 128) / 8 * 8) < 40
-      then max 24 (min 240 (65536 / (n_wgs.val * 128) / 8 * 8)) else 40 := by
+      if min 248 (65536 / (n_wgs.val * 128) / 8 * 8) < 40
+      then max 24 (min 248 (65536 / (n_wgs.val * 128) / 8 * 8)) else 40 := by
     rw [hpdec, hentry_eq]
   have hrcons_eq : raw_cons.val =
-      (min 240 (65536 / (n_wgs.val * 128) / 8 * 8) * n_wgs.val - prod_dec.val * p_wgs.val) /
+      (min 248 (65536 / (n_wgs.val * 128) / 8 * 8) * n_wgs.val - prod_dec.val * p_wgs.val) /
         (n_wgs.val - p_wgs.val) / 8 * 8 := by
     rw [hraw_cons, hi6, hi5, hrem, hi3, hi4, hentry_eq, hc_eq]
   split
-  · rename_i hgt232
+  · rename_i hgt256
     simp only [WP.spec_ok]
-    have hmin : min 232 (max 24 raw_cons.val) = 232 := by scalar_tac
+    have hmin : min 256 (max 24 raw_cons.val) = 256 := by scalar_tac
     rw [hpdec_eq] at hrcons_eq ⊢
     rw [← hrcons_eq, hmin] at hinst
     simpa [hpdec_eq] using hinst
   · split
     · rename_i _ hlt24
       simp only [WP.spec_ok]
-      have hmin : min 232 (max 24 raw_cons.val) = 24 := by scalar_tac
+      have hmin : min 256 (max 24 raw_cons.val) = 24 := by scalar_tac
       rw [hpdec_eq] at hrcons_eq ⊢
       rw [← hrcons_eq, hmin] at hinst
       simpa [hpdec_eq] using hinst
     · simp only [WP.spec_ok]
-      have hmin : min 232 (max 24 raw_cons.val) = raw_cons.val := by scalar_tac
+      have hmin : min 256 (max 24 raw_cons.val) = raw_cons.val := by scalar_tac
       rw [hpdec_eq] at hrcons_eq ⊢
       rw [← hrcons_eq, hmin] at hinst
       simpa [hpdec_eq] using hinst
