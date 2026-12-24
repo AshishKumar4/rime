@@ -1399,8 +1399,11 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if !blackwell_rows_hold(local_q, is_bwd, uses_cta_group_2) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
+        let tc_k = dtype.tcgen05_k();
+        // A forward's query and key heads are the `K` of its scores, as wide as shared memory holds their tiles; a
+        // backward's at most 256, its value head the `K` of `dO · V^T` too.
         if is_bwd {
-            if block_kv != 64 && block_kv != 128 {
+            if block_kv != 64 && block_kv != 128 || head_dim > 256 || !value_dim.is_multiple_of(tc_k) {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -1411,17 +1414,11 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         }
-        let tc_k = dtype.tcgen05_k();
         if head_dim < 16 || !head_dim.is_multiple_of(16) || !head_dim.is_multiple_of(tc_k) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        // A forward's query and key heads are the `K` of its scores, as wide as shared memory holds their tiles.
-        if is_bwd && head_dim > 256 {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        }
-        // A part of the value head (`value_part`, the whole backward) is the `N` of `P · V` (and the `K` of `dO · V^T`
-        // backward).
-        if value_dim < 16 || !value_dim.is_multiple_of(16) || is_bwd && !value_dim.is_multiple_of(tc_k) {
+        // A part of the value head (`value_part`, the whole backward) is the `N` of `P · V`.
+        if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         if value_part(is_bwd, value_dim) > 256 {
@@ -1437,8 +1434,10 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         }
         let max_kv = if is_hopper { 256 } else { 128 };
         if is_bwd {
-            // A backward's tile is square: its warps' rows of keys are those of its queries.
-            if block_kv != local_q {
+            // A backward's tile is square, its warps' rows of keys those of its queries, and its heads at most 256 (its
+            // column groups take parts of them); a forward's query and key heads are the `K` of its scores, as wide as
+            // shared memory holds their tiles.
+            if block_kv != local_q || head_dim > 256 {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -1452,12 +1451,7 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if head_dim < 16 || !head_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        // A forward's query and key heads are the `K` of its scores, as wide as shared memory holds their tiles, a
-        // backward's at most 256 (its column groups take parts of them); a part of the value head (`value_parts`, the whole
-        // backward) the `N` of `P · V`.
-        if is_bwd && head_dim > 256 {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        }
+        // A part of the value head (`value_part`, the whole backward) is the `N` of `P · V`.
         if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
