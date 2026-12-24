@@ -1306,6 +1306,86 @@ fn a_pool_written_between_transposes_of_an_axis_of_one_is_written_in_place() {
     assert!(compiled.plan.bytes < 2 * 33 * 16 * 32 * 4, "{}", compiled.plan.bytes);
 }
 
+/// What constants alone make is made before the program runs, and an operation alike to one before it is that one: a
+/// program that computes the start of two updates twice, each of constants that add up, launches as many kernels as one
+/// that computes it once of their sum, and both compute as by their definition.
+#[test]
+fn what_constants_make_and_what_is_computed_again_cost_no_launches() {
+    let program = |once: bool| {
+        let mut maker = Maker::new(1);
+        let [x, y] = [0; 2].map(|_| maker.param(Element::F32, &[8, 16]));
+        let (row, at) = (maker.param(Element::F32, &[1, 16]), maker.param(Element::S32, &[]));
+        let scalar = (Element::S32, &[][..]);
+        let start = |maker: &mut Maker| {
+            let seven = if once {
+                maker.splat(0, Element::S32, &[], 7)
+            } else {
+                let [three, four] = [3, 4].map(|val| maker.splat(0, Element::S32, &[], val));
+                maker.op(0, Op::Binary(Binary::Add), &[three, four], scalar)
+            };
+            maker.op(0, Op::Binary(Binary::Add), &[at, seven], scalar)
+        };
+        let first = start(&mut maker);
+        let second = if once { first } else { start(&mut maker) };
+        let zero = maker.splat(0, Element::S32, &[], 0);
+        let [a, b] = [(x, first), (y, second)]
+            .map(|(into, at)| maker.op(0, Op::DynamicUpdateSlice, &[into, row, at, zero], (Element::F32, &[8, 16])));
+        maker.returns(&[a, b])
+    };
+    let launches = |once: bool| {
+        let (compiled, found, want) = both(&program(once), &mut Random(4));
+        assert!(found == want);
+        count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
+    };
+    assert_eq!(launches(false), launches(true));
+}
+
+/// What a few instructions compute of a row's numbers, that two loops ask for at every element of theirs, is computed in
+/// both: the program launches as many kernels as one handed it, and computes as by its definition.
+#[test]
+fn what_costs_a_few_instructions_is_computed_in_each_loop_that_asks_for_it() {
+    let program = |given: bool| {
+        let mut maker = Maker::new(1);
+        let (x, s) = (maker.param(Element::F32, &[8, 16]), maker.param(Element::F32, &[8]));
+        let scaled = if given {
+            s
+        } else {
+            let two = maker.splat(0, Element::F32, &[8], 2);
+            let doubled = maker.op(0, Op::Binary(Binary::Multiply), &[s, two], (Element::F32, &[8]));
+            maker.op(0, Op::Binary(Binary::Add), &[doubled, s], (Element::F32, &[8]))
+        };
+        let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[scaled], (Element::F32, &[8, 16]));
+        let added = maker.op(0, Op::Binary(Binary::Add), &[x, wide], (Element::F32, &[8, 16]));
+        let product = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], (Element::F32, &[8, 16]));
+        let sums = maker.reduce(0, product, &[1], Binary::Add, 0);
+        maker.returns(&[added, sums])
+    };
+    let launches = |given: bool| {
+        let (compiled, found, want) = both(&program(given), &mut Random(6));
+        near(&found, &want, &compiled);
+        count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
+    };
+    assert_eq!(launches(false), launches(true));
+}
+
+/// Loops that wait for nothing of each other are one kernel, launched once, whatever their shapes: a program with one
+/// more such loop launches as many kernels as without it.
+#[test]
+fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
+    let launches = |more: bool| {
+        let mut maker = Maker::new(1);
+        let (x, y) = (maker.param(Element::F32, &[8, 16]), maker.param(Element::F32, &[5]));
+        let a = maker.op(0, Op::Unary(Unary::Tanh), &[x], (Element::F32, &[8, 16]));
+        let sums = maker.reduce(0, a, &[1], Binary::Add, 0);
+        let b = maker.op(0, Op::Unary(Unary::Exp), &[y], (Element::F32, &[5]));
+        let program = if more { maker.returns(&[a, sums, b]) } else { maker.returns(&[a, sums]) };
+        let (compiled, found, want) = both(&program, &mut Random(2));
+        near(&found, &want, &compiled);
+        count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
+    };
+    assert_eq!(launches(true), launches(false));
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };
@@ -1340,7 +1420,10 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     let dot = maker.op(0, Op::Dot(dot), &[y, y], (Element::Bf16, &[2]));
     let program = maker.returns(&[all, some, dot]);
     let (compiled, found, want) = both(&program, &mut maker.random);
-    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_))), 6);
+    // A kernel sums what another wrote of pieces of the same sum.
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    let pieces: BTreeSet<usize> = compiled.steps.iter().filter(launched).flat_map(|step| step.writes.clone()).collect();
+    assert!(compiled.steps.iter().filter(launched).any(|step| step.reads.iter().any(|tensor| pieces.contains(tensor))));
     assert_eq!(found[0][..2], want[0][..2]);
     // The definition rounds every sum to 16 bits, so it is no measure of this.
     assert_eq!(found[0][2].len(), 4);

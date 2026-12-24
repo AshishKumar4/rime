@@ -8,7 +8,7 @@
 //! operation that joins it asks for the elements of its operands that those come from. By the time an operation is
 //! looked at, everything that uses it has asked.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_xla::loops::{
     self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Sort, Store, Ty, has_binary, has_reduction, has_unary,
@@ -225,6 +225,30 @@ const fn is_free(op: &Op) -> bool {
             | Op::Bitcast
             | Op::Place(_)
     )
+}
+
+/// Whether `op` computes an element of elements at one place in a few instructions: what XLA too computes again in each
+/// loop that asks for it (`InstructionFusion::IsExpensive` in its `instruction_fusion.cc` names the others).
+const fn is_cheap(op: &Op) -> bool {
+    match op {
+        Op::Binary(op) => !matches!(op, Binary::Divide | Binary::Remainder | Binary::Power | Binary::Atan2),
+        Op::Unary(op) => matches!(
+            op,
+            Unary::Abs
+                | Unary::Ceil
+                | Unary::Floor
+                | Unary::IsFinite
+                | Unary::LeadingZeros
+                | Unary::Negate
+                | Unary::Not
+                | Unary::Popcnt
+                | Unary::RoundAwayFromZero
+                | Unary::RoundEven
+                | Unary::Sign
+        ),
+        Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma => true,
+        _ => false,
+    }
 }
 
 /// Whether `op` is only ever where a loop starts.
@@ -468,7 +492,7 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        Frame { args, work, results }
+        Frame { args, work: beside(work, &self.same), results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
@@ -530,6 +554,67 @@ impl Fuser<'_> {
         }
         Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)) })
     }
+}
+
+/// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
+/// that neither they nor anything after them makes what it reads, where one kernel has buffers for both, and no exchange
+/// is between them, which what comes after it hides. Loops that update a tensor where it is stay where they are, as the
+/// memory they update is only theirs once whatever reads it before has.
+fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
+    // A value that has the bytes of another is made where that is.
+    let is = |mut value: Value| {
+        while let Some(other) = same.get(&value) {
+            value = *other;
+        }
+        value
+    };
+    let waits = |before: &Work, next: &Work| {
+        let made: HashSet<Value> = before.writes.iter().map(|value| is(*value)).collect();
+        next.reads.iter().any(|value| made.contains(&is(*value)))
+    };
+    let mut joined: Vec<Work> = Vec::with_capacity(work.len());
+    'next: for next in work {
+        if matches!(&next.doing, Doing::Loops(loops) if loops.in_place.is_empty()) {
+            for at in (0..joined.len()).rev() {
+                let before = &joined[at];
+                let exchanges = matches!(before.doing, Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Loop { .. });
+                if exchanges || waits(before, &next) {
+                    break;
+                }
+                if matches!(&before.doing, Doing::Loops(loops) if loops.in_place.is_empty()) && fit_beside(before, &next) {
+                    let before = joined.remove(at);
+                    joined.insert(at, join(before, next));
+                    continue 'next;
+                }
+            }
+        }
+        joined.push(next);
+    }
+    joined
+}
+
+/// Whether loops of `before` and `next` together have no more buffers than one kernel may.
+fn fit_beside(before: &Work, next: &Work) -> bool {
+    let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
+    before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS
+}
+
+/// The loops of `before` and of `next`, which waits for nothing of it, in one kernel.
+fn join(before: Work, next: Work) -> Work {
+    let (Doing::Loops(mine), Doing::Loops(theirs)) = (before.doing, next.doing) else {
+        unreachable!("only loops are joined")
+    };
+    let mut reads = before.reads;
+    let mut inputs = Vec::with_capacity(next.reads.len());
+    for value in &next.reads {
+        let at = reads.iter().position(|read| read == value).unwrap_or_else(|| {
+            reads.push(*value);
+            reads.len() - 1
+        });
+        inputs.push(at);
+    }
+    let writes = [before.writes, next.writes].concat();
+    Work { reads, writes, doing: Doing::Loops(Box::new(mine.beside(*theirs, &inputs))) }
 }
 
 /// Whether `loops` only stores every element of its input where it was, whatever type either says they have.
@@ -630,9 +715,15 @@ impl Pass<'_, '_> {
             return few;
         }
         // Each in a part of its own, so that a part only ever grows by the operations there are.
-        let parts: BTreeMap<usize, usize> = asked.iter().map(|(group, part, _)| (*part, *group)).collect();
+        let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
+        let once_each = parts.len() == asked.len();
+        // What costs about as little as moving an element is computed again wherever it is asked for: there it is hidden
+        // behind what those loops read and write, and a loop of its own is a launch.
+        if is_cheap(&node.op) {
+            return few && once_each;
+        }
         let (first, _, _) = asked[0];
-        let alone = parts.len() == asked.len() && asked.iter().all(|(group, _, _)| *group == first);
+        let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
         let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
         few && alone && steps.sum::<u64>() <= of.count() as u64
     }

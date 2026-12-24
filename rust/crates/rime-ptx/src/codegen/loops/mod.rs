@@ -518,6 +518,30 @@ impl Part {
 }
 
 impl Loops {
+    /// These loops and `other` as one kernel, the parts of `other` after these, which run apart from them: input `i` of
+    /// `other` is input `inputs[i]`, one of these or the next after them, in order. Its outputs follow these.
+    #[must_use]
+    pub fn beside(mut self, other: Self, inputs: &[usize]) -> Self {
+        for (nth, at) in inputs.iter().enumerate() {
+            if *at == self.inputs.len() {
+                self.inputs.push(other.inputs[nth]);
+            }
+        }
+        let first = self.outputs.len();
+        for mut part in other.parts {
+            for node in &mut part.nodes {
+                if let Node::Load { input, .. } = node {
+                    *input = inputs[*input];
+                }
+            }
+            part.stores.iter_mut().for_each(|store| store.output += first);
+            self.parts.push(part);
+        }
+        self.outputs.extend(other.outputs);
+        self.in_place.extend(other.in_place.into_iter().map(|(output, input)| (output + first, inputs[input])));
+        self
+    }
+
     /// Whether `output` can be `input`'s own memory: no step loads from it what another may already have stored. A step
     /// loads all it does from there before it stores anything. Elements are as large in both, or a place in one would be
     /// another in the other.
