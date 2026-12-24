@@ -1038,7 +1038,7 @@ ptxas: &Path, version: Version) -> Report {
                 block_kv: 128,
                 head_dim: 64,
                 value_dim: 64,
-                stages: 1,
+                stages: 2,
                 cluster_ctas: 1,
                 allow_nonportable_cluster: false,
                 uses_cta_group_2: false,
