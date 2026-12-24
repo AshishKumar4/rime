@@ -1042,7 +1042,28 @@ fn attention_takes_its_whole_surface() {
             let got_d = values(&mut stream, &got);
             let (at, error) = got_d.iter().zip(&along).map(|(g, w)| (f64::from(*g) - w).abs()).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
             let (row, rest) = (at / (h * sq), at % (h * sq));
-            d_errors.push(format!("D (products: {products}) off by up to {error} at row {row} head {} query {}", rest / sq, rest % sq));
+            let (head, query) = (rest / sq, rest % sq);
+            // The reference's `P z dP` of that row over each 32 keys, where a tile the kernel missed or took twice shows.
+            let kv = (row, head / (h / call.kv_heads), call.kv_heads);
+            let stat = (row * h + head) * sq + query;
+            let parts: Vec<String> = (0..call.keys.div_ceil(32))
+                .map(|part| {
+                    let sum: f64 = (part * 32..call.keys.min(part * 32 + 32))
+                        .map(|key| {
+                            let dp: f64 = (0..call.value_width)
+                                .map(|c| f64::from(cotangent_host[call.at((row, head, h), (query, sq), (c, call.value_width))]) * values_wide[call.at(kv, (key, call.keys), (c, value_heads_width))])
+                                .sum();
+                            weights[stat * call.keys + key] * drop_of(row, head, query, key) * dp
+                        })
+                        .sum();
+                    format!("{sum:.4}")
+                })
+                .collect();
+            d_errors.push(format!(
+                "D (products: {products}) off by up to {error} at row {row} head {head} query {query}, {} of {}, its 32 keys' parts {parts:?}",
+                got_d[at],
+                along[at]
+            ));
             assert_near(&format!("{what} D (products: {products})"), &got_d, &along, 1e-2);
             along_got = Some(got);
         }
