@@ -441,7 +441,8 @@ unsafe extern "C" fn attach(
 impl ClientHandle {
     fn new(client: Client) -> Self {
         let backend = client.backend();
-        let (name, version) = (backend.name().to_owned(), backend.version().to_owned());
+        // A frontend keys what it keeps compiled by the version, which names the build that compiled it.
+        let (name, version) = (backend.name().to_owned(), format!("{} (build {})", backend.version(), crate::BUILD));
         let mut handle =
             Self { name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client) };
         for (nth, id) in handle.client.devices().iter().enumerate() {

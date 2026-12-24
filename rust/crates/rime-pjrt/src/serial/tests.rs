@@ -106,10 +106,10 @@ fn bytes_from_elsewhere_are_refused() {
         let found: Result<_, Error> = read(bytes, target);
         assert_eq!(found.err().map(|why| why.code), Some(ErrorCode::InvalidArgument));
     };
-    // The format follows the domain, then the version and the build.
+    // The format follows the domain, then the version and the build, each text after its length.
     let format = 8 + DOMAIN.len();
     let build = format + 4 + 8 + env!("CARGO_PKG_VERSION").len();
-    for at in [0, 8, format, build, build + 31] {
+    for at in [0, 8, format, build, build + 8, build + 8 + BUILD.len() - 1] {
         let mut other = bytes.clone();
         other[at] ^= 1;
         refused(&other, Some(&B200));

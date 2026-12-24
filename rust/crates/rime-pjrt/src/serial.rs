@@ -1,17 +1,16 @@
 //! Compiled programs as bytes and back: what `PJRT_Executable_Serialize` gives a frontend to keep, which
 //! `PJRT_Executable_DeserializeAndLoad` makes the same executable of again in another process, with nothing compiled.
 //!
-//! The bytes start with what made them: the format, this crate's version, the digest of the file its code was loaded from
-//! and the device it was compiled for. Bytes that another build or another device made are refused for that, by name,
+//! The bytes start with what made them: the format, this crate's version, its build (`BUILD`, a digest of the sources it
+//! was compiled from) and the device it was compiled for. Bytes that another build or another device made are refused for that, by name,
 //! before anything of them is read as a program, so that a frontend's cache never gives one a program it cannot run.
 //! Each field is then written in the order its type declares it, numbers as little-endian words and lists after their
 //! lengths; kernels, which steps share, once each.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use rime_canon::framing::{blake3_domain, to_hex};
 use rime_facts::TargetSm;
 use rime_graph::{Access, AccessKind, Bound, Memory, Plan};
 use rime_ptx::codegen::abi::{FormalKernelAbi, decode_formal_abi, encode_formal_abi};
@@ -19,7 +18,7 @@ use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 use rime_xla::loops::Pass;
 use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 
-use crate::Error;
+use crate::{BUILD, Error};
 use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, Launch};
@@ -56,7 +55,7 @@ pub(crate) fn write(
     out.text(DOMAIN);
     FORMAT.put(&mut out)?;
     out.text(env!("CARGO_PKG_VERSION"));
-    out.bytes.extend_from_slice(build()?);
+    out.text(BUILD);
     target.copied().put(&mut out)?;
     out.text(code);
     list(devices, &mut out)?;
@@ -86,13 +85,12 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
     }
     let format: u32 = from.field("format")?;
     let version: String = from.field("version")?;
-    let made_by: [u8; 32] = from.word("build")?;
-    let (own, built) = (env!("CARGO_PKG_VERSION"), build()?);
-    if (format, version.as_str(), &made_by) != (FORMAT, own, built) {
-        let (made_by, built) = (to_hex(&made_by), to_hex(built));
+    let made_by: String = from.field("build")?;
+    let own = env!("CARGO_PKG_VERSION");
+    if (format, version.as_str(), made_by.as_str()) != (FORMAT, own, BUILD) {
         return Err(Error::invalid(format!(
             "the executable was serialized by Rime {version} of format {format}, build {made_by}, and this plugin is \
-             Rime {own} of format {FORMAT}, build {built}"
+             Rime {own} of format {FORMAT}, build {BUILD}"
         )));
     }
     let made_for: Option<DeviceTarget> = from.field("target")?;
@@ -112,30 +110,6 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
         return Err(Error::invalid(format!("{} bytes follow the serialized executable", bytes.len() - from.at)));
     }
     Ok((compiled, made))
-}
-
-/// The digest of the file that this code was loaded from, which names its build: the plugin's shared library, or the
-/// program it is part of.
-static BUILD: LazyLock<Result<[u8; 32], String>> = LazyLock::new(own_file);
-
-fn build() -> Result<&'static [u8; 32], Error> {
-    BUILD.as_ref().map_err(|why| Error::internal(format!("the plugin's build cannot be named: {why}")))
-}
-
-/// The digest of the file whose mapping holds this function's code.
-fn own_file() -> Result<[u8; 32], String> {
-    let here = own_file as fn() -> Result<[u8; 32], String> as usize;
-    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|why| format!("/proc/self/maps: {why}"))?;
-    // `start-end perms offset device inode path`
-    let file = maps.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let (start, end) = fields.next()?.split_once('-')?;
-        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
-        (start..end).contains(&here).then(|| fields.nth(4)).flatten()
-    });
-    let file = file.ok_or("no file of /proc/self/maps holds the plugin's code")?;
-    let bytes = std::fs::read(file).map_err(|why| format!("{file}: {why}"))?;
-    Ok(blake3_domain(b"rime.pjrt.build", &bytes))
 }
 
 /// Calls `visit` with each kernel that `steps` and the loops among them launch.

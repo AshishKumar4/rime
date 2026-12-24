@@ -46,3 +46,8 @@ pub use abi::{Api, Plugin, Value, api, layout};
 pub use client::Backend;
 pub use error::{Code, Error};
 pub use number::Element;
+
+/// This crate's build: a digest of the sources of it and of every crate it depends on by path (`build.rs`), which
+/// names what wrote a serialized executable (`serial`) and the platform's version a frontend keys its compiled
+/// programs by.
+pub const BUILD: &str = env!("RIME_PJRT_BUILD");

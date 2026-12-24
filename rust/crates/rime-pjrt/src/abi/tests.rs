@@ -553,8 +553,7 @@ fn messages_say_which_device_has_what() {
 }
 
 /// What a program serializes to loads as that program again, in place of compiling it; bytes that are not whole are
-/// refused. Not under Miri: the bytes name the build of the file the plugin was loaded from, which it reads.
-#[cfg(not(miri))]
+/// refused.
 #[test]
 fn a_program_loads_again_from_its_bytes() {
     let client = open();
