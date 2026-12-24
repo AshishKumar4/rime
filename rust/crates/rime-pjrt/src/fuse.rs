@@ -488,7 +488,7 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        Frame { args, work: beside(work), results }
+        Frame { args, work: beside(work, &self.same), results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
@@ -555,22 +555,30 @@ impl Fuser<'_> {
 /// that neither they nor anything after them makes what it reads, where one kernel has buffers for both. Loops that
 /// update a tensor where it is stay where they are, as the memory they update is only theirs once whatever reads it
 /// before has.
-fn beside(work: Vec<Work>) -> Vec<Work> {
+fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
+    // A value that has the bytes of another is made where that is.
+    let is = |mut value: Value| {
+        while let Some(other) = same.get(&value) {
+            value = *other;
+        }
+        value
+    };
+    let waits = |before: &Work, next: &Work| {
+        let made: HashSet<Value> = before.writes.iter().map(|value| is(*value)).collect();
+        next.reads.iter().any(|value| made.contains(&is(*value)))
+    };
     let mut joined: Vec<Work> = Vec::with_capacity(work.len());
     'next: for next in work {
         if matches!(&next.doing, Doing::Loops(loops) if loops.in_place.is_empty()) {
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
-                if let Doing::Loops(loops) = &before.doing
-                    && loops.in_place.is_empty()
-                    && fit_beside(before, &next)
-                {
+                if waits(before, &next) {
+                    break;
+                }
+                if matches!(&before.doing, Doing::Loops(loops) if loops.in_place.is_empty()) && fit_beside(before, &next) {
                     let before = joined.remove(at);
                     joined.insert(at, join(before, next));
                     continue 'next;
-                }
-                if before.writes.iter().any(|value| next.reads.contains(value)) {
-                    break;
                 }
             }
         }
@@ -579,12 +587,10 @@ fn beside(work: Vec<Work>) -> Vec<Work> {
     joined
 }
 
-/// Whether loops of `before` and `next` together have no more buffers than one kernel may, `next` waiting for nothing
-/// that `before` makes.
+/// Whether loops of `before` and `next` together have no more buffers than one kernel may.
 fn fit_beside(before: &Work, next: &Work) -> bool {
-    let waits = before.writes.iter().any(|value| next.reads.contains(value));
     let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
-    !waits && before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS
+    before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS
 }
 
 /// The loops of `before` and of `next`, which waits for nothing of it, in one kernel.

@@ -1382,7 +1382,8 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     let dot = maker.op(0, Op::Dot(dot), &[y, y], (Element::Bf16, &[2]));
     let program = maker.returns(&[all, some, dot]);
     let (compiled, found, want) = both(&program, &mut maker.random);
-    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_))), 6);
+    // The pieces of all three are one kernel, and what each makes of its pieces another.
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_))), 2);
     assert_eq!(found[0][..2], want[0][..2]);
     // The definition rounds every sum to 16 bits, so it is no measure of this.
     assert_eq!(found[0][2].len(), 4);
