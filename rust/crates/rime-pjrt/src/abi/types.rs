@@ -2040,10 +2040,10 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         }
         PJRT_Device_GetDescription_Args { struct_size extension_start device device_description }
         PJRT_Device_IsAddressable_Args { struct_size extension_start device is_addressable }
-        PJRT_Device_LocalHardwareId_Args { struct_size extension_start device local_hardware_id }
         PJRT_Device_MemoryStats_Args {
             struct_size extension_start device bytes_in_use peak_bytes_in_use peak_bytes_in_use_is_set num_allocs num_allocs_is_set largest_alloc_size largest_alloc_size_is_set bytes_limit bytes_limit_is_set bytes_reserved bytes_reserved_is_set peak_bytes_reserved peak_bytes_reserved_is_set bytes_reservable_limit bytes_reservable_limit_is_set largest_free_block_bytes largest_free_block_bytes_is_set pool_bytes pool_bytes_is_set peak_pool_bytes peak_pool_bytes_is_set peak_allocated_bytes peak_allocated_bytes_is_set
         }
+        PJRT_Device_LocalHardwareId_Args { struct_size extension_start device local_hardware_id }
         PJRT_Device_AddressableMemories_Args { struct_size extension_start device memories num_memories }
         PJRT_Device_DefaultMemory_Args { struct_size extension_start device memory }
         PJRT_Device_GetAttributes_Args {
