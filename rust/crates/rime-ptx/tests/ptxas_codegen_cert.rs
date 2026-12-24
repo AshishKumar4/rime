@@ -3755,6 +3755,17 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             let label = format!("packed_bits_{sm:?}{}", if documents { "_own_docs" } else { "" });
             check_clean_cubin(&label, &bits, sm, &bits.module.kernels[0].name, ptxas, &scratch, &mut report);
         }
+        let slots = rime_ptx::codegen::attention::bits::PackedSlotBitsSpec {
+            target_sm: sm,
+            rows: 2,
+            queries: 4096,
+            kept: 64,
+            keys: 4000,
+            uses_pdl: false,
+        };
+        let bits = rime_ptx::codegen::attention::bits::emit_packed_slot_bits_ptx(slots).unwrap();
+        let label = format!("packed_slot_bits_{sm:?}");
+        check_clean_cubin(&label, &bits, sm, &bits.module.kernels[0].name, ptxas, &scratch, &mut report);
     }
     report
 }
