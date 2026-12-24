@@ -496,7 +496,7 @@ impl Graph {
                 let kernel = Arc::new(EntryPoint::new(context.clone(), module.load_function("rime_ragged")?));
                 let mut tables = Vec::with_capacity(found.len());
                 for (received, among) in found {
-                    let ranks = among.map_or(1, |among| among.ranks().len() as u64);
+                    let ranks = among.as_ref().map_or(1, |among| among.ranks().len() as u64);
                     let table = gpu.zeros(stream, BufferDType::U64, &[ranks])?;
                     // This rank's own is the whole table of one alone. The others' are given in `compile`.
                     if among.is_none() {

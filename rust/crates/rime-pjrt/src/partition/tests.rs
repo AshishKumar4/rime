@@ -389,9 +389,10 @@ fn a_ragged_all_to_all_lands_each_devices_rows_where_they_say() {
     let ragged = Exchange { kind: Kind::RaggedAllToAll, groups: vec![(0..DEVICES as u32).collect()] };
     let landed = maker.op(manual, Op::Exchange(ragged), &inside, (Element::S32, &[landing as u64, 2]));
     maker.program.bodies[manual].results = vec![landed];
+    let rows_split = [all];
     let split = |rank: usize| Sharding {
         devices: Vec::new(),
-        dims: (0..rank).map(|dim| along(if dim == 0 { &[all][..] } else { &[] })).collect(),
+        dims: (0..rank).map(|dim| along(if dim == 0 { &rows_split } else { &[] })).collect(),
         replicated: Vec::new(),
     };
     let op = Op::Manual {
