@@ -834,8 +834,7 @@ fn build_syrk_hopper(
             PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
             PtxRegDecl::named(PtxType::F32, &["%f_sv", "%f_ep_tmp"]),
         ]),
-        // Staged operands come by barriers of their own, which no template of the engine prints yet.
-        body: if staging.is_empty() { crate::codegen::sync_check::checked(body, &rings) } else { body.into() },
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
@@ -1915,8 +1914,7 @@ fn build_chained_hopper(
             PtxRegDecl::bank(PtxType::F32, "%f", total_acc),
             PtxRegDecl::named(PtxType::F32, &["%f_ep_tmp"]),
         ]),
-        // Staged operands come by barriers of their own, which no template of the engine prints yet.
-        body: if staging.is_empty() { crate::codegen::sync_check::checked(body, &rings) } else { body.into() },
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
@@ -3029,8 +3027,7 @@ fn build_batched_hopper(
                 ],
             ),
         ]),
-        // Staged operands come by barriers of their own, which no template of the engine prints yet.
-        body: if staging.is_empty() { crate::codegen::sync_check::checked(body, &rings) } else { body.into() },
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 

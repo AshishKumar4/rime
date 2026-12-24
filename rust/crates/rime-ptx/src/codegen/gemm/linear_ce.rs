@@ -1024,8 +1024,7 @@ fn build_linear_ce_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls: staging.with_registers(reg_decls),
-        // Staged operands come by barriers of their own, which no template of the engine prints yet.
-        body: if staging.is_empty() { crate::codegen::sync_check::checked(body, &rings) } else { body.into() },
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
