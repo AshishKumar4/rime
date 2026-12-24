@@ -1815,16 +1815,19 @@ pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.highest && spec.dtype == MmaDType::Tf32
 }
 
-/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`) and what is left of
-/// them (`{prefix}l{i}`), each rounded to the nearest TF32 (`cvt.rna`), as `emit_split_products` multiplies them.
+/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`), each the nearest TF32
+/// (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past TF32's 10 are
+/// cleared: `cvt.rna.tf32.f32` by integer steps), and what is left of them (`{prefix}l{i}`), exact in fp32 and at most
+/// half a unit, whose own 13 low bits the tensor cores drop, as `emit_split_products` multiplies them.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
     for (i, reg) in regs.iter().enumerate() {
         body.extend([
+            format!("add.u32 {prefix}h{i}, {reg}, 4096;"),
+            format!("and.b32 {prefix}h{i}, {prefix}h{i}, 0xFFFFE000;"),
             format!("mov.b32 %f_split, {reg};"),
-            format!("cvt.rna.tf32.f32 {prefix}h{i}, %f_split;"),
             format!("mov.b32 %f_split_hi, {prefix}h{i};"),
             "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
-            format!("cvt.rna.tf32.f32 {prefix}l{i}, %f_split;"),
+            format!("mov.b32 {prefix}l{i}, %f_split;"),
         ]);
     }
 }
