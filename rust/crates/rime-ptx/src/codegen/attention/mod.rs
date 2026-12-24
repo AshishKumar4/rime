@@ -1815,15 +1815,21 @@ pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.highest && spec.dtype == MmaDType::Tf32
 }
 
-/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`), each the nearest TF32
-/// (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past TF32's 10 are
-/// cleared: `cvt.rna.tf32.f32` by integer steps), and what is left of them (`{prefix}l{i}`), exact in fp32 and at most
-/// half a unit, whose own 13 low bits the tensor cores drop, as `emit_split_products` multiplies them.
+/// Emits the leading TF32 parts (`{prefix}h{i}`) of fp32 operand registers `regs`, each the nearest TF32: half a TF32 unit
+/// added to the bits, which a carry takes into the exponent, before the 13 bits past TF32's 10 are cleared
+/// (`cvt.rna.tf32.f32` by integer steps).
+pub(super) fn emit_tf32_leading(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
+    for (i, reg) in regs.iter().enumerate() {
+        body.extend([format!("add.u32 {prefix}h{i}, {reg}, 4096;"), format!("and.b32 {prefix}h{i}, {prefix}h{i}, 0xFFFFE000;")]);
+    }
+}
+
+/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`emit_tf32_leading`) and what is left
+/// of them (`{prefix}l{i}`), exact in fp32 and at most half a unit, whose own 13 low bits the tensor cores drop.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
+    emit_tf32_leading(body, regs, prefix);
     for (i, reg) in regs.iter().enumerate() {
         body.extend([
-            format!("add.u32 {prefix}h{i}, {reg}, 4096;"),
-            format!("and.b32 {prefix}h{i}, {prefix}h{i}, 0xFFFFE000;"),
             format!("mov.b32 %f_split, {reg};"),
             format!("mov.b32 %f_split_hi, {prefix}h{i};"),
             "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
@@ -1832,17 +1838,37 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
     }
 }
 
-/// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
-/// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): three products, the small terms first, `lo·hi` into `D`
-/// from `C`, then `hi·lo` and `hi·hi` onto it.
-pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c): (&str, &str)) {
-    let (ah, al) = ("{%r_sah0, %r_sah1, %r_sah2, %r_sah3}", "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}");
-    let (bh, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbl0, %r_sbl1}");
+/// Which of a step's products of split operands (`splits_products`) a walk of its tiles makes: all of a whole operand's,
+/// the small ones (A's remainder by B's leading part), or the large ones (A's leading part by B's remainder and by its
+/// leading part).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Products {
+    Whole,
+    Small,
+    Large,
+}
+
+/// Emits `D += lo(A) · hi(B)` of one `mma.sync` step, of the parts `emit_tf32_split` left A's remainder in (`%r_sal…`) and
+/// `emit_tf32_leading` B's leading part in (`%r_sbh…`).
+pub(super) fn emit_small_products(body: &mut Vec<String>, dtype: MmaDType, d: &str) {
+    body.push(dtype.mma_sync_instruction(d, "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}", "{%r_sbh0, %r_sbh1}", d, "%r_zero", "%r_zero"));
+}
+
+/// Emits `D += hi(A) · lo(B) + hi(A) · hi(B)` of one `mma.sync` step, of the parts `emit_tf32_leading` left A's leading
+/// part in (`%r_sah…`) and `emit_tf32_split` B's in (`%r_sb…`).
+pub(super) fn emit_large_products(body: &mut Vec<String>, dtype: MmaDType, d: &str) {
+    let ah = "{%r_sah0, %r_sah1, %r_sah2, %r_sah3}";
     body.extend([
-        dtype.mma_sync_instruction(d, al, bh, c, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bl, d, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bh, d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, "{%r_sbl0, %r_sbl1}", d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, "{%r_sbh0, %r_sbh1}", d, "%r_zero", "%r_zero"),
     ]);
+}
+
+/// Emits `D += A · B` of one `mma.sync` step whose operands split in two (`splits_products`), from the parts
+/// `emit_tf32_split` left them in: three products, the small terms first.
+pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, d: &str) {
+    emit_small_products(body, dtype, d);
+    emit_large_products(body, dtype, d);
 }
 
 /// The registers of split products (`emit_tf32_split`, `emit_split_products`), none where the call's are whole.
@@ -4784,7 +4810,7 @@ fn build_mma_sync_attn_kernel(
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                     let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
-                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                    emit_split_products(body, spec.dtype, &quad);
                 } else {
                     body.push(mma_op(
                         "{%r_a0, %r_a1, %r_a2, %r_a3}",
@@ -4874,7 +4900,7 @@ fn build_mma_sync_attn_kernel(
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                     let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
-                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                    emit_split_products(body, spec.dtype, &quad);
                 } else {
                     body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
                 }

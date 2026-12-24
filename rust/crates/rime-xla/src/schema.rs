@@ -458,6 +458,7 @@ const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = &[
     opt_str_none("initial", &["carried", "carried_values"]),
     opt_str("values", "value", &["value", "key"]),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_str("grads", "all", &["all", "dq"]),
     opt_str_none("bias", &["key", "dense", "separable", "band"]),
     opt_bool("bias_grads", false),
@@ -542,6 +543,7 @@ macro_rules! decode_attrs {
             opt_bool("keeps_prologued", false),
             opt_bool("deterministic", false),
             opt_bool("accurate", false),
+            opt_str("precision", "default", &["default", "highest"]),
             opt_bool("uses_pdl", false),
             $($own,)*
         ]
@@ -561,6 +563,7 @@ const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
     opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
     opt_f64_none("output_scale"),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
 ];
 
@@ -574,6 +577,7 @@ const QSA_ATTENTION_ATTRS: &[AttrSpec] = &[
     opt_bool("has_doc_ids", false),
     opt_u32("requested_block_kv", 0),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
 ];
 
