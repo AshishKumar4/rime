@@ -10,7 +10,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Event, Loaded, Memory, Run};
+use rime_pjrt::client::{Event, Held, Loaded, Memory, Run};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::Kernel;
@@ -179,6 +179,13 @@ impl Backend for Cuda {
 
     fn kind(&self, device: i64) -> &str {
         self.device(device).map_or("", |device| &device.kind)
+    }
+
+    /// What the driver says is free of the device, of all it has, and what a program can have of it.
+    fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
+        let gpu = &self.device(device)?.gpu;
+        let (whole, free) = (gpu.total_memory().map_err(failed)?, gpu.free_memory().map_err(failed)?);
+        Ok(Some(Held { in_use: whole - free, free, limit: self.target.memory.unwrap_or(whole) }))
     }
 
     fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error> {

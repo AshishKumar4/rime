@@ -18,6 +18,8 @@ pub trait Backend: Send + Sync {
     fn target(&self) -> &Target;
     /// What kind of device `device` is.
     fn kind(&self, device: i64) -> &str;
+    /// How much of `device`'s memory is held, where its backend can say.
+    fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
     /// `bytes` bytes on `device`, holding anything.
     fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
     /// Makes `compiled` ready to run on as many devices as it is for.
@@ -26,6 +28,14 @@ pub trait Backend: Send + Sync {
 
 /// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
 /// meanwhile.
+/// How much of a device's memory is held, in bytes: by this process and others, and the most a program can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub in_use: u64,
+    pub free: u64,
+    pub limit: u64,
+}
+
 pub trait Memory: Send + Sync {
     fn len(&self) -> usize;
 

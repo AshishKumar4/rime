@@ -747,6 +747,40 @@ impl Args for PJRT_Device_IsAddressable_Args {
 }
 
 #[repr(C)]
+pub(crate) struct PJRT_Device_MemoryStats_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) bytes_in_use: i64,
+    pub(crate) peak_bytes_in_use: i64,
+    pub(crate) peak_bytes_in_use_is_set: bool,
+    pub(crate) num_allocs: i64,
+    pub(crate) num_allocs_is_set: bool,
+    pub(crate) largest_alloc_size: i64,
+    pub(crate) largest_alloc_size_is_set: bool,
+    pub(crate) bytes_limit: i64,
+    pub(crate) bytes_limit_is_set: bool,
+    pub(crate) bytes_reserved: i64,
+    pub(crate) bytes_reserved_is_set: bool,
+    pub(crate) peak_bytes_reserved: i64,
+    pub(crate) peak_bytes_reserved_is_set: bool,
+    pub(crate) bytes_reservable_limit: i64,
+    pub(crate) bytes_reservable_limit_is_set: bool,
+    pub(crate) largest_free_block_bytes: i64,
+    pub(crate) largest_free_block_bytes_is_set: bool,
+    pub(crate) pool_bytes: i64,
+    pub(crate) pool_bytes_is_set: bool,
+    pub(crate) peak_pool_bytes: i64,
+    pub(crate) peak_pool_bytes_is_set: bool,
+    pub(crate) peak_allocated_bytes: i64,
+    pub(crate) peak_allocated_bytes_is_set: bool,
+}
+
+impl Args for PJRT_Device_MemoryStats_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, peak_allocated_bytes_is_set) + size_of::<bool>();
+}
+
+#[repr(C)]
 pub(crate) struct PJRT_Device_LocalHardwareId_Args {
     pub(crate) struct_size: usize,
     pub(crate) extension_start: *mut PJRT_Extension_Base,
@@ -1569,7 +1603,7 @@ pub(crate) struct PJRT_Api {
     pub(crate) Device_LocalHardwareId: Option<unsafe extern "C" fn(*mut PJRT_Device_LocalHardwareId_Args) -> *mut PJRT_Error>,
     pub(crate) Device_AddressableMemories: Option<unsafe extern "C" fn(*mut PJRT_Device_AddressableMemories_Args) -> *mut PJRT_Error>,
     pub(crate) Device_DefaultMemory: Option<unsafe extern "C" fn(*mut PJRT_Device_DefaultMemory_Args) -> *mut PJRT_Error>,
-    pub(crate) Device_MemoryStats: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Device_MemoryStats: Option<unsafe extern "C" fn(*mut PJRT_Device_MemoryStats_Args) -> *mut PJRT_Error>,
     pub(crate) Memory_Id: Option<unsafe extern "C" fn(*mut PJRT_Memory_Id_Args) -> *mut PJRT_Error>,
     pub(crate) Memory_Kind: Option<unsafe extern "C" fn(*mut PJRT_Memory_Kind_Args) -> *mut PJRT_Error>,
     pub(crate) Memory_DebugString: Option<unsafe extern "C" fn(*mut PJRT_Memory_DebugString_Args) -> *mut PJRT_Error>,
@@ -2007,6 +2041,9 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_Device_GetDescription_Args { struct_size extension_start device device_description }
         PJRT_Device_IsAddressable_Args { struct_size extension_start device is_addressable }
         PJRT_Device_LocalHardwareId_Args { struct_size extension_start device local_hardware_id }
+        PJRT_Device_MemoryStats_Args {
+            struct_size extension_start device bytes_in_use peak_bytes_in_use peak_bytes_in_use_is_set num_allocs num_allocs_is_set largest_alloc_size largest_alloc_size_is_set bytes_limit bytes_limit_is_set bytes_reserved bytes_reserved_is_set peak_bytes_reserved peak_bytes_reserved_is_set bytes_reservable_limit bytes_reservable_limit_is_set largest_free_block_bytes largest_free_block_bytes_is_set pool_bytes pool_bytes_is_set peak_pool_bytes peak_pool_bytes_is_set peak_allocated_bytes peak_allocated_bytes_is_set
+        }
         PJRT_Device_AddressableMemories_Args { struct_size extension_start device memories num_memories }
         PJRT_Device_DefaultMemory_Args { struct_size extension_start device memory }
         PJRT_Device_GetAttributes_Args {

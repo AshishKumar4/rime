@@ -31,7 +31,7 @@ use types::*;
 
 use rime_xla::wire::DeviceTarget;
 
-use crate::client::{Backend, Buffer, Client, Event, Executable, strided};
+use crate::client::{Backend, Buffer, Client, Event, Executable, Held, strided};
 use crate::program::Shape;
 use crate::sharding::Split;
 use crate::{Code, Element, Error};
@@ -800,6 +800,23 @@ functions! {
         (*args).local_hardware_id = behind::<_, DeviceHandle>((*args).device)?.nth as c_int;
     }
 
+    /// What the backend says is held of the device's memory, where it can: every flag a caller of this header reads is
+    /// set or said not to be.
+    fn device_memory_stats(args: PJRT_Device_MemoryStats_Args) {
+        let device: &DeviceHandle = behind((*args).device)?;
+        let Some(Held { in_use, free, limit }) = device.client.backend().memory(device.id)? else {
+            return Err(Error::unimplemented("statistics of the memory of this device"));
+        };
+        let a = &mut *args;
+        (a.peak_bytes_in_use_is_set, a.num_allocs_is_set, a.largest_alloc_size_is_set) = (false, false, false);
+        (a.bytes_reserved_is_set, a.peak_bytes_reserved_is_set, a.bytes_reservable_limit_is_set) = (false, false, false);
+        (a.pool_bytes_is_set, a.peak_pool_bytes_is_set, a.peak_allocated_bytes_is_set) = (false, false, false);
+        let bytes = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        a.bytes_in_use = bytes(in_use);
+        (a.bytes_limit, a.bytes_limit_is_set) = (bytes(limit), true);
+        (a.largest_free_block_bytes, a.largest_free_block_bytes_is_set) = (bytes(free.min(limit)), true);
+    }
+
     fn device_memories(args: PJRT_Device_AddressableMemories_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
         ((*args).memories, (*args).num_memories) = (device.memories.as_ptr(), device.memories.len());
@@ -1479,7 +1496,7 @@ pub const fn api<P: Plugin>() -> Api {
         Device_LocalHardwareId: Some(device_local_id),
         Device_AddressableMemories: Some(device_memories),
         Device_DefaultMemory: Some(device_default_memory),
-        Device_MemoryStats: Some(unsupported),
+        Device_MemoryStats: Some(device_memory_stats),
         Memory_Id: Some(memory_id),
         Memory_Kind: Some(memory_kind),
         Memory_DebugString: Some(memory_debug),
