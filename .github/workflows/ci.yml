@@ -37,18 +37,18 @@ permissions:
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
 # branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping jobs already passed on the
 # commit or on the branch parent of a disjoint clean merge) and cancels superseded runs immediately; the 4-OS packaging
-# matrix runs only on release.yml (workflow_call / v* tags).
+# matrix runs only when called by release.yml (inputs.upload_artifacts == true).
 concurrency:
-  group: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.upload_artifacts) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || inputs.upload_artifacts) }}
+  group: ${{ inputs.upload_artifacts && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  cancel-in-progress: ${{ !inputs.upload_artifacts }}
 
 jobs:
   # What a push to main need not check again: a commit (or the branch parent of a disjoint merge commit) that already
-  # passed its checks on its branch skips them on main; a release tag checks everything on all 4 OSes.
+  # passed its checks on its branch skips them on main; a release run (inputs.upload_artifacts) checks everything on all 4 OSes.
   # Branch runs share two concurrency lanes so concurrent Rime branches never starve Dew trains on the 40-job cap.
   passed:
     name: What this commit passed already
-    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
+    if: ${{ !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -119,11 +119,11 @@ jobs:
           echo "passed already: ${jobs:-nothing}"
 
   # Branch runs and pushes to main build and test Linux x86-64 fast checks only.
-  # Full 4-OS matrix and packaging run only on release.yml (workflow_call / v* tags).
+  # Full 4-OS matrix and packaging run only when called by release.yml (inputs.upload_artifacts).
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_call') && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
+    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !inputs.upload_artifacts) && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -137,7 +137,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call') && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"tests"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"all"},{"name":"macos-arm64","os":"macos-15","is_linux":false,"is_unix":true,"glibc":"","macosx_target":"14.0","part":"all"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"tests"},{"name":"windows-amd64","os":"windows-latest","is_linux":false,"is_unix":false,"glibc":"","macosx_target":"","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","is_linux":true,"is_unix":true,"glibc":"2.28","macosx_target":"","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -436,7 +436,7 @@ jobs:
   miri:
     name: Miri UB checks
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call') || inputs.job == 'miri') }}
+    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || inputs.upload_artifacts) || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -532,7 +532,7 @@ jobs:
           key: rime-kani-passed-${{ github.run_id }}
 
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        if: ${{ !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_call') && (!inputs.job || inputs.job == 'all') }}
+        if: ${{ !(github.ref == 'refs/heads/main' || inputs.upload_artifacts) && (!inputs.job || inputs.job == 'all') }}
         run: sh tools/miri_checks.sh
 
   lean:
