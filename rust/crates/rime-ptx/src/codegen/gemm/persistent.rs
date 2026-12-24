@@ -1597,20 +1597,16 @@ fn build_stage4_mma_sync(
                             }
                             body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
-                            if let Some(n_minor) = n_minor {
-                                n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), ["%r_fb0", "%r_fb1"]);
-                            } else {
-                                let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                                body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                                if b_in_atom > 0 {
-                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                                }
-                                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                                let b_base_off = a_region + b_blk_off;
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
+                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                            if b_in_atom > 0 {
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                             }
+                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
+                            let b_base_off = a_region + b_blk_off;
+                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             body.push(req.dtype.mma_sync_instruction(
                                 "{%f_p0,%f_p1,%f_p2,%f_p3}",
                                 "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
