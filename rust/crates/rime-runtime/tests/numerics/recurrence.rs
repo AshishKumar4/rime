@@ -4,8 +4,8 @@
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind, RecurrencePlanRequest,
-    RecurrenceStage, derive_chunked_swizzle, emit_recurrence_chunk_bwd_dq_dh_ptx,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
+    RecurrencePlanRequest, RecurrenceStage, derive_chunked_swizzle, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -263,6 +263,7 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
         reads: false,
         slots: ChunkSlots::NONE,
         gated: false,
+        readout: ChunkReadout::After,
         req: RecurrencePlanRequest {
             kind,
             dtype: MmaDType::Bf16,
