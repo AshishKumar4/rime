@@ -25,6 +25,10 @@ def integers(seed, *shape):
     return np.random.default_rng(seed).integers(-3, 4, shape).astype(BF16)
 
 
+def normal(seed, *shape, dtype=np.float32):
+    return np.random.default_rng(seed).standard_normal(shape).astype(dtype)
+
+
 def product(a, b):
     return (a.astype(np.float32) @ b.astype(np.float32)).astype(a.dtype)
 
@@ -181,10 +185,6 @@ def same(function, *args, by=1e-5):
             wide = np.complex128 if np.iscomplexobj(other) else np.float64
             np.testing.assert_allclose(one.astype(wide), other.astype(wide), rtol=scale, atol=scale, err_msg=f"result {nth}")
     return found
-
-
-def normal(seed, *shape, dtype=np.float32):
-    return np.random.default_rng(seed).standard_normal(shape).astype(dtype)
 
 
 def elementwise(x, y):
