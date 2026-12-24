@@ -1109,15 +1109,20 @@ impl Stage4RecurrencePlan {
 
 /// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 3]`): its chunks a row, `NC`;
 /// zero without one.
-fn chunk_table(req: &RegionPlanRequest, has_chunks: bool) -> Result<u32, String> {
+fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots) -> Result<u32, String> {
     if !has_chunks {
         return Ok(0);
     }
-    match req.operands.last() {
+    // A forked call's forks table follows it (`ChunkSlots`).
+    let after = usize::from(slots.forked());
+    match req.operands.len().checked_sub(1 + after).map(|at| &req.operands[at]) {
         Some(table) if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == 3 => {
             positive_u32_dim(table.dims[1], "chunks")
         }
-        _ => Err(format!("{}'s chunk table is its last operand, S32 [B, NC, 3]", req.composite_name)),
+        _ => Err(format!(
+            "{}'s chunk table is its last operand, S32 [B, NC, 3], a forked call's forks table after it",
+            req.composite_name
+        )),
     }
 }
 
@@ -1531,7 +1536,7 @@ fn build_recurrence_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let chunks = match chunk_table(req, has_chunks) {
+            let chunks = match chunk_table(req, has_chunks, slots) {
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -1618,7 +1623,7 @@ fn build_recurrence_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let chunks = match chunk_table(req, has_chunks) {
+            let chunks = match chunk_table(req, has_chunks, slots) {
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };

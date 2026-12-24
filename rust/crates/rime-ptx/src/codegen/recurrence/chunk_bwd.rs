@@ -1084,7 +1084,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("@%p_enter bra L_SLOTS_ZEROED;".into());
         body.push("add.u32 %r_fload, %r_fstore, 1;".into());
         emit_slot_block(&mut body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
-        each_slot_element(&mut body, "SZ", &|body| body.push("@%p_in st.global.f32 [%rd_ptr], 0f00000000;".into()));
+        each_slot_element(&mut body, "SLOT_ZERO", &|body| body.push("@%p_in st.global.f32 [%rd_ptr], 0f00000000;".into()));
         body.push("add.u32 %r_fstore, %r_fstore, 1;".into());
         body.push("bra L_SLOTS_ZERO;".into());
         body.push("L_SLOTS_ZEROED:".into());
@@ -1164,13 +1164,13 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("@%p_enter bra L_HELD_TAKEN;".into());
             body.push(format!("add.u32 %r_fload, %r_fstore, {given};"));
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
-            each_slot_element(body, "HT", &|body| {
-                body.push("@!%p_in bra L_HT_ADDED;".into());
+            each_slot_element(body, "HELD_TAKE", &|body| {
+                body.push("@!%p_in bra L_HELD_TAKE_ADDED;".into());
                 body.push("ld.global.f32 %f_slot, [%rd_ptr];".into());
                 body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
                 body.push("add.f32 %f_tmp, %f_tmp, %f_slot;".into());
                 body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-                body.push("L_HT_ADDED:".into());
+                body.push("L_HELD_TAKE_ADDED:".into());
             });
             body.push("bar.sync 0;".into());
             body.push("L_HELD_TAKEN:".into());
@@ -1630,7 +1630,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("@!%p_reset bra L_SLOT_FOUND;".into());
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
             body.push("L_SLOT_FOUND:".into());
-            each_slot_element(body, "SG", &|body| {
+            each_slot_element(body, "SLOT_GRAD", &|body| {
                 body.push("and.pred %p_in, %p_in, %p_reset;".into());
                 body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
                 body.push("@%p_in ld.global.f32 %f_slot, [%rd_ptr];".into());

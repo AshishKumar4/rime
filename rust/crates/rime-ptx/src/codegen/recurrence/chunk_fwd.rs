@@ -3162,7 +3162,10 @@ mod tests {
     /// (`[T, 0, 0]`), its entering state on the tape zero; each chunk's decays a head's, cumulative from its first
     /// token. `W` and `U` are each chunk's own, each chunk's entering state the one
     /// its document leaves before it (a document's first chunk's zero), `V_new` and the final state the last
-    /// document's, within the bf16 rounding the launches' tensor cores read.
+    /// document's, within the bf16 rounding the launches' tensor cores read. Then the documents forked
+    /// (`ChunkSlots`, two given memories and two held, each row's own forks): each enters the slot its first chunk
+    /// names (a given memory, an earlier document's final, or zero) and a storing one leaves its final in its held
+    /// slot, the held slots the walk's result over a sentinel.
     #[test]
     fn a_packed_rows_documents_each_walk_their_own_chunks() {
         let (heads, t, dk, dv) = (ROWS, 150usize, 32usize, 48usize);
@@ -3231,78 +3234,133 @@ mod tests {
                 }
             }
 
-            // Float64 of each document alone over the launch's own `W` and `U`.
-            let mut want_hc = vec![0.0f64; heads * table_chunks * dk * dv];
-            let (mut want_vn, mut want_hf) = (vec![0.0f64; heads * t * dv], vec![0.0f64; heads * dk * dv]);
-            for h in 0..heads {
-                let mut hs: Vec<f64> = h0[h * dk * dv..(h + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
-                for (chunk, (&(start, n), &reset)) in spans.iter().zip(&starts_document).enumerate() {
-                    if reset {
-                        hs.iter_mut().for_each(|x| *x = 0.0);
-                    }
-                    want_hc[(h * table_chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
-                    let mut vn = vec![0.0f64; n * dv];
-                    let token = |i: usize| h * t + start + i;
-                    for i in 0..n {
-                        for e in 0..dv {
-                            let wh: f64 = (0..dk).map(|d| f64::from(w[token(i) * dk + d]) * bf16(hs[d * dv + e])).sum();
-                            vn[i * dv + e] = bf16(f64::from(u[token(i) * dv + e]) - wh);
-                            want_vn[token(i) * dv + e] = vn[i * dv + e];
-                        }
-                    }
-                    let fall = f64::from(g[token(n - 1)]);
-                    for d in 0..dk {
-                        for e in 0..dv {
-                            let update: f64 = (0..n)
-                                .map(|i| {
-                                    let kept = (fall - f64::from(g[token(i)])).exp2();
-                                    bf16(f64::from(k[token(i) * dk + d]) * kept) * vn[i * dv + e]
-                                })
-                                .sum();
-                            hs[d * dv + e] = hs[d * dv + e] * fall.exp2() + update;
-                        }
-                    }
-                }
-                want_hf[h * dk * dv..][..dk * dv].copy_from_slice(&hs);
-            }
-            let kernel = emit_recurrence_chunk_fwd_h_ptx(tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32)))
-                .unwrap_or_else(|e| panic!("{sm:?} states: {e:?}"));
-            let buffers = vec![
-                bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk)),
-                w_laid,
-                u_laid,
-                f32_bytes(&tokens(&g, HEADS, t, 1)),
-                f32_bytes(&h0),
-                table_bytes.clone(),
-                f32_bytes(&vec![SENTINEL; heads * table_chunks * dk * dv]),
-                bf16_bytes(&vec![SENTINEL; heads * t * dv]),
-                f32_bytes(&vec![SENTINEL; heads * dk * dv]),
+            // Each row's forks (`ChunkSlots`): each chunk's slot entered and held slot left, over two given memories
+            // and two held. The first row's first document enters the second given and leaves its final in the
+            // first held, which its second and third enter; its second leaves its final in the second held, which
+            // none enters. The second row's first enters the first given, its second a zero memory, and its third
+            // the second's final.
+            let (given, held) = (2usize, 2usize);
+            let row_forks = [
+                [(2, 1), (3, 0), (-1, 2), (3, 0), (-1, 0)],
+                [(1, 1), (0, 0), (-1, 2), (4, 0), (-1, 0)],
             ];
-            let names = ["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
-            let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else { panic!("a head's value blocks") };
-            let ran = launch(&kernel, [heads as u32, blocks, 1], &names, buffers, t);
-            let got_hc = read_f32s(&ran[6]);
-            for (name, got, want) in [
-                ("V_new", head_rows(&read_bf16s(&ran[7]), HEADS, t, dv), &want_vn),
-                ("H_final", read_f32s(&ran[8]), &want_hf),
-            ] {
-                for (index, (&got, &want)) in got.iter().zip(want.iter()).enumerate() {
-                    assert!(
-                        (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
-                        "{sm:?} {name}[{index}] = {got}, float64 {want}"
-                    );
+            let given_states: Vec<f32> = (0..BATCH * given * HEADS * dk * dv).map(|_| (draw() - 0.5) as f32).collect();
+            let slot_at =
+                |b: usize, slot: usize, slots: usize, head: usize| ((b * slots + slot) * HEADS + head) * dk * dv;
+            for forked in [false, true] {
+                let layout = if forked { "forked" } else { "packed" };
+                // Float64 of each document alone over the launch's own `W` and `U`.
+                let mut want_hc = vec![0.0f64; heads * table_chunks * dk * dv];
+                let (mut want_vn, mut want_hf) = (vec![0.0f64; heads * t * dv], vec![0.0f64; heads * dk * dv]);
+                let mut want_held = vec![0.0f64; BATCH * held * HEADS * dk * dv];
+                for h in 0..heads {
+                    let (b, head) = (h / HEADS, h % HEADS);
+                    let mut hs: Vec<f64> = h0[h * dk * dv..(h + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
+                    for (chunk, (&(start, n), &reset)) in spans.iter().zip(&starts_document).enumerate() {
+                        let (load, _) = row_forks[b][chunk];
+                        if forked && load >= 0 {
+                            let load = load as usize;
+                            hs = match load {
+                                0 => vec![0.0; dk * dv],
+                                _ if load <= given => given_states[slot_at(b, load - 1, given, head)..][..dk * dv]
+                                    .iter()
+                                    .map(|&x| f64::from(x))
+                                    .collect(),
+                                _ => want_held[slot_at(b, load - 1 - given, held, head)..][..dk * dv].to_vec(),
+                            };
+                        } else if !forked && reset {
+                            hs.iter_mut().for_each(|x| *x = 0.0);
+                        }
+                        want_hc[(h * table_chunks + chunk) * dk * dv..][..dk * dv].copy_from_slice(&hs);
+                        let mut vn = vec![0.0f64; n * dv];
+                        let token = |i: usize| h * t + start + i;
+                        for i in 0..n {
+                            for e in 0..dv {
+                                let wh: f64 =
+                                    (0..dk).map(|d| f64::from(w[token(i) * dk + d]) * bf16(hs[d * dv + e])).sum();
+                                vn[i * dv + e] = bf16(f64::from(u[token(i) * dv + e]) - wh);
+                                want_vn[token(i) * dv + e] = vn[i * dv + e];
+                            }
+                        }
+                        let fall = f64::from(g[token(n - 1)]);
+                        for d in 0..dk {
+                            for e in 0..dv {
+                                let update: f64 = (0..n)
+                                    .map(|i| {
+                                        let kept = (fall - f64::from(g[token(i)])).exp2();
+                                        bf16(f64::from(k[token(i) * dk + d]) * kept) * vn[i * dv + e]
+                                    })
+                                    .sum();
+                                hs[d * dv + e] = hs[d * dv + e] * fall.exp2() + update;
+                            }
+                        }
+                        let (_, store) = row_forks[b][chunk];
+                        if forked && store > 0 {
+                            want_held[slot_at(b, store as usize - 1, held, head)..][..dk * dv].copy_from_slice(&hs);
+                        }
+                    }
+                    want_hf[h * dk * dv..][..dk * dv].copy_from_slice(&hs);
                 }
-            }
-            // The entering states of the row's chunks, the table's entry past them zero over its sentinel.
-            for h in 0..heads {
-                for chunk in 0..table_chunks {
-                    let at = (h * table_chunks + chunk) * dk * dv;
-                    let (got, want) = (&got_hc[at..at + dk * dv], &want_hc[at..at + dk * dv]);
-                    for (index, (&got, &want)) in got.iter().zip(want).enumerate() {
+                let mut spec = tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32));
+                if forked {
+                    spec.slots = ChunkSlots { given: given as u32, held: held as u32 };
+                }
+                let kernel = emit_recurrence_chunk_fwd_h_ptx(spec).unwrap_or_else(|e| panic!("{sm:?} states: {e:?}"));
+                let mut names =
+                    vec!["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
+                let mut buffers = vec![
+                    bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk)),
+                    w_laid.clone(),
+                    u_laid.clone(),
+                    f32_bytes(&tokens(&g, HEADS, t, 1)),
+                    f32_bytes(if forked { &given_states } else { &h0 }),
+                    table_bytes.clone(),
+                    f32_bytes(&vec![SENTINEL; heads * table_chunks * dk * dv]),
+                    bf16_bytes(&vec![SENTINEL; heads * t * dv]),
+                    f32_bytes(&vec![SENTINEL; heads * dk * dv]),
+                ];
+                if forked {
+                    let forks: Vec<u8> = row_forks
+                        .iter()
+                        .flatten()
+                        .flat_map(|&(load, store)| [load, store])
+                        .flat_map(i32::to_le_bytes)
+                        .collect();
+                    names.extend(["p_forks", "p_held"]);
+                    buffers.extend([forks, f32_bytes(&vec![SENTINEL; BATCH * held * HEADS * dk * dv])]);
+                }
+                let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else {
+                    panic!("a head's value blocks")
+                };
+                let ran = launch(&kernel, [heads as u32, blocks, 1], &names, buffers, t);
+                let got_hc = read_f32s(&ran[6]);
+                let mut checked = vec![
+                    ("V_new", head_rows(&read_bf16s(&ran[7]), HEADS, t, dv), &want_vn),
+                    ("H_final", read_f32s(&ran[8]), &want_hf),
+                ];
+                if forked {
+                    checked.push(("H_held", read_f32s(&ran[10]), &want_held));
+                }
+                for (name, got, want) in checked {
+                    assert_eq!(got.len(), want.len(), "{sm:?} {layout} {name}");
+                    for (index, (&got, &want)) in got.iter().zip(want.iter()).enumerate() {
                         assert!(
                             (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
-                            "{sm:?} H_c[{h}, {chunk}][{index}] = {got}, float64 {want}"
+                            "{sm:?} {layout} {name}[{index}] = {got}, float64 {want}"
                         );
+                    }
+                }
+                // The entering states of the row's chunks, the table's entry past them zero over its sentinel.
+                for h in 0..heads {
+                    for chunk in 0..table_chunks {
+                        let at = (h * table_chunks + chunk) * dk * dv;
+                        let (got, want) = (&got_hc[at..at + dk * dv], &want_hc[at..at + dk * dv]);
+                        for (index, (&got, &want)) in got.iter().zip(want).enumerate() {
+                            assert!(
+                                (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
+                                "{sm:?} {layout} H_c[{h}, {chunk}][{index}] = {got}, float64 {want}"
+                            );
+                        }
                     }
                 }
             }

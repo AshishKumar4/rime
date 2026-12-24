@@ -4456,16 +4456,35 @@ mod tests {
         //    key heads, interleaved and each head's values its own, a nonzero entering state, and `T = 100`: a whole
         //    chunk and a tail, then a packed row's chunk table of documents starting at tokens 40 and 90 (each a chunk
         //    of its own, its state entering as zero, the state before it taking none of its gradient) and an entry
-        //    past the row's last chunk of no tokens at the row's end (`[T, 0, 0]`), its slice of the dH tape zero.
+        //    past the row's last chunk of no tokens at the row's end (`[T, 0, 0]`), its slice of the dH tape zero;
+        //    then those documents forked (`ChunkSlots`): each entering a slot of a table of memories, two given and
+        //    two held, each slot's gradient the sum of its documents' and a held slot's its leaver's final's.
         let (hv_n, hk_n, c_sz, dk_c, dv_c, vq_c) = (4usize, 2usize, 64usize, 16usize, 32usize, 16usize);
         let group = hv_n / hk_n;
         let t_sz = 100usize;
-        // Each layout's name, its chunks' first tokens and tokens, whether each starts a document, and its table's
-        // chunks (none without a table).
-        type Spans = &'static [(usize, usize)];
-        let layouts: [(&str, Spans, &[bool], usize); 2] = [
-            ("tokens in turn", &[(0, 64), (64, 36)], &[false, false], 0),
-            ("packed documents", &[(0, 40), (40, 50), (90, 10)], &[false, true, true], 4),
+        // Each layout's name, its chunks' first tokens and tokens, whether each starts a document, its table's
+        // chunks (none without a table), and a forked call's forks (each chunk's slot entered and held slot left,
+        // none unforked) over its table of `given` and `held` memories.
+        struct Layout {
+            name: &'static str,
+            spans: &'static [(usize, usize)],
+            resets: &'static [bool],
+            table_chunks: usize,
+            forks: &'static [(i32, i32)],
+            given: usize,
+            held: usize,
+        }
+        let packed: &[(usize, usize)] = &[(0, 40), (40, 50), (90, 10)];
+        let layouts = [
+            Layout { name: "tokens in turn", spans: &[(0, 64), (64, 36)], resets: &[false, false], table_chunks: 0,
+                     forks: &[], given: 0, held: 0 },
+            Layout { name: "packed documents", spans: packed, resets: &[false, true, true], table_chunks: 4,
+                     forks: &[], given: 0, held: 0 },
+            // The first document enters the second given memory and leaves its final in the first held, which the
+            // second and the third enter; the second leaves its final in the second held, which none enters; the
+            // first given none enters.
+            Layout { name: "forked documents", spans: packed, resets: &[true, true, true], table_chunks: 4,
+                     forks: &[(2, 1), (3, 2), (3, 0)], given: 2, held: 2 },
         ];
         // An element's place: the queries' and keys' (a key head's), `W`'s and the key gradients' (a value head's),
         // the values' (a value head's), a decay's and a state's.
@@ -4483,8 +4502,17 @@ mod tests {
         let dhf_init: Vec<f32> = (0..hv_n * dk_c * dv_c)
             .map(|i| (((i * 17 + 3) % 13) as f32 - 6.0) * 0.04)
             .collect();
-        for (layout, spans, resets, table_chunks) in layouts {
+        // A forked call's given memories, `[S', Hv, Dk, Dv]` of the row.
+        let given_init: Vec<f32> =
+            (0..2 * hv_n * dk_c * dv_c).map(|i| (((i * 23 + 7) % 13) as f32 - 6.0) * 0.03).collect();
+        for Layout { name: layout, spans, resets, table_chunks, forks, given, held } in layouts {
             let nc = if table_chunks == 0 { spans.len() } else { table_chunks };
+            let forked = !forks.is_empty();
+            // The forks table, `[1, NC, 2]` words: each chunk's slot entered and held slot left, then none.
+            let fork_bytes: Vec<u8> = (0..table_chunks)
+                .flat_map(|ch| forks.get(ch).map_or([-1, 0], |&(load, store)| [load, store]))
+                .flat_map(i32::to_le_bytes)
+                .collect();
             // The table, `[1, NC, 3]` words: each chunk's first token, tokens and document start, then none.
             let entry = |ch: usize| match spans.get(ch) {
                 Some(&(first, n)) => [first as i32, n as i32, i32::from(resets[ch])],
@@ -4522,10 +4550,26 @@ mod tests {
             for h in 0..hv_n {
                 let hk = h / group;
                 let mut h_cur: Vec<f64> = (0..dk_c * dv_c).map(|i| h0_init[h * dk_c * dv_c + i] as f64).collect();
+                let mut stored = vec![vec![0.0f64; dk_c * dv_c]; held];
                 for ch in 0..spans.len() {
                     let t0 = spans[ch].0;
-                    if resets[ch] {
-                        h_cur = vec![0.0; dk_c * dv_c];
+                    match forks.get(ch) {
+                        // A forked document enters its slot: zero, a given memory or an earlier one's final.
+                        Some(&(load, _)) if load >= 0 => {
+                            let load = load as usize;
+                            h_cur = match load {
+                                0 => vec![0.0; dk_c * dv_c],
+                                _ if load <= given => given_init[((load - 1) * hv_n + h) * dk_c * dv_c..]
+                                    [..dk_c * dv_c]
+                                    .iter()
+                                    .map(|&x| f64::from(x))
+                                    .collect(),
+                                _ => stored[load - 1 - given].clone(),
+                            };
+                        }
+                        Some(_) => {}
+                        None if resets[ch] => h_cur = vec![0.0; dk_c * dv_c],
+                        None => {}
                     }
                     for d in 0..dk_c {
                         for v in 0..dv_c {
@@ -4556,11 +4600,17 @@ mod tests {
                                     .sum::<f64>()
                         })
                         .collect();
+                    if let Some(&(_, store)) = forks.get(ch).filter(|&&(_, store)| store > 0) {
+                        stored[store as usize - 1] = h_cur.clone();
+                    }
                 }
             }
 
             // Exact f64 backward reference, each value head's (the chunked equations with `H_chunks` and `V_new`).
             let mut ref_dh0 = vec![0.0f64; hv_n * dk_c * dv_c];
+            // A forked call's slots' gradients, `[S' + H, Hv, Dk, Dv]`: the given memories', then the held ones'.
+            let mut ref_dslots = vec![0.0f64; (given + held) * hv_n * dk_c * dv_c];
+            let slot_at = |slot: usize, h: usize| (slot * hv_n + h) * dk_c * dv_c;
             let mut ref_dhc = vec![0.0f64; hv_n * nc * dk_c * dv_c];
             let mut ref_dv_new = vec![0.0f64; t_sz * hv_n * dv_c];
             let [mut ref_dq, mut ref_dk, mut ref_dw] = [(); 3].map(|()| vec![0.0f64; t_sz * hv_n * dk_c]);
@@ -4577,6 +4627,12 @@ mod tests {
                 let mut dh_exit: Vec<f64> = (0..dk_c * dv_c).map(|i| dhf_init[h * dk_c * dv_c + i] as f64).collect();
                 for ch in (0..spans.len()).rev() {
                     let (t0, n) = spans[ch];
+                    if let Some(&(_, store)) = forks.get(ch).filter(|&&(_, store)| store > 0) {
+                        // A storing document's final: its gradient the held slot's, every document entering it
+                        // walked.
+                        let at = slot_at(given + store as usize - 1, h);
+                        dh_exit.iter_mut().zip(&ref_dslots[at..at + dk_c * dv_c]).for_each(|(x, s)| *x += s);
+                    }
                     ref_dhc[(h * nc + ch) * dk_c * dv_c..][..dk_c * dv_c].copy_from_slice(&dh_exit);
                     let g_end = g(ch, c_sz - 1, h);
                     let decayed = |i: usize, j: usize| (g(ch, i, h) - g(ch, j, h)).exp2();
@@ -4646,9 +4702,19 @@ mod tests {
                                     .sum::<f64>()
                         })
                         .collect();
-                    if resets[ch] {
+                    match forks.get(ch) {
+                        // A forked document's slot takes the gradient of the state it entered.
+                        Some(&(load, _)) if load >= 0 => {
+                            if load > 0 {
+                                let at = slot_at(load as usize - 1, h);
+                                ref_dslots[at..at + dk_c * dv_c].iter_mut().zip(&dh_exit).for_each(|(s, x)| *s += x);
+                            }
+                            dh_exit = vec![0.0; dk_c * dv_c];
+                        }
+                        Some(_) => {}
                         // The chunk's state entered as zero: the state before it takes none of its gradient.
-                        dh_exit = vec![0.0; dk_c * dv_c];
+                        None if resets[ch] => dh_exit = vec![0.0; dk_c * dv_c],
+                        None => {}
                     }
                 }
                 for d in 0..dk_c {
@@ -4692,42 +4758,59 @@ mod tests {
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
                     reads: false,
-                    slots: ChunkSlots::NONE,
+                    slots: ChunkSlots { given: given as u32, held: held as u32 },
                     req: dqdh_req,
                 })
                 .unwrap();
+                // The entering state's gradient, a forked call's given memories' (each slot's block over 7.0,
+                // which its walk zeroes before its documents add to it), and the held ones' after.
+                let entering = if forked { given } else { 1 };
+                let mut params = tabled(vec![
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_dh_final", ParamVal::Buf(5)),
+                    ("p_dh_chunks", ParamVal::Buf(6)),
+                    ("p_dh0", ParamVal::Buf(7)),
+                    ("p_dv_new", ParamVal::Buf(8)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_sz as u32)),
+                ], 9);
+                let mut buffers = vec![
+                    bf16_bytes(&cq),
+                    bf16_bytes(&ck),
+                    bf16_bytes(&cdo),
+                    bf16_bytes(&cw),
+                    f32_bytes(&cg),
+                    f32_bytes(&dhf_init),
+                    f32_bytes(&vec![7.0; hv_n * nc * dk_c * dv_c]),
+                    f32_bytes(&vec![7.0; entering * hv_n * dk_c * dv_c]),
+                    vec![0u8; t_sz * hv_n * dv_c * 2],
+                    table_bytes.clone(),
+                ];
+                if forked {
+                    params.extend([("p_forks", ParamVal::Buf(10)), ("p_dheld", ParamVal::Buf(11))]);
+                    buffers.extend([fork_bytes.clone(), f32_bytes(&vec![7.0; held * hv_n * dk_c * dv_c])]);
+                }
                 let r1 = run_ptx_grid(
                     &k1.ptx_text,
                     [hv_n as u32, (dv_c / vq_c) as u32],
                     k1.threads_per_block,
                     k1.smem_bytes,
-                    &tabled(vec![
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_do", ParamVal::Buf(2)),
-                        ("p_w", ParamVal::Buf(3)),
-                        ("p_g", ParamVal::Buf(4)),
-                        ("p_dh_final", ParamVal::Buf(5)),
-                        ("p_dh_chunks", ParamVal::Buf(6)),
-                        ("p_dh0", ParamVal::Buf(7)),
-                        ("p_dv_new", ParamVal::Buf(8)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(t_sz as u32)),
-                    ], 9),
-                    vec![
-                        bf16_bytes(&cq),
-                        bf16_bytes(&ck),
-                        bf16_bytes(&cdo),
-                        bf16_bytes(&cw),
-                        f32_bytes(&cg),
-                        f32_bytes(&dhf_init),
-                        f32_bytes(&vec![7.0; hv_n * nc * dk_c * dv_c]),
-                        vec![0u8; hv_n * dk_c * dv_c * 4],
-                        vec![0u8; t_sz * hv_n * dv_c * 2],
-                        table_bytes.clone(),
-                    ],
+                    &params,
+                    buffers,
                 );
-                near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH0"), &read_f32s(&r1.buffers[7]), &ref_dh0, 2e-2);
+                if forked {
+                    let (given_part, held_part) = ref_dslots.split_at(given * hv_n * dk_c * dv_c);
+                    near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dGiven"), &read_f32s(&r1.buffers[7]), given_part,
+                         2e-2);
+                    near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dHeld"), &read_f32s(&r1.buffers[11]), held_part,
+                         2e-2);
+                } else {
+                    near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH0"), &read_f32s(&r1.buffers[7]), &ref_dh0, 2e-2);
+                }
                 // Each chunk's exiting gradient on the tape, a table's entry past the row's last zero over 7.0.
                 near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH_c"), &read_f32s(&r1.buffers[6]), &ref_dhc, 2e-2);
                 let dv_new = read_bf16s(&r1.buffers[8]);
