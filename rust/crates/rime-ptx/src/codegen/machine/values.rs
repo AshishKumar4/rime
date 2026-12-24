@@ -187,6 +187,12 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::MulF32 | ScalarOp::MulRnF32 => sem::mul(F32, Nearest, x, y),
         ScalarOp::MulF64 => sem::mul(F64, Nearest, a, b),
         ScalarOp::FmaF32 => sem::fma(F32, Nearest, x, y, z),
+        // Each half its own BF16 `a * b + c`, rounded once; PTX keeps a subnormal operand as it is.
+        ScalarOp::FmaBf16x2 => {
+            let high = sem::fma(BF16, Nearest, sem::low(16, x >> 16), sem::low(16, y >> 16), sem::low(16, z >> 16));
+            let low = sem::fma(BF16, Nearest, sem::low(16, x), sem::low(16, y), sem::low(16, z));
+            sem::joined(16, high, low)
+        }
         ScalarOp::FmaF64 => sem::fma(F64, Nearest, a, b, c),
         ScalarOp::DivF32 => sem::div(F32, Nearest, x, y),
         ScalarOp::DivF64 => sem::div(F64, Nearest, a, b),

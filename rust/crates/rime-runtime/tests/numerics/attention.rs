@@ -1067,7 +1067,8 @@ fn attention_takes_its_whole_surface() {
         // Each form's largest error of `D` and the row, query and head it falls at, which a gradient's failure states.
         let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
-            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
+            // A deterministic call's walk of products adds its column groups' sums in order too (`bwd::emit_ordered_rows`).
+            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: deterministic && products, ..surface };
             // With `mma.sync` and no TMA, the 128-byte swizzle the public emitter defaults to: copies land plain rows.
             let delta_spec = surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false);
             let copies = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::AmpereAdaMmaSync);
@@ -1087,11 +1088,19 @@ fn attention_takes_its_whole_surface() {
                 delta_args.push(output.clone());
             }
             delta_args.push(got.clone());
+            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros: operands it returns too.
+            let delta_counters: Vec<Tensor> = if delta_surface.deterministic {
+                [call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()).collect()
+            } else {
+                Vec::new()
+            };
+            delta_args.extend(delta_counters.iter().cloned());
             delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
             delta_args.extend(bias.operands(&gpu, &mut stream));
             delta_args.extend(drop_operands(&mut stream));
             let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
-            stream.run(delta.launch(&delta_refs, &[&got], &scalars).unwrap()).unwrap();
+            let delta_rets: Vec<&Tensor> = std::iter::once(&got).chain(&delta_counters).collect();
+            stream.run(delta.launch(&delta_refs, &delta_rets, &scalars).unwrap()).unwrap();
             let got_d = values(&mut stream, &got);
             let (at, error) = got_d.iter().zip(&along).map(|(g, w)| (f64::from(*g) - w).abs()).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
             let (row, rest) = (at / (h * sq), at % (h * sq));

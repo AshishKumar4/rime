@@ -74,6 +74,14 @@ pub(crate) enum WsRole {
     /// Waits for its slot's empty barrier, writes its stage and completes the full one as `arrival` says (its owned
     /// spellings), its loop `k_loop` leaving to `done` and its spin `L_<role>_SPIN_E`.
     Producer { role: String, k_loop: String, done: String, arrival: OwnedArrival },
+    /// A staged ring's fetching lanes: wait for their raw slot to be `free` (the barriers from that register: its rows
+    /// moved on, or the stage read), where TMA loads `beside` them have thread 0 expect its bytes on the stage's full
+    /// barrier and load the step there, copy the step's rows to the raw slot and arrive on its `rows` barrier.
+    Fetch { role: String, k_loop: String, done: String, rows: String, free: String, beside: Option<u32> },
+    /// A staged ring's settling threads: wait for their raw slot's `rows`, and where the fetching lanes wait for the
+    /// rows to have `moved` on, for the stage to be read; move the rows to their place, give the raw slot back where it
+    /// is waited for, and arrive on the stage's full barrier.
+    Settle { role: String, k_loop: String, done: String, rows: String, moved: Option<String> },
 }
 
 /// How consumers multiply a slot and free it.
@@ -158,8 +166,8 @@ pub(crate) fn check_transactions(kernel: &PtxKernel, abi: &FormalKernelAbi) -> R
     expected_bytes(stmts, kernel.body.rings(), &box_bytes)
 }
 
-/// Whether each transaction producer among `rings` expects the bytes its loads move, each its map's box
-/// (`box_bytes` of the parameter it was read from).
+/// Whether each transaction producer among `rings` (a TMA producer's, or a staged ring's fetching lanes' where TMA loads
+/// beside them) expects the bytes its loads move, each its map's box (`box_bytes` of the parameter it was read from).
 fn expected_bytes(
     stmts: &[PtxStmt],
     rings: &[Ring],
@@ -167,7 +175,11 @@ fn expected_bytes(
 ) -> Result<(), String> {
     for ring in rings {
         let Ring::WarpSpecialized(side) = ring else { continue };
-        let WsRole::Producer { arrival: OwnedArrival::Transactions(expected), .. } = &side.role else { continue };
+        let expected = match &side.role {
+            WsRole::Producer { arrival: OwnedArrival::Transactions(expected), .. } => expected,
+            WsRole::Fetch { beside: Some(expected), .. } => expected,
+            _ => continue,
+        };
         let template = ws_side(side);
         let span = matched(stmts, &template)?;
         let moved = transaction_bytes(stmts, span, box_bytes).map_err(|why| format!("{}: {why}", template.name))?;
@@ -481,9 +493,85 @@ fn ws_side(side: &WsSide) -> Template {
             lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), format!("bra {k_loop};")]);
             format!("ring side {k_loop}")
         }
+        WsRole::Fetch { role, k_loop, done, rows, free, beside } => {
+            if let Some(turns) = turns {
+                lines.extend(turn_select(turns, full));
+            }
+            lines.extend([
+                "mov.u32 %r_kidx, 0;".into(),
+                format!("{k_loop}:"),
+                "setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into(),
+                format!("@%p_kdone bra {done};"),
+                "shl.b32 %r_boff, %r_stage, 3;".into(),
+                format!("add.u32 %r_pbar, {free}, %r_boff;"),
+                "xor.b32 %r_epar, %r_par, 1;".into(),
+                format!("L_{role}_SPIN_E:"),
+                format!("{wait} %p_wait, [%r_pbar], %r_epar;"),
+                format!("@!%p_wait bra L_{role}_SPIN_E;"),
+                format!("mad.lo.u32 %r_psbase, %r_stage, {stride}, %r_smem;"),
+            ]);
+            if let Some(bytes) = beside {
+                lines.extend([
+                    format!("add.u32 %r_pbar, {full}, %r_boff;"),
+                    format!("@!%p_t0 bra L_{role}_ISSUED;"),
+                    format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
+                    "<load>".into(),
+                    format!("L_{role}_ISSUED:"),
+                ]);
+            }
+            lines.extend([
+                "<issue>".into(),
+                format!("add.u32 %r_pbar, {rows}, %r_boff;"),
+                "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];".into(),
+                format!("{arrive} [%r_pbar];"),
+            ]);
+            lines.extend(ws_step(*stages));
+            lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), format!("bra {k_loop};")]);
+            format!("ring side {k_loop}")
+        }
+        WsRole::Settle { role, k_loop, done, rows, moved } => {
+            if let Some(turns) = turns {
+                lines.extend(turn_select(turns, full));
+            }
+            lines.extend([
+                "mov.u32 %r_kidx, 0;".into(),
+                format!("{k_loop}:"),
+                "setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into(),
+                format!("@%p_kdone bra {done};"),
+                "shl.b32 %r_boff, %r_stage, 3;".into(),
+                format!("add.u32 %r_fbar, {rows}, %r_boff;"),
+                format!("L_{role}_SPIN_R:"),
+                format!("{wait} %p_wait, [%r_fbar], %r_par;"),
+                format!("@!%p_wait bra L_{role}_SPIN_R;"),
+            ]);
+            if moved.is_some() {
+                lines.extend([
+                    format!("add.u32 %r_pbar, {empty}, %r_boff;"),
+                    "xor.b32 %r_epar, %r_par, 1;".into(),
+                    format!("L_{role}_SPIN_E:"),
+                    format!("{wait} %p_wait, [%r_pbar], %r_epar;"),
+                    format!("@!%p_wait bra L_{role}_SPIN_E;"),
+                ]);
+            }
+            let fence = "fence.proxy.async.shared::cta;".to_owned();
+            lines.extend([fence.clone(), format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;")]);
+            lines.extend(["<compute>".into(), fence]);
+            if let Some(moved) = moved {
+                lines.extend([format!("add.u32 %r_pbar, {moved}, %r_boff;"), format!("{arrive} [%r_pbar];")]);
+            }
+            lines.extend([format!("add.u32 %r_fbar, {full}, %r_boff;"), format!("{arrive} [%r_fbar];")]);
+            lines.extend(ws_step(*stages));
+            lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), format!("bra {k_loop};")]);
+            format!("ring side {k_loop}")
+        }
     };
     let mut inputs = vec!["%r_kt".into(), "%r_smem".into(), full.clone(), empty.clone()];
     inputs.extend(turns.iter().flat_map(|turns| [turns.counter.clone(), turns.full[0].clone(), turns.full[1].clone()]));
+    match role {
+        WsRole::Fetch { rows, free, .. } => inputs.extend([rows.clone(), free.clone()]),
+        WsRole::Settle { rows, moved, .. } => inputs.extend(std::iter::once(rows.clone()).chain(moved.clone())),
+        WsRole::Consumer(_) | WsRole::Producer { .. } => {}
+    }
     // A consumer taking turns starts its slot at each turn, and its phases, once, before its tiles.
     let started: &'static [&'static str] = match (role, turns) {
         (WsRole::Consumer(_), Some(_)) => &["%r_fpar_mask"],
@@ -752,7 +840,7 @@ fn is_mov_zero(stmt: &PtxStmt, register: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::gemm::ring::{Arrival, Turns, WsRing, emit_pipelined_mma_sync_k_loop};
+    use crate::codegen::gemm::ring::{Arrival, Fetched, RawSlots, Turns, WsRing, emit_pipelined_mma_sync_k_loop};
 
     fn parsed(text: &[String]) -> Vec<PtxStmt> {
         parse_ptx_body(text).expect("the kernel parses")
@@ -928,6 +1016,56 @@ mod tests {
         (parsed(&body), vec![consumer, producer])
     }
 
+    /// A stage of a step, given its index, its slot's base and (a load's) its barrier's register.
+    type Load = fn(&mut Vec<String>, &str, &str, &str);
+
+    fn tma_load(body: &mut Vec<String>, _kidx: &str, _sbase: &str, _bar: &str) {
+        body.push(TMA_LOAD.to_owned());
+    }
+
+    /// A staged ring as the engine prints it: Hopper's consumers, the fetching lanes copying rows to the raw slots
+    /// (TMA loading the stage's other operands beside them, or not), and the settling threads moving them into the
+    /// stage, each side's counters started before its tile loop.
+    fn staged(beside: bool) -> (Vec<PtxStmt>, Vec<Ring>) {
+        let ring = WsRing::acquiring(3, 8192, "%r_bars", "%r_ebars");
+        let raw = RawSlots { rows: "%r_raw_bars", moved: (!beside).then_some("%r_moved_bars") };
+        let product = hopper_product();
+        let mut body = vec![
+            "mov.u32 %r_tid, %tid.x;".to_owned(),
+            "setp.eq.u32 %p_t0, %r_tid, 0;".to_owned(),
+            "@%p_prod bra L_PROD;".to_owned(),
+        ];
+        WsRing::start(&mut body);
+        body.push("L_C_TILE:".to_owned());
+        let consumer = ring.consume_wgmma(
+            &mut body,
+            false,
+            |body, _kidx, sbase| {
+                body.push(format!("shr.u32 %r_da, {sbase}, 4;"));
+                body.push("cvt.u64.u32 %rd_da, %r_da;".to_owned());
+                body.push(product.clone());
+            },
+            |body, _kidx| body.push("add.f32 %f_s0, %f_s0, %f0;".to_owned()),
+        );
+        body.extend(["@%p_tile bra L_C_TILE;", "bra L_EXIT;", "L_PROD:", "@%p_settle bra L_SETTLE;"].map(String::from));
+        WsRing::start(&mut body);
+        body.push("L_F_TILE:".to_owned());
+        let fetched: Fetched<Load> = if beside { Fetched::BesideTma { bytes: 4096, load: tma_load } } else { Fetched::Alone };
+        let fetch = ring.fetch_staged(&mut body, ("F", "L_FK", "L_F_NEXT"), raw, fetched, |body, _kidx, sbase| {
+            body.push(format!("cp.async.cg.shared.global [{sbase}+64], [%rd_a], 16;"));
+            body.push("st.shared.u32 [%r_sg_tmp], %r_sg_start;".to_owned());
+        });
+        body.extend(["L_F_NEXT:", "@%p_tile bra L_F_TILE;", "bra L_EXIT;", "L_SETTLE:"].map(String::from));
+        WsRing::start(&mut body);
+        body.push("L_S_TILE:".to_owned());
+        let settle = ring.settle_staged(&mut body, ("S", "L_SK", "L_S_NEXT"), raw, |body, _kidx, _sbase| {
+            body.push("ld.shared.b32 %r_sg_w0, [%r_sg_slot];".to_owned());
+            body.push("st.shared.b32 [%r_sg_place], %r_sg_w0;".to_owned());
+        });
+        body.extend(["L_S_NEXT:", "@%p_tile bra L_S_TILE;", "L_EXIT:", "ret;"].map(String::from));
+        (parsed(&body), vec![consumer, fetch, settle])
+    }
+
     /// Every ring the engines print, at every depth with its steps known or not and on both transports, is its template.
     #[test]
     fn every_printed_ring_is_its_template() {
@@ -948,6 +1086,44 @@ mod tests {
         for stages in [1, 2, 3, 7, TURN_SLOTS] {
             let (stmts, rings) = turns(stages);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("turns of {stages} slots: {why}"));
+        }
+        for beside in [false, true] {
+            let (stmts, rings) = staged(beside);
+            check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("staged, beside {beside}: {why}"));
+        }
+    }
+
+    /// A staged ring's side off its template is refused: fetching lanes that copy before their raw slot is free, wait
+    /// for it at the settling threads' phase, arrive without their copies' own arrival, or expect TMA's bytes on every
+    /// lane; settling threads that move rows before they have come, write a stage before it is read, leave their moves
+    /// unfenced from the tensor cores, never give the raw slot back, or synchronize within their moves.
+    #[test]
+    fn a_staged_side_off_its_template_is_refused() {
+        let (alone, alone_rings) = staged(false);
+        let (beside, beside_rings) = staged(true);
+        let wait = "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64";
+        let free_wait = format!("{wait} %p_wait, [%r_pbar], %r_epar;");
+        let rows_wait = format!("{wait} %p_wait, [%r_fbar], %r_par;");
+        let fence = "fence.proxy.async.shared::cta;";
+        let arrive = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pbar];";
+        let noinc_rows = "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];";
+        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 9] = [
+            ("copies before the raw slot is free", without_nth(&alone, &free_wait, 0), &alone_rings),
+            ("a free wait at the settling threads' phase", without_nth(&alone, "xor.b32 %r_epar, %r_par, 1;", 0), &alone_rings),
+            ("rows arriving without the copies' own arrival", without_nth(&alone, noinc_rows, 0), &alone_rings),
+            ("TMA's bytes expected by every lane", without_nth(&beside, "@!%p_t0 bra L_F_ISSUED;", 0), &beside_rings),
+            ("moves before the rows have come", without_nth(&alone, &rows_wait, 1), &alone_rings),
+            ("a stage written before it is read", without_nth(&alone, &free_wait, 1), &alone_rings),
+            ("moves unfenced from the tensor cores", without_nth(&alone, fence, 1), &alone_rings),
+            ("a raw slot never given back", without_nth(&alone, arrive, 1), &alone_rings),
+            (
+                "moves that synchronize",
+                edited(&alone, "st.shared.b32 [%r_sg_place], %r_sg_w0;", &["bar.sync 0;"], true),
+                &alone_rings,
+            ),
+        ];
+        for (what, stmts, rings) in &cases {
+            refused(stmts, rings, what);
         }
     }
 
