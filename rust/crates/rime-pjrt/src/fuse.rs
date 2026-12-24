@@ -391,6 +391,23 @@ impl Open {
                 let with = operand(1, Vec::new());
                 (Made::Same(with.clone()), vec![with])
             }
+            // Two operands side by side: the first's element where the step is in its place, else the second's, each
+            // looked for at a place inside it.
+            Op::Concatenate { dim } => {
+                let nonempty: Vec<usize> = (0..of.len()).filter(|nth| of[*nth].count() > 0).collect();
+                let mut first = 0;
+                let mut placed = Vec::with_capacity(nonempty.len());
+                for nth in nonempty {
+                    let size = of[nth].dims[*dim];
+                    let here = Inside { at: at[*dim].clone(), low: first as i64, by: 1, size };
+                    let mut own = at.clone();
+                    own[*dim] = self.start(Start::Padded(here.clone()), size - 1);
+                    placed.push((here, operand(nth, own)));
+                    first += size;
+                }
+                let [(inside, from), (_, with)] = <[_; 2]>::try_from(placed).unwrap_or_else(|_| unreachable!("two operands"));
+                (Made::Inside(vec![inside], from.clone(), with.clone()), vec![from, with])
+            }
             Op::Pad { low, interior } => {
                 let mut inside = Vec::new();
                 let mut from = Vec::with_capacity(at.len());
@@ -697,6 +714,19 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// Whether `node` is one that only ever starts a loop of its own.
+    fn roots(&self, node: &Node) -> bool {
+        is_root(&node.op) && !self.side_by_side(node)
+    }
+
+    /// Whether `node` puts two tensors side by side, which a loop that asks for it computes as it goes: the second's
+    /// element where the first has none. Each element it asks for then loads one of each, a load more than the one
+    /// of a tensor of them, which saves storing that tensor, loading it again, and a launch.
+    fn side_by_side(&self, node: &Node) -> bool {
+        let nonempty = node.operands.iter().filter(|value| self.shape(**value).count() > 0).count();
+        matches!(node.op, Op::Concatenate { .. }) && nonempty == 2
+    }
+
     /// Whether `node` is a constant that is there before anything runs.
     fn is_tensor(&self, node: &Node) -> bool {
         let known = |literal: &Literal| literal.splat && stored(self.shape(node.results[0]).element).is_some();
@@ -720,7 +750,7 @@ impl Pass<'_, '_> {
             return;
         }
         let asked = match node.results[..] {
-            [result] if !is_root(&node.op) => self.asked.remove(&result).unwrap_or_default(),
+            [result] if !self.roots(node) => self.asked.remove(&result).unwrap_or_default(),
             _ => Vec::new(),
         };
         let joins = !asked.is_empty() && self.can_join(node, &asked, &results[0], needed);
@@ -746,7 +776,7 @@ impl Pass<'_, '_> {
             let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
             asks.len() - 1 + more + results.len() <= MOST_BUFFERS
         });
-        if is_free(&node.op) {
+        if is_free(&node.op) || self.side_by_side(node) {
             return few;
         }
         // Each in a part of its own, so that a part only ever grows by the operations there are.

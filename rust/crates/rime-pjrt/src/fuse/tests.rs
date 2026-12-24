@@ -1375,6 +1375,24 @@ fn updates_of_what_the_other_does_not_read_are_launched_together() {
     assert_eq!(launches(true), launches(false));
 }
 
+/// Two tensors side by side, as rotary embeddings turn halves of a row, are computed where they are asked for: the
+/// halves of a row swapped and what is made of them are one launch.
+#[test]
+fn two_tensors_side_by_side_are_put_together_where_they_are_read() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::F32, &[8, 32]);
+    let half = |maker: &mut Maker, from: u64| {
+        maker.op(0, Op::Slice { start: vec![0, from], stride: vec![1, 1] }, &[x], (Element::F32, &[8, 16]))
+    };
+    let (low, high) = (half(&mut maker, 0), half(&mut maker, 16));
+    let turned = maker.op(0, Op::Concatenate { dim: 1 }, &[high, low], (Element::F32, &[8, 32]));
+    let y = maker.op(0, Op::Unary(Unary::Tanh), &[turned], (Element::F32, &[8, 32]));
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_))), 1);
+    near(&found, &want, &compiled);
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };
