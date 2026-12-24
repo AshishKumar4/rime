@@ -516,7 +516,10 @@ fn try_fuse_matmul(
                     let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
                     Some((bare_s + mem_delta_s) - fused_s)
                 });
-            saved_seconds = quoted.unwrap_or(mem_delta_s);
+            let Some(quoted_saved) = quoted else {
+                continue;
+            };
+            saved_seconds = quoted_saved;
             if saved_seconds < 0.0 {
                 continue;
             }

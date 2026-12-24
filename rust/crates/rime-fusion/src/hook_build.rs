@@ -191,19 +191,44 @@ fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> V
     v
 }
 
-/// Unwraps pure unit-dimension broadcasts/reshapes (e.g. `[256] -> [1, 1, 256]`) that keep the
-/// exact same element count and contiguous order, plus lossless float widening casts.
+/// Unwraps pure order-preserving unit-dimension broadcasts/reshapes (e.g. `[256] -> [1, 1, 256]`)
+/// that keep the exact same element count and linear order, plus lossless float widening casts.
+/// Never strips a permuting broadcast (e.g. `[128, 2]` `dims=[1, 0]` -> `[2, 128]`).
 fn unwrap_unit_shape_and_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
     for _ in 0..6 {
         v = unwrap_lossless_widen(graph, index, v);
         if let Some((nid, _)) = index.producer_of(v) {
             let node = graph.node(nid);
-            if matches!(node.op, Op::Broadcast { .. } | Op::Reshape)
-                && let Some(&src) = node.operands.first()
-                && graph.value_shape(src).num_elements() == graph.value_shape(v).num_elements()
-            {
-                v = src;
-                continue;
+            match &node.op {
+                Op::Reshape => {
+                    if let Some(&src) = node.operands.first()
+                        && graph.value_shape(src).num_elements() == graph.value_shape(v).num_elements()
+                    {
+                        v = src;
+                        continue;
+                    }
+                }
+                Op::Broadcast { dims } => {
+                    if let Some(&src) = node.operands.first()
+                        && graph.value_shape(src).num_elements() == graph.value_shape(v).num_elements()
+                    {
+                        let src_dims = &graph.value_shape(src).dims;
+                        let mut prev: Option<usize> = None;
+                        let ordered = dims.iter().enumerate().all(|(sa, &da)| {
+                            if src_dims.get(sa).copied().unwrap_or(0) <= 1 {
+                                return true;
+                            }
+                            let ok = prev.is_none_or(|p| da > p);
+                            prev = Some(da);
+                            ok
+                        });
+                        if ordered {
+                            v = src;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         break;

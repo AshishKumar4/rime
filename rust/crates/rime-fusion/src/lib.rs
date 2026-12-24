@@ -618,6 +618,32 @@ mod tests {
             );
         }
 
+        // 3b. Permuting inner broadcast `[128, 2]` dims=[1, 0] -> `[2, 128]`, then dims=[0, 2] ->
+        //     `[2, 64, 128]`: MUST NOT strip the permuting `[1, 0]` broadcast!
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, b_nb) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 2])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![2], rhs_contract: vec![0] }),
+                vec![a[0], w[0]],
+                vec![Shape::new(Dtype::F32, [2, 64, 128])],
+            );
+            let (_, b_bn) = g.push_node(Op::Broadcast { dims: vec![1, 0] }, vec![b_nb[0]], vec![Shape::new(Dtype::Bf16, [2, 128])]);
+            let (_, b_bcast) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![b_bn[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            let (_, b_f32) = g.push_node(Op::Convert, vec![b_bcast[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let (_, added) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], b_f32[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let (_, out) = g.push_node(Op::Convert, vec![added[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            g.outputs = vec![out[0]];
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            // Side operand MUST bind to transposed `b_bn` (`[2, 128]`), NEVER raw `b_nb` (`[128, 2]`)!
+            assert_eq!(plan.replacements[0].operands[2].value, Some(b_bn[0]));
+            assert_eq!(plan.replacements[0].operands[2].composite_dims, vec![2, 128]);
+        }
+
         // 4. BF16 Dot result followed by `f32(bf16_dot) - f32(bf16(1.001))`:
         //    - epilogue MUST emit `round_bf16` on lane 0 before subtracting;
         //    - scalar_const MUST round `1.001` through BF16 to `1.0` (not `1.001`).
