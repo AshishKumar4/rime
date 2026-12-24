@@ -457,7 +457,12 @@ impl Stage4RowsPlan {
         }
     }
 
-    fn select_ranked_threads(&mut self, operands: &[TensorDesc], facts: &NvidiaTargetFacts) {
+    fn select_ranked_threads(
+        &mut self,
+        operands: &[TensorDesc],
+        results: &[TensorDesc],
+        facts: &NvidiaTargetFacts,
+    ) {
         let dim_u32 = |t: Option<&TensorDesc>, axis: usize| -> Option<u32> {
             u32::try_from(*t?.dims.get(axis)?).ok().filter(|&v| v > 0)
         };
@@ -474,7 +479,19 @@ impl Stage4RowsPlan {
         let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
             match self {
                 Self::RowNorm { spec, backward, .. } if spec.threads_per_block == 0 => {
-                    Some((RowPriceSpec::RowNorm { spec: *spec, backward: *backward }, dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                    let fixed_ctas = if *backward && (spec.has_weight || spec.has_bias) {
+                        let partial_idx = 1
+                            + usize::from(spec.gate_form.is_gated())
+                            + usize::from(matches!(spec.residual, ResidualMode::Injected));
+                        dim_u32(results.get(partial_idx), 0)
+                    } else {
+                        None
+                    };
+                    Some((
+                        RowPriceSpec::RowNorm { spec: *spec, backward: *backward, fixed_ctas },
+                        dim_u32(op0, 0)?,
+                        dim_u32(op0, 1)?,
+                    ))
                 }
                 Self::Swiglu { spec } if spec.threads_per_block == 0 => {
                     let div = if matches!(spec.layout, SwigluLayout::Packed) { 2 } else { 1 };
@@ -534,16 +551,10 @@ impl Stage4RowsPlan {
                 Self::TopKMask { spec } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::TopKMask(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
                 }
-                Self::ChunkedPrefixScan { spec }
-                    if spec.threads_per_block == 0
-                        && !spec.has_carry_in
-                        && !spec.emit_chunk_totals =>
-                {
-                    Some((RowPriceSpec::ChunkedPrefixScan(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
-                }
                 Self::RowChain { spec, .. } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::RowChain(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
                 }
+                // `ChunkedPrefixScan` chunk boundaries equal `4 * threads_per_block`; keep default.
                 _ => None,
             }
         })() else {
@@ -2343,7 +2354,7 @@ pub(crate) fn plan_rows_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    plan.select_ranked_threads(&req.operands, &facts);
+    plan.select_ranked_threads(&req.operands, &req.results, &facts);
     let planned = match plan.plan_kernel_with_facts(facts) {
         Ok(planned) => planned,
         Err(reason) => {

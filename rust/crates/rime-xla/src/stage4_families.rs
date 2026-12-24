@@ -555,7 +555,8 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
                 | (u8::from(cache.partials) << 3)
                 | (u8::from(cache.codes.is_some()) << 4)
                 | (u8::from(cache.codes.is_some_and(|codes| codes.kind == CodeKind::E4m3)) << 5)
-                | (u8::from(cache.codes.is_some_and(|codes| codes.scales == CodeScales::Block32)) << 6),
+                | (u8::from(cache.codes.is_some_and(|codes| codes.scales == CodeScales::Block32)) << 6)
+                | (u8::from(cache.codes.is_some_and(|codes| codes.kind == CodeKind::E5m2)) << 7),
         );
         if let Some(pages) = pages {
             out.extend_from_slice(&pages.size.to_le_bytes());
@@ -608,8 +609,9 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
     }
     if present & 1 != 0 {
         let v = cur.read_u8()?;
-        // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 their kind and 6 their scales.
-        if v >> 7 != 0 || v & 16 == 0 && v & 96 != 0 {
+        // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 and 7 their kind (`e4m3`, `e5m2`, else `int8`)
+        // and 6 their scales.
+        if v & 160 == 160 || v & 16 == 0 && v & 224 != 0 {
             return Err(wire("cache", v));
         }
         surface.cache = Some(KeyCache {
@@ -617,7 +619,11 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
             pages: if v & 2 != 0 { Some(Pages { size: cur.read_u32()?, head_major: v & 4 != 0 }) } else { None },
             partials: v & 8 != 0,
             codes: (v & 16 != 0).then_some(Codes {
-                kind: if v & 32 != 0 { CodeKind::E4m3 } else { CodeKind::S8 },
+                kind: match v & 160 {
+                    32 => CodeKind::E4m3,
+                    128 => CodeKind::E5m2,
+                    _ => CodeKind::S8,
+                },
                 scales: if v & 64 != 0 { CodeScales::Block32 } else { CodeScales::Token },
             }),
         });
@@ -2025,7 +2031,7 @@ fn decode_on_forward(
     // keys follow at run time from the row's own.
     let (requested_splits, planned_keys) =
         if direct { (1, 0) } else { (attrs.take_u32("requested_splits", 0)?, attrs.take_u32("seq_kv", 0)?) };
-    // A cache of codes (`codes`, its keys' and values' bytes `"s8"` on `u8` or `"e4m3"`) and its scales (`kv_scales`,
+    // A cache of codes (`codes`, its keys' and values' bytes `"s8"` on `u8`, `"e4m3"` or `"e5m2"`) and its scales (`kv_scales`,
     // `"token"` of `f32` or `"block32"` of `e8m0` bytes), the keys' then the values', after the table or sources.
     let codes = match (attrs.take_str("codes")?, attrs.take_str("kv_scales")?) {
         (None, None) => None,
@@ -2033,7 +2039,8 @@ fn decode_on_forward(
             let kind = match kind {
                 "s8" => CodeKind::S8,
                 "e4m3" => CodeKind::E4m3,
-                other => return Ok(Err(format!("{name} codes {other:?}: \"s8\" or \"e4m3\""))),
+                "e5m2" => CodeKind::E5m2,
+                other => return Ok(Err(format!("{name} codes {other:?}: \"s8\", \"e4m3\" or \"e5m2\""))),
             };
             let scales = match scales {
                 "token" => CodeScales::Token,
@@ -2309,6 +2316,46 @@ mod tests {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    /// A decode's plan over a cache of codes of each kind and scale comes back from its wire as it went.
+    #[test]
+    fn a_cache_of_codes_of_each_kind_comes_back_from_the_wire() {
+        for kind in [CodeKind::S8, CodeKind::E4m3, CodeKind::E5m2] {
+            for scales in [CodeScales::Token, CodeScales::Block32] {
+                let cache = KeyCache {
+                    sources: false,
+                    pages: Some(Pages { size: 64, head_major: true }),
+                    partials: true,
+                    codes: Some(Codes { kind, scales }),
+                };
+                let plan = Stage4FamilyPlan::Attention {
+                    target_sm: TargetSm::Sm90a,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 128,
+                    value_dim: 128,
+                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, cache: Some(cache), ..AttentionSurface::default() },
+                    stages: 2,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 8,
+                    swizzle: SwizzleMode::B128,
+                    scale_log2e_bits: 0.125f32.to_bits(),
+                    softcap_val_bits: None,
+                    fill_bits: None,
+                    kv_splits: 2,
+                    packed_heads: 8,
+                };
+                assert_eq!(Stage4FamilyPlan::decode(&plan.encode()).unwrap(), plan, "{kind:?} {scales:?}");
+            }
         }
     }
 
