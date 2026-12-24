@@ -505,6 +505,12 @@ CUresult CUDAAPI cuDeviceTotalMem(size_t* bytes, CUdevice) {
     *bytes = size_t{180} << 30;
     return CUDA_SUCCESS;
 }
+CUresult CUDAAPI cuMemGetInfo(size_t* available, size_t* total) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    // All of it, which a device opened has free.
+    *available = *total = size_t{180} << 30;
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuCtxGetDevice(CUdevice* device) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     // Another runtime's context is on the first.
