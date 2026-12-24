@@ -50,6 +50,9 @@ struct Device {
     gpu: Gpu,
     /// What it is called.
     kind: String,
+    /// The most of its memory this process's tensors may have: what was free when it was opened, read once so that it
+    /// stays what programs were checked and named by.
+    limit: u64,
     work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
     ends: Ends,
@@ -92,6 +95,7 @@ impl Device {
         let gpu = Gpu::open(ordinal)?;
         Ok(Self {
             kind: gpu.context().device_name()?,
+            limit: gpu.free_memory()?,
             work: Arc::new(Mutex::new(gpu.stream()?)),
             reads: Mutex::new(gpu.stream()?),
             ends: Ends::new(ordinal)?,
@@ -182,15 +186,12 @@ impl Backend for Cuda {
     }
 
     /// What the driver says is free of the device, of all it has, and what a program can have of it.
-    /// This process's tensors' memory, which its pool holds: they may have what it keeps of what they let go and what
-    /// is free, up to the target's limit, but not what others hold, other processes, the driver, and this one's memory
-    /// beside the pool.
+    /// This process's tensors' memory, which its pool holds, of what they may have: the target's limit, or what was free
+    /// when the device was opened where that is less.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
-        let gpu = &self.device(device)?.gpu;
-        let (whole, free) = (gpu.total_memory().map_err(failed)?, gpu.free_memory().map_err(failed)?);
-        let held = gpu.pool_held().map_err(failed)?;
-        let others = whole.saturating_sub(free).saturating_sub(held.reserved);
-        let limit = self.target.memory.unwrap_or(whole).min(whole - others);
+        let device = self.device(device)?;
+        let held = device.gpu.pool_held().map_err(failed)?;
+        let limit = self.target.memory.map_or(device.limit, |most| most.min(device.limit));
         let pool = Some((held.reserved, held.reserved_most));
         Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool }))
     }
