@@ -289,20 +289,14 @@ impl Part {
             }
         }
         // By their ABIs, which hold a digest of the code. Kernels that do different things may have one symbol.
-        let mut loaded = HashMap::new();
-        let (mut code_bytes, mut kernels) = (0, Vec::new());
+        let mut kernels: HashMap<_, &Kernel> = HashMap::new();
         for_each(&compiled.steps, &mut |step| {
             if let Action::Launch(kernel) = &step.action {
-                kernels.push(kernel);
+                kernels.entry(&kernel.code.kernel.formal_abi).or_insert(kernel);
             }
         });
-        for kernel in kernels {
-            let abi = &kernel.code.kernel.formal_abi;
-            if !loaded.contains_key(abi) {
-                code_bytes += kernel.code.kernel.ptx_text.len();
-                loaded.insert(abi, load_kernel(&device.gpu, kernel)?);
-            }
-        }
+        let code_bytes = kernels.values().map(|kernel| kernel.code.kernel.ptx_text.len()).sum();
+        let loaded = load_kernels(&device.gpu, kernels)?;
         let joined = join(compiled, &device.gpu, peer)?;
         let writer = Writer {
             kernel: &|kernel| &loaded[&kernel.code.kernel.formal_abi],
@@ -496,6 +490,33 @@ impl Writer<'_> {
             }),
         }
     }
+}
+
+/// Each of `kernels`, which the driver compiles for `gpu` as it loads them, on as many threads as there are to compile
+/// them at once.
+fn load_kernels<'k, K: Eq + std::hash::Hash + Send>(
+    gpu: &Gpu,
+    kernels: HashMap<K, &'k Kernel>,
+) -> Result<HashMap<K, LoadedKernel>, Error> {
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(kernels.len().max(1));
+    let kernels: Vec<(K, &Kernel)> = kernels.into_iter().collect();
+    let share = kernels.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut left = kernels;
+        let mut workers = Vec::with_capacity(workers);
+        while !left.is_empty() {
+            let mine: Vec<(K, &Kernel)> = left.drain(..share.min(left.len())).collect();
+            workers.push(scope.spawn(move || -> Result<Vec<(K, LoadedKernel)>, Error> {
+                mine.into_iter().map(|(key, kernel)| Ok((key, load_kernel(gpu, kernel)?))).collect()
+            }));
+        }
+        let mut loaded = HashMap::new();
+        for worker in workers {
+            let done = worker.join().map_err(|_| Error::internal("a thread loading kernels panicked"))?;
+            loaded.extend(done?);
+        }
+        Ok(loaded)
+    })
 }
 
 fn load_kernel(gpu: &Gpu, kernel: &Kernel) -> Result<LoadedKernel, Error> {
