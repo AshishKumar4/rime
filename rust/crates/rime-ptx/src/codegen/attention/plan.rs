@@ -2129,10 +2129,7 @@ pub fn derive_attention_plan(
     let gqa_ratio = check_attention_request(req, facts)?;
     // The tensor cores' plans take the heads as wide as their tiles; the vector decode, as they are.
     let tiled = tiled_request(req);
-    let on_forward = match tiled {
-        Ok(tiled) => decode_runs_on_forward(facts.family, tiled.dtype, tiled.head_dim, tiled.value_dim),
-        Err(_) => false,
-    };
+    let on_forward = decodes_on_forward(facts.family, tiled);
     match req.kind {
         AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeDirect => {
             if on_forward {
@@ -2157,6 +2154,15 @@ pub fn derive_attention_plan(
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
             plan_attention_prefill(tiled?, facts, gqa_ratio)
         }
+    }
+}
+
+/// Whether a decode of the request a tensor-core plan takes (`tiled`, `tiled_request`'s) runs on the prefill forward of
+/// `family` (`decode_runs_on_forward`): none where its heads tile on no tensor core.
+fn decodes_on_forward(family: NvidiaIsaFamily, tiled: Result<AttentionPlanRequest, AttentionPlanError>) -> bool {
+    match tiled {
+        Ok(tiled) => decode_runs_on_forward(family, tiled.dtype, tiled.head_dim, tiled.value_dim),
+        Err(_) => false,
     }
 }
 

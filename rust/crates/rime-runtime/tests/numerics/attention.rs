@@ -3,7 +3,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
-    AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
+    AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
@@ -706,7 +706,8 @@ fn surface_spec(
         mask: AttentionMask::Full,
         softcap,
         gqa_ratio: (call.heads / call.kv_heads) as u32,
-        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, call.width as u32),
+        // The swizzle of the tiles' rows, whose columns pass a narrower head (`checked_tile_cols`).
+        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, checked_tile_cols(MmaDType::Bf16, call.width as u32).unwrap()),
         surface: AttentionSurface { heads: call.heads as u32, ..surface },
         kv_splits: 1,
         packed_heads: 1,
@@ -881,6 +882,8 @@ fn attention_takes_its_whole_surface() {
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), None);
     // Query and key heads 192 wide over values of 128, as DeepSeek's latent heads train.
     let latent = (Call { width: 192, value_width: 128, ..call }, Bias::Separable, None, None, None, None);
+    // Heads 72 wide, as DiT-XL's 1152 over 16 heads: tiles of 80 columns, the 8 past each head zeros.
+    let dit = (Call { width: 72, value_width: 72, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), None, None);
     let bhsd = Call { layout: AttentionLayout::Bhsd, ..call };
     let cases = [
         (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), None),
@@ -888,7 +891,7 @@ fn attention_takes_its_whole_surface() {
         (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
         (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent]) {
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent, dit]) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);

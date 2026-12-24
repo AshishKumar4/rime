@@ -1246,6 +1246,71 @@ ptxas: &Path, version: Version) -> Report {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
+    // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
+    // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
+    // map's past its tensor, a copy's of no bytes) and no store writes back.
+    for (sm, width) in [(TargetSm::Sm80, 72), (TargetSm::Sm90a, 72), (TargetSm::Sm100a, 72), (TargetSm::Sm120a, 72), (TargetSm::Sm90a, 8), (TargetSm::Sm100a, 8)] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (direction, kind) in [
+            (AttentionDirection::Forward, AttentionScheduleKind::PrefillForward),
+            (AttentionDirection::BackwardDkvDq, AttentionScheduleKind::PrefillBackward),
+        ] {
+            let label = format!("attn_{}_d{width}_{}", if kind == AttentionScheduleKind::PrefillForward { "fwd" } else { "bwd" }, sm.ptx_arch_name().unwrap_or("sm"));
+            let request = AttentionPlanRequest {
+                kind,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1024,
+                seq_kv: 1024,
+                num_q_heads: 16,
+                num_kv_heads: 4,
+                head_dim: width,
+                value_dim: width,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(request, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap_or_else(|e| panic!("plan {label}: {e:?}"));
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: sm,
+                direction,
+                dtype: MmaDType::Bf16,
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: width,
+                value_dim: width,
+                stages: plan.stages,
+                cluster_ctas: plan.cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: plan.uses_cta_group_2,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: plan.swizzle,
+                surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+    }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
     // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with
     // `dQ`; heads 256 wide, and 192 over values of 128 (on Hopper in parts of 128 and 64 columns, whole atoms). Each also
