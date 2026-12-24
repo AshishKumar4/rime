@@ -14,10 +14,12 @@ use crate::XlaError;
 use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region};
 use crate::stage4_bridge::device_facts;
 use crate::wire::{
-    AttrValue, DeviceTarget, Dtype as WireDtype, MAGIC_GRAPH_REQ, MAGIC_GRAPH_RESP,
-    MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK, RegionPlanRequest, TensorDesc, WireReader,
-    WireWriter,
+    AttrValue, DeviceTarget, Dtype as WireDtype, MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK,
+    RegionPlanRequest, TensorDesc, WireReader, WireWriter,
 };
+
+pub const MAGIC_GRAPH_REQ: &[u8; 4] = b"RXGW";
+pub const MAGIC_GRAPH_RESP: &[u8; 4] = b"RXGR";
 
 /// Upper bound on values/nodes in a single serialized computation (further bounded by remaining
 /// wire bytes before allocation).

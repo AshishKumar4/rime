@@ -64,22 +64,44 @@ impl TileGrid {
     }
 }
 
-/// Infers how a side tensor (possibly reached through `Broadcast` / `Reshape`) maps onto `grid`,
-/// returning `(source_value, hooks::Index, stripped_dims_for_abi)`.
+/// Unwraps lossless float widening casts (`bf16 -> f32`, `f16 -> f32`), since `hooks::Builder::read`
+/// always widens BF16/F16 side buffers to F32 in registers bit-identically.
+fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
+    for _ in 0..4 {
+        if let Some((nid, _)) = index.producer_of(v)
+            && matches!(graph.node(nid).op, Op::Convert)
+            && let Some(&src) = graph.node(nid).operands.first()
+        {
+            let src_dt = graph.value_shape(src).dtype;
+            let dst_dt = graph.value_shape(v).dtype;
+            if dst_dt == Dtype::F32 && matches!(src_dt, Dtype::Bf16 | Dtype::F16) {
+                v = src;
+                continue;
+            }
+        }
+        break;
+    }
+    v
+}
+
+/// Infers how a side tensor (possibly reached through lossless widening `Convert`, `Broadcast`, or
+/// `Reshape`, including JAX/XLA's `Reshape(Broadcast)` lowerings of `jnp.repeat` / `jnp.tile`)
+/// maps onto `grid`, returning `(source_value, hooks::Index, stripped_dims_for_abi)`.
 pub fn resolve_side_index(
     graph: &Graph,
     index: &GraphIndex,
     value: ValueId,
     grid: &TileGrid,
 ) -> Option<(ValueId, Index, Vec<u64>)> {
-    let mut cur = value;
-    // Unwrap explicit Broadcast / Reshape that project a smaller tensor onto `grid`.
-    for _ in 0..6 {
+    let mut cur = unwrap_lossless_widen(graph, index, value);
+    // Unwrap explicit Convert / Broadcast / Reshape that project a smaller tensor onto `grid`.
+    for _ in 0..8 {
+        cur = unwrap_lossless_widen(graph, index, cur);
         if let Some((nid, _)) = index.producer_of(cur) {
             let node = graph.node(nid);
             match &node.op {
                 Op::Broadcast { dims } => {
-                    let src = *node.operands.first()?;
+                    let src = unwrap_lossless_widen(graph, index, *node.operands.first()?);
                     let src_shape = graph.value_shape(src);
                     let dst_shape = graph.value_shape(cur);
                     if let Some((idx, abi_dims)) =
@@ -92,14 +114,30 @@ pub fn resolve_side_index(
                     continue;
                 }
                 Op::Reshape => {
-                    let src = *node.operands.first()?;
-                    let src_shape = graph.value_shape(src);
-                    if let Some((idx, abi_dims)) = direct_shape_to_index(src_shape, grid) {
+                    let mid = unwrap_lossless_widen(graph, index, *node.operands.first()?);
+                    let mid_shape = graph.value_shape(mid);
+                    let dst_shape = graph.value_shape(cur);
+                    // Recognize XLA's `Reshape(Broadcast(src))` for column-blocked repeat
+                    // (`[*row_dims, streams] -> [*row_dims, streams, span] -> [*row_dims, cols]`)
+                    // and row-periodic tile (`[period, cols] -> [repeats, period, cols] -> [rows, cols]`).
+                    if grid.matches_element_grid(dst_shape)
+                        && let Some((bid, _)) = index.producer_of(mid)
+                        && let Op::Broadcast { dims: bdims } = &graph.node(bid).op
+                        && let Some(&bsrc_raw) = graph.node(bid).operands.first()
+                    {
+                        let bsrc = unwrap_lossless_widen(graph, index, bsrc_raw);
+                        if let Some((idx, abi_dims)) =
+                            reshape_broadcast_to_index(graph.value_shape(bsrc), mid_shape, bdims, grid)
+                        {
+                            return Some((bsrc, idx, abi_dims));
+                        }
+                    }
+                    if let Some((idx, abi_dims)) = direct_shape_to_index(mid_shape, grid) {
                         // Guard against non-trivial reshapes that change element ordering on
                         // multi-dimensional tensors; only unwrap when rank drops to a canonical
                         // scalar/row/col/element/block-stream view preserving contiguous layout.
-                        if src_shape.num_elements() == graph.value_shape(cur).num_elements() {
-                            return Some((src, idx, abi_dims));
+                        if mid_shape.num_elements() == dst_shape.num_elements() {
+                            return Some((mid, idx, abi_dims));
                         }
                     }
                 }
@@ -112,6 +150,68 @@ pub fn resolve_side_index(
     let shape = graph.value_shape(cur);
     let (idx, abi_dims) = direct_shape_to_index(shape, grid)?;
     Some((cur, idx, abi_dims))
+}
+
+/// Recognizes XLA's canonical `Reshape(Broadcast(src, bdims) -> mid) -> grid` patterns:
+/// 1. Column-blocked repeat (`jnp.repeat(x, span, axis=-1)`):
+///    `src = [*row_dims, streams]` (or `[rows, streams]`),
+///    `mid = [*row_dims, streams, span]`, `bdims = [0..src.rank()]`, `streams * span == grid.cols`.
+/// 2. Row-periodic tile (`jnp.tile(w, (repeats, 1))`):
+///    `src = [period, cols]`, `mid = [repeats, period, cols]`, `bdims = [1, 2]`,
+///    `repeats * period == grid.rows`.
+fn reshape_broadcast_to_index(
+    src: &Shape,
+    mid: &Shape,
+    bdims: &[usize],
+    grid: &TileGrid,
+) -> Option<(Index, Vec<u64>)> {
+    if mid.num_elements() != grid.rows.checked_mul(grid.cols) {
+        return None;
+    }
+    // Pattern 1: trailing repeat axis -> `Axis::Block(span)`
+    if mid.rank() == src.rank() + 1 && bdims.len() == src.rank() {
+        let trailing_axis = mid.rank() - 1;
+        let is_prefix_bcast = bdims.iter().enumerate().all(|(i, &d)| d == i);
+        if is_prefix_bcast && src.rank() >= 2 {
+            let streams = *src.dims.last()?;
+            let span = mid.dims[trailing_axis];
+            let src_rows = src.dims[..src.rank() - 1]
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+            if src_rows == grid.rows
+                && streams > 1
+                && span > 1
+                && streams.checked_mul(span) == Some(grid.cols)
+                && let Ok(span_u16) = u16::try_from(span)
+            {
+                return Some((
+                    Index { group: false, row: Axis::EACH, col: Axis::Block(span_u16) },
+                    vec![grid.rows, streams],
+                ));
+            }
+        }
+    }
+    // Pattern 2: leading tile axis -> `Axis::Periodic(period)`
+    if src.rank() == 2
+        && mid.rank() == 3
+        && bdims == [1, 2]
+        && mid.dims[2] == grid.cols
+        && src.dims[1] == grid.cols
+    {
+        let repeats = mid.dims[0];
+        let period = src.dims[0];
+        if repeats > 1
+            && period > 1
+            && repeats.checked_mul(period) == Some(grid.rows)
+            && let Ok(period_u16) = u16::try_from(period)
+        {
+            return Some((
+                Index { group: false, row: Axis::Periodic(period_u16), col: Axis::EACH },
+                vec![period, grid.cols],
+            ));
+        }
+    }
+    None
 }
 
 fn broadcast_to_index(

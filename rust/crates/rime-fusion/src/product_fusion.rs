@@ -398,11 +398,11 @@ fn capture_prologue(
         if !grid.matches_element_grid(graph.value_shape(cur)) {
             return None;
         }
-        // Pick the non-broadcast grid-shaped operand (if any) as the continuing primary spine.
-        let is_broadcast = |v: ValueId| {
-            index
-                .producer_of(v)
-                .is_some_and(|(pid, _)| matches!(graph.node(pid).op, Op::Broadcast { .. }))
+        // Pick the non-side-projection grid-shaped operand (if any) as the continuing primary spine
+        // so commuted `inv_rms_repeat * x` or `weight_bcast * x` always walks along `x`.
+        let is_side_projection = |v: ValueId| {
+            crate::hook_build::resolve_side_index(graph, index, v, grid)
+                .is_some_and(|(_, idx, _)| idx != rime_ptx::codegen::hooks::Index::ELEMENT)
         };
         let next_spine = node
             .operands
@@ -411,7 +411,7 @@ fn capture_prologue(
             .find(|&op| {
                 grid.matches_element_grid(graph.value_shape(op))
                     && index.scalar_const(graph, op).is_none()
-                    && !is_broadcast(op)
+                    && !is_side_projection(op)
             })
             .or_else(|| {
                 node.operands.iter().copied().find(|&op| {

@@ -368,4 +368,58 @@ mod tests {
         let none_admitted = rewrite_graph_with_admission(&g, sm103_facts(), &RewriteOptions::default(), |_| false);
         assert!(none_admitted.replacements.is_empty());
     }
+
+    #[test]
+    fn unwraps_real_xla_widened_bias_and_reshape_broadcast_repeat_sides() {
+        // Real XLA HLO emits:
+        //   inv_rms [2, 64, 4] f32 -> broadcast [2, 64, 4, 64] -> reshape [2, 64, 256]
+        //   bias [512] bf16 -> broadcast [2, 64, 512] bf16 -> convert [2, 64, 512] f32
+        //   residual [2, 64, 512] bf16 -> convert [2, 64, 512] f32
+        // Verify hook_build unwraps all three into compact side buffers (f32[128,4], bf16[512], bf16[128,512]).
+        let mut g = Graph::default();
+        let (_, stream) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+        let (_, inv) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [2, 64, 4])]);
+        let (_, w_gemm) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [256, 512])]);
+        let (_, bias) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [512])]);
+        let (_, res) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 512])]);
+
+        let (_, s32) = g.push_node(Op::Convert, vec![stream[0]], vec![Shape::new(Dtype::F32, [2, 64, 256])]);
+        let (_, inv_b4) = g.push_node(
+            Op::Broadcast { dims: vec![0, 1, 2] },
+            vec![inv[0]],
+            vec![Shape::new(Dtype::F32, [2, 64, 4, 64])],
+        );
+        let (_, inv_rep) = g.push_node(Op::Reshape, vec![inv_b4[0]], vec![Shape::new(Dtype::F32, [2, 64, 256])]);
+        // Put `inv_rep` first to prove commuted `inv_rms * stream` still follows `stream` as spine!
+        let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![inv_rep[0], s32[0]], vec![Shape::new(Dtype::F32, [2, 64, 256])]);
+        let (_, a_bf16) = g.push_node(Op::Convert, vec![scaled[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+
+        let (_, dot) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![2], rhs_contract: vec![0] }),
+            vec![a_bf16[0], w_gemm[0]],
+            vec![Shape::new(Dtype::F32, [2, 64, 512])],
+        );
+        let (_, bias_b) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![bias[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 512])]);
+        let (_, bias_f32) = g.push_node(Op::Convert, vec![bias_b[0]], vec![Shape::new(Dtype::F32, [2, 64, 512])]);
+        let (_, biased) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bias_f32[0]], vec![Shape::new(Dtype::F32, [2, 64, 512])]);
+        let (_, res_f32) = g.push_node(Op::Convert, vec![res[0]], vec![Shape::new(Dtype::F32, [2, 64, 512])]);
+        let (_, added) = g.push_node(Op::Binary(BinaryOp::Add), vec![biased[0], res_f32[0]], vec![Shape::new(Dtype::F32, [2, 64, 512])]);
+        let (_, out) = g.push_node(Op::Convert, vec![added[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 512])]);
+        g.outputs = vec![out[0]];
+
+        let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        // Operands: [stream, w_gemm, bias (bf16[512]), res (bf16[128,512]), inv (f32[128,4])]
+        assert_eq!(rep.operands.len(), 5);
+        assert_eq!(rep.operands[2].value, Some(bias[0]));
+        assert_eq!(rep.operands[2].dtype, Dtype::Bf16);
+        assert_eq!(rep.operands[2].composite_dims, vec![512]);
+        assert_eq!(rep.operands[3].value, Some(res[0]));
+        assert_eq!(rep.operands[3].dtype, Dtype::Bf16);
+        assert_eq!(rep.operands[3].composite_dims, vec![128, 512]);
+        assert_eq!(rep.operands[4].value, Some(inv[0]));
+        assert_eq!(rep.operands[4].dtype, Dtype::F32);
+        assert_eq!(rep.operands[4].composite_dims, vec![128, 4]);
+    }
 }

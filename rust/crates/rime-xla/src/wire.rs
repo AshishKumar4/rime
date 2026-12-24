@@ -13,8 +13,6 @@ pub const MAGIC_PLAN_REQ: &[u8; 4] = b"RXPL";
 pub const MAGIC_PLAN_RESP: &[u8; 4] = b"RXPR";
 pub const MAGIC_COMPILE_REQ: &[u8; 4] = b"RXCK";
 pub const MAGIC_COMPILE_RESP: &[u8; 4] = b"RXKR";
-pub const MAGIC_GRAPH_REQ: &[u8; 4] = b"RXGW";
-pub const MAGIC_GRAPH_RESP: &[u8; 4] = b"RXGR";
 
 pub const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TENSORS: usize = 256;
