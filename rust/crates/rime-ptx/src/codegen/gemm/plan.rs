@@ -1723,6 +1723,77 @@ fn gemv_active_ctas(req: GemmPlanRequest, out_n: u32, tiles: u64, splits: u32) -
     }
 }
 
+/// Threads of a vector product's block: two warps.
+pub const GEMV_THREADS: u32 = 64;
+
+/// Rows a vector product's block multiplies, so each of its matrix's loads feeds them all: 16 or 32 (one or two m16
+/// fragments of `mma.sync`, those asked for), where the matrix is one dense one of the rows' own type (bf16 or f16),
+/// its depth whole 16-byte words and its steps whole 64-element runs (each lane's 8-element words of a run in the
+/// fragments' order); else, or where one is asked for, 1, a row a block on the FMA lanes: each row's own expert's
+/// matrix, f32 rows, or a matrix made from stored codes.
+pub fn gemv_rows(req: GemmPlanRequest, block_k: u32) -> u32 {
+    let one_matrix = !matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let own_type = matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16);
+    let unscaled = matches!(req.scale_mode, GemmScaleMode::None);
+    let whole_words = req.k.is_multiple_of(8) && block_k.is_multiple_of(64);
+    if req.requested_tile_m == 1 || req.groups != 1 || !(one_matrix && own_type && unscaled && whole_words) {
+        1
+    } else if req.requested_tile_m > 0 {
+        req.requested_tile_m
+    } else if req.m > 16 {
+        32
+    } else {
+        16
+    }
+}
+
+/// Whether a vector product's block multiplies `rows` rows: 1, 16 or 32, and those asked for where any are.
+pub const fn gemv_rows_hold(req: GemmPlanRequest, rows: u32) -> bool {
+    if rows != 1 && rows != 16 && rows != 32 {
+        false
+    } else {
+        req.requested_tile_m == 0 || req.requested_tile_m == rows
+    }
+}
+
+/// Columns of a vector product's block: 16 on the FMA lanes; on the tensor cores four m16n8 fragments a warp, or two
+/// of a gated pair's gates beside their two of its ups.
+pub const fn gemv_tile_n(rows: u32, paired: bool) -> u32 {
+    if rows == 1 {
+        16
+    } else if paired {
+        32
+    } else {
+        64
+    }
+}
+
+/// Registers a vector product's thread holds: its step's loads (the matrix's 16-byte words for each of its columns, and
+/// on the tensor cores the rows' fragments), its sums, its rows' 64-bit addresses, and 40 for bounds, steps and the
+/// epilogue.
+pub const fn gemv_registers(rows: u32, block_k: u32, paired: bool) -> u32 {
+    if rows == 1 {
+        // Four columns (each a gate and an up of a pair): a word of X and of W each, a sum and an address each.
+        let columns = if paired { 8 } else { 4 };
+        columns * 4 + 4 + columns + 2 * columns + 40
+    } else {
+        // Four fragments of W a warp, 8 words each a 64-element run and an address each; two rows of each m16
+        // fragment's X, 8 words each a run and an address each; four sums of each fragment of each m16 fragment.
+        let runs = block_k / 64;
+        let fragments = rows / 16;
+        32 * runs + 8 + 16 * fragments * runs + 4 * fragments + 16 * fragments + 40
+    }
+}
+
+/// Blocks of `threads` threads of `registers` registers each (both above 0) that a multiprocessor holds at once: as many
+/// as its threads allow, and its registers, at least one.
+pub fn gemv_resident(facts: NvidiaTargetFacts, threads: u32, registers: u32) -> u32 {
+    let by_threads = facts.resident_threads / threads;
+    let by_registers = facts.block_registers / threads.saturating_mul(registers);
+    let resident = if by_threads < by_registers { by_threads } else { by_registers };
+    if resident == 0 { 1 } else { resident }
+}
+
 /// A few rows times a matrix: blocks without shared memory, split along K where that is faster.
 fn plan_splitk_gemv(
     req: GemmPlanRequest,
@@ -1730,9 +1801,11 @@ fn plan_splitk_gemv(
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let paired = req.epilogue.is_gated_packed();
     let out_n = if paired { req.n / 2 } else { req.n };
+    // A gated pair's halves, and the tensor cores' lanes, take 64-element runs.
+    let tensor = gemv_rows(req, 64) > 1;
     let block_k = if req.requested_tile_k > 0 {
         req.requested_tile_k
-    } else if paired {
+    } else if paired || tensor {
         64
     } else {
         128
@@ -1740,18 +1813,26 @@ fn plan_splitk_gemv(
     if !gemv_takes_tile(req, block_k) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let threads_per_block: u32 = if req.kind.is_gemv_merge() { 128 } else { 64 };
+    let threads_per_block: u32 = if req.kind.is_gemv_merge() { 128 } else { GEMV_THREADS };
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let n_tiles = (out_n - 1) / 16 + 1;
+    // A merge brings together the parts of the vector product it follows, so it plans that product's blocks.
+    let rows = gemv_rows(req, block_k);
+    if !gemv_rows_hold(req, rows) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let tile_n = gemv_tile_n(rows, paired);
+    let n_tiles = (out_n - 1) / tile_n + 1;
+    let row_tiles = (req.m - 1) / rows + 1;
     let k_steps = (req.k - 1) / block_k + 1;
-    let tiles = (req.m as u64) * (n_tiles as u64);
-    // Four such blocks run on a multiprocessor at once. What one writes for the merge is less than a step loads.
+    let tiles = (row_tiles as u64) * (n_tiles as u64);
+    // As many blocks run at once as the multiprocessors hold. What one writes for the merge is less than a step loads.
+    let resident = gemv_resident(facts, GEMV_THREADS, gemv_registers(rows, block_k, paired));
     let splits = if req.requested_splits > 0 {
         req.requested_splits
     } else {
-        split_parts(tiles, k_steps, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(4))
+        split_parts(tiles, k_steps, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(resident))
     };
     if !launches_gemv(req, n_tiles, splits) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -1759,8 +1840,8 @@ fn plan_splitk_gemv(
     let active_ctas = gemv_active_ctas(req, out_n, tiles, splits);
     Ok(GemmLaunchPlan {
         family: facts.family,
-        tile_m: 1,
-        tile_n: 16,
+        tile_m: rows,
+        tile_n,
         tile_k: block_k,
         stages: 1,
         cluster_ctas: 1,
