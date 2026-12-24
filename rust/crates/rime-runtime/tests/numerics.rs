@@ -151,6 +151,30 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     }
 }
 
+/// All-reduces in a loop of a fixed number of turns, as a model's layers run them, on as many devices as there are,
+/// with the NCCL there is: where it calls the host, as an emulator's does or one reaching another machine, the loop
+/// is written out.
+#[test]
+fn ranks_add_up_their_words_in_each_turn_of_a_loop() {
+    let devices = rime_runtime::cuda_core::Context::device_count().unwrap();
+    let ranks = usize::try_from(devices).unwrap().clamp(2, 4);
+    let found = on_ranks(ranks, |mut rank| {
+        let world = rank.world();
+        let sum = rank.words(&[u32::try_from(rank.number).unwrap() + 1]);
+        let mut step = Step::new();
+        let sum_ = step.tensor(&sum);
+        let add = rime_runtime::Collective::AllReduce(rime_runtime::Reduction::Sum);
+        step.repeat(3, |step| step.collective(&world, add, &[(sum_, sum_)])).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        rank.read(&sum)
+    });
+    // Each turn adds every rank's, which are alike after the first.
+    let ranks_ = u32::try_from(ranks).unwrap();
+    let all = (1..=ranks_).sum::<u32>() * ranks_.pow(2);
+    assert_eq!(found, vec![vec![all]; ranks]);
+}
+
 #[test]
 fn a_row_norm_computes_each_row() {
     let (gpu, mut stream, target) = device();
