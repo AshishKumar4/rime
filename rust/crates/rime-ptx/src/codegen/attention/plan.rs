@@ -1233,7 +1233,7 @@ fn checked_aligned_tile_bytes(dtype: MmaDType, elems: u32) -> Result<u32, Attent
     }
 }
 
-fn prefill_pv_k(
+pub(crate) fn prefill_pv_k(
     is_blackwell_dc: bool,
     is_bwd: bool,
     dtype: MmaDType,
