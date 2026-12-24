@@ -1659,7 +1659,7 @@ fn build_family_plan(
                             )));
                         }
                         Err(internal) => {
-                            return Err(emission_failure(COMPOSITE_ATTENTION, internal));
+                            return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                         }
                     };
                     (
