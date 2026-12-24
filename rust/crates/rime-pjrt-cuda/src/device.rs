@@ -186,7 +186,7 @@ impl Backend for Cuda {
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
         let gpu = &self.device(device)?.gpu;
         let (whole, free) = (gpu.total_memory().map_err(failed)?, gpu.free_memory().map_err(failed)?);
-        Ok(Some(Held { in_use: whole - free, free, limit: self.target.memory.unwrap_or(whole) }))
+        Ok(Some(Held { in_use: whole - free, limit: self.target.memory.unwrap_or(whole) }))
     }
 
     fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error> {

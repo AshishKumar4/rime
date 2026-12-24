@@ -276,6 +276,25 @@ fn meshes_may_have_the_devices_in_another_order() {
     assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
 }
 
+/// So it is where one of the meshes has the devices in their own order, which it names by none of them: of two devices,
+/// halves of a tensor are moved from one order to the other, either way.
+#[test]
+fn a_mesh_in_the_devices_own_order_meets_another() {
+    for (from, to) in [(Vec::new(), vec![1, 0]), (vec![1, 0], Vec::new())] {
+        let mut maker = Maker::new(1);
+        let x = maker.param(Element::S32, &[4]);
+        let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[4]));
+        let mut program = maker.returns(&[y]);
+        program.partitions = 2;
+        let halves = |devices: Vec<u32>| Sharding { devices, dims: vec![along(&[Axis { stride: 1, size: 2 }])], replicated: Vec::new() };
+        program.functions[0].params[0].sharding = Some(halves(from.clone()));
+        program.functions[0].results[0] = Some(halves(to.clone()));
+        let options = Options { partitions: 2, ..anywhere() };
+        let exchanged = check(&program, &options, &mut maker, &format!("{from:?} to {to:?}")).steps;
+        assert!(matches!(exchanges(&exchanged)[..], [Kind::Permute(_)]), "{from:?} to {to:?}");
+    }
+}
+
 /// Nothing is exchanged that need not be, and results stay as they are made.
 #[test]
 fn a_step_of_training_takes_as_few_exchanges_as_it_can() {
