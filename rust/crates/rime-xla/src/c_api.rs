@@ -9,6 +9,7 @@ pub use crate::c_api_abi::{RimeXlaBuf, RimeXlaStatus};
 use crate::c_api_abi::{DispatchOutcome, RimeXlaErrorStatus, dispatch_c_api, free_buf_core};
 use crate::compile::compile_kernel;
 use crate::cubin_cache::{self, CubinCacheError};
+use crate::fusion_wire::{GraphRewriteRequest, rewrite_computation};
 use crate::plan::{PlanOutcome, plan_region};
 use crate::wire::{CompileKernelRequest, MAX_WIRE_BYTES, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -200,8 +201,54 @@ pub unsafe extern "C" fn rime_xla_cubin_cache_put(
     }
 }
 
+/// Runs Stage 5 in-process HLO recognition and product/row hook fusion over one computation.
+///
+/// # Safety
+/// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rime_xla_rewrite_computation(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_rewrites: *mut RimeXlaBuf,
+    out_err: *mut RimeXlaBuf,
+) -> i32 {
+    // SAFETY: Caller meets the C ABI safety contract documented above.
+    unsafe {
+        dispatch_c_api(
+            req_ptr,
+            req_len,
+            MAX_WIRE_BYTES,
+            out_rewrites,
+            out_err,
+            "out_rewrites is null",
+            "internal panic inside rime_xla_rewrite_computation",
+            |req_bytes| {
+                let req = match GraphRewriteRequest::decode(req_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return DispatchOutcome::Error(
+                            RimeXlaErrorStatus::InvalidInput,
+                            err.to_string(),
+                        );
+                    }
+                };
+                match rewrite_computation(&req) {
+                    Ok(resp) => match resp.encode() {
+                        Ok(encoded) => DispatchOutcome::Ok(encoded),
+                        Err(err) => DispatchOutcome::Error(
+                            RimeXlaErrorStatus::CompileFailed,
+                            err.to_string(),
+                        ),
+                    },
+                    Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
+                }
+            },
+        )
+    }
+}
+
 /// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_compile_kernel`],
-/// [`rime_xla_cubin_cache_get`], or [`rime_xla_cubin_cache_put`].
+/// [`rime_xla_cubin_cache_get`], [`rime_xla_cubin_cache_put`], or [`rime_xla_rewrite_computation`].
 ///
 /// # Safety
 /// `buf` must either be empty (`ptr == null` or `cap == 0`) or be the exact untouched
@@ -701,5 +748,40 @@ mod tests {
         let st_put_null =
             unsafe { rime_xla_cubin_cache_put(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()) };
         assert_eq!(st_put_null, RimeXlaStatus::InvalidInput as i32);
+
+        // C ABI boundary checks for Stage 5 computation rewrite hook (Miri-checked).
+        let mut rw_out = RimeXlaBuf::empty();
+        let mut rw_err = RimeXlaBuf::empty();
+        let st_rw_bad =
+            unsafe { rime_xla_rewrite_computation(b"BAD!".as_ptr(), 4, &mut rw_out, &mut rw_err) };
+        assert_eq!(st_rw_bad, RimeXlaStatus::InvalidInput as i32);
+        assert!(take_buf_bytes(rw_out).is_empty());
+        assert!(!take_buf_bytes(rw_err).is_empty());
+
+        let rw_req = GraphRewriteRequest {
+            target: DeviceTarget {
+                sm_major: 10,
+                sm_minor: 3,
+                arch_suffix: ArchSuffix::Accelerated,
+                sm_count: 148,
+                clock_mhz: 2032,
+                smem_per_block_optin: 227 * 1024,
+                l2_bytes: 128 * 1024 * 1024,
+                driver_ptx_major: 9,
+                driver_ptx_minor: 0,
+            },
+            options: rime_fusion::RewriteOptions::default(),
+            graph: rime_fusion::ir::Graph::default(),
+        }
+        .encode()
+        .expect("encode empty RXGW");
+        let st_rw_ok = unsafe {
+            rime_xla_rewrite_computation(rw_req.as_ptr(), rw_req.len(), &mut rw_out, &mut rw_err)
+        };
+        assert_eq!(st_rw_ok, RimeXlaStatus::Ok as i32);
+        assert!(take_buf_bytes(rw_err).is_empty());
+        let rw_bytes = take_buf_bytes(rw_out);
+        let decoded = crate::fusion_wire::GraphRewriteResponse::decode(&rw_bytes).expect("decode RXGR");
+        assert!(decoded.plan.replacements.is_empty());
     }
 }

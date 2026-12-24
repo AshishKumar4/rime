@@ -85,6 +85,15 @@ int32_t rime_xla_cubin_cache_put(const uint8_t* req_ptr,
                                  RimeXlaBuf* out_unused,
                                  RimeXlaBuf* out_err);
 
+/* Runs Stage 5 in-process HLO recognition and product/row hook fusion over
+ * one HloComputation serialized as GraphRewriteRequest (magic "RXGW"),
+ * returning canonical GraphRewriteResponse (magic "RXGR") in out_rewrites.
+ * Same 4-arg ownership and non-aliasing contract as rime_xla_plan_region. */
+int32_t rime_xla_rewrite_computation(const uint8_t* req_ptr,
+                                     size_t req_len,
+                                     RimeXlaBuf* out_rewrites,
+                                     RimeXlaBuf* out_err);
+
 /* Releases a buffer allocated by librime_xla. */
 void rime_xla_free_buf(RimeXlaBuf buf);
 

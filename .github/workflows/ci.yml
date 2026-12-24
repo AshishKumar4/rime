@@ -504,7 +504,7 @@ jobs:
           set -euo pipefail
           passed=~/.cache/dew/kani-passed
           mkdir -p "$passed"
-          for crate in rime-facts rime-canon rime-algebra rime-schedule rime-ptx rime-xla rime-ffi; do
+          for crate in rime-facts rime-canon rime-algebra rime-schedule rime-ptx rime-fusion rime-xla rime-ffi; do
             features=""
             # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
             [ "$crate" = rime-algebra ] && features="--features kani-pure"
