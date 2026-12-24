@@ -1760,15 +1760,16 @@ fn build_rows_plan(
                 row_width_hint: hint,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
-            let cotangent = match attrs.take_str("hook")? {
-                None => None,
-                Some(_) if !backward => {
-                    return Ok(Err("rime.row_norm_fwd does not accept cotangent hook".into()));
+            let cotangent = if backward {
+                match attrs.take_str("hook")? {
+                    None => None,
+                    Some(text) => match Program::parse(text) {
+                        Ok(prog) => Some(prog),
+                        Err(err) => return Ok(Err(format!("invalid row_norm_bwd hook program: {err}"))),
+                    },
                 }
-                Some(text) => match Program::parse(text) {
-                    Ok(prog) => Some(prog),
-                    Err(err) => return Ok(Err(format!("invalid row_norm_bwd hook program: {err}"))),
-                },
+            } else {
+                None
             };
             Stage4RowsPlan::RowNorm {
                 spec,
