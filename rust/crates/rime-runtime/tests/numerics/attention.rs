@@ -300,11 +300,11 @@ fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
     let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
     let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
     stream.run(forward.launch(&[&q, &k, &v], &[&output, &lse, &tail], &[scale_log2e()]).unwrap()).unwrap();
-    // The two TF32s around a value, the nearer of them; ties away from zero.
+    // The two TF32s around a value, the nearer of them; ties away from zero. A NaN is no number to round.
     let cut = |x: f32| f32::from_bits(x.to_bits() & 0xFFFF_E000);
     let nearest = |x: f32| {
         let (low, high) = (cut(x), f32::from_bits(cut(x).to_bits() + 0x2000));
-        if (x - low).abs() < (high - x).abs() { low } else { high }
+        if x.is_nan() || (x - low).abs() < (high - x).abs() { low } else { high }
     };
     let got = values(&mut stream, &output);
     let want: Vec<f32> = (0..HEADS * QUERIES * HEAD_DIM).map(|at| nearest(fine[at / (QUERIES * HEAD_DIM) * HEAD_DIM + at % HEAD_DIM])).collect();
