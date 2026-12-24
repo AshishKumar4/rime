@@ -925,13 +925,15 @@ fn emit_scaled_e2m1(body: &mut Vec<String>, codes: &[(String, u32)], scale: &str
 pub(crate) struct ReadTile {
     pub raw: u32,
     pub row_bytes: u32,
+    /// The depths a step's tile holds.
+    pub depths: u32,
 }
 
 impl ReadTile {
     /// Where `read`'s tile of `tile_k` depths lies: its copy as stored, each row `row_bytes` long from the step's first
     /// depth (its first group's first word where packed), at `region` bytes into its stage (`plan::gemm_stages`).
     pub(crate) fn of(read: Stored, tile_k: u32, region: u32) -> Self {
-        Self { raw: region, row_bytes: read.raw().row_bytes(tile_k).unwrap_or(0) }
+        Self { raw: region, row_bytes: read.raw().row_bytes(tile_k).unwrap_or(0), depths: tile_k }
     }
 }
 
