@@ -1100,3 +1100,82 @@ const fn map_compare(c: CompareOp) -> Compare {
         CompareOp::Ne => Compare::Ne,
     }
 }
+
+/// Returns whether `sv` is a private external side operand whose unabsorbed producer would stay
+/// register-fused inside XLA's elementwise fusion rather than being materialized in DRAM (an
+/// elementwise op, or an expanding broadcast, reachable through private view ops with no user
+/// outside `replaced_set`).
+fn is_private_fusable_side(
+    graph: &Graph,
+    index: &GraphIndex,
+    sv: ValueId,
+    replaced_set: &HashSet<NodeId>,
+) -> bool {
+    if index.escapes(sv, replaced_set) {
+        return false;
+    }
+    let mut cur = sv;
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(cur) {
+        let Some((pid, _)) = index.producer_of(cur) else {
+            return false;
+        };
+        if replaced_set.contains(&pid) {
+            return false;
+        }
+        let node = graph.node(pid);
+        if node.op.is_elementwise() {
+            return true;
+        }
+        match &node.op {
+            Op::Broadcast { .. } => {
+                let src = node.operands[0];
+                if graph.value_shape(cur).num_elements() > graph.value_shape(src).num_elements() {
+                    return true;
+                }
+                if index.escapes(src, replaced_set) {
+                    return false;
+                }
+                cur = src;
+            }
+            Op::Reshape | Op::Bitcast | Op::Transpose { .. } => {
+                let src = node.operands[0];
+                if index.escapes(src, replaced_set) {
+                    return false;
+                }
+                cur = src;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Computes `(extra_materialized_bytes, severed_producers)` when a hook's external `sides` sever
+/// unabsorbed private elementwise/broadcast producers across an opaque custom-call boundary: each
+/// distinct severed value forces an extra DRAM write + read (`2 * byte_size`) that unfused XLA
+/// fusion would have kept in registers.
+pub(crate) fn severed_side_materialization_cost(
+    graph: &Graph,
+    index: &GraphIndex,
+    sides: &[SlotShape],
+    replaced_set: &HashSet<NodeId>,
+) -> (u64, usize) {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    for side in sides {
+        let Some(sv) = side.value else {
+            continue;
+        };
+        if !seen.insert(sv) {
+            continue;
+        }
+        if is_private_fusable_side(graph, index, sv, replaced_set) {
+            bytes = bytes
+                .saturating_add(graph.value_shape(sv).byte_size().unwrap_or(0).saturating_mul(2));
+            count += 1;
+        }
+    }
+    (bytes, count)
+}

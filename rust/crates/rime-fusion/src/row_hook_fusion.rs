@@ -15,7 +15,7 @@ use rime_ptx::codegen::rows::hooked::validate_row_program;
 use crate::RewriteOptions;
 use crate::hook_build::{
     TileGrid, collect_forward_elementwise_region, collect_forward_elementwise_region_matching,
-    compile_hook_subgraph, compile_parted_hook_subgraph,
+    compile_hook_subgraph, compile_parted_hook_subgraph, severed_side_materialization_cost,
 };
 use crate::ir::{AttrVal, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId};
 
@@ -25,7 +25,7 @@ pub fn fuse_row_hooks(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
+    options: &RewriteOptions,
     admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
@@ -48,13 +48,22 @@ pub fn fuse_row_hooks(
             continue;
         };
         let rep = match name.as_str() {
-            "rime.row_norm_bwd" => {
-                try_hook_row_norm_bwd(graph, index, target, claimed, node.id, attrs, primary_val, &grid)
-            }
+            "rime.row_norm_bwd" => try_hook_row_norm_bwd(
+                graph,
+                index,
+                target,
+                options,
+                claimed,
+                node.id,
+                attrs,
+                primary_val,
+                &grid,
+            ),
             "rime.mhc_collapsed_norm" => try_hook_mhc_collapsed_bwd(
                 graph,
                 index,
                 target,
+                options,
                 claimed,
                 node.id,
                 attrs,
@@ -82,6 +91,7 @@ fn try_hook_mhc_collapsed_bwd(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
+    options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
@@ -173,22 +183,17 @@ fn try_hook_mhc_collapsed_bwd(
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
 
-    let mut eliminated_bytes = 0u64;
-    if !index.escapes(dstreams_val, &region.region_set) {
-        eliminated_bytes += graph.value_shape(dstreams_val).byte_size().unwrap_or(0);
+    let estimated_saved_seconds = row_hook_saved_seconds(
+        graph,
+        index,
+        target,
+        dstreams_val,
+        &compiled.sides,
+        &region.region_set,
+    );
+    if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
+        return None;
     }
-    for &nid in &region.nodes {
-        let node = graph.node(nid);
-        if matches!(node.op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_)) {
-            continue;
-        }
-        let r = node.results[0];
-        if !index.escapes(r, &region.region_set) {
-            eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
-        }
-    }
-    let bw = crate::dram_bytes_per_sec(target);
-    let estimated_saved_seconds = (2.0 * eliminated_bytes as f64) / bw;
 
     Some(Replacement {
         anchor: anchor_id,
@@ -206,6 +211,7 @@ fn try_hook_row_norm_bwd(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
+    options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
@@ -270,18 +276,17 @@ fn try_hook_row_norm_bwd(
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
 
-    let mut eliminated_bytes = 0u64;
-    if !index.escapes(dx_val, &region.region_set) {
-        eliminated_bytes += graph.value_shape(dx_val).byte_size().unwrap_or(0);
+    let estimated_saved_seconds = row_hook_saved_seconds(
+        graph,
+        index,
+        target,
+        dx_val,
+        &compiled.sides,
+        &region.region_set,
+    );
+    if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
+        return None;
     }
-    for &nid in &region.nodes {
-        let r = graph.node(nid).results[0];
-        if !index.escapes(r, &region.region_set) {
-            eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
-        }
-    }
-    let bw = crate::dram_bytes_per_sec(target);
-    let estimated_saved_seconds = (2.0 * eliminated_bytes as f64) / bw;
 
     Some(Replacement {
         anchor: anchor_id,
@@ -292,4 +297,25 @@ fn try_hook_row_norm_bwd(
         results,
         estimated_saved_seconds,
     })
+}
+
+fn row_hook_saved_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    primary_val: ValueId,
+    sides: &[SlotShape],
+    region_set: &HashSet<NodeId>,
+) -> f64 {
+    let primary_bytes = graph.value_shape(primary_val).byte_size().unwrap_or(0);
+    let saved_bytes = if !index.escapes(primary_val, region_set) {
+        primary_bytes.saturating_mul(2)
+    } else {
+        primary_bytes
+    };
+    let (severed_bytes, severed_cnt) =
+        severed_side_materialization_cost(graph, index, sides, region_set);
+    let bw = crate::dram_bytes_per_sec(target);
+    let launch_s = if severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+    launch_s + (saved_bytes as f64 - severed_bytes as f64) / bw
 }

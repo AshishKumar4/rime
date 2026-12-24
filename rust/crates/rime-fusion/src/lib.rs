@@ -1577,5 +1577,38 @@ mod tests {
             assert_eq!(rep.operands[1].value, Some(k_kv[0]));
             assert_eq!(rep.operands[1].composite_dims, vec![want_bh_kv, 256, 64]);
         }
+        //     (g) Severed private elementwise side-operand cost gate (adapted_read `_packed_shift`
+        //         4.09 GB table-materialization regression): chaining `acc = dot(low, B)` with
+        //         multiple private `(weight_k * table_k) * src` full-tile terms must NOT fuse the
+        //         `Add` chain into a hooked `rime.gemm` that forces XLA to materialize all terms
+        //         simultaneously in DRAM.
+        {
+            let mut g = Graph::default();
+            let (_, low) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 32])]);
+            let (_, b_m) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [32, 256])]);
+            let (_, src) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![low[0], b_m[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let mut acc = dot[0];
+            for k in 0..8u32 {
+                let (_, wk) = g.push_node(Op::Parameter(3 + 2 * k), vec![], vec![Shape::new(Dtype::F32, [128, 1])]);
+                let (_, tk) = g.push_node(Op::Parameter(4 + 2 * k), vec![], vec![Shape::new(Dtype::F32, [1, 256])]);
+                let (_, wkb) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![wk[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+                let (_, tkb) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![tk[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+                let (_, wt) = g.push_node(Op::Binary(BinaryOp::Mul), vec![wkb[0], tkb[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+                let (_, term) = g.push_node(Op::Binary(BinaryOp::Mul), vec![wt[0], src[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+                acc = g.push_node(Op::Binary(BinaryOp::Add), vec![acc, term[0]], vec![Shape::new(Dtype::F32, [128, 256])]).1[0];
+            }
+            let (_, out) = g.push_node(Op::Convert, vec![acc], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert!(
+                plan.replacements.iter().all(|r| !r.attrs.iter().any(|(k, _)| k == "hook")),
+                "CM02 must decline hooking an epilogue that severs 8 private full-tile terms into DRAM: {plan:?}"
+            );
+        }
     }
 }
