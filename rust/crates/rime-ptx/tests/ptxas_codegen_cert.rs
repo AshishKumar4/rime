@@ -843,6 +843,92 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
+        // Absorbed MLA: queries and keys 576 wide whose leading 512 are the values, one key head for 16 query heads, as
+        // the planner tiles it: a prefill, and a decode over head-major pages of 64 keys split, each CTA a part of 256 of
+        // the values (`value_parts`) read from its keys' tile (`values_share_keys`).
+        if cluster == 1 {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let prefill = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 256,
+                seq_kv: 256,
+                num_q_heads: 16,
+                num_kv_heads: 1,
+                head_dim: 576,
+                value_dim: 512,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: true,
+                makes: GRADIENTS_MADE,
+            };
+            let mla = AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, values_in_key: true, ..AttentionSurface::default() };
+            let plan = derive_attention_plan(prefill, facts).unwrap_or_else(|e| panic!("plan {label}_mla: {e:?}"));
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}_mla"),
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: 576,
+                value_dim: 512,
+                stages: plan.stages,
+                softcap: false,
+                gqa_ratio: 16,
+                swizzle: plan.swizzle,
+                surface: mla,
+                ..spec.clone()
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla: {e}"));
+            check_clean_cubin(&format!("{label}_mla"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // Values 400 wide: two parts of 208, the second from column 192.
+            let uneven = AttentionPlanRequest { value_dim: 400, ..prefill };
+            let plan = derive_attention_plan(uneven, facts).unwrap_or_else(|e| panic!("plan {label}_mla_400: {e:?}"));
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}_mla_400"),
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                value_dim: 400,
+                stages: plan.stages,
+                swizzle: plan.swizzle,
+                ..spec.clone()
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_400: {e}"));
+            check_clean_cubin(&format!("{label}_mla_400"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // Unswizzled, `mma.sync`'s tensor maps take boxes of up to 256 columns, whose atoms hold a part's first column
+            // inside (keys 512 wide, values 384 in parts of 192): each load is placed by its own column.
+            if sm == TargetSm::Sm120a {
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}_mla_unswizzled"),
+                    block_q: 64,
+                    block_kv: 16,
+                    head_dim: 512,
+                    value_dim: 384,
+                    stages: 1,
+                    swizzle: SwizzleMode::None,
+                    ..spec.clone()
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_unswizzled: {e}"));
+                check_clean_cubin(&format!("{label}_mla_unswizzled"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+            let decode = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, seq_q: 2, seq_kv: 4096, page_size: 64, ..prefill };
+            let plan = derive_attention_plan(decode, facts).unwrap_or_else(|e| panic!("plan {label}_mla_decode: {e:?}"));
+            assert!(plan.uses_tensor_core, "{label}: MLA decodes on the forward");
+            let cache = KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: true, codes: None };
+            let spec = AttentionCodegenSpec::decoding(format!("rime_{label}_mla_decode"), sm, &decode, &plan, AttentionSurface { cache: Some(cache), ..mla });
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
+            check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
     }
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
@@ -1180,12 +1266,15 @@ ptxas: &Path, version: Version) -> Report {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
-    // Heads wider than 128 with `mma.sync`: four column groups of warps take each gradient's columns in parts of a tile of
-    // 32 rows; heads 256 wide, and 192 over values of 128. Each also over packed documents with selected keys, a separable
-    // bias's gradient and a dropout.
+    // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
+    // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with
+    // `dQ`; heads 256 wide, and 192 over values of 128 (on Hopper in parts of 128 and 64 columns, whole atoms). Each also
+    // over packed documents with selected keys, a separable bias's gradient and a dropout.
     for (label, sm, rows, hd, dv, swz) in [
         ("attn_bwd_wide_sm80", TargetSm::Sm80, 32, 256, 256, SwizzleMode::None),
         ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
+        ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 256, 256, SwizzleMode::B128),
+        ("attn_bwd_latent_sm90a", TargetSm::Sm90a, 64, 192, 128, SwizzleMode::B128),
         ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 32, 256, 256, SwizzleMode::B128),
         ("attn_bwd_latent_sm120a", TargetSm::Sm120a, 32, 192, 128, SwizzleMode::B128),
         // Heads 144 wide take 32-byte atoms, which the column groups' parts of `P` and `dS` cross.
@@ -1218,6 +1307,7 @@ ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         };
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -2487,6 +2577,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: true,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2514,6 +2605,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2700,6 +2792,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         round_logits: false,
                         emit_best: true,
                         keep_oob_logsumexp: false,
+                        store_logits: false,
                     })
                     .unwrap(),
                 ),
@@ -2775,6 +2868,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             })
             .unwrap();
             check_clean_cubin(
@@ -3091,6 +3185,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
@@ -3268,6 +3363,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
@@ -3336,6 +3432,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                values_in_key: false,
                 makes: GRADIENTS_MADE,
             },
             l4_hw,
@@ -3412,6 +3509,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
@@ -3475,6 +3573,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                values_in_key: false,
                 makes: GRADIENTS_MADE,
             },
             kv_head_major_pages: false,
@@ -3985,9 +4084,9 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
         Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
         Ty::F64,
     ];
-    const UNARY: [Unary; 23] = [
-        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::ExpMinusOne, Unary::Floor,
-        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
+    const UNARY: [Unary; 25] = [
+        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::Exp2, Unary::ExpMinusOne, Unary::Floor,
+        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::Log2, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
         Unary::Not, Unary::Popcnt, Unary::RoundAwayFromZero, Unary::RoundEven, Unary::Rsqrt, Unary::Sign,
         Unary::Sine, Unary::Sqrt, Unary::Tan, Unary::Tanh,
     ];

@@ -10,6 +10,7 @@ members = [
     "crates/rime-graph",
     "crates/rime-ptx",
     "crates/rime-ffi",
+    "crates/rime-fusion",
     "crates/rime-xla",
     "crates/rime-pjrt",
     "crates/rime-pjrt-host",
@@ -18,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Ashish Kumar Singh <ashishkmr472@gmail.com>"]

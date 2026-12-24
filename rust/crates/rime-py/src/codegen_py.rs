@@ -2431,6 +2431,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
         round_logits,
         emit_best,
         keep_oob_logsumexp,
+        store_logits: false,
     };
     let generated = if merge {
         emit_linear_ce_merge_ptx(spec)
@@ -2476,6 +2477,7 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     requested_stages=0,
     requested_splits=0,
     keeps_probabilities=false,
+    values_in_key=false,
     dq_only=false,
     delta_form=None,
 ))]
@@ -2505,6 +2507,7 @@ fn codegen_plan_attention_launch<'py>(
     requested_stages: u32,
     requested_splits: u32,
     keeps_probabilities: bool,
+    values_in_key: bool,
     dq_only: bool,
     delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -2541,6 +2544,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_splits,
         keeps_probabilities,
         staged_key_bytes: 0,
+        values_in_key,
         makes,
     };
     let plan =
@@ -2652,6 +2656,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_splits,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         },
         kv_head_major_pages,
@@ -2788,6 +2793,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         },
     };

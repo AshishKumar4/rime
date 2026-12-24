@@ -11,14 +11,14 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
-    Rounds, Sinks, decode_runs_on_forward, derive_attention_plan, derive_prefill_resources,
+    Rounds, Sinks, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{NvidiaIsaFamily, isa_family_for};
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
@@ -1600,6 +1600,7 @@ fn build_family_plan(
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
                         staged_key_bytes: 0,
+                        values_in_key: surface.values_in_key,
                         makes,
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
@@ -1717,6 +1718,7 @@ fn build_family_plan(
                                         query_grads: !surface.delta,
                                         keeps_probabilities: surface.keeps_probabilities(),
                                         staged_key_bytes: 0,
+                                        values_in_key: surface.values_in_key,
                                     })
                                 };
                                 let Ok(res) = resources else {
@@ -1993,14 +1995,25 @@ fn build_family_plan(
     Ok(Ok(plan))
 }
 
-/// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward: where tensor
-/// cores take its queries' type (`decode_runs_on_forward`, as `derive_attention_plan` routes it); the vector kernels take
-/// the rest.
+/// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward, as
+/// `derive_attention_plan` routes it (`decode_runs_on_forward`): where tensor cores take its queries' type and heads and a
+/// tile of the forward fits the target. The vector kernels take the rest. A call the forward's reading refuses stays with
+/// it where tensor cores take its type and heads (`tensor_cores_take_decode`), so that it names what it does not take.
 pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
-    let decode = matches!(
-        req.composite_name.as_str(),
-        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
-    );
+    let direct = match req.composite_name.as_str() {
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT => true,
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV => false,
+        _ => return false,
+    };
+    let call = check_plan_target(req).ok().and_then(|target_sm| {
+        let mut attrs = AttrMap::build(&req.composite_name, &req.attrs).ok()?;
+        let uses_pdl = attrs.take_bool("uses_pdl", false).ok()?;
+        decode_forward_call(req, target_sm, &mut attrs, (direct, uses_pdl)).ok()?.ok()
+    });
+    if let Some(call) = call {
+        let ratio = call.plan_req.num_q_heads / call.plan_req.num_kv_heads;
+        return decode_runs_on_forward(call.plan_req, call.facts, ratio);
+    }
     let head = |at: usize| req.operands.get(at).and_then(|t| t.dims.get(3)).and_then(|&d| u32::try_from(d).ok());
     // Values in the keys are their leading columns, no wider than the keys.
     let values_in_key = req.attrs.iter().any(|(key, value)| key == "values" && matches!(value, AttrValue::Str(s) if s == "key"));
@@ -2012,7 +2025,7 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     ) else {
         return false;
     };
-    decode && decode_runs_on_forward(family, dtype, head_dim, value_dim)
+    tensor_cores_take_decode(family, dtype, head_dim, value_dim)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
@@ -2030,6 +2043,62 @@ fn decode_on_forward(
     attrs: &mut AttrMap<'_>,
     (direct, uses_pdl): (bool, bool),
 ) -> Result<Result<Stage4FamilyPlan, String>, XlaError> {
+    let name = req.composite_name.as_str();
+    let call = match decode_forward_call(req, target_sm, attrs, (direct, uses_pdl))? {
+        Ok(call) => call,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let DecodeForwardCall { plan_req, facts, surface, mask, softcap, scale_log2e_bits, softcap_val_bits } = call;
+    let plan = match derive_attention_plan(plan_req, facts) {
+        Ok(plan) if plan.uses_tensor_core => plan,
+        Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
+        Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
+    };
+    Ok(Ok(Stage4FamilyPlan::Attention {
+        target_sm,
+        direction: AttentionDirection::Forward,
+        dtype: plan_req.dtype,
+        block_q: plan.block_q,
+        block_kv: plan.block_kv,
+        head_dim: plan_req.head_dim,
+        value_dim: plan_req.value_dim,
+        surface,
+        stages: plan.stages,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: plan_req.uses_pdl,
+        mask,
+        softcap,
+        gqa_ratio: plan.gqa_ratio,
+        swizzle: plan.swizzle,
+        scale_log2e_bits,
+        softcap_val_bits,
+        fill_bits: None,
+        kv_splits: plan.kv_splits,
+        packed_heads: plan.gqa_group_tile,
+    }))
+}
+
+/// A decode composite's call on the prefill forward (`decode_forward_call`): its plan's request and target, and what its
+/// kernel takes beside them.
+struct DecodeForwardCall {
+    plan_req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    surface: AttentionSurface,
+    mask: AttentionMask,
+    softcap: bool,
+    scale_log2e_bits: u32,
+    softcap_val_bits: Option<u32>,
+}
+
+/// Reads a decode composite as the prefill forward's call (`decode_on_forward`), its attributes taken from `attrs`.
+fn decode_forward_call(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    attrs: &mut AttrMap<'_>,
+    (direct, uses_pdl): (bool, bool),
+) -> Result<Result<DecodeForwardCall, String>, XlaError> {
     let name = req.composite_name.as_str();
     let Some(dtype) = req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype)) else {
         return Ok(Err(format!("unsupported operand 0 dtype for {name}")));
@@ -2177,40 +2246,13 @@ fn decode_on_forward(
         requested_splits,
         keeps_probabilities: false,
         staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
+        values_in_key: surface.values_in_key,
         makes: GRADIENTS_MADE,
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    let plan = match derive_attention_plan(plan_req, facts) {
-        Ok(plan) if plan.uses_tensor_core => plan,
-        Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
-        Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
-    };
-    Ok(Ok(Stage4FamilyPlan::Attention {
-        target_sm,
-        direction: AttentionDirection::Forward,
-        dtype,
-        block_q: plan.block_q,
-        block_kv: plan.block_kv,
-        head_dim,
-        value_dim,
-        surface,
-        stages: plan.stages,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_cta_group_2: false,
-        uses_pdl: plan_req.uses_pdl,
-        mask,
-        softcap,
-        gqa_ratio: plan.gqa_ratio,
-        swizzle: plan.swizzle,
-        scale_log2e_bits,
-        softcap_val_bits,
-        fill_bits: None,
-        kv_splits: plan.kv_splits,
-        packed_heads: plan.gqa_group_tile,
-    }))
+    Ok(Ok(DecodeForwardCall { plan_req, facts, surface, mask, softcap, scale_log2e_bits, softcap_val_bits }))
 }
 
 /// Plans one Stage 4 `reduction` / `attention` / `recurrence` `stablehlo.composite` request.

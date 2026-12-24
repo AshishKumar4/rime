@@ -373,10 +373,9 @@ impl<'a> AttrMap<'a> {
         })
     }
 
-    /// Whether the composite's schema declares `key` (any where it has none): an attribute only some of a builder's
-    /// composites take is read where it is declared.
+    /// Whether the composite's schema declares `key`: an attribute it does not is left for `ensure_empty` to refuse.
     pub(crate) fn declares(&self, key: &str) -> bool {
-        self.schema.is_none_or(|schema| schema.attr(key).is_some())
+        self.schema.is_some_and(|schema| schema.attr(key).is_some())
     }
 
     fn debug_assert_declared(&self, key: &str, static_default: Option<AttrDefault>) {
@@ -1954,7 +1953,7 @@ pub(crate) fn finalize_stage4_compile_launches(
             arg_bindings: evaluated.arg_bindings,
             tma_descriptors: evaluated.tma_descriptors,
             zeroed_output_indices,
-            zeroed_scratch_regions: input.zeroed_scratch_regions,
+            zeroed_scratch_regions: input.zeroed_scratch_regions.clone(),
             use_pdl: input.use_pdl,
             metrics,
         });
@@ -1963,6 +1962,10 @@ pub(crate) fn finalize_stage4_compile_launches(
             args: evaluated.args,
             rets: evaluated.rets,
             scalars,
+            operands: input.operand_indices,
+            results: input.result_indices,
+            scratch: input.scratch_bindings,
+            zeroed_scratch: input.zeroed_scratch_regions,
         });
     }
 

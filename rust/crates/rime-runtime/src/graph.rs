@@ -13,7 +13,7 @@ use crate::kernel::Buffer;
 use crate::nccl::Part;
 use crate::owned::Owned;
 use crate::schedule::schedule;
-use crate::step::{Action, Frame, Node, Operand, Pair, Slot};
+use crate::step::{Action, Frame, Node, Operand, Pair, ScratchView, Slot};
 use crate::work::{EntryPoint, Param, Work, add_node, copy_node, fill_node, set_node, zeroed_node};
 use crate::{Communicator, Gpu, Kernel, RuntimeError, Step, Stream, Tensor};
 
@@ -76,6 +76,7 @@ impl Layout {
         certified: &CertifiedLaunch,
         args: &[Operand],
         rets: &[Operand],
+        scratch: &[ScratchView],
     ) -> Result<Work, RuntimeError> {
         let buffers = |operands: &[Operand]| -> Result<Vec<Buffer>, RuntimeError> {
             let buffer = |&Operand { slot, contract }: &Operand| {
@@ -89,7 +90,26 @@ impl Layout {
             };
             operands.iter().map(buffer).collect()
         };
-        kernel.bind(certified, &buffers(args)?, &buffers(rets)?)
+        let (args, rets) = (buffers(args)?, buffers(rets)?);
+        // A scratch view is apart from every buffer of the launch that either writes, wherever each one is.
+        let range = |buffer: &Buffer| {
+            let bytes = buffer.contract.checked_byte_len();
+            bytes.map(|bytes| (buffer.address, bytes)).ok_or_else(|| RuntimeError::Buffers("a buffer of no size".into()))
+        };
+        let viewed = |view: &ScratchView| (self.addresses[view.slot] + view.first, view.span);
+        for (nth, view) in scratch.iter().enumerate() {
+            for ret in &rets {
+                apart(viewed(view), range(ret)?)?;
+            }
+            for arg in args.iter().filter(|_| view.writes) {
+                apart(viewed(view), range(arg)?)?;
+            }
+            for other in scratch[..nth].iter().filter(|other| view.writes || other.writes) {
+                apart(viewed(view), viewed(other))?;
+            }
+        }
+        let addresses: Vec<u64> = scratch.iter().map(|view| self.addresses[view.slot] + view.first).collect();
+        kernel.bind(certified, &args, &rets, &addresses)
     }
 
     /// Checks that what an operation writes is apart from what else it uses.
@@ -116,8 +136,9 @@ impl Layout {
         (node.accesses.iter()).any(|access| self.is_argument(access.tensor))
     }
 
-    fn fill(&self, context: &Context, slot: usize, byte: u8) -> sys::CUgraphNodeParams {
-        fill_node(context, self.addresses[slot], byte, self.slots[slot].bytes)
+    fn fill(&self, context: &Context, slot: usize, byte: u8, span: Option<(u64, u64)>) -> sys::CUgraphNodeParams {
+        let (offset, bytes) = span.unwrap_or((0, self.slots[slot].bytes));
+        fill_node(context, self.addresses[slot] + offset, byte, bytes)
     }
 
     fn copy(&self, context: &Context, from: usize, to: usize) -> sys::CUgraphNodeParams {
@@ -555,9 +576,10 @@ fn rebind(
             certified,
             args,
             rets,
+            scratch,
         } = action
         {
-            works.push(layout.bind(kernel, certified, args, rets)?);
+            works.push(layout.bind(kernel, certified, args, rets, scratch)?);
         }
     }
     let mut works = works.into_iter();
@@ -571,7 +593,7 @@ fn rebind(
                 unsafe { work.set(launchable, node) }?;
                 continue;
             }
-            Action::Fill { slot, byte } => layout.fill(context, slot, byte),
+            Action::Fill { slot, byte, span } => layout.fill(context, slot, byte, span),
             Action::Copy { from, to } => layout.copy(context, from, to),
             _ => unreachable!("no other operation can use an argument"),
         };
@@ -685,8 +707,9 @@ fn bind_all(
                 certified,
                 args,
                 rets,
+                scratch,
             } => {
-                let bound = known.then(|| layout.bind(kernel, certified, args, rets));
+                let bound = known.then(|| layout.bind(kernel, certified, args, rets, scratch));
                 works.push(bound.transpose()?);
             }
             Action::Copy { .. } | Action::Collective { .. } if known => {
@@ -895,7 +918,7 @@ impl Builder<'_> {
     ) -> Result<sys::CUgraphNode, DriverError> {
         let context = self.gpu.context();
         let mut node = match *action {
-            Action::Fill { slot, byte } => self.layout.fill(context, slot, byte),
+            Action::Fill { slot, byte, span } => self.layout.fill(context, slot, byte, span),
             Action::Copy { from, to } => self.layout.copy(context, from, to),
             _ => {
                 let work = self.works.next().flatten().expect("every launch was bound");
