@@ -49,7 +49,7 @@ pub struct ChunkRecurrenceBwdSpec {
     pub req: RecurrencePlanRequest,
 }
 
-fn decay_tag(decay: DecayKind) -> &'static str {
+pub(super) fn decay_tag(decay: DecayKind) -> &'static str {
     match decay {
         DecayKind::None => "nod",
         DecayKind::PerHead => "phd",
@@ -57,7 +57,7 @@ fn decay_tag(decay: DecayKind) -> &'static str {
     }
 }
 
-fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
+pub(super) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
     body.push(format!("ld.param.u64 {reg}, [{param}];"));
     body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
 }
@@ -65,7 +65,7 @@ fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
 /// Computes core-matrix K-major SMEM address (`SwizzleMode::None`, `LBO=128`, `SBO=8*row_bytes`)
 /// for `(row_reg, col_bytes_reg)`:
 /// `(row / 8) * (8 * row_bytes) + (col_bytes / 16) * 128 + (row % 8) * 16 + (col_bytes % 16)`.
-fn emit_core_matrix_addr(
+pub(super) fn emit_core_matrix_addr(
     body: &mut Vec<String>,
     dst_reg: &str,
     base_reg: &str,
@@ -85,7 +85,7 @@ fn emit_core_matrix_addr(
 }
 
 /// Unpacks 16-bit BF16 or F16 in `%h0` (`PtxType::B16`) into FP32 `dst_f32` across `sm_80`..`sm_120a`.
-fn emit_unpack_16_to_f32(body: &mut Vec<String>, dst_f32: &str, dtype: MmaDType) {
+pub(super) fn emit_unpack_16_to_f32(body: &mut Vec<String>, dst_f32: &str, dtype: MmaDType) {
     match dtype {
         MmaDType::F16 => {
             body.push(format!("cvt.f32.f16 {dst_f32}, %h0;"));
@@ -100,7 +100,7 @@ fn emit_unpack_16_to_f32(body: &mut Vec<String>, dst_f32: &str, dtype: MmaDType)
 }
 
 /// Packs FP32 `src_f32` into 16-bit BF16 or F16 in `%h0` (`PtxType::B16`) across `sm_80`..`sm_120a`.
-fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: MmaDType) {
+pub(super) fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: MmaDType) {
     match dtype {
         MmaDType::F16 => {
             body.push(format!("cvt.rn.f16.f32 %h0, {src_f32};"));
@@ -113,7 +113,7 @@ fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: MmaDType) {
 }
 
 /// Emits standard Table-139 + `ldmatrix` lane index prologue for non-Blackwell families.
-fn emit_non_bw_lane_setup(body: &mut Vec<String>) {
+pub(super) fn emit_non_bw_lane_setup(body: &mut Vec<String>) {
     body.push("shr.u32 %r_grp, %r_lane, 2;".into());
     body.push("and.b32 %r_clane, %r_lane, 3;".into());
     body.push("shl.b32 %r_c2, %r_clane, 1;".into());
@@ -286,13 +286,13 @@ fn emit_stage_gmem_f32_to_smem_16(
 /// Where a product accumulates: tensor memory from the column in register `column` on Blackwell DC, and the
 /// registers numbered from `registers` elsewhere.
 #[derive(Clone, Copy)]
-struct Accumulators {
+pub(super) struct Accumulators {
     column: &'static str,
     registers: &'static str,
 }
 
 /// Those of a slice, which all products but one reuse.
-const SLICE: Accumulators = Accumulators { column: "%r_tmem", registers: "%f_c" };
+pub(super) const SLICE: Accumulators = Accumulators { column: "%r_tmem", registers: "%f_c" };
 /// Those `S` waits in while slices are multiplied.
 const GRAM: Accumulators = Accumulators { column: "%r_tmem_gram", registers: "%f_s" };
 /// The column of `GRAM`: a slice has at most as many.
@@ -307,7 +307,7 @@ const GRAM_COLUMN: u32 = 64;
 /// Supports sub-tile row/column byte offsets (`a_slice_off`, `b_slice_off`) cleanly.
 /// Where the next contraction accumulates onto this one (`continues`), Blackwell issues both before it waits.
 #[allow(clippy::too_many_arguments)]
-fn emit_rec_bwd_tc_mma_ss(
+pub(super) fn emit_rec_bwd_tc_mma_ss(
     body: &mut Vec<String>,
     family: NvidiaIsaFamily,
     into: Accumulators,
@@ -492,7 +492,7 @@ fn emit_rec_bwd_tc_mma_ss(
 }
 
 #[derive(Clone, Copy)]
-enum SmemAccumMode {
+pub(super) enum SmemAccumMode {
     Add,
     Sub,
 }
@@ -501,7 +501,7 @@ enum SmemAccumMode {
 /// Ampere/Ada) into row-major FP32 SMEM `[total_rows, total_cols]` at `(row_off, col_off)`,
 /// applying `Add` or `Sub`.
 #[allow(clippy::too_many_arguments)]
-fn emit_drain_tc_to_smem_f32(
+pub(super) fn emit_drain_tc_to_smem_f32(
     body: &mut Vec<String>,
     family: NvidiaIsaFamily,
     n: u32,
@@ -577,7 +577,7 @@ fn emit_drain_tc_to_smem_f32(
 
 /// Computes the byte offset for a matrix slice along the non-K axis (`slice_start`), respecting
 /// core-matrix vs row-major and K-major vs MN-major layout.
-fn slice_byte_offset(slice_start: u32, row_bytes: u32, is_mn: bool, core_matrix: bool) -> u32 {
+pub(super) fn slice_byte_offset(slice_start: u32, row_bytes: u32, is_mn: bool, core_matrix: bool) -> u32 {
     if is_mn {
         if core_matrix {
             (slice_start / 8) * 128

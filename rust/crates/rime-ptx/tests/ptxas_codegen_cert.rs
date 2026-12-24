@@ -1078,6 +1078,47 @@ ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
     }
+    // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
+    // of a separable bias's columns, summed in the order of the warps.
+    for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (form, bias) in [("key", Bias::Key { rows: true, heads: true }), ("separable", Bias::Separable)] {
+            let label = format!("{label}_{form}");
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 128,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    deterministic: true,
+                    bias: Some(bias),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+    }
     // Heads 256 wide over packed documents, as Qwen-class models train (16 query heads to 2 of keys): each tile of keys
     // takes two CTAs, `dV` in one and `dK` with `dQ` in the other.
     for (label, sm) in [("attn_bwd_wide_sm100a", TargetSm::Sm100a), ("attn_bwd_wide_sm103a", TargetSm::Sm103a)] {

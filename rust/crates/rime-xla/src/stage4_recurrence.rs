@@ -9,10 +9,17 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::recurrence::gates::{GateLaw, StepGates};
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, GateLaw, RecurrenceStagedStepSpec, StagedReadout, StepGates,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout,
     emit_recurrence_step_staged_ptx_with_facts,
     plan_recurrence_step_staged_with_facts,
+};
+use rime_ptx::codegen::recurrence::chunk_fwd::{
+    emit_recurrence_chunk_fwd_h_ptx_with_facts, emit_recurrence_chunk_fwd_o_ptx_with_facts,
+    emit_recurrence_chunk_fwd_wu_ptx_with_facts, emit_recurrence_chunk_wu_bwd_ptx_with_facts,
+    plan_recurrence_chunk_fwd_h_with_facts, plan_recurrence_chunk_fwd_o_with_facts,
+    plan_recurrence_chunk_fwd_wu_with_facts, plan_recurrence_chunk_wu_bwd_with_facts,
 };
 use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, ConvScratch, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
@@ -50,7 +57,8 @@ pub const MAGIC_STAGE4_RECURRENCE_PLAN: &[u8; 4] = b"RXR4";
 
 pub use crate::schema::{
     COMPOSITE_DEPTHWISE_CONV1D_BWD, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_BWD,
-    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY, COMPOSITE_RECURRENCE_CHUNK_H,
+    COMPOSITE_RECURRENCE_CHUNK_O, COMPOSITE_RECURRENCE_CHUNK_WU, COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
     COMPOSITE_RECURRENCE_STEP, COMPOSITE_RECURRENCE_STEP_POOL, COMPOSITE_RECURRENCE_STEP_STAGED,
 };
 
@@ -71,6 +79,14 @@ pub enum Stage4RecurrenceKind {
     ChunkBwdDqDh,
     ChunkBwdWyKey,
     RecurrentStepStaged,
+    /// The delta rule's chunked WY form (`rime.recurrence_chunk_wu`).
+    ChunkFwdWu,
+    /// The delta rule's chunked states with `V_new` (`rime.recurrence_chunk_h`).
+    ChunkFwdH,
+    /// The delta rule's chunked output (`rime.recurrence_chunk_o`).
+    ChunkFwdO,
+    /// The chunked WY form's backward (`rime.recurrence_chunk_wu_bwd`).
+    ChunkWuBwd,
 }
 
 impl Stage4RecurrenceKind {
@@ -84,6 +100,9 @@ impl Stage4RecurrenceKind {
             Self::ChunkBwdDqDh => RecurrenceKernelKind::ChunkBwdDqDh,
             Self::ChunkBwdWyKey => RecurrenceKernelKind::ChunkBwdWyKey,
             Self::RecurrentStepStaged => RecurrenceKernelKind::RecurrentStepStaged,
+            Self::ChunkFwdWu | Self::ChunkWuBwd => RecurrenceKernelKind::ChunkIntra,
+            Self::ChunkFwdH => RecurrenceKernelKind::ChunkState,
+            Self::ChunkFwdO => RecurrenceKernelKind::ChunkOutput,
         }
     }
 
@@ -97,6 +116,10 @@ impl Stage4RecurrenceKind {
             Self::ChunkBwdDqDh => COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
             Self::ChunkBwdWyKey => COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
             Self::RecurrentStepStaged => COMPOSITE_RECURRENCE_STEP_STAGED,
+            Self::ChunkFwdWu => COMPOSITE_RECURRENCE_CHUNK_WU,
+            Self::ChunkFwdH => COMPOSITE_RECURRENCE_CHUNK_H,
+            Self::ChunkFwdO => COMPOSITE_RECURRENCE_CHUNK_O,
+            Self::ChunkWuBwd => COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
         }
     }
 
@@ -110,7 +133,20 @@ impl Stage4RecurrenceKind {
             Self::ChunkBwdDqDh => 5,
             Self::ChunkBwdWyKey => 6,
             Self::RecurrentStepStaged => 7,
+            Self::ChunkFwdWu => 8,
+            Self::ChunkFwdH => 9,
+            Self::ChunkFwdO => 10,
+            Self::ChunkWuBwd => 11,
         }
+    }
+
+    /// Whether its plan carries the requested chunk size and value block (a chunked kind's).
+    const fn chunked(self) -> bool {
+        matches!(
+            self,
+            Self::ChunkBwdDqDh | Self::ChunkBwdWyKey | Self::ChunkFwdWu | Self::ChunkFwdH | Self::ChunkFwdO
+                | Self::ChunkWuBwd
+        )
     }
 
     fn from_u8(tag: u8) -> Result<Self, XlaError> {
@@ -123,6 +159,10 @@ impl Stage4RecurrenceKind {
             5 => Ok(Self::ChunkBwdDqDh),
             6 => Ok(Self::ChunkBwdWyKey),
             7 => Ok(Self::RecurrentStepStaged),
+            8 => Ok(Self::ChunkFwdWu),
+            9 => Ok(Self::ChunkFwdH),
+            10 => Ok(Self::ChunkFwdO),
+            11 => Ok(Self::ChunkWuBwd),
             other => Err(XlaError::Wire(format!(
                 "unknown Stage4RecurrenceKind tag {other}"
             ))),
@@ -426,6 +466,24 @@ impl Stage4RecurrencePlan {
                     return Err("invalid ChunkBwdWyKey plan invariants".into());
                 }
             }
+            Stage4RecurrenceKind::ChunkFwdWu
+            | Stage4RecurrenceKind::ChunkFwdH
+            | Stage4RecurrenceKind::ChunkFwdO
+            | Stage4RecurrenceKind::ChunkWuBwd => {
+                // The state's entering and final values are the states launch's alone.
+                let states = matches!(self.kind, Stage4RecurrenceKind::ChunkFwdH);
+                if self.num_heads != 1
+                    || self.key_dim == 0
+                    || !self.delta_rule
+                    || self.conv_width != 0
+                    || self.has_skip
+                    || self.has_silu
+                    || self.has_bias
+                    || (!states && (self.has_state_in || self.has_state_out))
+                {
+                    return Err(format!("invalid {:?} plan invariants", self.kind));
+                }
+            }
             Stage4RecurrenceKind::RecurrentStepStaged => {
                 let Some(st) = self.staged else {
                     return Err("RecurrentStepStaged plan missing staged metadata".into());
@@ -669,6 +727,13 @@ impl Stage4RecurrencePlan {
                     req,
                 })
             }
+            Stage4RecurrenceKind::ChunkFwdWu
+            | Stage4RecurrenceKind::ChunkFwdH
+            | Stage4RecurrenceKind::ChunkFwdO
+            | Stage4RecurrenceKind::ChunkWuBwd => {
+                let chunked = ChunkRecurrenceBwdSpec { target_sm: self.target_sm, io_dtype: self.io_dtype, req };
+                Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
+            }
             Stage4RecurrenceKind::DepthwiseConv1dFwd => Stage4RecurrenceSpec::Conv1dFwd(self.conv_spec()),
             Stage4RecurrenceKind::DepthwiseConv1dBwd => {
                 return Err(EmitError::Internal("a conv backward is two launches (`plan_conv_backward`)".into()));
@@ -690,6 +755,12 @@ impl Stage4RecurrencePlan {
             Stage4RecurrenceSpec::ChunkBwdWyKey(s) => {
                 plan_recurrence_chunk_bwd_wy_key_with_facts(s, facts)
             }
+            Stage4RecurrenceSpec::ChunkFwd(kind, s) => match kind {
+                Stage4RecurrenceKind::ChunkFwdH => plan_recurrence_chunk_fwd_h_with_facts(s, facts),
+                Stage4RecurrenceKind::ChunkFwdO => plan_recurrence_chunk_fwd_o_with_facts(s, facts),
+                Stage4RecurrenceKind::ChunkWuBwd => plan_recurrence_chunk_wu_bwd_with_facts(s, facts),
+                _ => plan_recurrence_chunk_fwd_wu_with_facts(s, facts),
+            },
             Stage4RecurrenceSpec::Conv1dFwd(s) => plan_depthwise_conv1d_fwd_with_facts(s, facts),
         };
         res.map_err(|reason| EmitError::Plan(format!("{reason:?}")))
@@ -710,6 +781,12 @@ impl Stage4RecurrencePlan {
             Stage4RecurrenceSpec::ChunkBwdWyKey(s) => {
                 emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(s, facts)
             }
+            Stage4RecurrenceSpec::ChunkFwd(kind, s) => match kind {
+                Stage4RecurrenceKind::ChunkFwdH => emit_recurrence_chunk_fwd_h_ptx_with_facts(s, facts),
+                Stage4RecurrenceKind::ChunkFwdO => emit_recurrence_chunk_fwd_o_ptx_with_facts(s, facts),
+                Stage4RecurrenceKind::ChunkWuBwd => emit_recurrence_chunk_wu_bwd_ptx_with_facts(s, facts),
+                _ => emit_recurrence_chunk_fwd_wu_ptx_with_facts(s, facts),
+            },
             Stage4RecurrenceSpec::Conv1dFwd(s) => emit_depthwise_conv1d_fwd_ptx_with_facts(s, facts),
         };
         res.map_err(emit_reason)
@@ -746,10 +823,7 @@ impl Stage4RecurrencePlan {
             if self.has_active {
                 out.push(1u8);
             }
-        } else if matches!(
-            self.kind,
-            Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
-        ) {
+        } else if self.kind.chunked() {
             out.extend_from_slice(&self.requested_chunk_size.to_le_bytes());
             out.extend_from_slice(&self.requested_value_block.to_le_bytes());
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
@@ -844,10 +918,7 @@ impl Stage4RecurrencePlan {
                 false
             };
             (act, 0, 0, None)
-        } else if matches!(
-            kind,
-            Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
-        ) {
+        } else if kind.chunked() {
             (false, cur.read_u32()?, cur.read_u32()?, None)
         } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let state_dtype = io_dtype_from_u8(cur.read_u8()?)?;
@@ -1011,6 +1082,10 @@ fn build_recurrence_plan(
         COMPOSITE_RECURRENCE_BWD => Stage4RecurrenceKind::RecurrentBackward,
         COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH => Stage4RecurrenceKind::ChunkBwdDqDh,
         COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY => Stage4RecurrenceKind::ChunkBwdWyKey,
+        COMPOSITE_RECURRENCE_CHUNK_WU => Stage4RecurrenceKind::ChunkFwdWu,
+        COMPOSITE_RECURRENCE_CHUNK_H => Stage4RecurrenceKind::ChunkFwdH,
+        COMPOSITE_RECURRENCE_CHUNK_O => Stage4RecurrenceKind::ChunkFwdO,
+        COMPOSITE_RECURRENCE_CHUNK_WU_BWD => Stage4RecurrenceKind::ChunkWuBwd,
         COMPOSITE_DEPTHWISE_CONV1D_FWD => Stage4RecurrenceKind::DepthwiseConv1dFwd,
         COMPOSITE_DEPTHWISE_CONV1D_BWD => Stage4RecurrenceKind::DepthwiseConv1dBwd,
         other => {
@@ -1427,6 +1502,75 @@ fn build_recurrence_plan(
                 conv: None,
             }
         }
+        Stage4RecurrenceKind::ChunkFwdWu
+        | Stage4RecurrenceKind::ChunkFwdH
+        | Stage4RecurrenceKind::ChunkFwdO
+        | Stage4RecurrenceKind::ChunkWuBwd => {
+            // The operand whose last dimension is the values': `V` (the WY form's and its backward's), `U` (the
+            // states') or `V_new` (the output's).
+            let values = match kind {
+                Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkFwdO => 2,
+                _ => 1,
+            };
+            if req.operands.len() <= values
+                || req.operands[0].dims.len() != 3
+                || req.operands[values].dims.len() != 3
+            {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: format!(
+                        "{} requires rank-3 [BH, T, Dk] operand 0 and [BH, T, Dv] operand {values}",
+                        req.composite_name
+                    ),
+                });
+            }
+            let decay = match parse_recurrence_decay_attr(attrs.take_req_str("decay")?) {
+                Ok(d) => d,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let has_state_in = attrs.take_bool("has_state_in", false)?;
+            let has_state_out = attrs.take_bool("has_state_out", false)?;
+            let requested_chunk_size = attrs.take_u32("requested_chunk_size", 0)?;
+            let requested_value_block = attrs.take_u32("requested_value_block", 0)?;
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
+            let (Ok(bh), Ok(seq_len), Ok(key_dim), Ok(value_dim)) = (
+                positive_u32_dim(req.operands[0].dims[0], "bh"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_len"),
+                positive_u32_dim(req.operands[0].dims[2], "key_dim"),
+                positive_u32_dim(req.operands[values].dims[2], "value_dim"),
+            ) else {
+                return Ok(Err(format!("{} dimensions exceed u32 or are zero", req.composite_name)));
+            };
+            Stage4RecurrencePlan {
+                target_sm,
+                kind,
+                io_dtype,
+                decay,
+                delta_rule: true,
+                batch: bh,
+                seq_len,
+                num_heads: 1,
+                key_dim,
+                value_dim,
+                conv_width: 0,
+                has_skip: false,
+                has_active: false,
+                has_state_in,
+                has_state_out,
+                has_silu: false,
+                has_bias: false,
+                accurate,
+                uses_pdl,
+                requested_chunk_size,
+                requested_value_block,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                staged: None,
+                conv: None,
+            }
+        }
         Stage4RecurrenceKind::RecurrentBackward => {
             if req.operands.len() < 5
                 || req.operands[0].dims.len() != 3
@@ -1659,6 +1803,8 @@ enum Stage4RecurrenceSpec {
     Backward(RecurrenceStepSpec),
     ChunkBwdDqDh(ChunkRecurrenceBwdSpec),
     ChunkBwdWyKey(ChunkRecurrenceBwdSpec),
+    /// A delta rule's chunked forward launch or its WY form's backward, by its kind.
+    ChunkFwd(Stage4RecurrenceKind, ChunkRecurrenceBwdSpec),
     Conv1dFwd(DepthwiseConv1dSpec),
 }
 
@@ -1666,6 +1812,14 @@ enum Stage4RecurrenceSpec {
 /// inside XLA:GPU's HLO pass without emitting PTX or running `audit_protocol`.
 pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     Ok(plan_stage4_recurrence_composite_detailed(req, false)?.outcome)
+}
+
+/// The plan declining `req` where it asks for an in-place accumulator its launches alias no operand for
+/// (`output_aliases` empty), the one statement every recurrence launch plan reads; None where it plans on.
+fn inplace_declined(req: &RegionPlanRequest, output_aliases: &[OutputAlias], name: &str) -> Option<PlanResult> {
+    (req.has_inplace_accumulator && output_aliases.is_empty()).then(|| {
+        PlanResult::declined(format!("in-place state aliasing unsupported for {name} with current launch plan"))
+    })
 }
 
 pub(crate) fn plan_stage4_recurrence_composite_detailed(
@@ -1692,6 +1846,11 @@ pub(crate) fn plan_stage4_recurrence_composite_detailed(
             Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
         };
         walked_whole(&plan, planned.walk.formal_abi.arg_specs.len(), req.operands.len())?;
+        // Its two launches write fresh gradients, no operand aliased: an in-place request declined as any other
+        // kernel's without the alias it asks for (`inplace_declined`).
+        if let Some(declined) = inplace_declined(req, &[], plan.composite_name()) {
+            return Ok(declined);
+        }
         let bindings = plan.conv_backward_bindings(req.operands.len(), planned.scratch);
         let launch_plans: Vec<Stage4LaunchPlan<'_>> = [&planned.walk, &planned.sums]
             .into_iter()
@@ -1737,11 +1896,8 @@ pub(crate) fn plan_stage4_recurrence_composite_detailed(
             });
         }
     }
-    if req.has_inplace_accumulator && output_aliases.is_empty() {
-        return Ok(PlanResult::declined(format!(
-            "in-place state aliasing unsupported for {} with current launch plan",
-            plan.composite_name()
-        )));
+    if let Some(declined) = inplace_declined(req, &output_aliases, plan.composite_name()) {
+        return Ok(declined);
     }
     let backend_config = plan.encode()?;
     finalize_stage4_plan_abi(
@@ -2107,6 +2263,10 @@ mod tests {
         let PlanOutcome::Accepted(c_bwd_plan) = plan_region(&c_bwd_req).unwrap() else {
             panic!("expected depthwise_conv1d_bwd accepted");
         };
+        // Its launches alias no operand: an in-place request is declined, as every recurrence kernel's.
+        let mut c_bwd_inplace = c_bwd_req.clone();
+        c_bwd_inplace.has_inplace_accumulator = true;
+        assert!(matches!(plan_region(&c_bwd_inplace).unwrap(), PlanOutcome::Declined(_)));
         assert_eq!(c_bwd_plan.scratch_buffers.len(), 1);
         let c_bwd_launches = compile_planned_launches(&c_bwd_req, &c_bwd_plan);
         assert_eq!(c_bwd_launches.len(), 2);
@@ -2601,5 +2761,56 @@ mod tests {
         assert_eq!(legacy_bytes.len() + 1, act_plan.backend_config.len());
         let decoded_legacy = Stage4RecurrencePlan::decode(&legacy_bytes).unwrap();
         assert!(!decoded_legacy.has_active);
+    }
+
+    /// The delta rule's chunked forward and its WY form's backward, each planned at a gated delta net's shape (two
+    /// heads of 128-wide keys and values over 100 tokens, a chunk and a tail of 36, a head's decay), its plan
+    /// round-tripped and compiled to its own kernel; the states launch's entering and final states each where
+    /// stated.
+    #[test]
+    fn the_delta_rules_chunked_forward_and_wy_backward_plan_and_compile() {
+        let b300 = b300_target(232_448);
+        let (bh, t, d) = (2u64, 100u64, 128u64);
+        let nc = t.div_ceil(64);
+        let request = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, states: bool| RegionPlanRequest {
+            composite_name: name.into(),
+            composite_version: 1,
+            target: b300,
+            operands,
+            results,
+            attrs: [
+                Some(("decay".into(), AttrValue::Str("per_head".into()))),
+                states.then(|| ("has_state_in".into(), AttrValue::Bool(true))),
+                states.then(|| ("has_state_out".into(), AttrValue::Bool(true))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            has_inplace_accumulator: false,
+        };
+        let tokens = |width: u64| tensor(Dtype::Bf16, &[bh, t, width]);
+        let gates = || tensor(Dtype::F32, &[bh, t]);
+        let state = || tensor(Dtype::F32, &[bh, d, d]);
+        let cases = [
+            (request(COMPOSITE_RECURRENCE_CHUNK_WU, vec![tokens(d), tokens(d), gates(), gates()],
+                     vec![tokens(d), tokens(d), tokens(64)], false), "rime_rec_cfwd_wu_"),
+            (request(COMPOSITE_RECURRENCE_CHUNK_H, vec![tokens(d), tokens(d), tokens(d), gates(), state()],
+                     vec![tensor(Dtype::F32, &[bh, nc, d, d]), tokens(d), state()], true), "rime_rec_cfwd_h_"),
+            (request(COMPOSITE_RECURRENCE_CHUNK_O,
+                     vec![tokens(d), tokens(d), tokens(d), tensor(Dtype::F32, &[bh, nc, d, d]), gates()],
+                     vec![tokens(d)], false), "rime_rec_cfwd_o_"),
+            (request(COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+                     vec![tokens(d), tokens(d), gates(), gates(), tokens(64), tokens(d), tokens(d)],
+                     vec![tokens(d), tokens(d), gates(), gates()], false), "rime_rec_cwu_bwd_"),
+        ];
+        for (req, symbol) in cases {
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("{} must be accepted", req.composite_name);
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            let compiled = compile_planned(&req, &plan);
+            assert!(compiled.entry_symbol.starts_with(symbol), "{}", compiled.entry_symbol);
+        }
     }
 }
