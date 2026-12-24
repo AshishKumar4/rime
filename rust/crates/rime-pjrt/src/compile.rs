@@ -107,9 +107,10 @@ pub enum Action {
     /// The one tensor it writes becomes all zeros.
     Zero,
     /// Each tensor it writes is what the device gets of the one it reads at that place, all of them as rows of elements:
-    /// parts of or for other devices lie one after the other. Beside it, what the elements of each pair are: a tensor may
-    /// be in the memory of another, of which it has the bytes and not the type.
-    Exchange(Exchange, Vec<Element>),
+    /// parts of or for other devices lie one after the other; or, of a ragged all-to-all, the rows of the first land in
+    /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
+    /// memory of another, of which it has the bytes and not the type or the dimensions.
+    Exchange(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
@@ -445,7 +446,7 @@ impl Placer<'_> {
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
-                let elements = reads.iter().map(|value| self.program.values[*value].element).collect();
+                let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
                 // It takes no tensor twice, and none that the caller gives.
                 for nth in 0..from.len() {
                     if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
@@ -455,7 +456,7 @@ impl Placer<'_> {
                         from[nth] = own;
                     }
                 }
-                Action::Exchange(what, elements)
+                Action::Exchange(what, shapes)
             }
             Doing::Loop { turns, body } => {
                 return self.turns(turns, body, &to, steps);

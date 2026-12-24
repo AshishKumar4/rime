@@ -14,7 +14,7 @@ use rime_pjrt::client::{Event, Held, Loaded, Memory, Run};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
-use rime_pjrt::program::Binary;
+use rime_pjrt::program::{Binary, Shape};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
@@ -435,12 +435,14 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
-                Action::Exchange(what, elements) if what.kind == Kind::RaggedAllToAll => {
-                    self.ragged(step, what, operation, elements, values)?;
+                Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {
+                    self.ragged(step, what, operation, shapes, values)?;
                 }
-                Action::Exchange(what, elements) => {
-                    let pairs = elements.iter().zip(operation.reads.iter().zip(&operation.writes));
-                    let pairs = pairs.filter_map(|(of, (from, to))| Some((*of, [(*from, values[*from]?), (*to, values[*to]?)])));
+                Action::Exchange(what, shapes) => {
+                    let pairs = shapes.iter().zip(operation.reads.iter().zip(&operation.writes));
+                    let pairs = pairs.filter_map(|(of, (from, to))| {
+                        Some((of.element, [(*from, values[*from]?), (*to, values[*to]?)]))
+                    });
                     let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
@@ -496,14 +498,14 @@ impl Writer<'_> {
     }
 
     /// Adds a ragged all-to-all of `operation`'s rows into its result: its operands are the rows, the output where none
-    /// land, and the updates' offsets, sizes and landings, then the sizes this device receives, of the `elements` each
-    /// is of.
+    /// land, and the updates' offsets, sizes and landings, then the sizes this device receives, each of the shape
+    /// `shapes` says, as the program has it: the tensor it is in memory may be of other dimensions and type.
     fn ragged(
         &self,
         step: &mut Step,
         what: &Exchange,
         operation: &Operation,
-        elements: &[Element],
+        shapes: &[Shape],
         values: &[Option<Value>],
     ) -> Result<(), RuntimeError> {
         // The sizes each device receives are its senders' to say, which the kernel reads where they write.
@@ -518,13 +520,13 @@ impl Writer<'_> {
         let Some(rows) = values[operand] else {
             return step.copy(output, result);
         };
-        let shape = &self.tensors[operand].shape;
-        let row_bytes = shape.dims[1..].iter().product::<u64>() * shape.element.bytes() as u64;
-        let offsets = |tensor: usize, element: Element| -> Result<Value, RuntimeError> {
+        let rows_of = &shapes[0];
+        let row_bytes = rows_of.dims[1..].iter().product::<u64>() * rows_of.element.bytes() as u64;
+        let offsets = |tensor: usize, shape: &Shape| -> Result<Value, RuntimeError> {
             let given = values[tensor].ok_or_else(|| RuntimeError::Collective("a ragged all-to-all of no updates".into()))?;
-            step.view(given, dtype(element)?, &[self.tensors[tensor].shape.dims[0]])
+            step.view(given, dtype(shape.element)?, &[shape.dims.iter().product()])
         };
-        let offsets = [offsets(starts, elements[2])?, offsets(sizes, elements[3])?, offsets(lands, elements[4])?];
+        let offsets = [offsets(starts, &shapes[2])?, offsets(sizes, &shapes[3])?, offsets(lands, &shapes[4])?];
         let among = self.joined.get(what.group(self.own));
         step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, result, row_bytes })
     }

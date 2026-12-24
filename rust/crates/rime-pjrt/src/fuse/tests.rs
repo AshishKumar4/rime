@@ -166,17 +166,17 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
-            Action::Exchange(what, elements) => {
+            Action::Exchange(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
                 if what.kind == Kind::RaggedAllToAll {
-                    let of: Vec<&Shape> = reads.iter().map(|tensor| &compiled.tensors[*tensor].shape).collect();
+                    let of: Vec<&Shape> = shapes.iter().collect();
                     let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
                     memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins)?;
                     continue;
                 }
-                for ((element, mine), to) in elements.iter().zip(&ins).zip(writes) {
-                    memory[*to] = exchange(what, *element, mine, memory[*to].len(), peer)?;
+                for ((shape, mine), to) in shapes.iter().zip(&ins).zip(writes) {
+                    memory[*to] = exchange(what, shape.element, mine, memory[*to].len(), peer)?;
                 }
             }
             Action::Launch(kernel) => {

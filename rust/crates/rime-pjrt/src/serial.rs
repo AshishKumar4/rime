@@ -354,7 +354,7 @@ variants!(Action {
     1 => Launch(kernel),
     2 => Copy,
     3 => Zero,
-    4 => Exchange(exchange, elements),
+    4 => Exchange(exchange, shapes),
     5 => Loop { until, own, steps },
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag) });
