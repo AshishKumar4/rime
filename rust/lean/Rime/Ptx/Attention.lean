@@ -743,11 +743,16 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
       (if deltaOfOutput true req.makes then min p.block_kv.val p.block_q.val ≤ p.tmem_columns.val
        else prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads req.makes.query_grads ≤ p.tmem_columns.val)))
 
-/-- Where the values come from (`values_fit_keys`) is decided without failing. -/
+/-- Values that fit where they come from (`values_fit_keys`): in the keys, no wider than them. -/
 private theorem values_fit_keys_spec (values_in_key : Bool) (head_dim value_dim : Std.U32) :
-    codegen.attention.plan.values_fit_keys values_in_key head_dim value_dim ⦃ _ => True ⦄ := by
+    codegen.attention.plan.values_fit_keys values_in_key head_dim value_dim ⦃ b =>
+      b = true → values_in_key = true → value_dim.val ≤ head_dim.val ⦄ := by
   unfold codegen.attention.plan.values_fit_keys
-  cases values_in_key <;> simp [WP.spec_ok]
+  cases values_in_key
+  · simp [WP.spec_ok]
+  · simp only [↓reduceIte, WP.spec_ok, decide_eq_true_eq]
+    intro h _
+    scalar_tac
 
 @[step]
 private theorem check_attention_request_spec
@@ -763,7 +768,8 @@ private theorem check_attention_request_spec
         gqa.val = req.num_q_heads.val / req.num_kv_heads.val ∧
         gqa.val ≥ 1 ∧ req.num_q_heads.val % req.num_kv_heads.val = 0 ∧
         (req.uses_pdl = true → facts.supports_pdl = true) ∧
-        req.seq_kv.val > 0 ∧ req.batch.val > 0 ⦄ := by
+        req.seq_kv.val > 0 ∧ req.batch.val > 0 ∧
+        (req.values_in_key = true → req.value_dim.val ≤ req.head_dim.val) ⦄ := by
   unfold codegen.attention.plan.check_attention_request
   by_cases hb : req.batch = 0#u32
   · simp only [hb, ↓reduceIte, WP.spec_ok]
@@ -785,7 +791,7 @@ private theorem check_attention_request_spec
             have hvd_pos : req.value_dim.val > 0 := by scalar_tac
             -- Values in the keys are their leading columns (`values_fit_keys`).
             apply WP.spec_bind (values_fit_keys_spec req.values_in_key req.head_dim req.value_dim)
-            intro fits _
+            intro fits hfits
             cases fits
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
             · simp only [↓reduceIte]
@@ -818,7 +824,7 @@ private theorem check_attention_request_spec
                       rw [attn_pdl_ite_eq req.uses_pdl facts.supports_pdl _ _ hfail]
                       simp only [WP.spec_ok]
                       exact ⟨hsq_pos, hhd_pos, hvd_pos, by omega, hq_le, hgqa_eq, hgqa_ge1,
-                        hgqa_mod, (attn_pdl_imp_true hfail).mpr trivial, by scalar_tac, by scalar_tac⟩
+                        hgqa_mod, (attn_pdl_imp_true hfail).mpr trivial, by scalar_tac, by scalar_tac, hfits rfl⟩
                     · simp only [↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte, WP.spec_ok]
 
@@ -4696,15 +4702,16 @@ private theorem planned_on_request {req t : codegen.attention.plan.AttentionPlan
 private theorem planned_spec {req t : codegen.attention.plan.AttentionPlanRequest}
     {facts : codegen.legalize.NvidiaTargetFacts}
     {m : Result (core.result.Result codegen.attention.plan.AttentionLaunchPlan codegen.attention.plan.AttentionPlanError)}
-    (hp : PlannedOn req t)
+    (hp : PlannedOn req t) (hfit : req.values_in_key = true → req.value_dim.val ≤ req.head_dim.val)
     (h : m ⦃ r => match r with | .Err _ => True | .Ok p => AttentionPlanOk p t facts ⦄) :
     m ⦃ r => match r with
       | .Err _ => True
-      | .Ok p => ∃ planned, PlannedOn req planned ∧ AttentionPlanOk p planned facts ⦄ :=
+      | .Ok p => (req.values_in_key = true → req.value_dim.val ≤ req.head_dim.val) ∧
+          ∃ planned, PlannedOn req planned ∧ AttentionPlanOk p planned facts ⦄ :=
   WP.spec_mono h (fun r hr => by
     cases r with
     | Err _ => trivial
-    | Ok p => exact ⟨t, hp, hr⟩)
+    | Ok p => exact ⟨hfit, t, hp, hr⟩)
 
 /-- A tile's columns of a head (`checked_tile_cols`) are at least the head's. -/
 @[step]
@@ -4786,20 +4793,21 @@ theorem derive_attention_plan_sound
     codegen.attention.plan.derive_attention_plan req facts ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => ∃ planned, PlannedOn req planned ∧ AttentionPlanOk p planned facts ⦄ := by
+      | .Ok p => (req.values_in_key = true → req.value_dim.val ≤ req.head_dim.val) ∧
+          ∃ planned, PlannedOn req planned ∧ AttentionPlanOk p planned facts ⦄ := by
   unfold codegen.attention.plan.derive_attention_plan
   step as ⟨rc, hrc⟩
   cases rc with
   | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
   | Ok gqa =>
     simp only [attn_try_branch_ok, bind_ok]
-    obtain ⟨hsq_pos, hhd_pos, hvd_pos, hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hpdl_ok, hskv_pos, _⟩ := hrc
+    obtain ⟨hsq_pos, hhd_pos, hvd_pos, hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hpdl_ok, hskv_pos, _, hfit⟩ := hrc
     step as ⟨tiled, htiled⟩
     step as ⟨on_forward⟩
     -- The vector decode and QSA plan the call's own request.
-    have hdecode := fun hk => planned_spec (Or.inl rfl)
+    have hdecode := fun hk => planned_spec (Or.inl rfl) hfit
       (plan_attention_decode_spec req facts gqa hk hsq_pos hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok)
-    have hqsa := fun hk => planned_spec (Or.inl rfl)
+    have hqsa := fun hk => planned_spec (Or.inl rfl) hfit
       (plan_attention_qsa_spec req facts gqa hk hhd_pos hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok)
     cases tiled with
     | Err _ =>
@@ -4833,9 +4841,9 @@ theorem derive_attention_plan_sound
       have hgqa_eq_t : gqa.val = t.num_q_heads.val / t.num_kv_heads.val := by rw [hnq, hnkv]; exact hgqa_eq
       have hgqa_mod_t : t.num_q_heads.val % t.num_kv_heads.val = 0 := by rw [hnq, hnkv]; exact hgqa_mod
       have hpdl_t : t.uses_pdl = true → facts.supports_pdl = true := by rw [hpdl]; exact hpdl_ok
-      have hprefill := fun hk' => planned_spec htiled
+      have hprefill := fun hk' => planned_spec htiled hfit
         (plan_attention_prefill_spec t facts gqa hk' hhd_t hvd_t hq_lo_t hq_hi_t hgqa_eq_t hgqa_ge1 hgqa_mod_t hpdl_t)
-      have hforward := fun hk' => planned_spec htiled
+      have hforward := fun hk' => planned_spec htiled hfit
         (plan_decode_forward_spec t facts gqa hk' hsq_t hskv_t hhd_t hvd_t hq_lo_t hq_hi_t hgqa_eq_t hgqa_ge1 hgqa_mod_t hpdl_t)
       cases hkind : req.kind
       · simp only [attn_try_branch_ok, bind_ok]
@@ -4860,7 +4868,7 @@ theorem derive_attention_plan_sound
           | Ok parts =>
             simp only [attn_try_branch_ok, bind_ok]
             unfold AttentionPlanOk at hr1
-            exact planned_spec (Or.inl rfl) (plan_decode_merge_spec req facts gqa parts.kv_splits hkind hsq_pos hhd_pos
+            exact planned_spec (Or.inl rfl) hfit (plan_decode_merge_spec req facts gqa parts.kv_splits hkind hsq_pos hhd_pos
               hvd_pos hq_lo hq_hi hgqa_eq hgqa_ge1 hgqa_mod hpdl_ok hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
               hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
               (fun hpos => (hr1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (Or.inl rfl)
