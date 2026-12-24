@@ -24,9 +24,13 @@
 //! - Every variant passes `legalize_nvidia_request` with derived SMEM, TMEM, and thread budgets.
 
 pub mod chunk_bwd;
+pub mod chunk_fwd;
 pub mod conv1d;
+pub mod gates;
+mod lanes;
 pub mod plan;
 pub mod step;
+pub mod walk;
 
 pub use chunk_bwd::{
     ChunkRecurrenceBwdSpec, emit_recurrence_chunk_bwd_dq_dh_ptx,
@@ -5917,7 +5921,7 @@ mod tests {
             has_own: false,
             gate_activation: crate::codegen::rows::plan::GateActivation::Silu,
             norm_rounded: false,
-            gates: crate::codegen::recurrence::step::StepGates::Given,
+            gates: crate::codegen::recurrence::gates::StepGates::Given,
         };
         assert_planned_matches_emitted(
             "step_staged",
