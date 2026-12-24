@@ -15,11 +15,11 @@ use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program
 /// A tensor's elements in row-major order.
 pub(crate) type Bytes = Rc<Vec<u8>>;
 
-/// `count` zero bytes, if there is memory for them.
+/// `count` zero bytes of the host's memory, if it has them: none of a device's, so not exhausted as that is.
 pub(crate) fn zeroed(count: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     let reserved = bytes.try_reserve_exact(count);
-    reserved.map_err(|_| Error::exhausted(format!("no memory for a tensor of {count} bytes")))?;
+    reserved.map_err(|_| Error::unavailable(format!("the host has no memory for a tensor of {count} bytes")))?;
     bytes.resize(count, 0);
     Ok(bytes)
 }
