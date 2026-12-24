@@ -2287,14 +2287,14 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, SmemAccumMode::Add, "WB_TX");
     body.push("bar.sync 0;".into());
     if by_key {
-        emit_each_element(&mut body, c, c, "GK", |body| {
+        emit_each_element(&mut body, c, c, "GM", |body| {
             body.push("mov.f32 %f_sum, 0f00000000;".into());
             body.push("setp.ge.u32 %p_oob_s, %r_lc, %r_lr;".into());
-            body.push("@%p_oob_s bra L_GK_ST;".into());
+            body.push("@%p_oob_s bra L_GM_ST;".into());
             body.push("mov.u32 %r_d, 0;".into());
-            body.push("L_GK_D:".into());
+            body.push("L_GM_D:".into());
             body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
-            body.push("@%p_ddone bra L_GK_ST;".into());
+            body.push("@%p_ddone bra L_GM_ST;".into());
             tile_key(body, rows_addr, "%r_lr", "%r_d", "%f_qv");
             tile_key(body, "%r_k_addr", "%r_lc", "%r_d", "%f_kv");
             key_exponent(body, "%r_lr", "%r_d", "%f_gi");
@@ -2304,8 +2304,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("mul.f32 %f_tmp, %f_qv, %f_kv;".into());
             body.push("fma.rn.f32 %f_sum, %f_tmp, %f_dg, %f_sum;".into());
             body.push("add.u32 %r_d, %r_d, 1;".into());
-            body.push("bra L_GK_D;".into());
-            body.push("L_GK_ST:".into());
+            body.push("bra L_GM_D;".into());
+            body.push("L_GM_ST:".into());
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
             body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
