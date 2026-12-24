@@ -1907,6 +1907,7 @@ fn pick_prefill_kv(
                     stages,
                     req.keeps_probabilities,
                     req.staged_key_bytes,
+                    req.values_in_key,
                     req.makes,
                 )?;
                 return Ok((64, res));
