@@ -794,6 +794,9 @@ pub fn verify_protocol_trace(
 /// Certifies deadlock-freedom, zero slot data races, zero 1-bit phase-wrap aliasing, zero
 /// visibility violations, and zero leaked TMEM columns directly over the production LTS.
 pub fn explore_ring_lts(cfg: RingLtsConfig, masked: &BTreeSet<u64>) -> Result<usize, String> {
+    if let Some(tile) = masked.last().filter(|tile| **tile >= cfg.total_tiles) {
+        return Err(format!("masked tile {tile} is past the {} tiles of the trace", cfg.total_tiles));
+    }
     let init = RingLtsState::initial(cfg).map_err(|e| format!("invalid LTS config: {e:?}"))?;
     let mut visited: BTreeSet<RingLtsState> = BTreeSet::new();
     let mut queue: VecDeque<RingLtsState> = VecDeque::new();
@@ -907,12 +910,12 @@ pub fn explore_ring_lts(cfg: RingLtsConfig, masked: &BTreeSet<u64>) -> Result<us
 impl RingLtsConfig {
     /// One producer's and one consumer's ring of `stages` slots over `total_tiles` tiles, synchronous, of one CTA, with
     /// no transaction bytes and no tensor memory: what the model checks below vary.
-    pub fn ring(stages: u8, total_tiles: u8) -> Self {
+    pub fn ring(stages: u8, total_tiles: u64) -> Self {
         Self {
             stages: stages.into(),
             consumers: 1,
             in_flight: 0,
-            total_tiles: total_tiles.into(),
+            total_tiles,
             tx_bytes_per_tile: 0,
             cluster_ctas: 1,
             multicast_mask: 0,
@@ -925,7 +928,7 @@ impl RingLtsConfig {
 
 /// Exhaustively verifies the `stages`-deep async `mbarrier` producer/consumer ring over
 /// `total_tiles` across ALL concurrent interleavings using the production Rule 4 LTS.
-pub fn model_check_ring_protocol(stages: u8, total_tiles: u8) -> Result<usize, String> {
+pub fn model_check_ring_protocol(stages: u8, total_tiles: u64) -> Result<usize, String> {
     explore_ring_lts(RingLtsConfig::ring(stages, total_tiles), &BTreeSet::new())
 }
 
@@ -945,17 +948,14 @@ pub fn model_check_2cta_tmem_protocol() -> Result<usize, String> {
 }
 
 /// Exhaustively verifies masked-participant barrier draining across ALL interleavings, the tiles `masked` of the
-/// `total_tiles` masked; a tile past them is none of the trace's.
-pub fn model_check_masked_participant_drain(stages: u8, total_tiles: u8, masked: &[u64]) -> Result<usize, String> {
-    if let Some(tile) = masked.iter().find(|tile| **tile >= u64::from(total_tiles)) {
-        return Err(format!("masked tile {tile} is past the {total_tiles} tiles of the trace"));
-    }
+/// `total_tiles` masked.
+pub fn model_check_masked_participant_drain(stages: u8, total_tiles: u64, masked: &[u64]) -> Result<usize, String> {
     explore_ring_lts(RingLtsConfig::ring(stages, total_tiles), &masked.iter().copied().collect())
 }
 
 /// Exhaustively verifies multi-consumer gradient-formed / remat barriers (1 remat producer +
 /// 2 concurrent gradient consumers `dV/dK` and `dQ`) via the production Rule 4 LTS.
-pub fn model_check_gradient_remat_barrier(stages: u8, total_tiles: u8) -> Result<usize, String> {
+pub fn model_check_gradient_remat_barrier(stages: u8, total_tiles: u64) -> Result<usize, String> {
     explore_ring_lts(RingLtsConfig { consumers: 2, ..RingLtsConfig::ring(stages, total_tiles) }, &BTreeSet::new())
 }
 
@@ -966,7 +966,7 @@ pub fn model_check_multi_consumer_inflight_ring(
     stages: u8,
     consumers: u8,
     in_flight: u8,
-    total_tiles: u8,
+    total_tiles: u64,
 ) -> Result<usize, String> {
     let cfg = RingLtsConfig {
         consumers: consumers.into(),
@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn exhaustive_ring_protocol_check_across_wraps() {
         for stages in 1..=4u8 {
-            let tiles = 2 * stages + 3;
+            let tiles = 2 * u64::from(stages) + 3;
             let states = model_check_ring_protocol(stages, tiles).unwrap();
             assert!(states > stages as usize);
         }
@@ -992,10 +992,10 @@ mod tests {
     #[test]
     fn exhaustive_multi_consumer_inflight_ring_wraps_and_drains() {
         for &(stages, consumers, in_flight, tiles) in &[
-            (2u8, 2u8, 0u8, 5u8),
-            (2u8, 2u8, 1u8, 5u8),
-            (3u8, 2u8, 1u8, 6u8),
-            (3u8, 2u8, 2u8, 6u8),
+            (2u8, 2u8, 0u8, 5u64),
+            (2u8, 2u8, 1u8, 5u64),
+            (3u8, 2u8, 1u8, 6u64),
+            (3u8, 2u8, 2u8, 6u64),
         ] {
             let states =
                 model_check_multi_consumer_inflight_ring(stages, consumers, in_flight, tiles)
@@ -1010,7 +1010,8 @@ mod tests {
         assert!(states >= 15);
     }
 
-    /// Every set of masked tiles of six drains, and a trace longer than eight tiles does too.
+    /// Every set of masked tiles of six drains. A tile past the 64th is masked as any other, which no fill is in flight
+    /// for, so its trace has fewer states than the same unmasked; a tile past the trace is refused.
     #[test]
     fn exhaustive_masked_participant_barrier_drain_all_masks() {
         for stages in [2u8, 3u8] {
@@ -1020,7 +1021,9 @@ mod tests {
                 assert!(states >= 7);
             }
         }
-        assert!(model_check_masked_participant_drain(2, 9, &[0]).unwrap() >= 10);
+        let unmasked = model_check_masked_participant_drain(2, 66, &[]).unwrap();
+        assert!(model_check_masked_participant_drain(2, 66, &[64]).unwrap() < unmasked);
+        assert!(model_check_masked_participant_drain(2, 66, &[66]).is_err());
     }
 
     #[test]
