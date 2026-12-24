@@ -1070,5 +1070,71 @@ mod tests {
         assert_eq!(cplan.replacements.len(), 1);
         assert!(cplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
         assert!(plan_replacement(target, &cplan.replacements[0]).is_some());
+
+        // Row 20026: `rime.mhc_collapsed_norm(backward=true)` + reshaped residual cotangent add
+        // fuses into one hooked `rime.mhc_collapsed_norm`, plans cleanly, and compiles to PTX.
+        let mut mg = Graph::default();
+        let (_, mst) = mg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 512])]);
+        let (_, mpre) = mg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32, 2])]);
+        let (_, mdy) = mg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, mmsq) = mg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [32])]);
+        let (_, mw) = mg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, mdres) = mg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        let (_, mbwd) = mg.push_node(
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![mst[0], mpre[0], mdy[0], mmsq[0], mw[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [32, 512]),
+                Shape::new(FusionDtype::F32, [32, 2]),
+                Shape::new(FusionDtype::F32, [32, 256]),
+            ],
+        );
+        let (_, mdst4) = mg.push_node(Op::Reshape, vec![mbwd[0]], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        let (_, msum) = mg.push_node(Op::Binary(BinaryOp::Add), vec![mdst4[0], mdres[0]], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        mg.outputs = vec![msum[0], mbwd[1], mbwd[2]];
+        let mplan = rewrite_graph_admitted(&mg, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(mplan.replacements.len(), 1);
+        let mrep = &mplan.replacements[0];
+        assert_eq!(mrep.composite_name, "rime.mhc_collapsed_norm");
+        assert!(mrep.attrs.iter().any(|(k, v)| k == "hook_outs" && v == &AttrVal::Str("parted".into())));
+        let m_plan_resp = plan_replacement(target, mrep).expect("hooked mhc_collapsed_norm must plan");
+        #[cfg(not(miri))]
+        {
+            let creq = CompileKernelRequest {
+                target,
+                backend_config: m_plan_resp.backend_config,
+                operands: mrep
+                    .operands
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                results: mrep
+                    .results
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = compile_kernel(&creq).expect("hooked mhc_collapsed_norm must emit PTX");
+            assert_eq!(compiled.launches.len(), 1);
+        }
     }
 }
