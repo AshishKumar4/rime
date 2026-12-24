@@ -1847,8 +1847,9 @@ fn emit_two_row_fragment_store_smem(
         body.push(format!("mad.lo.u32 %r_col_b, %r_wcol, {}, %r_col_b;", part * 2));
     }
     // A column group's offset is a thread's, past the atoms a static column splits: where the tile's rows take several,
-    // each column's atom comes of the column at run time, as the products' loads take it (`emit_mma_sync_gemm`).
-    let split_atoms = grid.cols > 1 && uses_tma && atom_bytes > 0 && atom_bytes < row_bytes;
+    // each column's atom comes of the column at run time (`TileLayout::emit_place`), as the products' loads take it.
+    let split_atoms = grid.cols > 1 && uses_tma && atom_bytes < row_bytes;
+    let layout = super::TileLayout { row_bytes, swizzle, atom_bytes, pitch: rows, atoms: true };
     for g in 0..s_groups {
         let byte_col = g * 16; // 8 BF16/F16 elems = 16 bytes
         let r0 = g * 4;
@@ -1859,19 +1860,7 @@ fn emit_two_row_fragment_store_smem(
             body.push(format!("{pack_op} %r_pack, {val_prefix}{hi}, {val_prefix}{lo};"));
             if split_atoms {
                 body.push(format!("add.u32 %r_fs_col, %r_col_b, {byte_col};"));
-                if atom_bytes.is_power_of_two() {
-                    body.extend([
-                        format!("shr.u32 %r_fs_atom, %r_fs_col, {};", atom_bytes.trailing_zeros()),
-                        format!("and.b32 %r_fs_col, %r_fs_col, {};", atom_bytes - 1),
-                    ]);
-                } else {
-                    body.extend([
-                        format!("div.u32 %r_fs_atom, %r_fs_col, {atom_bytes};"),
-                        format!("rem.u32 %r_fs_col, %r_fs_col, {atom_bytes};"),
-                    ]);
-                }
-                emit_smem_ld_addr(body, "%r_p_off", dst_base_reg, row_reg, "%r_fs_col", rows, row_bytes, atom_bytes, 0, uses_tma, swizzle, "%r_swz");
-                body.push(format!("mad.lo.u32 %r_p_off, %r_fs_atom, {}, %r_p_off;", rows * atom_bytes));
+                layout.emit_place(body, ("%r_p_off", dst_base_reg), (row_reg, "%r_fs_col", "%r_fs_atom"));
             } else {
                 emit_smem_ld_addr(
                     body,
@@ -2104,8 +2093,10 @@ fn emit_two_row_bwd_p_and_ds_stage(
         for slot in ["0", "1"] {
             surface::emit_lane_sum(body, &format!("%f_dsum{slot}"), &[1, 2]);
         }
-        // `P`'s tile, which a delta call stores none of, holds the column groups' parts.
-        let lead = emit_ordered_rows(body, spec, grid, "%r_p_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
+        // The tile's slot of queries, which the products are done with, holds the column groups' parts: a delta call has no
+        // tile of `P` or `dS` (`plan::compute_prefill_smem_for_cfg`, of `query_grads`), and the ring refills the slot only
+        // once the step ends.
+        let lead = emit_ordered_rows(body, spec, grid, "%r_q_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
         for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
             let sum = format!("%f_dsum{slot}");
             body.extend([
@@ -2913,38 +2904,9 @@ fn emit_mma_sync_gemm(
             body.push(format!("add.u32 %r_row_ld, %r_lm_b_row, {k_elem_off};"));
             body.push("shl.b32 %r_col_ld, %r_wrow, 5;".into()); // warp row * 16 elems * 2B
             body.push("add.u32 %r_col_ld, %r_col_ld, %r_lm_col8_b;".into());
-            let split_atoms = uses_tma && a_atom_bytes > 0 && a_atom_bytes < a_row_bytes;
-            if split_atoms {
-                if a_atom_bytes.is_power_of_two() {
-                    let sh = a_atom_bytes.trailing_zeros();
-                    let mask = a_atom_bytes - 1;
-                    body.push(format!("shr.u32 %r_atom, %r_col_ld, {sh};"));
-                    body.push(format!("and.b32 %r_col_ld, %r_col_ld, {mask};"));
-                } else {
-                    body.push(format!("div.u32 %r_atom, %r_col_ld, {a_atom_bytes};"));
-                    body.push(format!("rem.u32 %r_col_ld, %r_col_ld, {a_atom_bytes};"));
-                }
-            }
-            emit_smem_ld_addr(
-                body,
-                "%r_ld_a",
-                a_base_reg,
-                "%r_row_ld",
-                "%r_col_ld",
-                a_tile_rows,
-                a_row_bytes,
-                a_atom_bytes,
-                0,
-                uses_tma,
-                a_swizzle,
-                "%r_swz",
-            );
-            if split_atoms {
-                body.push(format!(
-                    "mad.lo.u32 %r_ld_a, %r_atom, {}, %r_ld_a;",
-                    a_tile_rows * a_atom_bytes
-                ));
-            }
+            // The column's atom comes of it at run time (`TileLayout::emit_place`), where TMA lands the tile's rows in atoms.
+            let layout = super::TileLayout { row_bytes: a_row_bytes, swizzle: a_swizzle, atom_bytes: a_atom_bytes, pitch: a_tile_rows, atoms: uses_tma };
+            layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
         } else {
             // K-major A[m_rows, k_dim]
             emit_smem_ld_addr(
@@ -3891,7 +3853,8 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, g
 
 /// Leaves a deterministic call's sums of its thread's two rows (`sums`, a warp's part of the keys' in the lane that leads
 /// the row, `lead`) in column group 0's leads, the column groups' parts added in their order through `scratch` (a word a
-/// row of each column group, which `2 * cols <= block_kv` keeps within a tile of `P` or `dS`), and gives the predicate
+/// row of each column group, which `2 * cols <= block_kv` keeps within a tile of `P` or `dS`, and `2 * cols <= 16 <= head`
+/// within a slot of queries), and gives the predicate
 /// of the lanes that then add them: the other axis of `emit_ordered_columns`. A call that is not deterministic, or of one
 /// column group, adds each warp's part as it is, from `lead`.
 fn emit_ordered_rows<'a>(

@@ -3524,6 +3524,15 @@ fn codegen_emit_recurrence_step_pool_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+/// A chunked launch's key heads as Python names them: None, the value heads'; a count of none is no heads.
+fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
+    match key_heads {
+        None => Ok(num_heads),
+        Some(0) => Err(val_err("key_heads names no heads: pass None for the value heads' own")),
+        Some(heads) => Ok(heads),
+    }
+}
+
 /// Emits chunked GDN/KDA/SSD backward kernel (`stage="dq_dh"` reverse-chunk state adjoint carry,
 /// or `stage="wy_key"` parallel per-chunk `vq=128` held-sum + WY/key backward) over the layer's
 /// `[batch, seq_len, heads, dim]` operands, `num_heads` the values' and `key_heads` the keys' (each read by
@@ -3577,7 +3586,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     let spec = ChunkRecurrenceBwdSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
-        requested_key_heads: key_heads.unwrap_or(num_heads),
+        requested_key_heads: key_heads_of(key_heads, num_heads)?,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3667,7 +3676,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     let spec = ChunkRecurrenceBwdSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
-        requested_key_heads: key_heads.unwrap_or(num_heads),
+        requested_key_heads: key_heads_of(key_heads, num_heads)?,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),

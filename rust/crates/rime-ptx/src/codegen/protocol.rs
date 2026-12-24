@@ -1955,6 +1955,7 @@ mod tests {
                 requested_splits: splits,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                values_in_key: false,
                 makes: GRADIENTS_MADE,
             };
             let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
