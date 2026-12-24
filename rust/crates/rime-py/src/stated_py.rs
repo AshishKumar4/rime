@@ -276,8 +276,8 @@ impl<'py> Walk<'py> {
     fn new(py: Python<'py>, spec: &StatedWalk) -> PyResult<Self> {
         let mut known = HashMap::new();
         for pair in spec.known.bind(py).call_method0("items")?.try_iter()? {
-            let (key, value): (usize, Bound<'py, PyAny>) = pair?.extract()?;
-            known.insert(key, value);
+            let (key, value) = unpacked(&pair?)?;
+            known.insert(key.extract::<usize>()?, value);
         }
         let modules = py.import("sys")?.getattr("modules")?;
         let numpy = match modules.downcast::<PyDict>()?.get_item("numpy")? {
@@ -817,8 +817,11 @@ fn unpacked<'py>(pair: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Bound
         (Some(_), Some(_), Some(_)) => Err(PyValueError::new_err(
             "too many values to unpack (expected 2)",
         )),
-        (_, None, _) | (None, _, _) => Err(PyValueError::new_err(
-            "not enough values to unpack (expected 2)",
+        (Some(_), None, _) => Err(PyValueError::new_err(
+            "not enough values to unpack (expected 2, got 1)",
+        )),
+        (None, _, _) => Err(PyValueError::new_err(
+            "not enough values to unpack (expected 2, got 0)",
         )),
     }
 }

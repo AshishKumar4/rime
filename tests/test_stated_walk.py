@@ -174,8 +174,10 @@ def test_a_mapping_s_entries_are_any_pairs_its_items_give():
             return self.rows
 
     assert digest(Rows([["a", 1], ["b", 2]])) == digest(Rows([("a", 1), ("b", 2)]))
-    with pytest.raises(ValueError, match="not enough values to unpack"):
+    with pytest.raises(ValueError, match=r"not enough values to unpack \(expected 2, got 1\)"):
         digest(Rows([["a"]]))
+    held = Opaque()
+    assert digest([held], known=Rows([[id(held), "the step"]])) == digest([held], known={id(held): "the step"})
     with pytest.raises(Refused, match=r"^v\[\('t', 1\)\]\[0\]: no form"):
         digest({("t", 1): [object()]})
 
