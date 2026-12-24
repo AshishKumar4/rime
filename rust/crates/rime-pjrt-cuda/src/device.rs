@@ -825,77 +825,82 @@ mod tests {
         });
     }
 
-    /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows
-    /// land in the output of the device each is for, where the update says. The stand-in computes no kernels, which
-    /// write the rows; nvgpu-lean's devices do.
-    #[test]
-    #[ignore = "it needs four devices that run kernels, as nvgpu-lean's do"]
-    fn four_devices_land_ragged_rows_where_they_say() {
-        const EACH: usize = 2;
-        let (rows, landing, updates) = (4_usize, 16_usize, 4 * EACH);
-        let (part, out, index) = ("tensor<4x2xi32>", "tensor<16x2xi32>", "tensor<8xi32>");
-        let (all_rows, all_out, all_index) = ("tensor<16x2xi32>", "tensor<64x2xi32>", "tensor<32xi32>");
-        let split = |rank: usize| if rank == 2 { "<@mesh, [{\"d\"}, {}]>" } else { "<@mesh, [{\"d\"}]>" };
-        let given = [2, 2, 1, 1, 1, 1].map(split).join(", ");
-        let program = format!(
-            "\"builtin.module\"() ({{
-               \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
-               \"func.func\"() <{{sym_name = \"main\", function_type = ({all_rows}, {all_out}, {all_index}, {all_index}, \
-                 {all_index}, {all_index}) -> ({all_out})}}> ({{
-                 ^bb0(%r: {all_rows}, %o: {all_out}, %a: {all_index}, %b: {all_index}, %c: {all_index}, %d: {all_index}):
-                 %y = \"sdy.manual_computation\"(%r, %o, %a, %b, %c, %d) <{{
-                   in_shardings = #sdy.sharding_per_value<[{given}]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
-                   out_shardings = #sdy.sharding_per_value<[{landed}]>}}> ({{
-                   ^bb0(%rp: {part}, %op: {out}, %ap: {index}, %bp: {index}, %cp: {index}, %dp: {index}):
-                   %z = \"stablehlo.custom_call\"(%rp, %op, %ap, %bp, %cp, %dp) <{{api_version = 4 : i32,
-                     backend_config = {{channel_id = 1 : i64, replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}},
-                     call_target_name = \"ragged_all_to_all\"}}> : ({part}, {out}, {index}, {index}, {index}, {index}) -> {out}
-                   \"sdy.return\"(%z) : ({out}) -> ()
-                 }}) : ({all_rows}, {all_out}, {all_index}, {all_index}, {all_index}, {all_index}) -> {all_out}
-                 \"func.return\"(%y) : ({all_out}) -> ()
-               }}) : () -> ()
-             }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()",
-            landed = split(2),
-        );
-        let client = Client::new(Box::new(Cuda::open().expect("devices")));
-        let options = [0x1a, 7, 0x28, 4, 0x60, 1, 0x90, 1, 1];
-        let program = client.compile(program.as_bytes(), &options).expect("a program");
-        let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
-        let size = |d: usize, i: usize| ((d + i) % 3) as i32;
-        let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
-        let received = |d: usize, i: usize| size(i / EACH, d * EACH + i % EACH);
-        let row = |d: usize, r: usize| [(100 * d + 10 * r) as i32, (100 * d + 10 * r + 1) as i32];
-        let words = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
-        let buffer = |device: usize, dims: &[u64], numbers: &[i32]| {
-            let shape = Shape { element: Element::S32, dims: dims.to_vec() };
-            client.buffer(device as i64, shape, &words(numbers)).expect("a buffer")
-        };
-        let indices = |device: usize, of: &dyn Fn(usize, usize) -> i32| {
-            buffer(device, &[updates as u64], &(0..updates).map(|i| of(device, i)).collect::<Vec<i32>>())
-        };
-        let mut given: Vec<Buffer> = Vec::new();
-        for device in 0..4 {
-            given.push(buffer(device, &[rows as u64, 2], &(0..rows).flat_map(|r| row(device, r)).collect::<Vec<i32>>()));
-            given.push(buffer(device, &[landing as u64, 2], &vec![-1; landing * 2]));
-            for of in [&start as &dyn Fn(usize, usize) -> i32, &size, &land, &received] {
-                given.push(indices(device, of));
-            }
-        }
-        let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
-        for (to, (results, end)) in ended.into_iter().enumerate() {
-            end.wait().expect("results");
-            let mut want = vec![-1; landing * 2];
-            for from in 0..4 {
-                for i in to * EACH..(to + 1) * EACH {
-                    for r in 0..size(from, i) as usize {
-                        let at = (land(from, i) as usize + r) * 2;
-                        want[at..at + 2].copy_from_slice(&row(from, start(from, i) as usize + r));
-                    }
+    /// Programs whose kernels must run, as nvgpu-lean's devices run them and the stand-in for CUDA does not.
+    mod kernels {
+        use super::*;
+
+        /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows
+        /// land in the output of the device each is for, where the update says. The stand-in computes no kernels, which
+        /// write the rows; nvgpu-lean's devices do.
+        #[test]
+        #[ignore = "it needs four devices that run kernels, as nvgpu-lean's do"]
+        fn four_devices_land_ragged_rows_where_they_say() {
+            const EACH: usize = 2;
+            let (rows, landing, updates) = (4_usize, 16_usize, 4 * EACH);
+            let (part, out, index) = ("tensor<4x2xi32>", "tensor<16x2xi32>", "tensor<8xi32>");
+            let (all_rows, all_out, all_index) = ("tensor<16x2xi32>", "tensor<64x2xi32>", "tensor<32xi32>");
+            let split = |rank: usize| if rank == 2 { "<@mesh, [{\"d\"}, {}]>" } else { "<@mesh, [{\"d\"}]>" };
+            let given = [2, 2, 1, 1, 1, 1].map(split).join(", ");
+            let program = format!(
+                "\"builtin.module\"() ({{
+                   \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
+                   \"func.func\"() <{{sym_name = \"main\", function_type = ({all_rows}, {all_out}, {all_index}, {all_index}, \
+                     {all_index}, {all_index}) -> ({all_out})}}> ({{
+                     ^bb0(%r: {all_rows}, %o: {all_out}, %a: {all_index}, %b: {all_index}, %c: {all_index}, %d: {all_index}):
+                     %y = \"sdy.manual_computation\"(%r, %o, %a, %b, %c, %d) <{{
+                       in_shardings = #sdy.sharding_per_value<[{given}]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
+                       out_shardings = #sdy.sharding_per_value<[{landed}]>}}> ({{
+                       ^bb0(%rp: {part}, %op: {out}, %ap: {index}, %bp: {index}, %cp: {index}, %dp: {index}):
+                       %z = \"stablehlo.custom_call\"(%rp, %op, %ap, %bp, %cp, %dp) <{{api_version = 4 : i32,
+                         backend_config = {{channel_id = 1 : i64, replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}},
+                         call_target_name = \"ragged_all_to_all\"}}> : ({part}, {out}, {index}, {index}, {index}, {index}) -> {out}
+                       \"sdy.return\"(%z) : ({out}) -> ()
+                     }}) : ({all_rows}, {all_out}, {all_index}, {all_index}, {all_index}, {all_index}) -> {all_out}
+                     \"func.return\"(%y) : ({all_out}) -> ()
+                   }}) : () -> ()
+                 }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()",
+                landed = split(2),
+            );
+            let client = Client::new(Box::new(Cuda::open().expect("devices")));
+            let options = [0x1a, 7, 0x28, 4, 0x60, 1, 0x90, 1, 1];
+            let program = client.compile(program.as_bytes(), &options).expect("a program");
+            let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
+            let size = |d: usize, i: usize| ((d + i) % 3) as i32;
+            let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
+            let received = |d: usize, i: usize| size(i / EACH, d * EACH + i % EACH);
+            let row = |d: usize, r: usize| [(100 * d + 10 * r) as i32, (100 * d + 10 * r + 1) as i32];
+            let words = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
+            let buffer = |device: usize, dims: &[u64], numbers: &[i32]| {
+                let shape = Shape { element: Element::S32, dims: dims.to_vec() };
+                client.buffer(device as i64, shape, &words(numbers)).expect("a buffer")
+            };
+            let indices = |device: usize, of: &dyn Fn(usize, usize) -> i32| {
+                buffer(device, &[updates as u64], &(0..updates).map(|i| of(device, i)).collect::<Vec<i32>>())
+            };
+            let mut given: Vec<Buffer> = Vec::new();
+            for device in 0..4 {
+                given.push(buffer(device, &[rows as u64, 2], &(0..rows).flat_map(|r| row(device, r)).collect::<Vec<i32>>()));
+                given.push(buffer(device, &[landing as u64, 2], &vec![-1; landing * 2]));
+                for of in [&start as &dyn Fn(usize, usize) -> i32, &size, &land, &received] {
+                    given.push(indices(device, of));
                 }
             }
-            let mut bytes = vec![0; results[0].shape().bytes()];
-            results[0].read(0, &mut bytes).expect("its bytes");
-            assert_eq!(bytes, words(&want), "device {to}");
+            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
+            for (to, (results, end)) in ended.into_iter().enumerate() {
+                end.wait().expect("results");
+                let mut want = vec![-1; landing * 2];
+                for from in 0..4 {
+                    for i in to * EACH..(to + 1) * EACH {
+                        for r in 0..size(from, i) as usize {
+                            let at = (land(from, i) as usize + r) * 2;
+                            want[at..at + 2].copy_from_slice(&row(from, start(from, i) as usize + r));
+                        }
+                    }
+                }
+                let mut bytes = vec![0; results[0].shape().bytes()];
+                results[0].read(0, &mut bytes).expect("its bytes");
+                assert_eq!(bytes, words(&want), "device {to}");
+            }
         }
     }
 

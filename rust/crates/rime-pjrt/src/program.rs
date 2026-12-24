@@ -70,6 +70,8 @@ pub struct Function {
     pub params: Vec<Param>,
     /// How each result is split over devices, where that is said.
     pub results: Vec<Option<Sharding>>,
+    /// The memory each result is in.
+    pub spaces: Vec<Space>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +82,33 @@ pub struct Param {
     /// none (JAX's `jax.buffer_donor`).
     pub donor: bool,
     pub sharding: Option<Sharding>,
+    /// The memory it is in.
+    pub space: Space,
+}
+
+/// Which memory of its device a tensor is in, as a frontend names it (JAX's memory kinds, `mhlo.memory_kind`): the
+/// device's own, or the host's, pinned, which the device reaches as its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Space {
+    #[default]
+    Device,
+    PinnedHost,
+}
+
+impl Space {
+    pub const ALL: [Self; 2] = [Self::Device, Self::PinnedHost];
+
+    /// Its name, as PJRT and JAX know it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::PinnedHost => "pinned_host",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|space| space.name() == name)
+    }
 }
 
 /// Operations in order, with the values they start from and those they are for.
@@ -592,6 +621,15 @@ impl Builder {
             let found = attrs.iter().find(|(name, _)| name == "sdy.sharding");
             found.map(|(_, attr)| self.meshes.sharding(&self.module, *attr)).transpose()
         };
+        let space = |attrs: &[(String, AttrId)]| -> Result<Space, Error> {
+            let Some((_, attr)) = attrs.iter().find(|(name, _)| name == "mhlo.memory_kind") else {
+                return Ok(Space::Device);
+            };
+            match &self.module.attrs[*attr] {
+                Attr::String(name) => Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}"))),
+                _ => invalid("a memory's kind is not a name"),
+            }
+        };
         let mut params = Vec::with_capacity(n_inputs);
         for attrs in attrs("arg_attrs", n_inputs)? {
             let alias = attrs.iter().find(|(name, _)| name == "tf.aliasing_output");
@@ -603,16 +641,18 @@ impl Builder {
             let donor = attrs.iter().any(|(name, attr)| {
                 name == "jax.buffer_donor" && matches!(self.module.attrs[*attr], Attr::Bool(true) | Attr::Unit)
             });
-            params.push(Param { alias, donor, sharding: sharding(&attrs)? });
+            params.push(Param { alias, donor, sharding: sharding(&attrs)?, space: space(&attrs)? });
         }
-        let results = attrs("res_attrs", n_results)?.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
+        let result_attrs = attrs("res_attrs", n_results)?;
+        let results = result_attrs.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
+        let spaces = result_attrs.iter().map(|attrs| space(attrs)).collect::<Result<_, _>>()?;
         let mut aliased: Vec<usize> = params.iter().filter_map(|param| param.alias).collect();
         aliased.sort_unstable();
         if aliased.windows(2).any(|pair| pair[0] == pair[1]) {
             return invalid("two arguments are to become one result");
         }
         let body = self.region(op, 0)?;
-        Ok(Function { name, body, params, results })
+        Ok(Function { name, body, params, results, spaces })
     }
 
     fn fill(&mut self, body: usize, block: BlockId) -> Result<(), Error> {
@@ -1195,6 +1235,10 @@ impl Builder {
                 if self.partitions > 1 {
                     return Ok(Op::Unknown(format!("{name} that asks for a sharding")));
                 }
+                (one == out).then_some(Op::Same)
+            }
+            // Says which memory its value is to be in, which the function's results say of those it returns.
+            ("custom_call", [one], [out]) if self.text(op, "call_target_name")? == "annotate_device_placement" => {
                 (one == out).then_some(Op::Same)
             }
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
