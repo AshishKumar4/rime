@@ -773,8 +773,9 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 ];
 
 /// The output launch's attributes: the decay, the chunk size and value block a caller asks for, a packed row's chunk
-/// table (`has_chunks`, the launch's last operand) and the state its queries read (`readout`, apart from each group
-/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`).
+/// table (`has_chunks`, the launch's last operand), the state its queries read (`readout`, apart from each group
+/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`) and whether it writes its output in fp32 (`wide`,
+/// `ChunkRecurrenceBwdSpec::wide`), its caller reading it wider than the tokens.
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
@@ -784,6 +785,7 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
+    opt_bool("wide", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
