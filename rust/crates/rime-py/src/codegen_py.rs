@@ -288,6 +288,7 @@ fn codegen_emit_gemm_ptx<'py>(
     keeps_prologued=false,
     deterministic=false,
     delta_form=None,
+    precision="default",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -356,6 +357,7 @@ fn codegen_emit_attention_ptx<'py>(
     keeps_prologued: bool,
     deterministic: bool,
     delta_form: Option<&str>,
+    precision: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -447,6 +449,12 @@ fn codegen_emit_attention_ptx<'py>(
         query_prologue: None,
         rope_pullback: None,
         deterministic,
+        // fp32 operands multiply as TF32, or as three products of their TF32 parts at the highest precision.
+        highest: match precision {
+            "default" => false,
+            "highest" => true,
+            other => return Err(val_err(format!("unknown attention precision {other:?}"))),
+        },
     };
     // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
     let rotation = match rope {

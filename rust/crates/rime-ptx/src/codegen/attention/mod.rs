@@ -1806,6 +1806,52 @@ fn emit_two_row_tf32_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, pv_s
     }
 }
 
+/// Whether a call's `mma.sync` products split each fp32 operand in two (`AttentionSurface::highest` of a `tf32` call).
+pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
+    spec.surface.highest && spec.dtype == MmaDType::Tf32
+}
+
+/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`) and what is left of
+/// them (`{prefix}l{i}`), each rounded to the nearest TF32 (`cvt.rna`), as `emit_split_products` multiplies them.
+pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
+    for (i, reg) in regs.iter().enumerate() {
+        body.extend([
+            format!("mov.b32 %f_split, {reg};"),
+            format!("cvt.rna.tf32.f32 {prefix}h{i}, %f_split;"),
+            format!("mov.b32 %f_split_hi, {prefix}h{i};"),
+            "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
+            format!("cvt.rna.tf32.f32 {prefix}l{i}, %f_split;"),
+        ]);
+    }
+}
+
+/// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
+/// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): three products, the small terms first, `lo·hi` into `D`
+/// from `C`, then `hi·lo` and `hi·hi` onto it.
+pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c): (&str, &str)) {
+    let (ah, al) = ("{%r_sah0, %r_sah1, %r_sah2, %r_sah3}", "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}");
+    let (bh, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbl0, %r_sbl1}");
+    body.extend([
+        dtype.mma_sync_instruction(d, al, bh, c, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, bl, d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, bh, d, "%r_zero", "%r_zero"),
+    ]);
+}
+
+/// The registers of split products (`emit_tf32_split`, `emit_split_products`), none where the call's are whole.
+pub(super) fn split_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if !splits_products(spec) {
+        return Vec::new();
+    }
+    vec![
+        PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3", "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3", "%r_sbh0", "%r_sbh1", "%r_sbl0", "%r_sbl1"],
+        ),
+        PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
+    ]
+}
+
 /// The registers `emit_two_row_tf32_p` takes.
 fn tf32_p_registers() -> [PtxRegDecl; 2] {
     [
@@ -4323,6 +4369,7 @@ fn build_mma_sync_attn_kernel(
     uses_tma: bool,
 ) -> PtxKernel {
     let mk = spec.dtype.mma_sync_k();
+    let split = splits_products(spec);
     let raw_q_bytes = spec
         .dtype
         .checked_tile_bytes(spec.block_q * spec.head_cols())
@@ -4698,6 +4745,9 @@ fn build_mma_sync_attn_kernel(
                 "%r_swz",
             );
             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
+            if split {
+                emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+            }
             for g in 0..s_groups {
                 let k_row_off = g * 8;
                 let s0 = format!("%f_s{}", g * 4);
@@ -4724,17 +4774,23 @@ fn build_mma_sync_attn_kernel(
                     "%r_swz",
                 );
                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
-                body.push(mma_op(
-                    "{%r_a0, %r_a1, %r_a2, %r_a3}",
-                    &s0,
-                    &s1,
-                    &s2,
-                    &s3,
-                    &s0,
-                    &s1,
-                    &s2,
-                    &s3,
-                ));
+                if split {
+                    emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                    let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
+                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                } else {
+                    body.push(mma_op(
+                        "{%r_a0, %r_a1, %r_a2, %r_a3}",
+                        &s0,
+                        &s1,
+                        &s2,
+                        &s3,
+                        &s0,
+                        &s1,
+                        &s2,
+                        &s3,
+                    ));
+                }
             }
         }
         if rounds {
@@ -4754,6 +4810,10 @@ fn build_mma_sync_attn_kernel(
                 p_base + 3
             );
             let v_row_base = step * mk;
+            if split {
+                let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
+                emit_tf32_split(body, &p.iter().map(String::as_str).collect::<Vec<_>>(), "%r_sa");
+            }
             // A `tf32` call's loads below place their own rows.
             if spec.dtype != MmaDType::Tf32 {
                 if v_row_base == 0 {
@@ -4804,7 +4864,13 @@ fn build_mma_sync_attn_kernel(
                     }
                     body.push("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                 }
-                body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
+                if split {
+                    emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                    let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
+                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                } else {
+                    body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
+                }
             }
         }
         if rounds {
@@ -4855,7 +4921,7 @@ fn build_mma_sync_attn_kernel(
             [tf32_p_registers().as_slice(), &[PtxRegDecl::named(PtxType::U32, &["%r_v_lane"])]].concat()
         } else {
             Vec::new()
-        }, vec![
+        }, split_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[

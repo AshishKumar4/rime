@@ -24,7 +24,7 @@ use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
-    emit_score_mask_pred, lanes_of_four,
+    emit_score_mask_pred, emit_split_products, emit_tf32_split, lanes_of_four, split_registers, splits_products,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -2828,7 +2828,7 @@ fn emit_dp_product(
             false,
         ),
         DpFamily::MmaSync { uses_tma } => {
-            emit_mma_sync_gemm(body, spec.dtype, uses_tma, (v_swizzle, v_swizzle), (m, (first, len, n), k), (false, false), (a, b), dst, true);
+            emit_mma_sync_gemm(body, (spec.dtype, splits_products(spec)), uses_tma, (v_swizzle, v_swizzle), (m, (first, len, n), k), (false, false), (a, b), dst, true);
         }
     }
 }
@@ -2839,7 +2839,7 @@ fn emit_dp_product(
 #[allow(clippy::too_many_arguments)]
 fn emit_mma_sync_gemm(
     body: &mut Vec<String>,
-    dtype: MmaDType,
+    (dtype, split): (MmaDType, bool),
     uses_tma: bool,
     (a_swizzle, b_swizzle): (SwizzleMode, SwizzleMode),
     (m_rows, (first, n_cols, tile_n), k_dim): (u32, (u32, u32, u32), u32),
@@ -2925,6 +2925,9 @@ fn emit_mma_sync_gemm(
         if !(a_mn_major && tf32) {
             body.push(format!("{ld_a} {{%r_a0, %r_a1, %r_a2, %r_a3}}, [%r_ld_a];"));
         }
+        if split {
+            emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+        }
         for ng in 0..n_groups {
             let n_elem_off = first + ng * 8;
             let n_byte_off = n_elem_off * elem;
@@ -2983,14 +2986,19 @@ fn emit_mma_sync_gemm(
                 r0 + 2,
                 r0 + 3
             );
-            body.push(dtype.mma_sync_instruction(
-                &acc_quad,
-                "{%r_a0, %r_a1, %r_a2, %r_a3}",
-                "{%r_b0, %r_b1}",
-                &acc_quad,
-                "%r_zero",
-                "%r_zero",
-            ));
+            if split {
+                emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                emit_split_products(body, dtype, (&acc_quad, &acc_quad));
+            } else {
+                body.push(dtype.mma_sync_instruction(
+                    &acc_quad,
+                    "{%r_a0, %r_a1, %r_a2, %r_a3}",
+                    "{%r_b0, %r_b1}",
+                    &acc_quad,
+                    "%r_zero",
+                    "%r_zero",
+                ));
+            }
         }
     }
 }
@@ -3236,7 +3244,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         grid.emit_parts(body, &s_parts, "MS_S", |body, first, len| {
             emit_mma_sync_gemm(
                 body,
-                spec.dtype,
+                (spec.dtype, splits_products(spec)),
                 uses_tma,
                 (d_swizzle, d_swizzle),
                 (spec.block_q, (first, len, spec.block_kv), spec.head_cols()),
@@ -3254,7 +3262,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             grid.emit_parts(body, &v_parts, "MS_DV", |body, first, len| {
                 emit_mma_sync_gemm(
                     body,
-                    spec.dtype,
+                    (spec.dtype, splits_products(spec)),
                     uses_tma,
                     (p_swizzle, v_swizzle),
                     (spec.block_kv, (first, len, spec.value_cols()), spec.block_q),
@@ -3267,7 +3275,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             grid.emit_parts(body, &d_parts, "MS_DK", |body, first, len| {
                 emit_mma_sync_gemm(
                     body,
-                    spec.dtype,
+                    (spec.dtype, splits_products(spec)),
                     uses_tma,
                     (p_swizzle, d_swizzle),
                     (spec.block_kv, (first, len, spec.head_cols()), spec.block_q),
@@ -3285,7 +3293,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         grid.emit_parts(body, &d_parts, "MS_DQ", |body, first, len| {
             emit_mma_sync_gemm(
                 body,
-                spec.dtype,
+                (spec.dtype, splits_products(spec)),
                 uses_tma,
                 (p_swizzle, d_swizzle),
                 (spec.block_q, (first, len, spec.head_cols()), spec.block_kv),
@@ -3356,7 +3364,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), split_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -3738,7 +3746,7 @@ pub(super) fn build_attention_delta_kernel(
         params,
         directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0"]), vec![
+        reg_decls: [surface::surface_registers(spec, &["0"]), split_registers(spec), vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",

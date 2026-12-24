@@ -1312,7 +1312,7 @@ ptxas: &Path, version: Version) -> Report {
     // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
     // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
     // map's past its tensor, a copy's of no bytes) and no store writes back; and fp32 operands as `mma.sync`'s TF32
-    // (`m16n8k8`).
+    // (`m16n8k8`), at the highest precision too.
     for (sm, width, dtype) in [
         (TargetSm::Sm80, 72, MmaDType::Bf16),
         (TargetSm::Sm90a, 72, MmaDType::Bf16),
@@ -1387,6 +1387,17 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // At the highest precision, fp32 operands' products of three of their TF32 parts.
+            if dtype == MmaDType::Tf32 {
+                let label = format!("{label}_highest");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    surface: AttentionSurface { highest: true, ..spec.surface },
+                    ..spec
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
         }
     }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
