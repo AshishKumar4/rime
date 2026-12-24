@@ -3169,6 +3169,20 @@ impl<'a> Machine<'a> {
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
+    /// A value a global load gave, stored into shared memory as it came by the statement at `pc` in a loop: bytes that
+    /// `cp.async` or TMA would have carried without registers (`OverlapRule::AsyncStaging`).
+    fn note_staging(&mut self, pc: usize, vals: &[Val]) {
+        let program = self.program;
+        if !program.loops.iter().any(|staged| staged.contains(pc)) {
+            return;
+        }
+        let loaded = |val: &Val| (val.by != 0 && val.by != NOTHING).then(|| val.by as usize - 1);
+        let from_global = |at: &usize| matches!(program.ops[*at].inst, PtxInst::Load { space: Space::Global, .. });
+        if let Some(load) = vals.iter().filter_map(loaded).find(from_global) {
+            self.coverage.pipelines.note_break(OverlapRule::AsyncStaging, pc, load);
+        }
+    }
+
     fn shared_store(
         &mut self,
         (c, w): (usize, usize),
@@ -3196,6 +3210,7 @@ impl<'a> Machine<'a> {
             let place = (c, w, lane);
             vals.clear();
             vals.extend(src.iter().map(|src| self.operand(place, src)));
+            self.note_staging(pc, &vals);
             let (at, last) = match &places {
                 Some(places) => (places.at[lane], places.at[lane]),
                 None => self.shared_range(place, addr)?,

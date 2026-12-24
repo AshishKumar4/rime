@@ -33,6 +33,10 @@ pub enum OverlapRule {
     /// A lane does not fill 16 aligned bytes with scalar stores in a row that a vector store could replace, nor
     /// with scalar reductions where the target has vector ones.
     CoalescedStores,
+    /// A loop does not carry global bytes into shared memory through registers, a load's value stored as it came:
+    /// `cp.async` copies them without registers on every target, TMA from Hopper on, many in flight at once where the
+    /// registers hold a lane's few.
+    AsyncStaging,
 }
 
 impl fmt::Display for OverlapRule {
@@ -43,6 +47,7 @@ impl fmt::Display for OverlapRule {
             Self::LiveBuffers => "live-buffers",
             Self::ReleaseBeforeStore => "release-before-store",
             Self::CoalescedStores => "coalesced-stores",
+            Self::AsyncStaging => "async-staging",
         })
     }
 }
@@ -62,7 +67,7 @@ pub(crate) struct Loop {
 }
 
 impl Loop {
-    const fn contains(self, pc: usize) -> bool {
+    pub(crate) const fn contains(self, pc: usize) -> bool {
         self.first <= pc && pc <= self.last
     }
 }
@@ -332,6 +337,9 @@ impl Pipelines {
             let what = match rule {
                 OverlapRule::NeededWaits => {
                     format!("`{at}` waits for `{because}`, which it does not depend on")
+                }
+                OverlapRule::AsyncStaging => {
+                    format!("`{at}` stores into shared memory what `{because}` loaded from global memory, in a loop")
                 }
                 _ => {
                     format!("`{at}` stores results before the tensor memory of `{because}` is released")
