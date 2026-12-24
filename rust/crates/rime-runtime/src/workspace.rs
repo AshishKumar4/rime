@@ -151,9 +151,9 @@ fn mapped(held: &Held) -> usize {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let held = self.held.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut held = std::mem::take(self.held.get_mut().unwrap_or_else(PoisonError::into_inner));
         held.leases.clear();
-        self.shrink(&mut std::mem::take(held));
+        self.shrink(&mut held);
         // SAFETY: nothing is mapped there now, and the range was reserved by this.
         self.context.record_err(unsafe { sys::cuMemAddressFree(self.base, self.reserved) }.result());
     }
