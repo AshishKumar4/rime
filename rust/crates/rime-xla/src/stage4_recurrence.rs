@@ -49,7 +49,7 @@ use crate::stage4_bridge::{
     finalize_stage4_plan_launches, io_dtype_from_u8, io_dtype_to_u8, parse_recurrence_decay_attr,
     positive_u32_dim, wire_dtype_to_io_dtype,
 };
-use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest, ScratchBufferSpec};
+use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 recurrence step/backward/conv1d plans (`"RXR4"`).
@@ -317,6 +317,9 @@ pub struct Stage4RecurrencePlan {
     pub requested_value_block: u32,
     /// A chunked plan's keys' heads, each read by `num_heads / key_heads` value heads; zero, the value heads'.
     pub key_heads: u32,
+    /// A chunked plan's packed row table's chunks (its last operand, `S32 [B, NC, 3]`); zero, a row's tokens in
+    /// turn (`ChunkRecurrenceBwdSpec::requested_chunks`).
+    pub chunks: u32,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -716,6 +719,7 @@ impl Stage4RecurrencePlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     requested_key_heads: self.key_heads,
+                    requested_chunks: self.chunks,
                     req,
                 })
             }
@@ -724,6 +728,7 @@ impl Stage4RecurrencePlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     requested_key_heads: self.key_heads,
+                    requested_chunks: self.chunks,
                     req,
                 })
             }
@@ -735,6 +740,7 @@ impl Stage4RecurrencePlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     requested_key_heads: self.key_heads,
+                    requested_chunks: self.chunks,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -832,6 +838,7 @@ impl Stage4RecurrencePlan {
             out.extend_from_slice(&self.requested_chunk_size.to_le_bytes());
             out.extend_from_slice(&self.requested_value_block.to_le_bytes());
             out.extend_from_slice(&self.key_heads.to_le_bytes());
+            out.extend_from_slice(&self.chunks.to_le_bytes());
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1002,6 +1009,7 @@ impl Stage4RecurrencePlan {
             (false, 0, 0, None)
         };
         let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
+        let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1065,6 +1073,7 @@ impl Stage4RecurrencePlan {
             requested_chunk_size,
             requested_value_block,
             key_heads,
+            chunks,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1072,6 +1081,20 @@ impl Stage4RecurrencePlan {
         };
         plan.validate_self().map_err(XlaError::Wire)?;
         Ok(plan)
+    }
+}
+
+/// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 3]`): its chunks a row, `NC`;
+/// zero without one.
+fn chunk_table(req: &RegionPlanRequest, has_chunks: bool) -> Result<u32, String> {
+    if !has_chunks {
+        return Ok(0);
+    }
+    match req.operands.last() {
+        Some(table) if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == 3 => {
+            positive_u32_dim(table.dims[1], "chunks")
+        }
+        _ => Err(format!("{}'s chunk table is its last operand, S32 [B, NC, 3]", req.composite_name)),
     }
 }
 
@@ -1190,6 +1213,7 @@ fn build_recurrence_plan(
                 requested_chunk_size: 0,
                 requested_value_block: 0,
                 key_heads: 0,
+                chunks: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1412,6 +1436,7 @@ fn build_recurrence_plan(
                 requested_chunk_size: 0,
                 requested_value_block: 0,
                 key_heads: 0,
+                chunks: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1468,9 +1493,14 @@ fn build_recurrence_plan(
             };
             let requested_chunk_size = attrs.take_u32("requested_chunk_size", 0)?;
             let requested_value_block = attrs.take_u32("requested_value_block", 0)?;
+            let has_chunks = attrs.take_bool("has_chunks", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
+            let chunks = match chunk_table(req, has_chunks) {
+                Ok(chunks) => chunks,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let (keys, held) = (&req.operands[0].dims, &req.operands[2].dims);
             let (Ok(batch), Ok(seq_len), Ok(key_heads), Ok(key_dim), Ok(num_heads), Ok(value_dim)) = (
                 positive_u32_dim(keys[0], "batch"),
@@ -1508,6 +1538,7 @@ fn build_recurrence_plan(
                 requested_chunk_size,
                 requested_value_block,
                 key_heads,
+                chunks,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1544,9 +1575,14 @@ fn build_recurrence_plan(
             let has_state_out = attrs.take_bool("has_state_out", false)?;
             let requested_chunk_size = attrs.take_u32("requested_chunk_size", 0)?;
             let requested_value_block = attrs.take_u32("requested_value_block", 0)?;
+            let has_chunks = attrs.take_bool("has_chunks", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
+            let chunks = match chunk_table(req, has_chunks) {
+                Ok(chunks) => chunks,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let (keys, held) = (&req.operands[0].dims, &req.operands[values].dims);
             let (Ok(batch), Ok(seq_len), Ok(key_heads), Ok(key_dim), Ok(num_heads), Ok(value_dim)) = (
                 positive_u32_dim(keys[0], "batch"),
@@ -1581,6 +1617,7 @@ fn build_recurrence_plan(
                 requested_chunk_size,
                 requested_value_block,
                 key_heads,
+                chunks,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1679,6 +1716,7 @@ fn build_recurrence_plan(
                 requested_chunk_size: 0,
                 requested_value_block: 0,
                 key_heads: 0,
+                chunks: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1795,6 +1833,7 @@ fn build_recurrence_plan(
                 requested_chunk_size: 0,
                 requested_value_block: 0,
                 key_heads: 0,
+                chunks: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
