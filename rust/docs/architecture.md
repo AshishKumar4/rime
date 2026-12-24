@@ -138,7 +138,7 @@ Devices that meet in a `while`, `if` or `case` have to go the same way there, or
 
 - Kernels, loops included, use arguments where they are. Only what an exchange sends is copied first, since NCCL is told once where it is.
 - What a program makes of its arguments long before it needs it, as weights gathered from other devices or cast to another type, could all start at once and be held until it is used. `rime-pjrt/src/ahead.rs` has tensors of one size share memory instead, one after the other, so that each is there just before it is needed, by the device's speeds. Weights that are used again much later, as on the way back through layers that are written out one by one, are held until then, unless the program does not fit the device's memory. Then they are gathered again.
-- A result takes over its argument's memory where the program asks for that and nothing else needs the argument. JAX asks only on platforms it knows by name: append the plugin's name to `jax._src.interpreters.mlir._platforms_with_donation`.
+- A result takes over its argument's memory where the program asks for that (`tf.aliasing_output`), or the caller lets go of the argument for any result of its size (`jax.buffer_donor`), and nothing else needs the argument. JAX asks only on platforms it knows by name: Dew's JAX (0.12.2.post42 on) knows `rime_cuda`; for another plugin, append its name to `jax._src.interpreters.mlir._platforms_with_donation`.
 - Buffers never share memory with the host, so a frontend always copies.
 - On the host, floats are computed in 64 bits and rounded once. Everything is where the plan puts it, in memory that held other values, and operations run last to first as far as their waits allow, so a wrong plan gives wrong results there too.
 

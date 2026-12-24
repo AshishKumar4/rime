@@ -1600,6 +1600,7 @@ fn build_family_plan(
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
                         staged_key_bytes: 0,
+                        values_in_key: surface.values_in_key,
                         makes,
                     };
                     let derived = match derive_attention_plan(plan_req, facts) {
@@ -1717,6 +1718,7 @@ fn build_family_plan(
                                         query_grads: !surface.delta,
                                         keeps_probabilities: surface.keeps_probabilities(),
                                         staged_key_bytes: 0,
+                                        values_in_key: surface.values_in_key,
                                     })
                                 };
                                 let Ok(res) = resources else {
@@ -2177,6 +2179,7 @@ fn decode_on_forward(
         requested_splits,
         keeps_probabilities: false,
         staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
+        values_in_key: surface.values_in_key,
         makes: GRADIENTS_MADE,
     };
     if let Err(reason) = attrs.ensure_empty() {

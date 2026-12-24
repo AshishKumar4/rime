@@ -152,6 +152,8 @@ const fn unary(op: Unary) -> Option<loops::Unary> {
         Unary::Cosine => loops::Unary::Cosine,
         Unary::Exp => loops::Unary::Exp,
         Unary::ExpMinusOne => loops::Unary::ExpMinusOne,
+        Unary::Exp2 => loops::Unary::Exp2,
+        Unary::Log2 => loops::Unary::Log2,
         Unary::Floor => loops::Unary::Floor,
         Unary::IsFinite => loops::Unary::IsFinite,
         Unary::LeadingZeros => loops::Unary::LeadingZeros,
@@ -795,7 +797,7 @@ impl Pass<'_, '_> {
             captures: Vec::new(),
         };
         let (zero, held, one, two, next, out) =
-            (scalar(sum), scalar(sum), scalar(of), scalar(of), scalar(sum), scalar(of));
+            (scalar(sum), scalar(sum), scalar(a.element), scalar(b.element), scalar(sum), scalar(of));
         let (x, y, product) = (scalar(sum), scalar(sum), scalar(sum));
         let mut nodes = vec![node_of(Op::Convert, &[one], x), node_of(Op::Convert, &[two], y)];
         if ty(sum).is_some_and(Ty::is_float) {

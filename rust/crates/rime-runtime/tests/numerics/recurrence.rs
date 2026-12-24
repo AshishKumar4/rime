@@ -259,6 +259,8 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
         target_sm,
         io_dtype: ReductionIoDType::Bf16,
         requested_key_heads: KEY_HEADS as u32,
+        requested_chunks: 0,
+        reads: false,
         req: RecurrencePlanRequest {
             kind,
             dtype: MmaDType::Bf16,
