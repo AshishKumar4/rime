@@ -265,6 +265,16 @@ impl Index {
     pub fn rank(self) -> usize {
         usize::from(self.group) + self.row.rank() + self.col.rank()
     }
+
+    /// The entries of a side it lays held whole (its one axis `Slots` or `Parts`), None where it lays one read at
+    /// the element; two whole axes name no entry.
+    pub const fn entries(self) -> Result<Option<u16>, HookError> {
+        match (self.row.entries(), self.col.entries()) {
+            (None, None) => Ok(None),
+            (Some(count), None) | (None, Some(count)) => Ok(Some(count)),
+            (Some(_), Some(_)) => Err(HookError::NoSuchEntry),
+        }
+    }
 }
 
 /// One of a family's extents as its own buffers state it: dimension `dim` of argument `arg`, over `div`
@@ -1089,6 +1099,9 @@ impl Builder {
     /// The next side operand, of `dtype` and laid as `index`, read at the element: sides are the family's
     /// buffers in the order they are declared.
     pub fn side(&mut self, dtype: Dtype, index: Index) -> Result<Value, HookError> {
+        if index.entries()?.is_some() {
+            return Err(HookError::NoSuchEntry);
+        }
         let side = self.declare(dtype, index)?;
         self.read(side)
     }
@@ -1098,6 +1111,7 @@ impl Builder {
         if !(index.row.valid() && index.col.valid()) {
             return Err(HookError::Unreadable);
         }
+        index.entries()?;
         let side = u8::try_from(self.sides.len()).map_err(|_| HookError::TooLarge)?;
         self.sides.push(Side { dtype, index });
         Ok(side)
@@ -1107,7 +1121,7 @@ impl Builder {
     /// (`entry`).
     pub fn read(&mut self, side: u8) -> Result<Value, HookError> {
         let laid = self.sides.get(usize::from(side)).ok_or(HookError::NoSuchSide)?;
-        if laid.index.row.entries().is_some() || laid.index.col.entries().is_some() {
+        if laid.index.entries()?.is_some() {
             return Err(HookError::NoSuchEntry);
         }
         let kind = laid.dtype.kind();
@@ -1118,11 +1132,7 @@ impl Builder {
     /// `at`) at the element.
     pub fn entry(&mut self, side: u8, at: u16) -> Result<Value, HookError> {
         let laid = self.sides.get(usize::from(side)).ok_or(HookError::NoSuchSide)?;
-        let index = laid.index;
-        let entries = match (index.row.entries(), index.col.entries()) {
-            (Some(count), None) | (None, Some(count)) => count,
-            _ => return Err(HookError::NoSuchEntry),
-        };
+        let entries = laid.index.entries()?.ok_or(HookError::NoSuchEntry)?;
         if at >= entries {
             return Err(HookError::NoSuchEntry);
         }
@@ -1320,6 +1330,11 @@ mod tests {
         assert_eq!(b.read(slots), Err(HookError::NoSuchEntry));
         assert_eq!(b.entry(slots, 4), Err(HookError::NoSuchEntry));
         assert_eq!(b.entry(plain, 0), Err(HookError::NoSuchEntry));
+        // `side` of a whole axis, and a side whole along both axes, declare nothing: the program finishes.
+        let whole = Index { group: false, row: Axis::EACH, col: Axis::Parts(2) };
+        assert_eq!(b.side(Dtype::F32, whole), Err(HookError::NoSuchEntry));
+        let both = Index { group: false, row: Axis::Slots(2), col: Axis::Parts(2) };
+        assert_eq!(b.declare(Dtype::F32, both), Err(HookError::NoSuchEntry));
         let (first, last) = (b.entry(slots, 0).unwrap(), b.entry(slots, 3).unwrap());
         let bias = b.read(plain).unwrap();
         let sum = b.binary(Binary::Add, first, last).unwrap();
