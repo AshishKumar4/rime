@@ -845,10 +845,9 @@ mod tests {
         let release = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];";
         let fence = "fence.proxy.async.shared::cta;";
         let product = hopper_product();
-        // The product moved from between its fence and commit to just after the slot's release.
-        let moved_product = |stmts: &[PtxStmt]| {
-            let gone = without_nth(stmts, &product, 0);
-            edited(&gone, "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];", &[&product], true)
+        // A second product just after the slot's release, the first still between its fence and commit.
+        let product_past_free = |stmts: &[PtxStmt]| {
+            edited(stmts, "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];", &[&product], true)
         };
         let cases: [(&str, Vec<PtxStmt>, &[Ring]); 12] = [
             ("a free before the products read the slot", edited(&plain, "wgmma.wait_group.sync.aligned 0;", &[], false), &rings),
@@ -859,7 +858,7 @@ mod tests {
             ("copies that write before fencing the tensor cores' reads", without_nth(&copied, fence, 1), &copied_rings),
             ("a copier arriving before fencing its own writes", without_nth(&copied, fence, 2), &copied_rings),
             ("a stage after the free that waits on products", edited(&plain, "add.f32 %f_s0, %f_s0, %f0;", &["wgmma.wait_group.sync.aligned 0;"], true), &rings),
-            ("a product past the free", moved_product(&plain), &rings),
+            ("a product past the free", product_past_free(&plain), &rings),
             ("a read of the freed slot", edited(&plain, "add.f32 %f_s0, %f_s0, %f0;", &["ld.shared.u32 %r_da, [%r_sbase];"], true), &rings),
             ("no product", without_nth(&plain, &product, 0), &rings),
             ("a guarded product", edited(&plain, &product, &[&format!("@%p_row {product}")], false), &rings),
