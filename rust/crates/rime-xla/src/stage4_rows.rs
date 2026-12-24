@@ -819,6 +819,7 @@ impl Stage4RowsPlan {
                 out.push(match spec.epilogue {
                     RowNormEpilogue::Plain => 0,
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1,
+                    RowNormEpilogue::StatsOnly => 2,
                 });
                 let flags: u16 = (u16::from(spec.has_weight))
                     | (u16::from(spec.has_bias) << 1)
@@ -1130,6 +1131,7 @@ impl Stage4RowsPlan {
                 let epilogue = match cur.read_u8()? {
                     0 => RowNormEpilogue::Plain,
                     1 => RowNormEpilogue::RowQuantizeFp8E4M3,
+                    2 => RowNormEpilogue::StatsOnly,
                     v => return Err(XlaError::Wire(format!("unknown RowNormEpilogue {v}"))),
                 };
                 let flags = cur.read_u16()?;
@@ -1731,6 +1733,7 @@ fn build_rows_plan(
             let epilogue = match attrs.take_str("epilogue")?.unwrap_or("plain") {
                 "plain" => RowNormEpilogue::Plain,
                 "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
+                "stats_only" => RowNormEpilogue::StatsOnly,
                 other => return Ok(Err(format!("unsupported epilogue {other:?}"))),
             };
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
@@ -1757,15 +1760,16 @@ fn build_rows_plan(
                 row_width_hint: hint,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
-            let cotangent = match attrs.take_str("hook")? {
-                None => None,
-                Some(_) if !backward => {
-                    return Ok(Err("rime.row_norm_fwd does not accept cotangent hook".into()));
+            let cotangent = if backward {
+                match attrs.take_str("hook")? {
+                    None => None,
+                    Some(text) => match Program::parse(text) {
+                        Ok(prog) => Some(prog),
+                        Err(err) => return Ok(Err(format!("invalid row_norm_bwd hook program: {err}"))),
+                    },
                 }
-                Some(text) => match Program::parse(text) {
-                    Ok(prog) => Some(prog),
-                    Err(err) => return Ok(Err(format!("invalid row_norm_bwd hook program: {err}"))),
-                },
+            } else {
+                None
             };
             Stage4RowsPlan::RowNorm {
                 spec,
@@ -4362,5 +4366,90 @@ mod tests {
         let mut missing_outs = cbwd_req;
         missing_outs.attrs.retain(|(k, _)| k != "hook_outs");
         assert!(matches!(plan_region(&missing_outs).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    #[test]
+    fn stage4_row_norm_stats_only_fwd_and_bwd_plan_compile_and_provenance() {
+        let target = b300_target();
+        // Forward: residual="injected" returns (stream, inv_rms) without materializing `out`.
+        let fwd_ops = vec![
+            tensor(Dtype::Bf16, &[32, 2048], false),
+            tensor(Dtype::Bf16, &[8, 2048], false),
+            tensor(Dtype::F32, &[32], false),
+        ];
+        let fwd_rets = vec![
+            tensor(Dtype::Bf16, &[32, 2048], false),
+            tensor(Dtype::F32, &[32], false),
+        ];
+        let fwd_attrs = vec![
+            ("kind", AttrValue::Str("rmsnorm".into())),
+            ("residual", AttrValue::Str("injected".into())),
+            ("epilogue", AttrValue::Str("stats_only".into())),
+            ("has_weight", AttrValue::Bool(false)),
+            ("inject_group_size", AttrValue::I64(4)),
+        ];
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_FWD,
+            fwd_ops.clone(),
+            fwd_rets.clone(),
+            fwd_attrs.clone(),
+        );
+        let fwd_omitted = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_NORM_FWD.into(),
+            composite_version: 1,
+            target,
+            operands: fwd_ops,
+            results: Vec::new(),
+            attrs: fwd_attrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            has_inplace_accumulator: false,
+        };
+        let fwd_dims = crate::plan::plan_composite_output_dims(&fwd_omitted)
+            .unwrap()
+            .expect("stats_only fwd output_dims");
+        assert_eq!(fwd_dims.len(), 2);
+        assert_eq!(fwd_dims[0], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
+        assert_eq!(fwd_dims[1], Some(vec![Some(vec![(0, 0)])]));
+
+        // Backward: (stream, d_inv_rms, inv_rms, d_stream, branch) -> (dx, dinject).
+        let bwd_ops = vec![
+            tensor(Dtype::Bf16, &[32, 2048], false),
+            tensor(Dtype::F32, &[32], false),
+            tensor(Dtype::F32, &[32], false),
+            tensor(Dtype::Bf16, &[32, 2048], false),
+            tensor(Dtype::Bf16, &[8, 2048], false),
+        ];
+        let bwd_rets = vec![
+            tensor(Dtype::Bf16, &[32, 2048], false),
+            tensor(Dtype::F32, &[32], false),
+        ];
+        let bwd_attrs = vec![
+            ("kind", AttrValue::Str("rmsnorm".into())),
+            ("residual", AttrValue::Str("injected".into())),
+            ("epilogue", AttrValue::Str("stats_only".into())),
+            ("has_weight", AttrValue::Bool(false)),
+            ("has_stream_cotangent", AttrValue::Bool(true)),
+            ("inject_group_size", AttrValue::I64(4)),
+        ];
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_BWD,
+            bwd_ops.clone(),
+            bwd_rets.clone(),
+            bwd_attrs.clone(),
+        );
+        let bwd_omitted = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_NORM_BWD.into(),
+            composite_version: 1,
+            target,
+            operands: bwd_ops,
+            results: Vec::new(),
+            attrs: bwd_attrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            has_inplace_accumulator: false,
+        };
+        let bwd_dims = crate::plan::plan_composite_output_dims(&bwd_omitted)
+            .unwrap()
+            .expect("stats_only bwd output_dims");
+        assert_eq!(bwd_dims.len(), 2);
+        assert_eq!(bwd_dims[0], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
+        assert_eq!(bwd_dims[1], Some(vec![Some(vec![(0, 0)])]));
     }
 }

@@ -289,7 +289,8 @@ pub struct AttentionSurface {
     pub delta: bool,
     /// A delta call's `D` by the backward's walk, `Σ P z dP` of its exact probabilities, which reads no `O` (a dropout's
     /// always; a gate's pullback is the output form's): every key tile's products again, for rows whose keys carry little
-    /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`.
+    /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`. A carried state's part of `D`
+    /// (`⟨dO, acc⟩ e^(m - ln 2 LSE)`) comes in with the other terms the call adds into.
     pub delta_products: bool,
     /// Forward (or a split call's merge): the output's gate.
     pub gate: Option<Gate>,
@@ -709,12 +710,15 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.spans.is_some() || spec.surface.starts_with_state() {
         preds.push("%p_sf_in".into());
     }
-    if spec.surface.accurate && spec.softcap {
-        // The cap's exact form (`emit_softcap_from_z_f32`), whose scratch a backward has already.
-        preds.push("%p_tmp".into());
-        if spec.direction == AttentionDirection::Forward {
-            f32s.extend(["%f_sc_z", "%f_sc_e", "%f_sc_den", "%f_t"].map(String::from));
+    // The cap's scratch (`emit_softcap_z`, `emit_softcap_from_z_f32`), which a backward has already; its exact form's sign.
+    if spec.softcap && spec.direction == AttentionDirection::Forward {
+        f32s.extend(["%f_sc_z", "%f_t"].map(String::from));
+        if spec.surface.accurate {
+            f32s.extend(["%f_sc_e", "%f_sc_den"].map(String::from));
         }
+    }
+    if spec.surface.accurate && spec.softcap {
+        preds.push("%p_tmp".into());
     }
     let named = |ty: PtxType, names: &[String]| {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();

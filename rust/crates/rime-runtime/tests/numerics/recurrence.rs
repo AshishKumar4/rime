@@ -217,6 +217,7 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
     let spec = |kind| ChunkRecurrenceBwdSpec {
         target_sm,
         io_dtype: ReductionIoDType::Bf16,
+        requested_key_heads: 0,
         req: RecurrencePlanRequest {
             kind,
             dtype: MmaDType::Bf16,

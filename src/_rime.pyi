@@ -2790,6 +2790,8 @@ def codegen_plan_attention_launch(
     requested_stages: int = 0,
     requested_splits: int = 0,
     keeps_probabilities: bool = False,
+    dq_only: bool = False,
+    delta_form: str | None = None,
 ) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
@@ -2975,6 +2977,7 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     uses_pdl: bool = False,
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
+    key_heads: int | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,

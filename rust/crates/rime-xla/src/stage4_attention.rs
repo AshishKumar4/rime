@@ -13,7 +13,7 @@ use rime_ptx::codegen::attention::qsa::{
     plan_qsa_attention_bwd_with_facts, plan_qsa_attention_fwd_with_facts,
 };
 use rime_ptx::codegen::attention::{
-    AttentionMask, AttentionPlanRequest, AttentionScheduleKind, Carried, DecodeMergeSpec, Gate, GateAct,
+    AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, Carried, DecodeMergeSpec, Gate, GateAct,
     FlashDecodeSpec, QsaAttentionSpec, Sinks, emit_decode_merge_ptx_with_facts, emit_flash_decode_direct_ptx_with_facts,
     emit_flash_decode_split_kv_ptx_with_facts, plan_decode_merge_with_facts,
     emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
@@ -166,6 +166,7 @@ impl Stage4AttentionPlan {
             requested_splits: self.requested_splits,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         }
     }
 
@@ -1024,6 +1025,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         rime_ptx::codegen::attention::derive_attention_plan(req, facts).unwrap().kv_splits
     }
