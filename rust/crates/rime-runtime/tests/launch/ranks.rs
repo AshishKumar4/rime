@@ -587,8 +587,8 @@ fn ranks_loop_together() {
     assert_sound(&mut driver);
 }
 
-/// A loop goes on by a word all ranks have the same, or is refused. So is one whose collectives need the host,
-/// which only a graph outside any loop may call.
+/// A loop goes on by a word all ranks have the same, or is refused. So is one whose collectives need the host, which
+/// a graph calls in no loop, but for one of a fixed number of turns, which is written out.
 #[test]
 fn loops_that_ranks_could_leave_apart_are_refused() {
     let mut driver = Driver::take();
@@ -645,18 +645,37 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
         rank.replay(&mut graph);
         assert_eq!([rank.read(&one), rank.read(&two)], [vec![2], vec![2, 4]]);
     });
-    // Only one does. It is the one that is told, and it leaves the other nowhere to wait.
+    // Only one does. It writes out the loop of a fixed number of turns, which the other runs as a loop of its graph:
+    // their collectives come in one order all the same.
     driver.set(b"stand_in_reach_out", 0b01);
-    let errors = on_ranks(2, |mut rank| {
+    let found = on_ranks(2, |mut rank| {
         let joined = rank.join(&[&[0, 1], &[0, 1]]);
         let word = rank.words(&[1]);
         let mut step = Step::new();
-        let word = step.tensor(&word);
+        let word_ = step.tensor(&word);
         let mut joined = joined.iter().flatten();
         let (looped, after) = (joined.next().unwrap(), joined.next().unwrap());
-        step.repeat(3, |step| step.collective(looped, SUM, &[(word, word)]))
+        step.repeat(3, |step| step.collective(looped, SUM, &[(word_, word_)]))
             .unwrap();
-        step.collective(after, SUM, &[(word, word)]).unwrap();
+        step.collective(after, SUM, &[(word_, word_)]).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        rank.replay(&mut graph);
+        rank.read(&word)
+    });
+    assert_eq!(found, [vec![1 << 8], vec![1 << 8]]);
+    // One whose turns its data decides is refused, by the one told and by the other, which it leaves nowhere to wait.
+    let errors = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let [word, flag] = [1, 0].map(|word| rank.words(&[word]));
+        let mut step = Step::new();
+        let [word, flag] = [&word, &flag].map(|tensor| step.tensor(tensor));
+        step.collective(&world, MAX, &[(flag, flag)]).unwrap();
+        step.repeat_while(flag, |step| {
+            step.collective(&world, SUM, &[(word, word)])?;
+            step.collective(&world, MAX, &[(flag, flag)])
+        })
+        .unwrap();
         rank.compile(step).map(drop).unwrap_err()
     });
     assert!(

@@ -13,7 +13,7 @@ use crate::kernel::Buffer;
 use crate::nccl::Part;
 use crate::owned::Owned;
 use crate::schedule::schedule;
-use crate::step::{Action, Frame, Node, Operand, Pair, ScratchView, Slot};
+use crate::step::{Action, Frame, Node, Operand, Pair, ScratchView, Slot, Until};
 use crate::work::{EntryPoint, Param, Work, add_node, copy_node, fill_node, set_node, zeroed_node};
 use crate::{Communicator, Gpu, Kernel, RuntimeError, Step, Stream, Tensor};
 
@@ -272,6 +272,9 @@ pub(crate) struct Executable {
     launchable: sys::CUgraphExec,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
+    /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after it as
+    /// what NCCL keeps for them may be theirs.
+    captured: Vec<Captured>,
     /// Those its collectives are run with. NCCL waits for the graph to be gone before it destroys one.
     communicators: Vec<Communicator>,
 }
@@ -294,6 +297,7 @@ impl Executable {
             graph,
             launchable: null_mut(),
             functions: Vec::new(),
+            captured: Vec::new(),
             communicators: Vec::new(),
         })
     }
@@ -525,7 +529,7 @@ impl Graph {
         if collective {
             // No argument is among their tensors, so all their addresses are known.
             let mut found = Vec::new();
-            collectives(&layout, &prepared.frame, false, &mut found);
+            collectives(&layout, &prepared.frame, &mut found);
             for collective in &found {
                 collective.among.status()?;
             }
@@ -680,7 +684,7 @@ impl Prepared {
             // them.
             self.captured = unsafe { capture.go() }?;
         }
-        Ok(())
+        refuse_host_calls(&self.frame, &self.captured, &mut 0, false)
     }
 
     fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan) -> Result<State, RuntimeError> {
@@ -703,21 +707,25 @@ impl Prepared {
         let mut builder = Builder {
             gpu,
             layout,
-            works: works.into_iter(),
-            captured: captured.into_iter(),
+            works,
+            captured,
             conditions: vec![0; layout.slots.len()],
             condition_kernels: conditions,
             ragged_kernels,
-            tables: tables.into_iter(),
+            tables,
+            at: Cursor::default(),
+            writing_out: false,
             executable,
             uses: Vec::new(),
         };
-        builder.add(graph, frame, plan)?;
+        builder.add(graph, &frame, plan, &[])?;
         let Builder {
             mut executable,
             uses,
+            captured,
             ..
         } = builder;
+        executable.captured = captured;
         let mut launchable = null_mut();
         // SAFETY: the graph is complete, and no other thread has it.
         unsafe { sys::cuGraphInstantiateWithFlags(&mut launchable, graph, 0) }.result()?;
@@ -760,7 +768,7 @@ fn bind_all(
 }
 
 /// Adds the collectives of `frame` and its loops to `found`, in the order all ranks have them.
-fn collectives(layout: &Layout, frame: &Frame, in_loop: bool, found: &mut Vec<Uncaptured>) {
+fn collectives(layout: &Layout, frame: &Frame, found: &mut Vec<Uncaptured>) {
     for node in &frame.nodes {
         match &node.action {
             Action::Collective {
@@ -780,10 +788,9 @@ fn collectives(layout: &Layout, frame: &Frame, in_loop: bool, found: &mut Vec<Un
                     kind: *kind,
                     from: from.clone(),
                     parts: pairs.iter().map(part).collect(),
-                    in_loop,
                 });
             }
-            Action::Loop { body, .. } => collectives(layout, body, true, found),
+            Action::Loop { body, .. } => collectives(layout, body, found),
             _ => {}
         }
     }
@@ -829,27 +836,33 @@ impl ConditionKernels {
 struct Builder<'a> {
     gpu: &'a Gpu,
     layout: &'a Layout,
-    works: std::vec::IntoIter<Option<Work>>,
-    captured: std::vec::IntoIter<Captured>,
+    works: Vec<Option<Work>>,
+    captured: Vec<Captured>,
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
     ragged_kernels: Option<RaggedKernels>,
     /// The address of the table of each ragged all-to-all, in the order the builder comes to them.
-    tables: std::vec::IntoIter<u64>,
+    tables: Vec<u64>,
+    /// The next of `works`, `captured` and `tables`, which a loop written out comes to again each turn.
+    at: Cursor,
+    /// Whether it is writing out a loop, whose collectives' graphs it copies for each turn.
+    writing_out: bool,
     executable: Executable,
     /// The nodes of operations that use arguments, those in loops among them.
     uses: Vec<(sys::CUgraphNode, Action)>,
 }
 
 impl Builder<'_> {
-    /// Adds the operations of `frame` to `graph`, with the waits of `plan`.
+    /// Adds the operations of `frame` to `graph`, with the waits of `plan`, those that wait for none of them after
+    /// `after`. Returns those of them that none waits for.
     fn add(
         &mut self,
         graph: sys::CUgraph,
-        frame: Frame,
+        frame: &Frame,
         plan: &StepPlan,
-    ) -> Result<(), RuntimeError> {
+        after: &[sys::CUgraphNode],
+    ) -> Result<Vec<sys::CUgraphNode>, RuntimeError> {
         // An operation before a loop may set its condition, so the handles come first.
         for node in &frame.nodes {
             if let Action::Loop { condition, .. } = node.action {
@@ -857,16 +870,21 @@ impl Builder<'_> {
             }
         }
         let mut nodes: Vec<sys::CUgraphNode> = Vec::with_capacity(frame.nodes.len());
+        let mut waited = vec![false; frame.nodes.len()];
         let mut loops = plan.loops.iter();
-        for (node, waits) in frame.nodes.into_iter().zip(&plan.plan.waits) {
-            let waits: Vec<sys::CUgraphNode> = waits.iter().map(|&first| nodes[first]).collect();
-            let given = self.layout.uses_arguments(&node);
+        for (node, waits) in frame.nodes.iter().zip(&plan.plan.waits) {
+            waits.iter().for_each(|&first| waited[first] = true);
+            let waits: Vec<sys::CUgraphNode> = match waits.is_empty() {
+                true => after.to_vec(),
+                false => waits.iter().map(|&first| nodes[first]).collect(),
+            };
+            let given = self.layout.uses_arguments(node);
             nodes.push(match node.action {
                 Action::Collective { .. } => self.collective(graph, &waits)?,
                 Action::Launch { .. } | Action::Fill { .. } | Action::Copy { .. } => {
                     let added = self.plain(graph, &waits, &node.action)?;
                     if given {
-                        self.uses.push((added, node.action));
+                        self.uses.push((added, node.action.clone()));
                     }
                     added
                 }
@@ -899,11 +917,12 @@ impl Builder<'_> {
                     per_peer,
                     row_bytes,
                     rows,
-                    among,
+                    ref among,
                     ..
                 } => {
                     let at = |slot: usize| Param::U64(self.layout.addresses[slot]);
-                    let table = self.tables.next().expect("every ragged all-to-all has a table");
+                    let table = self.tables[self.at.table];
+                    self.at.table += 1;
                     let kernels = (self.ragged_kernels.clone()).expect("a step with ragged all-to-alls has its kernels");
                     let params = vec![
                         at(operand),
@@ -944,17 +963,48 @@ impl Builder<'_> {
                     }
                 }
                 Action::Loop {
-                    condition, body, ..
+                    condition,
+                    until,
+                    ref body,
+                    ..
                 } => {
-                    let (added, turn) =
-                        self.while_node(graph, &waits, self.conditions[condition])?;
                     let (_, plan) = loops.next().expect("every loop has a plan");
-                    self.add(turn, body, plan)?;
-                    added
+                    // CUDA runs no graph in a loop that calls the host or uses events, as NCCL's do where it
+                    // reaches another machine, and says no more than that it is invalid.
+                    let calls_host = (self.captured[self.at.collective..][..collectives_in(body)].iter())
+                        .any(|captured| captured.calls_host);
+                    match (calls_host, until) {
+                        (false, _) => {
+                            let (added, turn) = self.while_node(graph, &waits, self.conditions[condition])?;
+                            self.add(turn, body, plan, &[])?;
+                            added
+                        }
+                        // Its turns written out, each after the one before.
+                        (true, Until::Turns(turns)) => {
+                            let (first, mut last) = (self.at, waits);
+                            let outer = std::mem::replace(&mut self.writing_out, true);
+                            for _ in 0..turns {
+                                self.at = first;
+                                let ends = self.add(graph, body, plan, &last)?;
+                                last = vec![self.empty(graph, &ends)?];
+                            }
+                            self.writing_out = outer;
+                            last[0]
+                        }
+                        (true, Until::Zero(_)) => unreachable!("such a loop is refused once captured"),
+                    }
                 }
             });
         }
-        Ok(())
+        let ends = nodes.iter().zip(waited).filter(|(_, waited)| !waited).map(|(node, _)| *node);
+        Ok(ends.collect())
+    }
+
+    /// A node of `graph` that does nothing, after `waits`.
+    fn empty(&self, graph: sys::CUgraph, waits: &[sys::CUgraphNode]) -> Result<sys::CUgraphNode, DriverError> {
+        let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EMPTY);
+        // SAFETY: as in `launch`.
+        unsafe { add_node(graph, waits, &mut node) }
     }
 
     fn condition_kernels(&self) -> &ConditionKernels {
@@ -967,7 +1017,8 @@ impl Builder<'_> {
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
     ) -> Result<sys::CUgraphNode, DriverError> {
-        let mut captured = self.captured.next().expect("every collective was captured");
+        let captured = &mut self.captured[self.at.collective];
+        self.at.collective += 1;
         self.executable.communicators.push(captured.among.clone());
         // Where NCCL had nothing to do, there is still something for others to wait for.
         let empty = captured.nodes()?.is_empty();
@@ -976,16 +1027,17 @@ impl Builder<'_> {
             false => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH,
         };
         let mut node = zeroed_node(kind);
+        // A copy for each turn of a loop written out, else the captured graph itself.
+        let ownership = match self.writing_out {
+            true => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE,
+            false => sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE,
+        };
         if !empty {
-            node.__bindgen_anon_1.graph = sys::CUDA_CHILD_GRAPH_NODE_PARAMS {
-                graph: captured.graph,
-                ownership:
-                    sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE,
-            };
+            node.__bindgen_anon_1.graph = sys::CUDA_CHILD_GRAPH_NODE_PARAMS { graph: captured.graph, ownership };
         }
         // SAFETY: as in `launch`; the captured graph is no part of another.
         let added = unsafe { add_node(graph, waits, &mut node) }?;
-        if !empty {
+        if !empty && !self.writing_out {
             // It is `graph`'s now, and destroyed with it.
             captured.graph = null_mut();
         }
@@ -1016,7 +1068,8 @@ impl Builder<'_> {
             Action::Fill { slot, byte, span } => self.layout.fill(context, slot, byte, span),
             Action::Copy { from, to } => self.layout.copy(context, from, to),
             _ => {
-                let work = self.works.next().flatten().expect("every launch was bound");
+                let work = self.works[self.at.work].clone().expect("every launch was bound");
+                self.at.work += 1;
                 return self.launch(graph, waits, work);
             }
         };
@@ -1077,6 +1130,45 @@ fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
 
 /// The threads of a block of the ragged all-to-all's kernel, each moving sixteen bytes at a time where it can.
 const RAGGED_THREADS: u32 = 256;
+
+/// Where a [`Builder`] is in the launches, collectives and ragged all-to-alls of a step, in the order it comes to them.
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    work: usize,
+    collective: usize,
+    table: usize,
+}
+
+/// Refuses a loop whose turns its data decides, `in_open` or in `frame`, with a collective in it that calls the host
+/// (`Captured::calls_host`), which CUDA runs in no loop of a graph; one of a fixed number of turns is written out. Each
+/// of `captured` is of the collective of `frame` and its loops that `at` comes to in turn.
+fn refuse_host_calls(frame: &Frame, captured: &[Captured], at: &mut usize, in_open: bool) -> Result<(), RuntimeError> {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::Collective { .. } => {
+                if in_open && captured[*at].calls_host {
+                    return Err(RuntimeError::Loop("a call to the host"));
+                }
+                *at += 1;
+            }
+            Action::Loop { until, body, .. } => {
+                refuse_host_calls(body, captured, at, in_open || matches!(until, Until::Zero(_)))?
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The collectives of `frame` and its loops.
+fn collectives_in(frame: &Frame) -> usize {
+    let each = |node: &Node| match &node.action {
+        Action::Collective { .. } => 1,
+        Action::Loop { body, .. } => collectives_in(body),
+        _ => 0,
+    };
+    frame.nodes.iter().map(each).sum()
+}
 
 /// The kernels of `ragged.ptx`: one that sends a rank's rows, and one its group's devices wait for each other at.
 #[derive(Clone)]

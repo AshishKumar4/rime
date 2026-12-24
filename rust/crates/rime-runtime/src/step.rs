@@ -71,6 +71,7 @@ pub(crate) struct Slot {
 }
 
 /// Operations that run in one graph: the step's, or one turn of a loop's.
+#[derive(Clone)]
 pub(crate) struct Frame {
     /// No other frame has it, of this step or another.
     pub(crate) id: u64,
@@ -87,12 +88,14 @@ impl Frame {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     /// What it does with each slot.
     pub(crate) accesses: Vec<Access>,
     pub(crate) action: Action,
 }
 
+#[derive(Clone)]
 pub(crate) enum Action {
     Launch {
         kernel: Kernel,
@@ -508,7 +511,7 @@ impl Step {
     /// The collectives of a step run one at a time, in the order they are added, whichever ranks they are
     /// among: NCCL can hang otherwise. Other operations run beside them where nothing makes them wait.
     ///
-    /// In a loop, the ranks must be of one machine: see [`RuntimeError::Loop`].
+    /// In a loop whose turns its data decides, the ranks must be of one machine: see [`RuntimeError::Loop`].
     pub fn collective(
         &mut self,
         among: &Communicator,

@@ -417,6 +417,7 @@ CUresult become(Node* node, CUgraphNodeParams* params) {
 
 // Tells the communicators of a graph, and of its loops, that it is gone.
 void forget(Graph* graph);
+Graph* copied(const Graph* graph);
 
 }  // namespace
 
@@ -755,8 +756,13 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
         case CU_GRAPH_NODE_TYPE_EMPTY: break;
         case CU_GRAPH_NODE_TYPE_GRAPH: {
             auto* child = of(params->graph.graph);
-            // Cloned, it would be two graphs to destroy. CUDA does not say that it takes an empty one.
-            if (params->graph.ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE || child->moved || child->nodes.empty())
+            auto ownership = params->graph.ownership;
+            // CUDA does not say that it takes an empty one, or one that is part of another.
+            if ((ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE && ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE) ||
+                child->moved || child->nodes.empty())
+                return CUDA_ERROR_INVALID_VALUE;
+            // A copy is a graph of its own, and the one copied is still the caller's to destroy.
+            if (ownership == CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE && !(child = copied(child)))
                 return CUDA_ERROR_INVALID_VALUE;
             child->moved = true;
             node->child = child;
