@@ -142,11 +142,13 @@ impl Stage4RecurrenceKind {
 
     /// Whether its plan carries the requested chunk size and value block (a chunked kind's).
     const fn chunked(self) -> bool {
-        matches!(
-            self,
-            Self::ChunkBwdDqDh | Self::ChunkBwdWyKey | Self::ChunkFwdWu | Self::ChunkFwdH | Self::ChunkFwdO
-                | Self::ChunkWuBwd
-        )
+        matches!(self, Self::ChunkBwdDqDh | Self::ChunkBwdWyKey) || self.grouped()
+    }
+
+    /// Whether its plan states its keys' heads (`Stage4RecurrencePlan::key_heads`): the delta rule's chunked
+    /// stages, which read the layer's `[B, T, H, D]` operands and grouped keys in place.
+    const fn grouped(self) -> bool {
+        matches!(self, Self::ChunkFwdWu | Self::ChunkFwdH | Self::ChunkFwdO | Self::ChunkWuBwd)
     }
 
     fn from_u8(tag: u8) -> Result<Self, XlaError> {
@@ -445,6 +447,7 @@ impl Stage4RecurrencePlan {
             }
             Stage4RecurrenceKind::ChunkBwdDqDh => {
                 if self.num_heads != 1
+                    || self.key_heads != 0
                     || self.key_dim == 0
                     || self.conv_width != 0
                     || self.has_skip
@@ -457,6 +460,7 @@ impl Stage4RecurrencePlan {
             }
             Stage4RecurrenceKind::ChunkBwdWyKey => {
                 if self.num_heads != 1
+                    || self.key_heads != 0
                     || self.key_dim == 0
                     || self.conv_width != 0
                     || self.has_skip
@@ -837,7 +841,9 @@ impl Stage4RecurrencePlan {
         } else if self.kind.chunked() {
             out.extend_from_slice(&self.requested_chunk_size.to_le_bytes());
             out.extend_from_slice(&self.requested_value_block.to_le_bytes());
-            out.extend_from_slice(&self.key_heads.to_le_bytes());
+            if self.kind.grouped() {
+                out.extend_from_slice(&self.key_heads.to_le_bytes());
+            }
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1007,7 +1013,7 @@ impl Stage4RecurrencePlan {
         } else {
             (false, 0, 0, None)
         };
-        let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
+        let key_heads = if kind.grouped() { cur.read_u32()? } else { 0 };
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {

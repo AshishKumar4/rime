@@ -208,7 +208,7 @@ pub(super) fn emit_copy_rows(
     rows: u32,
     row_bytes: u32,
     smem_row_bytes: u32,
-    stride_bytes: u32,
+    stride_bytes: u64,
     core_matrix: bool,
     tail: Tail,
     threads: u32,
@@ -238,9 +238,12 @@ pub(super) fn emit_copy_rows(
     };
     body.push("selp.u32 %r_src_sz, 16, 0, %p_in;".into());
     body.push("selp.u32 %r_idx, %r_lcb, 0, %p_in;".into());
-    body.push(format!("mad.lo.u32 %r_idx, {read_row}, {stride_bytes}, %r_idx;"));
-    body.push("cvt.u64.u32 %rd_off, %r_idx;".into());
+    // The row's place in 64 bits: rows of many heads' tokens lie further apart than a u32 reaches.
+    body.push(format!("cvt.u64.u32 %rd_off, {read_row};"));
+    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {stride_bytes};"));
     body.push(format!("add.u64 %rd_ptr, {src}, %rd_off;"));
+    body.push("cvt.u64.u32 %rd_off, %r_idx;".into());
+    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
     if core_matrix {
         emit_core_matrix_addr(body, "%r_saddr", dst, "%r_lr", "%r_lcb", smem_row_bytes);
     } else {
@@ -1001,7 +1004,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes,
+                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, u64::from(stride_bytes),
                 core_matrix, tail, plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
