@@ -602,20 +602,6 @@ impl<'a> Hooked<'a> {
         }
     }
 
-    /// Zero stored at `element` in each further output: a grouped product's rows past its groups
-    /// (`epilogue::emit_gmm_unrouted_tail_fill`), which no program runs at.
-    pub fn store_zeros(&self, body: &mut Vec<String>, element: Element<'_>) {
-        body.push("mov.u32 %hkr3, 0;".into());
-        for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
-            emit_stored_address(body, made.dtype, &format!("{}{output}", OUTPUT.1), element.stored, element.col, element.cols);
-            let width = match made.dtype.bytes() {
-                1 => "u8",
-                2 => "u16",
-                _ => "u32",
-            };
-            body.push(format!("st.global.{width} [%hkd0], %hkr3;"));
-        }
-    }
 }
 
 /// The kept register of further output `output` (from 1) at `column` of a row of `width`.
