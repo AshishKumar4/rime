@@ -135,15 +135,17 @@ pub fn rewrite_graph_admitted_with(
     options: &RewriteOptions,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
-    let sm = target
-        .to_target_sm()
-        .filter(|sm| {
-            driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
-        })
-        .ok_or_else(|| XlaError::Wire(format!("unsupported CUDA target {target:?}")))?;
-    let facts = device_facts(sm, target.smem_per_block_optin, target.sm_count)
-        .map_err(XlaError::Verification)?;
     graph.validate().map_err(XlaError::Wire)?;
+    // Unsupported CUDA SMs (e.g. sm_75, base sm_90) or drivers below a target's minimum PTX ISA
+    // cleanly emit zero rewrites rather than turning plain XLA computations into errors.
+    let Some(sm) = target.to_target_sm().filter(|sm| {
+        driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
+    }) else {
+        return Ok(RewritePlan { replacements: Vec::new() });
+    };
+    let Ok(facts) = device_facts(sm, target.smem_per_block_optin, target.sm_count) else {
+        return Ok(RewritePlan { replacements: Vec::new() });
+    };
     Ok(rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
         plan_replacement(target, rep).is_some_and(|plan| also(rep, &plan))
     }))
@@ -780,6 +782,20 @@ mod tests {
         .encode()
         .expect("encode cyclic RXGW");
         assert!(GraphRewriteRequest::decode(&bad_bytes).is_err());
+
+        // Unsupported SM (sm_75) and below-minimum driver PTX ceiling (sm_103a with PTX 8.4)
+        // must cleanly return an empty RewritePlan (zero rewrites, no error).
+        let sm75 = DeviceTarget { sm_major: 7, sm_minor: 5, arch_suffix: ArchSuffix::Base, ..target };
+        let old_drv = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 4, ..target };
+        for unavailable in [sm75, old_drv] {
+            let resp = rewrite_computation(&GraphRewriteRequest {
+                target: unavailable,
+                options: RewriteOptions::default(),
+                graph: req_rt.graph.clone(),
+            })
+            .expect("unavailable target cleanly returns empty plan");
+            assert!(resp.plan.replacements.is_empty());
+        }
     }
 
     #[cfg(not(miri))]
