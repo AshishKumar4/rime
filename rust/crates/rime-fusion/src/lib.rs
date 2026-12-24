@@ -34,15 +34,13 @@ pub(crate) fn dram_bytes_per_sec(facts: NvidiaTargetFacts) -> f64 {
         .unwrap_or(1.5e12)
 }
 
-/// Returns the catalog per-kernel launch/step overhead (seconds) for `facts.target_sm`.
+/// Returns the catalog per-kernel launch overhead (seconds) for `facts.target_sm`:
+/// prefers measured `launch_seconds`, falling back to `step_seconds` (never `kernel_step_seconds`,
+/// which is an intra-kernel scheduler tick rather than a separate kernel launch).
 pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
     target_for_sm(facts.target_sm)
         .ok()
-        .and_then(|spec| {
-            spec.launch_seconds()
-                .or_else(|| spec.kernel_step_seconds())
-                .or_else(|| spec.step_seconds())
-        })
+        .and_then(|spec| spec.launch_seconds().or_else(|| spec.step_seconds()))
         .filter(|&s| s.is_finite() && s > 0.0)
         .unwrap_or(0.0)
 }
@@ -632,7 +630,13 @@ mod tests {
 
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1);
-            let AttrVal::Str(epi_s) = &plan.replacements[0].attrs.iter().find(|(k, _)| k == "hook").unwrap().1 else {
+            let AttrVal::Str(epi_s) = &plan.replacements[0]
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "hook")
+                .unwrap_or_else(|| panic!("expected hook in {:?}", plan.replacements[0]))
+                .1
+            else {
                 panic!("expected hook");
             };
             let prog = Program::parse(epi_s).unwrap();
@@ -692,7 +696,13 @@ mod tests {
             assert_eq!(idx.scalar_const(&g, c_b[0]).and_then(|c| c.as_f64()), Some(1.0));
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1);
-            let AttrVal::Str(epi_s) = &plan.replacements[0].attrs.iter().find(|(k, _)| k == "hook").unwrap().1 else {
+            let AttrVal::Str(epi_s) = &plan.replacements[0]
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "hook")
+                .unwrap_or_else(|| panic!("expected hook in {:?}", plan.replacements[0]))
+                .1
+            else {
                 panic!("expected hook");
             };
             let prog = Program::parse(epi_s).unwrap();
