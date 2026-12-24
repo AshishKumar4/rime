@@ -23,8 +23,9 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
-    format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
+    emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row, emit_tma_kn_b_atoms,
+    format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, step_scale_registers, step_scale_row,
+    validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
@@ -414,12 +415,18 @@ fn build_stage4_gemm_abi_and_params(
         GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 => {}
         GemmScaleMode::StepScales1x128 => {
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: 128 };
+            // B's a scale each column, or each 128 (`input_tiled_scales`, `step_scale_row`).
+            let b_columns = if spec.input_tiled_scales {
+                DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 }
+            } else {
+                eq_n
+            };
             params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, b_columns, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
         }
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 => {
@@ -818,6 +825,7 @@ fn build_stage4_hopper_wgmma(
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
     emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     staging.emit_setup(&mut body);
     body.push(format!("add.u32 %r_tm, %r_M, {};", plan.tile_m - 1));
     body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
@@ -1108,8 +1116,9 @@ fn build_stage4_hopper_wgmma(
                     body.push("mov.f32 %f_cs, 0f00000000;".into());
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                     body.push(format!("@!%p_col_ok bra {lbl};"));
-                    body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_N;".into());
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                    let col = emit_step_scale_column(body, "%r_gcol", spec.input_tiled_scales);
+                    body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(spec.input_tiled_scales)));
+                    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
                     body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                     body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
@@ -1377,6 +1386,7 @@ fn build_stage4_hopper_wgmma(
     ];
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_s", n_acc_regs));
+        reg_decls.push(step_scale_registers());
     }
     if !staging.is_empty() {
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_a", "%rd_b", "%rd_b1"]));
@@ -1502,6 +1512,7 @@ fn build_stage4_mma_sync(
     }
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
     emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     // Row byte stride of K for `cp.async.cg` bounds checks.
     let k_elem_shift = match req.dtype {
         MmaDType::Tf32 => 2u32,
@@ -1711,8 +1722,10 @@ fn build_stage4_mma_sync(
                             body.push(format!("mov.f32 {sreg}, 0f00000000;"));
                             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                             body.push(format!("@!%p_col_ok bra {lbl};"));
-                            body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, %r_N;"));
-                            body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                            let col = emit_step_scale_column(body, "%r_gcol", spec.input_tiled_scales);
+                            let row = step_scale_row(spec.input_tiled_scales);
+                            body.push(format!("mul.wide.u32 %rd_ep_off, {kidx}, {row};"));
+                            body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
                             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                             body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
@@ -2264,6 +2277,7 @@ fn build_stage4_mma_sync(
                 "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
+        step_scale_registers(),
     ];
     if a_read.is_some() || b_read.is_some() {
         reg_decls = with_tile_read_registers(reg_decls);
@@ -2337,10 +2351,11 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    // Input scales in tiles: block-scaled inputs' (`[.., 32, 16]` tiles), or B's step scales one each 128 columns.
     if spec.input_tiled_scales
         && !matches!(
             spec.req.scale_mode,
-            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::StepScales1x128
         )
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());

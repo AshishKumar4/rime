@@ -31,9 +31,9 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
-    format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
-    validate_gemm_round_pre_act,
+    emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row, emit_tma_kn_b_atoms,
+    epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major,
+    legalize_gemm_isa_request, step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
 use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, epilogue_element};
@@ -509,11 +509,17 @@ fn build_gmm_abi_and_params(
             dims: [k_blocks, DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
+        // A scale each column, or each 128 (`input_tiled_scales`: blockwise FP8's 128×128 weight blocks).
+        let columns = if spec.input_tiled_scales {
+            DimConstraint::CeilDivArgDim { arg: 1, dim: w_n_dim, div: 128 }
+        } else {
+            eq_n
+        };
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(3),
-            dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, k_blocks, eq_n, d_any, d_any],
+            dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, k_blocks, columns, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
@@ -947,6 +953,7 @@ fn build_gmm_hopper(
     }
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
     emit_gated_rows(&mut body, is_gated, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     if req.dtype.is_block_scaled_fp4() {
         body.push("shr.u32 %r_kbytes, %r_K, 1;".into());
     } else {
@@ -1289,7 +1296,7 @@ fn build_gmm_hopper(
     // zero (the tile's first step's are zeroed before its walk).
     let promote = |body: &mut Vec<String>, _kidx: &str| {
         if has_step_scales {
-            emit_promote_step(body, n_groups, is_gated, has_gather, first);
+            emit_promote_step(body, n_groups, (is_gated, has_gather, first, spec.input_tiled_scales));
             for fi in 0..n_acc_regs {
                 body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
             }
@@ -1457,6 +1464,7 @@ fn build_gmm_hopper(
             PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::U32, &["%r_tmp"]),
             PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+            step_scale_registers(),
         ]);
     }
     let reg_decls = staging.with_registers(reg_decls);
@@ -1483,8 +1491,12 @@ fn build_gmm_hopper(
 /// of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's (`sfb[group][k][col]`, a bank's
 /// group its matrix's, `bank_group`; a gated pair's up half at `ldo` past its gate's), into `%f_s*`; rows past the
 /// group, gathered rows past the source's (a table's -1 or `M_src`, whose A the copies zero) and columns past N add
-/// nothing.
-fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_gather: bool, first: bool) {
+/// nothing. `tiled`: the column scales one each 128 columns (`step_scale_row`).
+fn emit_promote_step(
+    body: &mut Vec<String>,
+    n_groups: u32,
+    (is_gated, has_gather, first, tiled): (bool, bool, bool, bool),
+) {
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
@@ -1517,7 +1529,7 @@ fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_
     }
     // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
     body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, %r_kidx;", bank_group(first)));
-    body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
+    body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {};", step_scale_row(tiled)));
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
     body.push("add.u32 %r_gc0, %r_bcol, %r_pr;".into());
@@ -1533,7 +1545,8 @@ fn emit_promote_step(body: &mut Vec<String>, n_groups: u32, is_gated: bool, has_
             body.push("mov.f32 %f_cs, 0f00000000;".into());
             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
             body.push(format!("@!%p_col_ok bra {label};"));
-            body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+            let col = emit_step_scale_column(body, "%r_gcol", tiled);
+            body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
             body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
             body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
             body.push(format!("{label}:"));
@@ -1694,6 +1707,7 @@ fn build_gmm_mma_sync(
     body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
     emit_gated_rows(&mut body, is_gated, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     if req.dtype.is_block_scaled_fp4() {
         body.push("shr.u32 %r_kbytes, %r_K, 1;".into());
     } else {
@@ -2034,7 +2048,7 @@ fn build_gmm_mma_sync(
             if has_step_scales {
                 emit_promote_mma_sync_step(
                     body, kidx, (m_atoms, n_atoms), (warp_m, if is_gated { warp_n / 2 } else { warp_n }), is_gated,
-                    (has_gather, first),
+                    (has_gather, first, spec.input_tiled_scales),
                 );
             }
     };
@@ -2518,6 +2532,7 @@ fn build_gmm_mma_sync(
             PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs0", "%f_cs1"]),
             PtxRegDecl::named(PtxType::U64, &["%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
+            step_scale_registers(),
         ]);
     }
     if first {
@@ -2550,14 +2565,14 @@ fn build_gmm_mma_sync(
 /// its row's scale of the step (`sfa[k][row]`, a gathered row's its source row's) and its column's
 /// (`sfb[group][k][col]`, a bank's group its matrix's, `bank_group`; a gated pair's up half at `ldo` past its
 /// gate's), into `%f*`; rows past the group, gathered rows past the source's (a table's -1 or `M_src`, whose A the
-/// copies zero) and columns past N add nothing.
+/// copies zero) and columns past N add nothing. `tiled`: the column scales one each 128 columns (`step_scale_row`).
 fn emit_promote_mma_sync_step(
     body: &mut Vec<String>,
     kidx: &str,
     (m_atoms, n_atoms): (u32, u32),
     (warp_m, warp_out_n): (u32, u32),
     is_gated: bool,
-    (has_gather, first): (bool, bool),
+    (has_gather, first, tiled): (bool, bool, bool),
 ) {
     body.push("and.b32 %r_ln, %r_tid, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -2569,7 +2584,7 @@ fn emit_promote_mma_sync_step(
     body.push("add.u32 %r_cbase_tile, %r_cbase_tile, %r_tmp;".into());
     // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
     body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, {kidx};", bank_group(first)));
-    body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_N;".into());
+    body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {};", step_scale_row(tiled)));
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
     let half = n_atoms / 2;
@@ -2706,6 +2721,7 @@ fn build_gmm_weight_only_mxfp8(
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
 
     emit_gated_rows(&mut body, is_gated, spec.b_parts);
+    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     body.push("shl.b32 %r_kbytes, %r_K, 1;".into());
     body.push("shr.u32 %r_kblks, %r_K, 5;".into());
     body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_K;".into());
@@ -3141,7 +3157,8 @@ pub fn plan_grouped_gmm_called(
     );
     let is_weight_only_mxfp8 = matches!(spec.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
     if (spec.b_kn && (is_block_scaled_in || is_weight_only_mxfp8))
-        || (spec.input_tiled_scales && !is_block_scaled_in)
+        // Input scales in tiles: block-scaled inputs', or each matrix's step scales one each 128 columns.
+        || (spec.input_tiled_scales && !is_block_scaled_in && !spec.req.scale_mode.is_per_step())
         || !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
         || !parts_taken(spec.b_parts, spec.req, hooks.b.is_some())
     {
@@ -3863,7 +3880,8 @@ fn emit_promote_tgmm_step(body: &mut Vec<String>, n_groups: u32) {
             body.push("mov.f32 %f_cs, 0f00000000;".into());
             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_K;".into());
             body.push(format!("@!%p_col_ok bra {label};"));
-            body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+            let col = emit_step_scale_column(body, "%r_gcol", tiled);
+            body.push(format!("mul.wide.u32 %rd_ep_off, {col}, 4;"));
             body.push("add.u64 %rd_ep_ptr, %rd_sfb_k, %rd_ep_off;".into());
             body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
             body.push(format!("{label}:"));

@@ -453,7 +453,12 @@ impl Stage4GemmPlan {
             self.req.scale_mode,
             GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
         );
+        // Input scales in tiles: block-scaled inputs', or a dense or grouped GEMM's B step scales one each 128
+        // columns.
+        let step_tiles = self.req.scale_mode.is_per_step()
+            && matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm);
         if self.input_tiled_scales
+            && !step_tiles
             && (!is_block_scaled_in
                 || !matches!(
                     self.req.kind,
@@ -463,7 +468,7 @@ impl Stage4GemmPlan {
                 ))
         {
             return Err(
-                "input_tiled_scales=true requires block-scaled MXFP8/NVFP4 dense or grouped GEMM"
+                "input_tiled_scales=true requires block-scaled MXFP8/NVFP4 dense or grouped GEMM, or step scales"
                     .into(),
             );
         }
@@ -1543,12 +1548,18 @@ fn build_gemm_plan(
                 GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
             );
             let scale_op_idx = past + if matches!(kind, GemmKernelKind::Dense) { 2usize } else { 3usize };
-            let input_tiled_scales = is_bs_in
-                && req.operands.get(scale_op_idx).is_some_and(|s| s.dims.len() == 4);
+            // B's step scales one each 128 columns (blockwise FP8's 128×128 weight blocks, read where they lie)
+            // where their last axis holds N's 128s, not N.
+            let tiled_steps = matches!(scale_mode, GemmScaleMode::StepScales1x128)
+                && req.operands.get(scale_op_idx + 1).and_then(|scales| scales.dims.last()).is_some_and(
+                    |&columns| columns != u64::from(n) && columns == u64::from(n).div_ceil(128),
+                );
+            let input_tiled_scales = tiled_steps
+                || (is_bs_in && req.operands.get(scale_op_idx).is_some_and(|s| s.dims.len() == 4));
             let out_tiled_scales = if output_dtype.is_block_quant() {
                 tiled_scales
             } else {
-                if tiled_scales && !input_tiled_scales {
+                if tiled_scales && !(input_tiled_scales && is_bs_in) {
                     return Ok(Err(
                         "tiled_scales=true requires either block-quantized output_dtype or rank-4 tiled input scales"
                             .into(),

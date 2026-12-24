@@ -16,7 +16,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::grouped::emit_scattered_row;
 use crate::codegen::gemm::hooked::{Element, Hooked};
 use crate::codegen::gemm::staging::at;
-use crate::codegen::ir::{MmaDType, PtxParam, SwizzleMode};
+use crate::codegen::ir::{MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode};
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
@@ -1040,6 +1040,36 @@ pub enum TileRowSource<'a> {
         up: Option<&'a str>,
         warp_n: u32,
     },
+}
+
+/// The register holding a row's length of B's step scales (`GemmScaleMode::StepScales1x128`'s `sfb`, a row each
+/// 128 steps of K): `%r_N`, a scale each column, or `%r_sfb_n` (`emit_step_scale_row`) where they lie one each 128
+/// columns (`tiled`, `[.., K / 128, ceil(N / 128)]`: blockwise FP8's 128×128 weight blocks, read where they lie).
+pub(crate) const fn step_scale_row(tiled: bool) -> &'static str {
+    if tiled { "%r_sfb_n" } else { "%r_N" }
+}
+
+/// Sets `%r_sfb_n` (`step_scale_row`) where B's step scales lie one each 128 columns, once `%r_N` holds N.
+pub(crate) fn emit_step_scale_row(body: &mut Vec<String>, tiled: bool) {
+    if tiled {
+        body.push("add.u32 %r_sfb_n, %r_N, 127;".into());
+        body.push("shr.u32 %r_sfb_n, %r_sfb_n, 7;".into());
+    }
+}
+
+/// The register with output column `col`'s place in its row of B's step scales (`step_scale_row`): the column, or
+/// its block of 128 (`%r_sfb_c`) where they lie one each 128 columns.
+pub(crate) fn emit_step_scale_column(body: &mut Vec<String>, col: &str, tiled: bool) -> String {
+    if !tiled {
+        return col.to_string();
+    }
+    body.push(format!("shr.u32 %r_sfb_c, {col}, 7;"));
+    "%r_sfb_c".into()
+}
+
+/// The registers B's step scales lying one each 128 columns use (`emit_step_scale_row`, `emit_step_scale_column`).
+pub(crate) fn step_scale_registers() -> PtxRegDecl {
+    PtxRegDecl::named(PtxType::U32, &["%r_sfb_n", "%r_sfb_c"])
 }
 
 /// Puts in `lr_reg` the row of the operand that tile row `lr_reg` is (`row_src`), and whether there is one

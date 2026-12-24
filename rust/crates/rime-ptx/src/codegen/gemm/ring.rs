@@ -25,9 +25,9 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
-    emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem,
-    emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
-    epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
+    emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
+    emit_step_scale_row, emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
+    epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_load_scatter,
@@ -1426,6 +1426,8 @@ fn build_ws_tcgen05_kernel(
     // Gathered rows that start 16 bytes apart are copied right to their place, if TMA loads B. Others are staged.
     let a_copied = has_gather && plan.uses_tma;
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    // B's step scales one each 128 columns (`input_tiled_scales`, `step_scale_row`).
+    let tiled_steps = has_step_scales && cfg.input_tiled_scales;
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     let is_block_scaled_in = matches!(
         req.scale_mode,
@@ -1654,6 +1656,7 @@ fn build_ws_tcgen05_kernel(
         }
     }
     emit_gated_rows(&mut body, is_swiglu, cfg.b_parts);
+    emit_step_scale_row(&mut body, tiled_steps);
     if !a_uses_tma || !b_uses_tma {
         let k_elem_shift = match req.dtype {
             MmaDType::Tf32 => 2u32,
@@ -1961,9 +1964,10 @@ fn build_ws_tcgen05_kernel(
                 body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
             }
             if setup_sfb_ptr && has_step_scales {
-                // The group's matrix's step scales: `sfb[group]`, `K / 128` rows of `N`.
+                // The group's matrix's step scales: `sfb[group]`, `K / 128` rows of `N` (of `ceil(N / 128)` where
+                // they lie one each 128 columns, `step_scale_row`).
                 body.push("shr.u32 %r_tmp, %r_K, 7;".into());
-                body.push("mul.wide.u32 %rd_ep_off, %r_N, %r_tmp;".into());
+                body.push(format!("mul.wide.u32 %rd_ep_off, {}, %r_tmp;", step_scale_row(tiled_steps)));
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                 body.push(format!("cvt.u64.u32 %rd_ep_ptr, {gw};"));
                 body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
@@ -2759,8 +2763,9 @@ fn build_ws_tcgen05_kernel(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push("mov.f32 %f_cs, 0f00000000;".into());
                 body.push(format!("@!%p_col_ok bra L_SS_C_{cc}_{c};"));
-                body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_N;".into());
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                let col = emit_step_scale_column(&mut body, "%r_gcol", tiled_steps);
+                body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(tiled_steps)));
+                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
                 body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                 body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
@@ -2798,8 +2803,9 @@ fn build_ws_tcgen05_kernel(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push("mov.f32 %f_cs, 0f00000000;".into());
                 body.push(format!("@!%p_col_ok bra L_SS_T_{c};"));
-                body.push("mul.wide.u32 %rd_ep_off, %r_kidx, %r_N;".into());
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                let col = emit_step_scale_column(&mut body, "%r_gcol", tiled_steps);
+                body.push(format!("mul.wide.u32 %rd_ep_off, %r_kidx, {};", step_scale_row(tiled_steps)));
+                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
                 body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
                 body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
@@ -2981,6 +2987,7 @@ fn build_ws_tcgen05_kernel(
     }
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
+        reg_decls.push(step_scale_registers());
     }
 
     PtxKernel {
