@@ -2081,6 +2081,16 @@ fn build_sku_from_pinned_facts(
 /// Single target-qualified catalog keyed by `(sku_id, isa)` paired with projection-bound
 /// provenance dependencies.
 pub fn catalog_skus_with_deps() -> BTreeMap<(String, String), CatalogTarget> {
+    skus().clone()
+}
+
+/// The catalog by `(sku_id, isa)`, built once from the pinned facts: every lookup of a compile reads it.
+fn skus() -> &'static BTreeMap<(String, String), CatalogTarget> {
+    static SKUS: OnceLock<BTreeMap<(String, String), CatalogTarget>> = OnceLock::new();
+    SKUS.get_or_init(built_skus)
+}
+
+fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
     let mut map: BTreeMap<(String, String), CatalogTarget> = BTreeMap::new();
     for doc in pinned_sku_facts() {
         let (key, target) =
@@ -2414,17 +2424,15 @@ pub fn catalog_skus_with_deps() -> BTreeMap<(String, String), CatalogTarget> {
 
 /// Single target-qualified catalog keyed by `(sku_id, isa)`.
 pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
-    catalog_skus_with_deps()
-        .into_iter()
-        .map(|(k, t)| (k, t.spec))
-        .collect()
+    skus().iter().map(|(k, t)| (k.clone(), t.spec.clone())).collect()
 }
 
 /// Looks up one catalog target (with projection-bound provenance deps) strictly by `(sku_id, isa)`.
 pub fn target_with_deps_by_sku(sku_id: &str, isa: &str) -> Result<CatalogTarget, FactsError> {
     let key = (sku_id.to_ascii_lowercase(), isa.to_string());
-    catalog_skus_with_deps()
-        .remove(&key)
+    skus()
+        .get(&key)
+        .cloned()
         .ok_or_else(|| FactsError::UnknownTarget(format!("{sku_id}@{isa}")))
 }
 
@@ -2459,7 +2467,17 @@ pub fn default_sku(generation: &str) -> Option<&'static str> {
 
 /// Generation-indexed catalog targets paired with projection-bound provenance dependencies.
 pub fn catalog_targets_with_deps() -> Vec<(String, CatalogTarget)> {
-    let skus = catalog_skus_with_deps();
+    generations().clone()
+}
+
+/// The catalog by generation, built once from the catalog by SKU.
+fn generations() -> &'static Vec<(String, CatalogTarget)> {
+    static GENERATIONS: OnceLock<Vec<(String, CatalogTarget)>> = OnceLock::new();
+    GENERATIONS.get_or_init(built_generations)
+}
+
+fn built_generations() -> Vec<(String, CatalogTarget)> {
+    let skus = skus();
     let mut out = Vec::with_capacity(DEFAULT_SKUS.len());
     for &(generation, sku, isa) in DEFAULT_SKUS {
         let mut target = skus
@@ -2480,17 +2498,14 @@ pub fn catalog_targets_with_deps() -> Vec<(String, CatalogTarget)> {
 /// in canonical insertion order (`sm75`, `sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`,
 /// `sm120`, `v2`, `v3`, `v4`, `v5e`, `v5p`, `v6e`, `tpu7x`).
 pub fn catalog_targets() -> Vec<(String, TargetSpec)> {
-    catalog_targets_with_deps()
-        .into_iter()
-        .map(|(g, t)| (g, t.spec))
-        .collect()
+    generations().iter().map(|(g, t)| (g.clone(), t.spec.clone())).collect()
 }
 
 pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget, FactsError> {
-    catalog_targets_with_deps()
-        .into_iter()
+    generations()
+        .iter()
         .find(|(gen_key, _)| gen_key == generation)
-        .map(|(_, target)| target)
+        .map(|(_, target)| target.clone())
         .ok_or_else(|| FactsError::UnknownTarget(generation.to_string()))
 }
 

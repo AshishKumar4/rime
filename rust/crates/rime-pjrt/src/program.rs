@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use rime_xla::loops::Pass;
 
 use crate::Error;
-use crate::composed::{Algorithm, Convolution, Fourier, Maker, Norm, Places, Windows};
+use crate::composed::{Algorithm, Arithmetic, Convolution, Fourier, Maker, Norm, Places, Rounded, Windows};
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::rename;
 use crate::number::{Class, Element, Number};
@@ -76,6 +76,9 @@ pub struct Function {
 pub struct Param {
     /// The result that takes over its memory, if the caller lets go of it.
     pub alias: Option<usize>,
+    /// Whether the caller lets go of its memory for whichever result of as many bytes takes it over, where it names
+    /// none (JAX's `jax.buffer_donor`).
+    pub donor: bool,
     pub sharding: Option<Sharding>,
 }
 
@@ -207,12 +210,16 @@ pub enum Unary {
     Ceil,
     Cosine,
     Exp,
+    /// `2^x`.
+    Exp2,
     ExpMinusOne,
     Floor,
     Imag,
     IsFinite,
     LeadingZeros,
     Log,
+    /// The logarithm to base 2.
+    Log2,
     LogPlusOne,
     Logistic,
     Negate,
@@ -259,11 +266,16 @@ pub enum Compare {
     Lt,
 }
 
-/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand.
+/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand. Its
+/// operands are of one type, which the result's holds, and their products are summed in that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dot {
     pub batch: Vec<(usize, usize)>,
     pub contract: Vec<(usize, usize)>,
+    /// Whether products of floats of 32 bits may round them to TF32 first, as a GPU does for a product that asks no
+    /// more than `HIGH` precision of it (`IsTf32Allowed` in XLA's `algorithm_util.cc`; JAX's `Precision`), or whose
+    /// algorithm says so.
+    pub tf32: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -588,7 +600,10 @@ impl Builder {
                 Some(Attr::Integer { value, .. }) if (0..n_results as i64).contains(value) => Some(*value as usize),
                 Some(_) => return invalid("an argument is to become a result that there is none of"),
             };
-            params.push(Param { alias, sharding: sharding(&attrs)? });
+            let donor = attrs.iter().any(|(name, attr)| {
+                name == "jax.buffer_donor" && matches!(self.module.attrs[*attr], Attr::Bool(true) | Attr::Unit)
+            });
+            params.push(Param { alias, donor, sharding: sharding(&attrs)? });
         }
         let results = attrs("res_attrs", n_results)?.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
         let mut aliased: Vec<usize> = params.iter().filter_map(|param| param.alias).collect();
@@ -650,15 +665,6 @@ impl Builder {
         let shape = |builder: &Self, value: Value| builder.values[value].clone();
         let known = self.values.len();
         let mut done = None;
-        // A product of operands of narrower types is one of them in the result's type.
-        if let (Op::Dot(_), [result]) = (&node.op, &node.results[..]) {
-            let to = self.values[*result].element;
-            let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
-            let operands = node.operands.iter().map(|value| maker.convert(*value, to)).collect();
-            let mut nodes = maker.nodes;
-            nodes.push(Node { operands, ..node.clone() });
-            done = Some(nodes);
-        }
         let name = match &node.op {
             Op::Unknown(name) => name.clone(),
             _ => String::new(),
@@ -752,6 +758,37 @@ impl Builder {
                     maker.fourier(kind, &lengths, *value, *result);
                     done = Some(maker.nodes);
                 }
+            }
+            ("stablehlo.dot_general", [a, b], [result]) => {
+                let (x, y, to) = (shape(self, *a), shape(self, *b), shape(self, *result));
+                let Some(mut dot) = self.product(op, &x, &y, &to)? else {
+                    return invalid(format!("{name} does not make its result of its operands"));
+                };
+                // Operands of two types, or a result that does not hold them, are products in a type that holds both,
+                // rounded to the result's.
+                let arithmetic = match self.arithmetic(op)? {
+                    Some(arithmetic) => {
+                        dot.tf32 = arithmetic.rounded == [Rounded::Tf32; 2];
+                        Some(arithmetic)
+                    }
+                    None => [to.element, x.element, y.element, Element::F32, Element::F64]
+                        .into_iter()
+                        .find(|sum| sum.holds(x.element) && sum.holds(y.element))
+                        .map(|sum| Arithmetic { rounded: [Rounded::To(sum); 2], sum, components: [1; 2], products: 1 }),
+                };
+                let refused = |why: &str| vec![Node { op: Op::Unknown(why.into()), ..node.clone() }];
+                done = Some(match arithmetic {
+                    None => refused("stablehlo.dot_general of types that no one type holds"),
+                    // XLA's algorithms take each operand as one, its parts their own.
+                    Some(arithmetic) if arithmetic.components != [1; 2] => {
+                        refused("stablehlo.dot_general of operands of several components")
+                    }
+                    Some(arithmetic) => {
+                        let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                        maker.product(&dot, [*a, *b], &arithmetic, *result);
+                        maker.nodes
+                    }
+                });
             }
             ("stablehlo.bitcast_convert", [value], [result]) => {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
@@ -877,8 +914,16 @@ impl Builder {
                 let Some(windows) = windows.filter(|windows| fits && windows.size.len() == input.spatial.len()) else {
                     return invalid(format!("{name} has windows that do not fit its operands"));
                 };
-                let own =
-                    Convolution { input, kernel: of_kernel, output, windows, reversed, feature_groups, batch_groups };
+                let own = Convolution {
+                    input,
+                    kernel: of_kernel,
+                    output,
+                    windows,
+                    reversed,
+                    feature_groups,
+                    batch_groups,
+                    tf32: self.lets_tf32(op),
+                };
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 if maker.convolution(&own, [*x, *kernel], *result).is_none() {
                     return invalid(format!("{name} has features or groups that do not fit its operands"));
@@ -1339,7 +1384,88 @@ impl Builder {
         Ok(fits.then_some(Op::Scatter(Scatter { to, starts: own, by })))
     }
 
+    /// The product `op` is, of one type that its result's holds; where it says how to round its operands and sum their
+    /// products, or they are of other types, the operation [`Self::composed`] makes of it. `None` where it does not fit
+    /// its operands.
     fn dot(&self, op: OpId, a: &Shape, b: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let Some(dot) = self.product(op, a, b, to)? else {
+            return Ok(None);
+        };
+        // What it says of scales or of sparsity would change its results. VHLO has a type that is none where nothing is
+        // said.
+        let says = |name: &str| {
+            self.attr(op, name).is_some_and(|attr| match &self.module.attrs[attr] {
+                Attr::Type(ty) => !matches!(self.module.types[*ty], Type::Other(_)),
+                _ => true,
+            })
+        };
+        if let Some(name) = ["block_scaling_config", "sparsity_config"].into_iter().find(|name| says(name)) {
+            return Ok(Some(Op::Unknown(format!("stablehlo.dot_general with its own {name}"))));
+        }
+        let plain = a.element == b.element && to.element.holds(a.element);
+        if self.arithmetic(op)?.is_some() || !plain {
+            return Ok(Some(Op::Unknown("stablehlo.dot_general".into())));
+        }
+        Ok(Some(Op::Dot(dot)))
+    }
+
+    /// What `op` says of how to round the operands of a product and sum their products (StableHLO's `DotAlgorithm`,
+    /// whose fields VHLO gives one by one and text as an `algorithm` of them); `None` where it says nothing.
+    fn arithmetic(&self, op: OpId) -> Result<Option<Arithmetic>, Error> {
+        let fields = match self.attr(op, "algorithm").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(fields)) => fields.clone(),
+            Some(_) => return self.unfit(op, "algorithm"),
+            None => self.module.ops[op].attrs.clone(),
+        };
+        let field = |name: &str| fields.iter().find(|(known, _)| known == name).map(|(_, attr)| &self.module.attrs[*attr]);
+        // VHLO has a type that is none where nothing is said.
+        let element = |name: &str| match field(name) {
+            Some(Attr::Type(ty)) => match &self.module.types[*ty] {
+                Type::Element(element) => Ok(Some(element.as_str())),
+                Type::Other(_) => Ok(None),
+                _ => self.unfit(op, name),
+            },
+            None => Ok(None),
+            Some(_) => self.unfit(op, name),
+        };
+        let Some(sum) = element("accumulation_type")? else {
+            return Ok(None);
+        };
+        let rounded = |name: &str| match element(name)? {
+            Some("tf32") => Ok(Rounded::Tf32),
+            Some(element) => Element::from_name(element).map_or_else(|| self.unfit(op, name), |element| Ok(Rounded::To(element))),
+            None => self.unfit(op, name),
+        };
+        let count = |name: &str| match field(name) {
+            Some(Attr::Integer { value, .. }) => u32::try_from(*value).ok().filter(|count| *count > 0).map_or_else(|| self.unfit(op, name), Ok),
+            _ => self.unfit(op, name),
+        };
+        let Some(sum) = Element::from_name(sum) else {
+            return self.unfit(op, "accumulation_type");
+        };
+        Ok(Some(Arithmetic {
+            rounded: [rounded("lhs_precision_type")?, rounded("rhs_precision_type")?],
+            sum,
+            components: [count("lhs_component_count")?, count("rhs_component_count")?],
+            products: count("num_primitive_operations")?,
+        }))
+    }
+
+    /// Whether `op`, a product or a convolution, lets floats of 32 bits be rounded to TF32 for their products: where it
+    /// asks no more than `HIGH` precision of either operand.
+    fn lets_tf32(&self, op: OpId) -> bool {
+        let Some(attr) = self.attr(op, "precision_config") else {
+            return true;
+        };
+        let highest = |attr: &AttrId| matches!(&self.module.attrs[*attr], Attr::Case(case) if case == "HIGHEST");
+        match &self.module.attrs[attr] {
+            Attr::Array(levels) => !levels.iter().any(highest),
+            _ => true,
+        }
+    }
+
+    /// The pairs of dimensions of product `op`, of operands `a` and `b`; `None` where they do not make `to`.
+    fn product(&self, op: OpId, a: &Shape, b: &Shape, to: &Shape) -> Result<Option<Dot>, Error> {
         let of = |name: &str, shape: &Shape| self.dims(op, name, shape.dims.len());
         let (a_batch, b_batch) = (of("lhs_batching_dimensions", a)?, of("rhs_batching_dimensions", b)?);
         let (a_over, b_over) = (of("lhs_contracting_dimensions", a)?, of("rhs_contracting_dimensions", b)?);
@@ -1348,31 +1474,14 @@ impl Builder {
         let contract: Vec<_> = a_over.into_iter().zip(b_over).collect();
         let pairs = || batch.iter().chain(&contract);
         let alike = pairs().all(|(i, j)| a.dims[*i] == b.dims[*j]);
-        let dot = Dot { batch: batch.clone(), contract: contract.clone() };
+        let dot = Dot { batch: batch.clone(), contract: contract.clone(), tf32: self.lets_tf32(op) };
         let (a_free, b_free) = dot.free(a.dims.len(), b.dims.len());
         let distinct = a_free.len() + batch.len() + contract.len() == a.dims.len()
             && b_free.len() + batch.len() + contract.len() == b.dims.len();
         let dims = batch.iter().map(|(i, _)| a.dims[*i]);
         let dims = dims.chain(a_free.iter().map(|i| a.dims[*i])).chain(b_free.iter().map(|j| b.dims[*j]));
         let fits = paired && alike && distinct && dims.eq(to.dims.iter().copied());
-        // What it says of the types to compute in, of scales or of sparsity would change its results. VHLO has a type
-        // that is none where nothing is said.
-        let says = |name: &str| {
-            self.attr(op, name).is_some_and(|attr| match &self.module.attrs[attr] {
-                Attr::Type(ty) => !matches!(self.module.types[*ty], Type::Other(_)),
-                _ => true,
-            })
-        };
-        let more = ["algorithm", "accumulation_type", "lhs_precision_type", "rhs_precision_type", "block_scaling_config",
-            "sparsity_config"];
-        if let Some(name) = more.iter().find(|name| says(name)) {
-            return Ok(fits.then(|| Op::Unknown(format!("stablehlo.dot_general with its own {name}"))));
-        }
-        // Operands of types that the result's holds are computed in that, as their products are summed in it.
-        if !(to.element.holds(a.element) && to.element.holds(b.element)) {
-            return Ok(fits.then(|| Op::Unknown("stablehlo.dot_general of two types".into())));
-        }
-        Ok(fits.then_some(Op::Dot(dot)))
+        Ok(fits.then_some(dot))
     }
 
     fn manual(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
@@ -1706,12 +1815,14 @@ fn unary(name: &str) -> Option<(Unary, &'static [Class], To)> {
         "cosine" => (Unary::Cosine, FLOATS, To::Same),
         "exponential" => (Unary::Exp, ANALYTIC, To::Same),
         "exponential_minus_one" => (Unary::ExpMinusOne, FLOATS, To::Same),
+        "exp2" => (Unary::Exp2, FLOATS, To::Same),
         "floor" => (Unary::Floor, FLOATS, To::Same),
         "imag" => (Unary::Imag, ANALYTIC, To::Part),
         "is_finite" => (Unary::IsFinite, FLOATS, To::Pred),
         "count_leading_zeros" => (Unary::LeadingZeros, INTEGERS, To::Same),
         "log" => (Unary::Log, ANALYTIC, To::Same),
         "log_plus_one" => (Unary::LogPlusOne, FLOATS, To::Same),
+        "log2" => (Unary::Log2, FLOATS, To::Same),
         "logistic" => (Unary::Logistic, FLOATS, To::Same),
         "negate" => (Unary::Negate, NUMBERS, To::Same),
         "not" => (Unary::Not, BITS, To::Same),

@@ -135,7 +135,7 @@ impl Kernel {
             tensors.iter().map(|tensor| tensor.contract()).collect()
         };
         let certified = self.certify(&contracts(args), &contracts(rets), scalars)?;
-        let work = self.bind(&certified, &buffers(args), &buffers(rets))?;
+        let work = self.bind(&certified, &buffers(args), &buffers(rets), &[])?;
         let held = |tensors: &[&Tensor], written: bool| -> Vec<(RawDeviceBuffer, bool)> {
             let storage = |tensor: &&Tensor| (tensor.storage().clone(), written);
             tensors.iter().map(storage).collect()
@@ -169,12 +169,14 @@ impl Kernel {
         Ok(self.abi.eval_launch(self.target, args, rets, &free, None)?)
     }
 
-    /// The launch `certified` describes, on the buffers it was certified for.
+    /// The launch `certified` describes, on the buffers it was certified for, its scratch parameters at the addresses
+    /// `scratch` has.
     pub(crate) fn bind(
         &self,
         certified: &CertifiedLaunch,
         args: &[Buffer],
         rets: &[Buffer],
+        scratch: &[u64],
     ) -> Result<Work, RuntimeError> {
         let split = |buffers: &[Buffer]| -> (Vec<usize>, Vec<BufferContract>) {
             (buffers.iter())
@@ -208,9 +210,16 @@ impl Kernel {
                     Param::U64(bits)
                 }
                 KernelParamBinding::Scratch(index) => {
-                    return Err(RuntimeError::Buffers(format!(
-                        "scratch buffer binding Scratch({index}) is not yet supported in rime-runtime"
-                    )));
+                    let (address, spec) = (scratch.get(usize::from(index)), self.abi.scratch_specs.get(usize::from(index)));
+                    match (address, spec) {
+                        (Some(address), Some(spec)) if address.is_multiple_of(u64::from(spec.min_align)) => Param::U64(*address),
+                        _ => {
+                            let given = scratch.len();
+                            return Err(RuntimeError::Buffers(format!(
+                                "scratch parameter {index} of {given} given, or at an address its ABI does not align"
+                            )));
+                        }
+                    }
                 }
             })
         });
