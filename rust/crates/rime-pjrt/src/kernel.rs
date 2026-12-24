@@ -6,7 +6,7 @@ use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
-use rime_xla::wire::{AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
+use rime_xla::wire::{AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, TensorDesc};
 
 use crate::Error;
 use crate::number::Element;
@@ -169,6 +169,51 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     }
 }
 
+/// A composite's plan, on the tensors it was planned for.
+pub(crate) struct Planned {
+    plan: RegionPlanResponse,
+    operands: Vec<TensorDesc>,
+    results: Vec<TensorDesc>,
+}
+
+/// The plan of composite `name` (`version`, `attrs`) from `operands` into `results` on `target`, where one of Rime's
+/// kernels takes it on tensors stored by rows, as they are here; else why none does. What `Kernel::for_node` compiles,
+/// and what recognition (`fusion`) admits.
+pub(crate) fn planned(
+    name: &str,
+    version: u32,
+    attrs: Vec<(String, AttrValue)>,
+    operands: &[Shape],
+    results: &[Shape],
+    target: &DeviceTarget,
+) -> Result<Result<Planned, String>, Error> {
+    let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
+        return Ok(Err("of types no kernel takes".into()));
+    };
+    let request = RegionPlanRequest {
+        composite_name: name.to_owned(),
+        composite_version: version,
+        target: *target,
+        operands: operands.clone(),
+        results: results.clone(),
+        attrs,
+        has_inplace_accumulator: false,
+    };
+    let plan = match plan_region(&request).map_err(|why| Error::invalid(why.to_string()))? {
+        PlanOutcome::Accepted(plan) => plan,
+        PlanOutcome::Declined(why) => return Ok(Err(why)),
+    };
+    if !stored_by_rows(&plan) {
+        return Ok(Err("not stored by rows".into()));
+    }
+    Ok(Ok(Planned { plan, operands, results }))
+}
+
+/// Whether `plan` keeps every tensor stored by rows, as they are here.
+pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
+    plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
+}
+
 /// What Rime has for an operation.
 pub(crate) enum Found {
     Kernel(Box<Kernel>),
@@ -203,29 +248,10 @@ impl Kernel {
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
         let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
         let products = if is_product { results.iter().map(|to| to.count() as f64).sum::<f64>() * depth as f64 } else { 0.0 };
-        let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
-        let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
-            return because("of types no kernel takes");
+        let Planned { plan, operands, results } = match planned(&name, version, attrs, &operands, &results, target)? {
+            Ok(planned) => planned,
+            Err(why) => return Ok(Found::Nothing(Some(format!("{name}, {why}")))),
         };
-        let request = RegionPlanRequest {
-            composite_name: name.clone(),
-            composite_version: version,
-            target: *target,
-            operands: operands.clone(),
-            results: results.clone(),
-            attrs,
-            has_inplace_accumulator: false,
-        };
-        let plan = match plan_region(&request).map_err(|why| Error::invalid(why.to_string()))? {
-            PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(why) => return because(&why),
-        };
-        let as_they_are = |layouts: &[Vec<u32>], tensors: &[TensorDesc]| {
-            layouts.iter().zip(tensors).all(|(layout, tensor)| *layout == tensor.minor_to_major)
-        };
-        if !as_they_are(&plan.operand_layouts, &operands) || !as_they_are(&plan.result_layouts, &results) {
-            return because("not stored by rows");
-        }
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {

@@ -1163,3 +1163,43 @@ fn a_loop_updates_its_state_where_it_is() {
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 }
+
+/// A splat of floats of 32 bits.
+fn float(maker: &mut Maker, val: f64, dims: &[u64]) -> Value {
+    let mut bytes = vec![0; Element::F32.bytes()];
+    Number::Float(val).write(Element::F32, &mut bytes);
+    maker.op(0, Op::Constant(Literal { bytes, splat: true }), &[], (Element::F32, dims))
+}
+
+/// An RMSNorm in plain operations, as JAX writes one, is one of Rime's composites on a device (`fusion`), which computes
+/// what its definition does, to its result's rounding.
+#[test]
+fn what_rime_recognizes_runs_as_its_kernel() {
+    let mut maker = Maker::new(9);
+    let (rows, cols) = (64u64, 256u64);
+    let (x, w) = (maker.param(Element::Bf16, &[rows, cols]), maker.param(Element::Bf16, &[cols]));
+    let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
+    let x32 = maker.op(0, Op::Convert, &[x], wide);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x32, x32], wide);
+    let sums = maker.reduce(0, squares, &[1], Binary::Add, 0);
+    let count_ = float(&mut maker, cols as f64, &[rows]);
+    let means = maker.op(0, Op::Binary(Binary::Divide), &[sums, count_], row);
+    let eps = float(&mut maker, 1e-6, &[rows]);
+    let held = maker.op(0, Op::Binary(Binary::Add), &[means, eps], row);
+    let inverse = maker.op(0, Op::Unary(Unary::Rsqrt), &[held], row);
+    let spread = maker.op(0, Op::Broadcast { dims: vec![0] }, &[inverse], wide);
+    let normed = maker.op(0, Op::Binary(Binary::Multiply), &[x32, spread], wide);
+    let w32 = maker.op(0, Op::Convert, &[w], (Element::F32, &[cols]));
+    let weights = maker.op(0, Op::Broadcast { dims: vec![1] }, &[w32], wide);
+    let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[normed, weights], wide);
+    let out = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[rows, cols]));
+    let program = maker.returns(&[out]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let is_norm = |step: &Step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.row_norm_fwd");
+    assert_eq!(count(&compiled.steps, &is_norm), 1);
+    let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.chunks_exact(2).map(|two| Number::read(Element::Bf16, two).float()).collect() };
+    for (found, want) in numbers(&found[0][0]).into_iter().zip(numbers(&want[0][0])) {
+        // One rounding of BF16 apart at most, the kernel's sums in another order.
+        assert!((found - want).abs() <= want.abs() / 128.0 + 1e-6, "{found} for {want}");
+    }
+}
