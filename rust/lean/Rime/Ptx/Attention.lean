@@ -4522,7 +4522,8 @@ private theorem plan_attention_prefill_spec
         exact ⟨hc32, by simpa [hf] using hcf hf⟩
       · have ht : is_bwd = true := hisbwd_iff.mpr hpb
         obtain ⟨hg1, hg2⟩ := hgb ht
-        rw [ht] at htiles hsm_min
+        rw [ht, prefillLocalDv_bwd] at hsm_min
+        rw [ht] at htiles
         refine ⟨hpg0, hg1, hg2, htiles, by simpa using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
         exact ⟨hc32, by simpa [ht] using hcb ht⟩
