@@ -186,6 +186,9 @@ pub enum Op {
     /// Each result is the operand at its place.
     #[default]
     Same,
+    /// The operand, kept in this memory: as `annotate_device_placement` asks, which JAX writes to offload what is kept
+    /// for the way back to the host and to bring it back (`spaces`).
+    Place(Space),
     /// The operand, where it is to be split over devices so.
     Constrain(Sharding),
     /// `body`, run by each device on its part, along the axes `manual`, of each operand, for its part of each result.
@@ -1254,9 +1257,9 @@ impl Builder {
                 }
                 (one == out).then_some(Op::Same)
             }
-            // Says which memory its value is to be in, which the function's results say of those it returns.
             ("custom_call", [one], [out]) if self.text(op, "call_target_name")? == "annotate_device_placement" => {
-                (one == out).then_some(Op::Same)
+                let space = self.placement(op)?;
+                (one == out).then_some(Op::Place(space))
             }
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
@@ -1288,6 +1291,16 @@ impl Builder {
         };
         let known = self.symbols.get(&called).copied();
         known.ok_or_else(|| Error::invalid(format!("the program calls {called}, which it does not have")))
+    }
+
+    /// The memory that `annotate_device_placement` asks for, which XLA reads among its annotations
+    /// (`_xla_buffer_placement` of `mhlo.frontend_attributes`).
+    fn placement(&self, op: OpId) -> Result<Space, Error> {
+        const NAME: &str = "mhlo.frontend_attributes";
+        let Attr::Dict(items) = self.value(op, NAME)? else { return self.unfit(op, NAME) };
+        let placed = items.iter().find(|(name, _)| name == "_xla_buffer_placement").map(|(_, attr)| &self.module.attrs[*attr]);
+        let Some(Attr::String(name)) = placed else { return self.unfit(op, NAME) };
+        Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}")))
     }
 
     fn settings(&self, op: OpId) -> Result<Vec<(String, Setting)>, Error> {

@@ -308,6 +308,10 @@ impl Part {
             if let Some(content) = compiled.tensors[tensor].content(peer.own())? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
+            } else if value.is_none() && compiled.tensors[tensor].space == Space::PinnedHost {
+                // What the program offloads, which the executable holds in the host's memory, where kernels reach it.
+                let held = device.gpu.pinned(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?;
+                *value = Some(step.tensor(&held));
             } else if value.is_none() && !inside.contains(&tensor) {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }

@@ -1,4 +1,4 @@
-"""Writes the programs that the tests read: python export.py, with jax and jaxlib 0.12.2.
+"""Writes the programs that the tests read: python export.py [NAME...], with jax and jaxlib 0.12.2; those named, or all.
 
 Each program is there in MLIR's generic text, and in the bytecode frontends hand a plugin, for three versions of
 StableHLO: `mixed` leaves Shardy's attributes as they are, `plain` has them as strings.
@@ -11,11 +11,13 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 
 import io
 import pathlib
+import sys
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
+from jax.ad_checkpoint import checkpoint_name
 from jax._src.lib import _jax, xla_client
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -83,6 +85,23 @@ def consts(x):
     return scaled, jnp.array([True, False, True]), jnp.arange(6, dtype=jnp.int8)
 
 
+OFFLOADED = jax.checkpoint_policies.save_and_offload_only_these_names(
+    names_which_can_be_saved=(), names_which_can_be_offloaded=("kept",), offload_src="device", offload_dst="pinned_host"
+)
+
+
+@jax.jit
+def offload(ws, x):
+    """The gradient of a scan whose turns offload what they keep for the way back to the host's memory."""
+
+    def layer(x, w):
+        kept = checkpoint_name(jnp.tanh(x @ w), "kept")
+        return jnp.sin(kept @ w), None
+
+    turn = jax.checkpoint(layer, policy=OFFLOADED)
+    return jax.grad(lambda ws: lax.scan(turn, x, ws)[0].sum())(ws)
+
+
 sharded = jax.jit(
     lambda x, w: lax.with_sharding_constraint(x @ w, split("data", None)),
     in_shardings=(split("data", None), split(None, "model")),
@@ -98,13 +117,19 @@ PROGRAMS = {
     "loss_grad": (loss_grad, f32(4, 3), f32(5, 4), f32(5, 3)),
     "manual": (manual, f32(8, 4)),
     "mlp": (mlp, f32(4, 8), f32(8), f32(8, 2), f32(5, 4)),
+    "offload": (offload, f32(4, 16, 16), f32(8, 16)),
     "rnd": (rnd, jax.random.PRNGKey(0)),
     "shapes": (shapes, f32(4, 5), jnp.int32(1)),
     "sharded": (sharded, f32(8, 16), f32(16, 4)),
 }
 
+# Lowered for the platforms that have the memories they name; others for the host's.
+PLATFORMS = {"offload": ("cuda",)}
+
 for name, (function, *args) in PROGRAMS.items():
-    module = function.lower(*args).compiler_ir("stablehlo")
+    if sys.argv[1:] and name not in sys.argv[1:]:
+        continue
+    module = function.trace(*args).lower(lowering_platforms=PLATFORMS.get(name)).compiler_ir("stablehlo")
     text = module.operation.get_asm(print_generic_op_form=True, enable_debug_info=False)
     (HERE / f"{name}.generic.mlir").write_text(text)
     own = io.BytesIO()

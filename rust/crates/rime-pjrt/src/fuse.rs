@@ -16,7 +16,7 @@ use rime_xla::loops::{
 
 use crate::frames::{Doing, Frame, Turns, Work};
 use crate::number::Element;
-use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Space, Unary, Value};
 
 /// Turns of a fold that cost about as much as launching one more kernel.
 const FOLD: u64 = 1024;
@@ -32,6 +32,8 @@ pub(crate) struct Fuser<'p> {
     pub(crate) same: HashMap<Value, Value>,
     /// Operations that no loop computes.
     pub(crate) refused: BTreeSet<String>,
+    /// Values in the host's memory (`spaces`).
+    pub(crate) hosted: &'p HashSet<Value>,
 }
 
 /// An element of a value, by its index.
@@ -221,6 +223,7 @@ const fn is_free(op: &Op) -> bool {
             | Op::DynamicSlice
             | Op::Convert
             | Op::Bitcast
+            | Op::Place(_)
     )
 }
 
@@ -274,6 +277,7 @@ impl Open {
                 moved(from.map(|(dim, size)| if *size == 1 { Index::default() } else { at[*dim].clone() }).collect())
             }
             Op::Reshape => moved(Index::ravel(&at, &to.dims).unravel(&of[0].dims, &extents)),
+            Op::Place(_) => moved(at),
             Op::Transpose { dims } => {
                 let mut from = at.clone();
                 dims.iter().zip(&at).for_each(|(dim, at)| from[*dim].clone_from(at));
@@ -519,7 +523,9 @@ impl Fuser<'_> {
             loops.inputs.push(loops.inputs[0]);
             reads.push(into);
         }
-        if copies(&loops) {
+        // A copy into another memory is a copy all the same.
+        let apart = self.hosted.contains(&group.results[0]) != self.hosted.contains(&reads[0]);
+        if copies(&loops) && !apart {
             self.same.insert(group.results[0], reads[0]);
             return None;
         }
@@ -581,6 +587,10 @@ impl Pass<'_, '_> {
         if !self.fuser.fits(node) {
             self.fuser.refused.insert(crate::frames::name_of(self.fuser.program, node));
             return;
+        }
+        // What is brought back to the device is there, for what reads it to read it there and not from the host.
+        if matches!(node.op, Op::Place(Space::Device)) {
+            self.needed.extend(&node.results);
         }
         let results = self.shapes(&node.results);
         if results.iter().all(|shape| shape.count() == 0) {
