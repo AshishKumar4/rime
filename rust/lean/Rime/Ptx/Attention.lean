@@ -2516,16 +2516,25 @@ private theorem pick_prefill_kv_spec
         by_cases h64 : block_q = 64#u32
         · simp only [h64, ↓reduceIte, WP.spec_ok]
         · simp only [h64, ↓reduceIte]
-          cases hfam : facts.family
-          case BlackwellTcgen05Tmem =>
-            have hfe : ({ facts with family := .BlackwellTcgen05Tmem } : codegen.legalize.NvidiaTargetFacts) = facts := by
-              rw [← hfam]
-            simp only [bind_ok, ↓reduceIte, hfe]
+          have hfam :
+              (match facts.family with
+               | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
+               | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
+               | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
+               | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)) ⦃ q =>
+                q.1 = facts.family ⦄ := by
+            cases facts.family <;> simp [WP.spec_ok]
+          apply WP.spec_bind hfam
+          rintro ⟨nif, b⟩ hnif
+          dsimp only at hnif ⊢
+          subst hnif
+          cases b
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          · simp only [↓reduceIte]
             step as ⟨r1, hr1⟩
             cases r1 with
             | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
             | Ok res => simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]; exact hr1
-          all_goals simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
 @[step]
 private theorem pick_prefill_rows_spec
