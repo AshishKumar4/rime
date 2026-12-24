@@ -4933,9 +4933,8 @@ mod tests {
     /// A window shorter than the ring leaves the loop fewer tiles than stages. The kernel must then hold no
     /// stage and no code that such a loop never gets to.
     /// A delta call's plan holds what it makes, so that what it emits is what it planned: a walk's tiles of queries and no
-    /// `P` or `dS`, as many stages as those leave room for (two on an SM103 square of 128 keys at heads 128, where a full
-    /// backward's tiles leave one), and the output's own kernel, which fits beside SM120's 99 KiB where a walk of heads
-    /// 256 does not.
+    /// `P` or `dS`, as many stages as those leave room for (two on an SM103 square of 128 keys at heads 128, and on SM120's
+    /// 99 KiB at 64, where a full backward's tiles leave one), and the output's own kernel, smaller than any walk.
     #[test]
     fn a_delta_call_plans_what_it_makes() {
         let request = |head: u32, block: u32, makes: BackwardMakes| AttentionPlanRequest {
@@ -4965,11 +4964,14 @@ mod tests {
         };
         let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
-        for (sm, head, block, makes) in [(TargetSm::Sm103a, 128, 128, walk), (TargetSm::Sm120a, 128, 64, walk), (TargetSm::Sm120a, 256, 64, of_output)] {
+        for (sm, head, block, makes) in [(TargetSm::Sm103a, 128, 128, walk), (TargetSm::Sm120a, 128, 64, walk), (TargetSm::Sm120a, 128, 64, of_output)] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(request(head, block, makes), facts).unwrap_or_else(|e| panic!("{sm:?} {head}: {e:?}"));
             if makes == walk {
                 assert_eq!(plan.stages, 2, "{sm:?} {head}: a delta walk's stages");
+            } else {
+                let own = output_delta_resources(facts.family, MmaDType::Bf16, plan.block_q, plan.block_kv, head).unwrap();
+                assert_eq!(plan.smem_bytes, own.smem_bytes, "{sm:?} {head}: the output delta's own kernel");
             }
             let spec = AttentionCodegenSpec {
                 symbol: format!("rime_delta_{head}"),
