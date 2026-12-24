@@ -293,11 +293,7 @@ fn attention_shape(
         AttentionLayout::Bhsd => 3,
         AttentionLayout::Bshd => 4,
     };
-    let terms = match bias {
-        None => 0,
-        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
-        Some(BiasForm::Separable) => 2,
-    };
+    let terms = bias_terms(bias);
     let (bias_at, count) = operand_layout(surface, direction, (terms, bias == Some(BiasForm::Band)));
     if operands.len() != count {
         return Err(format!("rime.attention takes {count} operands as its attributes state, got {}", operands.len()));
@@ -399,6 +395,15 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
 fn prologue_operands(surface: &AttentionSurface) -> usize {
     let prologue = surface.query_prologue.map_or(0, |prologue| usize::from(prologue.norm_eps.is_some()) + 2 * usize::from(prologue.rope.is_some()));
     prologue + surface.rope_pullback.map_or(0, |back| 2 * (usize::from(back.query) + usize::from(back.key)))
+}
+
+/// The operands of a bias's terms, which a band's origins follow.
+const fn bias_terms(bias: Option<BiasForm>) -> usize {
+    match bias {
+        None => 0,
+        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
+        Some(BiasForm::Separable) => 2,
+    }
 }
 
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
@@ -2032,7 +2037,9 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
 /// cache's keys (a pool of pages `[P, page, Hkv, D]` or head-major `[Hkv, P, page, D]` with `page_size` and
 /// `kv_head_major_pages`, else rows `[R, S, Hkv, D]`, `sources` choosing them), its values unless `values` is `"key"`
 /// (`value_dim` of the keys' columns), the spans (`spans`, `runs`, `ids`, `bits`), `kv_lens` (`i32 [B]`), the table or
-/// sources and, direct, the sinks (`sinks`) and the carried state (`initial`), as `rime.attention` takes them;
+/// sources, the bias (`bias`: its terms, a band's `[B|1, Hq|1, T|1, width]` beside its origins `i32 [B|1, T]`) and,
+/// direct, the sinks (`sinks`: `"head"` `[Hq]`, `"query"` `[B, T, Hq]`) and the carried state (`initial`), as
+/// `rime.attention` takes them;
 /// `requested_splits` on a split (`0` derives them), `requested_block_kv`, the scale, cap, mask, `accurate` and
 /// `uses_pdl`. Direct, the output in the queries' type `[B, T, Hq, Dv]` and the LSE `[B, Hq, T]`; split, partials
 /// `[B * Hq, T, splits, Dv]` and their LSEs `[B * Hq, T, splits]`, which `rime.attention_decode_merge` folds with the
@@ -2148,8 +2155,8 @@ fn decode_forward_call(
         (true, None) => surface.sinks = Some(Sinks::Head),
         (true, Some(_)) => return Ok(Err(format!("{name} takes has_sinks or sinks, not both"))),
     }
-    if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
-        return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
+    if fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
+        return Ok(Err(format!("{name} takes no fill, dropout or scales, head-major pages without a page size, or sources with pages")));
     }
     if !direct && (surface.starts_with_state() || surface.gate.is_some()) {
         return Ok(Err(format!("{name}: a split call's sinks, carried state and gate go to its merge")));
@@ -2202,6 +2209,7 @@ fn decode_forward_call(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
+    let capacity = seq_kv;
     let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
     // head's.
@@ -2219,6 +2227,21 @@ fn decode_forward_call(
         ..prologue
     });
     let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), gate, query_prologue, ..surface };
+    // The bias's terms and a band's origins, after the table or sources and a cache's scales, as `rime.attention` takes
+    // them: of the batch rows, query heads and queries, and the keys a row's cache holds.
+    let terms = bias_terms(bias);
+    let (bias_at, _) = operand_layout(&surface, AttentionDirection::Forward, (terms, bias == Some(BiasForm::Band)));
+    let bias = match bias {
+        None => None,
+        Some(_) if req.operands.len() < bias_at + terms + usize::from(bias == Some(BiasForm::Band)) => {
+            return Ok(Err(format!("{name} takes its bias's operands after the table or sources")));
+        }
+        Some(form) => match bias_of(form, &req.operands[bias_at..], (batch, heads, seq_q, capacity)) {
+            Ok(bias) => Some(bias),
+            Err(reason) => return Ok(Err(format!("{name}: {reason}"))),
+        },
+    };
+    let surface = AttentionSurface { bias, ..surface };
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
         Ok(f) => f,
         Err(reason) => return Ok(Err(reason)),
