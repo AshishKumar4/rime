@@ -1429,11 +1429,20 @@ const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) ->
     }
 }
 
+/// Whether a backward's heads are wider than 128, the columns its warps' gradients take in column groups
+/// (`derive_prefill_resources`, `warpgroups_hold`).
+pub const fn wide_heads(head_dim: u32, value_dim: u32) -> bool {
+    head_dim > 128 || value_dim > 128
+}
+
 /// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
-/// a backward with `mma.sync` also holds 32, its warps in two column groups (`derive_prefill_resources`).
-const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
+/// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where a head is wider than 128
+/// (`wide`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
+/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers (Hopper's warpgroups, whose
+/// products take 64 rows, have no backward of such heads).
+const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
-        true
+        !(is_bwd && wide)
     } else if rows == 128 {
         is_hopper && !is_bwd
     } else {
@@ -1492,7 +1501,7 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, local_q) {
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(head_dim, value_dim), local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
@@ -1753,9 +1762,11 @@ pub fn derive_prefill_resources(
     // that loads and one that multiplies beside a softmax warpgroup for every 128. Beside two, those two warps fill a
     // warpgroup that hands its registers to the softmax: ten warps would cap every thread at 168.
     // A backward on Hopper or with `mma.sync` has a warp for every 16 rows of queries in each of its column groups, which
-    // take parts of each gradient's columns: two where a head is wider than 128 or the tile is of 32 rows.
+    // take parts of each gradient's columns: two for a tile of 32 rows, and where a head is wider than 128 two for 64 rows
+    // and four for 32, whose accumulators then take at most 64 of a thread's registers.
+    let wide = wide_heads(cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
-        if !is_blackwell_dc && local_q == 64 && (cfg.head_dim > 128 || cfg.value_dim > 128) { 256 } else { 128 }
+        if !is_blackwell_dc && wide { 256 } else { 128 }
     } else if is_hopper {
         if local_q == 128 { 384 } else { 256 }
     } else if is_blackwell_dc {

@@ -224,7 +224,8 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
     (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false) ∨
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
     (is_bwd = true → block_kv = block_q) ∧
-    (family ≠ .HopperWgmmaTma → block_kv ≤ 128))
+    (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
+    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
     (ha : a = 8 ∨ a = 16 ∨ a = 32 ∨ a = 64)
@@ -1476,14 +1477,29 @@ private theorem derive_prefill_tmem_spec
           have hle := hr.2.2.2
           exact ⟨hr.1, hr.2.2.1, hr.2.1, by omega, fun h => by cases h⟩
 
+/-- Whether a backward's heads are wider than 128 (`wide_heads`). -/
 @[step]
-private theorem warpgroups_hold_spec (is_hopper is_bwd : Bool) (rows : Std.U32) :
-    codegen.attention.plan.warpgroups_hold is_hopper is_bwd rows ⦃ r =>
-      r = true → rows.val = 64 ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
+private theorem wide_heads_spec (head_dim value_dim : Std.U32) :
+    codegen.attention.plan.wide_heads head_dim value_dim ⦃ b => b = true ↔ (128 < head_dim.val ∨ 128 < value_dim.val) ⦄ := by
+  unfold codegen.attention.plan.wide_heads
+  by_cases hh : head_dim > 128#u32
+  · rw [ite_eq_left hh, WP.spec_ok]
+    exact ⟨fun _ => Or.inl (by scalar_tac), fun _ => rfl⟩
+  · rw [ite_eq_right hh, WP.spec_ok]
+    have hn : ¬ 128 < head_dim.val := by scalar_tac
+    simp only [decide_eq_true_eq, hn, false_or]
+    constructor <;> intro h <;> scalar_tac
+
+@[step]
+private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
+    codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide rows ⦃ r =>
+      r = true → (rows.val = 64 ∧ (is_bwd = true → wide = false)) ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
         (rows.val = 32 ∧ is_bwd = true ∧ is_hopper = false) ⦄ := by
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
-  · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
+  · simp only [h64, ↓reduceIte]
+    cases is_hopper <;> cases is_bwd <;> cases wide <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok] <;>
+      decide
   · simp only [h64, ↓reduceIte]
     by_cases h128 : rows = 128#u32
     · simp only [h128, ↓reduceIte]
@@ -1849,7 +1865,9 @@ private theorem validate_prefill_tiles_spec
       simp only [bind_ok, ↓reduceIte]
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        apply WP.spec_bind (warpgroups_hold_spec _ is_bwd local_q)
+        -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
+        step as ⟨wide, hwide⟩
+        apply WP.spec_bind (warpgroups_hold_spec _ is_bwd wide local_q)
         intro holds hholds
         cases holds
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -1882,8 +1900,8 @@ private theorem validate_prefill_tiles_spec
                       | Ok _ =>
                         obtain ⟨hv16, hvp, hvm⟩ := hr
                         refine ⟨by scalar_tac, by scalar_tac, hkv_mod, by scalar_tac, fun h => absurd h (by decide), hd_mod,
-                          hv16, hvp, hvm, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_⟩⟩
-                        · rcases hq_ok with h | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
+                          hv16, hvp, hvm, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_, (fun h => by cases h)⟩⟩
+                        · rcases hq_ok with ⟨h, _⟩ | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
                           · exact Or.inl h
                           · first | exact absurd hh (by decide) | exact Or.inr (Or.inl ⟨h, rfl, hb⟩)
                           · exact absurd hb (by decide)
@@ -1912,12 +1930,16 @@ private theorem validate_prefill_tiles_spec
                     | Err _ => trivial
                     | Ok _ =>
                       obtain ⟨hv16, hvp, hvm⟩ := hr
-                      rcases hq_ok with h | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
-                      · exact ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
-                          (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega⟩⟩
+                      rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
+                      · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                          (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
+                        have hw' := hwide.mpr hw
+                        rw [hnw rfl] at hw'
+                        cases hw'
                       · exact absurd hb (by decide)
                       · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
-                          (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega⟩⟩
+                          (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega,
+                            fun _ _ => h⟩⟩
                         intro hhop
                         simp at hh hhop
             · simp only [↓reduceIte, WP.spec_ok]
@@ -2374,7 +2396,8 @@ private theorem derive_prefill_resources_spec
                 · rw [← hpc hbw hfw]
                   have hneed := hf hfw
                   rwa [hfw] at hneed
-              -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two column groups.
+              -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two or four column groups.
+              step as ⟨wide, _⟩
               split
               · split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
               · cases is_hopper
